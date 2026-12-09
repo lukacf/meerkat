@@ -9,6 +9,9 @@ mod tool_application_projection;
 mod assistant_message_identity_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod candidate_launch_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod conflict_signal_replay_tests;
 mod council;
 mod delta_compaction;
@@ -225,7 +228,10 @@ impl Default for ConsoleAggregatorOptions {
 
 const MEMBER_PROVENANCE_CACHE_LIMIT: usize = 2_048;
 const NOTICE_OBSERVATION_CACHE_LIMIT: usize = 16;
-const NOTICE_OBSERVATION_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// What the history indexes of the cached observations may weigh together
+/// ([`cache_notice_observation`]): what the cache's sixteen sessions could
+/// hold when each index was cut at 8 MiB by itself.
+const NOTICE_OBSERVATION_BUDGET_BYTES: usize = NOTICE_OBSERVATION_CACHE_LIMIT * 8 * 1024 * 1024;
 
 struct BoundedProjectionCache<K, V> {
     entries: BTreeMap<K, V>,
@@ -9260,19 +9266,10 @@ async fn observe_runtime_notice_attempts_with_cache(
     Ok(observation)
 }
 
-fn cache_notice_observation(
-    inner: &AggregatorInner,
-    key: (String, String, String),
-    observation: &RuntimeNoticeObservation,
-) {
-    let mut cache = inner
-        .notice_observations
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Attempt identities remain exact and independently retained: the owner
-    // can settle an attempt without a corresponding console event. Only the
-    // expensive history index is eligible for bounded frontier-only caching.
-    let retained_bytes = observation
+/// What `observation` weighs in the cache: its history index, and the few
+/// records kept beside it.
+fn notice_observation_weight(observation: &RuntimeNoticeObservation) -> usize {
+    observation
         .retained_bytes
         .saturating_add(observation.restoration_search.as_ref().map_or(0, |search| {
             std::mem::size_of::<HistoryRestorationSearch>() + search.request_digest.len()
@@ -9297,19 +9294,72 @@ fn cache_notice_observation(
                         + frame.identity.len()
                         + frame.cursor.as_str().len()
                 }),
-        );
-    if retained_bytes <= NOTICE_OBSERVATION_MAX_BYTES {
-        cache.insert(key, observation.clone());
-    } else {
-        let mut frontier = observation.clone();
-        frontier.canonical_frames = Vec::new();
-        frontier.retained_bytes = 0;
-        frontier.history_index_complete = false;
+        )
+}
+
+fn cache_notice_observation(
+    inner: &AggregatorInner,
+    key: (String, String, String),
+    observation: &RuntimeNoticeObservation,
+) {
+    let mut cache = inner
+        .notice_observations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.insert(key, observation.clone());
+    // The history indexes of the cached sessions share one budget. While
+    // they weigh more together, the heaviest gives its index up and keeps
+    // its frontier: a long session keeps its index while the others leave
+    // room for it, and a pass after an append of it reads its new frames
+    // alone. The pass that next needs an index that went builds it again
+    // from the member's stored frames ([`rebuild_history_index`]).
+    //
+    // Attempt identities remain exact and independently retained: the owner
+    // can settle an attempt without a corresponding console event. Only the
+    // expensive history index is eligible for bounded frontier-only caching.
+    while cache
+        .entries
+        .values()
+        .map(notice_observation_weight)
+        .fold(0_usize, usize::saturating_add)
+        > NOTICE_OBSERVATION_BUDGET_BYTES
+    {
+        let Some(heaviest) = cache
+            .entries
+            .values_mut()
+            .filter(|cached| cached.retained_bytes > 0)
+            .max_by_key(|cached| cached.retained_bytes)
+        else {
+            break;
+        };
+        heaviest.canonical_frames = Vec::new();
+        heaviest.retained_bytes = 0;
+        heaviest.history_index_complete = false;
         // A restoration witness was checked with exact active reservations.
         // Dropping that index cannot carry its negative lookup forward.
-        frontier.restoration_search = None;
-        cache.insert(key, frontier);
+        heaviest.restoration_search = None;
     }
+}
+
+/// Build the history index of a session again for a pass that finds it gone
+/// from the cache: the member's stored frames are read from the first
+/// ([`cache_notice_observation`] keeps the frontier alone of the heaviest
+/// index while the cached indexes weigh more than their budget together).
+async fn rebuild_history_index(
+    inner: &AggregatorInner,
+    runtime_key: &str,
+    identity: &str,
+    session_id: &str,
+) -> ConsoleLogResult<RuntimeNoticeObservation> {
+    tracing::debug!(
+        runtime_key,
+        identity,
+        session_id,
+        "console session history: the session's history index left the cache, and its member's \
+         stored frames are read from the first to build it again"
+    );
+    observe_runtime_notice_attempts_with_cache(inner, runtime_key, identity, session_id, false)
+        .await
 }
 
 fn complete_current_history_page(
@@ -10401,6 +10451,22 @@ where
     if runtime_plane_history_target(&target.record) {
         return Ok(());
     }
+    // A launch that does not speak for its composition (a candidate) runs no
+    // pass over a session's history, whoever asks for one: its registration
+    // asks for none, and a read of the identity list or of one identity
+    // through its Console asks as it does for every launch. The frames of a
+    // session's history and the session's position are the authoritative
+    // launch's to write, into the log it runs from; the registration's
+    // census line says so once for the launch.
+    if !target.entry.runtime.speaks_for_composition() {
+        tracing::debug!(
+            runtime_key = %target.entry.runtime_key,
+            session_id = %target.session_id,
+            "candidate launch: no pass over the session's history runs here; its frames are \
+             left to the authoritative launch"
+        );
+        return Ok(());
+    }
     let _permit = inner
         .session_backfill_permits
         .clone()
@@ -10689,14 +10755,9 @@ where
             // Rebuild the bounded index before the owner read, then recheck
             // runtime status against that new cutoff. This needs one history
             // read, not a speculative read followed by the same read again.
-            notice_observation = observe_runtime_notice_attempts_with_cache(
-                &inner,
-                &entry.runtime_key,
-                &record.identity,
-                &session_id,
-                false,
-            )
-            .await?;
+            notice_observation =
+                rebuild_history_index(&inner, &entry.runtime_key, &record.identity, &session_id)
+                    .await?;
             settled_attempts =
                 settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
             continue;
@@ -10776,14 +10837,9 @@ where
             // A changed image cannot use a truncated index as absence proof.
             // Rebuild once, then obtain settlement before a fresh history read
             // so the original observation ordering remains intact.
-            notice_observation = observe_runtime_notice_attempts_with_cache(
-                &inner,
-                &entry.runtime_key,
-                &record.identity,
-                &session_id,
-                false,
-            )
-            .await?;
+            notice_observation =
+                rebuild_history_index(&inner, &entry.runtime_key, &record.identity, &session_id)
+                    .await?;
             settled_attempts =
                 settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
             continue;
@@ -15533,6 +15589,11 @@ pub(crate) mod tests {
         pub(super) fn source_watermark_calls(&self) -> usize {
             self.source_watermark_calls.load(Ordering::SeqCst)
         }
+
+        /// How many source positions were written to the log.
+        pub(super) fn record_watermark_calls(&self) -> usize {
+            self.record_watermark_calls.load(Ordering::SeqCst)
+        }
     }
 
     struct SlowTestClient {
@@ -17168,6 +17229,28 @@ comms = true
         Arc<UnifiedRuntime>,
         DelayedHistorySessionService,
     ) {
+        build_stress_runtime_as(
+            member_count,
+            history_delay,
+            durable_runtime_store,
+            crate::mob_composition_manifest::CompositionAuthority::default(),
+        )
+        .await
+    }
+
+    /// [`build_stress_runtime_with_durable_runtime_store`] for a launch of
+    /// the given authority: one that speaks for its composition, or a
+    /// candidate.
+    pub(super) async fn build_stress_runtime_as(
+        member_count: usize,
+        history_delay: Duration,
+        durable_runtime_store: Option<Arc<dyn meerkat_runtime::RuntimeStore>>,
+        authority: crate::mob_composition_manifest::CompositionAuthority,
+    ) -> (
+        tempfile::TempDir,
+        Arc<UnifiedRuntime>,
+        DelayedHistorySessionService,
+    ) {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let session_path = temp_dir.path().join("sessions");
         std::fs::create_dir_all(&session_path).expect("session path");
@@ -17195,6 +17278,7 @@ comms = true
         ))
         .expect("definition parses");
         let mut spec = MobBootstrapSpec::new(definition, MobStorage::in_memory(), session_service)
+            .with_composition_authority(authority)
             .with_options(crate::mob_handle_runtime::MobBootstrapOptions {
                 allow_ephemeral_sessions: true,
                 notify_orchestrator_on_resume: true,
@@ -24410,7 +24494,10 @@ comms = true
         Message::SystemNotice(notice)
     }
 
-    fn registration_test_target(entry: RuntimeEntry, session: &SessionId) -> SessionBackfillTarget {
+    pub(super) fn registration_test_target(
+        entry: RuntimeEntry,
+        session: &SessionId,
+    ) -> SessionBackfillTarget {
         let mut record = identity_record_for_test("archived-worker");
         record.runtime_key = entry.runtime_key.clone();
         record.session_id = Some(session.to_string());
@@ -24424,7 +24511,7 @@ comms = true
         }
     }
 
-    fn registration_test_page(session: &SessionId, body: &str) -> SessionHistoryPage {
+    pub(super) fn registration_test_page(session: &SessionId, body: &str) -> SessionHistoryPage {
         SessionHistoryPage::from_messages(
             session.clone(),
             &[runtime_notice_test_message(session, body)],

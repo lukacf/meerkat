@@ -566,7 +566,15 @@ them.
   loses its condition host, a WorkGraph store that a host starts serving.
   The image generation tool's definition is still built at every listing:
   its description states what the host's planner documents at that moment.
-  No public API, wire form or stored form changes (`meerkat-tools`,
+  One thing a host that implements its own tool source can see: where that
+  source is wrapped in `CurrentSessionScheduleToolDispatcher` or
+  `CurrentSessionWorkGraphToolDispatcher`, the wrapper holds definition
+  objects of the source's latest listing (every one of a schedule source,
+  the wait and its status read of a WorkGraph source) until the next listing
+  replaces them, so between listings the source is no longer their only
+  holder (`Arc::get_mut` on one returns `None`). A definition the source
+  replaces with another object is shown built from the new one at the next
+  listing. No public API, wire form or stored form changes (`meerkat-tools`,
   `meerkat-schedule`, `meerkat-workgraph`).
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
@@ -744,6 +752,13 @@ them.
   Stores left in this state by earlier releases open again after the upgrade,
   without rewriting those records.
 
+- New durable session forks retain the source's committed inherited tool
+  ceiling. The ceiling and validated tool identities are written into the
+  child's visibility record in the fork commit and restored when the child is
+  built. An unprovable source restriction refuses the fork as an unsupported
+  request before a child session is written. Historical children and
+  already-committed planned children keep their existing records.
+
 - WebRTC and WebSocket token-admission guards now require a known token before
   selecting the consumed-token arm. This removes twenty guard overlaps while
   preserving the released 0.9.21 error priority, including for recovered states
@@ -763,6 +778,14 @@ them.
   on such a run and was cancelled; the `CI gate` requires the lane, so a
   cancelled floor fails the run whatever else passed. A push or a dispatch
   now gives the job 180 minutes, and a pull request keeps 60. CI only.
+
+- A push's `Rustdoc` job is no longer cancelled while a product's row is
+  still documenting. Such a row compiles the product's whole dependency
+  graph, which grows with the products: `Rustdoc (connect 1/2, 5 crates,
+  all features)` ended in 56 minutes on one push and was cancelled at the
+  job's 60 on the next with no finding printed, so the row gave no verdict.
+  The job, which runs on a push or a dispatch only, now has 90 minutes. CI
+  only.
 
 - A mob that is stopped or completed keeps its actor when a bound member host
   declares another capability record. Every status answer of a member host

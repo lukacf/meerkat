@@ -2658,6 +2658,22 @@ if (section()) {
       `${job}: ${timeout?.trim() ?? "no timeout-minutes"}, not 120 (a feature row that is cold after a version bump takes over 60 minutes, and a longer cap only delays a hung row)`,
     );
   }
+  // A product's rustdoc row documents the product's whole dependency graph,
+  // and that graph grows with the products. `Rustdoc (connect 1/2, 5 crates,
+  // all features)` took 55m57s on main push 48281723968 and was cancelled at
+  // the old 60-minute cap on the next one, 48319089466, with no finding
+  // printed: a row without a verdict, where the round's product evidence
+  // needs one. Its neighbour ended 107 seconds under that cap. The job runs
+  // on a push or a dispatch only and allows exactly 90 minutes: room for such
+  // a row, and no more, so a hung row still fails.
+  {
+    const timeout = jobLines(workflow, "rustdoc").find((line) => /^    timeout-minutes: /.test(line));
+    assert.equal(
+      timeout,
+      "    timeout-minutes: 90",
+      `rustdoc: ${timeout?.trim() ?? "no timeout-minutes"}, not 90 (a product's row that took 56 minutes one push was cancelled at 60 on the next, and a longer cap only delays a hung row)`,
+    );
+  }
   // The integration suites, the example web suites and the confinement lane
   // compile cold on the first push or dispatch of a tree that changes
   // meerkat-core: a pull request keeps its caps, a push or dispatch gets

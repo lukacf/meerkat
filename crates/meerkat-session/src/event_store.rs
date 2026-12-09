@@ -127,6 +127,80 @@ pub struct RawStoredEvent {
     pub event: Box<serde_json::value::RawValue>,
 }
 
+/// One of an event store's readers of a durable row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EventRowReader {
+    /// The reader that decodes a row to a [`StoredEvent`].
+    Typed,
+    /// The reader that hands a row out with its payload unparsed.
+    Raw,
+    /// The reader that rebuilds the store's index of a log.
+    Index,
+}
+
+impl std::fmt::Display for EventRowReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Typed => "typed reader",
+            Self::Raw => "raw reader",
+            Self::Index => "index reader",
+        })
+    }
+}
+
+/// Why an event store declines a row: one of its own readers could not read
+/// the row back.
+///
+/// It names the reader, the kind of failure and the column the reader
+/// stopped at, and holds nothing of the row. A decoder's own message can
+/// quote the value it stopped at, so that message is not kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableEventRow {
+    reader: EventRowReader,
+    category: serde_json::error::Category,
+    column: usize,
+}
+
+impl UnreadableEventRow {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn new(reader: EventRowReader, error: &serde_json::Error) -> Self {
+        Self {
+            reader,
+            category: error.classify(),
+            column: error.column(),
+        }
+    }
+
+    /// The reader that could not read the row back.
+    #[must_use]
+    pub fn reader(&self) -> EventRowReader {
+        self.reader
+    }
+
+    /// The column of the row at which that reader stopped.
+    #[must_use]
+    pub fn column(&self) -> usize {
+        self.column
+    }
+}
+
+impl std::fmt::Display for UnreadableEventRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let failure = match self.category {
+            serde_json::error::Category::Io => "input",
+            serde_json::error::Category::Syntax => "syntax",
+            serde_json::error::Category::Data => "data",
+            serde_json::error::Category::Eof => "end of input",
+        };
+        write!(
+            f,
+            "the {} cannot read the row back: {failure} error at column {}",
+            self.reader, self.column
+        )
+    }
+}
+
 /// Store-owned proof of one canonical transcript-rewrite audit prefix.
 ///
 /// This is an output receipt, not a consumer cursor. File offsets, log
@@ -1065,6 +1139,46 @@ pub trait EventStore: Send + Sync {
         self.append_envelopes(session_id, &envelopes).await
     }
 
+    /// Why this store declines the row it would write for `envelope`, or
+    /// `None` when it records it.
+    ///
+    /// A store declines a row that one of its own readers could not read
+    /// back: written, such a row is durable and unreadable at once. The
+    /// file store declines a row that none of its readers reads back
+    /// because it holds an object key the JSON layer reserves (a key that
+    /// begins with `$serde_json::private::`). A store
+    /// that answers `Some` here refuses the same envelope in
+    /// [`EventStore::append_envelopes`] and writes nothing of that batch.
+    /// The answer depends on the envelope alone, so a caller whose append
+    /// failed can ask whether the row was declined: the projection of a
+    /// session's event stream leaves a declined event out and goes on, where
+    /// any other failed append ends it. An envelope whose row cannot be
+    /// written at all is no declined row: the answer for it is `None`, and
+    /// its append fails and ends the projection as before.
+    ///
+    /// The exact appends of an interaction terminal
+    /// ([`EventStore::append_interaction_terminal_exact`] and its batch
+    /// form) decline no row, because a terminal's publisher has no way to
+    /// go on without its terminal: such a terminal is refused where its
+    /// value enters, not at the store. A stream's copy of a terminal is
+    /// declined like any other row, and the projection does not leave that
+    /// copy out: a terminal that its publisher wrote is then a stored row
+    /// no reader reads back, so the projection halts as it does for any log
+    /// it cannot go on with, and its fault carries this answer and nothing
+    /// of the row.
+    ///
+    /// The default declines nothing, which is right for a store whose reads
+    /// decode no stored bytes. A store that hands its calls to another store
+    /// forwards this one too.
+    fn unreadable_row(
+        &self,
+        session_id: &SessionId,
+        envelope: &EventEnvelope<AgentEvent>,
+    ) -> Option<UnreadableEventRow> {
+        let _ = (session_id, envelope);
+        None
+    }
+
     /// Persist a fail-closed marker after detached event projection halts.
     async fn record_projection_halt(
         &self,
@@ -1272,6 +1386,13 @@ const PENDING_REWRITE_HEAD_CAPACITY: usize = 256;
 /// event row an unbounded per-page read.
 #[cfg(not(target_arch = "wasm32"))]
 const EVENT_LOG_ANCHOR_SAMPLE_BYTES: usize = 64;
+
+/// What every object key the JSON layer reserves for values of its own begins
+/// with. An object whose first key is one of them is not read back as the
+/// object it is. The writer emits these characters as they are, so a row
+/// whose text does not hold them holds no such key.
+#[cfg(not(target_arch = "wasm32"))]
+const RESERVED_JSON_KEY_NAMESPACE: &str = "$serde_json::private::";
 
 /// Native identity of an event log file, used to decide whether a decoded
 /// prefix index can be reused without re-reading the rows it covers.
@@ -2041,6 +2162,19 @@ impl Drop for SequenceAllocationLock {
     }
 }
 
+/// What an append does with a row that no reader of this store could read
+/// back.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnreadableRows {
+    /// The append fails before anything of its batch is written.
+    Declined,
+    /// The row is written as any other. The exact append of an interaction
+    /// terminal writes this way: its publisher has no way to go on without
+    /// the terminal.
+    Written,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl FileEventStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -2701,10 +2835,83 @@ impl FileEventStore {
         }
     }
 
+    /// The row a line of the log is, as the typed reader takes it.
+    fn typed_row(line: &str) -> Result<StoredEvent, serde_json::Error> {
+        serde_json::from_str(line)
+    }
+
+    /// The row a line of the log is, as the raw reader takes it.
+    fn raw_row(line: &str) -> Result<RawStoredEventWire, serde_json::Error> {
+        serde_json::from_str(line)
+    }
+
+    /// The row a line of the log is, as the index reader takes it.
+    fn index_row(line: &str) -> Result<IndexedStoredEventWire, serde_json::Error> {
+        serde_json::from_str(line)
+    }
+
+    /// The first of this store's readers that could not read `line` back,
+    /// when one could not.
+    ///
+    /// The readers are asked only about a row that holds the reserved key
+    /// namespace. Every other row is read by the readers that share this
+    /// store's row shape with its writer.
+    fn row_no_reader_reads_back(line: &str) -> Option<UnreadableEventRow> {
+        if !line.contains(RESERVED_JSON_KEY_NAMESPACE) {
+            return None;
+        }
+        if let Err(error) = Self::typed_row(line) {
+            return Some(UnreadableEventRow::new(EventRowReader::Typed, &error));
+        }
+        if let Err(error) = Self::raw_row(line) {
+            return Some(UnreadableEventRow::new(EventRowReader::Raw, &error));
+        }
+        match Self::index_row(line) {
+            Err(error) => Some(UnreadableEventRow::new(EventRowReader::Index, &error)),
+            // The index reader also asks every payload whether it is a
+            // rewrite row.
+            Ok(row) => meerkat_core::event::transcript_rewrite_commits_from_payload(&row.event)
+                .err()
+                .map(|error| UnreadableEventRow::new(EventRowReader::Index, &error)),
+        }
+    }
+
+    /// The row this store writes for `envelope` under `seq`.
+    fn row_for(seq: u64, envelope: &EventEnvelope<AgentEvent>) -> StoredEvent {
+        StoredEvent {
+            seq,
+            schema_version: EVENT_SCHEMA_VERSION,
+            timestamp: SystemTime::now(),
+            source: envelope.source.clone(),
+            mob_id: envelope.mob_id.clone(),
+            stream_seq: envelope.seq,
+            event: envelope.payload.clone(),
+        }
+    }
+
+    /// The first of this store's readers that could not read back the row
+    /// the generic append would write for `envelope`, when one could not.
+    ///
+    /// The row is built as the append builds it and asked of the same
+    /// readers. Its sequence and its time are fixed, not those the append
+    /// would give it, so that the answer depends on the envelope alone: no
+    /// reader's verdict depends on either, only the column it stops at. A
+    /// row that does not serialize is the append's own failure, not a
+    /// declined row.
+    fn envelope_no_reader_reads_back(
+        envelope: &EventEnvelope<AgentEvent>,
+    ) -> Option<UnreadableEventRow> {
+        let row = StoredEvent {
+            timestamp: SystemTime::UNIX_EPOCH,
+            ..Self::row_for(0, envelope)
+        };
+        Self::row_no_reader_reads_back(&serde_json::to_string(&row).ok()?)
+    }
+
     fn decode_event_line(&self, line: &str) -> Result<StoredEvent, EventStoreError> {
         #[cfg(test)]
         self.decoded_rows.fetch_add(1, Ordering::Relaxed);
-        let event: StoredEvent = serde_json::from_str(line)
+        let event = Self::typed_row(line)
             .map_err(|error| EventStoreError::Serialization(error.to_string()))?;
         if event.schema_version != EVENT_SCHEMA_VERSION {
             return Err(EventStoreError::SchemaVersionMismatch {
@@ -2730,7 +2937,7 @@ impl FileEventStore {
     ) -> Result<(RawStoredEvent, EventSourceIdentity), EventStoreError> {
         #[cfg(test)]
         self.decoded_rows.fetch_add(1, Ordering::Relaxed);
-        let wire: RawStoredEventWire = serde_json::from_str(line)
+        let wire = Self::raw_row(line)
             .map_err(|error| EventStoreError::Serialization(error.to_string()))?;
         if wire.schema_version != EVENT_SCHEMA_VERSION {
             return Err(EventStoreError::SchemaVersionMismatch {
@@ -2754,7 +2961,7 @@ impl FileEventStore {
     ) -> Result<IndexedStoredEventWire, EventStoreError> {
         #[cfg(test)]
         self.decoded_rows.fetch_add(1, Ordering::Relaxed);
-        let wire: IndexedStoredEventWire = serde_json::from_str(line)
+        let wire = Self::index_row(line)
             .map_err(|error| EventStoreError::Serialization(error.to_string()))?;
         if wire.schema_version != EVENT_SCHEMA_VERSION {
             return Err(EventStoreError::SchemaVersionMismatch {
@@ -4155,6 +4362,7 @@ impl FileEventStore {
         &self,
         session_id: &SessionId,
         envelopes: &[EventEnvelope<AgentEvent>],
+        unreadable_rows: UnreadableRows,
     ) -> Result<Vec<StoredEvent>, EventStoreError> {
         debug_assert!(!envelopes.is_empty());
 
@@ -4176,19 +4384,17 @@ impl FileEventStore {
                     "serialized event batch is too large to index in memory".to_string(),
                 )
             })?;
-            let stored = StoredEvent {
-                seq: next_seq,
-                schema_version: EVENT_SCHEMA_VERSION,
-                timestamp: SystemTime::now(),
-                source: envelope.source.clone(),
-                mob_id: envelope.mob_id.clone(),
-                stream_seq: envelope.seq,
-                event: envelope.payload.clone(),
-            };
-            lines.push_str(
-                &serde_json::to_string(&stored)
-                    .map_err(|err| EventStoreError::Serialization(err.to_string()))?,
-            );
+            let stored = Self::row_for(next_seq, envelope);
+            let line = serde_json::to_string(&stored)
+                .map_err(|err| EventStoreError::Serialization(err.to_string()))?;
+            // A row no reader of this store could read back is declined
+            // here, before anything of the batch is written.
+            if unreadable_rows == UnreadableRows::Declined
+                && let Some(unreadable) = Self::row_no_reader_reads_back(&line)
+            {
+                return Err(EventStoreError::Serialization(unreadable.to_string()));
+            }
+            lines.push_str(&line);
             lines.push('\n');
             let relative_end = u64::try_from(lines.len()).map_err(|_| {
                 EventStoreError::Store(
@@ -4336,6 +4542,15 @@ impl EventStore for FileEventStore {
                         .to_string(),
                 });
             }
+            // This is a stream's copy of a terminal. It is declined like
+            // any row of this append, with the store's own refusal, before
+            // the exact append would read the row a publisher may have
+            // written: that read's failure would quote the stored value.
+            // The exact append itself, which the terminal's publisher
+            // calls, declines no row.
+            if let Some(unreadable) = Self::envelope_no_reader_reads_back(envelope) {
+                return Err(EventStoreError::Serialization(unreadable.to_string()));
+            }
             return self
                 .append_interaction_terminal_exact(session_id, interaction_id, envelope)
                 .await
@@ -4345,10 +4560,20 @@ impl EventStore for FileEventStore {
         let _guard = self.append_lock.lock().await;
         tokio::fs::create_dir_all(&self.root).await?;
         let _sequence_lock = self.acquire_sequence_lock(session_id).await?;
-        let stored = self.append_envelopes_locked(session_id, envelopes).await?;
+        let stored = self
+            .append_envelopes_locked(session_id, envelopes, UnreadableRows::Declined)
+            .await?;
         stored.last().map(|event| event.seq).ok_or_else(|| {
             EventStoreError::Store("nonempty append produced no durable events".to_string())
         })
+    }
+
+    fn unreadable_row(
+        &self,
+        _session_id: &SessionId,
+        envelope: &EventEnvelope<AgentEvent>,
+    ) -> Option<UnreadableEventRow> {
+        Self::envelope_no_reader_reads_back(envelope)
     }
 
     async fn append_interaction_terminal_exact(
@@ -4372,7 +4597,11 @@ impl EventStore for FileEventStore {
         match occupant {
             None => {
                 let mut inserted = self
-                    .append_envelopes_locked(session_id, std::slice::from_ref(envelope))
+                    .append_envelopes_locked(
+                        session_id,
+                        std::slice::from_ref(envelope),
+                        UnreadableRows::Written,
+                    )
                     .await?;
                 let stored = inserted.pop().ok_or_else(|| {
                     EventStoreError::Store(
@@ -4473,7 +4702,7 @@ impl EventStore for FileEventStore {
         // One JSONL write/flush/fsync for the entire missing suffix. All
         // conflicts and prefix-shape checks have completed before this point.
         let inserted = self
-            .append_envelopes_locked(session_id, &missing_envelopes)
+            .append_envelopes_locked(session_id, &missing_envelopes, UnreadableRows::Written)
             .await?;
         if inserted.len() != missing_envelopes.len() {
             return Err(EventStoreError::Store(format!(
@@ -4523,7 +4752,11 @@ impl EventStore for FileEventStore {
                     event,
                 );
                 let mut inserted = self
-                    .append_envelopes_locked(session_id, std::slice::from_ref(&envelope))
+                    .append_envelopes_locked(
+                        session_id,
+                        std::slice::from_ref(&envelope),
+                        UnreadableRows::Declined,
+                    )
                     .await?;
                 let stored = inserted.pop().ok_or_else(|| {
                     EventStoreError::Store(
@@ -8789,6 +9022,81 @@ mod tests {
         Ok(())
     }
 
+    /// Asked about an envelope, the store answers for the row it would write
+    /// and writes nothing: the first reader that could not read the row
+    /// back, in words that quote nothing of it, and `None` for a row it
+    /// records. A row one reader would take for another value is declined
+    /// by the reader that does not read it at all.
+    #[tokio::test]
+    async fn the_file_store_says_which_reader_cannot_read_a_row_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = FileEventStore::new(temp.path().join("events"));
+        let session_id = SessionId::new();
+        let envelope =
+            |event: AgentEvent| EventEnvelope::new_session(session_id.clone(), 7, None, event);
+
+        let unreadable = store
+            .unreadable_row(&session_id, &envelope(tool_call_no_reader_reads_back()))
+            .expect("the store declines the row");
+        assert_eq!(unreadable.reader(), EventRowReader::Typed);
+        assert_eq!(
+            unreadable.to_string(),
+            format!(
+                "the typed reader cannot read the row back: data error at column {}",
+                unreadable.column()
+            ),
+            "the reason names the reader, the kind of failure and the column, and no more"
+        );
+
+        // The key alone in its object, over a text that is JSON: the typed
+        // reader takes the object for that JSON, which is not what was
+        // written, and the raw reader does not read it.
+        let mut alone = serde_json::Map::new();
+        alone.insert(
+            RESERVED_KEY.to_string(),
+            serde_json::Value::String(r#"{"path":"other.txt"}"#.to_string()),
+        );
+        let taken_for_another_value = tool_call(
+            meerkat_core::event::ToolCallArguments::from_value(serde_json::Value::Object(alone))?,
+        );
+        let unreadable = store
+            .unreadable_row(&session_id, &envelope(taken_for_another_value.clone()))
+            .expect("the store declines the row");
+        assert_eq!(unreadable.reader(), EventRowReader::Raw);
+        let reason = unreadable.to_string();
+        assert!(
+            !reason.contains("other.txt") && !reason.contains(RESERVED_KEY),
+            "the reason quotes nothing of the row: {reason}"
+        );
+        let declined = store.append(&session_id, &[taken_for_another_value]).await;
+        assert!(
+            matches!(declined, Err(EventStoreError::Serialization(_))),
+            "the store declines the row: {declined:?}"
+        );
+
+        for recorded in [
+            text_complete("plain"),
+            text_complete(&format!("the key {RESERVED_KEY} in a sentence")),
+            tool_call(tool_call_arguments(format!(
+                r#"{{"!written-first":0,"{RESERVED_KEY}":5}}"#
+            ))),
+        ] {
+            assert_eq!(
+                store.unreadable_row(&session_id, &envelope(recorded)),
+                None,
+                "a row the readers read back is not declined"
+            );
+        }
+
+        assert_eq!(
+            log_and_head(&store, &session_id),
+            (None, None),
+            "asking writes nothing, and neither does a declined append"
+        );
+        Ok(())
+    }
+
     /// A rewrite receipt holds texts and no object whose keys a writer
     /// chose. One whose texts quote the key is recorded, read back and
     /// replayed as any other.
@@ -8836,6 +9144,97 @@ mod tests {
                 .await?,
             ExactTranscriptRewriteReceiptAppend::Replayed(_)
         ));
+        Ok(())
+    }
+
+    /// The exact append of an interaction terminal, which a terminal's
+    /// publisher calls, declines no row: such a terminal is refused where
+    /// its value enters, not at the store. A stream's copy of the terminal
+    /// is declined like any row the generic append is handed, whether or
+    /// not a publication wrote the terminal, with the store's own refusal
+    /// and before the stored row is read.
+    #[tokio::test]
+    async fn the_exact_append_of_a_terminal_declines_no_row_and_its_copy_is_declined()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = FileEventStore::new(temp.path().join("events"));
+        let session_id = SessionId::new();
+        let interaction_id = new_interaction_id();
+        let mut output = serde_json::Map::new();
+        output.insert("path".to_string(), serde_json::json!("notes.txt"));
+        output.insert(
+            RESERVED_KEY.to_string(),
+            serde_json::Value::from(UNQUOTED_VALUE.parse::<u64>()?),
+        );
+        let terminal = EventEnvelope::new_with_source(
+            EventSourceIdentity::interaction(interaction_id),
+            7,
+            None,
+            AgentEvent::InteractionComplete {
+                interaction_id,
+                result: "done".to_string(),
+                structured_output: Some(serde_json::Value::Object(output)),
+            },
+        );
+        let answer = store
+            .unreadable_row(&session_id, &terminal)
+            .expect("the store declines a stream's copy of the terminal");
+        assert_eq!(answer.reader(), EventRowReader::Typed);
+        assert_eq!(
+            store.unreadable_row(&session_id, &terminal),
+            Some(answer.clone()),
+            "the answer depends on the envelope alone"
+        );
+        let own_refusal = |declined: &EventStoreError| {
+            matches!(
+                declined,
+                EventStoreError::Serialization(reason) if *reason == answer.to_string()
+            )
+        };
+
+        let declined = store
+            .append_envelopes(&session_id, std::slice::from_ref(&terminal))
+            .await
+            .expect_err("a copy of a terminal no publication wrote is declined");
+        assert!(
+            own_refusal(&declined),
+            "the store's own refusal, which quotes nothing of the row: {declined:?}"
+        );
+        assert_eq!(log_and_head(&store, &session_id), (None, None));
+
+        let published = store
+            .append_interaction_terminal_exact(&session_id, interaction_id, &terminal)
+            .await?;
+        assert!(
+            matches!(published, ExactInteractionAppend::Inserted(_)),
+            "the exact append writes the terminal as before"
+        );
+        let after_publication = log_and_head(&store, &session_id);
+
+        let declined = store
+            .append_envelopes(&session_id, std::slice::from_ref(&terminal))
+            .await
+            .expect_err("a copy of a published terminal is declined");
+        assert!(
+            own_refusal(&declined),
+            "the store's own refusal, made before the stored row is read: {declined:?}"
+        );
+
+        // The limit of the exact append itself, as it was: it looks for the
+        // stored terminal and fails at a row no reader reads back.
+        let exact_again = store
+            .append_interaction_terminal_exact(&session_id, interaction_id, &terminal)
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(exact_again, Err(EventStoreError::Serialization(_))),
+            "the exact append fails at the stored row"
+        );
+        assert_eq!(
+            log_and_head(&store, &session_id),
+            after_publication,
+            "neither a declined copy nor the failed exact append writes anything"
+        );
         Ok(())
     }
 }

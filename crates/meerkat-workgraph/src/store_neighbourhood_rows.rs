@@ -1,29 +1,51 @@
 //! What a write of one item reads of the other items of its realm.
 //!
 //! A write judges the item it writes by the items an edge joins to it: its
-//! blockers and its children, the parents it is a child of where it closes,
-//! and for a new edge the items that can be reached from the edge's ends.
-//! An item that no edge joins to the write is nothing to it.
+//! blockers and its children, and, where it closes the item, the parents it
+//! is a child of with their own blockers and children. Of the rest of its
+//! namespace it asks one thing, and only where it makes its own item
+//! terminal: whether any other item is not. An item that no edge joins to
+//! the write is nothing more to it.
 //!
 //! The rows hold the SQLite store to that. An item the write is not joined
 //! to is not decoded by it: it does not add to what the write costs, and a
-//! record of it that this build cannot decode does not fail the write.
+//! record of it that this build cannot decode does not fail the write. An
+//! edge the write does not touch is not decoded either. What the write is
+//! joined to still decides it: a joined item or edge that cannot be decoded
+//! fails the write as it did, a joined item in an earlier record form is
+//! read as it was, and the facts a write records are the facts the Memory
+//! store records for the same writes, which reads everything it holds.
+//!
+//! A new edge is not among the writes of these rows: it is judged by what
+//! can be reached from its ends, and its write still reads its namespace.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 
 use crate::store::item_read_probe;
 use crate::{
-    CreateWorkItemRequest, SqliteWorkGraphStore, WorkGraphService, WorkItem, WorkNamespace,
+    CreateWorkItemRequest, FailedChildJoinPolicy, MemoryWorkGraphStore, ObserveReadinessRequest,
+    SqliteWorkGraphStore, WorkAdmissionKey, WorkGraphError, WorkGraphEventFilter,
+    WorkGraphEventKind, WorkGraphFact, WorkGraphService, WorkItem, WorkItemId, WorkNamespace,
 };
 
 fn service_over(path: &Path) -> WorkGraphService {
     let store = Arc::new(SqliteWorkGraphStore::open(path).expect("the store opens"));
     WorkGraphService::with_scope(store, "realm", WorkNamespace::default())
+}
+
+fn service_in_memory() -> WorkGraphService {
+    WorkGraphService::with_scope(
+        Arc::new(MemoryWorkGraphStore::new()),
+        "realm",
+        WorkNamespace::default(),
+    )
 }
 
 fn titled(title: &str) -> CreateWorkItemRequest {
@@ -37,20 +59,86 @@ async fn created(service: &WorkGraphService, title: &str) -> WorkItem {
     service.create(titled(title)).await.expect("the create")
 }
 
+/// The item as the store holds it now.
+async fn stored(service: &WorkGraphService, item: &WorkItem) -> WorkItem {
+    service
+        .get(None, None, item.id.clone())
+        .await
+        .expect("the item")
+}
+
+/// Close `item`, read at its stored revision, with `status`.
+async fn closed_as(
+    service: &WorkGraphService,
+    item: &WorkItem,
+    status: &str,
+) -> Result<WorkItem, WorkGraphError> {
+    let item = stored(service, item).await;
+    service
+        .close(
+            serde_json::from_value(json!({
+                "id": item.id,
+                "expected_revision": item.revision,
+                "status": status,
+            }))
+            .expect("a close request"),
+        )
+        .await
+}
+
+/// Claim `item`, read at its stored revision, for a worker.
+async fn claimed(service: &WorkGraphService, item: &WorkItem) -> Result<WorkItem, WorkGraphError> {
+    let item = stored(service, item).await;
+    service
+        .claim(
+            serde_json::from_value(json!({
+                "id": item.id,
+                "expected_revision": item.revision,
+                "owner": { "key": { "kind": "label", "id": "a-worker" } },
+            }))
+            .expect("a claim request"),
+        )
+        .await
+}
+
+/// Retitle `item`, read at its stored revision.
+async fn retitled(service: &WorkGraphService, item: &WorkItem) -> Result<WorkItem, WorkGraphError> {
+    let item = stored(service, item).await;
+    service
+        .update(
+            serde_json::from_value(json!({
+                "id": item.id,
+                "expected_revision": item.revision,
+                "title": format!("{}, again", item.title),
+            }))
+            .expect("an update request"),
+        )
+        .await
+}
+
+/// Join `from` to `to` by an edge of `kind` ("parent": `from` is a child of
+/// `to`; "blocks": `from` blocks `to`).
+async fn linked(service: &WorkGraphService, kind: &str, from: &WorkItem, to: &WorkItem) {
+    service
+        .link(
+            serde_json::from_value(json!({
+                "kind": kind,
+                "from_id": from.id,
+                "to_id": to.id,
+            }))
+            .expect("a link request"),
+        )
+        .await
+        .expect("the link");
+}
+
 /// `count` items that are finished and joined to nothing.
 async fn finished_and_unlinked(service: &WorkGraphService, count: usize) -> Vec<WorkItem> {
     let mut finished = Vec::new();
     for index in 0..count {
         let item = created(service, &format!("finished {index}")).await;
         finished.push(
-            service
-                .close(
-                    serde_json::from_value(json!({
-                        "id": item.id,
-                        "expected_revision": item.revision,
-                    }))
-                    .expect("a close request"),
-                )
+            closed_as(service, &item, "completed")
                 .await
                 .expect("the close"),
         );
@@ -67,39 +155,46 @@ struct Write {
     item_rows_decoded: usize,
 }
 
-/// The items of the writes of [`one_write_of_each_kind`]: none of them is
-/// joined by an edge to another item of the realm.
+/// The items of the writes of [`one_write_of_each_kind`]. None of them is
+/// joined by an edge to an item outside this set: the child and its parent
+/// are joined to each other.
 struct OwnItems {
     updated: WorkItem,
     claimed: WorkItem,
-    blocker: WorkItem,
-    blocked: WorkItem,
+    /// Not ready before `gate`.
+    gated: WorkItem,
+    gate: DateTime<Utc>,
     closing: WorkItem,
+    /// A child whose failure fails its parent.
+    failing_child: WorkItem,
 }
 
 async fn own_items(service: &WorkGraphService) -> OwnItems {
+    let gate = Utc::now() + Duration::hours(1);
+    let mut gated = titled("not ready yet");
+    gated.not_before = Some(gate);
+    let mut parent = titled("a parent that fails with a child");
+    parent.failed_child_join_policy = FailedChildJoinPolicy::Propagate;
+    let parent = service.create(parent).await.expect("the parent");
+    let failing_child = created(service, "a child that fails").await;
+    linked(service, "parent", &failing_child, &parent).await;
     OwnItems {
         updated: created(service, "to be updated").await,
         claimed: created(service, "to be claimed").await,
-        blocker: created(service, "a blocker").await,
-        blocked: created(service, "blocked by it").await,
+        gated: service.create(gated).await.expect("the gated item"),
+        gate,
         closing: created(service, "to be closed").await,
+        failing_child,
     }
 }
 
-/// One write of each kind over `items` (the link joins two of them to each
-/// other), each read with the item rows the store decoded for it.
+/// One item write of each kind over `items`, each read with the item rows
+/// the store decoded for it: a create, a create under a key, the creation
+/// of a goal, an update, a claim, an observation of readiness, a close, and
+/// the close of a child whose failure closes its parent.
 async fn one_write_of_each_kind(service: &WorkGraphService, items: &OwnItems) -> Vec<Write> {
-    let OwnItems {
-        updated,
-        claimed,
-        blocker,
-        blocked,
-        closing,
-    } = items;
-
     let mut writes = Vec::new();
-    let mut record = |kind: &'static str, answered: Result<(), crate::WorkGraphError>| {
+    let mut record = |kind: &'static str, answered: Result<(), WorkGraphError>| {
         writes.push(Write {
             kind,
             answered: answered.map_err(|error| error.to_string()),
@@ -113,47 +208,54 @@ async fn one_write_of_each_kind(service: &WorkGraphService, items: &OwnItems) ->
         service.create(titled("created")).await.map(|_| ()),
     );
     record(
+        "create under a key",
+        service
+            .create_idempotent(
+                WorkAdmissionKey::new("a-key").expect("a key"),
+                titled("created under a key"),
+            )
+            .await
+            .map(|_| ()),
+    );
+    record(
+        "goal",
+        service
+            .create_goal(
+                serde_json::from_value(json!({
+                    "title": "a goal",
+                    "target": {
+                        "kind": "session",
+                        "session_id": "019e63c2-0000-7000-8000-0000000000d1",
+                    },
+                    "mode": "pursue",
+                }))
+                .expect("a goal request"),
+            )
+            .await
+            .map(|_| ()),
+    );
+    record(
         "update",
-        service
-            .update(
-                serde_json::from_value(json!({
-                    "id": updated.id,
-                    "expected_revision": updated.revision,
-                    "title": "updated",
-                }))
-                .expect("an update request"),
-            )
-            .await
-            .map(|_| ()),
+        retitled(service, &items.updated).await.map(|_| ()),
     );
+    record("claim", claimed(service, &items.claimed).await.map(|_| ()));
+    let gated = stored(service, &items.gated).await;
+    let _ = item_read_probe::take();
     record(
-        "claim",
+        "readiness observation",
         service
-            .claim(
-                serde_json::from_value(json!({
-                    "id": claimed.id,
-                    "expected_revision": claimed.revision,
-                    "owner": { "key": { "kind": "label", "id": "a-worker" } },
-                }))
-                .expect("a claim request"),
-            )
+            .observe_readiness(ObserveReadinessRequest {
+                id: gated.id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: gated.revision,
+                observed_at: items.gate,
+            })
             .await
             .map(|_| ()),
     );
-    record(
-        "link",
-        service
-            .link(
-                serde_json::from_value(json!({
-                    "kind": "blocks",
-                    "from_id": blocker.id,
-                    "to_id": blocked.id,
-                }))
-                .expect("a link request"),
-            )
-            .await
-            .map(|_| ()),
-    );
+    let closing = stored(service, &items.closing).await;
+    let _ = item_read_probe::take();
     record(
         "close",
         service
@@ -161,6 +263,23 @@ async fn one_write_of_each_kind(service: &WorkGraphService, items: &OwnItems) ->
                 serde_json::from_value(json!({
                     "id": closing.id,
                     "expected_revision": closing.revision,
+                    "status": "cancelled",
+                }))
+                .expect("a close request"),
+            )
+            .await
+            .map(|_| ()),
+    );
+    let failing = stored(service, &items.failing_child).await;
+    let _ = item_read_probe::take();
+    record(
+        "close of a child that fails its parent",
+        service
+            .close(
+                serde_json::from_value(json!({
+                    "id": failing.id,
+                    "expected_revision": failing.revision,
+                    "status": "failed",
                 }))
                 .expect("a close request"),
             )
@@ -198,28 +317,75 @@ async fn a_write_decodes_no_item_it_is_not_joined_to() {
     );
 }
 
-/// Rewrite the stored record of `item` so that this build cannot decode it:
-/// the record of an item with a priority only a later release knows. Its
-/// stored status is left as it is.
-fn make_undecodable(path: &Path, item: &WorkItem) {
+/// The stored text of one row of `table`, found by `key` in `column`,
+/// rewritten by `rewrite`.
+fn rewrite_stored(
+    path: &Path,
+    (table, json_column, key_column, key): (&str, &str, &str, &str),
+    rewrite: impl FnOnce(&mut serde_json::Value),
+) {
     let connection = rusqlite::Connection::open(path).expect("the row's own connection");
     let stored: String = connection
         .query_row(
-            "SELECT item_json FROM workgraph_items WHERE item_id = ?1",
-            [item.id.as_str()],
+            &format!("SELECT {json_column} FROM {table} WHERE {key_column} = ?1"),
+            [key],
             |row| row.get(0),
         )
         .expect("the stored record");
     let mut record: serde_json::Value = serde_json::from_str(&stored).expect("a JSON record");
-    record["priority"] = json!("a_priority_of_a_later_release");
+    rewrite(&mut record);
     assert_eq!(
         connection
             .execute(
-                "UPDATE workgraph_items SET item_json = ?1 WHERE item_id = ?2",
-                rusqlite::params![record.to_string(), item.id.as_str()],
+                &format!("UPDATE {table} SET {json_column} = ?1 WHERE {key_column} = ?2"),
+                rusqlite::params![record.to_string(), key],
             )
             .expect("the rewrite"),
         1
+    );
+}
+
+/// Rewrite the stored record of `item` so that this build cannot decode it:
+/// the record of an item with a priority only a later release knows. Its
+/// stored status is left as it is.
+pub(crate) fn make_undecodable(path: &Path, item: &WorkItem) {
+    rewrite_stored(
+        path,
+        ("workgraph_items", "item_json", "item_id", item.id.as_str()),
+        |record| record["priority"] = json!("a_priority_of_a_later_release"),
+    );
+}
+
+/// Rewrite the stored record of the edge that starts from `from` so that
+/// this build cannot decode it: an edge of a kind only a later release
+/// knows. The row's own columns are left as they are.
+fn make_edge_undecodable(path: &Path, from: &WorkItem) {
+    rewrite_stored(
+        path,
+        ("workgraph_edges", "edge_json", "from_id", from.id.as_str()),
+        |record| record["kind"] = json!("a_kind_of_a_later_release"),
+    );
+}
+
+/// Rewrite the stored record of `item` into a form an earlier release
+/// wrote: without the policies that have a default.
+fn make_earlier_form(path: &Path, item: &WorkItem) {
+    rewrite_stored(
+        path,
+        ("workgraph_items", "item_json", "item_id", item.id.as_str()),
+        |record| {
+            let members = record.as_object_mut().expect("an item record");
+            for later in [
+                "completion_policy",
+                "failed_child_join_policy",
+                "cancelled_child_join_policy",
+            ] {
+                assert!(
+                    members.remove(later).is_some(),
+                    "the record this build writes holds `{later}`"
+                );
+            }
+        },
     );
 }
 
@@ -232,8 +398,8 @@ async fn an_item_that_cannot_be_decoded_fails_no_write_it_is_not_joined_to() {
     let path = dir.path().join("workgraph.sqlite3");
     let service = service_over(&path);
     let finished = finished_and_unlinked(&service, 1).await;
-    // The items of the writes are made first: one of them stays open, so
-    // the close below does not end the work of the namespace.
+    // The items of the writes are made first: some of them stay open, so
+    // no close below ends the work of the namespace.
     let items = own_items(&service).await;
     make_undecodable(&path, &finished[0]);
 
@@ -247,4 +413,313 @@ async fn an_item_that_cannot_be_decoded_fails_no_write_it_is_not_joined_to() {
     for write in one_write_of_each_kind(&service, &items).await {
         assert_eq!(write.answered, Ok(()), "{write:?}");
     }
+}
+
+/// An edge that this build cannot decode, between two finished items, fails
+/// no write of an item it does not touch.
+#[tokio::test]
+async fn an_edge_that_cannot_be_decoded_fails_no_write_it_does_not_touch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let service = service_over(&path);
+    let before = created(&service, "done first").await;
+    let after = created(&service, "done second").await;
+    linked(&service, "blocks", &before, &after).await;
+    for item in [&before, &after] {
+        closed_as(&service, item, "completed")
+            .await
+            .expect("the close");
+    }
+    let items = own_items(&service).await;
+    make_edge_undecodable(&path, &before);
+
+    for write in one_write_of_each_kind(&service, &items).await {
+        assert_eq!(write.answered, Ok(()), "{write:?}");
+    }
+}
+
+/// What a write is joined to still decides it. A blocker, a child, and a
+/// child of a parent the write's item is a child of, each fail the write
+/// where their record cannot be decoded; and so does an edge that ends at
+/// the written item.
+#[tokio::test]
+async fn what_cannot_be_decoded_fails_the_write_it_is_joined_to() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let service = service_over(&path);
+
+    // A blocker of the written item.
+    let blocker = created(&service, "a blocker").await;
+    let blocked = created(&service, "blocked by it").await;
+    linked(&service, "blocks", &blocker, &blocked).await;
+    // A child of the written item.
+    let parent = created(&service, "a parent").await;
+    let child = created(&service, "its child").await;
+    linked(&service, "parent", &child, &parent).await;
+    // Two children of one parent: the close of one reads the other.
+    let shared = created(&service, "a parent of two").await;
+    let first = created(&service, "its first child").await;
+    let second = created(&service, "its second child").await;
+    linked(&service, "parent", &first, &shared).await;
+    linked(&service, "parent", &second, &shared).await;
+    // An edge that ends at the written item.
+    let source = created(&service, "the start of an edge").await;
+    let target = created(&service, "the end of an edge").await;
+    linked(&service, "blocks", &source, &target).await;
+
+    make_undecodable(&path, &blocker);
+    make_undecodable(&path, &child);
+    make_undecodable(&path, &first);
+    make_edge_undecodable(&path, &source);
+
+    for (what, answered) in [
+        (
+            "an update of an item whose blocker does not decode",
+            retitled(&service, &blocked).await,
+        ),
+        (
+            "a claim of an item whose blocker does not decode",
+            claimed(&service, &blocked).await,
+        ),
+        (
+            "an update of an item whose child does not decode",
+            retitled(&service, &parent).await,
+        ),
+        (
+            "the close of a child whose parent has a child that does not decode",
+            closed_as(&service, &second, "completed").await,
+        ),
+        (
+            "an update of an item an edge that does not decode ends at",
+            retitled(&service, &target).await,
+        ),
+    ] {
+        assert!(
+            matches!(answered, Err(WorkGraphError::Store(_))),
+            "{what}: {answered:?}"
+        );
+    }
+}
+
+/// A joined item whose record is in the form an earlier release wrote is
+/// read as it was: a blocker in that form that is still open refuses the
+/// claim of what it blocks, and one that is finished admits it. The one
+/// question about the rest of the namespace reads such records too: a close
+/// that ends the work of a namespace whose other items are in that form
+/// says that the namespace is done.
+#[tokio::test]
+async fn a_joined_item_in_an_earlier_record_form_is_read_as_it_was() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let service = service_over(&path);
+    let blocker = created(&service, "a blocker").await;
+    let blocked = created(&service, "blocked by it").await;
+    linked(&service, "blocks", &blocker, &blocked).await;
+
+    make_earlier_form(&path, &blocker);
+    assert!(
+        claimed(&service, &blocked).await.is_err(),
+        "an open blocker in the earlier form still blocks"
+    );
+
+    closed_as(&service, &blocker, "completed")
+        .await
+        .expect("the blocker is finished");
+    make_earlier_form(&path, &blocker);
+    claimed(&service, &blocked)
+        .await
+        .expect("a finished blocker in the earlier form admits the claim");
+
+    closed_as(&service, &blocked, "completed")
+        .await
+        .expect("the last open item is closed");
+    let events = service
+        .events(WorkGraphEventFilter::default())
+        .await
+        .expect("the events");
+    let last = events.last().expect("the last event");
+    assert_eq!(last.kind, WorkGraphEventKind::Closed);
+    assert!(
+        last.facts
+            .iter()
+            .any(|fact| matches!(fact, WorkGraphFact::NamespaceTerminal { .. })),
+        "the close that ends the work of the namespace says so: {:?}",
+        last.facts
+    );
+}
+
+/// The items of [`the_facts_of_a_script_of_writes`], by title.
+struct Scripted {
+    service: WorkGraphService,
+    titles: BTreeMap<WorkItemId, String>,
+}
+
+impl Scripted {
+    async fn item(&mut self, title: &str) -> WorkItem {
+        let item = created(&self.service, title).await;
+        self.titles.insert(item.id.clone(), title.to_string());
+        item
+    }
+
+    fn title(&self, id: &WorkItemId) -> &str {
+        self.titles.get(id).map_or("?", String::as_str)
+    }
+}
+
+/// One script of writes over a graph of parents, children and blockers,
+/// beside finished items joined to nothing, and what it left: one line for
+/// each write's answer and one for each event with the facts it carries,
+/// items named by their titles.
+async fn the_facts_of_a_script_of_writes(service: WorkGraphService) -> Vec<String> {
+    let mut script = Scripted {
+        service,
+        titles: BTreeMap::new(),
+    };
+    let mut lines = Vec::new();
+
+    // The goal is made first and closed last, so the namespace has open
+    // work from the first write of the script to its last.
+    let goal = script.item("goal").await;
+    for index in 0..3 {
+        let old = script.item(&format!("old {index}")).await;
+        closed_as(&script.service, &old, "completed")
+            .await
+            .expect("an old item is finished");
+    }
+    let plan = script.item("plan").await;
+    let draft = script.item("draft").await;
+    let review = script.item("review").await;
+    let access = script.item("access").await;
+    let report = script.item("report").await;
+    let data = script.item("data").await;
+    let notes = script.item("notes").await;
+    let service = script.service.clone();
+    linked(&service, "parent", &plan, &goal).await;
+    linked(&service, "parent", &draft, &plan).await;
+    linked(&service, "parent", &review, &plan).await;
+    linked(&service, "blocks", &access, &plan).await;
+    linked(&service, "blocks", &data, &report).await;
+
+    let titles = script.titles.clone();
+    let mut answer = |what: &str, answered: Result<WorkItem, WorkGraphError>| {
+        lines.push(format!(
+            "{what}: {}",
+            match answered {
+                Ok(item) => format!("{:?} at {}", item.status, item.revision),
+                Err(error) => {
+                    // An item's id differs from one store to the next: name
+                    // the item by its title.
+                    let mut said = error.to_string();
+                    for (id, title) in &titles {
+                        said = said.replace(id.as_str(), title);
+                    }
+                    format!("refused ({said})")
+                }
+            }
+        ));
+    };
+    answer("claim notes", claimed(&service, &notes).await);
+    answer("update notes", retitled(&service, &notes).await);
+    answer(
+        "close notes",
+        closed_as(&service, &notes, "completed").await,
+    );
+    answer("claim report, blocked", claimed(&service, &report).await);
+    answer("close data", closed_as(&service, &data, "completed").await);
+    answer("claim report", claimed(&service, &report).await);
+    answer("claim plan, blocked", claimed(&service, &plan).await);
+    answer(
+        "close access",
+        closed_as(&service, &access, "completed").await,
+    );
+    answer(
+        "close draft",
+        closed_as(&service, &draft, "completed").await,
+    );
+    answer(
+        "close review",
+        closed_as(&service, &review, "completed").await,
+    );
+    answer("claim plan", claimed(&service, &plan).await);
+    answer("close plan", closed_as(&service, &plan, "completed").await);
+    answer(
+        "close report",
+        closed_as(&service, &report, "completed").await,
+    );
+    answer("close goal", closed_as(&service, &goal, "completed").await);
+
+    for event in service
+        .events(WorkGraphEventFilter::default())
+        .await
+        .expect("the events")
+    {
+        let facts = event
+            .facts
+            .iter()
+            .map(|fact| match fact {
+                WorkGraphFact::ItemReady {
+                    item_id,
+                    item_revision,
+                } => format!("ready({} at {item_revision})", script.title(item_id)),
+                WorkGraphFact::LeaseExpired { item_id, .. } => {
+                    format!("lease expired({})", script.title(item_id))
+                }
+                WorkGraphFact::NamespaceTerminal { .. } => "namespace done".to_string(),
+            })
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "{:?} {}: [{}]",
+            event.kind,
+            event.item_id.as_ref().map_or("-", |id| script.title(id)),
+            facts.join(", ")
+        ));
+    }
+    lines
+}
+
+/// The facts a write records are the same over a SQLite file as over the
+/// Memory store, which reads everything it holds: the readiness of the
+/// written item, the readiness of a parent when its last child closes (the
+/// parent's other children and its blockers decide it), and that the
+/// namespace is done, said once, by the write that closes its last open
+/// item.
+#[tokio::test]
+async fn the_facts_of_a_write_are_the_same_on_a_file_as_in_memory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let on_a_file =
+        the_facts_of_a_script_of_writes(service_over(&dir.path().join("workgraph.sqlite3"))).await;
+    let in_memory = the_facts_of_a_script_of_writes(service_in_memory()).await;
+    assert_eq!(on_a_file, in_memory, "on a file, and in memory");
+
+    // The script reaches what it is there for.
+    let events = |holds: &str| -> Vec<&String> {
+        on_a_file
+            .iter()
+            .filter(|line| line.contains(holds))
+            .collect()
+    };
+    assert!(
+        events("ready(plan at")
+            .iter()
+            .any(|line| line.starts_with("Closed review:")),
+        "the close of its last child makes the parent ready: {on_a_file:#?}"
+    );
+    assert!(
+        events("ready(goal at")
+            .iter()
+            .any(|line| line.starts_with("Closed plan:")),
+        "and the close of that parent its own parent: {on_a_file:#?}"
+    );
+    let done = events("namespace done");
+    assert_eq!(done.len(), 1, "said once: {on_a_file:#?}");
+    assert!(
+        done[0].starts_with("Closed goal:"),
+        "by the close of the last open item: {on_a_file:#?}"
+    );
+    assert!(
+        on_a_file
+            .iter()
+            .any(|line| line.starts_with("claim report, blocked: refused")),
+        "an open blocker refuses a claim: {on_a_file:#?}"
+    );
 }

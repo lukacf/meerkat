@@ -560,11 +560,16 @@ them.
   label that few items carry, `exclude_own` for a member that wrote most of
   the events itself) read and decoded the whole history for one page, on
   every call, and an item event holds the whole item. One call now examines
-  at most 1,024 events, or 32 MiB of events as the store holds them where
-  that comes first. Where it ends there with its page not full, it answers
-  the events it kept with `truncated: true` and, as `next_after_seq`, the
-  last event it examined; the call with that value as `after_seq` reads on
-  where this one ended. A page of such a call that says `truncated: true`
+  at most 1,024 events, counted as the events the caller is given: an event
+  an audience hides from the caller is passed over and is not counted. On
+  the SQLite store a call also ends at 32 MiB of those events as the store
+  holds them, a soft bound: the call ends with the event that reaches it.
+  The memory store, and a store of your own that keeps the provided bounded
+  read, report no size and are bounded by the 1,024 events alone. Where a
+  call ends at its bound with its page not full, it answers the events it
+  kept with `truncated: true` and, as `next_after_seq`, the last event it
+  examined; the call with that value as `after_seq` reads on where this one
+  ended. A page of such a call that says `truncated: true`
   can therefore hold fewer events than `limit`, or none: read on until
   `truncated` is false, and no event of the feed is missed. A call with
   neither argument is unchanged, and so are the `workgraph/events` method
@@ -601,7 +606,9 @@ them.
     that has an attributed face: `WorkGraphAttributedStore` has a provided
     `read_public_event_records_for_reader`, which answers a
     `WorkGraphEventRecordsRead`; a store that does not override it is read
-    by its limit as before.
+    by its limit as before. The `meerkat` facade re-exports
+    `WorkGraphEventRecordsRead` beside the trait, so a store written
+    against the facade can name it and override the read.
 
 - A mob no longer asks a sleeping member's session on a timer for an
   operator instruction record that session cannot take before the member

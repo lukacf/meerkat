@@ -95,17 +95,20 @@ const DEFAULT_COLLECTION_LIMIT: usize = 100;
 /// least: a filtered page reads on in batches of this size until it is full
 /// or the call has examined its budget.
 const FEED_READ_BATCH: usize = 256;
-/// How many events one call of a filtered feed examines at most: four reads
-/// of [`FEED_READ_BATCH`]. A feed that keeps few of the events it reads
+/// How many events one call of a filtered feed examines at most, counted as
+/// the events the store gives the reader: four reads of
+/// [`FEED_READ_BATCH`]. A feed that keeps few of the events it reads
 /// would otherwise read to the end of the ledger for one page; with the
 /// budget a call costs what a thousand events cost, and its caller reads on
 /// from the cursor the page hands out.
 const FEED_EVENT_BUDGET: usize = 4 * FEED_READ_BATCH;
 /// How many bytes of stored events one call of a filtered feed examines
-/// before it ends: the call ends at the event that reaches them. The event
-/// budget bounds a call over events of ordinary size; an item event holds
-/// the whole item, so a thousand events of large items would still be
-/// hundreds of megabytes read and decoded for one page.
+/// before it ends, where the store reports the size of the events it gives:
+/// the call ends at the event that reaches them, and a store that reports
+/// no size is bounded by the event budget alone. The event budget bounds a
+/// call over events of ordinary size; an item event holds the whole item,
+/// so a thousand events of large items would still be hundreds of megabytes
+/// read and decoded for one page.
 const FEED_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 /// How many bytes of stored events one store read of a filtered feed holds
 /// at a time: a quarter of the call's budget.
@@ -4594,9 +4597,17 @@ impl WorkGraphService {
     /// The service keeps both filters itself: it reads the store's recorded
     /// public events in sequence order and goes on reading until it holds
     /// one event past the page, the store has no more, or the call has
-    /// examined its budget: 1,024 events, or 32 MiB of events as the store
-    /// holds them where that comes first (the call ends at the event that
-    /// reaches them, so it always examines at least one). A page that
+    /// examined its budget. The budget is 1,024 events, counted as the
+    /// events the store gives the reader: an event an audience hides from
+    /// the reader is passed over by the store and is not counted. Where
+    /// the store says how large it holds the events it gives (its
+    /// [`read_public_event_records_for_reader`][bounded-read], which the
+    /// SQLite store overrides), the call also ends at 32 MiB of them. That
+    /// bound is soft: the call ends with the event that reaches it, so it
+    /// can pass it by less than one event and always examines at least
+    /// one. A store that keeps the provided read (the memory store, a
+    /// store of a host's own that does not override it) reports no size,
+    /// and a call on it is bounded by the 1,024 events alone. A page that
     /// says `truncated` is therefore either full, and its `next_after_seq`
     /// is its last event, or it ended at the budget: then it holds the
     /// events the call kept, which may be fewer than the limit or none, and
@@ -4618,6 +4629,8 @@ impl WorkGraphService {
     /// A reader an audience could hide something from reads the feed and
     /// its mark as a reader of every audience does where the store then
     /// says that it never held an audience, and is judged otherwise.
+    ///
+    /// [bounded-read]: crate::WorkGraphAttributedStore::read_public_event_records_for_reader
     pub async fn events_page_in_feed(
         &self,
         filter: WorkGraphEventFilter,

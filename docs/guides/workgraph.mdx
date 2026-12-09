@@ -519,8 +519,14 @@ the kind principal. When the mark names nobody, the caller above is recorded.
 
 Both are kept by WorkGraph itself, so a filtered read is never answered with
 an event outside its filters. One call of a filtered read examines a bounded
-stretch of the feed: 1,024 events, or 32 MiB of events as the store holds
-them where that comes first. A page that says `truncated: true` is therefore
+stretch of the feed: at most 1,024 events, counted as the events the caller
+is given (an event an audience hides from the caller is passed over and is
+not counted). On the SQLite store a call also ends at 32 MiB of those events
+as the store holds them. That bound is soft: the call ends with the event
+that reaches it. The memory store, and a store of your own that does not
+override the bounded read (`read_public_event_records_for_reader` of
+`WorkGraphAttributedStore`), report no size, so a call on them is bounded by
+the 1,024 events alone. A page that says `truncated: true` is therefore
 either full, with its last event as `next_after_seq`, or it ended at that
 bound: then it holds the events the call kept, which may be fewer than
 `limit` or none, and its `next_after_seq` is the last event the call

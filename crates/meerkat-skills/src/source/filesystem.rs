@@ -50,6 +50,41 @@ impl SkillResource {
     }
 }
 
+/// A host's declaration that the skills it names may read one Markdown
+/// document of the plugin they belong to, each under its own key: the
+/// plugin root, one document by its path inside that root, and the skills
+/// that may read it.
+///
+/// This is the shape of the declaration only. Nothing judges it yet, and a
+/// source that takes it serves nothing for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedSkillDocument {
+    plugin_root: PathBuf,
+    document: String,
+    skills: BTreeSet<SkillName>,
+}
+
+impl SharedSkillDocument {
+    /// Declare the document at `document` inside `plugin_root` for `skills`.
+    pub fn new(
+        plugin_root: impl Into<PathBuf>,
+        document: &str,
+        skills: impl IntoIterator<Item = SkillName>,
+    ) -> Result<Self, SkillError> {
+        Ok(Self {
+            plugin_root: plugin_root.into(),
+            document: document.to_string(),
+            skills: skills.into_iter().collect(),
+        })
+    }
+
+    /// The path the document is listed and read under, by every skill the
+    /// declaration names: `shared/` followed by the declared path.
+    pub fn resource_path(&self) -> String {
+        format!("shared/{}", self.document)
+    }
+}
+
 /// A skill's resources read through directory handles.
 ///
 /// The source root is opened, then the skill's directory relative to that
@@ -363,6 +398,16 @@ impl FilesystemSkillSource {
     pub fn with_skill_resources(mut self, skills: impl IntoIterator<Item = SkillName>) -> Self {
         self.resource_skills.extend(skills);
         self
+    }
+
+    /// Take a host's declaration of a shared document of a plugin.
+    ///
+    /// This is the shape of the call only: the declaration is taken and
+    /// nothing is served for it. Every answer of the source is what it is
+    /// without the call.
+    pub fn with_shared_document(self, document: SharedSkillDocument) -> Result<Self, SkillError> {
+        drop(document);
+        Ok(self)
     }
 
     /// Judge each skill a link leads out of this source's directory where

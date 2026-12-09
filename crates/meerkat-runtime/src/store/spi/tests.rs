@@ -4323,6 +4323,9 @@ mod abandoned_acquire;
 /// A commit sends nothing past its token's self-fence deadline (#1550).
 mod settle_deadline;
 
+/// A commit that sent nothing waits for a stopped writer's next re-acquire.
+mod unsent_commit;
+
 /// A grant at or below the token the writer holds breaks the store's token
 /// order.
 mod token_order;

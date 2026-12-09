@@ -259,6 +259,28 @@ export function WorkOrdersPanel({
   read.current = api.read;
   const clock = React.useRef(now ?? Date.now);
   clock.current = now ?? Date.now;
+  const titles = React.useRef(readTitles);
+  titles.current = readTitles;
+  // The orders the caller's own lists hold, as last shown, and whether the
+  // list of every order is held (it was answered, and is shown).
+  const ownIds = React.useRef<ReadonlySet<string>>(new Set());
+  const everyHeld = React.useRef(false);
+  /** The gateway refused the list of every order for access while the
+   * panel held that list: the caller is no operator of the host any more,
+   * whatever the door said when the page was drawn. Nothing the panel held
+   * as one is kept. The list goes with its load (its orders and its cursor
+   * with it); the detail of an order that only that list held is closed
+   * and does not open again by itself; and what the panel read of work
+   * items is forgotten, so that the items of the caller's own orders are
+   * read again as the caller's. A refusal of a list the panel did not hold
+   * (a first read, or a read after one that was refused) has nothing to
+   * drop. */
+  const noOperatorAnyMore = React.useCallback(() => {
+    if (!everyHeld.current) return;
+    everyHeld.current = false;
+    titles.current.clear();
+    setSelected((id) => (id !== null && !ownIds.current.has(id) ? null : id));
+  }, []);
   // One read of each list at a time: an answer to an earlier question is dropped.
   const turn = React.useRef(0);
   const reload = React.useCallback(() => {
@@ -283,10 +305,11 @@ export function WorkOrdersPanel({
         (error) => {
           const refusal = workOrderRefusalOf(error);
           settle(refusal ? { kind: "refused", refusal } : { kind: "unreadable" });
+          if (turn.current === mine && key === "all" && refusal && workOrdersAccessDeniedBy(refusal)) noOperatorAnyMore();
         },
       );
     }
-  }, []);
+  }, [noOperatorAnyMore]);
   // Read at the mount, and again where the door's word of the caller changes: the lists asked are others then.
   React.useEffect(() => { reload(); }, [reload, operator]);
 
@@ -294,27 +317,47 @@ export function WorkOrdersPanel({
     const load = loads[key];
     return load?.kind === "page" ? load.page : undefined;
   };
+  ownIds.current = new Set(lists.flatMap(({ key }) => (key === "all" ? [] : (pageOf(key)?.orders ?? []).map((own) => own.order.id))));
+  everyHeld.current = loads.all?.kind === "page";
   const withMore = lists.filter(({ key }) => pageOf(key)?.nextCursor);
 
-  /** Read the next page of every list that has one, and add it to what is shown. */
+  /** Read the next page of every list that has one, and add it to what is
+   * shown. A next page that the gateway refuses for access is its word
+   * that the caller may not read that list now: the list is then as a
+   * first read that is refused so leaves it, and nothing it showed stays.
+   * Any other failure of a next page says nothing of the list: what is
+   * shown stays, and the page is offered again. */
   const showMore = () => {
     if (!withMore.length || more === "reading" || inFlight > 0) return;
     const mine = turn.current;
     let left = withMore.length;
     let unread = false;
     setMore("reading");
+    const one = () => {
+      left -= 1;
+      if (left === 0) setMore(unread ? "unread" : "idle");
+    };
     for (const { key, asked: question } of withMore) {
       const before = pageOf(key)!;
-      const done = (page: WorkOrderListPage | null) => {
-        if (turn.current !== mine) return;
-        if (page) setLoads((all) => ({ ...all, [key]: { kind: "page", page } }));
-        else unread = true;
-        left -= 1;
-        if (left === 0) setMore(unread ? "unread" : "idle");
-      };
       void read.current(question, before.nextCursor).then(
-        (answer) => done(parseWorkOrderListPage(answer, before)),
-        () => done(null),
+        (answer) => {
+          if (turn.current !== mine) return;
+          const page = parseWorkOrderListPage(answer, before);
+          if (page) setLoads((all) => ({ ...all, [key]: { kind: "page", page } }));
+          else unread = true;
+          one();
+        },
+        (error) => {
+          if (turn.current !== mine) return;
+          const refusal = workOrderRefusalOf(error);
+          if (refusal && workOrdersAccessDeniedBy(refusal)) {
+            setLoads((all) => ({ ...all, [key]: { kind: "refused", refusal } }));
+            if (key === "all") noOperatorAnyMore();
+          } else {
+            unread = true;
+          }
+          one();
+        },
       );
     }
   };

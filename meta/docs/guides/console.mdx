@@ -1591,7 +1591,11 @@ It is the caller that could already read any one order by its id: the list
 order of the team, and reaches no order that read does not. The gateway
 names the feature `work_orders.all.v1` in `meta/capabilities` to an
 operator, and the panel asks for the list only then; a caller who is no
-operator and asks for it is refused (`access denied: runtime.admin`).
+operator and asks for it is refused (`access denied: runtime.admin`). The
+gateway judges every request: a caller whose right is taken away while the
+panel is open is refused the next read of that list, a next page included,
+and the panel then shows that caller's own orders and keeps nothing it had
+read as an operator.
 
 ### Signals rail - event feed
 

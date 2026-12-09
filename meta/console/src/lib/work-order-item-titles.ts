@@ -48,9 +48,16 @@ export interface WorkOrderItemTitles {
    * is being read, is not asked for again. A read that got no answer keeps
    * nothing, so a later call asks for that item again. */
   read(itemIds: readonly string[], readItem: WorkOrderItemRead): void;
-  /** Call `listener` after every read that ended. Returns what ends it. */
+  /** Forget everything that was read, and tell the listeners. What a
+   * caller read under a right the gateway has since refused it is not
+   * kept: the answer to a read that is under way is not kept either, and
+   * every item is asked for again by the next read that names it. */
+  clear(): void;
+  /** Call `listener` after every read that ended and after a clearing.
+   * Returns what ends it. */
   subscribe(listener: () => void): () => void;
-  /** A number that changes with every read that ended. */
+  /** A number that changes with every read that ended and with a
+   * clearing. */
   version(): number;
 }
 
@@ -65,17 +72,24 @@ export function createWorkOrderItemTitles(): WorkOrderItemTitles {
   const listeners = new Set<() => void>();
   let reading = 0;
   let version = 0;
+  // Counts the clearings: a read belongs to the time it was made in.
+  let cleared = 0;
 
-  const ended = (itemId: string) => {
-    asked.delete(itemId);
-    reading -= 1;
+  const tell = () => {
     version += 1;
     for (const listener of [...listeners]) listener();
+  };
+  const ended = (itemId: string, madeIn: number) => {
+    // A read of before a clearing is asked for no more: its item may have been asked for anew.
+    if (madeIn === cleared) asked.delete(itemId);
+    reading -= 1;
+    tell();
     next();
   };
   const next = () => {
     while (reading < ITEM_READS_AT_ONCE && waiting.length > 0) {
       const { itemId, readItem } = waiting.shift()!;
+      const madeIn = cleared;
       reading += 1;
       let answer: Promise<WorkOrderItemWords | null>;
       try {
@@ -85,11 +99,14 @@ export function createWorkOrderItemTitles(): WorkOrderItemTitles {
       }
       answer.then(
         (words) => {
-          kept.set(itemId, words ? { title: textOrNull(words.title), description: textOrNull(words.description) } : NOTHING_READABLE);
-          ended(itemId);
+          // An answer to a read that was made before a clearing is not kept.
+          if (madeIn === cleared) {
+            kept.set(itemId, words ? { title: textOrNull(words.title), description: textOrNull(words.description) } : NOTHING_READABLE);
+          }
+          ended(itemId, madeIn);
         },
         // No answer: nothing is known of the item, and it may be asked for again.
-        () => ended(itemId),
+        () => ended(itemId, madeIn),
       );
     }
   };
@@ -104,6 +121,13 @@ export function createWorkOrderItemTitles(): WorkOrderItemTitles {
         waiting.push({ itemId, readItem });
       }
       next();
+    },
+    clear: () => {
+      cleared += 1;
+      kept.clear();
+      asked.clear();
+      waiting.length = 0;
+      tell();
     },
     subscribe: (listener) => {
       listeners.add(listener);

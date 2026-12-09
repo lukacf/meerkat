@@ -2,8 +2,9 @@
 //! decides every identity record and frame exactly as the per-call reads
 //! decided them, from one listing of each runtime's members; an identities
 //! read and a timeline page list each runtime once; an identities read asks
-//! for a session-history backfill of a session only once; and a stream's
-//! page that decided an unknown identity refreshes the identity read model.
+//! for a session-history backfill of a session only once; a stream's page
+//! that decided an unknown identity refreshes the identity read model; and a
+//! live event of a session already asked for lists no members.
 #![allow(clippy::expect_used)]
 
 use meerkat_core::SessionId;
@@ -14,6 +15,7 @@ use super::tests::{
     unique_console_mob_id,
 };
 use super::*;
+use crate::console_contracts::ConsoleIdentityEventEnvelope;
 use crate::identity_first::core_test_bridge::{CoreReadsBridge, register_live};
 
 const RUNTIME: &str = "runtime-a";
@@ -1145,6 +1147,370 @@ async fn an_identities_read_asks_again_for_a_session_whose_history_moved() {
     );
     assert_eq!(service.read_calls(), second_reads);
     let _ = runtime.mob_handle().stop().await;
+}
+
+/// A registered runtime of live members with committed sessions, for the
+/// rows on what a live console event asks of its runtime's members.
+struct LiveEvents {
+    committed: CommittedSessions,
+    aggregator: MetaConsoleAggregator,
+}
+
+impl LiveEvents {
+    /// `members` live members, registered under `policy`.
+    async fn build(members: usize, policy: Arc<dyn ConsoleVisibilityPolicy>) -> Self {
+        let mut committed = runtime_with_committed_sessions(members).await;
+        committed.entry.visibility_policy = policy;
+        let aggregator = MetaConsoleAggregator::in_memory();
+        aggregator
+            .inner
+            .runtimes
+            .write()
+            .expect("runtime registry")
+            .insert(RUNTIME.to_string(), committed.entry.clone());
+        Self {
+            committed,
+            aggregator,
+        }
+    }
+
+    /// The session the live member `name` holds.
+    async fn session_of(&self, name: &str) -> String {
+        let mut held = None;
+        for resolved in member_sources_for_entry_including_hidden(&self.committed.entry).await {
+            if resolved.runtime_identity == name {
+                held = identity_record_for_resolved_member(&resolved)
+                    .await
+                    .and_then(|record| record.session_id);
+            }
+        }
+        held.expect("a live member of that name holds a session")
+    }
+
+    /// Project `events` one by one, as the live projection does, and wait
+    /// for every lookup and pass they asked for.
+    async fn project(&self, events: Vec<ConsoleIdentityEventEnvelope>) {
+        for event in events {
+            project_console_event(self.aggregator.inner.clone(), RUNTIME, event)
+                .await
+                .expect("project");
+        }
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.aggregator.history_backfill_converged(),
+        )
+        .await
+        .expect("the lookups and passes the events asked for end");
+    }
+
+    /// How often the members of the runtime's primary mob were listed.
+    fn listings(&self) -> usize {
+        member_cut::listings::count(
+            self.committed.entry.registration_id,
+            member_cut::listings::Listing::Primary,
+        )
+    }
+
+    /// How many passes were asked for over `session`, each for the member
+    /// found holding it.
+    fn passes_asked_over(&self, session: &str) -> usize {
+        self.aggregator
+            .history_passes_asked()
+            .into_iter()
+            .filter(|asked| {
+                matches!(
+                    asked,
+                    HistoryPassAsked::OfFoundMember { runtime_key, session_id }
+                        if runtime_key == RUNTIME && session_id == session
+                )
+            })
+            .count()
+    }
+
+    async fn stop(self) {
+        let _ = self.committed.runtime.mob_handle().stop().await;
+    }
+}
+
+/// A console event of the member `member` as the live projection receives
+/// it. Its payload names `session`; with none it names no session.
+fn live_event(
+    event_id: &str,
+    member: &str,
+    kind: &str,
+    session: Option<&str>,
+) -> ConsoleIdentityEventEnvelope {
+    let mut data = serde_json::Map::new();
+    data.insert("type".to_string(), json!(kind));
+    if let Some(session) = session {
+        data.insert("session_id".to_string(), json!(session));
+    }
+    ConsoleIdentityEventEnvelope {
+        event_id: event_id.to_string(),
+        interaction_id: None,
+        identity: member.to_string(),
+        event_type: kind.to_string(),
+        timestamp_ms: 1_000,
+        data: Value::Object(data),
+    }
+}
+
+/// The delta events of one streamed text block of `member`'s `session`.
+fn streamed_block(member: &str, session: &str, deltas: usize) -> Vec<ConsoleIdentityEventEnvelope> {
+    (0..deltas)
+        .map(|index| ConsoleIdentityEventEnvelope {
+            event_id: format!("{member}-{session}-delta-{index}"),
+            interaction_id: None,
+            identity: member.to_string(),
+            event_type: "text_delta".to_string(),
+            timestamp_ms: 1_000,
+            data: json!({
+                "type": "text_delta",
+                "delta": "word ",
+                "assistant_message_id": "0199f3c2-9b1e-7e2a-8c41-6d2f0a1b3c4d",
+                "session_id": session,
+                "source_sequence": index + 1,
+                "source_epoch": "epoch.0.1",
+            }),
+        })
+        .collect()
+}
+
+/// The delta events of a streamed block list the members of their runtime
+/// no more once a live event has asked for their session: the session is
+/// held as asked for, and an event asks that before it looks its member up.
+/// RED on the base: every delta lists the members of the primary mob to find
+/// its member's session, and then finds that session already asked for (as
+/// many listings as deltas).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_streamed_blocks_deltas_list_no_members_once_their_session_is_asked_for() {
+    const DELTAS: usize = 64;
+    let live = LiveEvents::build(3, Arc::new(AllowAllConsoleVisibilityPolicy)).await;
+    let session = live.session_of("agent-0").await;
+
+    live.project(vec![live_event(
+        "run",
+        "agent-0",
+        "run_started",
+        Some(&session),
+    )])
+    .await;
+    assert_eq!(
+        live.passes_asked_over(&session),
+        1,
+        "the session's first event asks for its pass"
+    );
+    let listed = live.listings();
+
+    live.project(streamed_block("agent-0", &session, DELTAS))
+        .await;
+    assert_eq!(
+        live.listings() - listed,
+        0,
+        "a delta of a session already asked for lists no members"
+    );
+    assert_eq!(
+        live.passes_asked_over(&session),
+        1,
+        "and asks for no second pass"
+    );
+    live.stop().await;
+}
+
+/// A tool round of a member whose session a live event has asked for lists
+/// the members of its runtime no more: neither its request nor the start of
+/// its execution, nor its end or its result. RED on the base: the request
+/// and the start of the execution each list the members of the primary mob
+/// (two listings for each tool call).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_round_of_a_session_already_asked_for_lists_no_members() {
+    const CALLS: usize = 3;
+    let live = LiveEvents::build(3, Arc::new(AllowAllConsoleVisibilityPolicy)).await;
+    let session = live.session_of("agent-0").await;
+
+    live.project(vec![live_event(
+        "run",
+        "agent-0",
+        "run_started",
+        Some(&session),
+    )])
+    .await;
+    assert_eq!(live.passes_asked_over(&session), 1);
+    let listed = live.listings();
+
+    let mut round = Vec::new();
+    for call in 0..CALLS {
+        for kind in [
+            "tool_call_requested",
+            "tool_execution_started",
+            "tool_execution_completed",
+            "tool_result_received",
+        ] {
+            round.push(live_event(
+                &format!("call-{call}-{kind}"),
+                "agent-0",
+                kind,
+                Some(&session),
+            ));
+        }
+    }
+    live.project(round).await;
+    assert_eq!(
+        live.listings() - listed,
+        0,
+        "a tool round of a session already asked for lists no members"
+    );
+    assert_eq!(live.passes_asked_over(&session), 1);
+    live.stop().await;
+}
+
+/// A session no pass was asked for is looked up again by each later event
+/// that names it: nothing is held for it, so the event's ask finds nothing
+/// and the lookup runs, which lists the members. Here the policy hides the
+/// session's member, and no pass of a live event reads a hidden member's
+/// session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_no_pass_was_asked_for_is_looked_up_by_each_event_that_names_it() {
+    const DELTAS: usize = 5;
+    let live = LiveEvents::build(2, Arc::new(HideMember("agent-1"))).await;
+    let session = live.session_of("agent-1").await;
+
+    live.project(vec![live_event(
+        "run",
+        "agent-1",
+        "run_started",
+        Some(&session),
+    )])
+    .await;
+    assert_eq!(
+        live.passes_asked_over(&session),
+        0,
+        "no pass is asked for a hidden member's session"
+    );
+    let listed = live.listings();
+
+    live.project(streamed_block("agent-1", &session, DELTAS))
+        .await;
+    assert_eq!(
+        live.listings() - listed,
+        DELTAS,
+        "each event looks the session's member up again"
+    );
+    assert_eq!(live.passes_asked_over(&session), 0);
+    live.stop().await;
+}
+
+/// An event that names no session looks its member up as before: it names
+/// nothing a live event could have asked for. The first such event asks for
+/// the pass of the session its member holds, and each later one lists the
+/// members again to find that session asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_event_that_names_no_session_looks_its_member_up() {
+    const EVENTS: usize = 4;
+    let live = LiveEvents::build(2, Arc::new(AllowAllConsoleVisibilityPolicy)).await;
+    let session = live.session_of("agent-0").await;
+
+    live.project(vec![live_event(
+        "notice-first",
+        "agent-0",
+        "system_notice",
+        None,
+    )])
+    .await;
+    assert_eq!(
+        live.passes_asked_over(&session),
+        1,
+        "the first event asks for the pass of the session its member holds"
+    );
+    let listed = live.listings();
+
+    live.project(
+        (0..EVENTS)
+            .map(|index| live_event(&format!("notice-{index}"), "agent-0", "system_notice", None))
+            .collect(),
+    )
+    .await;
+    assert_eq!(
+        live.listings() - listed,
+        EVENTS,
+        "each later event that names no session looks its member up"
+    );
+    assert_eq!(live.passes_asked_over(&session), 1);
+    live.stop().await;
+}
+
+/// A member's second session is asked for by the first live event that
+/// names it, whatever was asked for its first: what is held as asked for is
+/// a session, never a member. The member is retired and spawned again under
+/// its name, which gives it a new session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_second_session_is_asked_for_by_its_first_event() {
+    let live = LiveEvents::build(2, Arc::new(AllowAllConsoleVisibilityPolicy)).await;
+    let first = live.session_of("agent-0").await;
+    live.project(vec![live_event(
+        "first-run",
+        "agent-0",
+        "run_started",
+        Some(&first),
+    )])
+    .await;
+    assert_eq!(live.passes_asked_over(&first), 1);
+
+    let handle = live.committed.runtime.mob_handle();
+    let member = crate::member_comms_id::mob_member_id("agent-0");
+    // The roster is what a lookup reads, so the row waits on it and not on
+    // the retirement's own answer; a spawn under the name is taken once the
+    // retirement has let the name go.
+    let settled = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let _ = handle.retire(member.clone()).await;
+        if !handle
+            .list_members_observation_snapshot()
+            .await
+            .iter()
+            .any(|listed| listed.agent_identity == member)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < settled,
+            "the retired member is still listed"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    while let Err(error) = live.committed.runtime.spawn(spec("agent-0", &[])).await {
+        assert!(
+            tokio::time::Instant::now() < settled,
+            "the member does not spawn again: {error:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let second = live.session_of("agent-0").await;
+    assert_ne!(
+        second, first,
+        "the member spawned again holds a new session"
+    );
+    super::tests::commit_fixture_session_boundary(
+        live.committed.durable.as_ref(),
+        &second,
+        "first",
+    )
+    .await;
+
+    live.project(vec![live_event(
+        "second-run",
+        "agent-0",
+        "run_started",
+        Some(&second),
+    )])
+    .await;
+    assert_eq!(
+        live.passes_asked_over(&second),
+        1,
+        "the second session's first event asks for its pass"
+    );
+    assert_eq!(live.passes_asked_over(&first), 1);
+    live.stop().await;
 }
 
 /// Hides the member named `0` from every console view.

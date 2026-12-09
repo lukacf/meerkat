@@ -15,7 +15,11 @@ Two kinds of rows:
   whose binding descriptor the row reads from the file it wrote. A bind
   commits, the listing shows the host bound with what it declared, and a
   revoke ends the binding. A bind whose proof the host rejects, and one
-  with a descriptor whose token was already used, bind nothing.
+  with a descriptor whose token was already used, bind nothing. The other
+  rows are what an application meets when a host or a bind is not as it
+  expected: a host another mob holds, a host that takes the bind and does
+  not answer, a bound host that is down when it is revoked, and a gateway
+  that starts again on the state a bind and a revoke left.
 
 The gateway of every row logs at ``debug`` into a file, and keeps its home
 under the row's scratch directory: the rows that hand it a bootstrap token
@@ -27,9 +31,8 @@ What these rows do not show. A candidate launch's refusal: the SDK builder
 starts no candidate launch, so that refusal is a row of the gateway's own
 suite (``-32047``, ``candidate_launch``) and of ``test_mob_hosts.py`` (the
 SDK's reading of it). A member placed on the bound host running a turn: the
-member host would need a model. A bind or a revoke whose outcome is not
-known (the host stops answering after the request left): the mob's actor
-stops for it, which no row here drives.
+member host would need a model. A revoke whose outcome is not known: no row
+makes a bound host take a revoke and not answer it.
 
 Run:
     scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway
@@ -45,6 +48,7 @@ import contextlib
 import json
 import logging
 import os
+import signal
 import socket
 import stat
 import subprocess
@@ -53,47 +57,26 @@ from pathlib import Path
 
 import pytest
 
-from meerkat_meta import MobBindHostResult, MobHostStatus, MobRevokeHostResult
+from meerkat_meta import (
+    MobBindHostResult,
+    MobHostOutcomeUncertainError,
+    MobHostStatus,
+    MobRevokeHostResult,
+)
 from meerkat_meta.builder import Meta
-from meerkat_meta.errors import RpcError
+from meerkat_meta.errors import MetaError, RpcError
 from meerkat_meta.identity_first_models import DurableAgentSpec
 
+from .gateway_lookup import find_gateway, report
 
-def _resolve_gateway_bin() -> str:
-    override = os.environ.get("META_GATEWAY_BIN", "").strip()
-    if override:
-        return override
-    repo_root = Path(__file__).resolve().parents[3]
-    try:
-        result = subprocess.run(
-            [str(repo_root / "scripts" / "repo-cargo"), "--print-env", "CARGO_TARGET_DIR"],
-            cwd=repo_root,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        return ""
-    for line in result.stdout.splitlines():
-        if line.startswith("CARGO_TARGET_DIR="):
-            target_dir = line.split("=", 1)[1].strip()
-            if target_dir:
-                return str(Path(target_dir) / "debug" / "rpc_gateway")
-    return ""
-
-
-_GATEWAY_BIN = _resolve_gateway_bin()
+# The gateway `META_GATEWAY_BIN` names, or else the one this tree built.
+_GATEWAY = report(find_gateway())
+_GATEWAY_BIN = _GATEWAY.path
 # The member host of the two-process rows: an `rkat` built from this tree.
 _RKAT_BIN = os.environ.get("META_MEMBER_HOST_RKAT_BIN", "").strip()
 
 pytestmark = [
-    pytest.mark.skipif(
-        not _GATEWAY_BIN or not os.path.isfile(_GATEWAY_BIN),
-        reason=(
-            f"Gateway binary not found at {_GATEWAY_BIN} - run: "
-            "./scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway"
-        ),
-    ),
+    pytest.mark.skipif(not _GATEWAY.found, reason=_GATEWAY.missing_reason()),
     pytest.mark.asyncio,
     pytest.mark.timeout(240),
 ]
@@ -168,7 +151,14 @@ def scratch(tmp_path, monkeypatch) -> Path:
 
 
 @contextlib.asynccontextmanager
-async def gateway(scratch: Path):
+async def gateway(scratch: Path, *, shutdown_outcome: list | None = None):
+    """A gateway on the state directory under ``scratch``.
+
+    With ``shutdown_outcome`` the gateway's shutdown is not raised: what it
+    raised, or ``None``, is appended to the list. A row that stops the mob's
+    actor on purpose uses it, since a gateway whose mob stopped does not
+    complete its own shutdown."""
+    scratch.mkdir(parents=True, exist_ok=True)
     mob_toml = scratch / "mob.toml"
     mob_toml.write_text(_MOB_TOML)
     state_dir = scratch / "state"
@@ -185,7 +175,15 @@ async def gateway(scratch: Path):
         await runtime.wait_identity_bootstrap(timeout=120)
         yield runtime
     finally:
-        await runtime.shutdown()
+        if shutdown_outcome is None:
+            await runtime.shutdown()
+        else:
+            try:
+                await runtime.shutdown()
+            except (MetaError, RuntimeError) as error:
+                shutdown_outcome.append(error)
+            else:
+                shutdown_outcome.append(None)
 
 
 async def _the_mob_as_it_stands(runtime) -> tuple:
@@ -270,12 +268,10 @@ async def test_a_bind_that_reaches_no_host_leaves_a_requested_host_that_a_revoke
         mob = runtime.mob_handle()
         before = await _the_mob_as_it_stands(runtime)
 
+        descriptor = _descriptor_of_no_host()
         with pytest.raises(RpcError) as raised:
-            await mob.bind_host(_descriptor_of_no_host())
+            await mob.bind_host(descriptor)
         refused = raised.value
-        # The mob's own refusal of a host it could not reach, as Meerkat's
-        # RPC answers it: invalid params, with the mob's message.
-        assert refused.code == -32602, refused
         assert _TOKEN not in str(refused) and _TOKEN not in repr(refused)
         assert _TOKEN not in repr(refused.data) and _TOKEN not in repr(refused.__dict__)
 
@@ -287,7 +283,19 @@ async def test_a_bind_that_reaches_no_host_leaves_a_requested_host_that_a_revoke
         assert host.authority_epoch is None
         assert host.capabilities is None
         assert host.materialized_member_count == 0
+        # The mob's own answer for a host it could not reach, as Meerkat's
+        # RPC gives it: the host-unavailable code, and the host named in the
+        # data. Nothing was sent to the host.
+        assert refused.code == -32026, refused
+        assert refused.data == {"host": host.host_id}, refused.data
         assert await _the_mob_as_it_stands(runtime) == before
+
+        # Nothing is left unfinished: the same bind is refused the same way
+        # again, and the mob still tracks one host.
+        with pytest.raises(RpcError) as raised:
+            await mob.bind_host(descriptor)
+        assert (raised.value.code, raised.value.data) == (-32026, {"host": host.host_id})
+        assert [entry.host_id for entry in await mob.hosts()] == [host.host_id]
 
         revoked = await mob.revoke_host(host.host_id)
         assert revoked == MobRevokeHostResult(host_id=host.host_id, released_members=())
@@ -325,11 +333,15 @@ async def test_a_mob_this_gateway_does_not_serve_is_refused_before_any_bind(scra
 
 
 class MemberHost:
-    """One ``rkat mob host`` process on a loopback port of the kernel's
-    choosing, with its realm, its identity and its descriptor under ``home``."""
+    """One ``rkat mob host`` process with its realm, its identity and its
+    descriptor under ``home``. It listens on a loopback port of the kernel's
+    choosing unless ``listen`` names an address, and advertises ``advertise``
+    when one is given."""
 
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, *, listen: str = "127.0.0.1:0", advertise: str | None = None):
         self.home = home
+        self.listen = listen
+        self.advertise = advertise
         self.descriptor_path = home / "host-binding.json"
         self.log = home / "member-host.log"
         self.process: subprocess.Popen | None = None
@@ -349,6 +361,9 @@ class MemberHost:
             XDG_DATA_HOME=str(self.home / "xdg-data"),
             XDG_CACHE_HOME=str(self.home / "xdg-cache"),
         )
+        address = ["--listen-tcp", self.listen]
+        if self.advertise is not None:
+            address += ["--advertise-tcp", self.advertise]
         self.process = subprocess.Popen(
             [
                 _RKAT_BIN,
@@ -360,8 +375,7 @@ class MemberHost:
                 "sqlite",
                 "mob",
                 "host",
-                "--listen-tcp",
-                "127.0.0.1:0",
+                *address,
                 "--identity-dir",
                 str(self.home / "host-identity"),
                 "--descriptor-out",
@@ -370,7 +384,7 @@ class MemberHost:
             cwd=self.home,
             env=environment,
             stdin=subprocess.DEVNULL,
-            stdout=self.log.open("wb"),
+            stdout=self.log.open("ab"),
             stderr=subprocess.STDOUT,
         )
 
@@ -411,13 +425,32 @@ class MemberHost:
 
 
 @contextlib.contextmanager
-def member_host(home: Path):
-    host = MemberHost(home)
+def member_host(home: Path, *, address: str | None = None):
+    """A member host under ``home``. With ``address`` (``tcp://host:port``)
+    it listens there and advertises it, so that a row can stop it and start
+    it again at the same address."""
+    if address is None:
+        host = MemberHost(home)
+    else:
+        host = MemberHost(home, listen=address.removeprefix("tcp://"), advertise=address)
     host.start()
     try:
         yield host
     finally:
         host.stop()
+
+
+async def _listening(address: str) -> None:
+    """Wait until something accepts a connection at ``address``."""
+    name, port = address.removeprefix("tcp://").rsplit(":", 1)
+    deadline = time.monotonic() + 60
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(1)
+            if probe.connect_ex((name, int(port))) == 0:
+                return
+        assert time.monotonic() < deadline, f"nothing listens at {address}"
+        await asyncio.sleep(0.1)
 
 
 @needs_a_member_host
@@ -558,3 +591,283 @@ async def test_a_revoked_host_binds_again_with_its_current_descriptor_only(scrat
             await mob.revoke_host(again.host_id)
             assert await mob.hosts() == []
             assert await _the_mob_as_it_stands(runtime) == before
+
+
+@needs_a_member_host
+async def test_a_bound_host_is_still_bound_when_the_gateway_starts_again(scratch):
+    """A binding is the mob's durable state, not the process's: a gateway
+    started again on the same state directory lists the host bound, as the
+    bind answered it, and a revoke then ends the binding."""
+    with member_host(scratch / "member-host") as host:
+        descriptor = await host.descriptor()
+        async with gateway(scratch) as runtime:
+            bound = await runtime.mob_handle().bind_host(descriptor)
+
+        async with gateway(scratch) as runtime:
+            mob = runtime.mob_handle()
+            (listed,) = await mob.hosts()
+            assert listed.host_id == bound.host_id and listed.bound
+            assert listed.endpoint == descriptor["address"]
+            assert listed.authority_epoch == bound.authority_epoch
+            assert sorted(member.agent_identity for member in await mob.list_members()) == sorted(_AGENTS)
+            await mob.revoke_host(bound.host_id)
+            assert await mob.hosts() == []
+
+
+@needs_a_member_host
+async def test_a_host_bound_again_after_a_revoke_is_bound_when_the_gateway_starts_again(scratch):
+    """A revoke and a second bind are the mob's durable state too: a gateway
+    started again on that state directory serves the mob, with its agents,
+    and lists the host bound by its second binding."""
+    with member_host(scratch / "member-host") as host:
+        first_descriptor = await host.descriptor()
+        async with gateway(scratch) as runtime:
+            mob = runtime.mob_handle()
+            first = await mob.bind_host(first_descriptor)
+            await mob.revoke_host(first.host_id)
+            current = await host.descriptor(other_than=first_descriptor["bootstrap_token"])
+            again = await mob.bind_host(current)
+            assert again.host_id == first.host_id
+            (bound,) = await mob.hosts()
+            assert bound.bound
+
+        async with gateway(scratch) as runtime:
+            mob = runtime.mob_handle()
+            (listed,) = await mob.hosts()
+            assert listed.host_id == first.host_id and listed.bound
+            assert listed.endpoint == current["address"]
+            assert sorted(member.agent_identity for member in await mob.list_members()) == sorted(_AGENTS)
+            await mob.revoke_host(first.host_id)
+            assert await mob.hosts() == []
+
+
+@needs_a_member_host
+async def test_a_host_another_mob_holds_is_refused_and_the_mob_keeps_running(scratch):
+    """A member host is bound for a mob id by one supervisor. While another
+    gateway's mob of the same id holds it, a bind is the host's refusal: the
+    mob keeps running and lists the host as ``requested``. After the other
+    mob revoked, the same bind is refused once more, with the host's stale
+    fence answer, because the entry still names the binding the host has
+    since ended; a revoke clears the entry and the bind then commits."""
+    with member_host(scratch / "member-host") as host:
+        first = await host.descriptor()
+        async with gateway(scratch / "other-gateway") as other:
+            held = await other.mob_handle().bind_host(first)
+            current = await host.descriptor(other_than=first["bootstrap_token"])
+
+            async with gateway(scratch) as runtime:
+                mob = runtime.mob_handle()
+                before = await _the_mob_as_it_stands(runtime)
+
+                with pytest.raises(RpcError) as raised:
+                    await mob.bind_host(current)
+                refused = raised.value
+                assert (refused.code, refused.data) == (-32602, None), refused
+                assert "AlreadyBound" in str(refused), refused
+                assert not isinstance(refused, MobHostOutcomeUncertainError)
+                assert current["bootstrap_token"] not in str(refused)
+                (requested,) = await mob.hosts()
+                assert requested.host_id == held.host_id
+                assert requested.bind_phase == "requested" and requested.endpoint is None
+                assert await _the_mob_as_it_stands(runtime) == before
+                # The other mob's binding is untouched.
+                (theirs,) = await other.mob_handle().hosts()
+                assert theirs.host_id == held.host_id and theirs.bound
+
+                await other.mob_handle().revoke_host(held.host_id)
+                with pytest.raises(RpcError) as raised:
+                    await mob.bind_host(await host.descriptor())
+                stale = raised.value
+                assert (stale.code, stale.data) == (-32028, {}), stale
+                assert "StaleFence" in str(stale), stale
+                assert not isinstance(stale, MobHostOutcomeUncertainError)
+                assert await _the_mob_as_it_stands(runtime) == before
+
+                await mob.revoke_host(requested.host_id)
+                assert await mob.hosts() == []
+                bound = await mob.bind_host(await host.descriptor())
+                assert bound.host_id == held.host_id
+                (listed,) = await mob.hosts()
+                assert listed.bound
+                await mob.revoke_host(bound.host_id)
+                assert await mob.hosts() == []
+                assert await _the_mob_as_it_stands(runtime) == before
+
+
+@needs_a_member_host
+async def test_a_bind_the_host_takes_and_does_not_answer_has_an_outcome_that_is_not_known(scratch):
+    """The host's address takes the bind and no answer comes: the outcome is
+    not known. The SDK raises ``MobHostOutcomeUncertainError``, which says
+    that the mob's actor stopped, and the mob takes no more work in that
+    process. After the gateway is started again the unfinished bind is still
+    there, a revoke of it is refused, and a bind of the same host at the
+    same address, with the descriptor the host holds now, settles it: here
+    the host took the first bind, and answers that binding."""
+    with member_host(scratch / "member-host") as host:
+        descriptor = await host.descriptor()
+        token = descriptor["bootstrap_token"]
+        assert host.process is not None
+        shutdown: list = []
+        try:
+            async with gateway(scratch, shutdown_outcome=shutdown) as runtime:
+                mob = runtime.mob_handle()
+                # The host's address still takes connections; the host
+                # itself reads nothing until it is continued.
+                host.process.send_signal(signal.SIGSTOP)
+                with pytest.raises(MobHostOutcomeUncertainError) as raised:
+                    await mob.bind_host(descriptor)
+                unknown = raised.value
+                assert unknown.code == -32602
+                assert unknown.command == "bind_host"
+                assert unknown.actor_stopped is True
+                assert token not in str(unknown) and token not in repr(unknown.data)
+
+                # The listing and the roster still answer; the mob's actor
+                # does not.
+                (requested,) = await mob.hosts()
+                assert requested.bind_phase == "requested"
+                assert unknown.host_id == requested.host_id
+                assert sorted(member.agent_identity for member in await mob.list_members()) == sorted(_AGENTS)
+                with pytest.raises(RpcError) as raised:
+                    await runtime.send("scout", "say one word")
+                assert raised.value.code == -32603, raised.value
+                with pytest.raises(RpcError) as raised:
+                    await mob.revoke_host(requested.host_id)
+                assert not isinstance(raised.value, MobHostOutcomeUncertainError)
+        finally:
+            host.process.send_signal(signal.SIGCONT)
+        # A gateway whose mob stopped does not complete its own shutdown.
+        assert len(shutdown) == 1 and shutdown[0] is not None, shutdown
+
+        # The host ran again and took the bind: it wrote a new descriptor.
+        current = await host.descriptor(other_than=token)
+        assert current["address"] == descriptor["address"]
+        async with gateway(scratch) as runtime:
+            mob = runtime.mob_handle()
+            (requested,) = await mob.hosts()
+            assert requested.bind_phase == "requested"
+            with pytest.raises(RpcError) as raised:
+                await mob.revoke_host(requested.host_id)
+            assert raised.value.code == -32602, raised.value
+            assert not isinstance(raised.value, MobHostOutcomeUncertainError)
+
+            bound = await mob.bind_host(current)
+            assert bound.host_id == requested.host_id
+            (listed,) = await mob.hosts()
+            assert listed.bound and listed.endpoint == descriptor["address"]
+            assert sorted(member.agent_identity for member in await mob.list_members()) == sorted(_AGENTS)
+            await mob.revoke_host(bound.host_id)
+            assert await mob.hosts() == []
+
+
+@needs_a_member_host
+async def test_a_revoke_of_a_host_that_is_down_is_refused_and_the_host_stays_bound(scratch):
+    """A revoke needs the host's answer. While the host is down the revoke
+    is refused with the mob's host-unavailable answer: nothing was sent, the
+    host stays bound and the mob keeps running. The revoke is then still
+    owed, so a bind of that host is refused. Once the host listens at its
+    address again, the same revoke ends the binding."""
+    address = _closed_loopback_address()
+    with member_host(scratch / "member-host", address=address) as host:
+        descriptor = await host.descriptor()
+        assert descriptor["address"] == address
+        async with gateway(scratch) as runtime:
+            mob = runtime.mob_handle()
+            before = await _the_mob_as_it_stands(runtime)
+            bound = await mob.bind_host(descriptor)
+
+            host.stop()
+            with pytest.raises(RpcError) as raised:
+                await mob.revoke_host(bound.host_id)
+            refused = raised.value
+            assert (refused.code, refused.data) == (-32026, {"host": bound.host_id}), refused
+            assert not isinstance(refused, MobHostOutcomeUncertainError)
+            (listed,) = await mob.hosts()
+            assert listed.host_id == bound.host_id and listed.bound
+            assert await _the_mob_as_it_stands(runtime) == before
+
+            with pytest.raises(RpcError) as raised:
+                await mob.bind_host(json.loads(host.descriptor_path.read_text()))
+            assert raised.value.code == -32602, raised.value
+            assert not isinstance(raised.value, MobHostOutcomeUncertainError)
+            (listed,) = await mob.hosts()
+            assert listed.bound
+            assert await _the_mob_as_it_stands(runtime) == before
+
+            host.start()
+            await _listening(address)
+            revoked = await mob.revoke_host(bound.host_id)
+            assert revoked == MobRevokeHostResult(host_id=bound.host_id, released_members=())
+            assert await mob.hosts() == []
+            assert await _the_mob_as_it_stands(runtime) == before
+
+
+@needs_a_member_host
+async def test_a_bind_to_a_wrong_address_reaches_no_host_and_the_right_descriptor_then_binds(scratch):
+    """A real host's descriptor with an address nothing listens on: the bind
+    reaches no host, and the mob says so and keeps running. The refused bind
+    leaves nothing unfinished: a gateway started again lists no host. It
+    also used no token: the host's descriptor is still the one it wrote, and
+    it binds, in the process that was just refused."""
+    with member_host(scratch / "member-host") as host:
+        descriptor = await host.descriptor()
+        wrong = dict(descriptor, address=_closed_loopback_address())
+        async with gateway(scratch) as runtime:
+            mob = runtime.mob_handle()
+            with pytest.raises(RpcError) as raised:
+                await mob.bind_host(wrong)
+            (requested,) = await mob.hosts()
+            assert requested.bind_phase == "requested"
+            assert (raised.value.code, raised.value.data) == (-32026, {"host": requested.host_id})
+
+        async with gateway(scratch) as runtime:
+            mob = runtime.mob_handle()
+            assert await mob.hosts() == []
+            with pytest.raises(RpcError) as raised:
+                await mob.bind_host(wrong)
+            assert raised.value.code == -32026, raised.value
+            (requested,) = await mob.hosts()
+            assert requested.bind_phase == "requested"
+
+            assert await host.descriptor() == descriptor
+            bound = await mob.bind_host(descriptor)
+            assert bound.host_id == requested.host_id
+            (listed,) = await mob.hosts()
+            assert listed.bound and listed.endpoint == descriptor["address"]
+            await mob.revoke_host(bound.host_id)
+            assert await mob.hosts() == []
+
+
+@needs_a_member_host
+async def test_a_gateway_started_again_sends_an_owed_revoke_once_the_host_is_back(scratch):
+    """A revoke refused because the host was down is owed. A gateway started
+    again on that state still lists the host bound while it is down, and
+    sends the owed revoke itself once the host listens again: the binding
+    ends with no revoke from the caller, and the host can be bound again."""
+    address = _closed_loopback_address()
+    with member_host(scratch / "member-host", address=address) as host:
+        descriptor = await host.descriptor()
+        async with gateway(scratch) as runtime:
+            mob = runtime.mob_handle()
+            bound = await mob.bind_host(descriptor)
+            host.stop()
+            with pytest.raises(RpcError) as raised:
+                await mob.revoke_host(bound.host_id)
+            assert raised.value.code == -32026, raised.value
+
+        async with gateway(scratch) as runtime:
+            mob = runtime.mob_handle()
+            (listed,) = await mob.hosts()
+            assert listed.host_id == bound.host_id and listed.bound
+
+            host.start()
+            await _listening(address)
+            deadline = time.monotonic() + 150
+            while await mob.hosts():
+                assert time.monotonic() < deadline, "the owed revoke did not go through"
+                await asyncio.sleep(1)
+
+            again = await mob.bind_host(await host.descriptor())
+            assert again.host_id == bound.host_id
+            await mob.revoke_host(again.host_id)
+            assert await mob.hosts() == []

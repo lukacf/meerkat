@@ -1079,11 +1079,12 @@ them.
   line that names no request this host can end (a line that is no JSON, a
   request id that is neither an integer nor a string, a request or a
   notification of the server's own) is refused with a parse error as
-  before and ends no call; one warning is now logged for it with the
-  server's name and the line's size, and nothing of the line. Servers
-  reached over streamable HTTP or SSE are not changed. For a Rust host,
-  `ReservedJsonKey::in_request_bytes` (`meerkat-core`) is new: the check
-  for such a key in the bytes of JSON text, before the text is parsed.
+  before and ends no call. The first such line of a connection is now
+  logged as a warning with the server's name and the line's size, and
+  nothing of the line; later ones are logged at debug, as all of them were.
+  Servers reached over streamable HTTP or SSE are not changed. For a Rust
+  host, `ReservedJsonKey::in_request_bytes` (`meerkat-core`) is new: the
+  check for such a key in the bytes of JSON text, before the text is parsed.
 
 - Destroying a session whose runtime registration holds no runtime binding
   no longer announces a destroyed runtime. `MeerkatMachine` answered

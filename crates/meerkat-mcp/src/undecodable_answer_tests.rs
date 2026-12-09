@@ -337,9 +337,22 @@ impl Logged {
 
     /// The warnings about a line this host did not decode.
     fn warnings_about_a_line(&self) -> Vec<String> {
+        self.lines_about_a_line("WARN")
+    }
+
+    /// The debug lines about a line this host did not decode.
+    fn debug_lines_about_a_line(&self) -> Vec<String> {
+        self.lines_about_a_line("DEBUG")
+    }
+
+    /// The logged lines of `level` that name a transport. A line's level is
+    /// its second word, after its time.
+    fn lines_about_a_line(&self, level: &str) -> Vec<String> {
         self.text()
             .lines()
-            .filter(|line| line.contains(" WARN ") && line.contains("transport="))
+            .filter(|line| {
+                line.split_whitespace().nth(1) == Some(level) && line.contains("transport=")
+            })
             .map(str::to_string)
             .collect()
     }
@@ -532,7 +545,8 @@ async fn an_answer_that_cannot_be_decoded_for_another_reason_ends_its_request() 
 /// A line this host does not decode that is no answer with a readable id
 /// ends no request: nothing is handed on for it, one parse error without an
 /// id is written back as before, and one warning names the server, the
-/// transport and the line's size, and nothing of the line. That holds for a
+/// transport and the line's size, and nothing of the line (each line here is
+/// the first such line of a connection of its own). That holds for a
 /// line that is no JSON, for an id that is no integer and no string (an
 /// object, also one under a reserved key whose text is a waiting request's
 /// id, null, a fraction, an array), for two ids, for no id, for a `method`
@@ -576,6 +590,48 @@ async fn a_line_that_is_no_answer_with_a_readable_id_ends_no_request_and_is_refu
     );
 }
 
+/// Only the first such line of a connection is warned about. The warning
+/// says that later ones are logged at debug, and the second line is: a
+/// server that writes other text to its standard output does not fill a log
+/// with one warning per line. Both lines name the server, the transport and
+/// their line's size, and nothing of a line; both are refused with a parse
+/// error.
+#[tokio::test(start_paused = true)]
+async fn the_first_refused_line_of_a_connection_is_warned_about_and_later_ones_are_debug_lines() {
+    let lines = lines_that_end_no_request(&json!(7));
+    let (first, second) = (lines[0].1.clone(), lines[1].1.clone());
+    assert_ne!(
+        first.len(),
+        second.len(),
+        "the two sizes tell the lines apart"
+    );
+    let logged = Logged::from(tracing::Level::TRACE);
+    let outcome = through_the_stdio_transport(&[first.clone(), second.clone()]).await;
+    assert_eq!(outcome.handed_on, Vec::<Value>::new());
+    assert_eq!(outcome.written_back.len(), 2, "{:?}", outcome.written_back);
+    for frame in &outcome.written_back {
+        assert_parse_error_written_back("a refused line", frame);
+    }
+    let server = format!("server={SERVER}");
+    let names_its_line = |logged_line: &str, line: &Line| {
+        let size = format!("bytes={}", line.len());
+        logged_line.contains("transport=\"stdio\"")
+            && logged_line.split_whitespace().any(|field| field == size)
+            && logged_line.split_whitespace().any(|field| field == server)
+    };
+    let warnings = logged.warnings_about_a_line();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(names_its_line(&warnings[0], &first), "{warnings:?}");
+    assert!(
+        warnings[0].contains("logged at DEBUG"),
+        "the warning says where the later lines go: {warnings:?}"
+    );
+    let later = logged.debug_lines_about_a_line();
+    assert_eq!(later.len(), 1, "{later:?}");
+    assert!(names_its_line(&later[0], &second), "{later:?}");
+    logged.assert_holds_nothing_of_a_line();
+}
+
 /// An answer that only mentions the reserved namespace (in a string value,
 /// in a longer or a shorter key, in the text of a content entry) uses no
 /// reserved key: it is decoded and handed on as it was written.
@@ -596,7 +652,12 @@ async fn an_answer_that_only_mentions_the_reserved_namespace_is_decoded_as_befor
 struct Script {
     /// The method whose answer uses a reserved key, if one does.
     keyed_answer_to: Option<&'static str>,
+    /// The method the server answers with a parse error of its own, if any.
+    own_parse_error_to: Option<&'static str>,
 }
+
+/// The text of the parse error the scripted server sends of its own.
+const OWN_PARSE_ERROR: &str = "the server could not parse this request";
 
 const QUICK: &str = "quick";
 /// Answered with a request of the server's own under the call's id that
@@ -611,7 +672,12 @@ const STRAY_FIRST: &str = "stray_first";
 fn scripted_answer(request: &Value, script: Script) -> Option<Vec<u8>> {
     let id = request.get("id").filter(|id| !id.is_null())?;
     let method = request.get("method")?.as_str()?;
-    let lines = if script.keyed_answer_to == Some(method) {
+    let lines = if script.own_parse_error_to == Some(method) {
+        vec![answer(
+            id,
+            &format!("\"error\":{{\"code\":-32700,\"message\":\"{OWN_PARSE_ERROR}\"}}"),
+        )]
+    } else if script.keyed_answer_to == Some(method) {
         vec![answer(
             id,
             &format!(
@@ -911,6 +977,7 @@ async fn an_undecoded_answer_to_a_request_nobody_waits_for_ends_nothing() {
 async fn an_answer_to_the_handshake_that_is_not_decoded_fails_the_setup_as_a_protocol_error() {
     let (transport, _written_back) = scripted_stdio(Script {
         keyed_answer_to: Some("initialize"),
+        ..Script::default()
     });
     let served: Result<RunningService<RoleClient, ()>, _> =
         tokio::time::timeout(LIMIT, ().serve(transport))
@@ -937,6 +1004,7 @@ async fn an_answer_to_the_handshake_that_is_not_decoded_fails_the_setup_as_a_pro
 async fn an_answer_to_tool_discovery_that_is_not_decoded_fails_the_setup_as_a_protocol_error() {
     let (transport, _written_back) = scripted_stdio(Script {
         keyed_answer_to: Some("tools/list"),
+        ..Script::default()
     });
     let service: RunningService<RoleClient, ()> =
         ().serve(transport).await.expect("client handshake");
@@ -966,21 +1034,64 @@ async fn an_answer_to_tool_discovery_that_is_not_decoded_fails_the_setup_as_a_pr
     );
 }
 
+/// A parse error that a server sends itself, with a text of its own, keeps
+/// the class it had at the handshake and at tool discovery: a request the
+/// server rejected.
+#[tokio::test(start_paused = true)]
+async fn a_parse_error_of_the_servers_own_keeps_the_rejected_class_in_both_setup_steps() {
+    let rejected = McpStdioSetupFailureClass::Rejected { code: -32700 };
+
+    let (transport, _written_back) = scripted_stdio(Script {
+        own_parse_error_to: Some("initialize"),
+        ..Script::default()
+    });
+    let served: Result<RunningService<RoleClient, ()>, _> =
+        tokio::time::timeout(LIMIT, ().serve(transport))
+            .await
+            .expect("the handshake ends when its answer arrives");
+    let Err(error) = served else {
+        panic!("the handshake succeeded");
+    };
+    assert!(error.to_string().contains(OWN_PARSE_ERROR), "{error}");
+    assert_eq!(classify_initialize_error(&error, None), rejected, "{error}");
+
+    let (transport, _written_back) = scripted_stdio(Script {
+        own_parse_error_to: Some("tools/list"),
+        ..Script::default()
+    });
+    let service: RunningService<RoleClient, ()> =
+        ().serve(transport).await.expect("client handshake");
+    let established = Mutex::new(None);
+    let listed = tokio::time::timeout(
+        LIMIT,
+        crate::protocol::list_all_standard_tools_with(&service, SERVER, |error| {
+            assert!(error.to_string().contains(OWN_PARSE_ERROR), "{error}");
+            *established.lock().unwrap() = Some(classify_service_error(error, None));
+            crate::protocol::list_tools_failed(error)
+        }),
+    )
+    .await
+    .expect("tool discovery ends when its answer arrives");
+    assert!(listed.is_err(), "tool discovery succeeded");
+    assert_eq!(*established.lock().unwrap(), Some(rejected));
+}
+
 /// Only this host's own error is classed so. A parse error that a server
 /// sends itself, with whatever text, is still a request the server rejected,
-/// and so is an error of another code with this host's text.
+/// and so is an error of another code with this host's text. The class is
+/// told by the code together with the fixed text, so the one error it cannot
+/// tell from this host's own is a parse error that a server sends with
+/// exactly that text.
 #[test]
 fn an_error_of_the_servers_own_is_still_classed_as_a_rejection() {
+    use rmcp::service::ClientInitializeError;
     for error in [
         rmcp::ErrorData::parse_error("Parse error", None),
         rmcp::ErrorData::internal_error(FIXED_TEXT, None),
     ] {
         let rejected = McpStdioSetupFailureClass::Rejected { code: error.code.0 };
         assert_eq!(
-            classify_initialize_error(
-                &rmcp::service::ClientInitializeError::JsonRpcError(error.clone()),
-                None
-            ),
+            classify_initialize_error(&ClientInitializeError::JsonRpcError(error.clone()), None),
             rejected,
             "{error}"
         );
@@ -990,6 +1101,18 @@ fn an_error_of_the_servers_own_is_still_classed_as_a_rejection() {
             "{error}"
         );
     }
+    let same_text = rmcp::ErrorData::parse_error(FIXED_TEXT, None);
+    assert_eq!(
+        classify_initialize_error(
+            &ClientInitializeError::JsonRpcError(same_text.clone()),
+            None
+        ),
+        McpStdioSetupFailureClass::ProtocolError
+    );
+    assert_eq!(
+        classify_service_error(&rmcp::ServiceError::McpError(same_text), None),
+        McpStdioSetupFailureClass::ProtocolError
+    );
 }
 
 /// Tool calls over stdio whose answers this host did not decode, each with

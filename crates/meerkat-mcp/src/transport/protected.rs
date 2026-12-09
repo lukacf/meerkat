@@ -572,6 +572,10 @@ pub(crate) struct ProtectedStdioTransport<R: AsyncRead, W: AsyncWrite> {
     end: std::sync::Weak<crate::stdio_diagnostics::StdioAttemptRecord>,
     /// The server's configured name, for what this transport logs.
     server: String,
+    /// Whether this connection has refused a line before. The first one is
+    /// warned about; a server that writes other text to its standard output
+    /// would otherwise fill a log with one warning per line.
+    refused_a_line: bool,
 }
 
 /// The stdio writer and the custody of every request whose bytes it may
@@ -613,6 +617,7 @@ impl<R: AsyncRead, W: AsyncWrite> ProtectedStdioTransport<R, W> {
             }))),
             end: std::sync::Weak::new(),
             server: String::new(),
+            refused_a_line: false,
         }
     }
 
@@ -672,13 +677,24 @@ where
                 Some(Ok(InputFrame::Refused { bytes })) => {
                     // The line's size, and nothing of the line. It ends no
                     // request: one it was meant for ends when its caller
-                    // stops waiting.
-                    tracing::warn!(
-                        server = %self.server,
-                        transport = "stdio",
-                        bytes,
-                        "MCP input refused: invalid JSON-RPC frame"
-                    );
+                    // stops waiting. The first such line of a connection is
+                    // warned about, every later one is logged at debug.
+                    if std::mem::replace(&mut self.refused_a_line, true) {
+                        tracing::debug!(
+                            server = %self.server,
+                            transport = "stdio",
+                            bytes,
+                            "MCP input refused: invalid JSON-RPC frame"
+                        );
+                    } else {
+                        tracing::warn!(
+                            server = %self.server,
+                            transport = "stdio",
+                            bytes,
+                            "MCP input refused: invalid JSON-RPC frame; later lines of \
+                             this kind on this connection are logged at DEBUG"
+                        );
+                    }
                     let error = ClientJsonRpcMessage::error(
                         rmcp::ErrorData::parse_error("Parse error", None),
                         None,

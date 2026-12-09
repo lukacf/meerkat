@@ -2176,13 +2176,16 @@ mod shared_document_refusal_controls {
     impl Fixture {
         fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().canonicalize().unwrap().join("plugin");
+            let fixture_root = temp.path().canonicalize().unwrap().join("plugin");
             for name in ["alpha", "beta", "unnamed"] {
-                write_skill(&root.join("skills"), name, "fixture skill");
+                write_skill(&fixture_root.join("skills"), name, "fixture skill");
             }
-            fs::create_dir_all(root.join("docs")).unwrap();
-            fs::write(root.join("docs/common.md"), CONTENT).unwrap();
-            Self { _temp: temp, root }
+            fs::create_dir_all(fixture_root.join("docs")).unwrap();
+            fs::write(fixture_root.join("docs/common.md"), CONTENT).unwrap();
+            Self {
+                _temp: temp,
+                root: fixture_root,
+            }
         }
 
         fn source(&self) -> FilesystemSkillSource {

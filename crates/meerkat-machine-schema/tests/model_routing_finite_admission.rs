@@ -11,8 +11,9 @@ use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
     AgentRuntimeId, FenceToken, Generation, MeerkatMachineAuthority as Authority,
     MeerkatMachineEffect as Effect, MeerkatMachineInput as Input, MeerkatMachineMutator as Mutator,
     MeerkatMachineSignal as Signal, MeerkatMachineTransition as Transition,
-    MeerkatMachineTransitionError as Error, MeerkatPhase as Phase, RoutingSwitchTurnTerminal,
-    RunId, SessionId, SessionResidencyOwner, TargetReasoningEffortVerdict,
+    MeerkatMachineTransitionError as Error, MeerkatPhase as Phase, RoutingApprovalParentKind,
+    RoutingApprovalPhase, RoutingDenialReason, RoutingSwitchTurnTerminal, RunId, SessionId,
+    SessionResidencyOwner, TargetReasoningEffortVerdict,
 };
 
 const INVARIANT: &str = "finite_pending_switch_excludes_active_turn";
@@ -113,6 +114,236 @@ fn active(phase: Phase, turns: u64) -> Authority {
     authority
 }
 
+/// A pending reconfigure can finish after the lifecycle moves. Reach those
+/// phases through the same inputs that preserve its still-active finite turn.
+fn finish_lifecycle(authority: &mut Authority, phase: Phase) {
+    match phase {
+        Phase::Retired => {
+            apply(
+                authority,
+                Input::Retire {
+                    session_id: SessionId("session".into()),
+                },
+            );
+        }
+        Phase::Stopped => {
+            apply(
+                authority,
+                Input::StopRuntimeExecutor {
+                    reason: "test stop".into(),
+                },
+            );
+            apply(authority, Input::RuntimeExecutorExited);
+        }
+        _ => {}
+    }
+    assert_eq!(authority.state().lifecycle_phase, phase);
+}
+
+#[test]
+fn until_changed_retry_completion_and_abort_preserve_the_active_finite_override() {
+    for phase in [
+        Phase::Idle,
+        Phase::Attached,
+        Phase::Running,
+        Phase::Retired,
+        Phase::Stopped,
+    ] {
+        for remaining in [1, 2] {
+            for complete in [false, true] {
+                let initial_phase = if matches!(phase, Phase::Retired | Phase::Stopped) {
+                    Phase::Idle
+                } else {
+                    phase
+                };
+                let mut authority = active(initial_phase, remaining);
+                let mut request = until_changed();
+                if let Input::RequestUntilChangedSwitchTurn {
+                    requires_approval,
+                    approval_available,
+                    ..
+                } = &mut request
+                {
+                    *requires_approval = true;
+                    *approval_available = true;
+                }
+                let expected_effect = Effect::SwitchTurnPersistentReconfigureRequested {
+                    request_id: "persistent".into(),
+                    target_model: "persistent-target".into(),
+                };
+                assert_eq!(
+                    apply(&mut authority, request.clone()).effects(),
+                    std::slice::from_ref(&expected_effect)
+                );
+                assert_eq!(
+                    authority
+                        .state()
+                        .model_routing_approval_phases
+                        .get("persistent"),
+                    Some(&RoutingApprovalPhase::Approved)
+                );
+                assert_eq!(
+                    authority
+                        .state()
+                        .model_routing_approval_parent_kind
+                        .get("persistent"),
+                    Some(&RoutingApprovalParentKind::SwitchTurn)
+                );
+                let staged = authority.state().clone();
+                authority = recovered(&authority);
+                assert_eq!(apply(&mut authority, request).effects(), &[expected_effect]);
+                assert_eq!(
+                    authority.state(),
+                    &staged,
+                    "retry must not consume or replace the active finite turn"
+                );
+
+                finish_lifecycle(&mut authority, phase);
+                authority = recovered(&authority);
+                let before = authority.state().clone();
+                // A stale completion/abort must not clear another request's
+                // pending state, approval, or active finite override.
+                for stale in [
+                    Input::CompleteUntilChangedSwitchTurnReconfigure {
+                        request_id: "other".into(),
+                    },
+                    Input::AbortUntilChangedSwitchTurnReconfigure {
+                        request_id: "other".into(),
+                    },
+                ] {
+                    assert!(
+                        matches!(Mutator::apply(&mut authority, stale), Err(Error::GuardRejected { phase: rejected, .. }) if rejected == phase)
+                    );
+                    assert_eq!(authority.state(), &before);
+                }
+                let mut expected = before;
+                expected.model_routing_pending_switch_request_id = None;
+                expected.model_routing_pending_switch_target_model = None;
+                expected.model_routing_pending_switch_realtime = None;
+                expected.model_routing_pending_switch_phase = None;
+                let input = if complete {
+                    expected.model_routing_baseline_model = Some("persistent-target".into());
+                    expected.model_routing_baseline_realtime = Some(false);
+                    expected.model_routing_topology_epoch += 1;
+                    expected.model_routing_switch_terminal.insert(
+                        "persistent".into(),
+                        RoutingSwitchTurnTerminal::PersistentReconfigureApplied,
+                    );
+                    Input::CompleteUntilChangedSwitchTurnReconfigure {
+                        request_id: "persistent".into(),
+                    }
+                } else {
+                    expected.model_routing_approval_phases.remove("persistent");
+                    expected
+                        .model_routing_approval_parent_kind
+                        .remove("persistent");
+                    Input::AbortUntilChangedSwitchTurnReconfigure {
+                        request_id: "persistent".into(),
+                    }
+                };
+                let transition = apply(&mut authority, input);
+                assert_eq!(transition.from_phase, phase);
+                assert_eq!(transition.to_phase, phase);
+                assert_eq!(
+                    authority.state(),
+                    &expected,
+                    "{phase:?}, remaining={remaining}, complete={complete}"
+                );
+                if complete {
+                    assert_eq!(
+                        transition.effects(),
+                        &[Effect::ModelRoutingStatusChanged {
+                            topology_epoch: expected.model_routing_topology_epoch
+                        }]
+                    );
+                } else {
+                    assert!(transition.effects().is_empty());
+                }
+                authority = recovered(&authority);
+                assert_eq!(
+                    authority.state().model_routing_turn_override_id.as_deref(),
+                    Some("finite")
+                );
+                assert_eq!(
+                    authority.state().model_routing_turn_remaining_turns,
+                    Some(remaining)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn finite_staging_cannot_replace_a_pending_switch_or_an_active_finite_override() {
+    for phase in PHASES {
+        for turns in [1, 2] {
+            for activate in [false, true] {
+                let mut authority = authority_in(phase);
+                let mut request = finite("finite", turns);
+                if let Input::RequestFiniteSwitchTurn {
+                    requires_approval,
+                    approval_available,
+                    ..
+                } = &mut request
+                {
+                    *requires_approval = true;
+                    *approval_available = true;
+                }
+                assert!(apply(&mut authority, request).effects().is_empty());
+                assert_eq!(
+                    authority
+                        .state()
+                        .model_routing_approval_phases
+                        .get("finite"),
+                    Some(&RoutingApprovalPhase::Approved)
+                );
+                assert_eq!(
+                    authority
+                        .state()
+                        .model_routing_approval_parent_kind
+                        .get("finite"),
+                    Some(&RoutingApprovalParentKind::SwitchTurn)
+                );
+                if activate {
+                    apply(&mut authority, Input::AdmitModelRoutingAssistantTurn);
+                } else {
+                    // Same-id finite and until-changed attempts cannot turn a
+                    // staged finite request into a persistent reconfigure.
+                    let before = authority.state().clone();
+                    let mut persistent = until_changed();
+                    if let Input::RequestUntilChangedSwitchTurn { request_id, .. } = &mut persistent
+                    {
+                        *request_id = "finite".into();
+                    }
+                    for input in [finite("finite", turns), persistent] {
+                        assert!(
+                            matches!(Mutator::apply(&mut authority, input), Err(Error::GuardRejected { phase: rejected, .. }) if rejected == phase)
+                        );
+                        assert_eq!(authority.state(), &before);
+                    }
+                }
+                let mut expected = authority.state().clone();
+                expected
+                    .model_routing_switch_terminal
+                    .insert("next".into(), RoutingSwitchTurnTerminal::Denied);
+                expected
+                    .model_routing_switch_denials
+                    .insert("next".into(), RoutingDenialReason::ScopedOverrideConflict);
+                let refusal = apply(&mut authority, finite("next", 2));
+                assert_eq!(
+                    refusal.effects(),
+                    &[Effect::SwitchTurnDenied {
+                        request_id: "next".into(),
+                        reason: RoutingDenialReason::ScopedOverrideConflict
+                    }]
+                );
+                assert_eq!(authority.state(), &expected);
+                recovered(&authority);
+            }
+        }
+    }
+}
+
 #[test]
 fn finite_staging_activation_decrement_and_restoration_recover_in_each_phase() {
     for phase in PHASES {
@@ -137,10 +368,21 @@ fn finite_staging_activation_decrement_and_restoration_recover_in_each_phase() {
             );
             assert_eq!(authority.state().model_routing_turn_override_id, None);
             authority = recovered(&authority);
+            let activation_epoch = authority.state().model_routing_topology_epoch + 1;
             let activation = apply(&mut authority, Input::AdmitModelRoutingAssistantTurn);
-            assert!(activation.effects().iter().any(|effect| matches!(effect,
-                Effect::SwitchTurnFiniteOverrideActivated { request_id, turns_remaining, .. }
-                if request_id == "finite" && *turns_remaining == turns)));
+            assert_eq!(
+                activation.effects(),
+                &[
+                    Effect::SwitchTurnFiniteOverrideActivated {
+                        request_id: "finite".into(),
+                        target_model: "finite-target".into(),
+                        turns_remaining: turns,
+                    },
+                    Effect::ModelRoutingStatusChanged {
+                        topology_epoch: activation_epoch
+                    },
+                ]
+            );
             assert_eq!(
                 authority.state().model_routing_pending_switch_request_id,
                 None
@@ -152,6 +394,7 @@ fn finite_staging_activation_decrement_and_restoration_recover_in_each_phase() {
                     authority.state().model_routing_turn_remaining_turns,
                     Some(remaining)
                 );
+                let prior_epoch = authority.state().model_routing_topology_epoch;
                 let transition = apply(&mut authority, Input::AdmitModelRoutingAssistantTurn);
                 assert_eq!(authority.state().lifecycle_phase, phase);
                 if remaining > 1 {
@@ -171,6 +414,7 @@ fn finite_staging_activation_decrement_and_restoration_recover_in_each_phase() {
                         None
                     );
                     assert!(transition.effects().is_empty());
+                    assert_eq!(authority.state().model_routing_topology_epoch, prior_epoch);
                 } else {
                     assert_eq!(authority.state().model_routing_turn_override_id, None);
                     assert_eq!(authority.state().model_routing_turn_remaining_turns, None);
@@ -181,8 +425,17 @@ fn finite_staging_activation_decrement_and_restoration_recover_in_each_phase() {
                             .get("finite"),
                         Some(&RoutingSwitchTurnTerminal::ConsumedAndRestored)
                     );
-                    assert!(transition.effects().iter().any(|effect| matches!(effect,
-                        Effect::SwitchTurnFiniteOverrideRestored { request_id } if request_id == "finite")));
+                    assert_eq!(
+                        transition.effects(),
+                        &[
+                            Effect::SwitchTurnFiniteOverrideRestored {
+                                request_id: "finite".into()
+                            },
+                            Effect::ModelRoutingStatusChanged {
+                                topology_epoch: prior_epoch + 1
+                            },
+                        ]
+                    );
                 }
             }
             recovered(&authority);

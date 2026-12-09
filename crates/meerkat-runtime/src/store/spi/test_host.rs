@@ -3,6 +3,9 @@
 //! lower fence token `FencedOut`, a repeated commit id lands once, and a
 //! deleted name is refused if created again. Faults are injected per call.
 
+#[cfg(all(test, feature = "sqlite-store"))]
+mod finite_routing_persistence;
+
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

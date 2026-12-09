@@ -227,6 +227,20 @@ impl StoppedMob {
     /// is Dormant after the restart; the rows read each member's kind from
     /// the machine state before they lift.
     async fn mixed(label: &str, kinds: &[Before]) -> Self {
+        Self::mixed_under(label, kinds, |builder| {
+            builder.with_member_restore_policy(MemberRestorePolicy::Eager)
+        })
+        .await
+    }
+
+    /// [`Self::mixed`] with the restart's own choices (`configure`: its
+    /// restore policy, the members its host requires) in place of the Eager
+    /// policy.
+    async fn mixed_under(
+        label: &str,
+        kinds: &[Before],
+        configure: impl FnOnce(MobBuilder) -> MobBuilder,
+    ) -> Self {
         let keys = tempfile::tempdir().expect("a comms identity root");
         let definition = with_unique_mob_id(sample_definition(), label);
         let service = Arc::new(MockSessionService::new());
@@ -279,15 +293,16 @@ impl StoppedMob {
         let _ = restarted.enable_runtime_adapter();
         crash_stop_and_release_routes(handle).await;
         drop(service);
-        let builder = MobBuilder::for_resume(MobStorage::with_events_and_runtime_metadata(
-            events,
-            runtime_metadata,
-        ))
-        .with_session_service(restarted.clone())
-        .notify_orchestrator_on_resume(false)
-        .with_member_restore_policy(MemberRestorePolicy::Eager)
-        .with_resume_restore_concurrency(BOUND)
-        .with_member_comms_identity_root(keys.path());
+        let builder = configure(
+            MobBuilder::for_resume(MobStorage::with_events_and_runtime_metadata(
+                events,
+                runtime_metadata,
+            ))
+            .with_session_service(restarted.clone())
+            .notify_orchestrator_on_resume(false)
+            .with_resume_restore_concurrency(BOUND)
+            .with_member_comms_identity_root(keys.path()),
+        );
         let handle = tokio::time::timeout(STEP, Box::pin(builder.resume()))
             .await
             .expect("the restart answers")
@@ -1506,4 +1521,121 @@ async fn a_lift_without_an_unborn_seat_opens_its_born_members_wakes_in_one_round
         "each member woke under exactly one attempt"
     );
     assert!(lifted.is_ok(), "the lift succeeds: {lifted:?}");
+}
+
+/// The second order of
+/// `a_lift_wakes_no_unborn_seat_while_a_member_it_rebuilds_is_queued_preparing_or_open`
+/// alone: the rebuilt member ahead of the seat in the plan, so that the plan
+/// reaches the seat while the member's rebuild is being prepared and its wake
+/// is open. That row runs its first order first and stops there when it
+/// fails, so this order has a failure of its own to print.
+///
+/// On main (5f05204269) the seat's wake is opened in the round that opened
+/// the rebuilt member's, so the seat's restore has started while the rebuilt
+/// member's preparation is still held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lift_wakes_no_unborn_seat_behind_a_member_it_is_rebuilding() {
+    assert_a_lift_reaches_its_unborn_seat_after_its_born_member(
+        "lift-rebuilt-before-seat-alone",
+        [Before::Built, Before::Seated],
+    )
+    .await;
+}
+
+/// The second order of
+/// `a_lift_wakes_no_unborn_seat_while_a_born_member_without_an_endpoint_is_queued_or_open`
+/// alone: the born member ahead of the seat in the plan, its wake open when
+/// the plan reaches the seat. As the row above, it gives this order a
+/// failure of its own to print.
+///
+/// On main (5f05204269) both wakes are the actor's and are opened in one
+/// round, so the seat's restore has started while the born member's is still
+/// held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lift_wakes_no_unborn_seat_behind_a_born_member_without_an_endpoint() {
+    assert_a_lift_reaches_its_unborn_seat_after_its_born_member(
+        "lift-woken-before-seat-alone",
+        [Before::BuiltWithoutEndpoint, Before::Seated],
+    )
+    .await;
+}
+
+/// A seat the plan held back is not left behind. A lift's plan reaches an
+/// unborn seat its host requires while a member with a born session is still
+/// queued behind it, and holds the seat back. The plan then wakes nothing for
+/// that member (the policy leaves it Dormant, or only verifies it), so no
+/// wake of a member with a born session is open whose close would dispatch
+/// the plan again: the same dispatch reaches the seat. The lift ends with the
+/// seat Live, built once under one wake attempt, and the born member Dormant
+/// and never built, under the default policy and under the verified one.
+///
+/// Green on main, where the plan holds no seat back, and with the seat's
+/// wait. It is red when a dispatch that held a seat back does not reach it
+/// again: the seat stays Dormant and the plan never ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lift_reaches_the_unborn_seat_it_held_once_no_born_member_is_left_in_its_plan() {
+    for (label, policy) in [
+        ("lift-held-seat-default", MemberRestorePolicy::OnDemand),
+        (
+            "lift-held-seat-verified",
+            MemberRestorePolicy::OnDemandVerified,
+        ),
+    ] {
+        let (seat, born) = (worker(0), worker(1));
+        let required = seat.clone();
+        let mob = StoppedMob::mixed_under(label, &[Before::Seated, Before::Built], |builder| {
+            builder
+                .with_member_restore_policy(policy)
+                .with_host_required_members([required])
+        })
+        .await;
+        let seat_id = dsl::AgentIdentity::from_domain(&seat);
+        let born_id = dsl::AgentIdentity::from_domain(&born);
+        let (seat_unborn, born_unborn) = {
+            let state = mob.handle.machine_state_watch_rx.borrow();
+            (
+                state.member_seat_session_unborn.contains(&seat_id),
+                state.member_seat_session_unborn.contains(&born_id),
+            )
+        };
+        assert!(
+            seat_unborn,
+            "{label}: {seat}'s seat session is unborn after the restart"
+        );
+        assert!(
+            !born_unborn,
+            "{label}: {born}'s session is born after the restart"
+        );
+
+        let attempts_before = mob.wake_attempts();
+        let lift = mob.lift();
+        let lifted = mob.join_lift(lift).await;
+        let seat_live = mob
+            .wait_for_state(|state| {
+                state.member_materialization.get(&seat_id)
+                    == Some(&dsl::MemberMaterializationPhase::Live)
+                    && !state.member_wake_attempts.contains_key(&seat_id)
+            })
+            .await;
+        let residency = mob.residency();
+        let builds = mob.builds().await;
+
+        assert!(
+            seat_live,
+            "{label}: the seat the host requires ends Live: {residency:?}"
+        );
+        assert_eq!(
+            residency[&born],
+            (Some(dsl::MemberMaterializationPhase::Dormant), false),
+            "{label}: {born}, which the plan wakes nothing for, stays Dormant"
+        );
+        assert_eq!(builds[&seat], 1, "{label}: {seat} was built once");
+        assert_eq!(builds[&born], 0, "{label}: {born} was not built");
+        assert_eq!(
+            mob.wake_attempts() - attempts_before,
+            1,
+            "{label}: one wake attempt was opened, the seat's"
+        );
+        assert!(lifted.is_ok(), "{label}: the lift succeeds: {lifted:?}");
+    }
 }

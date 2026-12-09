@@ -20,7 +20,8 @@
 //!   endpoint its runtime presents, is refused in that wake's plan step when
 //!   the endpoint carries the key another member holds: nothing of the member
 //!   is bound or journaled, and the session the wake created is rolled back
-//!   before the wake answers;
+//!   before the wake answers; the member's next wake in the same process is
+//!   refused with the recorded reason and builds nothing;
 //! * while a spawn's activation has not published the member's trusted peer,
 //!   the member's key has no wake route, whether the activation then ends in
 //!   a member, in a rollback, or meets a retire on the way;
@@ -156,6 +157,53 @@ impl KeyMob {
                 )
             })
             .count()
+    }
+
+    /// Seat `identity`, give its seat session the shared key and wake it.
+    /// The wake's restore is held at its start, before it builds anything,
+    /// until the session carries the key. Answers the seat's session, the
+    /// probe that watches the mob's wake restores from the seating on, and
+    /// the wake's answer.
+    async fn wake_seat_on_shared_key(
+        &self,
+        identity: &AgentIdentity,
+    ) -> (
+        SessionId,
+        Arc<crate::runtime::actor::member_wake_turn::MemberWakeRestoreProbe>,
+        Result<(), MobError>,
+    ) {
+        let probe = crate::runtime::actor::member_wake_turn::probe_member_wake_restores_for_test(
+            self.handle.mob_id(),
+            [identity.clone()],
+        );
+        let mut seat = SpawnMemberSpec::new("worker", identity.clone());
+        seat.runtime_mode = Some(crate::MobRuntimeMode::TurnDriven);
+        let outcomes = tokio::time::timeout(STEP, self.handle.seat_dormant_members(vec![seat]))
+            .await
+            .expect("the seat answers")
+            .expect("the seat commits");
+        let [crate::runtime::DormantSeatOutcome::Seated { session_id, .. }] = outcomes.as_slice()
+        else {
+            panic!("a fresh spec is seated: {outcomes:?}");
+        };
+        let session = session_id.clone();
+        self.service
+            .set_comms_identity_seed(&session, SHARED_KEY)
+            .await;
+        let wake = {
+            let handle = self.handle.clone();
+            let identity = identity.clone();
+            tokio::spawn(async move { handle.ensure_member_live(&identity).await })
+        };
+        tokio::time::timeout(STEP, probe.wait_for_started(1))
+            .await
+            .expect("the seat's wake reaches its restore");
+        probe.release(identity);
+        let woken = tokio::time::timeout(STEP, wake)
+            .await
+            .expect("the wake answers")
+            .expect("the wake task ends");
+        (session, probe, woken)
     }
 
     /// Spawn `identity` on a new session that loads a key of its own.
@@ -791,6 +839,124 @@ async fn a_woken_seat_whose_transport_key_another_member_holds_is_refused_before
     assert!(
         rolled_back_at_the_answer,
         "the session the wake created is rolled back by the time the wake answers"
+    );
+    let alice_listed = listed
+        .iter()
+        .find(|(member, _, _)| member.as_str() == alice.as_str())
+        .expect("the key's holder stays listed");
+    assert_eq!(
+        alice_listed.1,
+        MobMemberStatus::Active,
+        "the key's holder is listed active: {listed:?}"
+    );
+    assert_eq!(
+        alice_listed.2, None,
+        "the key's holder is listed with no error"
+    );
+    assert_eq!(
+        mob.recorded_endpoint(&alice),
+        Some(alice_endpoint),
+        "the holder keeps its endpoint"
+    );
+}
+
+/// A member a wake refused for a held key is broken, and MobMachine refuses
+/// a broken member's wake before anything runs. So the refused seat's next
+/// wake in the same process answers the recorded reason at once: it starts
+/// no restore and creates no session, and what the first refusal left is as
+/// it was. The seat's session is still unborn, the journal holds no born row
+/// for it, MobMachine records no endpoint for it, the session the first wake
+/// created is still rolled back, and the key's holder is untouched.
+///
+/// On main (5f05204269) the first wake bound the seat's session and
+/// journaled its born row before the member was refused, as the row above
+/// shows, so this row fails there where it reads the seat's session as
+/// unborn after the second wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seat_refused_for_a_held_key_is_refused_again_at_its_next_wake_and_nothing_is_built() {
+    let mob = KeyMob::on_network_comms("shared-key-woken-seat-again").await;
+    let (alice, zed) = (id("alice"), id("zed"));
+    mob.spawn_on_shared_key(&alice)
+        .await
+        .expect("the key's first member spawns");
+    let alice_endpoint = mob
+        .recorded_endpoint(&alice)
+        .expect("the first member's endpoint is recorded");
+    let (zed_session, probe, first) = mob.wake_seat_on_shared_key(&zed).await;
+    assert!(
+        first.is_err(),
+        "the first wake of a member whose key another member holds fails: {first:?}"
+    );
+    assert_eq!(
+        probe.started(),
+        vec![zed.clone()],
+        "the first wake ran one restore"
+    );
+
+    let again = tokio::time::timeout(STEP, mob.handle.ensure_member_live(&zed))
+        .await
+        .expect("the second wake answers");
+    // Read at the second wake's answer, before anything else is waited for.
+    let restores = probe.started();
+    let rolled_back = mob.service.test_is_session_archived(&zed_session).await;
+    let unborn = mob.seat_session_unborn(&zed);
+    let born_rows = mob.born_rows(&zed).await;
+    let listed = mob.listed().await;
+    let creates = mob
+        .service
+        .recorded_create_requests()
+        .await
+        .iter()
+        .filter(|record| record.session_id == zed_session)
+        .count();
+
+    let held_key_reason = crate::runtime::builder::member_endpoint_key_held_reason(&zed);
+    let Err(MobError::MemberRestoreFailed { reason, .. }) = &again else {
+        panic!("a broken member's wake is refused as a failed restore: {again:?}");
+    };
+    assert_caller_text(reason, &zed, &alice, &alice_endpoint);
+    assert!(
+        reason.contains(&held_key_reason),
+        "the second wake answers the recorded reason of a held key: {reason}"
+    );
+    assert_eq!(
+        restores,
+        vec![zed.clone()],
+        "the second wake started no restore"
+    );
+    assert_eq!(creates, 1, "the second wake created no session");
+    let zed_listed = listed
+        .iter()
+        .find(|(member, _, _)| member.as_str() == zed.as_str())
+        .expect("the refused member stays listed");
+    assert_eq!(
+        zed_listed.1,
+        MobMemberStatus::Broken,
+        "the refused member is still listed broken: {listed:?}"
+    );
+    let listed_reason = zed_listed
+        .2
+        .as_deref()
+        .expect("the broken member carries its reason");
+    assert!(
+        listed_reason.contains(&held_key_reason),
+        "the member is still listed with the reason of a held key: {listed_reason}"
+    );
+    assert!(
+        unborn,
+        "the refused seat's session is still unborn after its second wake"
+    );
+    assert_eq!(
+        born_rows, 0,
+        "no born row is journaled for the refused seat"
+    );
+    assert!(
+        mob.recorded_endpoint(&zed).is_none(),
+        "MobMachine records no endpoint for the refused member"
+    );
+    assert!(
+        rolled_back,
+        "the session the first wake created is still rolled back"
     );
     let alice_listed = listed
         .iter()

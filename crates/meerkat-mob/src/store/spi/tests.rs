@@ -3133,3 +3133,393 @@ async fn the_last_releases_reader_refuses_a_host_store_entry_written_for_a_host_
         body.len(),
     );
 }
+
+// A scope is handed, when it is let go, to the call that queued for it, and
+// that call's task is woken where the scope was let go. Let go by a task on
+// a worker of a multi-thread runtime, the task is woken on that worker and
+// no other worker takes it. A write lets its scopes go through the realm's
+// hand-over record, which lets a scope with a call queued go on a thread of
+// the store's own. The rows ask the same of a read: a read of the storage
+// that ends in a task which then holds its worker leaves the mob scope to
+// the read queued behind it, and a read made on another thread is served.
+// The control's task gives its worker up instead.
+mod a_read_lets_its_scopes_go_as_a_write_does {
+    use super::*;
+
+    /// How long the read made on the thread outside may take.
+    const BOUND: Duration = Duration::from_secs(5);
+
+    /// How the row's task waits for the thread outside once its read ended.
+    #[derive(Clone, Copy)]
+    enum Wait {
+        /// In place, holding its worker: what a synchronous wait does.
+        InPlace,
+        /// Giving its worker up between looks: the control.
+        Yielding,
+    }
+
+    /// What the thread outside the row's runtime saw.
+    struct Outside {
+        /// Whether its read answered within [`BOUND`].
+        served: bool,
+        /// Whether a task it spawned on the row's runtime, right before its
+        /// read, ran within [`BOUND`]: the runtime had a worker to spare.
+        spare_worker_ran: bool,
+    }
+
+    fn read_row(wait: Wait) -> Outside {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("the row's runtime");
+        let row_runtime = runtime.handle().clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Outside>();
+        runtime.spawn(async move {
+            let host = Arc::new(MemoryHost::default());
+            let process = start(&host, "mob").await;
+            let storage = process.stores.storage();
+
+            // A thread of no runtime of the row's. On the signal it spawns
+            // a task on the row's runtime, to see whether a worker is free,
+            // reads the storage on a runtime of its own, and reports.
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let (report_tx, report_rx) = std::sync::mpsc::channel::<Outside>();
+            std::thread::spawn({
+                let events = Arc::clone(&storage.events);
+                move || {
+                    let own = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("the outside thread's runtime");
+                    if go_rx.recv().is_err() {
+                        return;
+                    }
+                    let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+                    row_runtime.spawn(async move {
+                        let _ = ran_tx.send(());
+                    });
+                    let served = own.block_on(async {
+                        matches!(
+                            tokio::time::timeout(BOUND, events.latest_cursor()).await,
+                            Ok(Ok(_))
+                        )
+                    });
+                    let spare_worker_ran = ran_rx.recv_timeout(BOUND).is_ok();
+                    let _ = report_tx.send(Outside {
+                        served,
+                        spare_worker_ran,
+                    });
+                }
+            });
+
+            // From a poll of its own, whatever the setup above did: a worker
+            // stops using its LIFO slot after a few tasks in a row from it,
+            // and a task that yields is polled next from the run queue.
+            tokio::task::yield_now().await;
+
+            // This task's own read of the storage, kept inside by the lock
+            // of the in-memory log: it has the mob scope and waits there.
+            let in_memory = process.stores.bundle.events.aggregate.write().await;
+            let mut own_read = Box::pin(storage.events.replay_all());
+            let inside = tokio::select! {
+                biased;
+                _ = &mut own_read => false,
+                () = std::future::ready(()) => true,
+            };
+            assert!(
+                inside,
+                "the own read answered while the in-memory log was locked"
+            );
+
+            // A read from another task of this runtime. It says that it
+            // started and, in the same poll, queues for the mob scope: when
+            // this task runs again, the read is queued.
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let _queued = tokio::spawn({
+                let events = Arc::clone(&storage.events);
+                async move {
+                    let _ = started_tx.send(());
+                    events.latest_cursor().await.map(|_| ())
+                }
+            });
+            started_rx.await.expect("the queued read starts");
+
+            // The own read ends, and this task goes on to its wait without
+            // yielding in between.
+            drop(in_memory);
+            let ended = tokio::select! {
+                biased;
+                read = &mut own_read => Some(read),
+                () = std::future::ready(()) => None,
+            };
+            ended
+                .expect("the own read ends at once when the in-memory log is free")
+                .expect("the own read answers");
+            let _ = go_tx.send(());
+            let outside = match wait {
+                Wait::InPlace => report_rx
+                    .recv_timeout(BOUND * 3)
+                    .expect("the thread outside reports"),
+                Wait::Yielding => loop {
+                    match report_rx.try_recv() {
+                        Ok(outside) => break outside,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            panic!("the thread outside ended without a report")
+                        }
+                    }
+                },
+            };
+            let _ = done_tx.send(outside);
+        });
+        let outside = done_rx.recv_timeout(BOUND * 4);
+        runtime.shutdown_background();
+        outside.expect("the row's task reports")
+    }
+
+    fn assert_served(outside: &Outside) {
+        assert!(
+            outside.spare_worker_ran,
+            "the row's runtime had no worker to spare: the row shows nothing"
+        );
+        assert!(
+            outside.served,
+            "a read of the storage made on another thread was not served within {BOUND:?} while \
+             the worker whose task ended a read of it waited; the runtime's other worker was idle"
+        );
+    }
+
+    #[test]
+    fn a_read_ended_by_a_task_that_then_waits_leaves_the_scope_to_a_read_on_another_thread() {
+        assert_served(&read_row(Wait::InPlace));
+    }
+
+    #[test]
+    fn a_read_ended_by_a_task_that_then_yields_leaves_the_scope_to_a_read_on_another_thread() {
+        assert_served(&read_row(Wait::Yielding));
+    }
+}
+
+// The identity write fence of a host store realm holds the storage's
+// identity scope while a fenced runtime write runs. It takes the scope's
+// cell directly: the fence is synchronous, and answers Backoff when the
+// scope is taken. The rows ask of it what the rows above ask of a read: a
+// fenced write that ends in a task which then holds its worker leaves the
+// identity scope to the call queued behind it, and a read of the identity
+// authority made on another thread is served. The control's task gives its
+// worker up instead.
+#[cfg(feature = "runtime-adapter")]
+mod a_fenced_runtime_write_lets_the_identity_scope_go_as_a_write_does {
+    use super::*;
+    use meerkat_runtime::{
+        RuntimeStoreError, RuntimeStoreWriteFence, RuntimeStoreWriteFenceOutcome,
+    };
+
+    /// How long the read made on the thread outside may take.
+    const BOUND: Duration = Duration::from_secs(5);
+
+    /// How the row's task waits for the thread outside once its fenced
+    /// write ended.
+    #[derive(Clone, Copy)]
+    enum Wait {
+        /// In place, holding its worker: what a synchronous wait does.
+        InPlace,
+        /// Giving its worker up between looks: the control.
+        Yielding,
+    }
+
+    /// What the thread outside the row's runtime saw.
+    struct Outside {
+        /// Whether its read answered within [`BOUND`].
+        served: bool,
+        /// Whether a task it spawned on the row's runtime, right before its
+        /// read, ran within [`BOUND`]: the runtime had a worker to spare.
+        spare_worker_ran: bool,
+    }
+
+    /// The fence the identity fence stands around: it runs the write.
+    struct Admit;
+
+    impl RuntimeStoreWriteFence for Admit {
+        fn execute_if_current(
+            &self,
+            operation: Box<dyn FnOnce() -> Result<(), RuntimeStoreError> + '_>,
+        ) -> Result<RuntimeStoreWriteFenceOutcome, RuntimeStoreError> {
+            operation().map(|()| RuntimeStoreWriteFenceOutcome::Applied)
+        }
+    }
+
+    fn fenced_write_row(wait: Wait) -> Outside {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("the row's runtime");
+        let row_runtime = runtime.handle().clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Outside>();
+        runtime.spawn(async move {
+            let host = Arc::new(MemoryHost::default());
+            let process = start(&host, "mob").await;
+            let storage = process.stores.storage();
+            let bundle = &process.stores.bundle;
+            let fence = stores::SpiIdentityRuntimeWriteFence::over(bundle, Arc::new(Admit));
+            let identity_cell = bundle.realm.cell(&bundle.identity_scope);
+            let mob_id = MobId::from("mob");
+            let absent = AgentIdentity::from("absent");
+
+            // A thread of no runtime of the row's. On the signal it spawns
+            // a task on the row's runtime, to see whether a worker is free,
+            // reads the identity authority on a runtime of its own, and
+            // reports.
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let (report_tx, report_rx) = std::sync::mpsc::channel::<Outside>();
+            std::thread::spawn({
+                let identity = Arc::clone(&storage.identity);
+                let mob_id = mob_id.clone();
+                let absent = absent.clone();
+                move || {
+                    let own = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("the outside thread's runtime");
+                    if go_rx.recv().is_err() {
+                        return;
+                    }
+                    let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+                    row_runtime.spawn(async move {
+                        let _ = ran_tx.send(());
+                    });
+                    let served = own.block_on(async {
+                        matches!(
+                            tokio::time::timeout(
+                                BOUND,
+                                identity.observe_identity_intent(&mob_id, &absent)
+                            )
+                            .await,
+                            Ok(Ok(_))
+                        )
+                    });
+                    let spare_worker_ran = ran_rx.recv_timeout(BOUND).is_ok();
+                    let _ = report_tx.send(Outside {
+                        served,
+                        spare_worker_ran,
+                    });
+                }
+            });
+
+            // A read of the identity authority from another task of this
+            // runtime. It waits to be told that the fenced write has the
+            // identity scope, says that it starts and, in the same poll,
+            // queues for that scope.
+            let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
+            let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+            let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+            let _queued = tokio::spawn({
+                let identity = Arc::clone(&storage.identity);
+                let mob_id = mob_id.clone();
+                let absent = absent.clone();
+                async move {
+                    let _ = parked_tx.send(());
+                    if held_rx.await.is_err() {
+                        return;
+                    }
+                    let _ = started_tx.send(());
+                    let _ = identity.observe_identity_intent(&mob_id, &absent).await;
+                }
+            });
+            // The read's task has run once and waits: a task that was only
+            // spawned would stay with this task's worker while the fenced
+            // write holds that worker.
+            parked_rx.await.expect("the read's task runs");
+            // It is told from a thread of no runtime, so that the worker
+            // this task does not hold takes it.
+            let (tell_tx, tell_rx) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                if tell_rx.recv().is_ok() {
+                    let _ = held_tx.send(());
+                }
+            });
+
+            // From a poll of its own, whatever the setup above did: a worker
+            // stops using its LIFO slot after a few tasks in a row from it,
+            // and a task that yields is polled next from the run queue.
+            tokio::task::yield_now().await;
+
+            // The fenced write. It runs under the identity scope's lock and
+            // stays there until the read has queued for that scope.
+            let outcome = fence.execute_if_current(Box::new(|| {
+                let holders = Arc::strong_count(&identity_cell);
+                let _ = tell_tx.send(());
+                started_rx
+                    .recv_timeout(BOUND)
+                    .expect("the read starts while the fenced write runs");
+                // The read holds the scope's cell from the moment it asks
+                // the realm for it, an instant before it joins the queue.
+                let asked_by = std::time::Instant::now() + BOUND;
+                while Arc::strong_count(&identity_cell) <= holders {
+                    assert!(
+                        std::time::Instant::now() < asked_by,
+                        "the read did not ask for the identity scope"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(())
+            }));
+            assert!(
+                matches!(outcome, Ok(RuntimeStoreWriteFenceOutcome::Applied)),
+                "the fenced write ran"
+            );
+
+            // The fenced write ended, and this task goes on to its wait
+            // without yielding in between.
+            let _ = go_tx.send(());
+            let outside = match wait {
+                Wait::InPlace => report_rx
+                    .recv_timeout(BOUND * 3)
+                    .expect("the thread outside reports"),
+                Wait::Yielding => loop {
+                    match report_rx.try_recv() {
+                        Ok(outside) => break outside,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            panic!("the thread outside ended without a report")
+                        }
+                    }
+                },
+            };
+            let _ = done_tx.send(outside);
+        });
+        let outside = done_rx.recv_timeout(BOUND * 4);
+        runtime.shutdown_background();
+        outside.expect("the row's task reports")
+    }
+
+    fn assert_served(outside: &Outside) {
+        assert!(
+            outside.spare_worker_ran,
+            "the row's runtime had no worker to spare: the row shows nothing"
+        );
+        assert!(
+            outside.served,
+            "a read of the identity authority made on another thread was not served within \
+             {BOUND:?} while the worker whose task ended a fenced write waited; the runtime's \
+             other worker was idle"
+        );
+    }
+
+    #[test]
+    fn a_fenced_write_ended_by_a_task_that_then_waits_leaves_the_scope_to_a_read_elsewhere() {
+        assert_served(&fenced_write_row(Wait::InPlace));
+    }
+
+    #[test]
+    fn a_fenced_write_ended_by_a_task_that_then_yields_leaves_the_scope_to_a_read_elsewhere() {
+        assert_served(&fenced_write_row(Wait::Yielding));
+    }
+}

@@ -148,9 +148,68 @@ pub struct CompositeDispatcher {
     /// the exact registration that resolved it. Invariant: any change to
     /// which owner wins a tool name must advance this generation.
     builtin_registration_epoch: u64,
+    /// The definitions built for the tools this composite lists, kept for
+    /// one registration generation ([`KeptDefinitions`]).
+    kept_definitions: std::sync::Mutex<KeptDefinitions>,
+}
+
+/// The definitions a composite has built for the tools it lists.
+///
+/// A local tool's definition is read from the tool as it was registered:
+/// its name, its documentation and its argument schema, and for the model
+/// switch the model list and for the shell the job manager's bindings it
+/// was built with. None of that changes while the tool stays registered,
+/// so the definition is built at the first listing after a registration
+/// and listed from then on.
+///
+/// A tool is registered, replaced or removed only through a method that
+/// advances the composite's registration generation. The first listing
+/// after one finds another generation here and drops everything kept, so
+/// no definition built for an earlier registration is listed after it. The
+/// definitions go with the composite.
+#[derive(Default)]
+struct KeptDefinitions {
+    /// The registration generation the kept definitions were built in.
+    generation: u64,
+    /// By tool name: the definition of the local tool that owns the name.
+    by_name: std::collections::HashMap<&'static str, Arc<ToolDef>>,
 }
 
 impl CompositeDispatcher {
+    /// The definition a listing shows for the local tool `tool`, where
+    /// `owner` is the local tool that owns its name
+    /// ([`Self::local_tool_owner`]).
+    ///
+    /// The owner's definition is built once in a registration generation.
+    /// Two definitions are built at every listing, as before: the image
+    /// tool's, whose description states what the host's planner documents
+    /// at the moment it is listed, and that of a tool that is listed under
+    /// a name another tool owns, which no constructor or registration
+    /// produces.
+    fn listed_definition(&self, tool: &dyn BuiltinTool, owner: &dyn BuiltinTool) -> Arc<ToolDef> {
+        let name = tool.name();
+        #[cfg(not(target_arch = "wasm32"))]
+        if IMAGE_GENERATION_TOOL_NAMES.contains(&name) {
+            return Arc::new(tool.def());
+        }
+        if !std::ptr::addr_eq(tool, owner) {
+            return Arc::new(tool.def());
+        }
+        let mut kept = self
+            .kept_definitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.generation != self.builtin_registration_epoch {
+            kept.by_name.clear();
+            kept.generation = self.builtin_registration_epoch;
+        }
+        Arc::clone(
+            kept.by_name
+                .entry(name)
+                .or_insert_with(|| Arc::new(tool.def())),
+        )
+    }
+
     fn next_execution_authority_id() -> u64 {
         NEXT_BUILTIN_EXECUTION_AUTHORITY_ID.fetch_add(1, Ordering::Relaxed)
     }
@@ -453,6 +512,7 @@ impl CompositeDispatcher {
             allowed_tools,
             execution_authority_id: Self::next_execution_authority_id(),
             builtin_registration_epoch: 0,
+            kept_definitions: std::sync::Mutex::default(),
         })
     }
 
@@ -514,6 +574,7 @@ impl CompositeDispatcher {
             allowed_tools,
             execution_authority_id: Self::next_execution_authority_id(),
             builtin_registration_epoch: 0,
+            kept_definitions: std::sync::Mutex::default(),
         })
     }
 
@@ -571,6 +632,7 @@ impl CompositeDispatcher {
             allowed_tools: HashSet::new(),
             execution_authority_id: Self::next_execution_authority_id(),
             builtin_registration_epoch: 0,
+            kept_definitions: std::sync::Mutex::default(),
         };
         dispatcher.register_skill_tools(SkillToolSet::new(engine));
         dispatcher
@@ -1036,22 +1098,16 @@ impl AgentToolDispatcher for CompositeDispatcher {
         // `local_tool_owner`), so advertisement can never disagree with
         // dispatch about who handles a colliding name.
         for tool in &self.builtin_tools {
-            if matches!(
-                self.local_tool_owner(tool.name()),
-                Some(ResolvedToolOwner::Builtin(_))
-            ) {
-                tools.push(Arc::new(tool.def()));
+            if let Some(ResolvedToolOwner::Builtin(owner)) = self.local_tool_owner(tool.name()) {
+                tools.push(self.listed_definition(tool.as_ref(), owner));
             }
         }
 
         #[cfg(feature = "skills")]
         if let Some(ref skill) = self.skill_tools {
             for tool in skill.tools() {
-                if matches!(
-                    self.local_tool_owner(tool.name()),
-                    Some(ResolvedToolOwner::Skill(_))
-                ) {
-                    tools.push(Arc::new(tool.def()));
+                if let Some(ResolvedToolOwner::Skill(owner)) = self.local_tool_owner(tool.name()) {
+                    tools.push(self.listed_definition(tool, owner));
                 }
             }
         }
@@ -1156,13 +1212,13 @@ impl AgentToolDispatcher for CompositeDispatcher {
         // precedence owner (`resolve_tool_owner`, whose local steps are
         // `local_tool_owner`).
         for tool in &self.builtin_tools {
-            if matches!(
-                self.local_tool_owner(tool.name()),
-                Some(ResolvedToolOwner::Builtin(_))
-            ) {
+            if let Some(ResolvedToolOwner::Builtin(owner)) = self.local_tool_owner(tool.name()) {
                 catalog.push(
-                    ToolCatalogEntry::session_inline(Arc::new(tool.def()), true)
-                        .with_execution_contract(tool.execution_contract()),
+                    ToolCatalogEntry::session_inline(
+                        self.listed_definition(tool.as_ref(), owner),
+                        true,
+                    )
+                    .with_execution_contract(tool.execution_contract()),
                 );
             }
         }
@@ -1170,12 +1226,9 @@ impl AgentToolDispatcher for CompositeDispatcher {
         #[cfg(feature = "skills")]
         if let Some(ref skill) = self.skill_tools {
             for tool in skill.tools() {
-                if matches!(
-                    self.local_tool_owner(tool.name()),
-                    Some(ResolvedToolOwner::Skill(_))
-                ) {
+                if let Some(ResolvedToolOwner::Skill(owner)) = self.local_tool_owner(tool.name()) {
                     catalog.push(
-                        ToolCatalogEntry::session_inline(Arc::new(tool.def()), true)
+                        ToolCatalogEntry::session_inline(self.listed_definition(tool, owner), true)
                             .with_execution_contract(tool.execution_contract()),
                     );
                 }
@@ -1661,6 +1714,8 @@ impl AgentToolDispatcher for CompositeDispatcher {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod builtin_owner_tests;
+#[cfg(all(test, feature = "skills", not(target_arch = "wasm32")))]
+mod kept_definition_rows;
 
 #[cfg(all(test, unix))]
 mod shell_beside_file_tools_tests;
@@ -1953,6 +2008,89 @@ mod tests {
             blob_store: Arc::new(TestBlobStore::default()),
             executor: Arc::new(NeverImageExecutor),
         }
+    }
+
+    /// A planner whose provider documentation the row changes.
+    struct DocumentingImagePlanner(std::sync::Mutex<Vec<String>>);
+
+    impl meerkat_core::image_generation::ImageGenerationPlanner for DocumentingImagePlanner {
+        fn resolve_image_generation_plan(
+            &self,
+            _status: &meerkat_core::image_generation::SessionModelRoutingStatus,
+            _operation_id: meerkat_core::ImageOperationId,
+            _request: &meerkat_core::image_generation::GenerateImageRequest,
+        ) -> Result<
+            meerkat_core::image_generation::ImageGenerationResolvedPlan,
+            meerkat_core::image_generation::ImageOperationDenialReason,
+        > {
+            unreachable!("the row plans no image")
+        }
+
+        fn infer_provider_for_model(
+            &self,
+            _model: &str,
+        ) -> Option<meerkat_core::image_generation::ProviderId> {
+            None
+        }
+
+        fn provider_documentation(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// The image tool's description names what the host's planner documents
+    /// at the moment the tools are listed, so its definition is built at
+    /// every listing: a planner that documents something else is shown at
+    /// the next listing.
+    #[test]
+    fn the_image_tool_definition_follows_its_planner_at_every_listing() {
+        let planner = Arc::new(DocumentingImagePlanner(std::sync::Mutex::new(vec![
+            "first provider parameters".to_string(),
+        ])));
+        let mut dispatcher = CompositeDispatcher::new(
+            Arc::new(MemoryTaskStore::new()),
+            &BuiltinToolConfig::default(),
+            Some(test_project_root()),
+            None,
+            None,
+            None,
+        )
+        .expect("composite dispatcher");
+        dispatcher.register_image_generation_tool(
+            crate::builtin::image_generation::ImageGenerationToolRuntime {
+                planner: Arc::clone(&planner)
+                    as Arc<dyn meerkat_core::image_generation::ImageGenerationPlanner>,
+                ..rejecting_image_runtime("unused by the row")
+            },
+            ToolCategoryOverride::Enable,
+        );
+        let described = |dispatcher: &CompositeDispatcher| {
+            let in_catalog = dispatcher
+                .tool_catalog()
+                .iter()
+                .find(|entry| entry.tool.name == "generate_image")
+                .map(|entry| entry.tool.description.clone())
+                .expect("generate_image is in the catalogue");
+            let in_tools = dispatcher
+                .tools()
+                .iter()
+                .find(|tool| tool.name == "generate_image")
+                .map(|tool| tool.description.clone())
+                .expect("generate_image is in the tool list");
+            assert_eq!(in_catalog, in_tools);
+            in_catalog
+        };
+
+        for _ in 0..3 {
+            assert!(described(&dispatcher).contains("first provider parameters"));
+        }
+        *planner.0.lock().unwrap() = vec!["second provider parameters".to_string()];
+        let later = described(&dispatcher);
+        assert!(
+            later.contains("second provider parameters")
+                && !later.contains("first provider parameters"),
+            "the listing after the planner changed shows what it documents now: {later}"
+        );
     }
 
     struct MarkerWebSearchExecutor {

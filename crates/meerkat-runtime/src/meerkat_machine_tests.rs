@@ -60088,9 +60088,12 @@ async fn execute_runtime_parity_probe_inner(
     let mut before = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
     // The State is read with no await between the read and the call, and
     // again with none between the call's return and the read. The test runs
-    // on a current-thread runtime, so no other task runs in either gap: the
-    // two States are what the call started from and what it left. The fork
-    // is taken with the first read: the same State, as an authority.
+    // on a current-thread runtime, so no other task of this runtime runs in
+    // either gap. An attached session's loop and an admission's boundary
+    // work run on the process's own runtimes, on threads this runtime does
+    // not order; the hold below keeps them out of the second gap. The two
+    // States are what the call started from and what it left. The fork is
+    // taken with the first read: the same State, as an authority.
     let state_before = read_state();
     let fork = authority.as_ref().map(|authority| {
         authority
@@ -60098,12 +60101,45 @@ async fn execute_runtime_parity_probe_inner(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fork()
     });
+    // An accepted input's wake is not part of the call: the admission hands
+    // it to boundary work on the process's cleanup runtime, and an attached
+    // session's loop runs on the process's serving runtime. Left alone, the
+    // loop can run the accepted input before the State after the call is
+    // read, on a host busy enough to keep this thread waiting. The boundary
+    // work owns the session's mutation gate and the wake, so it is held from
+    // before the call until that read.
+    let boundary_work_release = matches!(
+        probe,
+        RuntimeParityProbeInput::Ingest
+            | RuntimeParityProbeInput::AcceptWithCompletion
+            | RuntimeParityProbeInput::AcceptWithoutWake
+    )
+    .then(|| {
+        let (entered, _) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        *fixture
+            .adapter
+            .test_accepted_boundary_work_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((entered, held));
+        release
+    });
     let result = tokio::time::timeout(
         RUNTIME_PARITY_PROBE_DEADLINE,
         runtime_parity_probed_call(&fixture, probe, prepared.command),
     )
     .await;
     let state_after = read_state();
+    // A refused admission started no boundary work: its hold is taken back.
+    drop(
+        fixture
+            .adapter
+            .test_accepted_boundary_work_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(),
+    );
+    drop(boundary_work_release);
     let mut after = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
     let fork = fork
         .zip(state_after.as_ref())
@@ -62894,7 +62930,10 @@ fn runtime_parity_verdict_fails_each_kind_of_row() {
 /// listed fields, eight cells that change one, all three numbers pinned).
 /// Such a row shows that the oracle fires the command's own arm from the
 /// State the call started in, and that the State the call left equals the
-/// oracle's in every other compared field.
+/// oracle's in every other compared field. What the call left is the State
+/// before the accepted input's boundary work runs: that work owns the wake
+/// of an attached session's loop, and the probe holds it until the State is
+/// read, so no such row shows the loop's run of the input.
 ///
 /// An agreeing row on an arm that changes nothing shows that the State is
 /// what the arm leaves, not that the input was staged. The arms of

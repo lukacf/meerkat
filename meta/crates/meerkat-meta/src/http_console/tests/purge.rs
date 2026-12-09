@@ -33,7 +33,7 @@ fn purge_requires_agent_memory_admin_on_the_identity_or_unscoped() {
         ),
         Some(vec![(
             crate::access::ACTION_AGENT_MEMORY_ADMIN,
-            Some(IDENTITY.to_string())
+            super::super::ConsoleRequirementTarget::from(IDENTITY)
         )])
     );
     for params in [
@@ -43,7 +43,10 @@ fn purge_requires_agent_memory_admin_on_the_identity_or_unscoped() {
     ] {
         assert_eq!(
             super::super::console_rpc_access_requirements("meta/agent_memory/purge", &params),
-            Some(vec![(crate::access::ACTION_AGENT_MEMORY_ADMIN, None)]),
+            Some(vec![(
+                crate::access::ACTION_AGENT_MEMORY_ADMIN,
+                super::super::ConsoleRequirementTarget::NoAgent
+            )]),
             "{params}"
         );
     }

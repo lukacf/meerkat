@@ -260,7 +260,10 @@ fn fork_member_is_gated_as_a_spawn_of_the_side_chat() {
             "meta/fork_member",
             &json!({ "source_member_id": "alpha", "agent_identity": "alpha-side" }),
         ),
-        Some(vec![(ACTION_AGENT_SPAWN, Some("alpha-side".to_string()))])
+        Some(vec![(
+            ACTION_AGENT_SPAWN,
+            ConsoleRequirementTarget::from("alpha-side")
+        )])
     );
     assert!(is_console_mutating_rpc_method("meta/fork_member"));
     assert!(crate::rpc::CANDIDATE_LAUNCH_REFUSED_METHODS.contains(&"meta/fork_member"));

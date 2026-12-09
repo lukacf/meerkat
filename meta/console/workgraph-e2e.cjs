@@ -247,7 +247,7 @@ async function runBrowserChecks(page, baseUrl, seeded) {
   );
   assert.equal(
     ((await page.locator('[data-testid="workgraph-scope"]').textContent()) ?? "").trim(),
-    "5 open items · 1 finished item hidden (1 completed)",
+    "5 open items · 1 finished item hidden",
     "the panel says how much it shows and how much it hides",
   );
   // The same default in the Outline: the completed child has no row.

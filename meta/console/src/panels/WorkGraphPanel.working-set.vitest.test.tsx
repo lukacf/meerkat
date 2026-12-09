@@ -47,7 +47,7 @@ function workingSet(overrides: Partial<WorkGraphPanelData> = {}): WorkGraphPanel
     capturedAt: "2026-11-18T12:00:00Z",
     readyItemIds: ["tag", "triage"],
     finishedHeld: false,
-    finishedCounts: { completed: 5, cancelled: 1, failed: 1 },
+    finishedCounts: { total: 7, failed: 1 },
     activity: { state: "unread", cut: false, readAt: null },
     unavailable: false,
     denied: false,
@@ -99,14 +99,16 @@ describe("WorkGraph panel over the working set", () => {
   it("counts the finished items it does not hold from the runtime's counts", () => {
     const { view, onWantFinished } = mount(workingSet());
     // Five open items here; seven finished ones the runtime counted.
-    expect(scope(view)).toBe("5 open items · 7 finished items hidden (5 completed, 1 cancelled, 1 failed)");
+    expect(scope(view)).toBe("5 open items · 7 finished items hidden (1 failed)");
     expect(text(view, "workgraph-summary")).toContain("12 items");
     expect(text(view, "workgraph-summary")).toContain("1 failed");
-    // Done counts the completed ones of the whole ledger.
+    // The runtime says how many finished and how many of those failed,
+    // not how each one ended: the figure reads Finished, not Done.
     const done = text(view, "workgraph-glance:done");
-    expect(done).toContain("5");
+    expect(done).toContain("Finished");
+    expect(done).toContain("7");
     expect(done).toContain("12");
-    expect(done).toContain("1 cancelled · 1 failed");
+    expect(done).toContain("1 failed");
     // A goal's card counts its open items: how many are done is not known
     // without the finished rows.
     const goal = text(view, "workgraph-panel-item:ship");
@@ -156,14 +158,14 @@ describe("WorkGraph panel over the working set", () => {
   });
 
   it("offers no finished items where the runtime counted none", () => {
-    const { view } = mount(workingSet({ finishedCounts: { completed: 0, cancelled: 0, failed: 0 } }));
+    const { view } = mount(workingSet({ finishedCounts: { total: 0, failed: 0 } }));
     expect(scope(view)).toBe("5 open items");
     expect(view.queryByTestId("workgraph-goal-finished:ship")).toBeNull();
     expect(view.queryByTestId("workgraph-show-finished")).toBeNull();
   });
 
   it("says there is no open work when every item finished, from the counts alone", () => {
-    const { view, onWantFinished } = mount(workingSet({ items: [], edges: [], readyItemIds: [], finishedCounts: { completed: 3, cancelled: 0, failed: 0 } }));
+    const { view, onWantFinished } = mount(workingSet({ items: [], edges: [], readyItemIds: [], finishedCounts: { total: 3, failed: 0 } }));
     const state = view.getByTestId("workgraph-nothing-shown");
     expect(state.textContent).toContain("No open work");
     expect(state.textContent).toContain("3 finished items hidden");
@@ -174,7 +176,7 @@ describe("WorkGraph panel over the working set", () => {
   });
 
   it("says the ledger is empty when it holds no open item and the runtime counts no finished one", () => {
-    const { view } = mount(workingSet({ items: [], edges: [], readyItemIds: [], finishedCounts: { completed: 0, cancelled: 0, failed: 0 } }));
+    const { view } = mount(workingSet({ items: [], edges: [], readyItemIds: [], finishedCounts: { total: 0, failed: 0 } }));
     expect(view.getByTestId("workgraph-empty")).toBeTruthy();
     expect(view.queryByTestId("workgraph-nothing-shown")).toBeNull();
   });
@@ -231,7 +233,7 @@ describe("WorkGraph panel, the item a person has open", () => {
     expect(drawerTitle(view)).toBe("Write the notes");
     // It is among the runtime's counts: nothing is counted twice, and
     // finished items stay hidden.
-    expect(scope(view)).toBe("5 open items · 7 finished items hidden (5 completed, 1 cancelled, 1 failed)");
+    expect(scope(view)).toBe("5 open items · 7 finished items hidden (1 failed)");
     expect(text(view, "workgraph-summary")).toContain("12 items");
     expect(view.getByTestId("workgraph-show-finished").getAttribute("aria-pressed")).toBe("false");
     expect(onWantFinished.mock.calls.map((call) => call[0])).toEqual([false]);
@@ -252,13 +254,13 @@ describe("WorkGraph panel, the item a person has open", () => {
       items: [...LIVE.filter((entry) => entry.id !== "tag"), done],
       edges: LIVE_EDGES.filter((edge) => edge.from_id !== "tag"),
       readyItemIds: ["triage"],
-      finishedCounts: { completed: 6, cancelled: 1, failed: 1 },
+      finishedCounts: { total: 8, failed: 1 },
     }));
     expect(view.getByTestId("workgraph-drawer").textContent).toContain("Tag the commit");
     expect(view.getByTestId("workgraph-drawer").textContent).toContain("Completed");
     // The list no longer shows it, and it is not counted twice.
     expect(view.queryByTestId("workgraph-panel-item:tag")).toBeNull();
-    expect(scope(view)).toBe("4 open items · 8 finished items hidden (6 completed, 1 cancelled, 1 failed)");
+    expect(scope(view)).toBe("4 open items · 8 finished items hidden (1 failed)");
     expect(wants(onKeepItem)).toBe("tag");
     expect(onWantFinished.mock.calls.map((call) => call[0])).toEqual([false]);
     fireEvent.click(view.getByRole("button", { name: /close/i }));
@@ -298,7 +300,7 @@ describe("WorkGraph panel, a goal whose finished items were opened", () => {
     // Another ledger: the goal is not in it, and nothing on screen could
     // close it.
     const other = [item("alpha", 1, { title: "Draft the plan" })];
-    update(workingSet({ items: other, edges: [], readyItemIds: ["alpha"], finishedCounts: { completed: 0, cancelled: 0, failed: 0 } }));
+    update(workingSet({ items: other, edges: [], readyItemIds: ["alpha"], finishedCounts: { total: 0, failed: 0 } }));
     expect(wants(onWantFinished)).toBe(false);
     // The first ledger again: the goal's finished items are not open.
     update(workingSet());

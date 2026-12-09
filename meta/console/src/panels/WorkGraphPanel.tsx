@@ -1133,13 +1133,14 @@ export function WorkGraphPanel({
   const capturedLabel = formatWorkGraphTimestamp(data.capturedAt, { date: true, seconds: true });
   const counts = model.counts;
   // The finished items of the ledger: the model's own while it holds their
-  // rows, otherwise the runtime's counts (`known` false: it gave none).
+  // rows; otherwise the runtime's counts, which say how many finished and
+  // how many of those failed (`known` false: it gave none).
   const finishedFigures = finishedHeld
-    ? { completed: counts.completed, cancelled: counts.cancelled, failed: counts.failed, known: true }
+    ? { total: counts.completed + counts.cancelled + counts.failed, failed: counts.failed, known: true }
     : data.finishedCounts
       ? { ...data.finishedCounts, known: true }
-      : { completed: 0, cancelled: 0, failed: 0, known: false };
-  const finishedTotal = finishedFigures.completed + finishedFigures.cancelled + finishedFigures.failed;
+      : { total: 0, failed: 0, known: false };
+  const finishedTotal = finishedFigures.total;
   // The unfinished items held. (While finished rows are not held the model
   // may still hold a finished item: the one a person has open.)
   const liveCount = counts.total - counts.completed - counts.cancelled - counts.failed;
@@ -1671,29 +1672,42 @@ export function WorkGraphPanel({
       />
       {showFigures ? (
         <GlanceStrip ariaLabel="Work at a glance" testId="workgraph-glance" className="workgraph__glance">
-          {finishedFigures.known ? (
+          {finishedHeld ? (
             <FigureTile
               hero
               label="Done"
-              value={finishedFigures.completed}
+              value={counts.completed}
               of={ledgerTotal}
               meter={(
                 <ProgressRing
-                  done={finishedFigures.completed}
+                  done={counts.completed}
                   inProgress={counts.inProgress}
                   blocked={counts.blocked}
                   total={ledgerTotal}
                   size={24}
                 />
               )}
-              // What finished today is known from the finished rows; without
-              // them the tile says how the other finished items ended.
-              foot={finishedHeld
-                ? (doneToday ? `+${doneToday} today` : "none today")
-                : [
-                  finishedFigures.cancelled ? `${finishedFigures.cancelled} cancelled` : "",
-                  finishedFigures.failed ? `${finishedFigures.failed} failed` : "",
-                ].filter(Boolean).join(" · ") || "none cancelled or failed"}
+              foot={doneToday ? `+${doneToday} today` : "none today"}
+              testId="workgraph-glance:done"
+            />
+          ) : finishedFigures.known ? (
+            // The finished rows are not held: the runtime says how many items
+            // finished and how many of those failed, not how each one ended.
+            <FigureTile
+              hero
+              label="Finished"
+              value={finishedTotal}
+              of={ledgerTotal}
+              meter={(
+                <ProgressRing
+                  done={finishedTotal - finishedFigures.failed}
+                  inProgress={counts.inProgress}
+                  blocked={counts.blocked}
+                  total={ledgerTotal}
+                  size={24}
+                />
+              )}
+              foot={finishedFigures.failed ? `${finishedFigures.failed} failed` : "none failed"}
               testId="workgraph-glance:done"
             />
           ) : (

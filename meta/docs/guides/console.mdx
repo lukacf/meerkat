@@ -1485,13 +1485,16 @@ Graph | Outline toggle in the panel head. Both views show the same items.
 **What is shown.** The panel opens on open work: items that are open, in
 progress or blocked. Completed, cancelled and failed items are hidden, and
 the panel does not read them: the gateway counts them. The line under the
-filters says how many items are shown and how many finished ones are hidden,
-by status, and **Show finished** reads and shows them (**Hide finished**
+filters says how many items are shown, how many finished ones are hidden and
+how many of those failed ("7 finished items hidden (1 failed)"), and **Show
+finished** reads and shows them, then counted by status (**Hide finished**
 hides them again). The choice holds while the page is open; a reload starts
 from the default. "Show finished items" on a goal's card reads the finished
 items too and opens that goal's in place. The figures in the strip above the
-filters (done, in progress, blocked, ready, to finish) count the whole
-ledger, whatever is shown. While finished items are hidden, a goal's card
+filters count the whole ledger, whatever is shown: in progress, blocked,
+ready, to finish, and first "Finished N of M" while finished items are
+hidden (the gateway says how many finished, not how each one ended) or
+"Done N of M" with them shown. While finished items are hidden, a goal's card
 and frame say how many of its items are open ("3 open"); with them shown
 they say how many are done ("1 of 4 done").
 
@@ -1554,8 +1557,10 @@ the window is the newest 200 sequence numbers, and those also count events
 the panel does not list.
 
 **What the panel reads, and when.** By default: the unfinished items
-(`meta/workgraph/snapshot`, up to 1,000), and the number of completed,
-cancelled and failed items in three reads that return no item. The counts
+(`meta/workgraph/snapshot`, up to 1,000), and the number of all items and of
+failed ones in two reads that return no item (each read is a pass over the
+ledger on the gateway, which is why there are two and not one for each
+status). The counts
 are read again when an item joined or left the unfinished ones, and for the
 refresh button. With finished items shown: the 1,000 most recently updated
 items of every status and, when the ledger holds more, the unfinished items

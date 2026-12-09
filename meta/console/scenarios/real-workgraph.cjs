@@ -377,7 +377,7 @@ async function composedGraphAndPeer(host) {
       await page.getByTestId("workgraph-nothing-shown").waitFor();
       assert.equal(await page.getByTestId("workgraph-graph-node").count(), 0, "finished items are hidden until asked for");
       await eventually(
-        async () => ((await page.getByTestId("workgraph-scope").textContent()) ?? "").includes("3 finished items hidden (3 completed)"),
+        async () => ((await page.getByTestId("workgraph-scope").textContent()) ?? "").includes("3 finished items hidden"),
         "the panel counts the finished items it hides",
       );
       await page.getByTestId("workgraph-show-finished").click();

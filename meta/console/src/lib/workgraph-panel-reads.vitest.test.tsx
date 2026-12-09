@@ -99,10 +99,10 @@ describe("what the docked WorkGraph panel reads", () => {
       expect(read.include_terminal).toBeUndefined();
       expect(read.statuses).toBeUndefined();
     }
-    // The finished items: counted by status in reads that return no item.
+    // The finished items: counted in two reads that return no item, every
+    // item of every status and the failed ones.
     expect(countReads(gateway).map((read) => [read.statuses, read.include_terminal])).toEqual([
-      [["completed"], true],
-      [["cancelled"], true],
+      [undefined, true],
       [["failed"], true],
     ]);
     // The ledger's events are not read with the items.
@@ -113,7 +113,7 @@ describe("what the docked WorkGraph panel reads", () => {
     expect(screen.getByTestId("workgraph-panel-item:work-moving")).toBeTruthy();
     expect(screen.queryByTestId("workgraph-panel-item:work-done")).toBeNull();
     expect(screen.getByTestId("workgraph-scope").textContent).toContain("2 open items");
-    expect(screen.getByTestId("workgraph-scope").textContent).toContain("2 finished items hidden (1 completed, 1 cancelled)");
+    expect(screen.getByTestId("workgraph-scope").textContent).toContain("2 finished items hidden");
   }, 20_000);
 
   it("reads once for a burst of signals and once more after the floor, and no event", async () => {

@@ -57,14 +57,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Default: items that are open, in progress or blocked are shown, in the
     Outline and in the Graph alike. Completed, cancelled and failed items
     are hidden and are no longer read by default: the gateway counts them,
-    the line under the filters names the counts by status, and "Show
-    finished" reads and shows them. Before, every item was read and listed,
-    and a finished goal was shown folded. The choice holds while the page is
-    open. "Show finished items" on a goal's card reads the finished items
-    and opens that goal's in place, and a finished ancestor of an unfinished
-    item stays as a quiet context row while finished items are read. The
-    figures (done, in progress, blocked, ready, to finish) still count the
-    whole ledger. While finished items are hidden a goal says how many of
+    the line under the filters says how many finished items are hidden and
+    how many of those failed ("7 finished items hidden (1 failed)"), and
+    "Show finished" reads and shows them, then counted by status. Before,
+    every item was read and listed, and a finished goal was shown folded.
+    The choice holds while the page is open. "Show finished items" on a
+    goal's card reads the finished items and opens that goal's in place,
+    and a finished ancestor of an unfinished item stays as a quiet context
+    row while finished items are read. The figures (in progress, blocked,
+    ready, to finish) still count the whole ledger; the first figure reads
+    "Finished N of M" while finished items are hidden (the gateway says how
+    many finished, not how each one ended) and "Done N of M" with them
+    shown. While finished items are hidden a goal says how many of
     its items are open ("3 open") where it said how many were done; "done
     today" is shown with finished items. The menu entries "Show done goals"
     and "Show cancelled" are gone.
@@ -110,8 +114,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     event says "No activity in the recent window." unless it began at the
     start of the ledger.
   - Reads: by default the panel reads the unfinished items (up to 1,000)
-    and, in three reads that return no item, the number of completed,
-    cancelled and failed ones; the counts are read again only when an item
+    and, in two reads that return no item, the number of all items and of
+    failed ones; the counts are read again only when an item
     joined or left the unfinished ones, or for the refresh button. Before,
     each refresh read the 1,000 most recently updated items of every
     status, which left out open items updated longer ago on a ledger with

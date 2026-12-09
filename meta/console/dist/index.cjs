@@ -66251,8 +66251,7 @@ function workGraphMayRelease(item, caller) {
 }
 
 // src/lib/workgraph-read.ts
-var FINISHED_STATUSES = ["completed", "cancelled", "failed"];
-var FINISHED = new Set(FINISHED_STATUSES);
+var FINISHED = /* @__PURE__ */ new Set(["completed", "cancelled", "failed"]);
 function cutOf(snapshot, limit) {
   if (typeof snapshot?.truncated === "boolean") return snapshot.truncated;
   return (snapshot?.items?.length ?? 0) >= limit;
@@ -66325,14 +66324,14 @@ async function readWorkGraphLedger(read, limit) {
     liveComplete: !cutOf(live, limit)
   };
 }
-async function readWorkGraphFinishedCounts(read) {
-  const counts = { completed: 0, cancelled: 0, failed: 0 };
-  for (const status of FINISHED_STATUSES) {
-    const answer = await read({ include_terminal: true, statuses: [status], limit: 0 });
-    if (typeof answer?.total_items !== "number") return null;
-    counts[status] = answer.total_items;
-  }
-  return counts;
+async function readWorkGraphFinishedCounts(read, liveTotal) {
+  if (liveTotal === null) return null;
+  const all2 = await read({ include_terminal: true, limit: 0 });
+  if (typeof all2?.total_items !== "number") return null;
+  const failed = await read({ include_terminal: true, statuses: ["failed"], limit: 0 });
+  if (typeof failed?.total_items !== "number") return null;
+  const total = Math.max(0, all2.total_items - liveTotal);
+  return { total, failed: Math.min(failed.total_items, total) };
 }
 function sameIds(left, right) {
   if (!left || left.size !== right.size) return false;
@@ -66378,7 +66377,7 @@ async function readWorkGraphPanel(read, options) {
   const ids = idsOf(workingSet.items);
   const previous3 = options.previous;
   const due = options.counts === "always" || !previous3?.finishedCounts || !sameIds(previous3.countedIds, ids);
-  const finishedCounts = due ? await readWorkGraphFinishedCounts(read) : previous3.finishedCounts;
+  const finishedCounts = due ? await readWorkGraphFinishedCounts(read, workingSet.liveTotal) : previous3.finishedCounts;
   const countedIds = due ? finishedCounts ? ids : null : previous3.countedIds;
   const held = await keepItems(workingSet, options);
   return {
@@ -89600,15 +89599,15 @@ function applyWorkGraphFilter(model, filter, options = {}) {
     return false;
   };
   const matched = /* @__PURE__ */ new Set();
-  const hidden = { completed: 0, cancelled: 0, failed: 0, total: 0 };
+  const hidden = { completed: 0, cancelled: 0, failed: 0, total: 0, byStatus: true };
   let finished = 0;
   if (options.unheld) {
-    hidden.completed = options.unheld.completed;
-    hidden.cancelled = options.unheld.cancelled;
+    hidden.byStatus = false;
     hidden.failed = options.unheld.failed;
-    hidden.total = hidden.completed + hidden.cancelled + hidden.failed;
+    hidden.total = options.unheld.total;
     finished = hidden.total;
   } else if (options.unheld === null) {
+    hidden.byStatus = false;
     hidden.unknown = true;
   }
   let inScope = 0;
@@ -89685,6 +89684,10 @@ function workGraphScopeText(view, filter) {
   const shown = filter.showFinished ? "".concat(count3, ", finished ones included") : count3;
   if (view.hidden.unknown && view.hidden.total === 0) return filter.showFinished ? shown : joinMeta(shown, "finished items hidden");
   if (view.hidden.total === 0) return shown;
+  if (!view.hidden.byStatus) {
+    const failed = view.hidden.failed ? " (".concat(view.hidden.failed, " failed)") : "";
+    return joinMeta(shown, "".concat(plural(view.hidden.total, "finished item"), " hidden").concat(failed));
+  }
   const parts = [
     view.hidden.completed ? "".concat(view.hidden.completed, " completed") : "",
     view.hidden.cancelled ? "".concat(view.hidden.cancelled, " cancelled") : "",
@@ -91104,8 +91107,8 @@ function WorkGraphPanel({
   const loading = !loaded2 && !data.error && !data.denied && model.items.size === 0 && data.attention.length === 0 && data.events.length === 0;
   const capturedLabel = formatWorkGraphTimestamp(data.capturedAt, { date: true, seconds: true });
   const counts = model.counts;
-  const finishedFigures = finishedHeld ? { completed: counts.completed, cancelled: counts.cancelled, failed: counts.failed, known: true } : data.finishedCounts ? { ...data.finishedCounts, known: true } : { completed: 0, cancelled: 0, failed: 0, known: false };
-  const finishedTotal = finishedFigures.completed + finishedFigures.cancelled + finishedFigures.failed;
+  const finishedFigures = finishedHeld ? { total: counts.completed + counts.cancelled + counts.failed, failed: counts.failed, known: true } : data.finishedCounts ? { ...data.finishedCounts, known: true } : { total: 0, failed: 0, known: false };
+  const finishedTotal = finishedFigures.total;
   const liveCount = counts.total - counts.completed - counts.cancelled - counts.failed;
   const ledgerTotal = finishedHeld ? counts.total : liveCount + finishedTotal;
   const ledgerHasItems = model.items.size > 0 || finishedTotal > 0 || loaded2 && !finishedFigures.known;
@@ -91556,29 +91559,50 @@ function WorkGraphPanel({
       }
     ),
     showFigures ? /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(GlanceStrip, { ariaLabel: "Work at a glance", testId: "workgraph-glance", className: "workgraph__glance", children: [
-      finishedFigures.known ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+      finishedHeld ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
         FigureTile,
         {
           hero: true,
           label: "Done",
-          value: finishedFigures.completed,
+          value: counts.completed,
           of: ledgerTotal,
           meter: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
             ProgressRing,
             {
-              done: finishedFigures.completed,
+              done: counts.completed,
               inProgress: counts.inProgress,
               blocked: counts.blocked,
               total: ledgerTotal,
               size: 24
             }
           ),
-          foot: finishedHeld ? doneToday ? "+".concat(doneToday, " today") : "none today" : [
-            finishedFigures.cancelled ? "".concat(finishedFigures.cancelled, " cancelled") : "",
-            finishedFigures.failed ? "".concat(finishedFigures.failed, " failed") : ""
-          ].filter(Boolean).join(" \xB7 ") || "none cancelled or failed",
+          foot: doneToday ? "+".concat(doneToday, " today") : "none today",
           testId: "workgraph-glance:done"
         }
+      ) : finishedFigures.known ? (
+        // The finished rows are not held: the runtime says how many items
+        // finished and how many of those failed, not how each one ended.
+        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+          FigureTile,
+          {
+            hero: true,
+            label: "Finished",
+            value: finishedTotal,
+            of: ledgerTotal,
+            meter: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+              ProgressRing,
+              {
+                done: finishedTotal - finishedFigures.failed,
+                inProgress: counts.inProgress,
+                blocked: counts.blocked,
+                total: ledgerTotal,
+                size: 24
+              }
+            ),
+            foot: finishedFigures.failed ? "".concat(finishedFigures.failed, " failed") : "none failed",
+            testId: "workgraph-glance:done"
+          }
+        )
       ) : (
         // The runtime did not count the finished items: the open ones lead.
         /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
@@ -101820,7 +101844,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "f445f3e03861".trim() : "";
+  const named = true ? "5475277ca68f".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

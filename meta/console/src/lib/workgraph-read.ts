@@ -11,14 +11,18 @@ import type {
 ///
 /// By default the working set alone: the snapshot's own default leaves
 /// finished rows out, so the panel asks for the open, in progress and blocked
-/// items and is sent no finished one. How many finished items there are is
-/// asked of the runtime by status, in reads that return no item, and only
-/// when the working set gained or lost an item (or a person refreshed).
+/// items and is sent no finished one. How many items finished, and how many
+/// of those failed, is asked of the runtime in two reads that return no item,
+/// and only when the working set gained or lost an item (or a person
+/// refreshed): every snapshot call costs the runtime a pass over the ledger.
 ///
 /// Once a person asks for finished items: one page of every status, most
 /// recently updated first. When that page is cut it drops the items updated
 /// longest ago, which are the open ones nobody touched, so the working set is
 /// then read on its own and joined in.
+///
+/// An item a person has open is kept among the items whatever its status:
+/// when a read does not hold it, that one item is read by its id.
 ///
 /// The ledger's events are not read with the items: they are read when a
 /// person asks for the activity (`readWorkGraphActivity`).
@@ -56,8 +60,7 @@ export type WorkGraphSnapshotReader = (
   params: { include_terminal?: boolean; limit: number; statuses?: string[] },
 ) => Promise<WorkGraphSnapshotResult | null>;
 
-const FINISHED_STATUSES = ["completed", "cancelled", "failed"] as const;
-const FINISHED = new Set<string>(FINISHED_STATUSES);
+const FINISHED = new Set<string>(["completed", "cancelled", "failed"]);
 
 function cutOf(snapshot: WorkGraphSnapshotResult | null, limit: number): boolean {
   // The runtime's own word decides; one that predates the field leaves a
@@ -147,25 +150,32 @@ export async function readWorkGraphLedger(read: WorkGraphSnapshotReader, limit: 
   };
 }
 
-/// How many finished items the runtime holds for this reader, by status.
+/// How many finished items the runtime holds for this reader, and how many
+/// of them failed. (Not by every status: each count is a read, and a read
+/// costs the runtime a pass over the ledger.)
 export interface WorkGraphFinishedCounts {
-  completed: number;
-  cancelled: number;
+  /// Completed, cancelled and failed items together.
+  total: number;
   failed: number;
 }
 
-/// Asks the runtime how many items finished, one read per status, each for
-/// no item (`limit: 0`): its `total_items` is the count. Null from a runtime
-/// that does not say how many items match (it predates the field); the first
-/// answer without it ends the asking.
-export async function readWorkGraphFinishedCounts(read: WorkGraphSnapshotReader): Promise<WorkGraphFinishedCounts | null> {
-  const counts: WorkGraphFinishedCounts = { completed: 0, cancelled: 0, failed: 0 };
-  for (const status of FINISHED_STATUSES) {
-    const answer = await read({ include_terminal: true, statuses: [status], limit: 0 });
-    if (typeof answer?.total_items !== "number") return null;
-    counts[status] = answer.total_items;
-  }
-  return counts;
+/// Asks the runtime how many items finished, in two reads that ask for no
+/// item (`limit: 0`; `total_items` is the count): every item of every
+/// status, of which the unfinished ones (`liveTotal`, from the read of the
+/// working set) are taken off, and the failed ones. Null from a runtime
+/// that does not say how many items match (it predates the field); the
+/// first answer without it ends the asking.
+export async function readWorkGraphFinishedCounts(
+  read: WorkGraphSnapshotReader,
+  liveTotal: number | null,
+): Promise<WorkGraphFinishedCounts | null> {
+  if (liveTotal === null) return null;
+  const all = await read({ include_terminal: true, limit: 0 });
+  if (typeof all?.total_items !== "number") return null;
+  const failed = await read({ include_terminal: true, statuses: ["failed"], limit: 0 });
+  if (typeof failed?.total_items !== "number") return null;
+  const total = Math.max(0, all.total_items - liveTotal);
+  return { total, failed: Math.min(failed.total_items, total) };
 }
 
 /// What one read of the panel remembers for the next: the counts of
@@ -277,7 +287,7 @@ export async function readWorkGraphPanel(
   // joined it: either changes the counts. A change inside an unfinished item
   // changes none.
   const due = options.counts === "always" || !previous?.finishedCounts || !sameIds(previous.countedIds, ids);
-  const finishedCounts = due ? await readWorkGraphFinishedCounts(read) : previous.finishedCounts;
+  const finishedCounts = due ? await readWorkGraphFinishedCounts(read, workingSet.liveTotal) : previous.finishedCounts;
   const countedIds = due ? (finishedCounts ? ids : null) : previous.countedIds;
   const held = await keepItems(workingSet, options);
   return {

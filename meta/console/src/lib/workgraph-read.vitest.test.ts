@@ -48,11 +48,10 @@ function door(ledger: WorkGraphWireItem[], options: { totals?: boolean } = {}) {
   return { read, calls };
 }
 
-/// The three reads that count finished items: each asks for one status and
-/// for no item.
+/// The two reads that count finished items, each for no item: every item
+/// of every status, and the failed ones.
 const COUNT_READS: Params[] = [
-  { include_terminal: true, statuses: ["completed"], limit: 0 },
-  { include_terminal: true, statuses: ["cancelled"], limit: 0 },
+  { include_terminal: true, limit: 0 },
   { include_terminal: true, statuses: ["failed"], limit: 0 },
 ];
 
@@ -206,12 +205,9 @@ describe("readWorkGraphPanel", () => {
     expect(calls[0]).toEqual({ limit: 1000 });
     // The finished items are counted by the runtime, in reads that return no item.
     expect(calls.slice(1)).toEqual(COUNT_READS);
-    expect(result.finishedCounts).toEqual({
-      completed: countOf(ledger, "completed"),
-      cancelled: countOf(ledger, "cancelled"),
-      failed: countOf(ledger, "failed"),
-    });
-    expect(result.finishedCounts!.completed + result.finishedCounts!.cancelled + result.finishedCounts!.failed).toBe(1000);
+    // Every item (1,020) less the unfinished ones the first read counted.
+    expect(result.finishedCounts).toEqual({ total: 1000, failed: countOf(ledger, "failed") });
+    expect(countOf(ledger, "failed")).toBeGreaterThan(0);
   });
 
   it("counts the finished items again only when an item joined or left the working set", async () => {
@@ -219,40 +215,40 @@ describe("readWorkGraphPanel", () => {
     const { read, calls } = door(ledger);
     const options = { limit: 1000, finished: false, counts: "changed" } as const;
     const first = await readWorkGraphPanel(read, { ...options, previous: null });
-    expect(calls.length).toBe(4);
+    expect(calls.length).toBe(3);
 
     // An item changed and none joined or left: one read, and the counts stand.
     ledger[1000] = { ...ledger[1000], status: "blocked", revision: 2 };
     const second = await readWorkGraphPanel(read, { ...options, previous: first.memory });
-    expect(calls.length).toBe(5);
-    expect(calls[4]).toEqual({ limit: 1000 });
+    expect(calls.length).toBe(4);
+    expect(calls[3]).toEqual({ limit: 1000 });
     expect(second.ledger.items.find((entry) => entry.id === "open-0")?.status).toBe("blocked");
     expect(second.finishedCounts).toEqual(first.finishedCounts);
 
     // An item finished: it left the working set, so the counts are read again.
     ledger[1001] = { ...ledger[1001], status: "completed", revision: 2 };
     const third = await readWorkGraphPanel(read, { ...options, previous: second.memory });
-    expect(calls.length).toBe(9);
+    expect(calls.length).toBe(7);
     expect(third.ledger.items.length).toBe(19);
-    expect(third.finishedCounts!.completed).toBe(first.finishedCounts!.completed + 1);
+    expect(third.finishedCounts!.total).toBe(first.finishedCounts!.total + 1);
 
     // An item was created: it joined the working set.
     ledger.push(item("new"));
     const fourth = await readWorkGraphPanel(read, { ...options, previous: third.memory });
-    expect(calls.length).toBe(13);
+    expect(calls.length).toBe(10);
     expect(fourth.ledger.items.length).toBe(20);
 
     // Nothing changed: one read.
     await readWorkGraphPanel(read, { ...options, previous: fourth.memory });
-    expect(calls.length).toBe(14);
+    expect(calls.length).toBe(11);
   });
 
   it("counts the finished items for a person's own refresh whatever changed", async () => {
     const { read, calls } = door(history());
     const first = await readWorkGraphPanel(read, { limit: 1000, finished: false, counts: "changed", previous: null });
     await readWorkGraphPanel(read, { limit: 1000, finished: false, counts: "always", previous: first.memory });
-    expect(calls.length).toBe(8);
-    expect(calls.slice(5)).toEqual(COUNT_READS);
+    expect(calls.length).toBe(6);
+    expect(calls.slice(4)).toEqual(COUNT_READS);
   });
 
   it("holds no count from a runtime that does not say how many items match", async () => {
@@ -279,15 +275,15 @@ describe("readWorkGraphPanel", () => {
     const first = await readWorkGraphPanel(read, { limit: 1000, finished: false, counts: "changed", previous: null });
     const shown = await readWorkGraphPanel(read, { limit: 1000, finished: true, counts: "changed", previous: first.memory });
     // One read: the rows themselves say how many finished.
-    expect(calls.slice(4)).toEqual([{ include_terminal: true, limit: 1000 }]);
+    expect(calls.slice(3)).toEqual([{ include_terminal: true, limit: 1000 }]);
     expect(shown.ledger.items.map((entry) => entry.id)).toEqual(["a", "b", "c"]);
     expect(shown.ledger.finishedHeld).toBe(true);
     expect(shown.finishedCounts).toBe(null);
     // Back to the default: the counts are read again.
     const hidden = await readWorkGraphPanel(read, { limit: 1000, finished: false, counts: "changed", previous: shown.memory });
-    expect(calls.length).toBe(9);
+    expect(calls.length).toBe(7);
     expect(hidden.ledger.items.map((entry) => entry.id)).toEqual(["a"]);
-    expect(hidden.finishedCounts).toEqual({ completed: 1, cancelled: 0, failed: 1 });
+    expect(hidden.finishedCounts).toEqual({ total: 2, failed: 1 });
   });
 
   it("lets a refused read through to its caller", async () => {
@@ -323,7 +319,7 @@ describe("readWorkGraphPanel, the item a person has open", () => {
     expect(result.ledger.finishedHeld).toBe(false);
     expect(calls.filter((call) => call.limit > 0)).toEqual([{ limit: 1000 }]);
     // The counts are the runtime's, the kept item among them.
-    expect(result.finishedCounts).toEqual({ completed: 1, cancelled: 1, failed: 0 });
+    expect(result.finishedCounts).toEqual({ total: 2, failed: 0 });
   });
 
   it("reads nothing by id for an item the working set holds", async () => {
@@ -341,14 +337,14 @@ describe("readWorkGraphPanel, the item a person has open", () => {
     const { read, calls } = door(ledger);
     const { readItem } = byId(ledger);
     const first = await readWorkGraphPanel(read, { ...base, previous: null });
-    expect(calls.length).toBe(4);
+    expect(calls.length).toBe(3);
     // The same working set, and now a person has a finished item open.
     const second = await readWorkGraphPanel(read, { ...base, previous: first.memory, keep: ["done"], readItem });
-    expect(calls.length).toBe(5);
+    expect(calls.length).toBe(4);
     expect(second.kept).toEqual(["done"]);
     // And at the next signal: one read of the items, one by id.
     await readWorkGraphPanel(read, { ...base, previous: second.memory, keep: ["done"], readItem });
-    expect(calls.length).toBe(6);
+    expect(calls.length).toBe(5);
   });
 
   it("asks once for an item the runtime does not give, for as long as it is asked for", async () => {

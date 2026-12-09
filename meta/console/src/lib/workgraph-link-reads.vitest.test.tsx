@@ -141,8 +141,8 @@ describe("a link to a work item over the working set", () => {
     const probe = newProbe();
     const view = render(<Host door={door} probe={probe} />);
     await rounds(6);
-    // The docking: the working set and the three counts.
-    expect(kinds(door.requests)).toEqual(["items", "count", "count", "count"]);
+    // The docking: the working set and the two counts.
+    expect(kinds(door.requests)).toEqual(["items", "count", "count"]);
     door.requests.length = 0;
 
     await act(async () => { probe.raise("notes"); });
@@ -195,13 +195,13 @@ describe("a link to a work item over the working set", () => {
     await rounds(10);
     // One refresh: the working set (it lost an item, so the finished items
     // are counted again) and the open item by its id.
-    expect(kinds(door.requests)).toEqual(["items", "count", "count", "count", "by id tag"]);
+    expect(kinds(door.requests)).toEqual(["items", "count", "count", "by id tag"]);
     const drawer = view.getByTestId("workgraph-drawer").textContent ?? "";
     expect(drawer).toContain("Tag the commit");
     expect(drawer).toContain("Completed");
     // Nothing more is read while nothing changes.
     await rounds(40);
-    expect(kinds(door.requests)).toEqual(["items", "count", "count", "count", "by id tag"]);
+    expect(kinds(door.requests)).toEqual(["items", "count", "count", "by id tag"]);
     expect(probe.wants.every((want) => want === false)).toBe(true);
     view.unmount();
   }, 60_000);

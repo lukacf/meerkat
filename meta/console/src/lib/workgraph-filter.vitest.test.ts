@@ -63,7 +63,7 @@ describe("the work ledger's default", () => {
     expect(sorted(view.matched)).toEqual(["build", "ship", "sign", "tag", "triage"]);
     expect(sorted(view.shown)).toEqual(["build", "ship", "sign", "tag", "triage"]);
     expect(sorted(view.context)).toEqual([]);
-    expect(view.hidden).toEqual({ completed: 5, cancelled: 1, failed: 1, total: 7 });
+    expect(view.hidden).toEqual({ completed: 5, cancelled: 1, failed: 1, total: 7, byStatus: true });
     expect(view.finished).toBe(7);
     expect(view.inScope).toBe(5);
     expect(workGraphFilterIsDefault(WORKGRAPH_DEFAULT_FILTER)).toBe(true);
@@ -79,7 +79,7 @@ describe("the work ledger's default", () => {
   it("shows everything once finished items are asked for, and hides nothing then", () => {
     const view = applyWorkGraphFilter(model(), filter({ showFinished: true }));
     expect(view.matched.size).toBe(12);
-    expect(view.hidden).toEqual({ completed: 0, cancelled: 0, failed: 0, total: 0 });
+    expect(view.hidden).toEqual({ completed: 0, cancelled: 0, failed: 0, total: 0, byStatus: true });
     expect(view.finished).toBe(7);
     expect(view.inScope).toBe(12);
     expect(workGraphFilterIsDefault(filter({ showFinished: true }))).toBe(false);
@@ -103,7 +103,7 @@ describe("the work ledger's default", () => {
   it("opens one goal's finished items while the rest stay hidden", () => {
     const view = applyWorkGraphFilter(model(), filter({ openedGoals: ["ship"] }));
     expect(sorted(view.matched)).toEqual(["build", "notes", "old-fix", "ship", "sign", "tag", "triage"]);
-    expect(view.hidden).toEqual({ completed: 4, cancelled: 0, failed: 1, total: 5 });
+    expect(view.hidden).toEqual({ completed: 4, cancelled: 0, failed: 1, total: 5, byStatus: true });
   });
 
   it("keeps an item it is told to keep (the selected one) in view, with its ancestors, as context", () => {

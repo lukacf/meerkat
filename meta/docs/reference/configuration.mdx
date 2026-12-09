@@ -162,17 +162,32 @@ while a turn of it is in flight. A member that is idle after a run counts
 nothing, and neither does a dormant one. Capacity is never waited for: a
 build or a turn that finds none is refused at once.
 
-Past the limit a host meets one of two things:
+Past the limit a host meets one of three things:
 
-- **A member with no session yet that finds no capacity at its first wake is
-  left broken.** `meta/status` names it in `broken_members`, with
-  `Max sessions reached` in `error`. A send does not wake a broken member
-  again: its later sends in that process are refused too (`-32603`, with
-  `Max sessions reached` in the message), also once capacity is free. A start
-  that builds more members than the limit admits (`member_restore: "eager"`
-  on a larger mob) is still ready and leaves the members past the limit
-  broken the same way; from 0.9.15 the `meta/init` result names them too (see
-  [`meta/status`](/api/rpc#meta%2Fstatus)).
+- **A start that builds more members than the limit admits leaves the
+  members past it broken.** A start with `member_restore: "eager"` on a
+  larger mob is still ready; `meta/status` names the members it could not
+  build in `broken_members`, with `Max sessions reached` in `error`, and from
+  0.9.15 the `meta/init` result names them too (see
+  [`meta/status`](/api/rpc#meta%2Fstatus)). A send does not wake a broken
+  member again: its sends in that process are refused (`-32603`, with
+  `Max sessions reached` in the message), also once capacity is free. The
+  same holds for a member whose boot work a start left owed, whether the
+  gateway's own retry of that work or a send wakes it first: the gateway
+  would otherwise repeat that retry for as long as the limit held, so the
+  member is recorded broken.
+- **A send that wakes a member while no capacity is free does not break the
+  member, and is refused for a retry.** From 0.9.22 the send answers
+  `-32052` (`identity_wake_retryable`, `retryable: true`): nothing was
+  delivered and nothing is queued, the member stays seated and dormant, and
+  the same send, made again once a turn has ended, wakes it. The gateway
+  logs one warning for each refused wake, with the member and
+  `Max sessions reached`. One case ends broken although its send was
+  answered with a retry: a member that is wired to a member placed on
+  another host. The refused wake leaves the mob owing that member a wake
+  of its own, and that wake records the member broken when no capacity
+  is free then. Up to 0.9.21 such a wake left the member broken, as at a
+  start.
 - **A turn of a live member that finds no capacity is dropped.** Its start is
   tried three times in all, with no wait between the tries when the member
   has no other queued input, and then the input is abandoned. The gateway
@@ -181,10 +196,12 @@ Past the limit a host meets one of two things:
   id and `reason=MaxAttemptsExhausted { attempts: 3 }`; the line names neither
   the member nor the session limit. A send made with `track_turn` is told at
   once: `meta/wait_for_turn` and `meta/turn_result` report the turn `failed`,
-  with `was abandoned: Internal error: Max sessions reached` and the counts
-  in `error` (text, with no code). A wait on the identity is not told: the
-  completion cursor does not move, and `meta/wait_for_completion` ends
-  `timed_out` at its deadline. The member is not broken.
+  with `was abandoned: Max sessions reached` and the counts in `error` (text,
+  with no code; up to 0.9.21 the sentence read
+  `was abandoned: Internal error: Max sessions reached`). A wait on the
+  identity is not told: the completion cursor does not move, and
+  `meta/wait_for_completion` ends `timed_out` at its deadline. The member is
+  not broken.
 
 A sender that must know whether its turn ran therefore sends with
 `track_turn` and waits on the returned ticket with `meta/wait_for_turn`, not

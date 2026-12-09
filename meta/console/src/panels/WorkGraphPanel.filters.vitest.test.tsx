@@ -1,10 +1,10 @@
 import React from "react";
-import { fireEvent, render, within } from "@testing-library/react";
+import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { WorkGraphWireEdge, WorkGraphWireItem } from "../types";
 import { NavigationFocusProvider } from "../lib/navigation-focus";
-import { WorkGraphPanel } from "./WorkGraphPanel";
+import { WorkGraphPanel, __workGraphPanelTest } from "./WorkGraphPanel";
 import type { WorkGraphPanelData } from "./WorkGraphPanel";
 
 // The rendered panel: finished items hidden by default in the Outline and in
@@ -350,6 +350,276 @@ describe("WorkGraph panel outline drawer", () => {
     fireEvent.click(view.getByTestId("workgraph-focus-exit"));
     expect(view.queryByTestId("workgraph-focus")).toBeNull();
     // The panel remembers its view between mounts: leave it in the Outline.
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+});
+
+describe("WorkGraph panel, the drawer when an item's dependencies open", () => {
+  // Each row starts as a page that was just opened does, whatever the row
+  // before it left.
+  beforeEach(() => __workGraphPanelTest.resetPageMemory());
+
+  /// The two boxes of the kit's drawer layout, where a browser puts them: a
+  /// unit environment lays nothing out. With `pane`, the panel's measure is
+  /// as wide as the pane and the Graph's canvas as wide as the main view, so
+  /// the Graph has a size to fit its picture into.
+  function lay(drawer: { left: number; width: number }, main: { left: number; width: number }, pane?: number) {
+    const rect = ({ left, width }: { left: number; width: number }) =>
+      ({ left, right: left + width, top: 0, bottom: 480, width, height: width ? 480 : 0, x: left, y: 0, toJSON: () => ({}) }) as DOMRect;
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (this.classList.contains("cc-drawer-layout__drawer")) return rect(drawer);
+      if (this.classList.contains("cc-drawer-layout__main")) return rect(main);
+      if (pane !== undefined && this.classList.contains("workgraph__measure")) return rect({ left: 0, width: pane });
+      if (pane !== undefined && this.getAttribute("aria-roledescription") === "graph") return rect({ left: 0, width: main.width });
+      return rect({ left: 0, width: 0 });
+    });
+  }
+  const drawerOpen = (view: View) => view.queryByTestId("workgraph-graph-detail") !== null;
+
+  it("closes the drawer where it lies over the picture, from the Graph and from the Outline", () => {
+    const view = panel();
+    rest(view);
+    // A pane of 860 px: the drawer lies over the right 340 px.
+    lay({ left: 520, width: 340 }, { left: 0, width: 860 });
+
+    // From the Outline's drawer.
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    expect(drawerOpen(view)).toBe(true);
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(pressed(view, "workgraph-view-toggle:graph")).toBe(true);
+    expect(view.getByTestId("workgraph-focus").textContent?.includes("Sign the binaries")).toBe(true);
+    expect(graphIds(view)).toEqual(["build", "sign"]);
+    // The dependencies are a picture: the drawer gave way to it.
+    expect(drawerOpen(view)).toBe(false);
+
+    // From the Graph's own drawer the same holds: the item is opened in the
+    // Outline and the view changed to the Graph, which keeps it open.
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    expect(drawerOpen(view)).toBe(true);
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(view.getByTestId("workgraph-focus").textContent?.includes("Sign the binaries")).toBe(true);
+    expect(drawerOpen(view)).toBe(false);
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+
+  it("closes the drawer where it has taken the picture's place", () => {
+    const view = panel();
+    rest(view);
+    // A pane of 560 px: the drawer is as wide as the pane. The main view is
+    // hidden under it and keeps its box.
+    lay({ left: 0, width: 560 }, { left: 0, width: 560 });
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(view.getByTestId("workgraph-focus").textContent?.includes("Sign the binaries")).toBe(true);
+    expect(drawerOpen(view)).toBe(false);
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+
+  it("keeps the drawer where it sits beside the picture", () => {
+    const view = panel();
+    rest(view);
+    // A pane of 1,020 px: the picture ends where the drawer begins.
+    lay({ left: 680, width: 340 }, { left: 0, width: 680 });
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(view.getByTestId("workgraph-focus").textContent?.includes("Sign the binaries")).toBe(true);
+    expect(drawerOpen(view)).toBe(true);
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+
+  /// Where the Graph has put its picture: the move and the scale.
+  const fit = (view: View) => view.container.querySelector(".cc-viz-world")?.getAttribute("transform") ?? "no picture";
+  /// The frames over which the Graph fits, or moves, a picture it has just
+  /// drawn.
+  const frames = () => act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  });
+
+  it("opens the picture at the same fit from the Graph's drawer and from the Outline's", async () => {
+    // A pane of 700 px, where a panel starts in the Outline. "sign" waits on
+    // "build" and blocks "tag", which blocks "triage": four cards in a row,
+    // wider than the canvas at the scale the ordinary fit stops at.
+    lay({ left: 360, width: 340 }, { left: 0, width: 700 }, 700);
+    const view = panel(data({
+      edges: [...EDGES, { kind: "blocks", from_id: "sign", to_id: "tag" }, { kind: "blocks", from_id: "tag", to_id: "triage" }],
+    }));
+    rest(view);
+    const scale = (transform: string) => Number(/scale\(([0-9.]+)\)/.exec(transform)?.[1] ?? Number.NaN);
+
+    // From the Graph's own drawer.
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    await frames();
+    expect(graphIds(view)).toEqual(["build", "sign", "tag", "triage"]);
+    const fromGraph = fit(view);
+    // The whole picture: under the scale at which the ordinary fit stops.
+    expect(scale(fromGraph)).toBeLessThan(0.85);
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+
+    // From the Outline's drawer, which builds the Graph on the picture.
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    await frames();
+    expect(graphIds(view)).toEqual(["build", "sign", "tag", "triage"]);
+    expect(fit(view)).toBe(fromGraph);
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+
+  /// The item whose card holds the keyboard focus, if a card does.
+  const focusedCard = () => document.activeElement?.closest("[data-item-id]")?.getAttribute("data-item-id") ?? null;
+
+  it("brings the item the picture was of back into view, with the keyboard focus, on the way back to all work", async () => {
+    // Fourteen pairs, each a row of the Graph: "first13" blocks "then13" and
+    // lies at the left of the last row, below what the canvas shows of the
+    // picture's start. In its own picture it is the first card, at the top.
+    const pairs = Array.from({ length: 14 }, (_, index) => [
+      item(`first${index}`, 30 + 2 * index, { title: `Prepare lot ${index}` }),
+      item(`then${index}`, 31 + 2 * index, { title: `Ship lot ${index}` }),
+    ]);
+    const ledger = data({
+      items: [...ITEMS, ...pairs.flat()],
+      edges: [
+        ...EDGES,
+        ...pairs.map(([first, then]): WorkGraphWireEdge => ({ kind: "blocks", from_id: first.id, to_id: then.id })),
+      ],
+    });
+    const numbers = (transform: string | null | undefined) => (transform?.match(/-?[0-9.]+/g) ?? []).map(Number);
+    /// Whether the item's card lies on a canvas of 860 by 480 px, by where
+    /// the Graph has put the picture and the card in it.
+    const onCanvas = (view: View, id: string) => {
+      const [moveX, moveY, zoom] = numbers(fit(view));
+      const card = view.container.querySelector(`[data-testid="workgraph-graph-node"][data-item-id="${id}"]`);
+      const [x, y] = numbers(card?.getAttribute("transform"));
+      const left = x * zoom + moveX;
+      const top = y * zoom + moveY;
+      return left >= 0 && left <= 860 && top >= 0 && top <= 480;
+    };
+    /// The time the Graph takes to move its cards to a new picture's places.
+    const settled = () => act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 520));
+    });
+    /// From the item's drawer to its dependencies and back, with the focus
+    /// on each button as it is pressed. Answers where the Graph then is.
+    const thereAndBack = async (view: View) => {
+      // A pane this wide starts in the Graph: the item is opened in the
+      // Outline, where a row can be asked for by its id.
+      fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+      fireEvent.click(view.getByTestId("workgraph-panel-item:first13"));
+      fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+      await settled();
+      view.getByTestId("workgraph-focus-item").focus();
+      fireEvent.click(view.getByTestId("workgraph-focus-item"));
+      await settled();
+      expect(graphIds(view)).toEqual(["first13", "then13"]);
+      view.getByTestId("workgraph-focus-exit").focus();
+      fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+      await settled();
+      return fit(view);
+    };
+
+    // A pane of 860 px: the drawer gave way to the picture, so no item is
+    // open on the way back.
+    lay({ left: 520, width: 340 }, { left: 0, width: 860 }, 860);
+    const narrow = panel(ledger);
+    rest(narrow);
+    // A pane this wide opens in the Graph, at the start of the picture: the
+    // item's card is not on the canvas there.
+    await settled();
+    expect(onCanvas(narrow, "first13")).toBe(false);
+    await thereAndBack(narrow);
+    expect(drawerOpen(narrow)).toBe(false);
+    // The Graph moved to the item, and the item's card has the focus.
+    expect({ onCanvas: onCanvas(narrow, "first13"), focus: focusedCard() }).toEqual({ onCanvas: true, focus: "first13" });
+    fireEvent.click(narrow.getByTestId("workgraph-view-toggle:tree"));
+    narrow.unmount();
+
+    // A pane where the drawer sits beside the picture: the drawer stays, so
+    // the item is open on the way back. Its card is on the canvas and has
+    // the focus here too.
+    __workGraphPanelTest.resetPageMemory();
+    vi.restoreAllMocks();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    lay({ left: 860, width: 340 }, { left: 0, width: 860 }, 1200);
+    const wide = panel(ledger);
+    rest(wide);
+    await thereAndBack(wide);
+    expect(drawerOpen(wide)).toBe(true);
+    expect({ onCanvas: onCanvas(wide, "first13"), focus: focusedCard() }).toEqual({ onCanvas: true, focus: "first13" });
+    fireEvent.click(wide.getByRole("button", { name: "Close details" }));
+    fireEvent.click(wide.getByTestId("workgraph-view-toggle:tree"));
+  });
+
+  it("hands the keyboard focus to the item's card when the drawer that held it gives way", async () => {
+    const view = panel();
+    rest(view);
+    lay({ left: 520, width: 340 }, { left: 0, width: 860 });
+
+    // From the Graph's own drawer: the button that is pressed holds the focus.
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    view.getByTestId("workgraph-focus-item").focus();
+    expect(document.activeElement).toBe(view.getByTestId("workgraph-focus-item"));
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(drawerOpen(view)).toBe(false);
+    // The button went with the drawer. The item's card has the focus, as
+    // when a drawer is closed: Enter opens the drawer again, and the picture
+    // stays.
+    expect(focusedCard()).toBe("sign");
+    fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
+    expect(drawerOpen(view)).toBe(true);
+    expect(view.queryByTestId("workgraph-focus")).not.toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "Close details" }));
+
+    // From the Outline's drawer the Graph is built anew on the picture and
+    // draws its cards a frame later: the same holds then.
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    view.getByTestId("workgraph-focus-item").focus();
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(drawerOpen(view)).toBe(false);
+    await waitFor(() => expect(focusedCard()).toBe("sign"));
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+
+  it("hands a lost keyboard focus to the item's card where the drawer stays, and takes none that rests on a control", () => {
+    const view = panel();
+    rest(view);
+    // A pane of 1,020 px: the drawer stays beside the picture. The button
+    // that was pressed leaves it all the same (the item is the picture's
+    // own now), and the focus with it: the item's card takes it here too.
+    lay({ left: 680, width: 340 }, { left: 0, width: 680 });
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    view.getByTestId("workgraph-focus-item").focus();
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(drawerOpen(view)).toBe(true);
+    expect(view.queryByTestId("workgraph-focus-item")).toBeNull();
+    expect(focusedCard()).toBe("sign");
+
+    // A person who changes the view while the picture is shown keeps the
+    // focus on the control they used: the Graph that is built anew takes
+    // nothing from it.
+    fireEvent.click(view.getByRole("button", { name: "Close details" }));
+    const toOutline = view.getByTestId("workgraph-view-toggle:tree");
+    toOutline.focus();
+    fireEvent.click(toOutline);
+    const toGraph = view.getByTestId("workgraph-view-toggle:graph");
+    toGraph.focus();
+    fireEvent.click(toGraph);
+    expect(view.queryByTestId("workgraph-focus")).not.toBeNull();
+    expect(document.activeElement).toBe(view.getByTestId("workgraph-view-toggle:graph"));
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
     fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
   });
 });

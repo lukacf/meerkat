@@ -2561,4 +2561,324 @@ mod tests {
             Err(RemoteHostLifecycleError::Unreachable { .. })
         ));
     }
+
+    /// The text of each member of the JSON object `text`, as it is written.
+    fn members_as_written(text: &str) -> BTreeMap<String, Box<serde_json::value::RawValue>> {
+        serde_json::from_str(text).expect("a JSON object")
+    }
+
+    /// A save by this build keeps what a later build wrote into the pairing
+    /// file. A host is paired through an authenticated endpoint; then the
+    /// file gains, as a later build would write them, a member of its own
+    /// beside its table of hosts, a member in the paired host's record, and
+    /// a second host's record with a member of its own. The lifecycle loads
+    /// that file and a probe of the first host succeeds, which saves. The
+    /// file then holds each of those members with the text it had, the
+    /// second host's record is what it was, and the probed record carries
+    /// the probe's observation.
+    #[tokio::test]
+    async fn a_save_after_a_successful_probe_keeps_what_a_later_build_wrote() {
+        const FILE_MEMBER: &str = r#"{"n": 2, "serial": 123456789012345678901234567890}"#;
+        const RECORD_MEMBER: &str = r#"{ "revoked":  false, "note": "kept\/as\nwritten" }"#;
+        const OTHER_RECORD_MEMBER: &str = "[1, 2,3]";
+
+        let host = GatewayPeerKeys::ephemeral();
+        let mut facts = facts_for(&host);
+        facts.capabilities.features.multi_host_mobs = true;
+        let listener = BoundControlListener::bind(
+            &ControlListenAddr::parse("tcp://127.0.0.1:0").expect("listen address"),
+        )
+        .await
+        .expect("bind host");
+        let advertised = listener.advertised_address().to_string();
+        let dial = advertised
+            .strip_prefix("tcp://")
+            .expect("tcp address")
+            .to_string();
+        let signer = std::sync::Arc::new(std::sync::RwLock::new(Some(std::sync::Arc::new(
+            host.clone(),
+        ))));
+        let handler: std::sync::Arc<dyn ControlHandler> = std::sync::Arc::new(HostOnlyHandler {
+            facts,
+            health: health(RuntimeHostHealthStatus::Ok),
+        });
+        let server = tokio::spawn(listener.serve(handler, signer));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("hosts.json");
+        let lifecycle =
+            RemoteHostLifecycle::load(&path, HostReconnectPolicy::default()).expect("lifecycle");
+        let contact = crate::contact_directory::ContactEntry {
+            mob_id: "worker-contact".to_string(),
+            transport: crate::contact_directory::MobTransport::Tcp(dial),
+            pubkey: Some(host.pubkey_bytes()),
+            require_signed_control: None,
+        };
+        lifecycle
+            .pair_contact(&contact, None, 17)
+            .await
+            .expect("signed describe and health pair the endpoint");
+        drop(lifecycle);
+
+        // What a later build would have left in the file.
+        let paired = std::fs::read_to_string(&path).expect("the file the pairing saved");
+        let hosts = members_as_written(members_as_written(&paired)["hosts"].get());
+        let record = hosts[&host.pubkey_b64()]
+            .get()
+            .trim_end()
+            .strip_suffix('}')
+            .expect("a record is written as an object");
+        let other = GatewayPeerKeys::ephemeral().pubkey_b64();
+        let other_record = format!(
+            r#"{{"endpoint": "tcp://10.0.0.9:7801", "host_label": "another host", "paired_at_unix_secs": 5, "pairing_generation": 2, "rotation_mark": {OTHER_RECORD_MEMBER}}}"#
+        );
+        std::fs::write(
+            &path,
+            format!(
+                "{{\n  \"format_of_a_later_build\": {FILE_MEMBER},\n  \"hosts\": {{\n    \
+                 \"{}\": {record},\n      \"a_member_of_a_later_form\": {RECORD_MEMBER}\n    }},\n    \
+                 \"{other}\": {other_record}\n  }}\n}}",
+                host.pubkey_b64()
+            ),
+        )
+        .expect("write the file a later build left");
+
+        let lifecycle = RemoteHostLifecycle::load(&path, HostReconnectPolicy::default())
+            .expect("the file a later build left loads");
+        lifecycle
+            .refresh(&host.pubkey_b64(), None, 99)
+            .await
+            .expect("an authenticated probe of the paired host");
+        drop(lifecycle);
+
+        let saved = std::fs::read_to_string(&path).expect("the file the probe saved");
+        let file = members_as_written(&saved);
+        assert_eq!(
+            file.get("format_of_a_later_build")
+                .map(|member| member.get()),
+            Some(FILE_MEMBER),
+            "the file's own member is kept as it was written: {saved}"
+        );
+        let hosts = members_as_written(file["hosts"].get());
+        let probed = members_as_written(hosts[&host.pubkey_b64()].get());
+        assert_eq!(
+            probed
+                .get("a_member_of_a_later_form")
+                .map(|member| member.get()),
+            Some(RECORD_MEMBER),
+            "the probed record's member is kept as it was written: {saved}"
+        );
+        assert_eq!(
+            probed.get("last_seen_unix_secs").map(|member| member.get()),
+            Some("99"),
+            "the probe's observation is in the record: {saved}"
+        );
+        assert_eq!(
+            hosts[&other].get(),
+            other_record,
+            "the record of the host that was not probed is written back as it was read: {saved}"
+        );
+        assert_eq!(
+            members_as_written(hosts[&other].get())
+                .get("rotation_mark")
+                .map(|member| member.get()),
+            Some(OTHER_RECORD_MEMBER),
+            "and its member is kept as it was written: {saved}"
+        );
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// A save changes only what this build changed. The file holds two
+    /// hosts whose records a later build wrote, with members this build
+    /// does not know at three depths: the record's own, nested in the
+    /// record's cached facts, and the file's own beside its table of hosts.
+    /// A health observation is recorded for one host and the store saved.
+    ///
+    /// The file's own member and the record of the host that was not
+    /// observed are written back as they were read, byte for byte. The
+    /// observed host's record carries the observation and keeps its own
+    /// member. The saved file loads again as the records the store held.
+    ///
+    /// The limit the texts name is pinned too: a record this build changes
+    /// is written from this build's members, so the members nested in the
+    /// observed host's cached facts are written as this build knows them,
+    /// and the four of a later form are gone from that record, while a
+    /// placement label of a name this build has never seen, which is data
+    /// to it, is still there. Whoever closes that door changes this row and
+    /// the texts together.
+    #[test]
+    fn a_save_writes_back_what_this_build_did_not_change_as_it_was_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("hosts.json");
+        let observed = GatewayPeerKeys::ephemeral().pubkey_b64();
+        let untouched = GatewayPeerKeys::ephemeral().pubkey_b64();
+        let version = serde_json::json!({ "major": 0, "minor": 9, "patch": 21 });
+        let record = |key: &str, endpoint: &str| {
+            serde_json::json!({
+                "endpoint": endpoint,
+                "host_label": "a host a later build paired",
+                "paired_at_unix_secs": 1,
+                "pairing_generation": 1,
+                "last_seen_unix_secs": 2,
+                "last_health_status": "ok",
+                "a_record_member_of_a_later_form": { "depth": 1 },
+                "last_facts": {
+                    "host_label": "a host a later build paired",
+                    "gateway_pubkey_b64": key,
+                    "advertised_control_address": endpoint,
+                    "engine": "meerkat-meta",
+                    "engine_version": "0.9.99",
+                    "a_fact_of_a_later_form": [2, "depth"],
+                    "capabilities": {
+                        "contract_version": version,
+                        "a_capability_member_of_a_later_form": "depth 2",
+                        "features": {
+                            "runtime_backed_sessions": true, "mobs": true, "mcp_live": false,
+                            "comms": true, "blobs": false, "session_events": true,
+                            "session_streams": true, "schedules": false, "skills": false,
+                            "event_replay": false, "artifacts": false, "approvals": false,
+                            "external_members": false, "secure_remote_rpc": false,
+                            "a_feature_of_a_later_form": true,
+                        },
+                    },
+                    "endpoints": { "a_surface_of_a_later_form": "depth 2" },
+                    "placement_labels": { "a_label_this_build_has_never_seen": "data" },
+                },
+            })
+        };
+        let mut hosts = serde_json::Map::new();
+        hosts.insert(observed.clone(), record(&observed, "tcp://127.0.0.1:1"));
+        hosts.insert(untouched.clone(), record(&untouched, "tcp://127.0.0.1:2"));
+        let before = serde_json::to_string_pretty(&serde_json::json!({
+            "hosts": hosts,
+            "a_file_member_of_a_later_form": { "depth": 3 },
+        }))
+        .expect("encode the pairing file");
+        std::fs::write(&path, &before).expect("write the pairing file");
+        let file_before = members_as_written(&before);
+        let hosts_before = members_as_written(file_before["hosts"].get());
+
+        let mut store = HostPairingStore::load(&path)
+            .expect("a file with members this build does not know loads");
+        store
+            .record_health(&observed, &health(RuntimeHostHealthStatus::Degraded), 77)
+            .expect("record the observation");
+        store.save().expect("save");
+
+        let saved = std::fs::read_to_string(&path).expect("the saved file");
+        let file = members_as_written(&saved);
+        assert_eq!(
+            file.get("a_file_member_of_a_later_form")
+                .map(|member| member.get()),
+            Some(file_before["a_file_member_of_a_later_form"].get()),
+            "the file's own member is written back as it was read: {saved}"
+        );
+        let hosts = members_as_written(file["hosts"].get());
+        assert_eq!(
+            hosts[&untouched].get(),
+            hosts_before[&untouched].get(),
+            "the record of the host that was not observed is written back as it was read, \
+             byte for byte: {saved}"
+        );
+        let seen = members_as_written(hosts[&observed].get());
+        let seen_before = members_as_written(hosts_before[&observed].get());
+        assert_eq!(
+            seen.get("a_record_member_of_a_later_form")
+                .map(|member| member.get()),
+            Some(seen_before["a_record_member_of_a_later_form"].get()),
+            "the observed host's own member is written back as it was read: {saved}"
+        );
+        assert_eq!(
+            seen.get("last_seen_unix_secs").map(|member| member.get()),
+            Some("77"),
+            "the observation is in the observed host's record: {saved}"
+        );
+        assert_eq!(
+            seen.get("last_health_status").map(|member| member.get()),
+            Some(r#""degraded""#),
+            "{saved}"
+        );
+        let facts = seen
+            .get("last_facts")
+            .map(|member| member.get())
+            .unwrap_or_default();
+        assert!(
+            !facts.is_empty()
+                && !facts.contains("a_fact_of_a_later_form")
+                && !facts.contains("a_capability_member_of_a_later_form")
+                && !facts.contains("a_feature_of_a_later_form")
+                && !facts.contains("a_surface_of_a_later_form"),
+            "the named limit: in a record this build changed, the members nested in its cached \
+             facts are written as this build knows them: {saved}"
+        );
+        assert!(
+            facts.contains("a_label_this_build_has_never_seen"),
+            "a placement label is data this build carries, whatever its name: {saved}"
+        );
+
+        let reloaded = HostPairingStore::load(&path).expect("the saved file loads");
+        assert_eq!(
+            reloaded.hosts().collect::<Vec<_>>(),
+            store.hosts().collect::<Vec<_>>(),
+            "the saved file reads as the records the store held"
+        );
+    }
+
+    /// The pairing file as the store wrote it before it kept what it does
+    /// not know: the table of this build's records and nothing else.
+    #[derive(Serialize)]
+    struct FileAsWrittenBefore<'a> {
+        hosts: &'a BTreeMap<String, HostPairingRecord>,
+    }
+
+    /// A store that holds nothing this build does not know writes the file
+    /// byte for byte as before, and a load of that file followed by a save
+    /// writes the same bytes again.
+    #[test]
+    fn a_store_with_nothing_unknown_writes_the_file_as_before() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("hosts.json");
+        let host_a = GatewayPeerKeys::ephemeral();
+        let host_b = GatewayPeerKeys::ephemeral();
+        let mut store = HostPairingStore::load(&path).expect("empty store");
+        store
+            .pair_with_audience(
+                &verified_for(&host_a, "tcp://10.0.0.7:7801"),
+                Some("worker-contact".to_string()),
+                41,
+            )
+            .expect("pair a");
+        store
+            .pair(&verified_for(&host_b, "tcp://10.0.0.8:7801"), 42)
+            .expect("pair b");
+        store
+            .record_health(
+                &host_a.pubkey_b64(),
+                &health(RuntimeHostHealthStatus::Ok),
+                43,
+            )
+            .expect("health observation");
+        store.save().expect("save");
+
+        let written = std::fs::read_to_string(&path).expect("the saved file");
+        assert_eq!(
+            written,
+            serde_json::to_string_pretty(&FileAsWrittenBefore {
+                hosts: &store.hosts
+            })
+            .expect("encode as before"),
+            "the file is the table of this build's records, as before"
+        );
+        HostPairingStore::load(&path)
+            .expect("reload")
+            .save()
+            .expect("save again");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the file saved again"),
+            written,
+            "a load and a save write the same bytes"
+        );
+    }
 }

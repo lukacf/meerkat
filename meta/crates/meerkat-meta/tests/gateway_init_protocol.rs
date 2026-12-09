@@ -2121,6 +2121,166 @@ fn a_candidate_launch_names_the_same_missing_trust_and_leaves_the_trust_files_as
     production.stop();
 }
 
+/// The kinds of the two entries that name what a later build wrote into the
+/// file of paired runtime hosts: the file's own members beside its table of
+/// hosts, and a record's.
+const PAIRINGS_MEMBERS_UNKNOWN: &str = "runtime_host_pairings_members_unknown";
+const PAIRING_MEMBERS_UNKNOWN: &str = "runtime_host_pairing_members_unknown";
+
+/// Write a file of paired runtime hosts into `state` as a later build would
+/// leave it: a member of its own beside its table of hosts, one record with
+/// a member this build does not know, and one record this build wrote.
+/// Answers the two host keys, the first record's first.
+fn write_paired_hosts_with_members_of_a_later_build(state: &std::path::Path) -> (String, String) {
+    let with_members = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let plain = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let mut hosts = serde_json::Map::new();
+    hosts.insert(
+        with_members.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:1",
+            "host_label": "a host a later build paired",
+            "paired_at_unix_secs": 1,
+            "pairing_generation": 1,
+            "a_member_of_a_later_form": { "anything": true },
+        }),
+    );
+    hosts.insert(
+        plain.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:2",
+            "host_label": "a host this build reads",
+            "paired_at_unix_secs": 2,
+            "pairing_generation": 1,
+        }),
+    );
+    std::fs::write(
+        state.join(PAIRED_HOSTS_FILE),
+        serde_json::to_vec_pretty(&json!({ "format_of_a_later_build": 2, "hosts": hosts }))
+            .expect("encode the pairing file"),
+    )
+    .expect("write the pairing file");
+    (with_members, plain)
+}
+
+/// A pairing record that holds a member this build does not know reads, as
+/// before: its pairing is in force and the file is not refused. The start
+/// now says what it holds and does not honour. The ready report and
+/// `meta/status` name the file with the names of its own members beside its
+/// table of hosts, and the record by its host key with the names of its
+/// members, and never a value; the record this build wrote is not named.
+/// The gateway warns once, with kinds and counts. The start is not refused,
+/// its agents are restored, and the file is left as it was.
+///
+/// The same record without a member this build requires does not decode, as
+/// before: the file is refused whole, and the record is named with the
+/// decode's reason, which says the member it lacks.
+#[test]
+fn a_start_names_the_paired_host_whose_record_holds_members_this_build_does_not_know() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt7-seat", 3, json!({}), false).stop();
+    let (with_members, plain) = write_paired_hosts_with_members_of_a_later_build(&state);
+    let file = state.join(PAIRED_HOSTS_FILE);
+    let written = std::fs::read(&file).expect("the pairing file");
+
+    let mut again = home.boot("init-mt7-again", 3, json!({}), false);
+    let settled = again.settled.clone();
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        [PAIRINGS_MEMBERS_UNKNOWN, PAIRING_MEMBERS_UNKNOWN],
+        "the ready report names the file and the one record: {settled}"
+    );
+    let whole = &settled["missing_trust"][0];
+    assert_eq!(object_keys(whole), ["kind", "members", "path"], "{whole}");
+    assert_eq!(whole["path"], json!(file.display().to_string()), "{whole}");
+    assert_eq!(
+        whole["members"],
+        json!(["format_of_a_later_build"]),
+        "{whole}"
+    );
+    let one = &settled["missing_trust"][1];
+    assert_eq!(object_keys(one), ["host_key", "kind", "members"], "{one}");
+    assert_eq!(one["host_key"], json!(with_members), "{one}");
+    assert_eq!(one["members"], json!(["a_member_of_a_later_form"]), "{one}");
+    assert!(
+        !settled["missing_trust"].to_string().contains(&plain),
+        "the record this build wrote is not named: {settled}"
+    );
+    assert!(
+        !settled["missing_trust"].to_string().contains("anything"),
+        "a member's value is not in the report: {settled}"
+    );
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "meta/status says the same: {status}"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = again.stderr_lines_with(MISSING_TRUST_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        !warnings[0].contains(&with_members) && !warnings[0].contains("a_member_of_a_later_form"),
+        "the warning carries kinds and counts only: {warnings:?}"
+    );
+    again.stop();
+    assert_eq!(
+        std::fs::read(&file).expect("the pairing file"),
+        written,
+        "the start left the pairing file byte for byte"
+    );
+
+    // The same record without a member this build requires.
+    let mut hosts = serde_json::Map::new();
+    hosts.insert(
+        with_members.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:1",
+            "paired_at_unix_secs": 1,
+            "pairing_generation": 1,
+        }),
+    );
+    hosts.insert(
+        plain,
+        json!({
+            "endpoint": "tcp://127.0.0.1:2",
+            "host_label": "a host this build reads",
+            "paired_at_unix_secs": 2,
+            "pairing_generation": 1,
+        }),
+    );
+    std::fs::write(
+        &file,
+        serde_json::to_vec_pretty(&json!({ "hosts": hosts })).expect("encode the pairing file"),
+    )
+    .expect("write the pairing file");
+    let third = home.boot("init-mt7-required", 3, json!({}), false);
+    assert_eq!(
+        missing_trust_kinds(&third.settled),
+        [
+            "runtime_host_pairings_unreadable",
+            "runtime_host_pairing_unreadable"
+        ],
+        "a record without a required member refuses the file whole: {}",
+        third.settled
+    );
+    let one = &third.settled["missing_trust"][1];
+    assert_eq!(one["host_key"], json!(with_members), "{one}");
+    assert!(
+        one["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("host_label")),
+        "the record's entry names the member it lacks: {one}"
+    );
+    third.stop();
+}
+
 /// The gateway's ready-time warning when its store refused the list of the
 /// recorded links to other gateways.
 const LINKS_NOT_LISTED_LOG_MESSAGE: &str =

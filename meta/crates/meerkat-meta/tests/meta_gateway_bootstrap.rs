@@ -2075,6 +2075,28 @@ fn paired_hosts_with_a_record_of_a_later_form() -> (Vec<u8>, String) {
     )
 }
 
+/// The bytes of a file of paired runtime hosts as a later build would leave
+/// it: its one record reads in this build and holds a member this build
+/// does not know; with that record's host key.
+fn paired_hosts_with_a_member_of_a_later_build() -> (Vec<u8>, String) {
+    let host = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let mut hosts = serde_json::Map::new();
+    hosts.insert(
+        host.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:1",
+            "host_label": "a host a later build paired",
+            "paired_at_unix_secs": 1,
+            "pairing_generation": 1,
+            "a_member_of_a_later_form": { "anything": true },
+        }),
+    );
+    (
+        serde_json::to_vec_pretty(&json!({ "hosts": hosts })).expect("encode the pairing file"),
+        host,
+    )
+}
+
 /// The key of the document that records the link of [`TRUST_LINK_MEMBER`] of
 /// the keyless mob to the member `peer_name` of another gateway, as a
 /// gateway writes it.
@@ -2186,10 +2208,14 @@ fn missing_trust_report(answer: &Value, trust_dir: &Path) -> String {
 /// so, names the link it cannot read, and says that one link was not read.
 /// Then a file of paired runtime hosts with a record of a later form is
 /// written: the start names the file and that record, and the link as
-/// before. The pairing file and the link documents are left byte for byte.
+/// before. Last, a pairing file whose one record reads and holds a member
+/// this build does not know: the start names that record with the member's
+/// name, and the link as before. The pairing files and the link documents
+/// are left byte for byte.
 #[test]
 fn both_gateways_say_the_same_of_the_trust_a_start_is_missing() {
     let (pairings, later_host) = paired_hosts_with_a_record_of_a_later_form();
+    let (kept_pairings, host_with_members) = paired_hosts_with_a_member_of_a_later_build();
     let mut reports = Vec::new();
     for gateway in [TrustGateway::Stdio, TrustGateway::Http] {
         let root = TempDir::new().expect("root tempdir");
@@ -2301,9 +2327,38 @@ fn both_gateways_say_the_same_of_the_trust_a_start_is_missing() {
             links,
             "{gateway:?}: the starts left the link documents byte for byte"
         );
+
+        std::fs::write(&file, &kept_pairings).expect("write the pairing file a later build left");
+        let kept = gateway.start(root.path());
+        assert_eq!(
+            missing_trust_kinds(&kept),
+            [
+                "runtime_host_pairing_members_unknown",
+                "cross_gateway_link_unreadable"
+            ],
+            "{gateway:?}: the start names the record that holds a member this build does not \
+             know, and the link as before: {kept}"
+        );
+        let entries = &kept["result"]["missing_trust"];
+        assert_eq!(
+            entries[0]["host_key"],
+            json!(host_with_members),
+            "{gateway:?}: {kept}"
+        );
+        assert_eq!(
+            entries[0]["members"],
+            json!(["a_member_of_a_later_form"]),
+            "{gateway:?}: {kept}"
+        );
+        assert_eq!(
+            std::fs::read(&file).expect("the pairing file"),
+            kept_pairings,
+            "{gateway:?}: the start left the pairing file a later build wrote byte for byte"
+        );
         reports.push((
             missing_trust_report(&minted, &trust_dir),
             missing_trust_report(&unpaired, &trust_dir),
+            missing_trust_report(&kept, &trust_dir),
         ));
     }
     assert_eq!(
@@ -2313,6 +2368,10 @@ fn both_gateways_say_the_same_of_the_trust_a_start_is_missing() {
     assert_eq!(
         reports[0].1, reports[1].1,
         "over a pairing file with a record of a later form the two gateways answer alike"
+    );
+    assert_eq!(
+        reports[0].2, reports[1].2,
+        "over a pairing file with a member of a later build the two gateways answer alike"
     );
 }
 

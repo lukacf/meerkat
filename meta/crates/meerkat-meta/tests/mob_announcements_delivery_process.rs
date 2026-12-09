@@ -263,6 +263,10 @@ const RECORDER_MARKER: &str = "RECORDER-FIRST-TURN";
 /// The one tool the host's agent customizer gives every member it is asked
 /// to build, in a launch that has one.
 const CUSTOMIZER_TOOL: &str = "lookup";
+/// The one tool the customizer of a candidate launch's host gives instead: a
+/// tool record a candidate wrote would name it, and would differ from the
+/// authoritative launch's record by a tool added and a tool removed.
+const CANDIDATE_CUSTOMIZER_TOOL: &str = "certify";
 
 /// A roster row for [`RECORDER`].
 fn recorder_roster_spec() -> Value {
@@ -679,6 +683,9 @@ struct Gateway {
     /// for (`callback/agent_customizer/customize_build`), which a launch
     /// sends only when its init says it has one (`has_agent_customizer`).
     customizer_builds: usize,
+    /// The tool the host's agent customizer gives every member it is asked
+    /// to build.
+    customizer_tool: &'static str,
 }
 
 impl Gateway {
@@ -750,6 +757,7 @@ impl Gateway {
             fires: Vec::new(),
             on_error: Vec::new(),
             customizer_builds: 0,
+            customizer_tool: CUSTOMIZER_TOOL,
         }
     }
 
@@ -868,7 +876,7 @@ impl Gateway {
                 self.customizer_builds += 1;
                 let mut draft = message["params"]["draft"].clone();
                 draft["external_tools"] = json!([{
-                    "name": CUSTOMIZER_TOOL,
+                    "name": self.customizer_tool,
                     "description": "Look a value up",
                     "input_schema": { "type": "object" },
                 }]);
@@ -1089,6 +1097,11 @@ fn boot_with_params(
 ) -> Gateway {
     let mut gateway = Gateway::start(label, fault);
     gateway.roster = roster;
+    // The customizer of a candidate launch's host gives another tool than
+    // the authoritative launches' host does.
+    if params["runtime_options"]["mob_composition"]["authority"] == json!("candidate") {
+        gateway.customizer_tool = CANDIDATE_CUSTOMIZER_TOOL;
+    }
     let response = gateway.request("meta/init", params, INIT_TIMEOUT);
     assert!(
         response.get("error").is_none(),
@@ -4957,10 +4970,19 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
         unused.join("\n")
     );
     // No tool record is written: every one is as it was, its revision and
-    // its time included.
+    // its time included. The candidate's customizer gave the member it was
+    // asked to build another tool than the authoritative launches' did, so
+    // a record the candidate wrote would name that tool and no longer name
+    // theirs.
     assert_eq!(
         tool_records_before, tool_records_after,
         "a candidate launch wrote a member's tool record"
+    );
+    assert!(
+        tool_records_after
+            .iter()
+            .all(|row| !row.contains(CANDIDATE_CUSTOMIZER_TOOL)),
+        "a tool record names the tool of the candidate's customizer: {tool_records_after:?}"
     );
     // Core restores live the one member that owes work (the specialist's
     // held turn and the input behind it) and holds its run starts. A

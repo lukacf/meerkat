@@ -20650,6 +20650,70 @@ mod retire_held_name_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod candidate_tool_record_tests {
+    use super::*;
+    use crate::identity_first::{LocalContinuityStore, LocalLeaseProvider};
+    use crate::runtime::{InMemoryMetadataStore, PersistentMetadataStore};
+
+    const MOB: &str = "tool-record-mob";
+
+    /// An identity runtime that keeps its identity records in `store`, as
+    /// every launch of one state directory does.
+    fn runtime_over(
+        store: &Arc<dyn PersistentMetadataStore>,
+        instance: &str,
+    ) -> Result<IdentityRuntime, Box<dyn std::error::Error>> {
+        let runtime = IdentityRuntime::new(IdentityRuntimeConfig {
+            continuity_store: Arc::new(LocalContinuityStore::in_memory()?),
+            lease_provider: Arc::new(LocalLeaseProvider::new()),
+            runtime_instance_id: instance.to_string(),
+            has_runtime_store: true,
+            durability_policy: DurabilityPolicy::SyncWriteThrough,
+            bridge: None,
+            default_timeout: None,
+        });
+        runtime.set_identity_records(Arc::clone(store), MOB.to_string());
+        Ok(runtime)
+    }
+
+    /// A candidate launch records no build of a member: the tool record is
+    /// kept in the metadata store it shares with the authoritative launch,
+    /// and it stays as that launch's last build wrote it, with its revision
+    /// and its time. The launch that speaks for the composition records the
+    /// build.
+    #[tokio::test]
+    async fn a_candidate_launch_records_no_build_of_a_member()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store: Arc<dyn PersistentMetadataStore> = Arc::new(InMemoryMetadataStore::new());
+        let identity = AgentIdentity::parse("agent:desk")?;
+        let session = SessionId::new();
+
+        let speaks = runtime_over(&store, "tool-record-speaks")?;
+        speaks
+            .record_built_tools(&identity, &session, vec!["lookup".to_string()])
+            .await;
+        let written = store
+            .identity_tool_record(MOB, identity.as_str())
+            .await?
+            .ok_or("control: the launch that speaks records the build")?;
+        assert_eq!(written.tools, vec!["lookup".to_string()]);
+
+        let candidate = runtime_over(&store, "tool-record-candidate")?;
+        candidate.mark_candidate_launch();
+        candidate
+            .record_built_tools(&identity, &session, vec!["lookup_other".to_string()])
+            .await;
+        assert_eq!(
+            store.identity_tool_record(MOB, identity.as_str()).await?,
+            Some(written),
+            "a candidate launch wrote a member's tool record"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod foreground_shutdown_tests {
     use super::*;

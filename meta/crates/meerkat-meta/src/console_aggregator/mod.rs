@@ -24292,7 +24292,7 @@ comms = true
                 .get(&key)
                 .and_then(Option::as_ref)
                 .is_some_and(|pending| pending
-                    .target
+                    .pass
                     .assistant_refresh
                     .permits_session(&session.to_string())),
             "a later positive-only trigger must preserve the queued negative reconciliation request"

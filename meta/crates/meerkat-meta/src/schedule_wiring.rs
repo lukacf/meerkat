@@ -9832,38 +9832,24 @@ comms = true
         )
     }
 
-    /// The identity runtime's lane has a fire read before anything is
-    /// prepared or admitted for it, against the member Core holds for the
-    /// identity. A fire the read cannot decide (the record has read nothing
-    /// of the mob) is deferred with what the read said, the member's model
-    /// is not asked, and so is the wake that tells of a schedule's expiry.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_identity_lane_defers_a_fire_its_read_cannot_decide() {
-        let mob_id = "schedule-created-read-kept";
-        let CreatedMemberHost {
-            runtime,
-            mut host,
-            llm_calls,
-            _temp_dir,
-        } = created_member_host(mob_id).await;
-        // A record that has read nothing of the mob: it cannot say who held
-        // a name, so every read of a fire keeps it.
-        let cannot_say = crate::private_owners::PrivateOwners::default();
-        host.lane.fires = Some(fires_read_over(&cannot_say, mob_id));
+    /// What both lanes are held to with a read that cannot decide: `host`'s
+    /// lane defers a fire for `member` of the mob `mob_id` with what the
+    /// read said, and the wake that tells of a schedule's expiry likewise,
+    /// and neither asks the member's model.
+    async fn a_lane_defers_what_its_read_cannot_decide(
+        host: &InternalDeliveryScheduleMobHost,
+        mob_id: &str,
+        member: &str,
+        llm_calls: &Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         let baseline_llm_calls = llm_calls.load(Ordering::SeqCst);
         let (occurrence, delivery) = a_fire_made_now();
         let content = meerkat_core::ContentInput::Text("deliver".to_string());
 
         let answer = host
-            .deliver_internal_member_prompt(
-                &occurrence,
-                &delivery,
-                mob_id,
-                "sched-keeper",
-                &content,
-            )
+            .deliver_internal_member_prompt(&occurrence, &delivery, mob_id, member, &content)
             .await
-            .expect("the identity's lane answers the fire");
+            .expect("the member's lane answers the fire");
         match answer {
             Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail }) => assert!(
                 detail.contains("has not read the mob's journal yet"),
@@ -9878,7 +9864,7 @@ comms = true
             meerkat::surface::mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
                 mob_id: mob_id.to_string(),
                 role: String::new(),
-                member: "sched-keeper".to_string(),
+                member: member.to_string(),
             }),
             ScheduledSessionAction::Prompt {
                 prompt: meerkat_core::ContentInput::Text("the schedule expired".to_string()),
@@ -9910,8 +9896,68 @@ comms = true
         assert_eq!(
             llm_calls.load(Ordering::SeqCst),
             baseline_llm_calls,
-            "nothing reached the identity's member"
+            "nothing reached the member"
         );
+    }
+
+    /// The identity runtime's lane has a fire read before anything is
+    /// prepared or admitted for it, against the member Core holds for the
+    /// identity. A fire the read cannot decide (the record has read nothing
+    /// of the mob) is deferred with what the read said, the member's model
+    /// is not asked, and so is the wake that tells of a schedule's expiry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_identity_lane_defers_a_fire_its_read_cannot_decide() {
+        let mob_id = "schedule-created-read-kept";
+        let CreatedMemberHost {
+            runtime,
+            mut host,
+            llm_calls,
+            _temp_dir,
+        } = created_member_host(mob_id).await;
+        // A record that has read nothing of the mob: it cannot say who held
+        // a name, so every read of a fire keeps it.
+        let cannot_say = crate::private_owners::PrivateOwners::default();
+        host.lane.fires = Some(fires_read_over(&cannot_say, mob_id));
+        a_lane_defers_what_its_read_cannot_decide(&host, mob_id, "sched-keeper", &llm_calls).await;
+        runtime.shutdown().await;
+    }
+
+    /// The member lane has a fire read against the roster entry it is about
+    /// to submit to, before it submits anything: a fire the read cannot
+    /// decide is deferred with what the read said, the member's model is
+    /// not asked, and so is the wake that tells of a schedule's expiry. The
+    /// member is one no identity of the runtime holds, so the lane submits
+    /// to it itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_member_lane_defers_a_fire_its_read_cannot_decide() {
+        let mob_id = "schedule-member-read-kept";
+        let CreatedMemberHost {
+            runtime,
+            mut host,
+            llm_calls,
+            _temp_dir,
+        } = created_member_host(mob_id).await;
+        let member = meerkat_mob::ids::AgentIdentity::from("digest-owner");
+        runtime
+            .spawn_many(vec![meerkat_mob::SpawnMemberSpec::new(
+                meerkat_mob::ProfileName::from("general"),
+                member.clone(),
+            )])
+            .await
+            .expect("spawn member");
+        // The member's kickoff turn asks its model too: it is settled before
+        // the row counts the model's calls.
+        host.lane
+            .handle
+            .wait_for_members_kickoff_complete(
+                std::slice::from_ref(&member),
+                Some(Duration::from_secs(30)),
+            )
+            .await
+            .expect("member kickoff should settle");
+        let cannot_say = crate::private_owners::PrivateOwners::default();
+        host.lane.fires = Some(fires_read_over(&cannot_say, mob_id));
+        a_lane_defers_what_its_read_cannot_decide(&host, mob_id, "digest-owner", &llm_calls).await;
         runtime.shutdown().await;
     }
 

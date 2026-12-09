@@ -1376,11 +1376,23 @@ impl Store {
     /// manual clock: a killed incarnation's lease stays live until a
     /// takeover waits it out.
     pub fn fresh_host(root: PathBuf) -> Self {
+        Self::fresh_host_declaring(root, meerkat_core::host_store::SessionDocumentLayout::Whole)
+    }
+
+    /// [`Self::fresh_host`], with the store declaring `layout` for Core's
+    /// session documents.
+    pub fn fresh_host_declaring(
+        root: PathBuf,
+        layout: meerkat_core::host_store::SessionDocumentLayout,
+    ) -> Self {
         let timing = meerkat_core::host_store::FenceTiming::try_new(HOST_RENEW, HOST_LEASE)
             .expect("fence timing");
         Self::Host {
             root,
-            host: Arc::new(meerkat_store_conformance::InMemoryHostStore::with_fence_timing(timing)),
+            host: Arc::new(
+                meerkat_store_conformance::InMemoryHostStore::with_fence_timing(timing)
+                    .with_session_document_layout(layout),
+            ),
             supplied: Arc::new(SuppliedStores {
                 schedule: Arc::new(meerkat::MemoryScheduleStore::new()),
                 workgraph: Arc::new(meerkat::MemoryWorkGraphStore::new()),

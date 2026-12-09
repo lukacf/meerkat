@@ -214,6 +214,52 @@ them.
   such line in ten seconds, and `slow_calls_not_reported_before` says how
   many it left out since the last one.
 
+- Host stores: a store can declare segmented session documents, so that a
+  save of a long session writes what the save changed instead of the whole
+  session document. `HostStore::session_document_layout` is a provided method
+  that answers `SessionDocumentLayout::Whole`: a store that does not override
+  it compiles and behaves as before. A store that answers
+  `SessionDocumentLayout::Segmented` gets each session document as segments
+  cut at points its content decides, kept as row entries of the session's own
+  scope under their SHA-256, with a small manifest that names them in order.
+  A round commit then writes the segments the scope does not hold yet and the
+  manifest, in one batch with no chunk batch before it, however long the
+  session is; the committed document and a run's candidate share their
+  segments, and a load checks every segment against its digest before the
+  session is used. Core reads both forms whatever a store declares, an open
+  or a read rewrites nothing, and each document takes the declared form at
+  its own next save. The reference host store of `meerkat-store-conformance`
+  declares a layout with `InMemoryHostStore::with_session_document_layout`.
+  **Store compatibility:** a release without this change cannot read a
+  session saved in the segmented form. Its open of the realm fails when
+  recovery must act on such a session at open. Where the realm opens, one
+  read of such a session fails and poisons the session's scope: the session
+  then refuses, and so do the session listing, the delivery authority
+  listing and the controller custody, for the whole realm, until that
+  release restarts. Nothing is destroyed by it. Withdrawing the declaration
+  returns a session to the whole form only when a turn saves it again, and
+  no turn saves an archived session, or the session of a retired or
+  destroyed member. So before going back to such a release: withdraw the
+  declaration, restart, and call
+  `SpiRuntimeStore::save_session_documents_whole`. It is refused while the
+  store declares the segmented layout, and nothing calls it at an open. It
+  examines every session of the realm (a session that is not in memory
+  costs a read of its rows, with the chunks its rows spilled to, and of the
+  chunk of no entry, so the first call after a restart reads the rows of
+  every session at rest, which for a session that holds segments carry the
+  segments, and no whole document above 256 KiB) and saves each one that
+  holds segments whole in one batch that re-bases the session's scope, so
+  that the manifests, the segments and every row that carried one leave the
+  store with it; a session in the middle of a run is saved like any other.
+  Its answer (`WholeDocumentsReport`) names the sessions it saved and each
+  session it could not examine or save, with the cause, and it can be called
+  again at any time. A session whose batch did not land refuses until the
+  realm is reopened, and the realm's listings with it, so make the call when
+  the process can be restarted.
+  `SpiRuntimeStore::sessions_holding_segments` lists the sessions that hold
+  segments without writing anything (`SegmentedSessions`). See "Session
+  Documents" in `docs/reference/host-store-spi.mdx`.
+
 - `meerkat-core`: the documentation of `HostStore::acquire_fence` and the
   host store reference say that a store whose acquire takes several store
   calls may keep the progress of an unfinished acquire in its handle and go

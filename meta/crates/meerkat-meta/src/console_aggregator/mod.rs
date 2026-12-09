@@ -12759,13 +12759,11 @@ async fn project_console_event_unit(
     // A mob's registration keeps the cursor of the last event it wrote in
     // its own gate, and no store's watermark under the mob's key is written
     // or read: whatever mob held the id next would read it.
-    let watermark = entry.mob.is_none().then(|| {
-        (
-            entry.runtime_key.as_str(),
-            ConsoleFrameSourceKind::ConsoleEvent,
-            last.source_cursor.as_str(),
-        )
-    });
+    let watermark = entry.mob.is_none().then_some((
+        entry.runtime_key.as_str(),
+        ConsoleFrameSourceKind::ConsoleEvent,
+        last.source_cursor.as_str(),
+    ));
     let frame_count = frames.len();
     let outcomes = if frames.is_empty() && watermark.is_none() {
         Ok(Vec::new())

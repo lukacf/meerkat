@@ -113,6 +113,7 @@ not opt in never receives `accepted`.
        "init_state": "accepted",
        "init_id": "init-6f1c...",
        "provider_callback_timeout_ms": 130000,
+       "host_tool_call_time_limit_ms": 120000,
        "stdio_shutdown_handshake": true,
        "stdio_shutdown_horizon_ms": 432000
      }
@@ -121,7 +122,9 @@ not opt in never receives `accepted`.
 
    `accepted` is not readiness and carries no `http_base_url`. A refusal from
    those gates is still the plain JSON-RPC error response, and it means
-   nothing past them ran.
+   nothing past them ran. `host_tool_call_time_limit_ms` is how long the
+   gateway waits for the answer to one host tool call
+   (see [`callback/call_tool/cut`](#callback%2Fcall_tool%2Fcut)).
 
 2. **`meta/init_progress`** notifications, one per startup phase as it
    begins: `storage` (first touch of durable state), `owner_publication`
@@ -1892,7 +1895,9 @@ role or for a label gives no fork, since the side chat has a new name and
 neither a role nor a label when the spawn is judged.
 `runtime_capabilities.can_spawn_members`, in `GET /console/experience` and
 in the Console's `meta/capabilities`, is that answer for a name no rule
-lists, so it says whether the caller can open side chats. A
+lists: it says whether the caller may make a side chat's member at all. The
+fork of one agent is still decided on that agent, and needs `agent.view`
+and `agent.send` on it. A
 refused check answers `-32030` naming the action, as does an agent whose
 lineage already fills the access rules' walk (the agent and seven
 ancestors; `reason: "lineage_too_deep"`), since no one but an admin could
@@ -2689,7 +2694,7 @@ preview never guesses one.
 |----------|--------|--------------|
 | `kept` | `keep` | The agent's member keeps its seat: its role and runtime mode are the roster's |
 | `runtime_mode_restamp` | `keep` | The member is seated under the roster's role in another runtime mode: it is restamped with the roster's mode on its own session |
-| `seat_owed` | `create`, `keep` or `change_role` | No member holds the agent, and the start owes it its seat. `create` when the stored mob holds no session for it to continue on. `keep` when it holds one. `change_role` when that session was last built under another role and the launch declares the migration from it. For both, the agent comes back on that session only where `session.state` says it can be continued. Where it is `unrestorable` (see `durable_copy_missing`), the start seats the agent on a fresh session if the session is the one the stored mob archived for it, and refuses the agent if the session is the one of the launch's pending first-boot row. Where it is `unknown_until_launch`, the agent comes back on that session if the session store still holds it, and what the start does otherwise is known at the start |
+| `seat_owed` | `create`, `keep`, `change_role` or `unknown` | No member holds the agent, and the start owes it its seat. `create` when the stored mob holds no session for it to continue on. `keep` when it holds one. `change_role` when that session was last built under another role and the launch declares the migration from it. For both, the agent comes back on that session only where `session.state` says it can be continued. Where it is `unrestorable` (see `durable_copy_missing`), the start seats the agent on a fresh session, with the notice that its history is unavailable. Where it is `unknown_until_launch`, the agent comes back on that session if the session store still holds it, and what the start does otherwise is known at the start. The session a pending first-boot row of the launch resumes the agent on is the exception. Where the session store holds no durable copy of it, the start seats the agent on a fresh session only if the stored mob archived that session for the agent (the entry then reads as any `unrestorable` owed seat). Where the stored mob archived no session for the agent, the start refuses the agent, and the entry is `refused` with `first_boot_row_refused`. `unknown` where the stored mob's record of the agent does not tell which (it did not read, or it archives another session): nothing is then said of the session |
 | `hosted_on_first_use` | `create` | No member holds the agent, which is placed on another host or bound to an external runtime: its host creates its member on its first use |
 | `await_held_creation` | `create` | The agent was never created and the host holds its creation |
 | `preparation_pending` | `create` | The agent was never seated and awaits its host's preparation |
@@ -2704,7 +2709,7 @@ preview never guesses one.
 | `name_removed` | `refused` | The name is a removed agent's, and is never an agent again |
 | `name_unreadable` | `refused` | The mob's record of the name is one this build cannot read |
 | `owned_by_store` | `keep` | The agent is served from its own record in the mob's identity store, not from the roster: the start leaves it as that record has it |
-| `first_boot_row_refused` | `refused` | The launch's first-boot row of the agent contradicts the stored mob's record of it |
+| `first_boot_row_refused` | `refused` | The launch's first-boot row of the agent cannot be carried out: it contradicts the stored mob's record of the agent, or it resumes the agent on a session the session store holds no durable copy of, where the stored mob archived no session for the agent. The start refuses the agent and starts no fresh life for it |
 | `reserved_name` | `refused` | The name is reserved for the runtime |
 | `undecided` | `unknown` | Core gave no verdict for the agent: an observation the verdict is decided by could not be read, or the agent's role does not resolve in the mob's definition |
 
@@ -2732,7 +2737,7 @@ durable copy of it. No session is opened.
 | `no_stored_session` | `fresh` | The stored mob records no session for the agent to continue on |
 | `first_boot_fresh` | `fresh` | The launch's first-boot row starts the agent on a fresh session |
 | `rotation` | `fresh` | The start moves the agent's member to a fresh session |
-| `durable_copy_missing` | `unrestorable` | A build created the agent's stored session, and the session store holds no durable copy of it. An agent owed its seat on the session the stored mob archived for it is then seated on a fresh session, with the notice that its history is unavailable; one owed its seat on the session of the launch's pending first-boot row is refused, and no fresh life is started for it; what becomes of a seated member is decided at its wake |
+| `durable_copy_missing` | `unrestorable` | A build created the agent's stored session, and the session store holds no durable copy of it. An agent owed its seat is then seated on a fresh session, with the notice that its history is unavailable. An agent owed its seat on the session of its pending first-boot row reads this reason only where the stored mob archived that session for it: otherwise its entry is refused or unknown, see `first_boot_row_refused` and `seat_owed`. What becomes of a seated member is decided at its wake |
 | `member_broken` | `unrestorable` | The stored mob holds the agent's member broken: it could not restore it |
 | `no_local_session` | `unknown_until_launch` | The agent's member is bound to no session of this host |
 | `session_not_read` | `unknown_until_launch` | The agent's stored session could not be read |
@@ -2742,7 +2747,12 @@ The words and the reasons are closed vocabularies: a new one is a breaking
 change. The sentences in `detail` are for a person to read and may change.
 
 On the Console (`POST /console/rpc`) the method needs `agent.view` and is
-served for the launch mob. A caller is answered the agents the caller may
+served for the launch mob. It is served to an administrator and to a caller
+a rule gives `agent.view` with no resource selector: a caller who views
+agents only through a rule that selects some is refused it, though
+[`meta/identity/list`](#meta%2Fidentity%2Flist-and-meta%2Fidentity%2Fget)
+is served to that caller (see [On the Console](#on-the-console)). A caller
+is answered the agents the caller may
 view, each decided as
 [`meta/identity/list`](#meta%2Fidentity%2Flist-and-meta%2Fidentity%2Fget)
 decides an agent it lists: by its name, and again as its registered record
@@ -3501,7 +3511,19 @@ later, its removal included.
 does and withdraws its held decision; it answers `{operation_id,
 decision_id}`, or `decision_not_found` when none is held. The requester
 that asked for the change withdraws it, and so does the host's operator on
-the stdio gateway, for any held change.
+the stdio gateway, for any held change. A requester's own change that has
+ended answers `decision_closed` with its `state`. Another requester's
+change, named by its operation id, answers `decision_not_found` whatever
+became of it, to every caller but the host's operator: on main after Meta
+0.9.21 whose the change is is asked before anything of its decision is
+read. In 0.9.15 through 0.9.21 such a withdrawal answered `decision_closed`
+with the state, or the kind of the refusal the change ended with, once the
+change had ended, and `decision_not_found` while it was still held. Whose
+a change is is read from its operation id, so a person a host names as the
+`proposer` of a change it asks does not withdraw that change: its decision
+records that person as its requester, the operation is the host's, and the
+person reads `decision_not_found` (in 0.9.21 that person could withdraw
+it by its operation id).
 
 `meta/identity/changes_hold` takes `{held, reason?}` and answers `{held}`.
 While changes are held, every change of the family is refused the retryable
@@ -3564,7 +3586,9 @@ peers, next?}`: each profile of the mob with whether the caller may create
 an agent of it, and each agent with whether the caller may list it as a
 peer. A verdict is `allowed`, `needs_decision` (with `lines`) or
 `not_allowed` (with `reason`, when the rule gives one). It is advisory: the
-change itself is judged when it is asked.
+change itself is judged when it is asked. On the Console, a caller who
+views agents only through a rule with a resource selector reads `profiles`
+empty (see [on the Console](#on-the-console)).
 
 `meta/identity/plan` takes a change's own params and `change` (`create`,
 `update`, `archive`, `unarchive`, `remove` or `adopt`) and answers what the
@@ -4240,9 +4264,12 @@ answers the caller's own operations; another requester's operation, named
 by its `operation_id`, reads as `unknown` unless the caller has
 `runtime.admin`. `meta/identity/withdraw` is the signed-in person's who
 asked for the change: a caller the Console could not verify withdraws
-nothing. A `get` names the peers the caller may view, and no page's `next`
+nothing, and another requester's change answers `decision_not_found` in
+every state, to an administrator too (see `meta/identity/withdraw` above).
+A `get` names the peers the caller may view, and no page's `next`
 names an agent the caller may not view. The reads need
-`agent.view`: `get` on the named agent, and a list and the directory leave
+`agent.view`: `get` on the named agent, and a list and the directory on
+some agent of the mob (see below), and those two leave
 out the agents the caller may not view. A `get`, a `plan` and a change of
 one agent (`update`, `archive`, `unarchive`, `remove`, `adopt`) that name an
 agent the caller may not view answer exactly as for a name no agent holds
@@ -4267,6 +4294,35 @@ A caller who holds a change on an agent it may not view (a caller who views
 no agent, for one) is listed the change, and each such call is answered as
 for a name no agent holds, as said above. See
 [What gets enforced](/concepts/access-control#what-gets-enforced).
+
+On main after Meta 0.9.21, the four methods that name no agent (`list`,
+`directory`, `operation` and `withdraw`) are served, for the mob a request
+is for, to a caller who holds `agent.view` on some agent of that mob as far
+as the rules tell: by a rule with no resource selector, or by an allow rule
+that names the action for the caller and selects that mob (a rule with no
+`mobs` selects the default mob, one with `mobs` the mobs it lists), unless
+a deny rule with no resource selector takes the view. In 0.9.21 only a rule
+with no resource selector passed them, so a caller whose rule selects
+agents was refused the directory an edit form reads. A caller who views
+agents of one mob only is refused the four for another mob. What they
+answer is cut to the caller as before: a list and the directory leave out
+the agents the caller may not view, so a caller whom a scoped deny keeps
+from every agent reads an empty list, and an operation read and a
+withdrawal are the caller's own. The directory names the mob's `profiles`
+to an administrator and to a caller who views agents by a rule with no
+resource selector. A caller served through a selector reads `profiles`
+empty, a rule that selects a whole mob with `mobs` included. In the stock
+Console that person's edit form shows the agent's own profile and the peers
+that person views, and the New agent form lists no profile; a move to
+another profile is made by naming the profile in `meta/identity/update`. On
+a Console that signs nobody in, every caller is the host on its `console`
+surface, so an operation asked there is no one caller's own: a caller
+served through a selector reads it as `unknown`, since its outcome may name
+an agent that caller may not view, and a caller who views agents by a rule
+with no resource selector reads it as before. The Console lists the four to
+a caller an allow rule gives `agent.view`, whatever the rule selects,
+unless a deny rule with no resource selector takes it. A caller who may
+create agents and views none is refused the directory, as in 0.9.21.
 
 The caller is the requester the policy judges: a signed-in person
 (`{"kind": "human"}`), or the host on its `console` surface for a Console
@@ -9390,6 +9446,67 @@ event is always logged on the gateway's stderr at ERROR (INFO for
 `actor_loop_recovered` and `mob_announcement_escalation_resolved`).
 `meta_gateway` emits no notifications. The variant
 table is in [Error hook and logging](/guides/unified-runtime#error-hook-and-logging).
+
+### `callback/call_tool/cut`
+
+A host tool call is the callback request `callback/call_tool`: the gateway
+asks the host to run one of its tools for an agent and waits for the answer.
+Its params are the build's `scope_id`, the `tool`, its `arguments`, the run's
+`requester` when it has one, and `time_limit_ms`: what the call has left,
+in milliseconds, at the moment the request is written.
+
+A call's time counts from the dispatch of the agent's call, the wait for a
+dispatch slot included (`tools.max_concurrent`). A call is sent only while it
+has time: one that reaches the gateway's bridge to the host with less than
+one second left of its narrowest bound, or less than a tenth of a bound
+shorter than ten seconds, is not sent. The agent is given the `timeout`
+result of that bound, the gateway logs the warning with `host_told=false`,
+and the host, which never saw the call, is sent nothing. This is what
+happens to a call that waited for its slot behind calls that ran into the
+same bound.
+
+The wait ends at the narrowest time bound of the call. When it does, the
+gateway stops waiting, gives the agent a `timeout` tool result, logs one
+warning (`host tool call cut`), and sends this notification:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "callback/call_tool/cut",
+  "params": {
+    "callback_id": "cb-17",
+    "scope_id": "build-3",
+    "tool": "verify_plan",
+    "reason": "host_tool_call_time_limit",
+    "limit_ms": 120000
+  }
+}
+```
+
+`callback_id` is the `id` of the `callback/call_tool` request the gateway no
+longer waits for: an answer to it is ignored. `reason` says whose bound ended
+the call and `limit_ms` is that bound:
+
+| `reason` | The bound |
+|----------|-----------|
+| `host_tool_call_time_limit` | The gateway's host tool call time limit, the `host_tool_call_time_limit_ms` of the `accepted` init answer |
+| `tool_timeout` | The tool timeout of the host configuration for the agent (`tools.tool_timeouts.<tool>` or `tools.default_timeout`) |
+| `caller_wait` | What a caller the agent's session runs for had left |
+| `dispatch_deadline` | Another deadline of the call's dispatch |
+
+The notification is written to the host's channel without waiting. When the
+channel has no room it follows as soon as there is room; one that finds none
+within five seconds is dropped, and the gateway logs that the host was not
+told.
+
+A client reads a reason it does not know as a cut all the same. A wait that
+ends for another cause (the run was interrupted, the gateway is stopping)
+sends no notification. The SDKs act on it themselves: see
+[How long a tool call may take](/sdks/python#how-long-a-tool-call-may-take).
+An SDK of an earlier release does not act on the notification (the Python
+SDK logs a warning that it does not know the method) and ignores the
+`time_limit_ms` member; its handler is then cancelled by the SDK's own
+125-second wait, as before.
 
 ---
 

@@ -10886,6 +10886,45 @@ fn console_tools_change_refused(
     refused.then_some(TOOLS_CHANGE_ACCESS_DENIED)
 }
 
+/// What one access requirement of a console method is judged on
+/// ([`console_rpc_access_requirements`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConsoleRequirementTarget {
+    /// No agent: the caller needs the action by a rule with no resource
+    /// selector ([`AccessView::allows`]).
+    NoAgent,
+    /// The agent the request names: the caller needs the action on it
+    /// ([`AccessView::allows_agent`]).
+    Agent(String),
+    /// Some agent of the mob the request is for. The request names no
+    /// agent, and what its handler answers is cut to its caller: the
+    /// agents the caller views of that mob, or the caller's own change.
+    /// The caller needs the action by a rule with no selector, as a
+    /// requirement on no agent does, or on some agent of that mob as far
+    /// as the rules tell
+    /// ([`AccessView::may_perform_on_some_agent_of_its_mob`]).
+    SomeAgentOfTheMob,
+}
+
+/// The agent a request names where it names one, and no agent where it
+/// names none.
+impl From<Option<String>> for ConsoleRequirementTarget {
+    fn from(agent: Option<String>) -> Self {
+        agent.map_or(Self::NoAgent, Self::Agent)
+    }
+}
+
+/// The agent `name`.
+impl From<&str> for ConsoleRequirementTarget {
+    fn from(name: &str) -> Self {
+        Self::Agent(name.to_string())
+    }
+}
+
+/// One access requirement of a console method: the action, and what it is
+/// judged on.
+type ConsoleRequirement = (&'static str, ConsoleRequirementTarget);
+
 /// What an update of a long-term agent, or the plan of one, needs: its own
 /// `action` on `target`, and `agent.tool_grants.manage` on the same target
 /// when its params carry tool overrides
@@ -10898,7 +10937,8 @@ fn identity_change_requirements(
     action: &'static str,
     target: Option<String>,
     params: &Value,
-) -> Option<Vec<(&'static str, Option<String>)>> {
+) -> Option<Vec<ConsoleRequirement>> {
+    let target = ConsoleRequirementTarget::from(target);
     let mut requirements = vec![(action, target.clone())];
     if crate::rpc::identity_methods::carries_tool_overrides(params) {
         requirements.push((ACTION_AGENT_TOOL_GRANTS_MANAGE, target));
@@ -10907,14 +10947,15 @@ fn identity_change_requirements(
 }
 
 /// Maps a console RPC method to the access actions it requires, each with
-/// the targeted agent (when the check is agent-scoped). Every listed action
-/// must be allowed (logical AND). Methods not listed are either pure read
-/// surfaces whose *results* are filtered per caller, or non-sensitive
-/// metadata.
+/// what it is judged on ([`ConsoleRequirementTarget`]): the agent the
+/// request names, no agent, or some agent of the request's mob. Every
+/// listed action must be allowed (logical AND). Methods not listed are
+/// either pure read surfaces whose *results* are filtered per caller, or
+/// non-sensitive metadata.
 fn console_rpc_access_requirements(
     method: &str,
     params: &Value,
-) -> Option<Vec<(&'static str, Option<String>)>> {
+) -> Option<Vec<ConsoleRequirement>> {
     let identity = normalized_console_rpc_string_param(params, "identity");
     // The member the method's agent-scoped actions target: the first member
     // its params name in a field of its entry in the one member field table
@@ -10922,7 +10963,19 @@ fn console_rpc_access_requirements(
     // too. Without the target the check would not fail closed: a `None`
     // target gates the ACTION while leaving the SUBJECT unscoped.
     let target = console_method_members(method, params).into_iter().next();
-    let one = |action: &'static str, target: Option<String>| Some(vec![(action, target)]);
+    // A requirement judged on the agent `target` names, or on no agent
+    // where it names none; and several such requirements.
+    let one = |action: &'static str, target: Option<String>| {
+        Some(vec![(action, ConsoleRequirementTarget::from(target))])
+    };
+    let each = |requirements: Vec<(&'static str, Option<String>)>| {
+        Some(
+            requirements
+                .into_iter()
+                .map(|(action, agent)| (action, ConsoleRequirementTarget::from(agent)))
+                .collect::<Vec<_>>(),
+        )
+    };
     match method {
         // Unmapped would mean ABAC NO-OP: a durable tool-policy mutation
         // reachable with only console auth. The read is scoped to its subject;
@@ -11003,12 +11056,25 @@ fn console_rpc_access_requirements(
                 None => one(ACTION_AGENT_VIEW, None),
             }
         }
+        // The list, the directory, the read of an operation and the
+        // withdrawal of a held change name no agent, and each answers what
+        // is its caller's: the agents the caller views of the request's
+        // mob (the handler cuts the list and the directory to them, and
+        // names the mob's profiles only to a caller whose rule has no
+        // selector), or the caller's own change. So they are for a caller
+        // who views some agent of that mob, by whatever rule.
         crate::rpc::identity_methods::IDENTITY_LIST
         | crate::rpc::identity_methods::IDENTITY_DIRECTORY
         | crate::rpc::identity_methods::IDENTITY_OPERATION
-        | crate::rpc::identity_methods::IDENTITY_WITHDRAW => one(ACTION_AGENT_VIEW, None),
+        | crate::rpc::identity_methods::IDENTITY_WITHDRAW => Some(vec![(
+            ACTION_AGENT_VIEW,
+            ConsoleRequirementTarget::SomeAgentOfTheMob,
+        )]),
         // The preview of the mob's next start is a list too: it names no
-        // agent, and its handler answers the agents the caller may view.
+        // agent, and its handler answers the agents the caller may view. It
+        // is judged on no agent, as it was written: whether it follows the
+        // list to a caller who views some agents by a selector is not
+        // decided here.
         crate::rpc::identity_methods::IDENTITY_LAUNCH_PREVIEW => one(ACTION_AGENT_VIEW, None),
         // Recovering a send answers only the caller's own sends to the
         // identity, so it needs exactly what sending there needs.
@@ -11024,7 +11090,7 @@ fn console_rpc_access_requirements(
         | "meta/schedule/update"
         | "meta/schedule/pause"
         | "meta/schedule/resume"
-        | "meta/schedule/delete" => Some(vec![
+        | "meta/schedule/delete" => each(vec![
             (ACTION_AGENT_SEND, identity.clone()),
             (ACTION_SCHEDULE_MANAGE, identity),
         ]),
@@ -11034,11 +11100,11 @@ fn console_rpc_access_requirements(
         | crate::console_voice::VOICE_READINESS_METHOD
         | crate::console_voice::VOICE_ANSWER_RECEIVED_METHOD
         | crate::console_voice::VOICE_REPLACEMENT_METHOD
-        | crate::console_voice::VOICE_ACTIVITY_METHOD => Some(vec![
+        | crate::console_voice::VOICE_ACTIVITY_METHOD => each(vec![
             (ACTION_AGENT_VIEW, identity.clone()),
             (ACTION_AGENT_SEND, identity),
         ]),
-        method if crate::console_voice::is_channel_method(method) => Some(vec![
+        method if crate::console_voice::is_channel_method(method) => each(vec![
             (ACTION_AGENT_VIEW, identity.clone()),
             (ACTION_AGENT_SEND, identity),
         ]),
@@ -11058,7 +11124,7 @@ fn console_rpc_access_requirements(
         // per-scope read action, and the console keeps `agent.view` as a
         // prerequisite — both are required. Pre-migration configs are
         // covered by `normalize_access_config_for_memory_actions`.
-        "meta/agent_memory/recall" | "meta/agent_memory/manifest" => Some(vec![
+        "meta/agent_memory/recall" | "meta/agent_memory/manifest" => each(vec![
             (ACTION_AGENT_MEMORY_READ, identity.clone()),
             (ACTION_AGENT_VIEW, identity),
         ]),
@@ -11071,7 +11137,7 @@ fn console_rpc_access_requirements(
         "meta/memory/panel/records" => match memory_panel_scope_param(params) {
             Some(scope) if scope == "mob" => one(ACTION_MOB_MEMORY_READ, None),
             Some(scope) if scope == "operator" => one(ACTION_OPERATOR_MEMORY_READ, None),
-            _ if identity.is_some() => Some(vec![
+            _ if identity.is_some() => each(vec![
                 (ACTION_AGENT_MEMORY_READ, identity.clone()),
                 (ACTION_AGENT_VIEW, identity),
             ]),
@@ -11137,11 +11203,11 @@ fn console_rpc_access_requirements(
         // so each bound member also needs what sending to it needs. The
         // spawn check is the run's own, on no member.
         "meta/run_flow" => {
-            let mut requirements = vec![(ACTION_AGENT_SPAWN, None)];
+            let mut requirements = vec![(ACTION_AGENT_SPAWN, ConsoleRequirementTarget::NoAgent)];
             requirements.extend(
                 crate::flow_role_targets::role_target_members_for_access(params)
                     .into_iter()
-                    .map(|member| (ACTION_AGENT_SEND, Some(member))),
+                    .map(|member| (ACTION_AGENT_SEND, ConsoleRequirementTarget::Agent(member))),
             );
             Some(requirements)
         }
@@ -11773,9 +11839,10 @@ fn console_method_makes_the_member_it_names(method: &str) -> bool {
             .iter()
             .any(|request| {
                 console_rpc_access_requirements(method, request).is_some_and(|requirements| {
-                    requirements
-                        .iter()
-                        .any(|(action, target)| *action == ACTION_AGENT_SPAWN && target.is_some())
+                    requirements.iter().any(|(action, target)| {
+                        *action == ACTION_AGENT_SPAWN
+                            && matches!(target, ConsoleRequirementTarget::Agent(_))
+                    })
                 })
             })
 }
@@ -11809,6 +11876,13 @@ fn console_method_also_answers_a_member_that_exists(method: &str) -> bool {
 /// still needs [`AccessView::allows`], and one judged on the agent needs the
 /// action on some agent ([`AccessView::may_perform_on_some_agent`]).
 ///
+/// A requirement judged on some agent of the request's mob
+/// ([`ConsoleRequirementTarget::SomeAgentOfTheMob`]) is met, in either
+/// question, by a rule with no selector or by the action on some agent. The
+/// Console has one list for all its mobs, so the list asks the action on
+/// some agent of any mob, where a call asks it of the mob the request is
+/// for.
+///
 /// A method that makes the member it names
 /// ([`console_method_makes_the_member_it_names`]) is asked the second
 /// question alone, and its spawn is asked of the names a member could be
@@ -11824,8 +11898,11 @@ fn console_method_listed_to(view: &AccessView, method: &str) -> bool {
     let met = |request: &Value, on_an_agent: &dyn Fn(&str) -> bool| {
         console_rpc_access_requirements(method, request).is_none_or(|requirements| {
             requirements.iter().all(|(action, target)| match target {
-                Some(_) => on_an_agent(action),
-                None => view.allows(action),
+                ConsoleRequirementTarget::Agent(_) => on_an_agent(action),
+                ConsoleRequirementTarget::NoAgent => view.allows(action),
+                ConsoleRequirementTarget::SomeAgentOfTheMob => {
+                    view.allows(action) || view.may_perform_on_some_agent(action)
+                }
             })
         })
     };
@@ -12845,14 +12922,23 @@ pub(crate) fn console_rpc_access_violation_as_spelled(
     // requirement picked: a handler may act on another target field.
     for (action, target) in requirements {
         let (allowed, target) = match target {
-            Some(target) => std::iter::once(target)
+            ConsoleRequirementTarget::Agent(target) => std::iter::once(target)
                 .chain(subjects.iter().map(|(_, subject)| subject.clone()))
                 .find(|subject| !allows(action, subject))
                 .map_or((true, None), |denied| {
                     let spelled = absent.spelled_by_the_caller(&denied);
                     (false, Some(spelled.unwrap_or(denied)))
                 }),
-            None => (view.allows(action), None),
+            ConsoleRequirementTarget::NoAgent => (view.allows(action), None),
+            // The request names no agent and its handler answers what is
+            // its caller's of the mob the request is for (`view` is the
+            // caller's view of that mob): the action by a rule with no
+            // selector, as before, or on some agent of that mob as far as
+            // the rules tell. The refusal names no agent, as before.
+            ConsoleRequirementTarget::SomeAgentOfTheMob => (
+                view.allows(action) || view.may_perform_on_some_agent_of_its_mob(action),
+                None,
+            ),
         };
         if !allowed {
             return Some(JsonRpcError {
@@ -14503,15 +14589,19 @@ async fn handle_memory_panel_quarantine(
 fn memory_quarantine_decide_requirements(
     params: &Value,
     identity: Option<String>,
-) -> Vec<(&'static str, Option<String>)> {
+) -> Vec<ConsoleRequirement> {
     let effect: &[&'static str] =
         match normalized_console_rpc_string_param(params, "verdict").as_deref() {
             Some("release") => &[ACTION_AGENT_MEMORY_WRITE],
             Some("tombstone") => &[ACTION_AGENT_MEMORY_DELETE],
             _ => &[ACTION_AGENT_MEMORY_WRITE, ACTION_AGENT_MEMORY_DELETE],
         };
+    let identity = ConsoleRequirementTarget::from(identity);
     let mut requirements = vec![
-        (ACTION_MEMORY_QUARANTINE_REVIEW, None),
+        (
+            ACTION_MEMORY_QUARANTINE_REVIEW,
+            ConsoleRequirementTarget::NoAgent,
+        ),
         (ACTION_AGENT_VIEW, identity.clone()),
         (ACTION_AGENT_MEMORY_READ, identity.clone()),
     ];
@@ -32550,9 +32640,12 @@ comms = true
             ACTION_AGENT_MEMORY_DELETE, ACTION_AGENT_MEMORY_READ, ACTION_AGENT_MEMORY_WRITE,
             ACTION_AGENT_VIEW, ACTION_MEMORY_QUARANTINE_REVIEW,
         };
-        let identity = Some("lead:main".to_string());
+        let identity = super::ConsoleRequirementTarget::from("lead:main");
         let base = [
-            (ACTION_MEMORY_QUARANTINE_REVIEW, None),
+            (
+                ACTION_MEMORY_QUARANTINE_REVIEW,
+                super::ConsoleRequirementTarget::NoAgent,
+            ),
             (ACTION_AGENT_VIEW, identity.clone()),
             (ACTION_AGENT_MEMORY_READ, identity.clone()),
         ];
@@ -32601,11 +32694,11 @@ comms = true
             Some(vec![
                 (
                     crate::access::ACTION_AGENT_VIEW,
-                    Some("agent-a".to_string())
+                    super::ConsoleRequirementTarget::from("agent-a")
                 ),
                 (
                     crate::access::ACTION_AGENT_SEND,
-                    Some("agent-a".to_string())
+                    super::ConsoleRequirementTarget::from("agent-a")
                 ),
             ])
         );
@@ -32709,7 +32802,10 @@ comms = true
         let params = json!({ "identity": alias });
         assert_eq!(
             super::console_rpc_access_requirements("meta/identity/routing_status", &params),
-            Some(vec![(ACTION_AGENT_VIEW, Some(alias.to_string()))]),
+            Some(vec![(
+                ACTION_AGENT_VIEW,
+                super::ConsoleRequirementTarget::from(alias)
+            )]),
             "routing_status must not become an unmapped console read: an unmapped method is \
              exempt from the access gate AND advertised to every caller"
         );
@@ -32736,7 +32832,10 @@ comms = true
         });
         assert_eq!(
             super::console_rpc_access_requirements("meta/send_status", &params),
-            Some(vec![(ACTION_AGENT_VIEW, Some(identity.to_string()))]),
+            Some(vec![(
+                ACTION_AGENT_VIEW,
+                super::ConsoleRequirementTarget::from(identity)
+            )]),
         );
         assert_eq!(
             super::console_rpc_access_requirements("meta/send_status", &params),
@@ -32754,7 +32853,10 @@ comms = true
                 crate::rpc::mob_methods::MEMBER_TOOL_DECLARATION,
                 &params,
             ),
-            Some(vec![(ACTION_AGENT_VIEW, Some(alias.to_string()))])
+            Some(vec![(
+                ACTION_AGENT_VIEW,
+                super::ConsoleRequirementTarget::from(alias)
+            )])
         );
         for method in [
             crate::rpc::mob_methods::ADOPT_MEMBER_IDENTITY_DECLARATION,
@@ -32762,7 +32864,10 @@ comms = true
         ] {
             assert_eq!(
                 super::console_rpc_access_requirements(method, &params),
-                Some(vec![(ACTION_RUNTIME_ADMIN, None)]),
+                Some(vec![(
+                    ACTION_RUNTIME_ADMIN,
+                    super::ConsoleRequirementTarget::NoAgent
+                )]),
                 "{method} must not become an unmapped console write"
             );
         }
@@ -32773,13 +32878,14 @@ comms = true
     /// binding resolves it to. A role-wide run keeps the spawn grant alone.
     #[test]
     fn run_flow_role_targets_need_the_send_grant_on_every_bound_member() {
+        use super::ConsoleRequirementTarget as On;
         let spawn = crate::access::ACTION_AGENT_SPAWN;
         assert_eq!(
             super::console_rpc_access_requirements(
                 "meta/run_flow",
                 &json!({ "flow_id": "review" }),
             ),
-            Some(vec![(spawn, None)])
+            Some(vec![(spawn, On::NoAgent)])
         );
         let params = json!({
             "flow_id": "review",
@@ -32791,10 +32897,10 @@ comms = true
         assert_eq!(
             super::console_rpc_access_requirements("meta/run_flow", &params),
             Some(vec![
-                (spawn, None),
-                (ACTION_AGENT_SEND, Some("coder-a".to_string())),
-                (ACTION_AGENT_SEND, Some("rev-a1".to_string())),
-                (ACTION_AGENT_SEND, Some("rev-a2".to_string())),
+                (spawn, On::NoAgent),
+                (ACTION_AGENT_SEND, On::from("coder-a")),
+                (ACTION_AGENT_SEND, On::from("rev-a1")),
+                (ACTION_AGENT_SEND, On::from("rev-a2")),
             ])
         );
     }
@@ -46636,7 +46742,10 @@ mod mob_announcement_console_access_tests {
         for (method, mutating) in CLASSIFIED {
             assert_eq!(
                 console_rpc_access_requirements(method, &json!({})),
-                Some(vec![(ACTION_RUNTIME_ADMIN, None)]),
+                Some(vec![(
+                    ACTION_RUNTIME_ADMIN,
+                    ConsoleRequirementTarget::NoAgent
+                )]),
                 "{method}"
             );
             assert_eq!(
@@ -46670,7 +46779,10 @@ mod mob_hosting_console_access_tests {
             let required = if *method == crate::rpc::mob_hosting::MOBS_STANDING {
                 None
             } else {
-                Some(vec![(ACTION_RUNTIME_ADMIN, None)])
+                Some(vec![(
+                    ACTION_RUNTIME_ADMIN,
+                    ConsoleRequirementTarget::NoAgent,
+                )])
             };
             assert_eq!(
                 console_rpc_access_requirements(method, &json!({"mob_id": "b"})),
@@ -46706,17 +46818,15 @@ mod tool_grant_console_access_tests {
     #[test]
     fn the_console_gates_grant_writes_on_the_manage_action_and_reads_on_view() {
         let params = json!({ "identity": "agent-a" });
+        let agent_a = ConsoleRequirementTarget::from("agent-a");
         assert_eq!(
             console_rpc_access_requirements("meta/tool_grants/grant", &params),
-            Some(vec![(
-                "agent.tool_grants.manage",
-                Some("agent-a".to_string())
-            )])
+            Some(vec![("agent.tool_grants.manage", agent_a.clone())])
         );
         for method in ["meta/tool_grants/list", "meta/tool_grants/audit"] {
             assert_eq!(
                 console_rpc_access_requirements(method, &params),
-                Some(vec![(ACTION_AGENT_VIEW, Some("agent-a".to_string()))]),
+                Some(vec![(ACTION_AGENT_VIEW, agent_a.clone())]),
                 "{method}"
             );
             assert!(!is_console_mutating_rpc_method(method), "{method}");
@@ -46746,23 +46856,25 @@ mod identity_family_console_access_tests {
     /// one agent `agent.identity.manage` on that agent, its removal
     /// `agent.identity.remove` on it and the hold of the mob's changes
     /// `runtime.admin`; the reads need `agent.view`, a get on the agent it
-    /// names. A read-only console refuses exactly the family's writers, and
-    /// every method names its members in the member field table, a create
-    /// the agents it creates.
+    /// names, and the four that name no agent on some agent of the mob the
+    /// request is for. A read-only console refuses exactly the family's
+    /// writers, and every method names its members in the member field
+    /// table, a create the agents it creates.
     #[test]
     fn the_console_gates_identity_changes_on_their_actions_and_reads_on_view() {
+        use ConsoleRequirementTarget as On;
         let named = json!({
             "request_id": "r-1",
             "name": "scout",
             "expected_spec_digest": "sha256:00",
         });
-        let scout = Some("scout".to_string());
+        let scout = On::from("scout");
         assert_eq!(
             console_rpc_access_requirements(
                 "meta/identity/create",
                 &json!({ "agents": [{ "name": "scout", "profile": "worker" }] })
             ),
-            Some(vec![("agent.identity.create", None)])
+            Some(vec![("agent.identity.create", On::NoAgent)])
         );
         for method in [
             "meta/identity/update",
@@ -46782,14 +46894,14 @@ mod identity_family_console_access_tests {
         );
         assert_eq!(
             console_rpc_access_requirements("meta/identity/changes_hold", &json!({ "held": true })),
-            Some(vec![(ACTION_RUNTIME_ADMIN, None)])
+            Some(vec![(ACTION_RUNTIME_ADMIN, On::NoAgent)])
         );
         assert_eq!(
             console_rpc_access_requirements(
                 "meta/identity/settle_preparation",
                 &json!({ "request_id": "r-1", "name": "scout" })
             ),
-            Some(vec![(ACTION_RUNTIME_ADMIN, None)])
+            Some(vec![(ACTION_RUNTIME_ADMIN, On::NoAgent)])
         );
         assert_eq!(
             console_method_members(
@@ -46800,7 +46912,7 @@ mod identity_family_console_access_tests {
         );
         assert_eq!(
             console_rpc_access_requirements("meta/identity/get", &json!({ "name": "scout" })),
-            Some(vec![(ACTION_AGENT_VIEW, scout)])
+            Some(vec![(ACTION_AGENT_VIEW, scout.clone())])
         );
         // A plan is judged as the change it plans, on the agent it names.
         let planned = |change: &str| {
@@ -46813,30 +46925,34 @@ mod identity_family_console_access_tests {
                 "meta/identity/plan",
                 &json!({"change": "create", "agents": [{"name": "scout", "profile": "worker"}]})
             ),
-            Some(vec![("agent.identity.create", None)])
+            Some(vec![("agent.identity.create", On::NoAgent)])
         );
         for change in ["update", "archive", "unarchive", "adopt"] {
             assert_eq!(
                 planned(change),
-                Some(vec![("agent.identity.manage", Some("scout".to_string()))]),
+                Some(vec![("agent.identity.manage", scout.clone())]),
                 "{change}"
             );
         }
         assert_eq!(
             planned("remove"),
-            Some(vec![("agent.identity.remove", Some("scout".to_string()))])
+            Some(vec![("agent.identity.remove", scout)])
         );
+        // The four that name no agent, whatever else a request of one
+        // names: each answers what is its caller's of the request's mob.
         for method in [
             "meta/identity/list",
             "meta/identity/directory",
             "meta/identity/operation",
             "meta/identity/withdraw",
         ] {
-            assert_eq!(
-                console_rpc_access_requirements(method, &json!({})),
-                Some(vec![(ACTION_AGENT_VIEW, None)]),
-                "{method}"
-            );
+            for params in [json!({}), json!({ "name": "scout", "identity": "scout" })] {
+                assert_eq!(
+                    console_rpc_access_requirements(method, &params),
+                    Some(vec![(ACTION_AGENT_VIEW, On::SomeAgentOfTheMob)]),
+                    "{method} {params}"
+                );
+            }
         }
         for method in IDENTITY_FAMILY_METHODS {
             assert_eq!(
@@ -47112,11 +47228,14 @@ mod identity_family_console_access_tests {
         assert_eq!(IDENTITY_TOOLS_READ, "meta/identity/tools");
         assert_eq!(
             console_rpc_access_requirements(IDENTITY_TOOLS_READ, &json!({ "name": "scout" })),
-            Some(vec![(ACTION_AGENT_VIEW, Some("scout".to_string()))])
+            Some(vec![(
+                ACTION_AGENT_VIEW,
+                ConsoleRequirementTarget::from("scout")
+            )])
         );
         assert_eq!(
             console_rpc_access_requirements(IDENTITY_TOOLS_READ, &json!({ "profile": "worker" })),
-            Some(vec![(ACTION_AGENT_VIEW, None)])
+            Some(vec![(ACTION_AGENT_VIEW, ConsoleRequirementTarget::NoAgent)])
         );
         assert!(!is_console_mutating_rpc_method(IDENTITY_TOOLS_READ));
         assert!(console_method_is_served_per_mob(IDENTITY_TOOLS_READ));
@@ -47440,7 +47559,7 @@ mod identity_family_console_access_tests {
     /// the family asks it of each agent the create would make.
     #[test]
     fn an_update_that_carries_tool_overrides_also_needs_the_tool_grants_action() {
-        let scout = Some("scout".to_string());
+        let scout = ConsoleRequirementTarget::from("scout");
         let update = |set: Value| {
             json!({
                 "request_id": "r-1",
@@ -47459,7 +47578,10 @@ mod identity_family_console_access_tests {
             ("agent.tool_grants.manage", scout.clone()),
         ]);
         let manage_alone = Some(vec![("agent.identity.manage", scout)]);
-        let create_alone = Some(vec![("agent.identity.create", None)]);
+        let create_alone = Some(vec![(
+            "agent.identity.create",
+            ConsoleRequirementTarget::NoAgent,
+        )]);
 
         let overridden = json!({ "tool_overrides": { "families": { "shell": "enable" } } });
         let reset = json!({ "tool_overrides": {} });
@@ -48085,9 +48207,10 @@ mod identity_family_console_access_tests {
     /// The rows of `console_member_making_tests` ask the other shapes.)
     /// A plan is listed where one of the changes it can plan would be. A
     /// method judged on no agent still needs its action by a rule with no
-    /// selector, and a method judged on the agent a request names under
-    /// `identity`, or on nothing, is listed to every caller as before, a
-    /// caller denied its action included.
+    /// selector, a method judged on some agent of the request's mob is
+    /// listed by the action on some agent too, and a method judged on the
+    /// agent a request names under `identity`, or on nothing, is listed to
+    /// every caller as before, a caller denied its action included.
     #[test]
     fn a_method_that_reads_its_agent_from_its_own_field_is_listed_by_the_action_on_some_agent()
     -> Result<(), crate::access::AccessConfigError> {
@@ -48167,7 +48290,7 @@ mod identity_family_console_access_tests {
                 console_rpc_access_requirements(method, &json!({ "identity": "scout" }))
                     .is_some_and(|requirements| requirements
                         .iter()
-                        .all(|(_, target)| target.is_none())),
+                        .all(|(_, target)| *target == ConsoleRequirementTarget::NoAgent)),
                 "{method}"
             );
         }
@@ -48210,8 +48333,6 @@ mod identity_family_console_access_tests {
         // rule with no selector, as before.
         let judged_on_no_agent = [
             "meta/identity/create",
-            "meta/identity/list",
-            "meta/identity/directory",
             "meta/identity/changes_hold",
             "meta/run_flow",
             "meta/flow_status",
@@ -48222,6 +48343,37 @@ mod identity_family_console_access_tests {
         );
         assert!(listed(BY_SELECTOR, &judged_on_no_agent).is_empty());
         assert_eq!(listed(MAKER, &judged_on_no_agent), ["meta/identity/create"]);
+        // Judged on some agent of the request's mob: the four methods of
+        // the long-term agents that name no agent. They are listed to a
+        // caller who holds `agent.view` on some agent, by a rule with a
+        // selector as by one with none and under a deny of other actions,
+        // and to no caller no rule gives the view.
+        let judged_on_some_agent_of_the_mob = [
+            "meta/identity/list",
+            "meta/identity/directory",
+            "meta/identity/operation",
+            "meta/identity/withdraw",
+        ];
+        for subject in [
+            BY_SELECTOR,
+            BY_NO_SELECTOR,
+            VIEWS_ONE,
+            DENIED,
+            DENIED_FOR_A_ROLE,
+            ADMIN,
+        ] {
+            assert_eq!(
+                listed(subject, &judged_on_some_agent_of_the_mob),
+                judged_on_some_agent_of_the_mob,
+                "{subject}"
+            );
+        }
+        for subject in [MAKER, STRANGER] {
+            assert!(
+                listed(subject, &judged_on_some_agent_of_the_mob).is_empty(),
+                "{subject}"
+            );
+        }
         // Judged on the agent a request names under `identity`, or on
         // nothing: listed to every caller, as before.
         let of_every_caller = [
@@ -48261,7 +48413,7 @@ mod identity_family_console_access_tests {
         ] {
             assert_eq!(
                 console_rpc_access_requirements("meta/identity/plan", &params),
-                Some(vec![(ACTION_AGENT_VIEW, None)]),
+                Some(vec![(ACTION_AGENT_VIEW, ConsoleRequirementTarget::NoAgent)]),
                 "{params}"
             );
         }

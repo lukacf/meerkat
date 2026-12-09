@@ -4222,6 +4222,7 @@ enum ForkSourceExecution {
     Canonical {
         metadata: meerkat_core::SessionMetadata,
         build_state: meerkat_core::SessionBuildState,
+        inherited_visibility: Option<meerkat_core::InheritedToolVisibilityAuthority>,
     },
     /// The source has no canonical session metadata, and the child commits
     /// neither.
@@ -4233,12 +4234,43 @@ impl ForkSourceExecution {
     /// written. A source with metadata but no build state cannot give a
     /// child that runs a turn, so the fork is refused here.
     fn read(source: &Session, source_session_id: &SessionId) -> Result<Self, SessionError> {
+        // Match a runtime-backed resume: an absent canonical visibility
+        // record supplies no retained ceiling, but malformed records and
+        // legacy inherited metadata cannot become an unrestricted child.
+        if source
+            .metadata()
+            .contains_key(meerkat_core::tool_scope::INHERITED_TOOL_FILTER_METADATA_KEY)
+        {
+            return Err(SessionError::Unsupported(format!(
+                "cannot fork session {source_session_id} with legacy inherited tool visibility"
+            )));
+        }
+        let inherited_visibility = match source.try_tool_visibility_state().map_err(|error| {
+            SessionError::Unsupported(format!(
+                "cannot read inherited tool visibility while forking session {source_session_id}: {error}"
+            ))
+        })? {
+            None => None,
+            Some(_) => match meerkat_core::InheritedVisibilityEvidence::from_committed_session(source)
+                .map_err(|error| SessionError::Unsupported(format!(
+                    "cannot carry inherited tool visibility while forking session {source_session_id}: {error}"
+                )))?
+            {
+                meerkat_core::InheritedVisibilityEvidence::Unrestricted => None,
+                meerkat_core::InheritedVisibilityEvidence::Ceiling(authority) => Some(authority),
+            },
+        };
         let metadata = source.try_session_metadata().map_err(|error| {
             SessionError::Agent(AgentError::InternalError(format!(
                 "failed to decode source session metadata while forking session {source_session_id}: {error}"
             )))
         })?;
         let Some(metadata) = metadata else {
+            if inherited_visibility.is_some() {
+                return Err(SessionError::Unsupported(format!(
+                    "cannot fork session {source_session_id}: inherited tool visibility has no execution identity"
+                )));
+            }
             return Ok(Self::Absent);
         };
         let build_state = source.try_build_state().map_err(|error| {
@@ -4254,6 +4286,7 @@ impl ForkSourceExecution {
         Ok(Self::Canonical {
             metadata,
             build_state: build_state.fork_child_projection(),
+            inherited_visibility,
         })
     }
 
@@ -10024,6 +10057,55 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         })
     }
 
+    /// Authorize the retained ceiling through a standalone generated visibility
+    /// owner bound to the child session ID, using the same restore input as
+    /// AgentBuilder. The child's runtime owner validates and restores the record
+    /// when the child is built.
+    fn apply_fork_inherited_visibility(
+        child: &mut Session,
+        identity: &meerkat_core::SessionLlmIdentity,
+        inherited: &meerkat_core::InheritedToolVisibilityAuthority,
+    ) -> Result<(), SessionError> {
+        let child_id = child.id().clone();
+        let refusal = |error: String| {
+            SessionError::Unsupported(format!(
+                "cannot authorize inherited tool visibility for fork child {child_id}: {error}"
+            ))
+        };
+        let owner = meerkat_runtime::standalone_tool_visibility_owner(
+            child.id(),
+            identity,
+            None,
+            &meerkat_core::ToolFilter::All,
+        )
+        .map_err(refusal)?;
+        let scope = meerkat_core::ToolScope::new_with_visibility_owner(
+            Arc::from([]),
+            Default::default(),
+            Default::default(),
+            owner,
+        )
+        .map_err(|error| refusal(error.to_string()))?;
+        scope
+            .set_visibility_state(meerkat_core::SessionToolVisibilityState {
+                inherited_base_filter: inherited.filter().clone(),
+                filter_witnesses: inherited.witnesses().clone(),
+                ..Default::default()
+            })
+            .map_err(|error| refusal(error.to_string()))?;
+        let authorized = scope
+            .authorized_visibility_state()
+            .map_err(|error| refusal(error.to_string()))?;
+        child
+            .set_tool_visibility_state(authorized)
+            .map_err(|error| {
+                SessionError::Unsupported(format!(
+                    "cannot persist inherited tool visibility for fork child {}: {error}",
+                    child.id()
+                ))
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn persist_transcript_fork(
         &self,
@@ -10080,8 +10162,21 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         if let ForkSourceExecution::Canonical {
             mut metadata,
             build_state,
+            inherited_visibility,
         } = source_execution
         {
+            // Session::fork strips authority. The child's own generated
+            // owner restores only the guarded source's inherited ceiling,
+            // so the existing fork commit cannot expose an unbound child
+            // before its first build. Discovery, grants and live filters
+            // remain properties of the source's execution.
+            if let Some(inherited_visibility) = inherited_visibility {
+                Self::apply_fork_inherited_visibility(
+                    &mut forked,
+                    &metadata.llm_identity(),
+                    &inherited_visibility,
+                )?;
+            }
             let effective_policy = match requested_tool_access_policy {
                 Some(meerkat_core::ops::ToolAccessPolicy::Inherit) | None => {
                     metadata.tooling.tool_access_policy.clone()

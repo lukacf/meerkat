@@ -1079,3 +1079,92 @@ async fn a_call_dispatched_outside_a_round_is_held_to_the_bound_of_nesting() {
         }
     }
 }
+
+/// A call staged by a round's first commit is checked again when its run is
+/// resumed, for the nesting of its arguments as for a reserved key. A staged
+/// call whose arguments nest deeper than the bound, which only a release
+/// without this check stages, is not dispatched again: it is answered as a
+/// call whose outcome is unknown, with the bound named and nothing of the
+/// arguments, and no execution plan is resolved from them. The call staged
+/// beside it is dispatched again, the transcript keeps an empty argument
+/// object for the refused call, and every commit of the resumed run reads
+/// back.
+#[tokio::test]
+async fn a_staged_call_nested_past_the_bound_is_answered_as_uncertain_when_its_run_is_resumed() {
+    for depth in [NESTING_BOUND + 1, 110] {
+        let case = format!("staged arguments nested {depth} deep");
+        let staged = arguments_nested(depth);
+        let stopped = stopped_with_staged_arguments(
+            vec![
+                ("call-1", "probe", r#"{"q":1}"#),
+                ("call-2", "probe2", r#"{"r":2}"#),
+            ],
+            RecordingTools::probes(),
+            "probe2",
+            &staged,
+        )
+        .await;
+
+        let tools = RecordingTools::new(RecordingTools::probes(), None);
+        let checkpointer = RecordingCheckpointer::new();
+        let agent =
+            resume_to_its_end(&stopped, &tools, Arc::clone(&checkpointer), Vec::new()).await;
+
+        assert_eq!(
+            dispatched_call_ids(&tools),
+            vec!["call-2".to_string()],
+            "{case}: the staged call is not dispatched again, the call beside it is"
+        );
+        assert!(
+            !tools
+                .plans_resolved()
+                .iter()
+                .any(|call_id| call_id == "call-1"),
+            "{case}: no execution plan is resolved from the refused arguments: {:?}",
+            tools.plans_resolved()
+        );
+        let results = tool_results(agent.session());
+        let answer = result_of(&results, "call-1");
+        assert!(
+            answer.is_error,
+            "{case}: the answer is an error result: {answer:?}"
+        );
+        let text = answer.text_content();
+        assert!(
+            text.contains("outcome_uncertain"),
+            "{case}: the model is told that the call may have taken effect before the restart: \
+             {text}"
+        );
+        assert!(
+            !text.contains("the call was not run"),
+            "{case}: the answer does not say that the call never ran: {text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "nest arrays and objects more than {NESTING_BOUND} deep"
+            )),
+            "{case}: the answer names the bound: {text}"
+        );
+        assert!(
+            !text.contains("[["),
+            "{case}: the answer holds nothing of the refused arguments: {text}"
+        );
+        assert!(!result_of(&results, "call-2").is_error, "{case}");
+        assert_eq!(
+            stored_arguments(agent.session(), "call-1"),
+            "{}",
+            "{case}: the transcript keeps an empty argument object for the call"
+        );
+
+        for session in every_commit_read_back(&case, &checkpointer) {
+            for row in assistant_rows(&session) {
+                for call in row.tool_calls() {
+                    assert!(
+                        !call.args.get().contains("[["),
+                        "{case}: a commit of the resumed run keeps nothing of the refused arguments"
+                    );
+                }
+            }
+        }
+    }
+}

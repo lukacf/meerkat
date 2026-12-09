@@ -1102,8 +1102,15 @@ impl SpiMobIdentityStore {
 /// its commit retries (the realm's retry budget) and a re-acquire, so while
 /// the host is in trouble fenced runtime writes report Backoff past the
 /// bound. They never wait longer than it.
+///
+/// The fence is synchronous and never waits for the scope, so it takes the
+/// scope's cell by a try-lock of its own. It holds the scope as a storage
+/// call holds its scopes and never arms it: however the fenced write ends,
+/// the scope is let go through the realm, which lets a scope with a call
+/// queued for it go where that call can run.
 #[cfg(feature = "runtime-adapter")]
 pub(super) struct SpiIdentityRuntimeWriteFence {
+    realm: Arc<meerkat_runtime::store::spi::SpiRealm>,
     cell: Arc<meerkat_runtime::store::spi::ScopeCell>,
     inner: Arc<dyn meerkat_runtime::RuntimeStoreWriteFence>,
     backoff_bound: std::time::Duration,
@@ -1118,6 +1125,7 @@ impl SpiIdentityRuntimeWriteFence {
         inner: Arc<dyn meerkat_runtime::RuntimeStoreWriteFence>,
     ) -> Self {
         Self {
+            realm: Arc::clone(&bundle.realm),
             cell: bundle.realm.cell(&bundle.identity_scope),
             inner,
             backoff_bound: bundle.realm.timing().max_commit_latency(),
@@ -1132,12 +1140,15 @@ impl meerkat_runtime::RuntimeStoreWriteFence for SpiIdentityRuntimeWriteFence {
         operation: Box<dyn FnOnce() -> Result<(), meerkat_runtime::RuntimeStoreError> + '_>,
     ) -> Result<meerkat_runtime::RuntimeStoreWriteFenceOutcome, meerkat_runtime::RuntimeStoreError>
     {
-        let Ok(state) = self.cell.try_lock() else {
+        let Ok(state) = Arc::clone(&self.cell).try_lock_owned() else {
             return Ok(meerkat_runtime::RuntimeStoreWriteFenceOutcome::Backoff {
                 reason: "the identity authority has a host store commit in flight".to_string(),
             });
         };
-        if let Some(cause) = state.refusal() {
+        // Held until this function returns, by any path.
+        let scope =
+            meerkat_runtime::store::spi::ArmedScopes::new(Arc::clone(&self.realm), vec![state]);
+        if let Some(cause) = scope.guards().first().and_then(|state| state.refusal()) {
             return Ok(meerkat_runtime::RuntimeStoreWriteFenceOutcome::Conflict {
                 reason: format!(
                     "the identity authority's host store scope refuses until the realm is \
@@ -1146,7 +1157,7 @@ impl meerkat_runtime::RuntimeStoreWriteFence for SpiIdentityRuntimeWriteFence {
             });
         }
         let outcome = self.inner.execute_if_current(operation);
-        drop(state);
+        drop(scope);
         outcome
     }
 

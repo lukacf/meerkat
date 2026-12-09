@@ -6004,7 +6004,9 @@ impl MobHostActorHandle {
     }
 
     /// Wait until the actor has completed its initial recovered-member revival
-    /// walk and published the first observation projection.
+    /// walk, published the first observation projection, completed its initial
+    /// maintenance pass, and successfully opened its responder drain. Ingress
+    /// may begin listening after this.
     ///
     /// This is a process-readiness barrier, not a claim that every durable
     /// member revived successfully. Per-member environmental failures remain
@@ -6344,8 +6346,9 @@ pub async fn spawn_mob_host_actor(
     // half-start boundary. Revival itself is deliberately not selected
     // against shutdown: it owns async side effects and must reach its normal
     // rollback/commit boundary before the responder observes a closed handle.
-    // The readiness watch publishes only after revival and the first
-    // projection sync; waiting on it never owns those actor-side effects.
+    // The readiness watch publishes only after revival, the first
+    // projection sync, initial maintenance and a successful responder drain.
+    // Waiting on it never owns those actor-side effects.
     let sweep_interval =
         forked_participant_sweep_interval.unwrap_or(FORKED_PARTICIPANT_SWEEP_INTERVAL);
     let join = tokio::spawn(async move {
@@ -6362,10 +6365,10 @@ pub async fn spawn_mob_host_actor(
         // First projection publish + journal registrations for the revived
         // residency set (materialize/release re-sync per served command).
         actor.sync_member_observation().await;
-        initial_revival_tx.send_replace(true);
         run_host_responder(
             actor,
             shutdown_rx,
+            initial_revival_tx,
             observation_pending_rx,
             observation_record_rx,
             observation_ack_rx,
@@ -6416,6 +6419,7 @@ pub async fn run_final_forked_participant_sweep(
 async fn run_host_responder(
     mut actor: MobHostActor,
     mut shutdown_rx: oneshot::Receiver<()>,
+    initial_revival_tx: watch::Sender<bool>,
     mut observation_pending_rx: mpsc::Receiver<HostTurnOutcomePendingRequest>,
     mut observation_record_rx: mpsc::Receiver<HostTurnOutcomeRecordRequest>,
     mut observation_ack_rx: mpsc::Receiver<HostTurnOutcomeAckRequest>,
@@ -6425,7 +6429,15 @@ async fn run_host_responder(
     use futures::StreamExt as _;
 
     let notify = actor.host_runtime.inbox_notify();
-    let mut forked_participant_tick = tokio::time::interval(forked_participant_sweep_interval);
+    let mut initial_revival_tx = Some(initial_revival_tx);
+    // Complete the existing initial maintenance pass before publishing
+    // readiness. Relying on the interval's immediate first tick would open
+    // ingress while this pass is blocked in the capability store.
+    actor.sweep_forked_participants().await;
+    let mut forked_participant_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + forked_participant_sweep_interval,
+        forked_participant_sweep_interval,
+    );
     forked_participant_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // A placed member's operator-instruction writes, served off the
     // responder turn: each answers its request when it finishes, and the
@@ -6462,6 +6474,12 @@ async fn run_host_responder(
                     break 'responder;
                 }
             }
+        }
+        // Publish only after arming the wakeup and successfully opening the
+        // drain. A first-drain failure drops the watch without claiming the
+        // actor is ready, so startup cannot expose an unserved listener.
+        if let Some(ready) = initial_revival_tx.take() {
+            ready.send_replace(true);
         }
         if candidates.is_empty() {
             let descriptor_refresh_retry_at = actor

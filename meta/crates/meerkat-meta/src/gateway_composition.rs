@@ -3088,7 +3088,7 @@ mod tests {
             .runtime()
             .register_gating_resolution_observer(Arc::new(Told(told)))
             .await;
-        let first = tokio::time::timeout(Duration::from_secs(60), notices.recv()).await;
+        let first = tokio::time::timeout(Duration::from_mins(1), notices.recv()).await;
         let _ = launch.runtime().shutdown().await;
         let mut heard: Vec<(String, String)> = first.ok().flatten().into_iter().collect();
         while let Ok(more) = notices.try_recv() {

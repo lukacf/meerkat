@@ -552,7 +552,12 @@ layer keeps for itself, or nests arrays and objects more than 96 deep, and
 a result whose structured data cannot be written as JSON, is not kept: the
 tool has run, and its call is answered to the model with a tool error that
 says so. A callback tool's result, handed to a suspended turn, is held to
-the same rule where it is staged and where it is applied.
+the same rule where it is staged and where it is applied. So are the
+assistant blocks a tool appends beside its result
+(`SessionEffect::AppendAssistantBlocks`): where a block of provider tool
+content, or the arguments of a tool use block, has such a key or such
+nesting, the blocks that call appends are dropped and the call is answered
+with that tool error.
 
 ## Image generation
 

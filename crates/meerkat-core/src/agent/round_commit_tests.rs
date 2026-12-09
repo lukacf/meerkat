@@ -25,7 +25,9 @@ use meerkat_core::{
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, mpsc};
 
+mod appended_block_rows;
 mod event_carrier_rows;
+mod hook_denial_rows;
 mod no_action_rows;
 mod provider_tool_content_rows;
 mod refused_arguments_rows;

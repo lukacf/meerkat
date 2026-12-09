@@ -325,7 +325,11 @@ the state directory until you remove them, and a copy of the whole directory
 copies them too. `meta_gateway storage-prune --state-dir <dir>` lists them
 with their size and age and removes nothing; with `--apply` it removes those
 at least `--older-than-days` old (30 by default, `0` for all), except a copy
-of the first-boot manifest while that manifest is still pending.
+of the first-boot manifest while that manifest is still pending. It lists
+them at the directory's root, in its agent memory directories and in
+`mobs/`, beside the stores of the mobs a launch hosts: every place the
+storage doctor reports such a file in, and the doctor's finding names the
+verb.
 
 A database and the `-wal` and `-shm` files that SQLite keeps beside it (its
 write-ahead log and that log's index) are one store, and a mob's store is

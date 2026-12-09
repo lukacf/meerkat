@@ -1267,12 +1267,13 @@ async fn resource_target_records_the_lease_publication_used() {
 /// with its tool result: its definition, its result and its view. Host data
 /// with a key that begins with `$serde_json::private::`, at any depth, is
 /// not read back as it was written, so such a call is answered with a tool
-/// error that names the namespace and nothing of the result is kept. The
-/// tool ran once. A result whose metadata only resembles such a key keeps
-/// its host data as before. Metadata that is the JSON layer's own key alone
-/// never reaches the router with the key: the layer reads it on the wire as
-/// the JSON its string holds, so there is nothing to refuse, unless what the
-/// string holds has such a key itself.
+/// error and nothing of the result is kept. The transport asks the server's
+/// answer before it decodes it, so an answer whose metadata uses such a key
+/// is refused there: the tool error is the fixed text that says this host
+/// could not read the server's answer. That holds for the JSON layer's own
+/// key alone too, whatever its string holds: the answer's bytes hold the
+/// key. The tool ran once. A result whose metadata only resembles such a
+/// key keeps its host data as before.
 #[tokio::test]
 async fn an_app_result_whose_host_data_uses_a_reserved_key_is_answered_with_a_tool_error() {
     /// What becomes of a result with the metadata of a case.
@@ -1280,7 +1281,6 @@ async fn an_app_result_whose_host_data_uses_a_reserved_key_is_answered_with_a_to
     enum Outcome {
         Refused,
         Kept,
-        KeptAsReadOnTheWire,
     }
 
     for (case, meta, expected) in [
@@ -1317,7 +1317,7 @@ async fn an_app_result_whose_host_data_uses_a_reserved_key_is_answered_with_a_to
         (
             "the layer's own key alone, its string an ordinary object",
             json!({"$serde_json::private::RawValue": "{\"note\":\"read on the wire\"}"}),
-            Outcome::KeptAsReadOnTheWire,
+            Outcome::Refused,
         ),
     ] {
         let fixture = Fixture::start().await;
@@ -1348,11 +1348,13 @@ async fn an_app_result_whose_host_data_uses_a_reserved_key_is_answered_with_a_to
                 };
                 let said = error.to_string();
                 assert!(
-                    said.contains("a key that begins with `$serde_json::private::`"),
-                    "{case}: the error names the namespace: {said}"
+                    said.contains("could not read the server's answer"),
+                    "{case}: the error is the transport's fixed text: {said}"
                 );
                 assert!(
-                    !said.contains("host-only-secret") && !said.contains("RawValue"),
+                    !said.contains("host-only-secret")
+                        && !said.contains("read on the wire")
+                        && !said.contains("RawValue"),
                     "{case}: the error holds nothing of the host data: {said}"
                 );
             } else {
@@ -1363,14 +1365,6 @@ async fn an_app_result_whose_host_data_uses_a_reserved_key_is_answered_with_a_to
                     result.host_metadata.contains_key(MCP_APPS_EXTENSION),
                     "{case}: the host data is kept"
                 );
-                if expected == Outcome::KeptAsReadOnTheWire {
-                    let kept = serde_json::to_string(&result.host_metadata).unwrap();
-                    assert!(
-                        kept.contains("read on the wire")
-                            && !kept.contains("$serde_json::private::"),
-                        "{case}: the host data holds what the string held and no such key: {kept}"
-                    );
-                }
             }
             assert_eq!(
                 fixture.server.calls.lock().unwrap().len(),
@@ -1387,9 +1381,12 @@ async fn an_app_result_whose_host_data_uses_a_reserved_key_is_answered_with_a_to
 
 /// An app result's host data is held to the bound as it is kept: in the map
 /// of host data that holds it. Host data nested to the bound is kept. One
-/// level more, and well past it, is answered like host data with a reserved
-/// key: the call gets a tool error that names the bound, nothing of the
-/// result is kept, and the tool ran once.
+/// level more, the server's answer itself still nests within the bound, the
+/// transport decodes it, and the router answers the call with a tool error
+/// that names the bound. Deeper, the answer nests past the bound and the
+/// transport refuses it before it is decoded: the tool error is the fixed
+/// text that says this host could not read the server's answer. Either way
+/// nothing of the result is kept, and the tool ran once.
 #[tokio::test]
 async fn an_app_result_whose_host_data_nests_past_the_bound_is_answered_with_a_tool_error() {
     /// The deepest nesting of arrays and objects that is taken.
@@ -1492,7 +1489,13 @@ async fn an_app_result_whose_host_data_nests_past_the_bound_is_answered_with_a_t
         "host data nested to the bound is kept"
     );
 
-    for depth in [at_the_bound + 1, at_the_bound + 14] {
+    // One level past the bound is the router's; deeper is the transport's.
+    let names_the_bound = format!("arrays and objects nested more than {NESTING_BOUND} deep");
+    for (depth, says) in [
+        (at_the_bound + 1, names_the_bound.as_str()),
+        (at_the_bound + 2, "could not read the server's answer"),
+        (at_the_bound + 14, "could not read the server's answer"),
+    ] {
         let case = format!("host data nested {} deep", depth + levels_around);
         let said = match call_answering(&case, meta_nested(depth)).await {
             Err(said) => said,
@@ -1500,12 +1503,7 @@ async fn an_app_result_whose_host_data_nests_past_the_bound_is_answered_with_a_t
                 "{case}: the call is answered with a tool error; host data nested {kept} deep was kept"
             ),
         };
-        assert!(
-            said.contains(&format!(
-                "arrays and objects nested more than {NESTING_BOUND} deep"
-            )),
-            "{case}: the error names the bound: {said}"
-        );
+        assert!(said.contains(says), "{case}: the error says so: {said}");
         assert!(
             !said.contains("host-only-secret"),
             "{case}: the error holds nothing of the host data: {said}"

@@ -1127,6 +1127,90 @@ async fn rest_holds_an_event_to_the_bound_of_nesting() {
     );
 }
 
+/// Where a host raises the limit, a longer body is held to the bound of
+/// nesting too: the part of the body that nests stands behind 3 MiB, so the
+/// walk of the body's pieces is the one that meets it. Two forms: 3 MiB of
+/// spaces in front of the whole document, and a string of 3 MiB in the
+/// payload in front of its arrays. A body nested to the bound is queued; one
+/// level more, and far more, is answered as a bad request that names the
+/// bound, and nothing is queued for it.
+#[tokio::test]
+async fn rest_holds_a_longer_body_to_the_bound_of_nesting_where_a_host_raises_the_limit() {
+    let (app, session_id, runtime_adapter, _temp) = keyed_rest_fixture().await;
+    let app = app.layer(axum::extract::DefaultBodyLimit::max(RAISED_BODY_LIMIT));
+    let parsed = meerkat::SessionId::parse(&session_id).expect("session id");
+    let uri = format!("/sessions/{session_id}/external-events");
+    let long = 3 * 1024 * 1024;
+    // A payload that makes the body nest `depth` deep in all (the body, the
+    // payload and the payload's arrays), with a string of `pad` bytes in
+    // front of the arrays.
+    let payload = |depth: usize, pad: usize| {
+        format!(
+            "{{\"pad\":\"{}\",\"data\":{}\"leaf\"{}}}",
+            "y".repeat(pad),
+            "[".repeat(depth - 2),
+            "]".repeat(depth - 2)
+        )
+    };
+
+    let mut queued = 0;
+    for (form, depth) in [
+        ("spaces in front", NESTING_BOUND),
+        ("spaces in front", NESTING_BOUND + 1),
+        ("a long string in front of the arrays", NESTING_BOUND),
+        ("a long string in front of the arrays", NESTING_BOUND + 1),
+        ("a long string in front of the arrays", 200),
+    ] {
+        let case = format!("{form}, a body nested {depth} deep behind 3 MiB");
+        let key = format!("longer:{}:{depth}", form.len());
+        let body = if form == "spaces in front" {
+            format!(
+                r#"{}{{"kind":"generic_json","event_type":"inbox.item","idempotency_key":"{key}","payload":{}}}"#,
+                " ".repeat(long),
+                payload(depth, 1)
+            )
+        } else {
+            format!(
+                r#"{{"kind":"generic_json","event_type":"inbox.item","idempotency_key":"{key}","payload":{}}}"#,
+                payload(depth, long)
+            )
+        };
+        let (status, answer) = post_text_in_pieces(&app, &uri, &body).await;
+        if depth <= NESTING_BOUND {
+            assert_eq!(
+                status,
+                StatusCode::ACCEPTED,
+                "{case}: {}",
+                start_of(&answer)
+            );
+            queued += 1;
+        } else {
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{case}: {}",
+                start_of(&answer)
+            );
+            assert!(
+                answer.to_string().contains(&format!(
+                    "arrays and objects nested more than {NESTING_BOUND} deep"
+                )),
+                "{case}: the answer names the bound: {}",
+                start_of(&answer)
+            );
+        }
+        assert_eq!(
+            runtime_adapter
+                .list_active_inputs(&parsed)
+                .await
+                .expect("active inputs")
+                .len(),
+            queued,
+            "{case}: a body nested to the bound is queued and a deeper one is not"
+        );
+    }
+}
+
 /// A turn whose prompt holds structured data. The door counts the body and
 /// the admission behind it counts the input the handler builds, and both put
 /// the same levels around the data: the document, its list of blocks and the
@@ -1177,7 +1261,7 @@ async fn rest_takes_a_prompt_nested_to_the_bound_at_the_door_and_at_the_admissio
         let uri = uri.clone();
         async move { post_text(&app, &uri, &at_the_bound).await }
     });
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
     loop {
         let admitted = !runtime_adapter
             .list_active_inputs(&parsed)

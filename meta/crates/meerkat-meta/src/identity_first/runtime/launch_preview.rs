@@ -18,6 +18,16 @@
 //! observation Core decided it over: the session the seat would resume and
 //! the role that session was last built under, or none.
 //!
+//! One answer is not told by Core's verdict alone. An agent owed its seat on
+//! the session of the launch's pending first-boot row is seated at a start
+//! only if Core can resume that session: Core seats an agent on a fresh
+//! session in place of a lost one only where the lost session is the one it
+//! archived for the agent. A row's session that is the row's alone, and of
+//! which the session store holds no durable copy, is the row's refusal of
+//! the agent at the start ([`IdentityRuntimeError::FirstBootRowRefused`]),
+//! and the preview answers the agent refused, as the start does
+//! ([`lost_row_session`]).
+//!
 //! Where an agent's session stands is read from Core's records too: the
 //! session Core holds the agent's member on, or the one its seat would
 //! resume; whether a build ever created it; and whether Core holds a durable
@@ -149,8 +159,11 @@ pub enum LaunchChangeReason {
     /// The agent's record is its own row in the mob's identity store: the
     /// roster's listing of it changes nothing.
     OwnedByStore,
-    /// The launch's first-boot row of the agent contradicts Core's record
-    /// of it: the launch refuses the agent before Core is asked.
+    /// The launch's first-boot row of the agent cannot be carried out. It
+    /// contradicts Core's record of the agent, and the launch refuses the
+    /// agent before Core is asked; or it resumes the agent on a session of
+    /// its own that Core holds no durable copy of, and Core refuses the
+    /// agent's seat on it.
     FirstBootRowRefused,
     /// The name is reserved for the runtime: it is never a member of the
     /// mob.
@@ -249,6 +262,43 @@ pub(super) struct StoredLife {
     /// The launch's pending first-boot row of the agent starts its fresh
     /// life.
     pub(super) fresh_row: bool,
+    /// How the stored mob's record of the agent holds the session the
+    /// launch's pending first-boot row has the start resume the agent on.
+    /// `None` when no pending row of the agent carries a resume.
+    pub(super) row_session: Option<RowSession>,
+}
+
+/// How the stored mob's record of an agent holds the session the launch's
+/// pending first-boot row has the start resume the agent on.
+///
+/// It tells what a start does with the agent where the session store holds
+/// no durable copy of that session: Core lets go of a lost session it
+/// archived for the agent and seats the agent on a fresh one, and it refuses
+/// the agent's seat on any other lost session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowSession {
+    /// The session is the one the stored mob archived for the agent: the
+    /// row resumes the life the agent's seat would resume without it.
+    Archived,
+    /// The stored mob archived no session for the agent: the session is the
+    /// row's alone.
+    RowAlone,
+    /// The record does not tell that the session is either: Core's entry of
+    /// the agent did not read, or it archives another session than the row
+    /// names.
+    NotTold,
+}
+
+impl RowSession {
+    /// How `entry`, Core's entry of an agent where it read, holds `session`,
+    /// the session the agent's pending first-boot row resumes it on.
+    pub(super) fn of(session: &SessionId, entry: Option<&CoreIdentityEntry>) -> Self {
+        match entry.map(|entry| entry.archived_session.as_ref()) {
+            Some(None) => Self::RowAlone,
+            Some(Some(archived)) if archived == session => Self::Archived,
+            Some(Some(_)) | None => Self::NotTold,
+        }
+    }
 }
 
 /// The member Core's mob holds a name seated for.
@@ -506,14 +556,14 @@ pub(super) fn standing_of(
 ///
 /// The sentence names that session as the one the agent is seated on only
 /// as far as `session`, the entry's own session word, says it can be
-/// continued. A session that cannot be continued has two ends at a start,
-/// and the sentence names both, since the word does not tell which session
-/// it is: Core seats an agent whose archived session is gone from the store
-/// on a fresh one, with the notice that its history is unavailable (the
-/// declared migration then has no session to move), and refuses an agent
-/// whose pending first-boot row names a session Core does not hold. Where
-/// the session's standing did not read, the sentence says what the start
-/// does if the store still holds it, and no more.
+/// continued. A session that cannot be continued is here the one the stored
+/// mob archived for the agent: Core lets it go and seats the agent on a
+/// fresh one, with the notice that its history is unavailable (the declared
+/// migration then has no session to move). A lost session that is a pending
+/// first-boot row's alone has another end, and is no owed seat's sentence:
+/// [`lost_row_session`] answers it before this one is written. Where the
+/// session's standing did not read, the sentence says what the start does if
+/// the store still holds it, and no more.
 fn owed_seat_detail(
     kind: LaunchChangeKind,
     session: LaunchSessionState,
@@ -550,10 +600,8 @@ fn owed_seat_detail(
             format!("{held}: {seats}{by_migration} on that session.")
         }
         State::Unrestorable => format!(
-            "{held}, and that session cannot be continued: where it is the session the stored \
-             mob archived for the agent, {seats} on a fresh session, with the notice that its \
-             history is unavailable; where it is the session of the launch's pending first-boot \
-             row, the start refuses the agent."
+            "{held}, and that session cannot be continued: {seats} on a fresh session, with \
+             the notice that its history is unavailable."
         ),
         State::UnknownUntilLaunch => format!(
             "{held}: {seats}{by_migration} on that session if the session store still holds \
@@ -697,9 +745,58 @@ fn session_detail(reason: LaunchSessionReason) -> &'static str {
     }
 }
 
+/// The word, the reason and the sentence of an agent whose owed seat its
+/// pending first-boot row decides, and not Core's verdict alone: `reason`
+/// owes the agent its seat on the session the row has the start resume it
+/// on, and `state` says that session cannot be continued (the session store
+/// holds no durable copy of it). `None` for every other agent, and for a
+/// row's session the stored mob archived for the agent, which Core lets go
+/// as it does without the row ([`owed_seat_detail`]).
+///
+/// The start asks Core for the agent's seat on that session. Core seats an
+/// agent on a fresh session in place of a lost one only where it archived
+/// the lost session for the agent. It refuses the seat on a session that is
+/// the row's alone, and the launch answers that refusal as the row's, for
+/// good ([`IdentityRuntimeError::FirstBootRowRefused`]): no fresh life is
+/// started for the agent. Where the stored mob's record does not tell which
+/// of the two the session is, neither end is promised.
+fn lost_row_session(
+    reason: LaunchChangeReason,
+    state: LaunchSessionState,
+    stored: &StoredLife,
+) -> Option<(LaunchChangeKind, LaunchChangeReason, &'static str)> {
+    if reason != LaunchChangeReason::SeatOwed || state != LaunchSessionState::Unrestorable {
+        return None;
+    }
+    match stored.row_session? {
+        RowSession::Archived => None,
+        RowSession::RowAlone => Some((
+            LaunchChangeKind::Refused,
+            LaunchChangeReason::FirstBootRowRefused,
+            "The launch's pending first-boot row resumes the agent on a session the session \
+             store holds no durable copy of, and the stored mob archived no session for the \
+             agent: the start refuses the agent and starts no fresh life for it.",
+        )),
+        RowSession::NotTold => Some((
+            LaunchChangeKind::Unknown,
+            LaunchChangeReason::SeatOwed,
+            "The launch's pending first-boot row resumes the agent on a session the session \
+             store holds no durable copy of. The start seats the agent on a fresh session only \
+             if that session is the one the stored mob archived for the agent, and the stored \
+             mob's record of the agent does not tell that it is: what the start does with the \
+             agent is known at the start.",
+        )),
+    }
+}
+
 /// The preview's entry of `spec`'s agent, for what Core answered and Core's
 /// records of it. `standing` is where the session it would continue on
 /// stands, when the caller read it.
+///
+/// The word and the reason are Core's verdict, named by [`change_of`], but
+/// for an owed seat on a pending first-boot row's own session that cannot be
+/// continued: that agent's entry is the row's ([`lost_row_session`]), and
+/// nothing is said of its session.
 pub(super) fn entry_of(
     spec: &DurableAgentSpec,
     decided: &Decided,
@@ -713,13 +810,29 @@ pub(super) fn entry_of(
         NextSession::Told(state, why) => (state, why),
         NextSession::Stored(_) => standing_of(standing),
     };
+    let (change, state, why) = match lost_row_session(reason, state, stored) {
+        Some((kind, reason, detail)) => (
+            LaunchChange {
+                kind,
+                reason,
+                detail: detail.to_owned(),
+            },
+            LaunchSessionState::UnknownUntilLaunch,
+            LaunchSessionReason::NotDecided,
+        ),
+        None => (
+            LaunchChange {
+                kind,
+                reason,
+                detail: change_detail(reason, kind, state, stored_role.as_deref(), requested),
+            },
+            state,
+            why,
+        ),
+    };
     LaunchPreviewEntry {
         name: spec.identity.clone(),
-        change: LaunchChange {
-            kind,
-            reason,
-            detail: change_detail(reason, kind, state, stored_role.as_deref(), requested),
-        },
+        change,
         role: LaunchRole {
             stored: stored_role,
             requested: requested.to_owned(),
@@ -894,10 +1007,7 @@ impl IdentityRuntime {
                 bridge.as_ref(),
                 identity,
                 resumes.get(identity),
-                matches!(
-                    requests.get(identity),
-                    Some(meerkat_mob::FirstBootRequest::Fresh)
-                ),
+                requests.get(identity),
             )
             .await;
             let (_, reason) = change_of(&decided, &stored, spec.profile.as_str());
@@ -926,13 +1036,16 @@ impl IdentityRuntime {
 
 /// Core's records of `identity`'s stored life: its entry in Core's mob (the
 /// machine state the mob's actor published), the session Core's preview
-/// observed its seat would resume, and whether its pending first-boot row
-/// starts its fresh life.
-async fn stored_life(
+/// observed its seat would resume, and what its pending first-boot row asks
+/// (`request`, as a declaration carries the row): its fresh life, or a
+/// resume, whose session is read against the one the entry records as
+/// archived. An entry that did not read tells nothing of that session: it
+/// is never read as an entry that archives none.
+pub(super) async fn stored_life(
     bridge: &dyn SessionBridge,
     identity: &AgentIdentity,
     resume: Option<&DeclaredIdentityResume>,
-    fresh_row: bool,
+    request: Option<&meerkat_mob::FirstBootRequest>,
 ) -> StoredLife {
     let entry: Option<CoreIdentityEntry> = match bridge.identity_entry(identity).await {
         Ok(entry) => Some(entry),
@@ -953,10 +1066,17 @@ async fn stored_life(
             session: member.session_id.clone(),
             broken: member.broken.is_some(),
         });
+    let row_session = match request {
+        Some(meerkat_mob::FirstBootRequest::Resume { session_id }) => {
+            Some(RowSession::of(session_id, entry.as_ref()))
+        }
+        _ => None,
+    };
     StoredLife {
         member,
         archived_session: entry.and_then(|entry| entry.archived_session),
         resume: resume.map(StoredResume::of),
-        fresh_row,
+        fresh_row: matches!(request, Some(meerkat_mob::FirstBootRequest::Fresh)),
+        row_session,
     }
 }

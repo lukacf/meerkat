@@ -220,7 +220,11 @@ impl JsonEntryWalk {
 /// form at all; data nested deeper than [`MAX_JSON_NESTING`] may be written
 /// into a message that cannot be read back. The host data of a result is
 /// kept with it as free values, never shown to a model, and the same holds
-/// for it. A tool that a host writes can hand over such data.
+/// for it. The assistant blocks a tool appends beside its result are kept in
+/// the transcript, and two kinds of block hold a free value: provider tool
+/// content, and a tool use block with its raw arguments. The same holds for
+/// those. A tool that a host writes can hand over such data and such
+/// blocks.
 /// The tool has run by the time its result is seen, so its call is answered
 /// with a tool error that says the result was not kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,9 +237,42 @@ pub(crate) enum UnkeptToolResult {
     /// that of the host data as it is written, the map that holds it
     /// included.
     HostData(JsonEntryFault),
+    /// An assistant block its outcome appends holds a free value that uses
+    /// a reserved key or nests too deep: provider tool content, or the
+    /// arguments of a tool use block, each counted alone.
+    AppendedBlock(JsonEntryFault),
 }
 
 impl UnkeptToolResult {
+    /// What keeps a dispatched outcome from being kept, where something
+    /// does: its result ([`Self::of`]), or an assistant block among those
+    /// its session effects append.
+    ///
+    /// The blocks are checked whatever the result holds. With a fault in
+    /// one, every block the outcome appends is dropped from `effects`, as a
+    /// withheld publication drops them; the outcome's other effects stand.
+    /// Where the result and a block both have a fault, the result's is the
+    /// one named.
+    ///
+    /// The blocks are checked here, where the outcome enters, and not where
+    /// they are appended: a turn suspended for a callback keeps the effects
+    /// of its round in the session document until the callback is answered.
+    pub(crate) fn of_outcome(
+        result: &crate::types::ToolResult,
+        effects: &mut Vec<crate::ops::SessionEffect>,
+    ) -> Option<Self> {
+        let in_a_block = appended_block_fault(effects);
+        if in_a_block.is_some() {
+            effects.retain(|effect| {
+                !matches!(
+                    effect,
+                    crate::ops::SessionEffect::AppendAssistantBlocks { .. }
+                )
+            });
+        }
+        Self::of(result).or(in_a_block.map(Self::AppendedBlock))
+    }
+
     /// What keeps `result` from being kept, where something does.
     pub(crate) fn of(result: &crate::types::ToolResult) -> Option<Self> {
         let structured = result.content.iter().find_map(|block| {
@@ -296,8 +333,41 @@ impl fmt::Display for UnkeptToolResult {
                 "Tool result was not kept: its host data uses {fault}. This does not undo any \
                  entered tool execution."
             ),
+            Self::AppendedBlock(fault) => write!(
+                f,
+                "Tool result was not kept: an assistant block it appends uses {fault}. This \
+                 does not undo any entered tool execution."
+            ),
         }
     }
+}
+
+/// The first fault among the free values of the assistant blocks `effects`
+/// append: the arguments of a tool use block, as the JSON text they are, and
+/// provider tool content, as the value it is, each counted alone, as in a
+/// provider's response. Every other block is typed.
+fn appended_block_fault(effects: &[crate::ops::SessionEffect]) -> Option<JsonEntryFault> {
+    use crate::ops::SessionEffect;
+    use crate::types::AssistantBlock;
+
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            SessionEffect::AppendAssistantBlocks { blocks } => Some(blocks),
+            SessionEffect::ReplaceMobToolAuthorityContext { .. }
+            | SessionEffect::RequestDeferredTools { .. } => None,
+        })
+        .flatten()
+        .find_map(|block| match block {
+            AssistantBlock::ToolUse { args, .. } => JsonEntryFault::in_json_text(args.get()),
+            AssistantBlock::ServerToolContent { content, .. } => {
+                JsonEntryFault::in_json_value(content)
+            }
+            AssistantBlock::Text { .. }
+            | AssistantBlock::Transcript { .. }
+            | AssistantBlock::Reasoning { .. }
+            | AssistantBlock::Image { .. } => None,
+        })
 }
 
 #[cfg(test)]
@@ -594,7 +664,7 @@ mod tests {
     fn the_bound_leaves_room_under_what_the_json_layer_reads() {
         assert!(serde_json::from_str::<Value>(&arrays(127)).is_ok());
         assert!(serde_json::from_str::<Value>(&arrays(128)).is_err());
-        assert!(MAX_JSON_NESTING + 12 + 8 <= 127);
+        const { assert!(MAX_JSON_NESTING + 12 + 8 <= 127) };
     }
 
     /// Provider tool content with such a key becomes the JSON text it is

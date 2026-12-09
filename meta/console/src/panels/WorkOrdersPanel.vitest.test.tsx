@@ -361,6 +361,37 @@ describe("mock: the one list of the Work orders panel", () => {
       .toContain("Agents offer work to each other, and to people, with work orders. None has been made in this team.");
   });
 
+  it("mock: shows the loading state in the list's place until its first lists are answered, and no row, empty list or error there", async () => {
+    let answer: () => void = () => {};
+    const asked = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    // Each list answers only once the row lets it.
+    const held = (orders: Wire[]) => () => asked.then(() => ({ orders, next_cursor: null }));
+    const of = script({ pending: held([wireOrder()]), offered: held([]), taken: held([wireOrder()]) });
+    keys = 0;
+    const view = render(panelOf(of));
+    const loading = await view.findByTestId("work-orders-loading");
+    await waitFor(() => expect(of.reads).toHaveLength(listsOf(of)));
+    // The kit's loading state, named for a reader that does not see it.
+    expect(loading.classList.contains("cc-skeleton")).toBe(true);
+    expect(loading.getAttribute("role")).toBe("status");
+    expect(loading.textContent).toBe("Loading work orders");
+    expect(view.getByTestId("work-orders").getAttribute("aria-busy")).toBe("true");
+    // Nothing is said of the orders before a list has answered: no row, no count, no filter, and none of the other states.
+    expect(view.getByTestId("work-orders-summary").textContent).toBe("Loading work orders");
+    expect(rowsOf(view)).toEqual([]);
+    for (const other of ["work-orders-rows", "work-orders-total", "work-orders-filters", "work-orders-empty", "work-orders-error", "work-orders-unavailable", "work-orders-none"]) {
+      expect(view.queryByTestId(other), other).toBeNull();
+    }
+    // The lists answer: the loading state goes, and the list is shown in its place.
+    await act(async () => answer());
+    await quiet(view);
+    expect(rowsOf(view)).toEqual(["work-order:acceptor:order-1"]);
+    expect(view.getByTestId("work-orders-total").textContent).toBe("1 work order");
+    expect(view.queryByTestId("work-orders-empty")).toBeNull();
+  });
+
   it("mock: has no form to offer work, whatever the door takes", async () => {
     for (const door of [ALL, OPERATOR]) {
       const view = await shown(script({ door, pending: [wireOrder()], offered: [wireOrder({ id: "order-2" })] }));

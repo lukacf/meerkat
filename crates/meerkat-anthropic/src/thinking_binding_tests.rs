@@ -966,7 +966,32 @@ impl tracing::Subscriber for Logged {
 #[tokio::test]
 async fn reported_thinking_drops_are_logged() {
     let logged = Logged::default();
+    // Keep callsite interest tied to all registered dispatchers when another
+    // test first reaches the warning without a subscriber.
+    let _anchor = tracing::Dispatch::new(Logged::default());
     let _subscriber = tracing::subscriber::set_default(logged.clone());
+
+    // A parallel row can register the client's warning before this capture
+    // reaches it. Complete that row on an unsubscribed thread first.
+    std::thread::spawn(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_, client, server) = spawn_account().await;
+            let (_, second) =
+                session_across_a_tools_change(&client, "claude-sonnet-5-5", adaptive).await;
+            server.abort();
+            assert!(
+                second.succeeded(),
+                "the unsubscribed row completes: {second:?}"
+            );
+        });
+    })
+    .join()
+    .expect("the unsubscribed row ended");
+
     let (_, client, server) = spawn_account().await;
     let (_, second) = session_across_a_tools_change(&client, "claude-sonnet-5-5", adaptive).await;
     server.abort();
@@ -1004,6 +1029,9 @@ async fn a_report_on_the_final_message_delta_is_logged() {
                "usage": {"output_tokens": 3}}),
     ] {
         let logged = Logged::default();
+        // Keep a callsite first reached on another thread interested in this
+        // capture, including its assertion that an empty report logs nothing.
+        let _anchor = tracing::Dispatch::new(Logged::default());
         let _subscriber = tracing::subscriber::set_default(logged.clone());
         let events = Arc::new(vec![
             json!({"type": "message_start", "message": {
@@ -1162,6 +1190,9 @@ async fn a_route_without_the_control_survives_a_tools_change_between_turns() {
 #[tokio::test]
 async fn a_route_without_the_control_survives_a_tools_change_within_a_turn() {
     let logged = Logged::default();
+    // Keep callsite interest tied to all registered dispatchers when another
+    // test first reaches the warning without a subscriber.
+    let _anchor = tracing::Dispatch::new(Logged::default());
     let _subscriber = tracing::subscriber::set_default(logged.clone());
     let (account, client, server) = spawn_account_without_the_control().await;
     let rounds: [(&str, fn(LlmRequest) -> LlmRequest); 2] = [

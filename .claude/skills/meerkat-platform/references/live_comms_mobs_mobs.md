@@ -272,7 +272,7 @@ succeeds after it. `MobError` is `#[non_exhaustive]`. Details in
 |---|---|
 | `tools.comms = true` | Required for every spawned member |
 | `tools.read_only = true` | Only tools declared read-only may execute; tools stay listed, other calls are refused `access_denied` |
-| `tools.deny = [...]` | Named tools are hidden from members (0.8.52+) and refused by name; an unknown name fails the build (`DeclaredToolUnknown`) |
+| `tools.deny = [...]` | Named tools are hidden from members (0.8.52+) and refused by name; an unknown name fails the build (`DeclaredToolUnknown`) unless the build leaves unknown names to call time (three cases: `references/mcp_tools_skills_tools.md`) |
 | `tools.bundles = [...]` | 0.9.4+: host tool bundles a child mob's inline profile opts into; only bundles the host offers to child mobs |
 | `model_fallback` / top-level `[runtime] model_fallback` | Fallback model; precedence is profile, then mob runtime, then host config |
 | `resume_overrides = ["model", "provider", "provider_params"]` | Profile fields that win over a resumed member's durable session |

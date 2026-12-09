@@ -5911,25 +5911,21 @@ GuardEnabled_RecoverHostBindingDestroyed(host_id, binding_generation) ==
     /\ ((host_id \in DOMAIN host_bind_phase) = FALSE)
     /\ ((IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (host_id \in DOMAIN host_binding_generation_highwater)) /\ (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation >= (host_binding_generation_highwater)[host_id])))
 
-GuardEnabled_RecoverHostBindingGenerationHighwaterRunning(host_id, binding_generation) ==
+GuardEnabled_RecoverHostBindingGenerationHighwaterRunning(binding_generation) ==
     /\ phase = "Running"
     /\ (binding_generation > 0)
-    /\ ((IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (host_id \in DOMAIN host_binding_generation_highwater)) /\ (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation >= (host_binding_generation_highwater)[host_id])))
 
-GuardEnabled_RecoverHostBindingGenerationHighwaterStopped(host_id, binding_generation) ==
+GuardEnabled_RecoverHostBindingGenerationHighwaterStopped(binding_generation) ==
     /\ phase = "Stopped"
     /\ (binding_generation > 0)
-    /\ ((IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (host_id \in DOMAIN host_binding_generation_highwater)) /\ (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation >= (host_binding_generation_highwater)[host_id])))
 
-GuardEnabled_RecoverHostBindingGenerationHighwaterCompleted(host_id, binding_generation) ==
+GuardEnabled_RecoverHostBindingGenerationHighwaterCompleted(binding_generation) ==
     /\ phase = "Completed"
     /\ (binding_generation > 0)
-    /\ ((IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (host_id \in DOMAIN host_binding_generation_highwater)) /\ (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation >= (host_binding_generation_highwater)[host_id])))
 
-GuardEnabled_RecoverHostBindingGenerationHighwaterDestroyed(host_id, binding_generation) ==
+GuardEnabled_RecoverHostBindingGenerationHighwaterDestroyed(binding_generation) ==
     /\ phase = "Destroyed"
     /\ (binding_generation > 0)
-    /\ ((IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (host_id \in DOMAIN host_binding_generation_highwater)) /\ (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation >= (host_binding_generation_highwater)[host_id])))
 
 GuardEnabled_RecoverConfirmedHostBindingRevocationRunning(binding_generation) ==
     /\ phase = "Running"

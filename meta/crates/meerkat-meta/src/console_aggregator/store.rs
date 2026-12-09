@@ -1558,6 +1558,20 @@ where
     }
 }
 
+/// The console log in a SQLite database. The store holds one connection for
+/// its lifetime, and its operations take turns on it.
+///
+/// A page read ([`ConsoleLogStore::query_frames`],
+/// [`ConsoleLogStore::query_windowed_frames`],
+/// [`ConsoleLogStore::query_windowed_frames_of_mob`]) that is called on a
+/// tokio runtime is handed to a blocking thread, and the caller awaits it:
+/// a caller that reads page after page holds no worker of the runtime while
+/// a page is read. With no runtime in the context of the call the page is
+/// read on the caller's thread. A caller that is dropped while its read
+/// still waits for the connection leaves nothing to read. A caller that is
+/// dropped while its page is read does not stop the read, which ends after
+/// that one page and changes nothing. A panic inside the read is the
+/// caller's. Every other operation runs on the caller's thread.
 pub struct SqliteConsoleLogStore {
     conn: Arc<Mutex<Connection>>,
     watermarks: Arc<Mutex<HashMap<(String, String), String>>>,
@@ -1895,21 +1909,40 @@ fn mob_keyed(conn: &Connection) -> bool {
 mod mob_check_probe {
     use std::cell::RefCell;
 
-    type Probe = Box<dyn FnOnce()>;
+    type Probe = Box<dyn FnOnce() + Send>;
 
     thread_local! {
         static ARMED: RefCell<Option<(usize, Probe)>> = const { RefCell::new(None) };
     }
 
-    /// Run `probe` once, on this thread, after the check that follows
-    /// `skip` further checks.
-    pub(super) fn arm(skip: usize, probe: impl FnOnce() + 'static) {
+    /// Run `probe` once, after the check that follows `skip` further checks
+    /// of the operations this thread starts: on this thread, or on the
+    /// blocking thread that runs an operation's work for it.
+    pub(super) fn arm(skip: usize, probe: impl FnOnce() + Send + 'static) {
         ARMED.with(|armed| *armed.borrow_mut() = Some((skip, Box::new(probe))));
     }
 
     /// Take the probe back; whether it had not run.
     pub(super) fn disarm() -> bool {
         ARMED.with(|armed| armed.borrow_mut().take().is_some())
+    }
+
+    /// What is armed on a thread, taken off it for another thread: work
+    /// handed to a blocking thread takes what its caller's thread armed
+    /// there with it and brings back what is left
+    /// ([`super::carried_by_the_rows`]).
+    pub(super) struct Carried(Option<(usize, Probe)>);
+
+    /// Take off this thread what is armed on it.
+    pub(super) fn take() -> Carried {
+        Carried(ARMED.with(|armed| armed.borrow_mut().take()))
+    }
+
+    impl Carried {
+        /// Arm this thread with it, in the place of what the thread held.
+        pub(super) fn arm(self) {
+            ARMED.with(|armed| *armed.borrow_mut() = self.0);
+        }
     }
 
     pub(super) fn fire() {
@@ -1927,6 +1960,133 @@ mod mob_check_probe {
         if let Some(probe) = due {
             probe();
         }
+    }
+}
+
+/// What the store's own rows arm on the thread that starts an operation
+/// (`mob_check_probe`), taken to the blocking thread that runs the
+/// operation's work (`on_a_blocking_thread`), and what is left of it back
+/// to the thread that awaited the work. Outside those rows nothing is armed
+/// and nothing is carried.
+mod carried_by_the_rows {
+    pub(super) struct Armed {
+        #[cfg(test)]
+        probe: super::mob_check_probe::Carried,
+    }
+
+    /// Take off this thread what a row armed on it. A blocking thread is
+    /// used again: work that begins on it arms it anew, and what the work
+    /// leaves armed is taken off it with the work's answer.
+    pub(super) fn take() -> Armed {
+        Armed {
+            #[cfg(test)]
+            probe: super::mob_check_probe::take(),
+        }
+    }
+
+    impl Armed {
+        /// Arm this thread with it.
+        pub(super) fn arm(self) {
+            #[cfg(test)]
+            self.probe.arm();
+        }
+    }
+}
+
+/// Run `work` over the log on a blocking thread and await its answer. Work
+/// that waits for the log's one connection and then reads or writes many
+/// rows on it is not work for a thread a runtime needs for its other tasks.
+/// What follows for a caller:
+///
+/// - With no tokio runtime in the context of the call, `work` runs on the
+///   caller's thread. Nothing in the store needs a runtime.
+/// - A caller that is dropped while `work` runs (a deadline, an aborted
+///   task) does not stop it: `work` runs to its end, holding what it took
+///   until then, and its answer is dropped.
+/// - A panic inside `work` is the caller's, as it is when the work runs
+///   inside the caller's poll, and it poisons a lock `work` holds as it
+///   does there.
+/// - A runtime that shuts down before a blocking thread takes `work`
+///   answers the call an error. Nothing ran.
+///
+/// Blocking in place is not used: tokio refuses it, with a panic, on a
+/// current-thread runtime and in a local task whose set is driven from
+/// outside the workers.
+///
+/// The work can ask whether its caller still waits for it
+/// ([`Caller::left`]). Work that reads for its caller alone asks when its
+/// turn comes, and does nothing for a caller that left while it waited.
+/// Work that changes the log decides for itself what a caller that left
+/// means.
+async fn on_a_blocking_thread<T, W>(work: W) -> ConsoleLogResult<T>
+where
+    T: Send + 'static,
+    W: FnOnce(&Caller) -> ConsoleLogResult<T> + Send + 'static,
+{
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let caller = Caller(Arc::clone(&gone));
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return work(&caller);
+    };
+    // Dropped with this future, whether it is dropped while the work is
+    // still out or ends with the work's answer.
+    let _awaits = Awaits(gone);
+    let armed = carried_by_the_rows::take();
+    let handed = runtime.spawn_blocking(move || {
+        armed.arm();
+        let answer = work(&caller);
+        (answer, carried_by_the_rows::take())
+    });
+    match handed.await {
+        Ok((answer, left)) => {
+            left.arm();
+            answer
+        }
+        Err(ended) => match ended.try_into_panic() {
+            // The work panicked: the panic is the caller's, as it is when
+            // the work runs inside the caller's poll.
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => Err(boxed_error(
+                "the console log's work was not run: the runtime stopped before a blocking \
+                 thread took it",
+            )),
+        },
+    }
+}
+
+/// The caller of work handed to a blocking thread
+/// ([`on_a_blocking_thread`]), as the work sees it.
+struct Caller(Arc<std::sync::atomic::AtomicBool>);
+
+impl Caller {
+    /// Whether the caller went away before the work answered: its future
+    /// was dropped, so nobody takes the answer. With no runtime in the
+    /// context of the call the work runs inside the caller's poll, and the
+    /// caller is there.
+    fn left(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Refuse to read for a caller that left ([`Self::left`]). A read asks
+    /// once it holds the connection: it then runs no statement for nobody,
+    /// and gives the connection to the next in turn.
+    fn still_waits(&self) -> ConsoleLogResult<()> {
+        if self.left() {
+            return Err(boxed_error(
+                "the console log was not read: the caller went away before the read's turn",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The caller's own end of a [`Caller`]. It is dropped with the caller's
+/// future and tells the work that the caller left.
+struct Awaits(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Awaits {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -2042,15 +2202,25 @@ impl SqliteConsoleLogStore {
     /// the store's lifetime, so the fence cannot ride the open — every
     /// database-touching operation takes its own shared guard.
     fn operation_fence(&self) -> ConsoleLogResult<meerkat_sqlite::OperationGuard> {
-        meerkat_sqlite::OperationGuard::for_database(&self.db_path).map_err(into_boxed)
+        Self::fence_of(&self.db_path)
+    }
+
+    /// [`Self::operation_fence`] of the log at `db_path`, for an operation
+    /// that runs away from the store's handle ([`Self::read_window_page`]).
+    fn fence_of(db_path: &Path) -> ConsoleLogResult<meerkat_sqlite::OperationGuard> {
+        meerkat_sqlite::OperationGuard::for_database(db_path).map_err(into_boxed)
     }
 }
 
 impl SqliteConsoleLogStore {
     /// The newest activity time of each of `identities`, members of the mob
     /// `mob_id` names (none for the host's default mob): see
-    /// [`ConsoleLogStore::latest_activity_times`].
-    fn member_activity_times(
+    /// [`ConsoleLogStore::latest_activity_times`]. The walks run on a
+    /// blocking thread ([`on_a_blocking_thread`],
+    /// [`Self::read_member_activity_times`]): a roster's read is one walk
+    /// per identity, and a walk passes every newer frame of its member that
+    /// records no activity.
+    async fn member_activity_times(
         &self,
         mob_id: Option<&str>,
         identities: &[String],
@@ -2058,22 +2228,44 @@ impl SqliteConsoleLogStore {
         if identities.is_empty() {
             return Ok(HashMap::new());
         }
+        let mob = mob_column(mob_id).to_string();
+        let identities = identities.to_vec();
+        let conn = Arc::clone(&self.conn);
+        let db_path = self.db_path.clone();
+        on_a_blocking_thread(move |caller| {
+            Self::read_member_activity_times(&conn, &db_path, &mob, &identities, caller)
+        })
+        .await
+    }
+
+    /// The newest activity time of each of `identities` among the frames of
+    /// the mob whose `mob_id` column is `mob` (empty: the default mob), in
+    /// the log behind `conn`, whose file is `db_path`. The whole read runs
+    /// on the thread that calls this.
+    fn read_member_activity_times(
+        conn: &Mutex<Connection>,
+        db_path: &Path,
+        mob: &str,
+        identities: &[String],
+        caller: &Caller,
+    ) -> ConsoleLogResult<HashMap<String, u64>> {
         let sql = latest_activity_sql();
-        let _fence = self.operation_fence()?;
+        let _fence = Self::fence_of(db_path)?;
         let mut times = HashMap::with_capacity(identities.len());
         for identity in identities {
             // The connection is held for one identity at a time, so frame
             // appends interleave with a large roster's read instead of
-            // waiting for all of it.
+            // waiting for all of it. A caller that left is not read for:
+            // the walk of the next identity is not made.
             let timestamp: Option<i64> = {
-                let conn = self
-                    .conn
+                let conn = conn
                     .lock()
                     .map_err(|_| boxed_error("console log lock poisoned"))?;
+                caller.still_waits()?;
                 refuse_a_later_version(&conn)?;
                 with_member_sql(&conn, &sql, |sql| {
                     conn.prepare_cached(sql)?
-                        .query_row(params![identity, mob_column(mob_id)], |row| row.get(0))
+                        .query_row(params![identity, mob], |row| row.get(0))
                         .optional()
                 })
                 .map_err(into_boxed)?
@@ -2093,25 +2285,60 @@ impl SqliteConsoleLogStore {
     /// page is of the one mob the query names, the default mob when it
     /// names none, whoever the member; with an identity it is that
     /// member's page.
-    fn windowed_frames(
+    ///
+    /// The page is read on a blocking thread ([`on_a_blocking_thread`],
+    /// [`Self::read_window_page`]). The read waits for the log's one
+    /// connection and then reads and decodes up to a thousand rows; and a
+    /// caller that reads page after page, as a session history pass reads a
+    /// member's frames, is suspended at every page. A caller that is dropped
+    /// while its read still waits for the connection leaves nothing to
+    /// read: the read answers without a statement when its turn comes. A
+    /// caller dropped after that leaves a read of one page, which changes
+    /// nothing. Only the page reads are handed over: the store's other
+    /// operations run on the caller's thread.
+    async fn windowed_frames(
         &self,
         query: ConsoleTimelineWindowQuery,
+    ) -> ConsoleLogResult<ConsoleTimelineWindowPage> {
+        // Every page is one mob's: the mob the query names, the default mob
+        // when it names none, as this store keeps it (none for the default
+        // mob, also when the query names it by the id the store was told).
+        // With an identity it is the member's page. A store is told its
+        // default mob once, before it serves, so the mob is read where the
+        // call is made.
+        let mob = mob_column(self.default_mob.stored(query.mob_id.as_ref())).to_string();
+        let conn = Arc::clone(&self.conn);
+        let db_path = self.db_path.clone();
+        on_a_blocking_thread(move |caller| {
+            Self::read_window_page(&conn, &db_path, &mob, &query, caller)
+        })
+        .await
+    }
+
+    /// One page of the log behind `conn`, whose file is `db_path`: the
+    /// frames `query` names among those of the mob whose `mob_id` column is
+    /// `mob` (empty: the default mob), and the newest cursor among them.
+    /// The whole read runs on the thread that calls this: the fence, the
+    /// wait for the connection, the look at the log's version, the page's
+    /// statement and the newest matching cursor. A read whose `caller` left
+    /// while it waited for the connection runs no statement.
+    fn read_window_page(
+        conn: &Mutex<Connection>,
+        db_path: &Path,
+        mob: &str,
+        query: &ConsoleTimelineWindowQuery,
+        caller: &Caller,
     ) -> ConsoleLogResult<ConsoleTimelineWindowPage> {
         let after_seq = query.after.as_ref().map(cursor_seq_i64).transpose()?;
         let before_seq = query.before.as_ref().map(cursor_seq_i64).transpose()?;
         let limit = normalize_limit(query.limit);
         let scan_limit = limit.saturating_add(1);
-        let _fence = self.operation_fence()?;
-        let conn = self
-            .conn
+        let _fence = Self::fence_of(db_path)?;
+        let conn = conn
             .lock()
             .map_err(|_| boxed_error("console log lock poisoned"))?;
+        caller.still_waits()?;
         refuse_a_later_version(&conn)?;
-        // Every page is one mob's: the mob the query names, the default mob
-        // when it names none, as this store keeps it (none for the default
-        // mob, also when the query names it by the id the store was told).
-        // With an identity it is the member's page.
-        let mob = mob_column(self.default_mob.stored(query.mob_id.as_ref()));
         let sql = timeline_page_sql(
             query.identity.is_some(),
             true,
@@ -2504,14 +2731,14 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
         &self,
         query: ConsoleTimelineWindowQuery,
     ) -> ConsoleLogResult<ConsoleTimelineWindowPage> {
-        self.windowed_frames(query)
+        self.windowed_frames(query).await
     }
 
     async fn query_windowed_frames_of_mob(
         &self,
         query: ConsoleTimelineWindowQuery,
     ) -> ConsoleLogResult<ConsoleTimelineWindowPage> {
-        self.windowed_frames(query)
+        self.windowed_frames(query).await
     }
 
     fn reads_one_mob(&self) -> bool {
@@ -2560,31 +2787,40 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
         mob_id: Option<&meerkat_mob::MobId>,
         interaction_id: &str,
     ) -> ConsoleLogResult<Option<ConsoleFrame>> {
-        let mob = mob_column(self.default_mob.stored(mob_id));
-        let _fence = self.operation_fence()?;
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| boxed_error("console log lock poisoned"))?;
-        refuse_a_later_version(&conn)?;
-        // Newest first, down the rowid: a recent send is found after the
-        // rows written since it, without reading older ones.
-        let frames = query_sql_frames(
-            &conn,
-            "SELECT cursor_seq, id, dedupe_key, timestamp_ms, runtime_key, identity,
-                    conversation_id, session_id, kind, status, frame_version, updated_at_ms, payload_json,
-                    source_kind, source_cursor, source_event_id, interaction_id,
-                    parent_frame_id, caused_by_frame_id, turn_id, run_id, COALESCE(member_provenance_json,
-                    (SELECT payload_json FROM console_member_provenance WHERE id = member_provenance_id)), member_provenance_id, update_marker_shares_provenance, {mob}
-             FROM console_frames
-             WHERE kind = 'user_input' AND source_kind = 'send' AND interaction_id = ?1
-               AND {mob} = ?2
-             ORDER BY cursor_seq DESC LIMIT 1",
-            params![interaction_id, mob],
-        )?;
-        Ok(frames
-            .into_iter()
-            .find(|frame| is_send_record_of(frame, interaction_id)))
+        // The read is handed to a blocking thread: no index names an
+        // interaction, so where no send record names this one the read
+        // passes every frame of the mob.
+        let mob = mob_column(self.default_mob.stored(mob_id)).to_string();
+        let interaction_id = interaction_id.to_string();
+        let conn = Arc::clone(&self.conn);
+        let db_path = self.db_path.clone();
+        on_a_blocking_thread(move |caller| {
+            let _fence = Self::fence_of(&db_path)?;
+            let conn = conn
+                .lock()
+                .map_err(|_| boxed_error("console log lock poisoned"))?;
+            caller.still_waits()?;
+            refuse_a_later_version(&conn)?;
+            // Newest first, down the rowid: a recent send is found after the
+            // rows written since it, without reading older ones.
+            let frames = query_sql_frames(
+                &conn,
+                "SELECT cursor_seq, id, dedupe_key, timestamp_ms, runtime_key, identity,
+                        conversation_id, session_id, kind, status, frame_version, updated_at_ms, payload_json,
+                        source_kind, source_cursor, source_event_id, interaction_id,
+                        parent_frame_id, caused_by_frame_id, turn_id, run_id, COALESCE(member_provenance_json,
+                        (SELECT payload_json FROM console_member_provenance WHERE id = member_provenance_id)), member_provenance_id, update_marker_shares_provenance, {mob}
+                 FROM console_frames
+                 WHERE kind = 'user_input' AND source_kind = 'send' AND interaction_id = ?1
+                   AND {mob} = ?2
+                 ORDER BY cursor_seq DESC LIMIT 1",
+                params![interaction_id, mob],
+            )?;
+            Ok(frames
+                .into_iter()
+                .find(|frame| is_send_record_of(frame, &interaction_id)))
+        })
+        .await
     }
 
     async fn unsettled_send_frames(
@@ -2642,7 +2878,7 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
         &self,
         identities: &[String],
     ) -> ConsoleLogResult<HashMap<String, u64>> {
-        self.member_activity_times(None, identities)
+        self.member_activity_times(None, identities).await
     }
 
     async fn latest_activity_times_in_mob(
@@ -2651,6 +2887,7 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
         identities: &[String],
     ) -> ConsoleLogResult<HashMap<String, u64>> {
         self.member_activity_times(self.default_mob.stored_id(Some(mob_id)), identities)
+            .await
     }
 
     async fn latest_cursor(&self) -> ConsoleLogResult<Option<ConsoleCursor>> {
@@ -3214,6 +3451,10 @@ fn current_time_ms() -> u64 {
         Err(_) => 0,
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+mod page_read_worker_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]

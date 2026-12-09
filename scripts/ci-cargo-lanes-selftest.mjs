@@ -3040,6 +3040,60 @@ if (section()) {
   );
 }
 
+// A job that sets up sccache through the repository's action names its
+// compiler wrapper itself, in a RUSTC_WRAPPER of the job: sccache, or, in the
+// two Clippy jobs, scripts/ci-clippy-sccache-wrapper. The action reads that
+// name when it has to leave a job without sccache (the release could not be
+// downloaded, or its server did not start): sccache becomes an empty wrapper,
+// and the Clippy jobs' wrapper stays, over a pass-through, because the lint
+// of meerkat-meta's library test target aborts without the dependency graph
+// that wrapper gives it (scripts/test-setup-sccache-ci.sh runs both). So a
+// third kind of wrapper fails here until the action's fallback knows it, the
+// two Clippy jobs must name the Clippy wrapper, and no step of a workflow
+// that uses the action may write a RUSTC_WRAPPER of its own.
+if (section()) {
+  const workflows = resolve(root, ".github/workflows");
+  const clippyWrapper = "${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper";
+  const users = readdirSync(workflows)
+    .filter((name) => /\.ya?ml$/.test(name))
+    .map((name) => ({ name, text: readFileSync(join(workflows, name), "utf8") }))
+    .filter(({ text }) => text.includes("uses: ./.github/actions/setup-sccache-ci"));
+  assert.ok(users.some(({ name }) => name === "ci.yml"), "ci.yml sets up sccache through the repository's action");
+  for (const { name, text } of users) {
+    const lines = text.split("\n").filter((line) => !line.trim().startsWith("#"));
+    const wrappers = lines
+      .filter((line) => /^\s*RUSTC_WRAPPER:/.test(line))
+      .map((line) => line.trim().slice("RUSTC_WRAPPER:".length).trim());
+    assert.ok(wrappers.length > 0, `${name}: a job that sets up sccache names its RUSTC_WRAPPER`);
+    assert.deepEqual(
+      [...new Set(wrappers.filter((wrapper) => wrapper !== "sccache" && wrapper !== clippyWrapper))],
+      [],
+      `${name}: a RUSTC_WRAPPER beside the sccache action is sccache or the Clippy wrapper`,
+    );
+    assert.deepEqual(
+      lines.filter((line) => line.includes("RUSTC_WRAPPER=")).map((line) => line.trim()),
+      [],
+      `${name}: no step of a workflow that uses the sccache action writes RUSTC_WRAPPER itself`,
+    );
+  }
+  const ci = users.find(({ name }) => name === "ci.yml").text;
+  for (const job of ["clippy", "clippy-rest"]) {
+    const lines = jobLines(ci, job);
+    assert.ok(lines.includes(`      RUSTC_WRAPPER: ${clippyWrapper}`), `${job}: the job's RUSTC_WRAPPER is the Clippy wrapper`);
+    // Once, for the whole job: a step that named a wrapper of its own, were
+    // it sccache itself, would lint without the Clippy wrapper.
+    assert.deepEqual(
+      lines.filter((line) => /^\s*RUSTC_WRAPPER:/.test(line)),
+      [`      RUSTC_WRAPPER: ${clippyWrapper}`],
+      `${job}: the job names its RUSTC_WRAPPER once, for the whole job, and no step of it names another`,
+    );
+    assert.ok(
+      lines.includes("        uses: ./.github/actions/setup-sccache-ci"),
+      `${job}: the job sets up sccache through the repository's action`,
+    );
+  }
+}
+
 // Format + governance ends with the Mintlify parse and link check of the docs
 // site (docs/) and of Meta's source pages (meta/docs): Node.js 22, then the
 // mint version the Meta mirror's publication pins, so an MDX error fails the
@@ -3848,6 +3902,108 @@ if (section()) {
         );
         assert.deepEqual(output(false, memory), [command], `${job}: any other row, on ${label}, keeps Cargo's own job count`);
       }
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+// The step after a Meta row's tests, or its lint, prints the most memory the
+// row held, from the vmstat log its swap step started: "Most memory in use:
+// X GiB of Y GiB", on every runner. Above 14 GiB it also warns, on a runner
+// with less than 48 GiB only. 14 GiB is a hosted runner's figure (15 GiB of
+// memory, the size on which such rows were lost), and the warning's advice
+// is to add a unit part. From 48 GiB on the row builds with eight jobs (the
+// block above) and holds more by design: 19.51 GiB when the build of a part
+// 1 row was measured with eight. There the line is printed and no warning.
+// The six copies of the step's reading are run here, each with the runner's
+// memory file and the vmstat log replaced by files of this test's own.
+if (section()) {
+  const ciWorkflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+  const afterLint = "Show memory after the lint (meerkat-meta rows)";
+  const afterUnitTests = "Show memory after the unit tests (meerkat-meta rows)";
+  const steps = [
+    ["clippy", afterLint],
+    ["clippy-rest", afterLint],
+    ["unit", afterUnitTests],
+    ["main-unit", afterUnitTests],
+    ["main-unit-rest", afterUnitTests],
+    ["integration", "Show memory after the tests (meerkat-meta rows)"],
+  ];
+  const scratch = mkdtempSync(join(tmpdir(), "meta-row-memory-"));
+  try {
+    // Sizes in KiB, as /proc/meminfo and vmstat give them.
+    const gib = 1024 * 1024;
+    const file = (name, text) => {
+      const path = join(scratch, name);
+      writeFileSync(path, text);
+      return path;
+    };
+    const meminfo = (name, total) => file(name, `MemTotal:       ${total} kB\nMemFree:          1234 kB\n`);
+    // A vmstat log of two samples on a runner of `total`: 4 GiB in use, then
+    // `peak` in use with `swap` of it in swap. In use is the runner's memory
+    // less what is free, in buffers and in the cache, plus what is in swap.
+    const vmstat = (name, total, peak, swap) => {
+      const sample = (used, swpd) =>
+        ` 1  0 ${swpd} ${total - 400000 - used + swpd} 100000 300000    0    0     0     0    0    0  0  0 100  0  0  0 2026-12-08 18:02:45`;
+      return file(
+        name,
+        [
+          "procs -----------memory---------- ---swap-- -----io---- -system-- -------cpu------- -----timestamp-----",
+          " r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st gu                 UTC",
+          sample(4 * gib, 0),
+          sample(peak, swap),
+          "",
+        ].join("\n"),
+      );
+    };
+    const hosted = 16379872;
+    const large = 123633908;
+    const cases = [
+      ["a hosted runner's 15.6 GiB with 15 GiB in use", hosted, 15 * gib, 0, true],
+      ["a hosted runner's 15.6 GiB with 15.5 GiB in use, 1 GiB of it in swap", hosted, 15.5 * gib, gib, true],
+      ["a hosted runner's 15.6 GiB with 13 GiB in use", hosted, 13 * gib, 0, false],
+      ["a runner of 117.9 GiB with 19.51 GiB in use", large, 20457718, 0, false],
+      ["a runner of 117.9 GiB with 100 GiB in use", large, 100 * gib, 0, false],
+      ["exactly 48 GiB with 20 GiB in use", 48 * gib, 20 * gib, 0, false],
+      ["one KiB under 48 GiB with 20 GiB in use", 48 * gib - 1, 20 * gib, 0, true],
+    ].map(([label, total, peak, swap, warns], index) => ({
+      label,
+      warns,
+      memory: meminfo(`meminfo-${index}`, total),
+      log: vmstat(`vmstat-${index}`, total, peak, swap),
+      reading: `Most memory in use: ${(peak / gib).toFixed(2)} GiB of ${(total / gib).toFixed(2)} GiB (free, buffers and cache left out, swap added).`,
+      warning:
+        `::warning title=Meta row memory::${(peak / gib).toFixed(2)} GiB in use at the peak, above 14 GiB on a runner of ${(total / gib).toFixed(2)} GiB: ` +
+        "a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost",
+    }));
+    const noTotal = file("meminfo-none", "MemFree:          1234 kB\n");
+    const noSamples = file("vmstat-none", "");
+    for (const [job, name] of steps) {
+      const lines = stepLines(ciWorkflow, job, name);
+      const start = lines.indexOf(`            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '`);
+      assert.ok(start >= 0, `${job}: the step reads the runner's memory from /proc/meminfo for its reading of the vmstat log`);
+      const end = lines.indexOf(`            ' "\${vmstat_log}"`, start);
+      assert.ok(end > start, `${job}: the reading is one awk program over the vmstat log`);
+      const reading = lines.slice(start, end + 1).map((line) => line.slice(12)).join("\n");
+      assert.equal(reading.split("/proc/meminfo").length, 2, `${job}: the reading names /proc/meminfo once`);
+      const output = (memory, log) => {
+        const result = spawnSync("bash", ["-c", `set -euo pipefail\nvmstat_log='${log}'\n${reading.replace("/proc/meminfo", `'${memory}'`)}`], {
+          cwd: scratch,
+          encoding: "utf8",
+        });
+        assert.equal(result.status, 0, `${job}: the reading failed: ${result.stderr}`);
+        return result.stdout.split("\n").filter((line) => line !== "");
+      };
+      for (const { label, warns, memory, log, reading: line, warning } of cases) {
+        assert.deepEqual(
+          output(memory, log),
+          warns ? [line, warning] : [line],
+          `${job}: on ${label}, the step prints the reading ${warns ? "and the warning" : "and no warning"}`,
+        );
+      }
+      assert.deepEqual(output(noTotal, cases[0].log), [], `${job}: a memory file without a MemTotal line gives no reading`);
+      assert.deepEqual(output(cases[0].memory, noSamples), [], `${job}: a vmstat log without a sample gives no reading`);
     }
   } finally {
     rmSync(scratch, { recursive: true, force: true });

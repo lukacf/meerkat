@@ -6129,10 +6129,10 @@ where
     /// Skill references to resolve and inject for the next turn.
     /// Set by surfaces before calling `run()`, consumed on run start.
     pub pending_skill_references: Option<Vec<crate::skills::SkillKey>>,
-    /// The product guidance this agent's build matched to its session by
-    /// its composed tools (`agent::guidance_run_start`): what a fresh run
-    /// start gives the session while the session's guidance state says it
-    /// is due. Empty for a build that matched none.
+    /// The product guidance this agent's build matched to its session
+    /// (`agent::guidance_run_start`): what a fresh run start gives the
+    /// session while the session's guidance state says it is due. Empty
+    /// for a build that matched none.
     pub(crate) product_guidance: Vec<crate::ProductGuidance>,
     /// What this agent's build says of the run-start road, stated to the
     /// session's document authority at every run start.

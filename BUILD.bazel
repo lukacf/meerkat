@@ -1173,6 +1173,7 @@ test_suite(
         "//crates/meerkat:work_order_guidance_governed_test",
         "//crates/meerkat:work_order_guidance_read_test",
         "//crates/meerkat:work_order_guidance_test",
+        "//crates/meerkat:workgraph_event_feed_store_reexport_test",
         "//crates/meerkat:workgraph_round_siblings_test",
         "//crates/xtask:buildbuddy_static_lanes_test",
         "//crates/xtask:ci_gate_requires_rmat_test",

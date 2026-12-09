@@ -987,7 +987,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   model. The document's mob settings now carry those keys
   (`otherDefinitionKeys`: the rest of the definition as meerkat serializes
   it, set only where a definition holds such a key) and the export writes
-  them back; a key added to a definition later is carried the same way.
+  them back.
   `update_mob_settings` takes no patch of the field, and validation refuses
   settings whose carried keys cannot be written
   (`invalid_other_definition_keys`, a key no definition declares among

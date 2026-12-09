@@ -3369,6 +3369,36 @@ impl UnchangedSession {
         .await
     }
 
+    /// [`Self::pass`] with a commit of the session landing under it: after
+    /// the pass read the session's committed boundary, and before its status
+    /// read answers that the member is settled.
+    async fn pass_a_commit_lands_under(&self) -> ConsoleLogResult<()> {
+        script_backfill_pages(&self.base.service, [Some(self.document.clone())]);
+        let status_reads = self.status_reads.clone();
+        let durable = self.durable.clone();
+        let session = self.base.session.to_string();
+        backfill_one_session_history_with_refresh_observer(
+            self.base.aggregator.inner.clone(),
+            self.base.target.clone(),
+            true,
+            move |_, _, _, _| {
+                status_reads.fetch_add(1, Ordering::SeqCst);
+                let durable = durable.clone();
+                let session = session.clone();
+                Box::pin(async move {
+                    super::tests::commit_fixture_session_boundary(
+                        durable.as_ref(),
+                        &session,
+                        "landed under the pass",
+                    )
+                    .await;
+                    RefreshGate::Settled
+                })
+            },
+        )
+        .await
+    }
+
     /// How often the passes so far read the session's document.
     fn document_reads(&self) -> usize {
         self.base.service.read_calls()
@@ -4097,6 +4127,31 @@ async fn a_forced_pass_publishes_what_a_failed_pass_read_settled() -> ConsoleLog
     );
     fixture.read_until_nothing_is_stored().await?;
     fixture.passes_read_nothing(2).await?;
+    fixture.base.runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// A pass reads the session's committed boundary at its start and its
+/// member's status after that, and a commit of the session can land in
+/// between: the member is then settled over a boundary the pass did not
+/// read. A pass that found the member settled reads the boundary again, and
+/// reads the session when the boundary moved.
+///
+/// RED before that second read: the pass ends over the boundary it read at
+/// its start, and what was committed since is left to the next sweep.
+#[tokio::test]
+async fn a_commit_that_lands_while_a_pass_asks_for_the_status_makes_it_read() -> ConsoleLogResult<()>
+{
+    let fixture = UnchangedSession::new().await?;
+    fixture.read_until_nothing_is_stored().await?;
+    fixture.passes_read_nothing(1).await?;
+
+    let documents = fixture.document_reads();
+    fixture.pass_a_commit_lands_under().await?;
+    assert!(
+        fixture.document_reads() > documents,
+        "a pass under which a commit of the session landed reads the session"
+    );
     fixture.base.runtime.mob_handle().stop().await?;
     Ok(())
 }

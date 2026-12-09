@@ -747,7 +747,7 @@ async fn the_sqlite_scan_leaves_a_latest_only_schedule_alone_while_its_planning_
                     } else {
                         OccurrencePhase::Claimed
                     },
-                    if held { 0 } else { 1 },
+                    u32::from(!held),
                 ),
             ],
             "{name}: the first claim stays claimed and only the fires-each policy claims the later due row"

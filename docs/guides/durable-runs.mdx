@@ -46,11 +46,14 @@ final round, in which the model answers without calling tools, ends the run
 with the usual end-of-run save, which also removes the cursor.
 Structured-output extraction takes no round commits.
 
-The one exception is a round whose model response contains an image: the run
-cursor cannot hold images, so that round takes only the second commit. If the
-process stops during its tools, the run asks the model again for that round,
-as it does when the process stops during a model call, and the new
-response's tool calls are dispatched as new calls.
+Two kinds of round take only the second commit. The first is a round whose
+model response contains an image: the run cursor cannot hold images. The
+second is a round with a tool call whose arguments use a reserved key (an
+object key that begins with `$serde_json::private::`): that call is answered
+with a tool error and is not run, and the run cursor cannot hold the refusal.
+If the process stops during the tools of such a round, the run asks the model
+again for that round, as it does when the process stops during a model call,
+and the new response's tool calls are dispatched as new calls.
 
 If a round commit fails, the run ends with the error. When the first commit
 fails, none of the round's tools has run.
@@ -558,7 +561,9 @@ the round's tool calls are dispatched again under the same call ids. Each one
 goes through authorization, approval review and pre- and post-tool hooks
 again; no approval given before the crash is reused. MCP tools and host callback tools
 are dispatched again the same way, and a callback request to a client is
-sent again.
+sent again. The calls that are not dispatched again, a staged call whose
+arguments use a reserved key among them, are listed under
+[Calls Answered As Interrupted](#calls-answered-as-interrupted).
 
 A run that a store fence gap suspends (see
 [One writer, fenced](#one-writer-fenced)) resumes the same way, in the same
@@ -644,7 +649,14 @@ This applies to:
 - a call to one of Core's comms tools that sends to another agent (every
   comms tool except the roster read);
 - a call that would run as a detached job under a runner that declares it
-  cannot resume or repeat work.
+  cannot resume or repeat work;
+- a call whose staged arguments use a reserved key (an object key that
+  begins with `$serde_json::private::`), whatever its tool, also where
+  the process custody records say that its process never started. The
+  error names the namespace. A round with such a call takes no first
+  commit (see [What A Round Commits](#what-a-round-commits)), so only a
+  run that a release without that check staged holds one, and that run may
+  have run the call.
 
 Process custody records are not kept on every host. Where there are none,
 the first case does not apply and a foreground shell call is dispatched
@@ -1041,8 +1053,9 @@ Before you run a host store in production, run the host store chapter of the
   dedupe key.
 - A run that crashes before its first commit runs its input again as a new
   run.
-- A round whose model response contains an image takes no first commit; a
-  crash during its tools asks the model again for that round.
+- A round whose model response contains an image, or a tool call whose
+  arguments use a reserved key, takes no first commit; a crash during its
+  tools asks the model again for that round.
 - Round commits serve crash recovery only. A run that fails and whose inputs
   are queued for another attempt discards its round commits and starts again
   from its inputs, as before 0.9.5. On a WholeBlob realm, once a round

@@ -365,7 +365,7 @@ pub trait WorkOrderHostFacts: Send + Sync {
     /// the process ends between the commit and the call, and the stored
     /// orders of the exchange are what a host reads to find every move.
     /// It must not block and must not panic. It runs in the step's unit
-    /// ([`WorkGraphService::unit`]): on the caller's task while the caller
+    /// (`WorkGraphService::unit`): on the caller's task while the caller
     /// is there, where a panic in it fails a caller whose input was
     /// committed; and on a task of the unit's own where the caller was
     /// dropped while the step waited in the store, where a panic in it

@@ -370,15 +370,19 @@ const DECLINE_REASON_WORDS: Readonly<Record<string, string>> = {
 };
 
 /** The line of an order that ended without a closure: the cause's or the
- * reason's where the read names one this console has words for, and the
- * state's own otherwise. */
-function endedLine(order: WorkOrderRead): string {
+ * reason's where the read names one this console has words for; the
+ * caller's own act, where the end is one side's act and the caller is that
+ * side; and the state's own otherwise. */
+function endedLine(order: WorkOrderRead, side: WorkOrderViewer): string {
   const named = order.state === "severed" && order.severCause
     ? severCauseWords(order, order.severCause)
     : order.state === "declined" && order.declineReason
       ? wordsOf(DECLINE_REASON_WORDS, order.declineReason)
       : undefined;
-  return named ?? wordsOf(ENDED_WORDS, order.state)?.line ?? "";
+  if (named) return named;
+  const own = wordsOf(OWN_END_WORDS, order.state);
+  if (own && own.side === side) return own.line;
+  return wordsOf(ENDED_WORDS, order.state)?.line ?? "";
 }
 
 const CLOSE_OUTCOME_WORDS: Readonly<Record<string, string>> = {
@@ -418,6 +422,8 @@ export interface WorkOrderShown {
  * is no party of it. */
 export type WorkOrderViewer = WorkOrderSide | "operator";
 
+/** What an offer is, while it can be answered: what is asked, and what an
+ * acceptance does. */
 const KIND_WORDS: Readonly<Record<WorkOrderViewer, Readonly<Record<string, string>>>> = {
   operator: {
     transfer: "An item is offered, whole: an acceptance hands it over.",
@@ -431,6 +437,33 @@ const KIND_WORDS: Readonly<Record<WorkOrderViewer, Readonly<Record<string, strin
     transfer: "You offered this item, whole: an acceptance hands it over.",
     assign: "You asked for this work: an acceptance creates the item for the acceptor.",
   },
+};
+
+/** What was offered, for an order whose offer can no longer be answered
+ * (it was taken, it ended, its time ran out, or it stands in a way this
+ * console does not know): said in the past, with nothing of what an
+ * acceptance would do. What became of it is the next line's. */
+const KIND_WORDS_BEHIND: Readonly<Record<WorkOrderViewer, Readonly<Record<string, string>>>> = {
+  operator: {
+    transfer: "An item was offered, whole.",
+    assign: "New work was asked for.",
+  },
+  acceptor: {
+    transfer: "You were offered this item, whole.",
+    assign: "You were asked to take on this work.",
+  },
+  offerer: {
+    transfer: "You offered this item, whole.",
+    assign: "You asked for this work.",
+  },
+};
+
+/** An end that is one side's own act, said to that side as its own: the
+ * acceptor declines, the offerer withdraws. Whoever else looks reads the
+ * state's line, which names the side. */
+const OWN_END_WORDS: Readonly<Record<string, { side: WorkOrderViewer; line: string }>> = {
+  declined: { side: "acceptor", line: "You declined it." },
+  withdrawn: { side: "offerer", line: "You withdrew it." },
 };
 
 /** A span of seconds in words, in the largest unit that is whole. */
@@ -460,7 +493,10 @@ export function workOrderTermsLines(order: Pick<WorkOrderRead, "terms">, formatT
 function standingLines(order: WorkOrderRead, side: WorkOrderViewer, formatTime: (ms: number) => string, withResult: boolean): string[] {
   const mark = workOrderMark(order);
   const lines: string[] = [];
-  const kind = wordsOf(KIND_WORDS[side], order.kind);
+  // What the offer is while it can be answered, and what was offered once
+  // it cannot: an order that was taken or ended is not said to wait for an
+  // acceptance.
+  const kind = wordsOf((mark === "offered" ? KIND_WORDS : KIND_WORDS_BEHIND)[side], order.kind);
   if (kind) lines.push(kind);
   switch (mark) {
     case "offered":
@@ -488,7 +524,7 @@ function standingLines(order: WorkOrderRead, side: WorkOrderViewer, formatTime: 
       lines.push("How this order stands is not known to this console. Nothing is offered for it.");
       break;
     default:
-      lines.push(endedLine(order));
+      lines.push(endedLine(order, side));
   }
   if (order.state === "offered" && side !== "acceptor" && order.acceptor.kind === "counterpart" && order.carried !== undefined) {
     lines.push(typeof order.carried === "string" ? DELIVERY_LINES[order.carried] : "The host returned a delivery status this console does not recognize.");

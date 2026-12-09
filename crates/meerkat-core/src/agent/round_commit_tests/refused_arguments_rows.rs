@@ -659,3 +659,89 @@ async fn a_staged_call_with_a_reserved_key_is_refused_when_its_run_is_resumed() 
         );
     }
 }
+
+/// A staged call of a kind a resume does not dispatch again keeps its answer
+/// when its staged arguments hold a reserved key. A call to one of Core's
+/// comms tools that sends to another agent is answered as a call whose
+/// outcome is unknown, since the run that staged it may have sent it, and
+/// not with the refusal of its arguments. It is not sent again, and the
+/// transcript keeps an empty argument object for it.
+#[tokio::test]
+async fn a_staged_send_with_a_reserved_key_keeps_its_uncertain_outcome_when_its_run_is_resumed() {
+    let comms = ToolDef::new(
+        "send",
+        "sends to a peer",
+        serde_json::json!({ "type": "object" }),
+    )
+    .with_provenance(crate::ToolProvenance::new(
+        crate::ToolSourceKind::Comms,
+        "comms",
+    ));
+    let mut tool_defs = RecordingTools::probes();
+    tool_defs.push(comms);
+    let mut stopped = stop_inside_first_round(
+        vec![("call-1", "send", r#"{"to":"peer"}"#)],
+        tool_defs.clone(),
+        "send",
+    )
+    .await;
+    let RunResumePoint::ToolsPending { assistant_message } = &mut stopped.cursor.resume_point
+    else {
+        panic!("the first commit staged the round");
+    };
+    for block in &mut assistant_message.blocks {
+        if let AssistantBlock::ToolUse { id, args, .. } = block
+            && id == "call-1"
+        {
+            *args = RawValue::from_string(
+                r#"{"!to":"private-notes.txt","$serde_json::private::RawValue":"{}"}"#.to_string(),
+            )
+            .expect("the staged arguments are JSON text");
+        }
+    }
+    let mut tail = stopped.tail.clone();
+    tail.set_run_cursor(&stopped.cursor)
+        .unwrap_or_else(|error| panic!("the cursor is recorded: {error:?}"));
+    let written = serde_json::to_string(&tail).expect("the tail serializes");
+    let tail: Session = serde_json::from_str(&written).expect("the tail reads back");
+    let cursor = cursor_of(&tail).expect("the cursor reads back");
+
+    let client = ScriptedClient::new(vec![Step::Answer("done")]);
+    let tools = RecordingTools::new(tool_defs, None);
+    let mut agent = build_agent(
+        tail,
+        &client,
+        &tools,
+        Some(RecordingCheckpointer::new()),
+        false,
+        None,
+    )
+    .await;
+    agent
+        .resume_run(cursor, stopped.receipt.clone(), None, None, Vec::new())
+        .await
+        .expect("the resumed run completes");
+
+    assert!(
+        tools.dispatched().is_empty(),
+        "the message is not sent again: {:?}",
+        tools.dispatched()
+    );
+    let results = tool_results(agent.session());
+    let answer = result_of(&results, "call-1");
+    assert!(answer.is_error, "the answer is an error result: {answer:?}");
+    let text = answer.text_content();
+    assert!(
+        text.contains("outcome_uncertain"),
+        "the model is still told that the call may have been delivered: {text}"
+    );
+    assert!(
+        !text.contains("`$serde_json::private::`"),
+        "the answer is not the refusal of the arguments: {text}"
+    );
+    assert_eq!(
+        stored_arguments(agent.session(), "call-1"),
+        "{}",
+        "the transcript keeps an empty argument object for the call"
+    );
+}

@@ -163,10 +163,11 @@ them.
   the pass starts again at the same point. A store may answer that state
   itself: its acquire voids the grant the earlier call on that handle was
   not returned and grants above it, carrying what remained of the voided
-  grant's lease; the token the holder held then renews `FencedOut` naming
+  grant's lease, never more than the lease the store declared; the token the holder held then renews `FencedOut` naming
   that grant, the holder goes on under it, every lease lapses again, and
   the pass starts again at the same point. The row cannot tell that answer
-  from a grant that carries a lease no grant left, and takes both. It takes
+  from a grant that carries a lease no grant left, and takes both as long
+  as the lease carried is no longer than the lease the store declared. It takes
   either answer for a late grant only once it has dropped an acquire, and
   at most four times in one pass, both counted together, a bound of its
   own. Before it has dropped one, no call of the row is unanswered, and an
@@ -323,6 +324,26 @@ them.
   build jobs; below, one, as before. The commands are unchanged, and so are
   their targets, features, lints and tests. CI only.
 
+- **The durable runs guide says what a restart repeats.** After a restart
+  Meerkat repeats work only under the identity it had before: a tool call
+  under its call id and dedupe key, a turn sent to a member on another host
+  under its input id, a schedule occurrence under its delivery identity.
+  Three kinds of call are not repeated, because no key would make the repeat
+  safe (a call whose process may have run, a message to another agent, a
+  detached job whose runner cannot resume or repeat work): the model is told
+  that their outcome is uncertain. Two things run that are not a repeat of
+  an interrupted call: the notice a mob's orchestrator receives when its mob
+  resumes, and a monitor whose owner declared that it may be run again.
+  [What A Restart Repeats](docs/guides/durable-runs.mdx#what-a-restart-repeats)
+  lists each case. Two of them need a host's attention, because the dedupe
+  key does not catch the repeat: where Core keeps no process custody records
+  (Windows, or a Rust embedding whose agent factory has no runtime root) a
+  foreground shell call of an interrupted round is dispatched again, and an
+  input whose run had committed no round runs again as a new run whose tool
+  calls carry new dedupe keys, unless that run had started a tool process on
+  a host that keeps those records: its inputs are then ended as interrupted
+  and the model is told. Documentation only: no behaviour changes.
+
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
   (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to
@@ -410,6 +431,12 @@ them.
 
 ### Fixed
 
+- A mob can resume after a host is revoked and bound again, or after any later
+  bind attempt for that host. Previously, the next start could refuse recovery
+  and quarantine the mob because its durable generation records disagreed.
+  Stores left in this state by earlier releases open again after the upgrade,
+  without rewriting those records.
+
 - WebRTC and WebSocket token-admission guards now require a known token before
   selecting the consumed-token arm. This removes twenty guard overlaps while
   preserving the released 0.9.21 error priority, including for recovered states
@@ -436,6 +463,33 @@ them.
   precedes safety filtering and refusal. This removes fifteen overlapping
   transition pairs across Idle, Attached and Running without changing the
   terminal outcomes returned by ordinary dispatch.
+
+- A `delegate` whose helper finished its turn no longer loses the result
+  when the helper's retirement is slow. The call waits for that retirement
+  only as long as its own wait allows (its wait, plus the time it gives a
+  helper's end). A retirement that had not returned by then made the call
+  answer `delegate_helper_ended` with `helper: end_pending` and no result:
+  the finished turn was only logged, and a session whose first `delegate`
+  ended that way got no manage scope over its implicit mob. Such a call now
+  returns the helper's result. The result carries `helper: "end_pending"`
+  and a `system_notice` that says how to look at the helper
+  (`mob_check_member` answers `member_retired` once it is gone;
+  `mob_retire_member` retires it if it stays), it brings the manage scope as
+  every result does, so a session's first `delegate` gets it in this case
+  too, and the retirement goes on without the call. The caller gets no later
+  notice of the helper's end: the helper only stops being named in its peers
+  listing. A deployment that configures nothing sees a difference only where
+  a finished result was thrown away: a call whose helper's retirement
+  returns while it waits answers the result it always answered, with no
+  `helper` field, and a call whose wait ends before the helper's turn has
+  completed answers as before. A call whose helper's turn failed still
+  answers once the helper's retirement has returned. For Rust callers,
+  `DelegationExecutionService::execute_within` returns the completed outcome
+  in that case too, and the new
+  `DelegationExecutionOutcome::helper_retirement()` says what became of the
+  helper (`DelegationHelperRetirement::Retired`, `Failed` or `Pending`; the
+  serialized outcome gains `retirement_pending: true` in the `Pending` case
+  only).
 
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
   complete member state and topology epoch unchanged. The first recovery
@@ -548,6 +602,17 @@ them.
     delegation's request.
   - A delegation that is refused for any reason still ends the user turn it
     was joined to, so the call and its transcript continue.
+
+- Three texts held a run of eighteen to forty-six spaces between two words,
+  where a continued line of the source had been joined, and whoever showed
+  or logged the text showed the gap as written: the refusal of an unknown
+  `--scope` by `rkat mob grant` and `rkat mob revoke-grant` ("invalid scope
+  ... (expected one of: ...)", with two such gaps inside its list), and the
+  two reasons a member host gives for rejecting a materialization when a
+  forked participant's branch cannot be seated as a member (the one that
+  ends in the error, and the one that adds "the admitted attachment could
+  not be released either"). Each is now written with single spaces; no
+  cause, code or other word of them changes.
 
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.

@@ -758,6 +758,31 @@ A session hook (`SessionHook`, installed with `.session_hook(...)`) runs
 rebuild of its session, including the restore of a member after a restart.
 An edit the hook makes to the request applies to that build only.
 
+The request says which kind of build it is. The build options in `req.build`
+answer it with `session_build_intent()`: `SessionBuildIntent::Resume` when the
+build continues a stored session, `SessionBuildIntent::Mint` when it makes a
+new one, with or without an id assigned beforehand. Meerkat sets `Resume` when
+it restores a member on its stored session, and `Mint` for a spawn and for the
+first build of a seat whose session is still unborn. Meta reads the same
+intent on the same request once the hook has returned. A hook whose policy is
+for new sessions only passes a resumed build through (`apply_create_policy`
+stands for the host's own code):
+
+```rust
+use meerkat_core::service::SessionBuildIntent;
+
+match req.build.as_ref().map(|build| build.session_build_intent()) {
+    Some(SessionBuildIntent::Resume) => Ok(()),
+    _ => apply_create_policy(req),
+}
+```
+
+The intent is recorded by the calls that seat a build on a session
+(`resume_existing_session`, `mint_session_with_id`, `mint_fresh_session`). A
+request built by hand that assigns `resume_session` directly keeps the default
+intent and reads as `Resume`, even when that session only carries the id of a
+new one.
+
 A member whose profile enables `tools.mob` gets Meerkat's default mob operator
 authority, which may spawn every profile of its mob. A host narrows it in the
 hook, on the build's `mob_tool_authority_context`, and leaves alone a build

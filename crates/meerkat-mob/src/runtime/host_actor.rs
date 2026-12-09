@@ -8775,7 +8775,8 @@ impl MobHostActor {
                                 .await
                         {
                             let detail = format!(
-                                "forked participant branch could not be seated as a member:                                  {error}"
+                                "forked participant branch could not be seated as a member: \
+                                 {error}"
                             );
                             if let Err(failure) =
                                 release_forked_participant_association(Some(service), &association)
@@ -8784,7 +8785,10 @@ impl MobHostActor {
                                 self.send_failure(
                                     candidate,
                                     BridgeRejectionCause::ForkedParticipantCleanupDebt,
-                                    format!("{detail}; the admitted attachment could not be                                              released either ({failure})"),
+                                    format!(
+                                        "{detail}; the admitted attachment could not be \
+                                         released either ({failure})"
+                                    ),
                                     Some(reply_address.as_str()),
                                 )
                                 .await;

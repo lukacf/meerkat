@@ -1235,40 +1235,22 @@ fn ticket_of(delivery: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A member whose first wake finds every place under the session limit taken
-/// is not broken. One member more than the stdio gateway's default limit
-/// admits is sent to at once, on a model that holds every answer: the wakes
-/// of sixteen members take the limit's places, and the first create of the
-/// seventeenth is refused. That member's delivery is answered with the
-/// retryable wake refusal (`-32052`, `identity_wake_retryable`): nothing of
-/// it is accepted, the member stays seated, and `meta/status` names no
-/// broken member. The gateway's log names the limit. Once the held turns
-/// have ended, the same delivery, sent again, is accepted, its turn
-/// completes, and the identity's completion cursor counts it.
-#[test]
-fn a_member_past_the_default_session_limit_is_refused_retryably_and_wakes_once_a_place_is_free() {
-    let members = DEFAULT_SESSION_LIMIT + 1;
-    let model = HeldModel::start();
-    let mut home = ReadyReportHome::new();
-    // No `max_sessions`: both boots run on the gateway's default.
-    home.boot_logging(
-        "init-sl1-seat",
-        members,
-        json!({}),
-        false,
-        None,
-        Some(&model),
-    )
-    .stop();
-    let mut lazy = home.boot_logging(
-        "init-sl1-lazy",
-        members,
-        json!({}),
-        false,
-        Some(WAKES_LOGGED),
-        Some(&model),
-    );
-
+/// The shared body of the rows for a wake that finds every place under the
+/// session limit taken. Every member of `lazy`'s roster, which has one
+/// member more than the limit has places, is sent to at once while `model`
+/// holds every answer. One delivery is answered with the retryable wake
+/// refusal (`-32052`, `identity_wake_retryable`): nothing of it is accepted,
+/// the member stays seated, and `meta/status` names no broken member. The
+/// gateway's log names the limit (`limit_reason`) in a warning. Once the
+/// held turns have ended, the same delivery, sent again, is accepted, its
+/// turn completes, and the identity's completion cursor counts it.
+fn one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later(
+    home: &mut ReadyReportHome,
+    lazy: &mut ReadyReportBoot,
+    model: &HeldModel,
+    members: usize,
+    limit_reason: &str,
+) {
     let requests: Vec<(String, &str, Value)> = roster_identities(members)
         .into_iter()
         .map(|identity| {
@@ -1293,7 +1275,7 @@ fn a_member_past_the_default_session_limit_is_refused_retryably_and_wakes_once_a
             (None, Some(ticket)) => tickets.push((identity.to_string(), ticket)),
             (None, None) => panic!(
                 "{identity}: an accepted delivery names its turn: {delivery}\n{}",
-                kept_of_the_run(&mut home, &mut lazy, &requests, &deliveries, &looks)
+                kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
             ),
         }
     }
@@ -1301,7 +1283,7 @@ fn a_member_past_the_default_session_limit_is_refused_retryably_and_wakes_once_a
         refused.len(),
         1,
         "one delivery more than the limit has places is refused: {refused:?}\n{}",
-        kept_of_the_run(&mut home, &mut lazy, &requests, &deliveries, &looks)
+        kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
     );
     let (late, refusal) = refused.remove(0);
     eprintln!("SESSION-LIMIT the delivery to the member past the limit was answered: {refusal}");
@@ -1319,24 +1301,23 @@ fn a_member_past_the_default_session_limit_is_refused_retryably_and_wakes_once_a
             &json!(late),
         ),
         "the delivery is refused retryably: {refusal}\n{}",
-        kept_of_the_run(&mut home, &mut lazy, &requests, &deliveries, &looks)
+        kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
     );
     assert!(
         status["result"].get("broken_members").is_none(),
         "a member whose wake found no place is not broken: {status}\n{}",
-        kept_of_the_run(&mut home, &mut lazy, &requests, &deliveries, &looks)
+        kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
     );
     let listed_broken = lazy.members_listed_broken();
     assert!(
         listed_broken.is_empty(),
         "no member is listed broken: {listed_broken:?}"
     );
+    let limit_lines = lazy.stderr_lines_with(limit_reason);
     assert!(
-        !lazy
-            .stderr_lines_with(DEFAULT_SESSION_LIMIT_REASON)
-            .is_empty(),
-        "the gateway's log names the limit the wake met\n{}",
-        kept_of_the_run(&mut home, &mut lazy, &requests, &deliveries, &looks)
+        limit_lines.iter().any(|line| line.contains("WARN")),
+        "the gateway's log names the limit the wake met, in a warning: {limit_lines:?}\n{}",
+        kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
     );
 
     // The held turns end: every place is free again.
@@ -1362,7 +1343,7 @@ fn a_member_past_the_default_session_limit_is_refused_retryably_and_wakes_once_a
     let ticket = ticket_of(&again).unwrap_or_else(|| {
         panic!(
             "{late}: the delivery sent again is accepted with its turn: {again}\n{}",
-            kept_of_the_run(&mut home, &mut lazy, &requests, &deliveries, &looks)
+            kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
         )
     });
     let turn = lazy.call(
@@ -1390,6 +1371,109 @@ fn a_member_past_the_default_session_limit_is_refused_retryably_and_wakes_once_a
     );
     let after = lazy.call("status-after", "meta/status", json!({}));
     assert!(after["result"].get("broken_members").is_none(), "{after}");
+}
+
+/// A member whose first wake finds every place under the session limit taken
+/// is not broken. One member more than the stdio gateway's default limit
+/// admits is seated, and none of them has a session yet. All are sent to at
+/// once: the wakes of sixteen members take the limit's places, and the first
+/// create of the seventeenth is refused
+/// ([`one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later`]).
+#[test]
+fn a_member_past_the_default_session_limit_is_refused_retryably_and_wakes_once_a_place_is_free() {
+    let members = DEFAULT_SESSION_LIMIT + 1;
+    let model = HeldModel::start();
+    let mut home = ReadyReportHome::new();
+    // No `max_sessions`: both boots run on the gateway's default.
+    home.boot_logging(
+        "init-sl1-seat",
+        members,
+        json!({}),
+        false,
+        None,
+        Some(&model),
+    )
+    .stop();
+    let mut lazy = home.boot_logging(
+        "init-sl1-lazy",
+        members,
+        json!({}),
+        false,
+        Some(WAKES_LOGGED),
+        Some(&model),
+    );
+    one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later(
+        &mut home,
+        &mut lazy,
+        &model,
+        members,
+        DEFAULT_SESSION_LIMIT_REASON,
+    );
+    lazy.stop();
+}
+
+/// The same for members that have a session already. Three members each run
+/// one turn, the gateway is stopped and started again, which leaves them
+/// dormant over their sessions, and all three are sent to at once at a limit
+/// of two. Two wakes resume their members and take both places; the resume
+/// of the third finds none
+/// ([`one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later`]).
+#[test]
+fn a_member_with_a_session_woken_past_the_session_limit_is_refused_retryably_and_wakes_later() {
+    let model = HeldModel::start();
+    // The members' first turns are answered at once.
+    model.release();
+    let mut home = ReadyReportHome::new();
+    let mut first = home.boot_logging(
+        "init-sl3-first",
+        3,
+        json!({ "max_sessions": 2 }),
+        false,
+        None,
+        Some(&model),
+    );
+    for identity in roster_identities(3) {
+        let sent = first.call(
+            &format!("first-{identity}"),
+            "meta/send",
+            json!({ "identity": identity, "content": "first", "track_turn": true }),
+        );
+        let ticket = ticket_of(&sent)
+            .unwrap_or_else(|| panic!("{identity}: the first delivery names its turn: {sent}"));
+        let turn = first.call(
+            &format!("first-turn-{identity}"),
+            "meta/wait_for_turn",
+            json!({ "identity": identity, "ticket": ticket, "timeout_ms": 60_000 }),
+        );
+        assert_eq!(
+            turn["result"]["state"], "completed",
+            "{identity}: the first turn completes: {turn}"
+        );
+    }
+    first.stop();
+
+    // From here the model holds every answer.
+    model.hold();
+    let mut lazy = home.boot_logging(
+        "init-sl3-lazy",
+        3,
+        json!({ "max_sessions": 2 }),
+        false,
+        Some(WAKES_LOGGED),
+        Some(&model),
+    );
+    assert!(
+        lazy.settled.get("broken_members").is_none(),
+        "the default restore builds no member, so none is broken at ready: {}",
+        lazy.settled
+    );
+    one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later(
+        &mut home,
+        &mut lazy,
+        &model,
+        3,
+        SESSION_LIMIT_REASON,
+    );
     lazy.stop();
 }
 

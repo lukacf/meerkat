@@ -465,7 +465,7 @@ async fn through_status_polls(
             return;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(60),
+            started.elapsed() < Duration::from_mins(1),
             "the periodic poll asked the host {asked} time(s) in 60 s; {} wanted",
             polls + 1
         );

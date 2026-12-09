@@ -20335,6 +20335,13 @@ async fn handle_console_runtime_rpc_with_visibility(
                 && methods.contains(&"meta/workgraph/orders/list")
             {
                 feature_capabilities.push(crate::rpc::work_order_methods::WORK_ORDERS_FEATURE);
+                // And it lists every order of the mob to this caller, where
+                // the caller is an operator of the host: the door's own
+                // word for who is one, so the name and the list agree.
+                if crate::rpc::work_order_methods::console_operator(access_view) {
+                    feature_capabilities
+                        .push(crate::rpc::work_order_methods::WORK_ORDERS_ALL_FEATURE);
+                }
             }
             // The launch carries the applied exchange declaration: named to
             // a caller that may read the exchange.

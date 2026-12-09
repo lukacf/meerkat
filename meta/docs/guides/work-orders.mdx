@@ -34,6 +34,7 @@ An order is about one of two things:
 | Have a member offer, accept, decline or close | Yes, by the member itself, with its own work order tools (see [What a member does](#what-a-member-does)). No gateway method speaks for a member |
 | End an accepted order whose holder is gone | Yes: `meta/workgraph/orders/sever`, for an order you offered. An operator (the host on the stdio gateway; a Console caller with `runtime.admin`) ends one of any two parties |
 | Read one order, your orders, what waits for you | Yes: `meta/workgraph/orders/get`, `list` and `pending` |
+| List every order of a mob, as an operator of the host | Yes: `meta/workgraph/orders/list` with `all: true`, for the host on the stdio gateway and a Console caller with `runtime.admin` (see [End an order whose holder is gone](#end-an-order-whose-holder-is-gone)) |
 | Follow the orders between two mobs you may view, without being a party of them | Yes: `meta/workgraph/orders/pairs` lists the rows, and `orders/list` and `orders/get` with the row's id read what was sent under it (see [Follow the orders between two mobs](#follow-the-orders-between-two-mobs)) |
 | Declare which members send work to another mob and which member takes it, and see how each stands | Yes: `meta/workgraph/exchanges/apply` (stdio gateway only) and `exchanges/get`. The gateway's `work_order_exchange_toml` option carries the declaration at launch |
 | Keep orders across a restart | Yes, on a gateway with `persistent_state`: orders are kept in the WorkGraph's own file. Without it they end with the process |
@@ -41,12 +42,17 @@ An order is about one of two things:
 
 The Console entries above are its RPC (`POST /console/rpc`). The bundled
 Console also has a Work orders panel, beside WorkGraph: it is shown where
-the gateway serves work orders to you, lists what waits for you and your own
-orders, and offers what you may do to each of them: accept or decline an
-offer made to you, take back an offer you made, close what you accepted, end
-an order whose holder is gone. The panel has no form to offer work: a member
+the gateway serves work orders to you, and lists the orders the gateway
+shows you in one list, with one order in a detail view beside it: who
+offered it and who took it, how it stands, its result and its history. The
+list is your own orders, the offers that wait for your answer first; an
+operator of the host is also listed every other order of the team. The
+detail view offers what you may do to an order: accept or decline an offer
+made to you, take back an offer you made, close what you accepted, end an
+order whose holder is gone. The panel has no form to offer work: a member
 offers with its own tool, and a client of the gateway offers with
-`meta/workgraph/orders/offer`. The Work orders panel shows and
+`meta/workgraph/orders/offer`. The
+[Console guide](/guides/console#work-orders) describes the panel. It shows and
 acts on the orders of the team that is chosen in it: the gateway's own team,
 or a hosted team. It is not offered on a Console shared over
 several team runtimes, whose aggregator does not serve work orders. In Work
@@ -84,8 +90,9 @@ came in:
 You only ever see orders you are a party of. An order between two other
 parties answers exactly as an order that does not exist. Of the steps made
 on an order you can read, you get the request key of your own steps only.
-There are two exceptions: an operator ending an order whose holder is gone
-(see [End an order whose holder is gone](#end-an-order-whose-holder-is-gone)),
+There are two exceptions: an operator of the host, who reads every order of
+a mob and ends one whose holder is gone (see
+[End an order whose holder is gone](#end-an-order-whose-holder-is-gone)),
 and a caller that follows the orders between two mobs it may view (see
 [Follow the orders between two mobs](#follow-the-orders-between-two-mobs)).
 
@@ -420,10 +427,15 @@ control every caller is an operator, so every such caller can end any
 accepted order whose holder is gone; with access control enforced only a
 caller holding `runtime.admin` can.
 
-An operator that is no party of the order reads it first, by its id, with
-`meta/workgraph/orders/get`, and ends it at the `version` it read. That read
-is by id only: an operator's lists show nothing it is no party of. To anyone
-else such an order reads as one that does not exist.
+An operator that is no party of the order reads it first, and ends it at
+the `version` it read. It reads one order by its id with
+`meta/workgraph/orders/get`, and every order of the mob with
+`meta/workgraph/orders/list` and `all: true`: that list is the read by id
+made for each order of the mob, newest first, and reaches no order that
+read does not. Without `all` an operator's lists are its own orders, like
+anyone's. To anyone else an order between two other parties reads as one
+that does not exist, and the list of every order is refused
+(`access denied: runtime.admin` on the Console).
 
 ## The exchange declaration
 

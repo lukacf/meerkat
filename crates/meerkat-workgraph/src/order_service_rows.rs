@@ -8925,3 +8925,334 @@ async fn the_offerer_reads_whether_the_other_side_has_its_offer_yet_and_nobody_e
     );
     assert_eq!(asked().len(), before, "a decided order asks nothing");
 }
+
+/// The page of every order of the scope, as `service`'s actor is listed
+/// it ([`WorkGraphService::operator_orders_page`]).
+async fn operator_page(service: &WorkGraphService, filter: WorkOrderFilter) -> Vec<WorkOrderRead> {
+    let (page, _) = service
+        .operator_orders_page(filter)
+        .await
+        .expect("the page of every order");
+    page
+}
+
+/// Three orders `alice` offered `bob`, in the order they were made: one
+/// still offered, one `bob` accepted, one `bob` declined.
+async fn three_orders_of_two_others(graph: &SeverGraph) -> Vec<WorkOrderId> {
+    let alice = graph.as_principal("alice");
+    let bob = graph.as_principal("bob");
+    let mut made = Vec::new();
+    for (n, decided) in [None, Some(true), Some(false)].into_iter().enumerate() {
+        let item = claim_for_order(
+            &graph.unbound(),
+            &principal("alice"),
+            &format!("report {n}"),
+        )
+        .await;
+        let offer = committed(
+            alice
+                .offer_order(
+                    offer_to(&principal("bob"), &item),
+                    key(&format!("offer-{n}")),
+                )
+                .await
+                .expect("offer"),
+        );
+        let seen = read(&bob, &offer.order_id).await;
+        let decision = match decided {
+            None => None,
+            Some(true) => Some(acceptance_of(&seen)),
+            Some(false) => Some(decline_of(&seen)),
+        };
+        if let Some(decision) = decision {
+            committed(
+                bob.order_input(decision, key(&format!("decision-{n}")))
+                    .await
+                    .expect("the acceptor's decision"),
+            );
+        }
+        made.push(offer.order_id);
+    }
+    made
+}
+
+/// An operator the host marked is listed every order of its scope, and each
+/// row is the order as the operator reads it by its id: the page is that
+/// read made for every order, and nothing wider. The operator's own page
+/// still holds nothing it is no party of. A filter narrows the page and a
+/// cursor continues it as for a party's own.
+#[tokio::test]
+async fn an_operator_s_page_is_its_read_by_id_of_every_order_of_the_scope() {
+    for graph in SeverGraph::both(RowFacts::default) {
+        let made = three_orders_of_two_others(&graph).await;
+        let ops = graph.as_principal("ops").as_order_operator();
+
+        let mut one_by_one = BTreeMap::new();
+        for id in &made {
+            one_by_one.insert(id.clone(), read(&ops, id).await);
+        }
+        let listed = operator_page(&ops, WorkOrderFilter::default()).await;
+        assert_eq!(listed.len(), made.len(), "{}", graph.on);
+        for order in &listed {
+            assert_eq!(
+                Some(order),
+                one_by_one.get(&order.id),
+                "{}: a row is the order as the operator reads it by its id",
+                graph.on
+            );
+            assert!(
+                order
+                    .decisions
+                    .iter()
+                    .all(|decision| decision.identity.is_none()),
+                "{}: the operator made no input, and is shown no party's key",
+                graph.on
+            );
+        }
+        assert_eq!(ids(&listed), made.iter().cloned().collect(), "{}", graph.on);
+
+        // The actor's own page is unchanged by the mark: nothing the
+        // operator is no party of.
+        assert_eq!(
+            page(&ops, WorkOrderFilter::default()).await,
+            Vec::new(),
+            "{}: the operator's own page",
+            graph.on
+        );
+        // `mine` asks for the actor's own part, on either page.
+        let own_part = WorkOrderFilter {
+            mine: Some(crate::order::WorkOrderRole::Offerer),
+            ..Default::default()
+        };
+        assert_eq!(
+            operator_page(&ops, own_part).await,
+            Vec::new(),
+            "{}: a page that asks for the operator's own part",
+            graph.on
+        );
+
+        // A filter narrows the page.
+        let accepted = WorkOrderFilter {
+            states: [WorkOrderState::Accepted].into_iter().collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            ids(&operator_page(&ops, accepted).await),
+            [made[1].clone()].into_iter().collect(),
+            "{}: the accepted order alone",
+            graph.on
+        );
+        let to_bob = WorkOrderFilter {
+            acceptor: Some(WorkOrderDesignation::local(principal("bob"))),
+            ..Default::default()
+        };
+        assert_eq!(
+            operator_page(&ops, to_bob).await.len(),
+            3,
+            "{}: by a party",
+            graph.on
+        );
+        let to_nobody = WorkOrderFilter {
+            acceptor: Some(WorkOrderDesignation::local(principal("carol"))),
+            ..Default::default()
+        };
+        assert_eq!(
+            operator_page(&ops, to_nobody).await,
+            Vec::new(),
+            "{}",
+            graph.on
+        );
+
+        // A page of two, and the page its cursor continues: the three
+        // orders, each once, in the order of the whole page.
+        let mut paged = WorkOrderFilter {
+            limit: Some(2),
+            ..Default::default()
+        };
+        let (first, cursor) = ops
+            .operator_orders_page(paged.clone())
+            .await
+            .expect("the first page");
+        assert_eq!(first.len(), 2, "{}", graph.on);
+        paged.cursor = Some(cursor.expect("a third order remains"));
+        let (second, end) = ops
+            .operator_orders_page(paged)
+            .await
+            .expect("the second page");
+        assert!(end.is_none(), "{}: no fourth order", graph.on);
+        let in_pages: Vec<_> = first.into_iter().chain(second).collect();
+        assert_eq!(in_pages, listed, "{}: the pages are the page", graph.on);
+    }
+}
+
+/// The page of every order is the host's to give: it is served under the
+/// mark the host set after it bound the actor, and to nobody else. A
+/// principal the host did not mark, a member the mark was set on, and a
+/// service bound again after the mark are listed their own orders, as the
+/// actor's own page lists them. An unbound service is refused as it is
+/// everywhere.
+#[tokio::test]
+async fn the_page_of_every_order_is_served_only_under_the_host_s_mark() {
+    let reviewer = member("reviewer");
+    for graph in
+        SeverGraph::both(|| RowFacts::default().with_member(&member("reviewer"), Some(seat(1))))
+    {
+        let made = three_orders_of_two_others(&graph).await;
+
+        // No mark: a stranger is listed nothing, and a party its own
+        // orders, exactly as on its own page.
+        let stranger = graph.as_principal("carol");
+        assert_eq!(
+            operator_page(&stranger, WorkOrderFilter::default()).await,
+            Vec::new(),
+            "{}: a principal the host did not mark",
+            graph.on
+        );
+        let bob = graph.as_principal("bob");
+        let own = page(&bob, WorkOrderFilter::default()).await;
+        assert_eq!(own.len(), made.len(), "{}", graph.on);
+        assert_eq!(
+            operator_page(&bob, WorkOrderFilter::default()).await,
+            own,
+            "{}: a party without the mark",
+            graph.on
+        );
+
+        // The mark counts only for a host principal: a member it was set
+        // on is no operator, and is listed its own orders, which are none.
+        let marked_member = graph
+            .bound(WorkActor::mob_member(reviewer.clone(), seat(1)).expect("member"))
+            .as_order_operator();
+        assert!(!marked_member.is_order_operator(), "{}", graph.on);
+        assert_eq!(
+            operator_page(&marked_member, WorkOrderFilter::default()).await,
+            Vec::new(),
+            "{}: a member the mark was set on",
+            graph.on
+        );
+
+        // The mark is of the binding: binding again clears it.
+        let bound_again = graph
+            .as_principal("ops")
+            .as_order_operator()
+            .bound_to(principal_actor("ops"));
+        assert!(!bound_again.is_order_operator(), "{}", graph.on);
+        assert_eq!(
+            operator_page(&bound_again, WorkOrderFilter::default()).await,
+            Vec::new(),
+            "{}: a service bound again after the mark",
+            graph.on
+        );
+
+        // No actor: the refusal of every order read.
+        assert!(
+            matches!(
+                graph
+                    .unbound()
+                    .as_order_operator()
+                    .operator_orders_page(WorkOrderFilter::default())
+                    .await,
+                Err(WorkOrderError::Refused(WorkOrderRefusal::ActorRequired))
+            ),
+            "{}: an unbound service",
+            graph.on
+        );
+    }
+}
+
+/// An operator is no member of an item's audience. An order that names an
+/// item the operator's audience grant hides is no row of its page, as it
+/// reads as an order that does not exist by its id; the orders it may read
+/// are listed, and a hidden one is no further page.
+#[tokio::test]
+async fn an_operator_s_page_holds_no_order_whose_item_its_audience_hides() {
+    use crate::{WorkAudience, WorkGraphAudienceGrant};
+
+    for graph in SeverGraph::both(RowFacts::default) {
+        graph
+            .store
+            .opt_into_named_audiences()
+            .await
+            .expect("enable audiences");
+        let audience = WorkAudience::new("reviewers").expect("audience");
+        let host = graph
+            .unbound()
+            .with_audience_grant(WorkGraphAudienceGrant::host().assigning([audience.clone()]));
+        let alice = graph.as_principal("alice");
+        let mut subjects = Vec::new();
+        for n in 0..3 {
+            let item = claim_for_order(&host, &principal("alice"), &format!("review {n}")).await;
+            let offer = committed(
+                alice
+                    .offer_order(
+                        offer_to(&principal("bob"), &item),
+                        key(&format!("offer-{n}")),
+                    )
+                    .await
+                    .expect("offer"),
+            );
+            subjects.push((offer.order_id, item));
+        }
+        let (hidden, item) = &subjects[1];
+        host.set_audience(
+            None,
+            None,
+            item.id.clone(),
+            item.revision,
+            Some(audience.clone()),
+        )
+        .await
+        .expect("the subject's audience");
+
+        let outside = graph
+            .as_principal("ops")
+            .with_audience_grant(WorkGraphAudienceGrant::outside_every_audience())
+            .as_order_operator();
+        assert!(outside.is_order_operator(), "{}", graph.on);
+        let expected = WorkOrderRefusal::OrderNotFound {
+            order_id: hidden.clone(),
+        };
+        assert!(
+            matches!(outside.get_order(hidden).await,
+                Err(WorkOrderError::Refused(reason)) if reason == expected),
+            "{}: the fixture: the operator reads the hidden order as none",
+            graph.on
+        );
+        let listed = operator_page(&outside, WorkOrderFilter::default()).await;
+        assert_eq!(
+            ids(&listed),
+            [subjects[0].0.clone(), subjects[2].0.clone()]
+                .into_iter()
+                .collect(),
+            "{}: the page holds the orders the operator reads by their ids, and no other",
+            graph.on
+        );
+        let (first, cursor) = outside
+            .operator_orders_page(WorkOrderFilter {
+                limit: Some(2),
+                ..Default::default()
+            })
+            .await
+            .expect("a page of two");
+        assert_eq!(first, listed, "{}", graph.on);
+        assert!(
+            cursor.is_none(),
+            "{}: a hidden order is no further page",
+            graph.on
+        );
+
+        // An operator inside the audience is listed all three.
+        let inside = graph
+            .as_principal("ops")
+            .with_audience_grant(WorkGraphAudienceGrant::member_of([audience.clone()]))
+            .as_order_operator();
+        assert_eq!(
+            operator_page(&inside, WorkOrderFilter::default())
+                .await
+                .len(),
+            3,
+            "{}",
+            graph.on
+        );
+    }
+}

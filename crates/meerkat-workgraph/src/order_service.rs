@@ -1391,12 +1391,14 @@ impl WorkGraphService {
     /// binding, and binding again ([`Self::bound_to`]) clears it. The mark
     /// counts only
     /// for a bound host principal ([`WorkActor::host_principal`]), and for
-    /// two things only: that one input, and the read of ONE order by its
-    /// id ([`Self::get_order`]), which gives the operator the version its
-    /// sever must name. An operator lists no order it is no party of
-    /// ([`Self::orders_page`]) and makes no other input on one. A service
-    /// without the mark treats a principal that is no party of an order as
-    /// nobody.
+    /// three things only: that one input; the read of ONE order by its id
+    /// ([`Self::get_order`]), which gives the operator the version its
+    /// sever must name; and the page of every order of the scope
+    /// ([`Self::operator_orders_page`]), which is that read made for each
+    /// of them. The actor's own page ([`Self::orders_page`]) lists an
+    /// operator no order it is no party of, and an operator makes no other
+    /// input on such an order. A service without the mark treats a
+    /// principal that is no party of an order as nobody.
     #[must_use]
     pub fn as_order_operator(mut self) -> Self {
         self.order_operator = true;
@@ -2613,8 +2615,10 @@ impl WorkGraphService {
     /// ([`Self::as_order_operator`]) reads any ONE order of this scope by
     /// its id, as a party reads it. An input that ends an order names the
     /// version that was read ([`WorkOrderInput::Sever`]), so an operator
-    /// that is no party needs this read to end one. It is this call only:
-    /// [`Self::orders_page`] lists an operator nothing it is no party of.
+    /// that is no party needs this read to end one. [`Self::orders_page`]
+    /// lists an operator nothing it is no party of;
+    /// [`Self::operator_orders_page`] is this read made for every order of
+    /// the scope.
     ///
     /// A second exception, by the host's word too: an observer the host
     /// marked ([`Self::observing_orders`]) reads an order that THIS graph
@@ -2755,7 +2759,8 @@ impl WorkGraphService {
     /// creation time; when more remain, the second value is an opaque
     /// cursor that continues after the page's last order. A cursor grants
     /// nothing: every page is scoped to the bound actor like the first. An
-    /// operator's mark widens nothing here.
+    /// operator's mark widens nothing here: the operator's page is
+    /// [`Self::operator_orders_page`].
     /// Each order is a read made for the bound actor ([`WorkOrderRead`]),
     /// with `carried` on each order it offered to the other side of an
     /// exchange that is still stored as `offered` (the host is asked once
@@ -2782,10 +2787,55 @@ impl WorkGraphService {
         &self,
         filter: WorkOrderFilter,
     ) -> Result<(Vec<WorkOrderRead>, Option<String>), WorkOrderError> {
+        self.order_page(filter, false).await
+    }
+
+    /// List every order of this scope, newest first, to an operator the
+    /// host marked ([`Self::as_order_operator`]).
+    ///
+    /// An operator may read any ONE order of its scope by its id
+    /// ([`Self::get_order`]). This page is that read made for each order of
+    /// the scope, and nothing wider: every row is the read `get_order`
+    /// answers the operator for that order's id (the same `standing`, the
+    /// same `carried`, the key and digest of an input only where the
+    /// operator made it), and an order `get_order` answers as one that
+    /// does not exist (an item it names is hidden from the operator by the
+    /// item's audience) is no row. The page is cut and continued as
+    /// [`Self::orders_page`] cuts and continues the actor's own, and every
+    /// filter member selects as it does there, over every order of the
+    /// scope in place of the actor's own.
+    ///
+    /// The mark is the host's word, set by host code alone, and nothing a
+    /// request carries stands in for it: a service the host did not mark,
+    /// and one whose bound actor is no host principal, is served the
+    /// actor's own orders, as [`Self::orders_page`] serves them. So is a
+    /// filter that says `mine`, which asks for the actor's own part. The
+    /// observer's mark ([`Self::observing_orders`]) plays no part in this
+    /// page.
+    pub async fn operator_orders_page(
+        &self,
+        filter: WorkOrderFilter,
+    ) -> Result<(Vec<WorkOrderRead>, Option<String>), WorkOrderError> {
+        self.order_page(filter, true).await
+    }
+
+    /// One page of orders: the bound actor's own, or every order of the
+    /// scope where `of_the_scope` asks for them and the host marked the
+    /// actor as an operator.
+    async fn order_page(
+        &self,
+        filter: WorkOrderFilter,
+        of_the_scope: bool,
+    ) -> Result<(Vec<WorkOrderRead>, Option<String>), WorkOrderError> {
         let actor = self.order_actor()?;
         let (realm_id, namespace) = self.scope(filter.realm_id, filter.namespace)?;
         let limit = bounded_collection_limit(filter.limit)?;
         let party = actor.party();
+
+        // An operator's page of every order of the scope, where the host
+        // marked the actor and the call asks for that page. `mine` asks
+        // for the actor's own part, so such a page is the actor's own.
+        let every = of_the_scope && self.is_order_operator() && filter.mine.is_none();
 
         // The observer's page, where the host marked one: the halves this
         // graph sent under its exchange at the generation of the mark.
@@ -2793,8 +2843,11 @@ impl WorkGraphService {
         // A filter that selects by something no observer is shown (the
         // actor's own part, the parent, an item of this graph, a party by
         // its own name) would tell it, so such a page is the actor's own.
+        // An operator's page of every order is no observer's page: an
+        // exchange's mark reduces nothing on it.
         let observed = self.order_observation().filter(|observation| {
-            filter.mine.is_none()
+            !every
+                && filter.mine.is_none()
                 && filter.parent_item_id.is_none()
                 && filter.item_id.is_none()
                 && filter.acceptor.is_none()
@@ -2803,10 +2856,9 @@ impl WorkGraphService {
         });
 
         let mut query = WorkOrderQuery::new(realm_id, namespace);
-        query.party = match observed {
-            Some(_) => None,
-            None => Some(party.clone()),
-        };
+        // An observer's page and an operator's page of every order are not
+        // narrowed to a party; every other page is the bound actor's own.
+        query.party = (!every && observed.is_none()).then(|| party.clone());
         query.exchange_generation = observed.map(|observation| observation.generation);
         // The halves this graph sent, and no other.
         query.exchange_side = observed.map(|_| WorkExchangeLocalSide::Offerer);
@@ -2840,7 +2892,7 @@ impl WorkGraphService {
             })
             .transpose()?;
         let (page, cursor) = self
-            .read_order_page(query.clone(), party, observed, limit, true)
+            .read_order_page(query.clone(), party, observed, every, limit, true)
             .await?;
         if !page.iter().any(|row| row.carried.is_some()) {
             return Ok((page, cursor));
@@ -2848,7 +2900,7 @@ impl WorkGraphService {
         // A later row's delivery callback may change an earlier row. Recut
         // the page and its visible lookahead without another host callback.
         let (mut current, current_cursor) = self
-            .read_order_page(query, party, observed, limit, false)
+            .read_order_page(query, party, observed, every, limit, false)
             .await?;
         if page.len() != current.len() {
             return Err(order_read_changed());
@@ -2864,6 +2916,7 @@ impl WorkGraphService {
         mut query: WorkOrderQuery,
         party: &WorkOrderParty,
         observed: Option<&crate::order_read::WorkOrderObservation>,
+        every: bool,
         limit: usize,
         ask_host: bool,
     ) -> Result<(Vec<WorkOrderRead>, Option<String>), WorkOrderError> {
@@ -2881,11 +2934,14 @@ impl WorkGraphService {
             let full = orders.len() == batch;
             let after = orders.last().map(WorkOrderPagePosition::of);
             for order in orders {
-                let own = &order.offerer == party || &order.acceptor == party;
-                let observation = observed.filter(|scope| !own && scope.carries(&order));
+                // A party reads its own order. An operator's page reads
+                // every order of the scope as the operator reads it by
+                // its id: as a party reads it.
+                let as_party = every || &order.offerer == party || &order.acceptor == party;
+                let observation = observed.filter(|scope| !as_party && scope.carries(&order));
                 let (order, subject) = if observation.is_some() {
                     (order, None)
-                } else if own {
+                } else if as_party {
                     let Some(parts) = self.party_read_parts(&scope, order).await? else {
                         continue;
                     };
@@ -2904,7 +2960,7 @@ impl WorkGraphService {
                 page.push(match observation {
                     Some(observer) => read_for_observer(observer, order, now),
                     None => {
-                        let ask_carried = ask_host && &order.offerer == party;
+                        let ask_carried = ask_host && (every || &order.offerer == party);
                         self.finish_party_read(party, order, subject.as_ref(), now, ask_carried)
                             .await
                     }

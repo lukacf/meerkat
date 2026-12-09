@@ -7214,7 +7214,8 @@ reference of the twelve methods, all under `meta/workgraph/`:
   caller, and `orders/close` closes an order the caller holds;
 - `orders/sever` ends an accepted order whose holder is gone;
 - `orders/get`, `orders/list` and `orders/pending` read the caller's own
-  orders;
+  orders, and `orders/list` with `all` lists every order of the mob to an
+  operator of the host;
 - `orders/pairs` lists the pairs of the host's exchange whose orders the
   caller may follow, and a read that names such a pair shows the orders
   sent under it (see
@@ -7247,7 +7248,7 @@ that is a member's own offer, which the gateway carries (see
 | `meta/workgraph/orders/close` | yes | yes, ABAC `workgraph.manage`; also needs `can_mutate` |
 | `meta/workgraph/orders/sever` | yes | yes, ABAC `workgraph.manage`; also needs `can_mutate`. For an order the caller did not offer it also needs `runtime.admin` |
 | `meta/workgraph/orders/get` | yes | yes, ABAC `workgraph.view`. For an order the caller is no party of it also needs `runtime.admin`, or a request that names a pair the caller follows |
-| `meta/workgraph/orders/list` | yes | yes, ABAC `workgraph.view` |
+| `meta/workgraph/orders/list` | yes | yes, ABAC `workgraph.view`. With `all: true` it also needs `runtime.admin` |
 | `meta/workgraph/orders/pending` | yes | yes, ABAC `workgraph.view` |
 | `meta/workgraph/orders/pairs` | yes | yes, ABAC `workgraph.view` |
 | `meta/workgraph/exchanges/get` | yes | yes, ABAC `runtime.admin` |
@@ -7266,17 +7267,18 @@ The gateway asks the WorkGraph membership source, when installed, for that
 same principal's item audiences. Being a party to an order or an operator
 of the host does not make the principal a member of an item's audience.
 
-**Operators.** A caller that carries the host's operator mark may do two
+**Operators.** A caller that carries the host's operator mark may do three
 things on an order it is no party of: read that one order by its id with
-`orders/get`, and end it with `orders/sever` where its holder is gone, at
-the version it read. The stdio gateway's caller carries the mark. A Console
-caller carries it only with `runtime.admin`; on a Console whose host
-enforces no access control every caller carries it, so every such caller can
-end any accepted order whose holder is gone. An operator lists nothing it is
-no party of: `orders/list` and `orders/pending` stay the caller's own. For
-every other caller, and for every other method, an order the caller is no
-party of answers as an order that does not exist, but for a follower's
-read of a pair.
+`orders/get`; list the mob's orders with `orders/list` and `all: true`,
+each as `orders/get` reads it; and end one with `orders/sever` where its
+holder is gone, at the version it read. The stdio gateway's caller carries
+the mark. A Console caller carries it only with `runtime.admin`; on a
+Console whose host enforces no access control every caller carries it, so
+every such caller can list the mob's orders and end any accepted order
+whose holder is gone. Without `all`, `orders/list` and `orders/pending`
+stay the caller's own, for an operator too. For every other caller, and
+for every other method, an order the caller is no party of answers as an
+order that does not exist, but for a follower's read of a pair.
 
 **Followers.** A caller that may view both mobs of a pair of the host's
 exchange follows the orders between them. At the door of the pair's
@@ -7305,12 +7307,13 @@ six writes with `workgraph.manage` where the Console takes changes, and
 methods answer `-32041` `workgraph_unavailable` on a runtime with no
 WorkGraph service.
 
-Two names in `meta/capabilities.feature_capabilities` say the same in one
+Three names in `meta/capabilities.feature_capabilities` say the same in one
 check each, on both doors:
 
 | Feature | Meaning |
 |---------|---------|
 | `work_orders.v1` | This door serves work orders to this caller: the mob has a WorkGraph, and the caller may read its orders. A client checks for it before it shows work orders |
+| `work_orders.all.v1` | This door lists every order of the mob to this caller: `orders/list` takes `all: true` (see [`orders/list`](#meta%2Fworkgraph%2Forders%2Flist-and-meta%2Fworkgraph%2Forders%2Fpending)). Named beside `work_orders.v1`, and only to an operator of the host: the stdio gateway's caller, a Console caller with `runtime.admin`, and every Console caller where the host enforces no access control. A caller it is not named to is refused that list. A client checks for it before it asks for the list; a gateway that does not name it at all (0.9.21 and earlier) refuses the member `all` as an unknown field (`-32602`) |
 | `work_orders.launch_declaration.v1` | The declaration the launch carried is the applied one (see [`exchanges/apply`](#meta%2Fworkgraph%2Fexchanges%2Fapply)). It says nothing of any member: a declared member still needs an `exchanges/apply` in the current load. An `exchanges/apply` of another revision at run time puts that declaration in the launch's place, and the name is no longer listed from then on; applying the same revision again changes nothing about it. Named only to a caller that may read the exchange: the stdio gateway's caller, and a Console caller with `runtime.admin` |
 
 **Storage.** Orders are kept where the WorkGraph is. On a gateway with
@@ -7775,13 +7778,15 @@ Both list orders the caller is a party of, newest first, each as a
 `WorkOrderRead`, and answer `{orders, next_cursor}`. `next_cursor` is `null`
 on the last page; otherwise pass it back as `cursor`. A page holds at most
 `limit` orders (100 when absent, at most 1000). Whatever a filter names, no
-order of which the caller is no party is ever listed.
+order of which the caller is no party is ever listed, with one exception:
+an operator's list of every order of the mob (`all`, below).
 
 `orders/list` takes Core's filter, every member optional:
 
 | Param | Meaning |
 |-------|---------|
 | `mine` | `acceptor` (orders offered to the caller), `offerer` (orders the caller offered) or `holder` (orders the caller accepted and still holds) |
+| `all` | `true`: every order of the mob, for an operator of the host (below). `false`, `null` or absent: the caller's own orders. Any other value is refused (`-32602`) |
 | `states` | Orders in one of these states; every state when absent |
 | `item_id`, `parent_item_id` | Orders about this item; orders delegated under this parent item |
 | `acceptor`, `offerer` | Orders whose party has this designation, in Core's form (`{kind: "local", key: {kind, id}}`); the `{kind: "member", member}` form is read by `orders/offer` only |
@@ -7795,6 +7800,36 @@ waits for its decision). It takes the other filter members too; `mine` and
 `states` are set by the method and a value sent for them is replaced. An
 offer whose stated time has run out is still listed until a commit records
 the expiry; its `standing` says so.
+
+**Every order of the mob.** `orders/list` with `all: true` lists every
+order of the mob the request names, newest first, to an operator of the
+host (see [Which door has which](#which-door-has-which)). Each order is the
+`WorkOrderRead` that `orders/get` answers that caller for the order's id,
+so the list reaches no order that read does not: an order whose item an
+item audience hides from the caller is left out, as `orders/get` answers
+it as an order that does not exist. The other filter members select and
+page as without `all`, over every order of the mob. Two members do not go
+with it: with `mine` the list is the caller's own part, as without `all`;
+and `all` with `exchange` is refused (`-32602`), since a pair is followed
+without it. `orders/pending` and `orders/get` take no `all` (`-32602`, an
+unknown field).
+
+A Console caller that is no operator is refused: `-32030`
+`access denied: runtime.admin` with `data.kind` `access_denied`, the answer
+of every Console method that needs that grant, and it is the same whether
+the mob has orders or none. The refusal is judged at every request: a
+cursor grants nothing, and a caller that is an operator no more is refused
+the next page. The list writes nothing: a read-only Console and a
+candidate launch serve it.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "method": "meta/workgraph/orders/list",
+  "params": { "all": true, "states": ["offered", "accepted"], "limit": 50 }
+}
+```
 
 To a caller that follows the pair it names in `exchange` (see
 [Following the orders of a pair](#following-the-orders-of-a-pair)), an

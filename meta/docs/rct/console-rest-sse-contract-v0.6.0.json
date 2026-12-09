@@ -3453,9 +3453,10 @@
               "counterpart_order",
               "states",
               "limit",
-              "cursor"
+              "cursor",
+              "all"
             ],
-            "note": "List the caller's orders in the selected mob. mine selects offerer or acceptor. An exchange-only filter can read a reduced page for a pair the caller may follow. A cursor continues a previous visible page. realm_id is not accepted."
+            "note": "List the caller's orders in the selected mob. mine selects offerer or acceptor. An exchange-only filter can read a reduced page for a pair the caller may follow. A cursor continues a previous visible page. realm_id is not accepted. all: true lists every order of the mob, each as orders/get reads it, to a caller the gateway names the feature work_orders.all.v1 to (an operator of the host); any other caller is refused -32030 runtime.admin at every page. all does not go with exchange (-32602), and with mine the list is the caller's own part."
           },
           "success": {
             "required_fields": [

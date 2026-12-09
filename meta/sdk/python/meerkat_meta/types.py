@@ -1909,6 +1909,146 @@ class AgentMemoryManifestResult:
         )
 
 
+def _optional_string(data: dict[str, Any], field: str, context: str) -> str | None:
+    value = data.get(field)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{context}.{field} must be a string or null")
+    return value
+
+
+@dataclass(frozen=True)
+class PendingPromotionGate:
+    """The open gate a promotion into shared memory waits on."""
+    # The approver the gate names: the one id whose decision it takes.
+    # ``None`` names none.
+    requested_approver: str | None
+    # When the gate ends undecided. A timeout approves nothing.
+    deadline_at_ms: int | float
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingPromotionGate:
+        if not isinstance(data, dict):
+            raise ValueError("pending_promotion_gate must be an object")
+        return cls(
+            requested_approver=_optional_string(
+                data, "requested_approver", "pending_promotion_gate"
+            ),
+            deadline_at_ms=_require_number(
+                data, "deadline_at_ms", "pending_promotion_gate"
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class PendingPromotionSource:
+    """What a promotion would publish, whole.
+
+    ``form`` is ``"record"`` (a note that waits for a review in its own
+    scope) or ``"proposal"`` (a proposal an agent filed for a shared scope).
+    ``owner`` is the agent the source belongs to, where one is named.
+    The title, description and body are content an agent wrote, possibly
+    from a session that read untrusted material: show them as data and do
+    not paste them into an agent's ordinary input.
+    """
+    form: str
+    scope_kind: str
+    scope_key: str
+    owner: str | None
+    kind: str
+    title: str
+    description: str
+    body: str
+    # Why the source was set aside, where a reason is kept.
+    quarantine_reason: str | None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingPromotionSource:
+        context = "pending_promotion_source"
+        if not isinstance(data, dict):
+            raise ValueError(f"{context} must be an object")
+        texts = {}
+        for field in ("scope_key", "title", "description", "body"):
+            value = data.get(field)
+            if not isinstance(value, str):
+                raise ValueError(f"{context}.{field} must be a string")
+            texts[field] = value
+        return cls(
+            form=_require_non_empty_string(data, "form", context),
+            scope_kind=_require_non_empty_string(data, "scope_kind", context),
+            scope_key=texts["scope_key"],
+            owner=_optional_string(data, "owner", context),
+            kind=_require_non_empty_string(data, "kind", context),
+            title=texts["title"],
+            description=texts["description"],
+            body=texts["body"],
+            quarantine_reason=_optional_string(data, "quarantine_reason", context),
+        )
+
+
+@dataclass(frozen=True)
+class PendingMemoryPromotion:
+    """One promotion into shared memory that waits on a gating decision.
+
+    ``pending_id`` is the gate's id: what a decision names. ``record_id``
+    is the id of the source, and ``scope_kind``/``scope_key`` name the scope
+    the promotion would publish into. ``gate`` is ``None`` once the gate
+    has ended and the promotion is not settled: nothing decides it then.
+    ``source`` is ``None`` when the store no longer holds the source.
+    The rationale is the steward model's text: data, like the source.
+    """
+    pending_id: str
+    record_id: str
+    scope_kind: str
+    scope_key: str
+    rationale: str | None
+    created_at_ms: int | float
+    gate: PendingPromotionGate | None
+    source: PendingPromotionSource | None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingMemoryPromotion:
+        context = "pending_memory_promotion"
+        if not isinstance(data, dict):
+            raise ValueError(f"{context} must be an object")
+        scope_key = data.get("scope_key")
+        if not isinstance(scope_key, str):
+            raise ValueError(f"{context}.scope_key must be a string")
+        gate = data.get("gate")
+        source = data.get("source")
+        return cls(
+            pending_id=_require_non_empty_string(data, "pending_id", context),
+            record_id=_require_non_empty_string(data, "record_id", context),
+            scope_kind=_require_non_empty_string(data, "scope_kind", context),
+            scope_key=scope_key,
+            rationale=_optional_string(data, "rationale", context),
+            created_at_ms=_require_number(data, "created_at_ms", context),
+            gate=None if gate is None else PendingPromotionGate.from_dict(gate),
+            source=None if source is None else PendingPromotionSource.from_dict(source),
+        )
+
+
+@dataclass(frozen=True)
+class PendingMemoryPromotionsResult:
+    """Envelope returned by meta/agent_memory/pending_promotions."""
+    realm: str
+    promotions: list[PendingMemoryPromotion]
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingMemoryPromotionsResult:
+        context = "pending_memory_promotions_result"
+        if not isinstance(data, dict):
+            raise ValueError(f"{context} must be an object")
+        promotions = data.get("promotions")
+        if not isinstance(promotions, list):
+            raise ValueError(f"{context}.promotions must be an array")
+        return cls(
+            realm=_require_non_empty_string(data, "realm", context),
+            promotions=[
+                PendingMemoryPromotion.from_dict(promotion) for promotion in promotions
+            ],
+        )
+
+
 @dataclass(frozen=True)
 class CrossMobContactEntry:
     """An entry in the cross-mob contact directory."""

@@ -3547,6 +3547,16 @@ skill is listed and that no source returned a resource listing for it, not
 with `skill not found` and not with an empty list. `skill_read_resource` adds
 a required `path` and returns that artifact's content.
 
+For a filesystem skill the listing holds what a host written in Rust
+declared on the source: the skill's own `references/<name>.md` files, then
+each shared document of its plugin declared for the skill, as
+`shared/<path inside the plugin root>`. A read takes exactly a listed path.
+A declared shared document that is not served (missing, not a regular file,
+behind a link, the skill outside the plugin root) is left out of the
+listing, and a read of its path fails with an error that names the cause.
+A filesystem source built from configuration serves no resources. See
+[Filesystem skill resources](/guides/skills#filesystem-skill-resources).
+
 `skill_invoke_function` takes `source_uuid`, `skill_name`, `function_name`, and
 optional JSON-object `arguments`. Its success response echoes the canonical
 identity and function name and carries the skill function's wire-opaque JSON in

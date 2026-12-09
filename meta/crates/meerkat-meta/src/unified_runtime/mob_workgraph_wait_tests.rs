@@ -5228,6 +5228,10 @@ struct Keyings {
     /// For a name that is no member id, whose encoding a member is seated
     /// under: the member a delivery by that key reaches.
     of_a_name_its_encoding_seats: meerkat::surface::MobMemberNamed,
+    /// For the id of the desk in the generated form of one incarnation of
+    /// an agent (`rt:<identity>:<generation>`): no member is seated under
+    /// it or under its encoding.
+    of_a_generated_id: meerkat::surface::MobMemberNamed,
     /// For the desk while whether it is private to a person cannot be
     /// read, and once it can.
     of_the_desk_unread: meerkat::surface::MobMemberNamed,
@@ -5242,7 +5246,8 @@ struct Keyings {
 /// rule it reads a holder's name by: from that mob's recorded membership,
 /// among the members that can hold work themselves. A member the mob holds
 /// as private to a person, a member whose life ended and an id the mob
-/// holds nothing for are answered alike, as no member; an agent with no
+/// holds nothing for are answered alike, as no member, and so is an id in
+/// the generated form of one incarnation of an agent; an agent with no
 /// seated member is a member still; where the private fact cannot be read
 /// the lane says that it cannot say now. A key of a mob the host does not
 /// serve is the wrapped host's. Answers what the lane answered, what the
@@ -5272,6 +5277,7 @@ async fn keyings_through(slug: &str, lane: Lane) -> (Keyings, Keyings, bool) {
     let of_a_private_side_chat = keyed(SIDE_CHAT).await;
     let of_an_agent_with_no_seated_member = keyed(UNSEATED_AGENT).await;
     let of_a_name_its_encoding_seats = keyed(HOLDERS_NAME).await;
+    let of_a_generated_id = keyed("rt:desk:1").await;
     fail_the_read_of_a_member_in_tests(&handle, "desk", true);
     let of_the_desk_unread = keyed("desk").await;
     fail_the_read_of_a_member_in_tests(&handle, "desk", false);
@@ -5290,6 +5296,7 @@ async fn keyings_through(slug: &str, lane: Lane) -> (Keyings, Keyings, bool) {
             of_a_private_side_chat,
             of_an_agent_with_no_seated_member,
             of_a_name_its_encoding_seats,
+            of_a_generated_id,
             of_the_desk_unread,
             of_the_desk_read_again,
             in_no_mob_of_the_host,
@@ -5301,6 +5308,7 @@ async fn keyings_through(slug: &str, lane: Lane) -> (Keyings, Keyings, bool) {
             of_a_private_side_chat: MobMemberNamed::NoMember,
             of_an_agent_with_no_seated_member: member(UNSEATED_AGENT),
             of_a_name_its_encoding_seats: member(&seated_as),
+            of_a_generated_id: MobMemberNamed::NoMember,
             of_the_desk_unread: MobMemberNamed::NotNow,
             of_the_desk_read_again: member("desk"),
             in_no_mob_of_the_host: MobMemberNamed::CannotSay,
@@ -5312,10 +5320,11 @@ async fn keyings_through(slug: &str, lane: Lane) -> (Keyings, Keyings, bool) {
 /// The launch mob's lane says which member of the launch mob a holder's
 /// member owner key names, among the members that can hold work
 /// themselves: a shared member and an agent with no seated member are
-/// named; a side chat private to a person, a member whose life ended and
-/// an id the mob holds nothing for are answered alike, as no member; where
-/// the private fact cannot be read the lane cannot say now. A key of a mob
-/// no record names is the wrapped host's.
+/// named; a side chat private to a person, a member whose life ended, an
+/// id the mob holds nothing for and an id in the generated form of one
+/// incarnation of an agent are answered alike, as no member; where the
+/// private fact cannot be read the lane cannot say now. A key of a mob no
+/// record names is the wrapped host's.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_launch_mobs_lane_says_which_member_of_its_own_a_holders_key_names() {
     let (answered, wanted, held_as_the_row_says) =

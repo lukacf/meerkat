@@ -4880,17 +4880,15 @@ async fn member_named_among_holders_of_work(
 /// The id is read in both forms a member id has, as a name is, and not as
 /// the one string the key holds. The lane's delivery reads it in both too
 /// ([`InternalDeliveryScheduleMobHost::deliver_on_internal_lane`]): it
-/// takes the name an encoded id spells and seats the delivery under that
-/// name's encoding, so a key written with a member's name reaches the
-/// member seated under the name's encoding, and a delivery the lane does
-/// not take is the wrapped host's, by the id as written. So wherever this
-/// answer names exactly one member, a delivery by the key reaches that
-/// member or nobody, and no member is reached that was not judged here;
-/// where the id's two readings are two members it names none, and nothing
-/// is delivered. That rests on three facts about
-/// [`crate::member_comms_id`], which the row
-/// `a_lane_reads_a_member_id_by_the_mobs_one_encoding_and_its_inverse`
-/// holds for the forms of id the lane rows use:
+/// takes the name an encoded id spells (an id that is no encoding spells
+/// itself) and seats the delivery under that name's encoding, so a key
+/// written with a member's name reaches the member seated under the name's
+/// encoding, and a delivery the lane does not take is the wrapped host's,
+/// by the id as written. So wherever this answer names exactly one member,
+/// a delivery by the key reaches that member or nobody, and no member is
+/// reached that was not judged here; where the id's two readings are two
+/// members it names none, and nothing is delivered. That rests on three
+/// facts about [`crate::member_comms_id`]:
 ///
 /// 1. the lane's encoding of a name into a roster id is the mob's one
 ///    encoding ([`meerkat_mob::ids::member_id_for_name`]), the encoding
@@ -4898,6 +4896,14 @@ async fn member_named_among_holders_of_work(
 /// 2. encoding the name an encoded id spells gives that id back;
 /// 3. the lane's alias step is that encoding's decode, or the id itself,
 ///    and nothing else.
+///
+/// The first and the third hold by construction: the lane's encoding
+/// (`mob_member_id_str`) is that function, and its alias step
+/// (`runtime_alias_str`) is its inverse
+/// ([`meerkat_mob::ids::name_for_member_id`]). The row
+/// `a_lane_reads_a_member_id_by_the_mobs_one_encoding_and_its_inverse`
+/// holds all three for the forms of id the lane rows use, so that a change
+/// of either function that breaks one of them fails there.
 ///
 /// An id in the generated form of one incarnation of an agent
 /// (`rt:<identity>:<generation>`) names no member here: no member is

@@ -303,7 +303,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   earlier release reads it as such.
 - WorkGraph waits, a holder named by a member owner key
   (`mob/<mob_id>/agent/<id>`) in the launch's mob or in a mob the host
-  serves beside it: three answers change, each for a key whose id names
+  serves beside it: four answers change, each for a key whose id names
   no one member of the mob that can hold work.
   - A key whose id the mob never held. Before: its wake stayed owed with
     no end, and the host asked again after a pause that grew to fifteen
@@ -318,13 +318,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     begins with the marker). Before: the wake was delivered to one of the
     two. Now: the id names none, as a holder's name with two readings
     does, and the wake ends as that of a key that names no member.
-  - The three read alike. Until such a wake ends, the mob is asked again
+  - A key written with the generated id of one incarnation of an agent
+    (`rt:<identity>:<generation>`). Before: in a mob with an identity
+    runtime the wake was delivered to that agent while the incarnation was
+    its live one. Now: such an id names no member, and the wake ends as
+    that of a key that names no member.
+  - The four read alike. Until such a wake ends, the mob is asked again
     only by an occurrence of the wait's own schedules: at the deadline,
     once at each start of a host, and at the time the wake may end at. An
     occurrence of another wait's schedule asks nothing.
-  - A key written with the generated id of one incarnation of an agent
-    (`rt:<identity>:<generation>`) names no member and takes the same
-    answer (read from the source, not run).
   - Unchanged: an agent with no seated member and an archived agent are
     members still, and a wake for them stays owed until it can be
     delivered.

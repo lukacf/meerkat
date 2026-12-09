@@ -20617,6 +20617,62 @@ macro_rules! mob_catalog_machine_dsl {
             emit HostRevoked { host_id: host_id, binding_generation: binding_generation }
         }
 
+        // The same revoke in a mob that is not running. A stopped or a
+        // completed mob keeps its bound hosts, and its destroy revokes every
+        // one of them before DestroyFromAny, which takes those phases. A
+        // stopped mob also takes a revoke of its own: an operator's, or the
+        // one its start takes up again. The shell refuses a completed mob's
+        // own revoke before anything is written or sent, so the Completed
+        // arm serves that mob's destroy alone. The shell applies this input
+        // after the host's own terminal receipt, so a phase that cannot take
+        // it leaves the revoke's outcome uncertain. The guards, the update
+        // and the effect are RevokeHost's, written again because the
+        // published arm keeps its name; each arm stays in its phase. A
+        // change to either transition is a change to both.
+        transition RevokeHostNotRunning {
+            per_phase [Stopped, Completed]
+            on input RevokeHost { host_id, binding_generation }
+            guard "host_tracked" {
+                self.host_bind_phase.contains_key(host_id) == true
+                || self.replacement_host_bind_endpoints.contains_key(host_id) == true
+            }
+            guard "binding_generation_exact" {
+                self.host_binding_generations.get_copied(host_id) == Some(binding_generation)
+                || self.replacement_host_binding_generations.get_copied(host_id) == Some(binding_generation)
+            }
+            guard "placed_kickoff_custody_drained_for_host" {
+                mob_machine_placed_kickoff_custody_absent_for_host(
+                    self.pending_placed_kickoff_outcomes,
+                    self.resolved_placed_kickoff_outcomes,
+                    host_id)
+            }
+            update {
+                self.confirmed_host_binding_revocations.insert(mob_machine_host_binding_generation_tombstone(host_id, binding_generation));
+                self.replacement_host_bind_endpoints.remove(host_id);
+                self.replacement_host_binding_generations.remove(host_id);
+                self.mob_hosts.remove(host_id);
+                self.host_public_keys.remove(host_id);
+                self.host_endpoints.remove(host_id);
+                self.host_authority_epochs.remove(host_id);
+                self.host_binding_generations.remove(host_id);
+                self.host_bind_phase.remove(host_id);
+                self.host_protocol_min.remove(host_id);
+                self.host_protocol_max.remove(host_id);
+                self.host_engine_versions.remove(host_id);
+                self.host_durable_sessions.remove(host_id);
+                self.host_autonomous_members.remove(host_id);
+                self.host_hard_cancel_member.remove(host_id);
+                self.host_tracked_input_cancel.remove(host_id);
+                self.host_memory_store.remove(host_id);
+                self.host_mcp.remove(host_id);
+                self.host_resolvable_providers.remove(host_id);
+                self.host_approval_forwarding.remove(host_id);
+                self.host_live_endpoints.remove(host_id);
+            }
+            to Running
+            emit HostRevoked { host_id: host_id, binding_generation: binding_generation }
+        }
+
         // Restore an unfinished pre-ACK bind request from its structural
         // Started anchor. `replacement` is durable event truth: recovery must
         // not reclassify the request from a partially rebuilt placement map.

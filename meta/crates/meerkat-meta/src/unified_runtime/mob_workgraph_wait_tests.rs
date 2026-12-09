@@ -6357,7 +6357,7 @@ async fn a_shared_entry_in_custody_of_a_served_mob_with_no_seated_member_is_seat
 /// In the launch mob, such an entry that is private to a person holds no
 /// work: with no seated member it takes no turn as a holder, nothing is
 /// seated, and its wake is left to its age, as the wake of a name or key
-/// that names no member is, and is not asked for again
+/// that names no member is, and does not end at once
 /// ([`wakes_of_agents_with_no_seated_member`]).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_entry_in_custody_private_to_a_person_with_no_seated_member_is_left_to_its_age_as_a_holder()
@@ -6372,7 +6372,7 @@ async fn an_entry_in_custody_private_to_a_person_with_no_seated_member_is_left_t
     assert_eq!(
         wakes, wanted,
         "an identity entry private to a person with no seated member is seated by the wake of a \
-         holder, takes a turn as one, or its wake is asked for again and not left to its age \
+         holder, takes a turn as one, or its wake is not left to its age \
          (the record of private members said of {said_by_the_record})"
     );
 }
@@ -6391,7 +6391,7 @@ async fn an_entry_in_custody_of_a_served_mob_private_to_a_person_with_no_seated_
     assert_eq!(
         wakes, wanted,
         "an identity entry private to a person with no seated member is seated by the wake of a \
-         holder, takes a turn as one, or its wake is asked for again and not left to its age \
+         holder, takes a turn as one, or its wake is not left to its age \
          (the record of private members said of {said_by_the_record})"
     );
 }

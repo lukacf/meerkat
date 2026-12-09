@@ -237,13 +237,14 @@ the tool object's `discovery` key.
   member is built. A live member that was built while none of its tools
   could wait is sent a tool that opts in later with every request, until
   its next build.
-- **Realtime sessions are not covered.** A live channel is given the tools
-  the session shows when the channel is opened or refreshed, so a tool that
-  waits behind the catalog is not offered there. A load does not reach an
-  open live channel by itself: it takes effect at the next model request of
-  a text turn, and the channel is given the tool when it is refreshed or
-  opened again. Leave a tool a realtime session needs inline, which is the
-  default.
+- **Realtime sessions are not covered.** A realtime session is offered the
+  tools the member's text turns have made visible: the tools that never
+  wait, the catalog's two control tools and what a text turn has already
+  loaded. A tool that waits behind the catalog is not among them, and
+  asking for it from the realtime session does not make it callable there:
+  depending on the realtime path the load is refused, or it waits for the
+  member's next text turn. Keep a tool inline, which is the default, if a
+  realtime session must call it.
 - **An earlier gateway ignores `discovery`** and sends the tool with every
   request. A value other than `"inline"` or `"deferred"` raises `ValueError`
   here, and a gateway that reads the key refuses a build whose answer

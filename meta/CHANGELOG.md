@@ -104,11 +104,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     two or more, or hold 160 bytes of name, description and schema
     together. A live member that was built while none of its tools could
     wait is sent a tool that opts in later with every request, until its
-    next build. Realtime sessions are not covered: a live channel is given
-    the tools the session shows when the channel is opened or refreshed, so
-    a tool that waits is not offered there, and a load reaches it only once
-    a text turn's next model request has taken it up and the channel is
-    refreshed or opened again.
+    next build. Realtime sessions are not covered: a realtime session is
+    offered the tools the member's text turns have made visible, a tool
+    that waits is not among them, and asking for it from the realtime
+    session does not make it callable there (the load is refused, or waits
+    for the member's next text turn, depending on the realtime path). Keep
+    a tool inline if a realtime session must call it.
   - On the wire the choice is the tool object's optional `discovery` key,
     `"inline"` or `"deferred"`, in the answer to `callback/build_agent` and
     in the `external_tools` of a `customize_build` draft. Any other value

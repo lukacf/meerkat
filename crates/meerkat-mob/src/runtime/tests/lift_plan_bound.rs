@@ -925,3 +925,78 @@ async fn a_rebuilt_member_whose_preparation_hangs_times_out_alone_at_the_wake_bo
     );
     assert!(retried, "the member's owed retry wakes it");
 }
+
+/// Lift `mob` while the session service refuses the session of its second
+/// member for its limit on sessions with live work, and read what the lift
+/// leaves: the member is broken with the limit as its reason, every other
+/// member is Live, and the lift answers Ok, since one member's refusal is
+/// that member's own outcome.
+async fn assert_a_lift_records_the_member_past_the_session_limit_broken(mob: StoppedMob) {
+    let (refused, refused_session) = mob.sessions[1].clone();
+    mob.service
+        .set_create_session_failure_error(&refused_session, session_limit_refusal)
+        .await;
+
+    let lifted = mob.join_lift(mob.lift()).await;
+    let others: Vec<dsl::AgentIdentity> = mob
+        .sessions
+        .iter()
+        .filter(|(identity, _)| identity != &refused)
+        .map(|(identity, _)| dsl::AgentIdentity::from_domain(identity))
+        .collect();
+    let others_live = mob
+        .wait_for_state(|state| {
+            others.iter().all(|id| {
+                state.member_materialization.get(id) == Some(&dsl::MemberMaterializationPhase::Live)
+            })
+        })
+        .await;
+    let status = mob
+        .handle
+        .member_status(&refused)
+        .await
+        .expect("the refused member's status");
+    let phase = mob.handle.member_materialization_for_test(&refused);
+
+    assert!(
+        lifted.is_ok(),
+        "a member refused for the session limit is its own outcome: the lift answers Ok: \
+         {lifted:?}"
+    );
+    assert_eq!(
+        status.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "a lift records a member refused for the session limit broken, as a start does: it \
+         left the member {status:?}, in phase {phase:?}"
+    );
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Max sessions reached (1/1)")),
+        "the member's reason names the limit: {status:?}"
+    );
+    assert!(others_live, "every other member is Live");
+}
+
+/// A lift whose plan wakes a seat that was never built, and whose create of
+/// that seat's session meets the session limit, records the member broken.
+/// The plan's wake answers no caller: left for a retry, the mob itself
+/// would wake the seat again for as long as the limit held, and a member
+/// the lift built keeps its place under the limit until its first run. Only
+/// a wake that answers a caller (a delivery, an operator's request) ends
+/// retryable at the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lift_whose_seat_create_meets_the_session_limit_records_the_member_broken() {
+    let mob = StoppedMob::configured_seated("lift-seat-session-limit", BOUND, None).await;
+    assert_a_lift_records_the_member_past_the_session_limit_broken(mob).await;
+}
+
+/// The same for a member the lift rebuilds itself, through the
+/// explicit-resume work path, when the resume of its durable session meets
+/// the session limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lift_whose_rebuild_meets_the_session_limit_records_the_member_broken() {
+    let mob = StoppedMob::new("lift-rebuild-session-limit").await;
+    assert_a_lift_records_the_member_past_the_session_limit_broken(mob).await;
+}

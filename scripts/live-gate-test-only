@@ -21,31 +21,46 @@ start none of them.)
 The answer is "yes" only when it can be read off the tree; every doubt is
 "no" (the path stays under the content rule of scripts/live-gate-changed).
 A file is compiled when a place that brings it into a build is itself
-compiled and is not under a test cfg. The places counted are:
+compiled and no test cfg keeps it out. The places counted are:
 
-- in the file's own package, every `mod NAME;` of its name;
+- every `mod NAME;` of the file's name: for a file under `src/` of a package
+  those in that `src/`, for a file under its `tests/`, `benches/` or
+  `examples/` those in these three directories;
 - in any Rust file of the repository outside crates/xtask/, every string that
-  ends in the file's name and is a `path = "..."` attribute or stands within
-  five lines after the word `include` (`include!`, `include_str!`,
-  `include_bytes!`).
+  ends in the file's name and is a `path = "..."` attribute (its string may be
+  raw) or stands within five lines after the word `include` (`include!`,
+  `include_str!`, `include_bytes!`). Such a string is also read as the file
+  it names from the directory of the file that holds it, which is how an
+  include of a `mod.rs` without its directory finds its file.
 
 A place is under a test cfg when `#[cfg(test)]` or `#[cfg(all(test, ...))]`
 stands on a line of its own in the unbroken run of one-line attributes and
 comments directly above its `mod` item, or above an inline `mod NAME {` that
 encloses the item. Enclosure is read from indentation, which the formatter
-keeps equal to nesting. Then:
+keeps equal to nesting.
+
+A test cfg keeps a place out of a library's build, not out of a test's: the
+scenario test is a test target of the harness, and `cfg(test)` is set in it.
+So a place under a test cfg still counts when a harness test may hold the
+file it stands in: a file of the harness, a root that the harness's manifest
+names, a file that one of those mounts through any chain of places (whatever
+their cfg), or a file that is no `.rs` file, since nothing shows which
+program includes it. Then:
 
 - The root of a library, a binary or a build script is compiled: the files
   Cargo takes for one by their place (`src/lib.rs`, `src/main.rs`,
-  `src/bin/*.rs`, `src/bin/*/main.rs`), and every `path` of a `[lib]` or
-  `[[bin]]` and every `build` that a manifest names. Nothing mounts a root,
-  so a test module of the same name says nothing about it.
+  `src/bin/*.rs`, `src/bin/*/main.rs`), every `path` of a `[lib]` or
+  `[[bin]]` and every `build` that a manifest names, and every `path` of a
+  target of the harness's manifest. Nothing mounts a root, so a test module
+  of the same name says nothing about it.
 - Any other file under `src/` of a package needs at least one place that
   mounts it (a `mod` of its name or a `path` attribute); a file nothing
   mounts is answered "no".
 - A file under `tests/`, `benches/` or `examples/` of a package starts as a
   root or module of those targets, provided the manifest roots no library or
-  binary outside `src/`.
+  binary outside `src/`. It is compiled when one of its places is: a file of
+  these directories that compiled code mounts brings the modules it declares
+  with it.
 - The harness package (tests/integration) is never answered "yes": its
   sources build the scenarios. Neither is a file of the workspace root or a
   file outside those directories (a build script, for one).
@@ -53,20 +68,42 @@ keeps equal to nesting. Then:
 A tree that mounts a file in a way this reading does not show is refused
 (exit 2), and the caller then reads every file as compiled:
 
-- a `path` attribute whose string names a directory, or a `mod.rs` without
-  its directory;
+- a `path` attribute whose string names no Rust file (a directory, a file of
+  another ending), or a `mod.rs` without its directory;
 - a macro that declares a module from a variable (`mod $name;`);
-- a symbolic link that is a Rust file or has `src` in its path.
+- a symbolic link that is a Rust file, has `src` in its path, or leads to a
+  Rust file, to a directory with a Rust file below it, or out of the tree;
+- a manifest that names the root of a library, a binary or a build script
+  (the harness's: of any target) in another spelling than the bare key and a
+  string in double quotes without an escape, on one line under the target's
+  table: single or three quotes, an escape, a quoted key, a dotted key, an
+  inline table or array.
 
 The self-test asks about the checkout it runs in, so a change that brings
 one of these into the tree fails there.
 
-What stays unseen, and is answered "yes" wrongly when the file also has a
-visible place under a test cfg: a module that a procedural macro declares; a
-`path` attribute written over several lines whose string names no Rust file;
-an `include!` whose macro name stands more than five lines above its path
-string; and a `mod` item in unformatted code whose indentation puts it inside
-a test module that it is not in.
+What stays unseen. A place that this reading does not show is no place, and
+a file is then answered "yes" wrongly when it stands under `tests/`,
+`benches/` or `examples/`, or under `src/` with every place that is seen
+under a test cfg:
+
+- a module that generated code declares (a procedural macro, a build
+  script's output), and one that a macro of another package declares by a
+  literal name (`mod rows;` in the macro's body);
+- an `include!` behind a macro of another name, one whose macro name stands
+  more than five lines above its path string, and one whose file name
+  `concat!` puts together from parts;
+- a `path` attribute written over several lines whose string names no Rust
+  file;
+- a `path` attribute or an `include!` in a file that is no `.rs` file (Rust
+  that a program includes).
+
+And a test cfg that is none is read as one:
+
+- a `#[cfg(test)]` line or a `mod tests {` line that is no code (inside a
+  block comment or a string) above a `mod` item that is;
+- a `mod` item in unformatted code whose indentation puts it inside a test
+  module that it is not in.
 """
 import os
 import re
@@ -76,22 +113,34 @@ import sys
 HARNESS = "tests/integration"
 UNBUILT = ("crates/xtask/",)
 TARGET_DIRS = ("tests", "benches", "examples")
+ROOT_TABLES = ("package", "lib", "bin")
+HARNESS_ROOT_TABLES = ROOT_TABLES + ("test", "bench", "example")
+CANNOT = "scripts/live-gate-test-only cannot say what this tree compiles"
 INCLUDE_WINDOW = 5
 NAME = r"(?:r#)?([A-Za-z_][A-Za-z0-9_]*)"
 STRING_ENDING_IN_RS = re.compile(r'"((?:[^"\\]|\\.)*\.rs)"')
-PATH_ATTRIBUTE_BEFORE = re.compile(r"path\s*=\s*$")
-PATH_ATTRIBUTE_LINE = re.compile(r'^#!?\[\s*(?:cfg_attr\s*\(.*,\s*)?path\s*=\s*"((?:[^"\\]|\\.)*)"')
+PATH_ATTRIBUTE_BEFORE = re.compile(r"path\s*=\s*(?:r#*)?$")
+PATH_ATTRIBUTE_LINE = re.compile(r'^#!?\[\s*(?:cfg_attr\s*\(.*,\s*)?path\s*=\s*(?:r#*)?"((?:[^"\\]|\\.)*)"')
 ANY_MOD = re.compile(r"\bmod\s+" + NAME + r"\s*;")
 MACRO_MOD = re.compile(r"\bmod\s+\$[A-Za-z_][A-Za-z0-9_]*\s*;")
 MOD_ITEM = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+" + NAME + r"\s*;")
 INLINE_MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+" + NAME + r"\s*\{\s*$")
 TEST_CFG = re.compile(r"^#\[cfg\((?:test|all\(test,.*\))\)\]$")
 MANIFEST_SECTION = re.compile(r"^\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(?:#.*)?$")
-MANIFEST_ROOT = re.compile(r'^\s*(path|build)\s*=\s*"([^"]+)"')
+# The one spelling of a root that is read: the bare key, and a string in
+# double quotes without an escape, alone on the line.
+MANIFEST_ROOT = re.compile(r'^\s*(path|build)\s*=\s*"([^"\\]+)"\s*(?:#.*)?$')
+MANIFEST_ROOT_KEY = re.compile(r"""^\s*["']?(path|build)["']?\s*=""")
+MANIFEST_NO_BUILD = re.compile(r"^\s*build\s*=\s*(?:true|false)\s*(?:#.*)?$")
+MANIFEST_TABLE_AS_KEY = re.compile(r"""^\s*["']?([A-Za-z0-9_-]+)["']?\s*(?:\.|=\s*[\[{])""")
 
 
 def indentation(line):
     return len(line) - len(line.lstrip(" "))
+
+
+def of_harness(package):
+    return package is not None and (package == HARNESS or package.startswith(HARNESS + "/"))
 
 
 def attribute_or_comment(line):
@@ -144,8 +193,10 @@ class Tree:
         self.strings = None
         self.declarations = {}
         self.answers = {}
+        self.test_builds = {}
         self.roots = None
         self.refuse_unreadable(links)
+        self.target_roots()
 
     def git(self, *args):
         result = subprocess.run(["git", *args], capture_output=True, text=True, errors="replace")
@@ -156,7 +207,9 @@ class Tree:
     def grep(self, *args):
         """(file, line number, text) for every line `git grep` finds at the revision."""
         prefix = self.rev + ":"
-        for row in self.git("grep", "-n", "-I", *args).split("\n"):
+        # The caller's configuration must not change the rows' form.
+        fixed = ("-c", "color.grep=never", "-c", "grep.column=false")
+        for row in self.git(*fixed, "grep", "-n", "-I", *args).split("\n"):
             if not row.startswith(prefix):
                 continue
             parts = row[len(prefix):].split(":", 2)
@@ -170,21 +223,30 @@ class Tree:
 
     def refuse_unreadable(self, links):
         """Raise for a tree that mounts a file in a way this reading does not show."""
-        cannot = "scripts/live-gate-test-only cannot say what this tree compiles"
+        # Every directory with a Rust file somewhere below it.
+        holds_rust = {"."}
+        for file in self.files:
+            if file.endswith(".rs"):
+                parts = file.split("/")
+                holds_rust.update("/".join(parts[:depth]) for depth in range(1, len(parts)))
         for path in sorted(links):
             if path.endswith(".rs") or "src" in path.split("/"):
-                raise RuntimeError(f"{path} is a symbolic link among the sources; {cannot}")
-        pattern = r'path[[:space:]]*=[[:space:]]*"|mod[[:space:]]+\$'
+                raise RuntimeError(f"{path} is a symbolic link among the sources; {CANNOT}")
+            target = self.git("show", f"{self.rev}:{path}")
+            to = os.path.normpath(os.path.join(os.path.dirname(path), target))
+            if os.path.isabs(target) or to == ".." or to.startswith("../") or to.endswith(".rs") or to in holds_rust:
+                raise RuntimeError(f"{path} is a symbolic link to Rust sources or out of the tree; {CANNOT}")
+        pattern = r'path[[:space:]]*=[[:space:]]*(r#*)?"|mod[[:space:]]+\$'
         for file, number, text in self.grep("-E", pattern, self.rev, "--", "*.rs"):
             line = text.strip()
             if file.startswith(UNBUILT) or line.startswith("//"):
                 continue
             if MACRO_MOD.search(line):
-                raise RuntimeError(f"{file}:{number}: a macro declares a module from a variable; {cannot}")
+                raise RuntimeError(f"{file}:{number}: a macro declares a module from a variable; {CANNOT}")
             attribute = PATH_ATTRIBUTE_LINE.match(line)
             if attribute and not names_a_file(attribute.group(1)):
                 raise RuntimeError(
-                    f"{file}:{number}: a path attribute names a directory or a mod.rs without its directory; {cannot}"
+                    f"{file}:{number}: a path attribute names no Rust file, or a mod.rs without its directory; {CANNOT}"
                 )
 
     def package_of(self, path):
@@ -201,7 +263,11 @@ class Tree:
                 for match in STRING_ENDING_IN_RS.finditer(text):
                     components = components_of(match.group(1))
                     attribute = bool(PATH_ATTRIBUTE_BEFORE.search(text[: match.start()]))
-                    for key in {components[-1], "/".join(components[-2:])}:
+                    # Also under the file the string names from the file that
+                    # holds it: a string without a directory (a bare mod.rs)
+                    # names its file in no other way.
+                    named = os.path.normpath(os.path.join(os.path.dirname(file), *components))
+                    for key in {components[-1], "/".join(components[-2:]), "@" + named}:
                         self.strings.setdefault(key, []).append((file, number, attribute))
         found = []
         for file, number, attribute in self.strings.get(name, []):
@@ -216,18 +282,18 @@ class Tree:
         first = max(0, number - 1 - INCLUDE_WINDOW)
         return any("include" in line for line in lines[first:number])
 
-    def declarations_of(self, package, module):
-        """Every (file, line number) in the package's src that says `mod <module>;`."""
-        if package not in self.declarations:
+    def declarations_of(self, package, module, roots=("src",)):
+        """Every (file, line number) under the package's `roots` that says `mod <module>;`."""
+        if (package, roots) not in self.declarations:
             found = {}
             pattern = r"mod[[:space:]]+(r#)?[A-Za-z_][A-Za-z0-9_]*[[:space:]]*;"
-            for file, number, text in self.grep("-E", pattern, self.rev, "--", package + "/src"):
+            for file, number, text in self.grep("-E", pattern, self.rev, "--", *(f"{package}/{root}" for root in roots)):
                 if text.lstrip().startswith("//"):
                     continue
                 for match in ANY_MOD.finditer(text):
                     found.setdefault(match.group(1), []).append((file, number))
-            self.declarations[package] = found
-        return self.declarations[package].get(module, [])
+            self.declarations[(package, roots)] = found
+        return self.declarations[(package, roots)].get(module, [])
 
     def under_test_cfg(self, file, number):
         """Whether the `mod` item at or below line `number` is under a test cfg.
@@ -272,31 +338,55 @@ class Tree:
 
     def target_roots(self):
         """(the files that manifests name as the root of a library, a binary
-        or a build script; the packages that root a library or a binary
-        outside their `src/`)."""
+        or a build script, and the harness's manifest as the root of any of
+        its targets; the packages that root a library or a binary outside
+        their `src/`; the roots that the harness's manifest names).
+
+        Raises for a manifest that names such a root in a spelling this does
+        not read: anything but the bare key and a string in double quotes
+        without an escape, on one line under the target's table.
+        """
         if self.roots is None:
-            named, outside = set(), set()
+            named, outside, harness = set(), set(), set()
             section = {}
-            pattern = r"^[[:space:]]*(\[|path[[:space:]]*=|build[[:space:]]*=)"
-            for file, _, text in self.grep("-E", pattern, self.rev, "--", "*Cargo.toml"):
+            pattern = r"""^[[:space:]]*(\[|["']?(path|build|lib|bin|test|bench|example|package)["']?[[:space:]]*[.=])"""
+            for file, number, text in self.grep("-E", pattern, self.rev, "--", "*Cargo.toml"):
                 if os.path.basename(file) != "Cargo.toml":
                     continue
                 header = MANIFEST_SECTION.match(text)
                 if header:
-                    section[file] = header.group(1)
+                    section[file] = header.group(1).strip("\"' ")
+                    continue
+                package = os.path.dirname(file)
+                tables = HARNESS_ROOT_TABLES if of_harness(package) else ROOT_TABLES
+                if file not in section:
+                    # Before the first table: a key here that holds one of the
+                    # tables is that table in another spelling.
+                    key = MANIFEST_TABLE_AS_KEY.match(text)
+                    if key and key.group(1) in tables:
+                        raise RuntimeError(f"{file}:{number}: a manifest writes a target as a key, not as a table; {CANNOT}")
+                    continue
+                table = section[file]
+                if table not in tables:
                     continue
                 root = MANIFEST_ROOT.match(text)
                 if not root:
+                    if MANIFEST_ROOT_KEY.match(text) and not MANIFEST_NO_BUILD.match(text):
+                        raise RuntimeError(
+                            f"{file}:{number}: a manifest names a target root in a form this reading does not take; {CANNOT}"
+                        )
                     continue
-                package = os.path.dirname(file)
                 path = os.path.normpath(os.path.join(package, root.group(2)))
-                if root.group(1) == "build" and section.get(file) == "package":
+                if root.group(1) == "build":
+                    if table == "package":
+                        named.add(path)
+                elif table != "package":
                     named.add(path)
-                elif root.group(1) == "path" and section.get(file) in ("lib", "bin"):
-                    named.add(path)
-                    if not path.startswith(os.path.join(package, "src") + "/"):
+                    if of_harness(package):
+                        harness.add(path)
+                    elif not path.startswith(os.path.join(package, "src") + "/"):
                         outside.add(package)
-            self.roots = (named, outside)
+            self.roots = (named, outside, harness)
         return self.roots
 
     def test_only(self, path, seen=()):
@@ -311,13 +401,69 @@ class Tree:
             self.answers[path] = answer
         return answer
 
+    def mounts_of(self, path):
+        """The places that may bring `path` into a build: (the strings that
+        name it, the `mod` items of its name), read whatever their cfg."""
+        package = self.package_of(path)
+        inside = path[len(package) + 1:].split("/") if package else path.split("/")
+        name = inside[-1]
+        if name == "mod.rs" and len(inside) > 1:
+            key, module = "/".join(inside[-2:]), inside[-2]
+        else:
+            key, module = name, name[: -len(".rs")]
+        references = list(dict.fromkeys(
+            place for place in self.references_to(key) + self.references_to("@" + path) if place[0] != path
+        ))
+        if package and inside[0] in TARGET_DIRS:
+            # A file of these directories that compiled code mounts brings
+            # the modules it declares with it.
+            declared = [place for place in self.declarations_of(package, module, TARGET_DIRS) if place[0] != path]
+        elif package and inside[0] == "src":
+            declared = [place for place in self.declarations_of(package, module) if place[0] != path]
+        else:
+            declared = []
+        return references, declared
+
+    def in_test_build(self, file):
+        """Whether a test target of the harness may hold `file`: a file of the
+        harness, a root that its manifest names, or a file that one of those
+        mounts through any chain of places. A file that is no `.rs` file
+        counts as well: nothing shows which program includes it.
+        cfg(test) is set in such a build, so a test cfg in it keeps nothing
+        out of the scenario test."""
+        if file in self.test_builds:
+            return self.test_builds[file]
+        harness_roots = self.target_roots()[2]
+        visited, waiting, found = set(), [file], False
+        while waiting and not found:
+            current = waiting.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            known = self.test_builds.get(current)
+            if (
+                known
+                or of_harness(self.package_of(current))
+                or current in harness_roots
+                or not current.endswith(".rs")
+            ):
+                found = True
+            elif known is None and current in self.files:
+                references, declared = self.mounts_of(current)
+                waiting.extend(place[0] for place in references + declared)
+        if found:
+            self.test_builds[file] = True
+        else:
+            self.test_builds.update((node, False) for node in visited)
+        return found
+
     def decide(self, path, seen):
         if path not in self.files or not path.endswith(".rs"):
             return False
         package = self.package_of(path)
-        if package is None or package == HARNESS or package.startswith(HARNESS + "/"):
+        if package is None or of_harness(package):
             return False
-        named_roots, rooted_outside_src = self.target_roots()
+        named_roots, rooted_outside_src, _ = self.target_roots()
         if package in rooted_outside_src or path in named_roots:
             return False
         inside = path[len(package) + 1:].split("/")
@@ -325,26 +471,23 @@ class Tree:
             return False
         if inside[:2] == ["src", "bin"] and (len(inside) == 3 or inside[3:] == ["main.rs"]):
             return False
-        name = inside[-1]
-        if name == "mod.rs" and len(inside) > 1:
-            key, module = "/".join(inside[-2:]), inside[-2]
-        else:
-            key, module = name, name[: -len(".rs")]
-
-        references = [place for place in self.references_to(key) if place[0] != path]
-        if inside[0] in TARGET_DIRS:
-            declared = []
-        elif inside[0] == "src":
-            declared = [place for place in self.declarations_of(package, module) if place[0] != path]
+        references, declared = self.mounts_of(path)
+        if inside[0] == "src":
             if not declared and not any(attribute for _, _, attribute in references):
                 return False
-        else:
+        elif inside[0] not in TARGET_DIRS:
             return False
         for file, number, attribute in references:
-            if not (attribute and self.under_test_cfg(file, number)) and not self.test_only(file, seen):
+            if attribute and self.under_test_cfg(file, number):
+                if self.in_test_build(file):
+                    return False
+            elif not self.test_only(file, seen):
                 return False
         for file, number in declared:
-            if not self.under_test_cfg(file, number) and not self.test_only(file, seen):
+            if self.under_test_cfg(file, number):
+                if self.in_test_build(file):
+                    return False
+            elif not self.test_only(file, seen):
                 return False
         return True
 

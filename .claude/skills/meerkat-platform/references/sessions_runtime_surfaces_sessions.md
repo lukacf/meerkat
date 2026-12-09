@@ -304,14 +304,18 @@ settings before the turn, so REST can change build settings that RPC refuses.
   operator instructions.
 - Product guidance: the product itself tells an agent how to use
   work orders. The agent factory matches the builtin skill `work-orders` to
-  a build whose tools include `workgraph_order_offer`; no host or caller
-  passes it. A new session reads the text in its first prompt, or, when
-  that prompt is pinned to a member's portable spec, at its first fresh
-  run, on a governed runtime too; a session that already exists is given it once, at
-  its next fresh run, as one typed skill-context block (`skills_resolved`
-  names it); a compaction that folds the block away, and a new version of
-  the text, give it once more. Where a
-  session stands is typed state in its document
+  a build that mounts the eight tools the text names (seven of the nine
+  `workgraph_order_*` tools and `workgraph_add_evidence`) and shows the
+  model at least one of the nine order tools; no host or caller passes it.
+  A session that is shown none of the nine (its tool policy denies them
+  all, or the tool filter it inherited from the agent that spawned it
+  leaves them out) is told nothing. A new session reads the text in its
+  first prompt, or, when that prompt is pinned to a member's portable
+  spec, at its first fresh run, on a governed runtime too; a session that
+  already exists is given it once, at its next fresh run, as one typed
+  skill-context block (`skills_resolved` names it); a compaction that
+  folds the block away, and a new version of the text, give it once more.
+  Where a session stands is typed state in its document
   (`Session::guidance_state()`), read without waking anything by JSON-RPC
   `session/guidance_status`
   (`SessionServiceGuidanceExt::read_session_guidance`, Python
@@ -525,6 +529,12 @@ Contract and limits: `docs/guides/durable-runs.mdx`.
   whose process custody shows the process may have run, a Core comms tool
   that sends to another agent (every comms tool but `peers`), and a call that
   would run detached under a runner that declares itself non-resumable.
+  Process custody is kept on Linux and macOS when the agent factory has a
+  runtime root (`AgentFactory::runtime_root`; the CLI, the RPC, REST and MCP
+  servers and Meerkat Meta's gateways set one). Without it (Windows, a Rust
+  embedding without a runtime root) nothing shows that a process may have
+  run, and a foreground shell call of the interrupted round is dispatched
+  again like any other.
 - Graceful stop for a deploy: an unregister with
   `UnregisterQueuedInputs::Requeue { max_age }` (or a mob Shutdown with
   `QueuedInputsOnShutdown::Requeue(max_age)`) keeps the run of a session

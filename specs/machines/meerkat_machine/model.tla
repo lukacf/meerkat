@@ -9551,7 +9551,7 @@ ResolveRuntimeCompletionWaitFailureAuthorityUnavailableStopped(arg_session_id, f
 
 DestroyInitializing(arg_session_id) ==
     /\ phase = "Initializing"
-    /\ (active_runtime_id # None)
+    /\ ((active_runtime_id # None) /\ (active_fence_token # None))
     /\ phase' = "Destroyed"
     /\ model_step_count' = model_step_count + 1
     /\ current_run_id' = None
@@ -9564,6 +9564,28 @@ DestroyInitializing(arg_session_id) ==
 
 Destroy(arg_session_id) ==
     /\ phase = "Idle" \/ phase = "Attached" \/ phase = "Running" \/ phase = "Retired" \/ phase = "Stopped"
+    /\ ((active_runtime_id # None) /\ (active_fence_token # None))
+    /\ phase' = "Destroyed"
+    /\ model_step_count' = model_step_count + 1
+    /\ current_run_id' = None
+    /\ pre_run_phase' = None
+    /\ runtime_stop_deferred' = FALSE
+    /\ silent_intent_overrides' = {}
+    /\ registration_phase' = "Queuing"
+    /\ unregister_runtime_loop_drain_pending' = FALSE
+    /\ unregister_comms_drain_exit_pending' = FALSE
+    /\ unregister_completion_waiter_drain_pending' = FALSE
+    /\ unregister_teardown_retains_snapshot' = FALSE
+    /\ unregister_queued_inputs' = "Stop"
+    /\ unregister_requeue_max_age_ms' = 0
+    /\ input_live_boundary_join_run' = [x \in {} |-> None]
+    /\ input_live_boundary_join_phase' = [x \in {} |-> None]
+    /\ UnchangedFrame_773959a4d1c28daa
+
+
+DestroyUnbound(arg_session_id) ==
+    /\ phase = "Idle" \/ phase = "Attached" \/ phase = "Running" \/ phase = "Retired" \/ phase = "Stopped"
+    /\ (IF (active_runtime_id = None) THEN TRUE ELSE (active_fence_token = None))
     /\ phase' = "Destroyed"
     /\ model_step_count' = model_step_count + 1
     /\ current_run_id' = None
@@ -45464,6 +45486,7 @@ Next ==
     \/ (phase = "Stopped") /\ \E arg_session_id \in SessionIdValues : \E failure \in RuntimeCompletionWaitFailureObservationValues : ResolveRuntimeCompletionWaitFailureAuthorityUnavailableStopped(arg_session_id, failure)
     \/ (phase = "Initializing") /\ \E arg_session_id \in SessionIdValues : DestroyInitializing(arg_session_id)
     \/ (phase = "Idle" \/ phase = "Attached" \/ phase = "Running" \/ phase = "Retired" \/ phase = "Stopped") /\ \E arg_session_id \in SessionIdValues : Destroy(arg_session_id)
+    \/ (phase = "Idle" \/ phase = "Attached" \/ phase = "Running" \/ phase = "Retired" \/ phase = "Stopped") /\ \E arg_session_id \in SessionIdValues : DestroyUnbound(arg_session_id)
     \/ RecoverInitializing
     \/ RecoverIdle
     \/ RecoverAttached

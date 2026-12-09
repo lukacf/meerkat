@@ -119,6 +119,8 @@ import {
   SystemRowPruneRefusedError,
   TranscriptRevisionConflictError,
   ToolGrantRequestRefusedError,
+  DecisionFieldInvalidError,
+  parseDecisionFieldRefusal,
   RealmMcpOutcomeUnknownError,
   RealmMcpRefusedError,
   RealmMcpUnavailableError,
@@ -250,6 +252,7 @@ import {
   parseAgentMemoryKeepResult,
   parseAgentMemoryUpdateResult,
   parseAgentMemoryManifestResult,
+  parsePendingMemoryPromotionsResult,
   parseMemoryStoreInfo,
   parseMemoryIndexResult,
   parseCallToolResult,
@@ -357,6 +360,7 @@ import {
   type MemoryQueryResult,
   type AgentMemoryRecord,
   type AgentMemoryRecordMeta,
+  type PendingMemoryPromotion,
   type AgentMemoryForgetResult,
   type AgentMemoryPurgeResult,
   type AgentMemoryVerdictsPage,
@@ -778,6 +782,17 @@ export interface RememberAgentMemoryOptions {
   readonly body: string;
   readonly tags?: readonly string[];
   readonly realm?: string;
+  /**
+   * The record's review-by time, in milliseconds since the Unix epoch: the
+   * time after which it is due for a second look. A record past its time
+   * is still recalled and listed, after the records that are not past
+   * theirs. The record is written first and its time second: the result's
+   * `reviewByMs` is the time the record holds then, and where the time
+   * could not be stored the record is written all the same and
+   * `reviewByNotStored` says why (`reviewByNotStoredKind` is the reason as
+   * a token).
+   */
+  readonly reviewByMs?: number;
 }
 
 export interface RecallAgentMemoryOptions {
@@ -835,6 +850,16 @@ export interface UpdateAgentMemoryOptions {
    * to name the record by this id alone.
    */
   readonly recordId?: string;
+  /**
+   * The record's review-by time, in milliseconds since the Unix epoch. A
+   * number sets or moves it, `null` clears it, and an update that leaves
+   * the member out keeps the time as it is. The record is updated first
+   * and its time second: the result's `reviewByMs` is the time the record
+   * holds then (`null` once cleared), and where the change could not be
+   * stored the update stands and `reviewByNotStored` says why
+   * (`reviewByNotStoredKind` is the reason as a token).
+   */
+  readonly reviewByMs?: number | null;
 }
 
 export interface ManifestAgentMemoryOptions {
@@ -1812,6 +1837,13 @@ function rpcErrorFromPayload(
     (err.data as Record<string, unknown>).kind === TOOL_GRANT_REQUEST_REFUSED_KIND
   ) {
     return new ToolGrantRequestRefusedError(message, rid, method, err.data);
+  }
+  if (code === -32602) {
+    // A field or a rule this SDK does not list stays the plain error below.
+    const refusal = parseDecisionFieldRefusal(err.data);
+    if (refusal !== null) {
+      return new DecisionFieldInvalidError(message, refusal, rid, method, err.data);
+    }
   }
   if (code === WORKGRAPH_UNAVAILABLE_CODE) {
     return new WorkGraphUnavailableError(message, rid, method, err.data);
@@ -5545,6 +5577,7 @@ export class MobHandle {
     };
     if (memory.realm !== undefined) params.realm = memory.realm;
     if (memory.tags !== undefined) params.tags = [...memory.tags];
+    if (memory.reviewByMs !== undefined) params.review_by_ms = memory.reviewByMs;
     return parseAgentMemoryRecord(
       await this._runtime._rpc("meta/agent_memory/remember", params),
     );
@@ -5726,6 +5759,7 @@ export class MobHandle {
     if (memory.recordId !== undefined) params.record_id = memory.recordId;
     if (memory.realm !== undefined) params.realm = memory.realm;
     if (memory.tags !== undefined) params.tags = [...memory.tags];
+    if (memory.reviewByMs !== undefined) params.review_by_ms = memory.reviewByMs;
     return parseAgentMemoryUpdateResult(
       await this._runtime._rpc("meta/agent_memory/update", params),
     );
@@ -5734,7 +5768,9 @@ export class MobHandle {
   /**
    * List durable memory record metadata (id/kind/title/description/age/rank
    * — never bodies). Tier "working_set" (default) returns the top-K ranked
-   * records plus the recent/unranked slice; "full" returns everything.
+   * records plus the recent/unranked slice; "full" returns everything. A
+   * row of a record that holds a review-by time carries it as `reviewByMs`,
+   * and the rows of records past their time come after the others.
    */
   async manifestAgentMemory(
     identity: string,
@@ -5748,6 +5784,30 @@ export class MobHandle {
       await this._runtime._rpc("meta/agent_memory/manifest", params),
     );
     return [...result.records];
+  }
+
+  /**
+   * List the promotions into shared memory that wait on a gate. A steward
+   * dream that judges a note fit for a mob's shared memory raises a gate;
+   * the promotion is committed only when the gate is approved
+   * (`gatingDecide`, as the approver the gate names where it names one).
+   * Each entry carries the gate's id, the approver it names and its
+   * deadline, the steward's rationale and the source whole, oldest first.
+   * A timeout approves nothing.
+   *
+   * The sources and rationales are content agents wrote, possibly from
+   * sessions that read untrusted material: show them as data, and do not
+   * paste them into an agent's ordinary input.
+   */
+  async pendingAgentMemoryPromotions(
+    options: { realm?: string } = {},
+  ): Promise<PendingMemoryPromotion[]> {
+    const params: Record<string, unknown> = {};
+    if (options.realm !== undefined) params.realm = options.realm;
+    const result = parsePendingMemoryPromotionsResult(
+      await this._runtime._rpc("meta/agent_memory/pending_promotions", params),
+    );
+    return [...result.promotions];
   }
 
   // -- Tools --------------------------------------------------------------
@@ -5799,6 +5859,13 @@ export class MobHandle {
     return (entries as unknown[]).map(parseGatingPendingEntry);
   }
 
+  /**
+   * Approve, reject or escalate a pending gating action. A request that
+   * names an approver takes that approver's decision only: a decision made
+   * as another id is refused with an `RpcError` whose `data` is
+   * `{ kind: "approver_mismatch" }`. Tell the refusal apart by that kind,
+   * not by the message.
+   */
   async gatingDecide(
     pendingId: string,
     decision: string,
@@ -5869,8 +5936,12 @@ export class MobHandle {
    * asking agent then receives the typed answers. `presentedDigest` is the
    * set's `subjectDigest`. `answers` holds one entry per answered question;
    * at least one is needed, and a question left out reaches the agent as
-   * `unanswered`. The gateway refuses an invalid answer set and a set that
-   * is no longer open as invalid params.
+   * `unanswered`. The gateway refuses a set that is no longer open as
+   * invalid params. A request for an open set that is at fault in one field
+   * rejects with {@link DecisionFieldInvalidError}, which names the field
+   * (for one answer, the question it answers) and the rule it breaks:
+   * nothing was decided, and the same `pendingId` takes the corrected
+   * request.
    */
   async gatingAnswer(
     pendingId: string,
@@ -5935,7 +6006,8 @@ export class MobHandle {
    * alert was acknowledged and when, never by whom. `presentedDigest` is the
    * alert's `subjectDigest`. An alert takes no other decision: there is no
    * call that rejects one. The gateway refuses an alert that is no longer
-   * open as invalid params.
+   * open as invalid params, and a request for an open alert that is at
+   * fault in one field with {@link DecisionFieldInvalidError}.
    */
   async gatingAcknowledge(
     pendingId: string,

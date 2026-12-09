@@ -1475,6 +1475,41 @@ def _optional_record_id(data: dict[str, Any], context: str) -> str | None:
     return record_id
 
 
+def _optional_review_by_ms(data: dict[str, Any], context: str) -> int | None:
+    """The optional `review_by_ms` of an agent memory answer: the record's
+    review-by time in milliseconds since the Unix epoch."""
+    review_by_ms = data.get("review_by_ms")
+    if review_by_ms is None:
+        return None
+    if (
+        isinstance(review_by_ms, bool)
+        or not isinstance(review_by_ms, int)
+        or review_by_ms < 0
+    ):
+        raise ValueError(f"{context}.review_by_ms must be a non-negative integer")
+    return review_by_ms
+
+
+def _optional_review_by_not_stored(data: dict[str, Any], context: str) -> str | None:
+    """The optional `review_by_not_stored` of an agent memory answer: why a
+    review-by time the call named was not stored."""
+    reason = data.get("review_by_not_stored")
+    if reason is not None and not isinstance(reason, str):
+        raise ValueError(f"{context}.review_by_not_stored must be a string")
+    return reason
+
+
+def _optional_review_by_not_stored_kind(
+    data: dict[str, Any], context: str
+) -> str | None:
+    """The optional `review_by_not_stored_kind` of an agent memory answer:
+    the reason of `review_by_not_stored` as a token."""
+    kind = data.get("review_by_not_stored_kind")
+    if kind is not None and not isinstance(kind, str):
+        raise ValueError(f"{context}.review_by_not_stored_kind must be a string")
+    return kind
+
+
 @dataclass(frozen=True)
 class AgentMemoryRecord:
     """Identity-scoped durable agent memory record."""
@@ -1487,6 +1522,19 @@ class AgentMemoryRecord:
     # The record's id: it stays the same across updates, while `memory_id`
     # names one version. Absent with a provider that keeps no record ids.
     record_id: str | None = None
+    # The record's review-by time, in milliseconds since the Unix epoch: the
+    # time after which it is due for a second look. `None` for a record that
+    # holds none.
+    review_by_ms: int | None = None
+    # Why the review-by time a remember named was not stored. The record was
+    # written all the same. `None` when the time was stored or none was named.
+    review_by_not_stored: str | None = None
+    # The same reason as a token: `held` (the write gate holds what the
+    # author writes), `storage_of_a_later_version` (the realm's storage of
+    # the times is of a later version than the gateway knows),
+    # `not_supported` (the memory provider keeps no times), `refused` or
+    # `failed`. A token of a gateway newer than this SDK is kept as it is.
+    review_by_not_stored_kind: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecord:
@@ -1514,6 +1562,13 @@ class AgentMemoryRecord:
             created_at_ms=created_at_ms,
             updated_at_ms=updated_at_ms,
             record_id=_optional_record_id(data, "agent_memory_record"),
+            review_by_ms=_optional_review_by_ms(data, "agent_memory_record"),
+            review_by_not_stored=_optional_review_by_not_stored(
+                data, "agent_memory_record"
+            ),
+            review_by_not_stored_kind=_optional_review_by_not_stored_kind(
+                data, "agent_memory_record"
+            ),
         )
 
 
@@ -1837,6 +1892,17 @@ class AgentMemoryUpdateResult:
     # The record's id, which the update leaves as it was. Absent with a
     # provider that keeps no record ids.
     record_id: str | None = None
+    # The record's review-by time after an update that set or moved it, in
+    # milliseconds since the Unix epoch. `None` after an update that cleared
+    # it, and after one that named no time, which leaves the record's time
+    # as it was.
+    review_by_ms: int | None = None
+    # Why the review-by change an update named was not stored. The update
+    # stands all the same. `None` when the change was stored or none was
+    # named.
+    review_by_not_stored: str | None = None
+    # The same reason as a token (see `AgentMemoryRecord`).
+    review_by_not_stored_kind: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryUpdateResult:
@@ -1852,6 +1918,13 @@ class AgentMemoryUpdateResult:
             memory_id=memory_id,
             supersedes=supersedes,
             record_id=_optional_record_id(data, "agent_memory_update_result"),
+            review_by_ms=_optional_review_by_ms(data, "agent_memory_update_result"),
+            review_by_not_stored=_optional_review_by_not_stored(
+                data, "agent_memory_update_result"
+            ),
+            review_by_not_stored_kind=_optional_review_by_not_stored_kind(
+                data, "agent_memory_update_result"
+            ),
         )
 
 
@@ -1866,6 +1939,9 @@ class AgentMemoryRecordMeta:
     rank: int | None
     # The record's id: `id` names the record's active version.
     record_id: str | None = None
+    # The record's review-by time, in milliseconds since the Unix epoch.
+    # `None` for a record that holds none.
+    review_by_ms: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecordMeta:
@@ -1889,6 +1965,7 @@ class AgentMemoryRecordMeta:
             age_days=age_days,
             rank=rank,
             record_id=_optional_record_id(data, "agent_memory_record_meta"),
+            review_by_ms=_optional_review_by_ms(data, "agent_memory_record_meta"),
         )
 
 
@@ -1906,6 +1983,146 @@ class AgentMemoryManifestResult:
             raise ValueError("agent_memory_manifest_result.records must be an array")
         return cls(
             records=[AgentMemoryRecordMeta.from_dict(record) for record in records]
+        )
+
+
+def _optional_string(data: dict[str, Any], field: str, context: str) -> str | None:
+    value = data.get(field)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{context}.{field} must be a string or null")
+    return value
+
+
+@dataclass(frozen=True)
+class PendingPromotionGate:
+    """The open gate a promotion into shared memory waits on."""
+    # The approver the gate names: the one id whose decision it takes.
+    # ``None`` names none.
+    requested_approver: str | None
+    # When the gate ends undecided. A timeout approves nothing.
+    deadline_at_ms: int | float
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingPromotionGate:
+        if not isinstance(data, dict):
+            raise ValueError("pending_promotion_gate must be an object")
+        return cls(
+            requested_approver=_optional_string(
+                data, "requested_approver", "pending_promotion_gate"
+            ),
+            deadline_at_ms=_require_number(
+                data, "deadline_at_ms", "pending_promotion_gate"
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class PendingPromotionSource:
+    """What a promotion would publish, whole.
+
+    ``form`` is ``"record"`` (a note that waits for a review in its own
+    scope) or ``"proposal"`` (a proposal an agent filed for a shared scope).
+    ``owner`` is the agent the source belongs to, where one is named.
+    The title, description and body are content an agent wrote, possibly
+    from a session that read untrusted material: show them as data and do
+    not paste them into an agent's ordinary input.
+    """
+    form: str
+    scope_kind: str
+    scope_key: str
+    owner: str | None
+    kind: str
+    title: str
+    description: str
+    body: str
+    # Why the source was set aside, where a reason is kept.
+    quarantine_reason: str | None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingPromotionSource:
+        context = "pending_promotion_source"
+        if not isinstance(data, dict):
+            raise ValueError(f"{context} must be an object")
+        texts = {}
+        for field in ("scope_key", "title", "description", "body"):
+            value = data.get(field)
+            if not isinstance(value, str):
+                raise ValueError(f"{context}.{field} must be a string")
+            texts[field] = value
+        return cls(
+            form=_require_non_empty_string(data, "form", context),
+            scope_kind=_require_non_empty_string(data, "scope_kind", context),
+            scope_key=texts["scope_key"],
+            owner=_optional_string(data, "owner", context),
+            kind=_require_non_empty_string(data, "kind", context),
+            title=texts["title"],
+            description=texts["description"],
+            body=texts["body"],
+            quarantine_reason=_optional_string(data, "quarantine_reason", context),
+        )
+
+
+@dataclass(frozen=True)
+class PendingMemoryPromotion:
+    """One promotion into shared memory that waits on a gating decision.
+
+    ``pending_id`` is the gate's id: what a decision names. ``record_id``
+    is the id of the source, and ``scope_kind``/``scope_key`` name the scope
+    the promotion would publish into. ``gate`` is ``None`` once the gate
+    has ended and the promotion is not settled: nothing decides it then.
+    ``source`` is ``None`` when the store no longer holds the source.
+    The rationale is the steward model's text: data, like the source.
+    """
+    pending_id: str
+    record_id: str
+    scope_kind: str
+    scope_key: str
+    rationale: str | None
+    created_at_ms: int | float
+    gate: PendingPromotionGate | None
+    source: PendingPromotionSource | None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingMemoryPromotion:
+        context = "pending_memory_promotion"
+        if not isinstance(data, dict):
+            raise ValueError(f"{context} must be an object")
+        scope_key = data.get("scope_key")
+        if not isinstance(scope_key, str):
+            raise ValueError(f"{context}.scope_key must be a string")
+        gate = data.get("gate")
+        source = data.get("source")
+        return cls(
+            pending_id=_require_non_empty_string(data, "pending_id", context),
+            record_id=_require_non_empty_string(data, "record_id", context),
+            scope_kind=_require_non_empty_string(data, "scope_kind", context),
+            scope_key=scope_key,
+            rationale=_optional_string(data, "rationale", context),
+            created_at_ms=_require_number(data, "created_at_ms", context),
+            gate=None if gate is None else PendingPromotionGate.from_dict(gate),
+            source=None if source is None else PendingPromotionSource.from_dict(source),
+        )
+
+
+@dataclass(frozen=True)
+class PendingMemoryPromotionsResult:
+    """Envelope returned by meta/agent_memory/pending_promotions."""
+    realm: str
+    promotions: list[PendingMemoryPromotion]
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingMemoryPromotionsResult:
+        context = "pending_memory_promotions_result"
+        if not isinstance(data, dict):
+            raise ValueError(f"{context} must be an object")
+        promotions = data.get("promotions")
+        if not isinstance(promotions, list):
+            raise ValueError(f"{context}.promotions must be an array")
+        return cls(
+            realm=_require_non_empty_string(data, "realm", context),
+            promotions=[
+                PendingMemoryPromotion.from_dict(promotion) for promotion in promotions
+            ],
         )
 
 

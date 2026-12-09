@@ -275,6 +275,245 @@ async def test_agent_memory_record_id_is_sent_when_named_and_read_when_answered(
     assert len(calls) == 3
 
 
+# A review-by time in milliseconds since the Unix epoch, and a later one.
+REVIEW_BY_MS = 1_935_878_399_999
+LATER_REVIEW_BY_MS = 1_956_528_000_000
+
+
+@pytest.mark.asyncio
+async def test_agent_memory_review_by_is_sent_when_named_and_read_when_answered():
+    """A review-by time leaves only when the call names it, and is read where answered."""
+    handle, calls = make_mock_mob_handle({
+        "meta/agent_memory/remember": {
+            "memory_id": "mem-1",
+            "title": "Harbour rota",
+            "body": "The harbour rota changes in May.",
+            "tags": [],
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+            "record_id": "mem-1",
+            "review_by_ms": REVIEW_BY_MS,
+        },
+        "meta/agent_memory/update": {
+            "memory_id": "mem-2",
+            "supersedes": "mem-1",
+            "record_id": "mem-1",
+            "review_by_ms": LATER_REVIEW_BY_MS,
+        },
+        "meta/agent_memory/recall": {
+            "records": [{
+                "memory_id": "mem-2",
+                "title": "Harbour rota",
+                "body": "The harbour rota changes in June.",
+                "tags": [],
+                "created_at_ms": 1,
+                "updated_at_ms": 2,
+                "record_id": "mem-1",
+                "review_by_ms": LATER_REVIEW_BY_MS,
+            }],
+        },
+        "meta/agent_memory/manifest": {
+            "records": [
+                {"id": "mem-9", "kind": "fact", "title": "Harbour office", "age_days": 0},
+                {
+                    "id": "mem-2",
+                    "kind": "fact",
+                    "title": "Harbour rota",
+                    "age_days": 0,
+                    "record_id": "mem-1",
+                    "review_by_ms": LATER_REVIEW_BY_MS,
+                },
+            ],
+        },
+    })
+
+    remembered = await handle.remember_agent_memory(
+        "identity:desk",
+        title="Harbour rota",
+        body="The harbour rota changes in May.",
+        review_by_ms=REVIEW_BY_MS,
+    )
+    moved = await handle.update_agent_memory(
+        "identity:desk",
+        None,
+        record_id="mem-1",
+        title="Harbour rota",
+        body="The harbour rota changes in June.",
+        review_by_ms=LATER_REVIEW_BY_MS,
+    )
+    recalled = await handle.recall_agent_memory("identity:desk", record_id="mem-1")
+    manifest = await handle.manifest_agent_memory("identity:desk", tier="full")
+
+    assert calls == [
+        (
+            "meta/agent_memory/remember",
+            {
+                "identity": "identity:desk",
+                "title": "Harbour rota",
+                "body": "The harbour rota changes in May.",
+                "review_by_ms": REVIEW_BY_MS,
+            },
+        ),
+        (
+            "meta/agent_memory/update",
+            {
+                "identity": "identity:desk",
+                "record_id": "mem-1",
+                "title": "Harbour rota",
+                "body": "The harbour rota changes in June.",
+                "review_by_ms": LATER_REVIEW_BY_MS,
+            },
+        ),
+        ("meta/agent_memory/recall", {"identity": "identity:desk", "record_id": "mem-1"}),
+        ("meta/agent_memory/manifest", {"identity": "identity:desk", "tier": "full"}),
+    ]
+    assert (remembered.review_by_ms, remembered.review_by_not_stored) == (REVIEW_BY_MS, None)
+    assert (moved.review_by_ms, moved.review_by_not_stored) == (LATER_REVIEW_BY_MS, None)
+    assert recalled[0].review_by_ms == LATER_REVIEW_BY_MS
+    # A row of a record that holds no time carries none.
+    assert [row.review_by_ms for row in manifest] == [None, LATER_REVIEW_BY_MS]
+
+
+@pytest.mark.asyncio
+async def test_agent_memory_update_keeps_clears_or_reports_a_review_by_time():
+    """An update keeps the time unless it names it, clears it with ``null``,
+    and says so when the time could not be stored."""
+    # Kept: no member of a time leaves, and the answer carries none.
+    handle, calls = make_mock_mob_handle({
+        "meta/agent_memory/update": {"memory_id": "mem-2", "supersedes": "mem-1"},
+    })
+    kept = await handle.update_agent_memory("identity:desk", "mem-1", title="T", body="B")
+    assert calls == [
+        (
+            "meta/agent_memory/update",
+            {"identity": "identity:desk", "memory_id": "mem-1", "title": "T", "body": "B"},
+        ),
+    ]
+    assert (kept.review_by_ms, kept.review_by_not_stored) == (None, None)
+
+    # Cleared: ``null`` leaves, and the answer's ``null`` reads as no time.
+    handle, calls = make_mock_mob_handle({
+        "meta/agent_memory/update": {
+            "memory_id": "mem-3",
+            "supersedes": "mem-2",
+            "review_by_ms": None,
+        },
+    })
+    cleared = await handle.update_agent_memory(
+        "identity:desk", "mem-2", title="T", body="B", clear_review_by=True
+    )
+    assert calls == [
+        (
+            "meta/agent_memory/update",
+            {
+                "identity": "identity:desk",
+                "memory_id": "mem-2",
+                "title": "T",
+                "body": "B",
+                "review_by_ms": None,
+            },
+        ),
+    ]
+    assert (cleared.review_by_ms, cleared.review_by_not_stored) == (None, None)
+
+    # Not stored: the update stands and the answer says why its time does not,
+    # in words and as a token.
+    handle, calls = make_mock_mob_handle({
+        "meta/agent_memory/update": {
+            "memory_id": "mem-4",
+            "supersedes": "mem-3",
+            "review_by_not_stored": "agent memory unsupported operation: no times",
+            "review_by_not_stored_kind": "not_supported",
+        },
+    })
+    not_stored = await handle.update_agent_memory(
+        "identity:desk", "mem-3", title="T", body="B", review_by_ms=REVIEW_BY_MS
+    )
+    assert (not_stored.memory_id, not_stored.review_by_ms) == ("mem-4", None)
+    assert not_stored.review_by_not_stored == "agent memory unsupported operation: no times"
+    assert not_stored.review_by_not_stored_kind == "not_supported"
+
+    # A storage of a later version than the gateway knows: the same form, on
+    # a remember as on an update. A token this SDK does not know is kept.
+    handle, calls = make_mock_mob_handle({
+        "meta/agent_memory/remember": {
+            "memory_id": "mem-5",
+            "title": "T",
+            "body": "B",
+            "tags": [],
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+            "review_by_not_stored": "the storage is of version 2, later than version 1",
+            "review_by_not_stored_kind": "storage_of_a_later_version",
+        },
+        "meta/agent_memory/update": {
+            "memory_id": "mem-6",
+            "supersedes": "mem-5",
+            "review_by_not_stored": "a reason of a later gateway",
+            "review_by_not_stored_kind": "a_token_of_a_later_gateway",
+        },
+    })
+    later = await handle.remember_agent_memory(
+        "identity:desk", title="T", body="B", review_by_ms=REVIEW_BY_MS
+    )
+    assert (later.memory_id, later.review_by_ms) == ("mem-5", None)
+    assert later.review_by_not_stored_kind == "storage_of_a_later_version"
+    unknown = await handle.update_agent_memory(
+        "identity:desk", "mem-5", title="T", body="B", review_by_ms=REVIEW_BY_MS
+    )
+    assert unknown.review_by_not_stored_kind == "a_token_of_a_later_gateway"
+    assert len(calls) == 2
+
+    # A call that names a time and its clearing is refused before anything is sent.
+    with pytest.raises(ValueError):
+        await handle.update_agent_memory(
+            "identity:desk",
+            "mem-3",
+            title="T",
+            body="B",
+            review_by_ms=REVIEW_BY_MS,
+            clear_review_by=True,
+        )
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("no_time", ["2031-05-06", 1.5, -5, True])
+def test_agent_memory_answer_with_a_review_by_ms_that_is_no_time_is_refused(no_time):
+    """A ``review_by_ms`` that is no time is not read as one, nor as none."""
+    from meerkat_meta.types import (
+        AgentMemoryRecord,
+        AgentMemoryRecordMeta,
+        AgentMemoryUpdateResult,
+    )
+
+    record = {
+        "memory_id": "mem-1",
+        "title": "Harbour rota",
+        "body": "The harbour rota changes in May.",
+        "tags": [],
+        "created_at_ms": 1,
+        "updated_at_ms": 1,
+    }
+    with pytest.raises(ValueError):
+        AgentMemoryRecord.from_dict({**record, "review_by_ms": no_time})
+    with pytest.raises(ValueError):
+        AgentMemoryUpdateResult.from_dict(
+            {"memory_id": "mem-2", "supersedes": "mem-1", "review_by_ms": no_time}
+        )
+    with pytest.raises(ValueError):
+        AgentMemoryRecordMeta.from_dict(
+            {"id": "mem-1", "kind": "fact", "title": "T", "age_days": 0, "review_by_ms": no_time}
+        )
+    with pytest.raises(ValueError):
+        AgentMemoryUpdateResult.from_dict(
+            {"memory_id": "mem-2", "supersedes": "mem-1", "review_by_not_stored": 7}
+        )
+    with pytest.raises(ValueError):
+        AgentMemoryUpdateResult.from_dict(
+            {"memory_id": "mem-2", "supersedes": "mem-1", "review_by_not_stored_kind": 7}
+        )
+
+
 @pytest.mark.asyncio
 async def test_agent_memory_forget_in_scope_rpc_name_and_params():
     """Retiring a record of a shared scope names the scope, never an identity."""
@@ -638,6 +877,78 @@ async def test_agent_memory_manifest_optional_params_omitted():
     assert calls[0][1] == {"identity": "identity:luka"}
     assert manifest[0].rank is None
     assert manifest[0].description == ""
+
+
+@pytest.mark.asyncio
+async def test_pending_agent_memory_promotions_rpc_name_params_and_result():
+    """The promotions that wait are read by realm and answered typed: the
+    gate, the target scope, the rationale and the source whole. A promotion
+    whose gate has ended or whose source is gone carries ``None`` there, and
+    a field a later gateway adds is ignored."""
+    handle, calls = make_mock_mob_handle({
+        "meta/agent_memory/pending_promotions": {
+            "realm": "example",
+            "promotions": [
+                {
+                    "pending_id": "gate-pending-v2-abc-000001",
+                    "record_id": "mem-7",
+                    "scope_kind": "mob",
+                    "scope_key": "front-desk",
+                    "rationale": "every agent hands requests to that desk",
+                    "created_at_ms": 1_700_000_000_000,
+                    "gate": {
+                        "requested_approver": "archivist",
+                        "deadline_at_ms": 1_700_000_060_000,
+                        "added_later": 1,
+                    },
+                    "source": {
+                        "form": "record",
+                        "scope_kind": "identity",
+                        "scope_key": "clerk",
+                        "owner": "clerk",
+                        "kind": "fact",
+                        "title": "The archive desk closes at noon on Fridays",
+                        "description": "",
+                        "body": "Requests handed in later wait until Monday.",
+                        "quarantine_reason": "llm_writes=quarantined policy",
+                    },
+                    "added_later": True,
+                },
+                {
+                    "pending_id": "gate-pending-v2-abc-000004",
+                    "record_id": "prop-2",
+                    "scope_kind": "mob",
+                    "scope_key": "front-desk",
+                    "rationale": None,
+                    "created_at_ms": 1_700_000_000_500,
+                    "gate": None,
+                    "source": None,
+                },
+            ],
+        },
+    })
+
+    waiting = await handle.pending_agent_memory_promotions(realm="example")
+    await handle.pending_agent_memory_promotions()
+
+    assert calls == [
+        ("meta/agent_memory/pending_promotions", {"realm": "example"}),
+        ("meta/agent_memory/pending_promotions", {}),
+    ]
+    first, second = waiting
+    assert first.pending_id == "gate-pending-v2-abc-000001"
+    assert (first.record_id, first.scope_kind, first.scope_key) == ("mem-7", "mob", "front-desk")
+    assert first.rationale == "every agent hands requests to that desk"
+    assert first.gate is not None
+    assert first.gate.requested_approver == "archivist"
+    assert first.gate.deadline_at_ms == 1_700_000_060_000
+    assert first.source is not None
+    assert (first.source.form, first.source.owner, first.source.kind) == ("record", "clerk", "fact")
+    assert first.source.title == "The archive desk closes at noon on Fridays"
+    assert first.source.description == ""
+    assert first.source.body == "Requests handed in later wait until Monday."
+    assert first.source.quarantine_reason == "llm_writes=quarantined policy"
+    assert (second.rationale, second.gate, second.source) == (None, None, None)
 
 
 @pytest.mark.asyncio

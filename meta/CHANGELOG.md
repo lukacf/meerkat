@@ -1581,7 +1581,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   runs a candidate launch with the agent memory store and mob
   announcements enabled over the state directory the published 0.9.21
   gateway left after its first start, which had neither, and allows the
-  `-shm` and `-wal` files only.
+  `-shm` and `-wal` files only. Not covered, and stated in the
+  configuration reference: the extension document store. A candidate
+  launch of a host built with the `extension-state` feature that registers
+  a tool bundle or an MCP document binding opens that store as every
+  launch does, and makes it where the state directory holds none.
 
 ### Security
 

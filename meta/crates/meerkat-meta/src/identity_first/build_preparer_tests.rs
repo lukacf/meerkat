@@ -1810,3 +1810,77 @@ async fn a_refused_preparation_leaves_no_report_outstanding() -> TestResult {
     );
     Ok(())
 }
+
+/// A refused preparation does not erase the fact that a report of an earlier
+/// build is still outstanding. Build A is prepared and its report is on its
+/// way; preparation B meets it and is refused; preparation C, the retry,
+/// goes through. A's report then arrives: it lists what the member offered
+/// before it was built again, so it is written and not remembered.
+#[tokio::test]
+async fn a_report_outstanding_at_a_refused_preparation_is_not_remembered_after_the_retry()
+-> TestResult {
+    let alice = identity("personal:alice");
+    let core = Arc::new(HoldingCore::default());
+    let (runtime, _registry) = runtime_with(&core, None).await?;
+    let preparer = IdentityBuildPreparer::new(true);
+    preparer.bind(&runtime, None).await;
+    let session = SessionId::new();
+    let member = member_of(&alice);
+
+    // Build A: a host adopted the identity, so its build is not held.
+    let prepared = preparer
+        .prepare_identity_member(
+            &member,
+            alice.clone(),
+            Some(Arc::clone(&runtime)),
+            management(MemberIdentityManagement::IntentManaged),
+        )
+        .await;
+    assert_eq!(prepared, Ok(MemberBuildPrepared::Prepared));
+
+    // Preparation B meets A's unreported build and is refused.
+    let refused = preparer
+        .prepare_identity_member(
+            &member,
+            alice.clone(),
+            Some(Arc::clone(&runtime)),
+            std::future::ready(Err(meerkat_mob::MobError::Internal(
+                "the identity's management did not read".to_string(),
+            ))),
+        )
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(MemberBuildPreparationRefusal::Retryable { .. })
+        ),
+        "{refused:?}"
+    );
+
+    // Preparation C, the retry, goes through.
+    let prepared = preparer
+        .prepare_identity_member(
+            &member,
+            alice.clone(),
+            Some(Arc::clone(&runtime)),
+            management(MemberIdentityManagement::IntentManaged),
+        )
+        .await;
+    assert_eq!(prepared, Ok(MemberBuildPrepared::Prepared));
+
+    // A's report arrives.
+    preparer
+        .record_member_build(&member, session.clone(), vec!["search".to_string()])
+        .await;
+    assert_eq!(
+        runtime.tool_record_of_session(&alice, &session),
+        None,
+        "the report may be the earlier build's: the refusal did not make it placed"
+    );
+    let stored = runtime
+        .last_built_tools(&alice)
+        .await?
+        .ok_or("the report is written to the member's tool record")?;
+    assert_eq!(stored.tools, ["search".to_string()]);
+    Ok(())
+}

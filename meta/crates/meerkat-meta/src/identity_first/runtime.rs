@@ -4040,13 +4040,14 @@ pub struct IdentityRuntime {
     /// The records of [`Self::identity_records`] for a runtime without a
     /// durable store, and the rotation intents this process is driving.
     process_identity_records: Arc<crate::runtime::InMemoryMetadataStore>,
-    /// This launch's start instant, in Unix milliseconds, read once when
-    /// this runtime is made. A tool record dated before it was written by
-    /// another launch (the process that ran before, for one), and no record
-    /// this runtime writes is dated before it: so a warm tells the records
-    /// of its own launch from an earlier one's by their date, with no state
-    /// of its own to keep (`tool_record_of_session`, `write_built_tools`).
-    launched_at_ms: u64,
+    /// The tool record this runtime last wrote for each identity while a
+    /// build preparer was bound to it, kept in this process only: what a
+    /// warm answers at once for a member inside a run, when the record is of
+    /// the member's session (`tool_record_of_session`). The store is not
+    /// read for that answer. Other processes over the same state directory
+    /// write it too (the launch before this one, a candidate launch), and a
+    /// record of theirs describes a member this process did not build.
+    written_tools: StdMutex<BTreeMap<AgentIdentity, crate::runtime::IdentityToolRecord>>,
     /// Test seam: runs in a held bootstrap right after its freshness read.
     #[cfg(test)]
     held_after_freshness_hook: StdMutex<Option<HeldFreshnessHook>>,
@@ -5037,7 +5038,7 @@ impl IdentityRuntime {
             first_boot_status: StdMutex::new(Vec::new()),
             identity_records: StdRwLock::new(None),
             process_identity_records: Arc::new(crate::runtime::InMemoryMetadataStore::new()),
-            launched_at_ms: records::unix_ms_now(),
+            written_tools: StdMutex::new(BTreeMap::new()),
             #[cfg(test)]
             held_after_freshness_hook: StdMutex::new(None),
             #[cfg(test)]

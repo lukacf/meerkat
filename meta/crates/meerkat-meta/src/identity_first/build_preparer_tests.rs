@@ -1322,3 +1322,97 @@ async fn a_deferred_wiring_decides_once_and_asks_core_once_to_seat_the_owed_iden
     );
     Ok(())
 }
+
+/// What a warm answers at once for a member inside a run
+/// (`IdentityRuntime::tool_record_of_session`) is the tool record its
+/// runtime remembers writing for the identity, when it is of the member's
+/// session. It is never the record the store holds: another process over the
+/// same store writes there too, and its record of the member's session is not
+/// this runtime's. A record of another session and an identity the runtime
+/// wrote no record for answer nothing, and no answer writes anything.
+///
+/// A runtime no build preparer is bound to remembers no record it writes:
+/// nothing would tell it that the member is built again.
+#[tokio::test]
+async fn a_member_in_a_run_is_answered_only_the_tool_record_its_runtime_wrote() -> TestResult {
+    use crate::runtime::PersistentMetadataStore;
+
+    let alice = identity("personal:alice");
+    let core = Arc::new(HoldingCore::default());
+    let (runtime, _registry) = runtime_with(&core, None).await?;
+    let store = Arc::new(crate::runtime::InMemoryMetadataStore::new());
+    runtime.set_identity_records(
+        Arc::clone(&store) as Arc<dyn PersistentMetadataStore>,
+        "tool-record-rows".to_string(),
+    );
+    let session = SessionId::new();
+    let tools = || vec!["search".to_string(), "lookup".to_string()];
+
+    let unobserved = runtime.write_built_tools(&alice, &session, tools()).await?;
+    assert_eq!(
+        runtime.tool_record_of_session(&alice, &session),
+        None,
+        "no build preparer is bound: the runtime remembers no record it writes"
+    );
+    assert_eq!(
+        runtime.last_built_tools(&alice).await?,
+        Some(unobserved),
+        "the record is written all the same"
+    );
+
+    let preparer = IdentityBuildPreparer::new(false);
+    preparer.bind(&runtime, None).await;
+    assert_eq!(
+        runtime.tool_record_of_session(&alice, &session),
+        None,
+        "a record written before the preparer was bound is not remembered"
+    );
+    let written = runtime.write_built_tools(&alice, &session, tools()).await?;
+    assert_eq!(
+        written.tools,
+        ["lookup".to_string(), "search".to_string()],
+        "the record's tools are kept sorted"
+    );
+    assert_eq!(
+        runtime.tool_record_of_session(&alice, &session),
+        Some(written.clone()),
+        "the record the runtime wrote for the member's session answers"
+    );
+    assert_eq!(
+        runtime.tool_record_of_session(&alice, &SessionId::new()),
+        None,
+        "a record of another session is no answer for this one"
+    );
+    assert_eq!(
+        runtime.tool_record_of_session(&identity("personal:bob"), &session),
+        None,
+        "no record written, no answer"
+    );
+
+    // Another writer of the same store records the member's session with
+    // another tool list: the store holds that record, and the answer stays
+    // the one this runtime wrote.
+    let of_another_writer = crate::runtime::IdentityToolRecord {
+        tools: vec!["a_tool_of_the_other_writer".to_string()],
+        record_revision: written.record_revision + 1,
+        published_at_ms: written.published_at_ms + 1,
+        ..written.clone()
+    };
+    store.set_identity_tool_record(&of_another_writer).await?;
+    assert_eq!(
+        runtime.tool_record_of_session(&alice, &session),
+        Some(written),
+        "the answer is the record this runtime wrote, not the one the store holds"
+    );
+    assert_eq!(
+        runtime.last_built_tools(&alice).await?,
+        Some(of_another_writer),
+        "no answer wrote anything: the store is as the other writer left it"
+    );
+    assert_eq!(
+        runtime.last_built_tools(&identity("personal:bob")).await?,
+        None,
+        "no record was made up"
+    );
+    Ok(())
+}

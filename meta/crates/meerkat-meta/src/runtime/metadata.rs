@@ -339,8 +339,9 @@ impl StoredMemberIdleRetireOverride {
 
 /// The visible tools of an identity's member as of its last build, which
 /// `meta/identity/resolved_tools` answers for a member Core holds Dormant
-/// without materializing it, and `meta/identity/warm` for a member inside a
-/// run when the launch that is asked wrote it. Written from Core's report
+/// without materializing it. `meta/identity/warm` answers a member inside a
+/// run with the record the process that is asked remembers writing, never
+/// with one it reads from the store. Written from Core's report
 /// of each build, and from the member's live tools by a warm that finds the
 /// member idle and by the publication of a held build's tools, before that
 /// publication releases the build's hold; a read never refreshes it. Kept in
@@ -363,8 +364,7 @@ pub struct IdentityToolRecord {
     /// `generation`.
     #[serde(alias = "generation")]
     pub record_revision: u64,
-    /// When this record was written, in Unix milliseconds. An identity
-    /// runtime dates no record it writes before its own launch began.
+    /// When this record was written, in Unix milliseconds.
     pub published_at_ms: u64,
 }
 

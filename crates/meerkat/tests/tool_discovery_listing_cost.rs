@@ -7,13 +7,12 @@
 //!
 //! The layer that applies a choice asks the dispatcher under it once for
 //! each list it is asked for, and no method of it opens a listing of its
-//! own. So a choice that leaves a build in the form it had adds no factor
-//! of list builds to the build or to a call, and at most a fixed handful: a
-//! pinned name, and mode `inline` over a build that already has a source
-//! with no exact catalog. Mode `inline` over a build whose sources are all
-//! exact puts the build in the form that is not exact, which is the form in
-//! which nothing waits; it then costs what a build with a source that is
-//! not exact costs. The row prints the counts it compares.
+//! own. A choice leaves a build in the form it had (a build whose sources
+//! are all exact stays exact under a pinned name and under mode `inline`),
+//! so it adds no factor of list builds to the build or to a call, and at
+//! most a fixed handful. The row counts the build, one call of a builtin
+//! tool and one call of a tool of the host's own source, and prints the
+//! counts it compares.
 //!
 //! The host's source builds its list anew at every ask and counts the lists
 //! it builds. Its tools may wait behind the deferred catalog when it
@@ -105,9 +104,22 @@ impl AgentToolDispatcher for CountedSource {
     }
 }
 
+/// The list builds of the counted source.
+#[derive(Debug, Clone, Copy)]
+struct ListBuilds {
+    /// For the build of the agent.
+    build: usize,
+    /// For one call of a builtin tool through the agent.
+    builtin_call: usize,
+    /// For one call of a tool of the counted source itself, the tool a pin
+    /// names, when the agent is offered it (`None` where it waits behind the
+    /// catalog and the call is refused).
+    own_call: Option<usize>,
+}
+
 /// The list builds of the counted source for the build of an agent whose
-/// host states `choice`, and for one call of a builtin tool through it.
-async fn list_builds(exact: bool, choice: ToolDiscovery) -> (usize, usize) {
+/// host states `choice`, and for the calls [`ListBuilds`] names.
+async fn list_builds(exact: bool, choice: ToolDiscovery) -> ListBuilds {
     let temp = tempfile::tempdir().unwrap();
     let factory = AgentFactory::new(temp.path().join("sessions"));
     let counted = CountedSource::new(exact);
@@ -121,7 +133,7 @@ async fn list_builds(exact: bool, choice: ToolDiscovery) -> (usize, usize) {
         .build_agent(config, &Config::default())
         .await
         .expect("the build succeeds");
-    let for_the_build = counted.take_list_builds();
+    let build = counted.take_list_builds();
     let outcome = agent
         .dispatch_external_tool_call(meerkat_core::types::ToolCall::new(
             "counted-call".to_string(),
@@ -131,7 +143,35 @@ async fn list_builds(exact: bool, choice: ToolDiscovery) -> (usize, usize) {
         .await
         .expect("the call is answered");
     assert!(!outcome.result.is_error, "the call succeeds: {outcome:?}");
-    (for_the_build, counted.take_list_builds())
+    let builtin_call = counted.take_list_builds();
+    let offered = agent
+        .tool_scope()
+        .visible_tool_names()
+        .expect("the visible tools")
+        .iter()
+        .any(|name| name.as_str() == PINNED);
+    let own_call = if offered {
+        let outcome = agent
+            .dispatch_external_tool_call(meerkat_core::types::ToolCall::new(
+                "counted-own-call".to_string(),
+                PINNED.to_string(),
+                serde_json::json!({}),
+            ))
+            .await
+            .expect("the call is answered");
+        assert!(
+            !outcome.result.is_error,
+            "the call of the source's own tool succeeds: {outcome:?}"
+        );
+        Some(counted.take_list_builds())
+    } else {
+        None
+    };
+    ListBuilds {
+        build,
+        builtin_call,
+        own_call,
+    }
 }
 
 fn no_choice() -> ToolDiscovery {
@@ -155,13 +195,21 @@ fn mode_inline() -> ToolDiscovery {
 /// there.
 const HANDFUL: usize = 4;
 
-/// `with` a choice costs no more than `without` it and a handful, for the
-/// build and for one call.
-fn assert_no_more_than_a_handful_above(label: &str, with: (usize, usize), without: (usize, usize)) {
+/// `with` a choice costs no more than `without` it and a handful: for the
+/// build, for one call of a builtin tool, and for one call of the source's
+/// own tool where both builds offer it.
+fn assert_no_more_than_a_handful_above(label: &str, with: ListBuilds, without: ListBuilds) {
     assert!(
-        with.0 <= without.0 + HANDFUL && with.1 <= without.1 + HANDFUL,
-        "{label}: {with:?} list builds (the build, one call) against {without:?} without it"
+        with.build <= without.build + HANDFUL
+            && with.builtin_call <= without.builtin_call + HANDFUL,
+        "{label}: {with:?} against {without:?} without it"
     );
+    if let (Some(with_own), Some(without_own)) = (with.own_call, without.own_call) {
+        assert!(
+            with_own <= without_own + HANDFUL,
+            "{label}: a call of the source's own tool, {with:?} against {without:?} without it"
+        );
+    }
 }
 
 #[tokio::test]
@@ -173,10 +221,27 @@ async fn a_discovery_choice_adds_no_factor_of_list_builds_to_a_build_or_a_call()
     let inexact_pinned = list_builds(false, one_pin()).await;
     let inexact_inline = list_builds(false, mode_inline()).await;
     eprintln!(
-        "list builds (the build, one call). exact source: no choice {exact_none:?}, a pin \
-         {exact_pinned:?}, mode inline {exact_inline:?}. a source that is not exact: no choice \
-         {inexact_none:?}, a pin {inexact_pinned:?}, mode inline {inexact_inline:?}"
+        "list builds (the build, a builtin call, a call of the source's own tool). exact source: \
+         no choice {exact_none:?}, a pin {exact_pinned:?}, mode inline {exact_inline:?}. a source \
+         that is not exact: no choice {inexact_none:?}, a pin {inexact_pinned:?}, mode inline \
+         {inexact_inline:?}"
     );
+    assert!(
+        exact_none.own_call.is_none(),
+        "without a choice the exact source's tool waits behind the catalog: {exact_none:?}"
+    );
+    for (label, offered) in [
+        ("a pin over an exact build", exact_pinned),
+        ("mode inline over an exact build", exact_inline),
+        ("no choice over a build that is not exact", inexact_none),
+        ("a pin over a build that is not exact", inexact_pinned),
+        ("mode inline over a build that is not exact", inexact_inline),
+    ] {
+        assert!(
+            offered.own_call.is_some(),
+            "{label}: the source's tool is offered and its call is counted: {offered:?}"
+        );
+    }
 
     // A choice that leaves a build in the form it had.
     assert_no_more_than_a_handful_above(
@@ -194,11 +259,17 @@ async fn a_discovery_choice_adds_no_factor_of_list_builds_to_a_build_or_a_call()
         inexact_inline,
         inexact_none,
     );
-    // Mode `inline` over exact sources puts the build in the form that is
-    // not exact: it costs what a build with such a source costs.
+    // Mode `inline` keeps an exact build exact: it costs what the build
+    // costs without the choice, and a call of the source's own tool costs
+    // what it costs under a pin of that tool.
     assert_no_more_than_a_handful_above(
-        "mode inline over exact sources, against a build with a source that is not exact",
+        "mode inline over an exact build",
         exact_inline,
-        inexact_none,
+        exact_none,
+    );
+    assert_no_more_than_a_handful_above(
+        "mode inline over an exact build, against a pin of the called tool",
+        exact_inline,
+        exact_pinned,
     );
 }

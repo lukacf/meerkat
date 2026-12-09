@@ -403,9 +403,12 @@ Unlike `read_only`, a deny list works by name, so denied tools are hidden from
 the member's tool catalog (the tool list sent to the model) on every build, a
 resume included. A call to a denied name is still refused with an ordinary
 `access_denied` tool error, and a spawn cannot widen the list. An unknown name,
-such as a typo, fails the member's build with `DeclaredToolUnknown`, unless the
-profile declares an MCP server that maps no `tool_names` or opts into a bundle
-the build withholds; then the name is checked only at call time.
+such as a typo, fails the member's build with `DeclaredToolUnknown`, unless one
+of three things holds: the profile declares an MCP server that maps no
+`tool_names`; the member's grant gate (`tools.grant_gated`, in the next
+section) names an MCP server the build does not configure, or sets
+`unconfigured_mcp_servers = true`; or the profile opts into a bundle the build
+withholds. Then every unknown name is checked only at call time.
 
 `shell = true` turns on the whole shell family, the script monitor
 `monitor_start` included. A profile that wants `shell` and its three job tools

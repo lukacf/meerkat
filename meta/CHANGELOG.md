@@ -85,6 +85,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the default, which makes the two calls the steward made before, the
   discard of the staged batch and then the promotion's settlement, and
   cannot tell an applied batch apart.
+- A deployment can tell the distiller and the memory steward what belongs in
+  agent memory and what belongs in another system it has.
+  `agent_memory.distiller.guidance` and `agent_memory.steward.guidance` each
+  take a text of at most 4096 bytes of UTF-8. The stage places it as the last
+  section of its prompt, between `<deployment_guidance>` marker lines: the
+  distiller with every extraction, the steward with the consolidate prompt
+  and each exit interview of a dream, in the launch mob and in every mob the
+  launch hosts. The section tells the model to follow the text where it and
+  the stage's own instructions differ on what to keep. The text is a host
+  declaration: the launch configuration sets it, and no agent, tool or
+  Console call does. A longer text is refused whole at init (`-32602`) and
+  never cut; an empty one, one that is no string and one that holds a
+  section marker are refused too, also for a stage that is switched off. A
+  stage without the key sends its prompt unchanged, byte for byte. A run
+  names the guidance it ran under by a `sha256:` version of the text, never
+  by the text: a completed dream keeps `guidance: { version, bytes }` in its
+  run detail (`meta/memory/panel/dream_runs` and the
+  `memory.dream.completed` event), and the log line of a completed distill
+  run or dream names the version. A distill run has no stored run detail.
+  The Python and TypeScript builders take the key in both blocks. What a
+  model then keeps or leaves out is the model's judgment. See
+  [Deployment guidance for the distiller and the steward](docs/concepts/memory.mdx#deployment-guidance-for-the-distiller-and-the-steward).
+- Rust API of `meerkat-meta`, memory engines: `StageGuidance` (one fallible
+  constructor), `StageGuidanceError`, `MAX_STAGE_GUIDANCE_BYTES`,
+  `DistillerOptions`, `StewardOptions` and `MemoryEnginesOptions`; the
+  option types and the error are non-exhaustive. One new entry per door:
+  `UnifiedRuntimeBuilder::memory_engines_options`,
+  `HostMobEngines::with_options`,
+  `memory_wiring::attach_memory_engines_with_options`,
+  `DistillerEngine::with_options` and `StewardEngine::with_options`, with
+  `guidance()` on both engines. `DistillerConfig`, `StewardConfig` and
+  `MemoryEnginesConfig` keep their members.
 - Python and TypeScript SDKs: token usage is typed on the two completion
   events. `usage` on `run_completed` is the session's total to date, not
   this run's share, and `usage` on `turn_completed` is one model call's
@@ -161,6 +193,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - See
     [`meta/identity/launch_preview`](docs/api/rpc.mdx#meta%2Fidentity%2Flaunch_preview).
 
+### Changed
+
+- Storage doctor: the finding for a registered backup
+  (`*.pre-<version>-<timestamp>`) or a quarantined file
+  (`*.corrupt-<digits>`) now gives the file's size and age, the two numbers
+  `meta_gateway storage-prune` prints for it, and names that verb with the
+  state directory to give it. For such a file in the directory of the
+  hosted mobs' stores (`mobs/`), which the verb does not list, the finding
+  says so. The findings' codes (`backup-artifact`, `quarantine-artifact`)
+  and severity are unchanged; only the message text is new.
+- **A profile's own prompt bundle must hold each placeholder below the
+  comment it opens with.** This concerns a host that loads a distiller or
+  hygienist calibration profile from a file (`DistillerProfile::load`,
+  `HygienistProfile::load`, and the calibration tools when their input
+  names a `profile_path`). A gateway uses the embedded bundles and is not
+  affected. An HTML comment that such a bundle opens with, after its title,
+  is no longer sent, like the comment of the embedded bundles. The loader
+  refuses a bundle that lacks a placeholder, and that check now looks at
+  the bundle as it is sent. A bundle that names a placeholder in its
+  opening comment and nowhere else used to pass, and the comment was sent
+  filled. It is now refused at the moment the profile is loaded, with the
+  existing profile error, which names the bundle and the placeholder:
+
+  ```text
+  distiller profile error: prompt bundle 'prompts/own.md' is missing placeholder `{{recent_tombstones}}`
+  ```
+
+  The hygienist's error is the same text after `hygienist profile error:`.
+  To keep such a bundle, write the placeholder into the bundle's text below
+  the comment, at the place where its content belongs in the prompt.
+- Python and TypeScript SDKs, `agent_memory` / `agentMemory`: a memory
+  stage (`distiller`, `steward`, `hygienist`) that is given its
+  output-token ceiling under both spellings, `maxOutputTokens` and
+  `max_output_tokens`, with different values is refused by the builder,
+  with an error that names the stage and the two keys. Such a call passed
+  until now in the Python builder, which took `max_output_tokens`, and for
+  the steward and the hygienist in the TypeScript builder, which took
+  `maxOutputTokens`, each without a word. The TypeScript builder refused
+  the distiller's ceiling under either spelling (see Fixed). The same value
+  under both spellings is forwarded.
+- TypeScript SDK, `agentMemory`: the steward and the hygienist forward the
+  ceiling under the snake spelling `max_output_tokens` too, as the Python
+  builder does. The TypeScript builder let that spelling pass its check for
+  unknown options and then left it out, so the value never reached the
+  gateway and nothing said so. A caller that wrote it now has it sent: the
+  steward runs under that ceiling, and a value the gateway refuses
+  (anything but a positive integer) fails `meta/init`. The hygienist is
+  parked, so its ceiling travels on its disabled form and nothing reads it.
+
 ### Fixed
 
 - A member that holds a work item under its own name is now woken when a
@@ -205,12 +286,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a resource selector (`agents`, `roles`, `match_labels` or `mobs`). The
   methods are the changes and reads of one long-term agent
   (`meta/identity/update`, `archive`, `unarchive`, `adopt`, `remove`, `get`,
-  `tools` and `plan`) and the methods that make a member under a name the
-  request gives it (`meta/ensure_member`, `meta/spawn_helper`,
-  `meta/attach_existing_session`, `meta/fork_member` and
-  `meta/fork_helper`). They were listed to an administrator, and to any
-  other caller only by a rule with no selector, though the gateway served
-  the call of a caller whose rule selects the agent. The stock Console
+  `tools` and `plan`); the methods that make a member have the next entry.
+  They were listed to an administrator, and to any other caller only by a
+  rule with no selector, though the gateway served the call of a caller
+  whose rule selects the agent. The stock Console
   sends a command only when its method is listed, so for such a person a
   change of an agent the rule selects ended in the browser with nothing
   sent; a client that called the method without reading the list was
@@ -228,7 +307,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   allow selects, where an allow names an agent no record holds, and where
   an allow reaches another mob only (the Console has one list for all its
   mobs). The gateway refuses such a call as before: every call is judged
-  on the agent it names, and no method is taken from a list. A Console
+  on the agent it names, and none of these methods is taken from a list.
+  A Console
   whose access rules are not enforced, or that has no access
   configuration, lists what it listed. `meta/identity/list`, `directory`,
   `operation` and `withdraw` name no agent and are still listed, and
@@ -240,6 +320,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   since it reads the directory first, and neither does the list of
   archived agents (and with it the unarchive), nor the read and the
   withdrawal of a change that waits for a decision.
+
+- Console: what the Console tells a caller of making members now follows
+  what the gateway answers a spawn. No decision of the gateway changes:
+  only two flags and a list do. A spawn names a member that does not exist
+  yet, so the gateway judges `agent.spawn` on the name alone: an allow
+  with no resource selector gives it, one whose `agents` lists the name or
+  `"*"`, and one whose `mobs` selects the Console's mob, unless a `deny`
+  reaches the name. An allow for a role or a label gives the spawn of no
+  new member, which has neither when the spawn is judged.
+  - `runtime_capabilities.can_spawn_members`, in `GET /console/experience`
+    and in `meta/capabilities`, now says in both places whether the caller
+    may make a member under a name of its own choosing, which a side chat
+    needs: the gateway's answer for a name no rule lists. The two used to
+    disagree, and neither followed the gateway. The experience said no to
+    a caller whose rule gives the spawn by `agents = ["*"]` or by `mobs`,
+    so the stock Console offered such a person no side chat though the
+    gateway would fork one, and it said yes under a `deny` that keeps the
+    caller from every name by `agents = ["*"]` or by `mobs`.
+    `meta/capabilities` said yes wherever an allow rule named the spawn
+    at all, whatever it selects and whatever a `deny` takes. A caller
+    whose rule gives the spawn only for an agent's own name, for a role or
+    for a label reads no in both: a side chat has a new name, so such a
+    rule forks none.
+  - `meta/capabilities` lists the methods that make a new member
+    (`meta/spawn_helper`, `meta/attach_existing_session`,
+    `meta/fork_member` and `meta/fork_helper`) to a caller the gateway
+    would make one for under some name: a name no rule lists, or a name an
+    allow rule lists for the caller. They were listed only by a rule with
+    no selector. So a caller whose rule gives the spawn by `agents` or by
+    `mobs` is now listed them. A caller a `deny` keeps from every name by
+    `agents = ["*"]` or by `mobs` is no longer listed them: every call of
+    them by that caller was refused, so no call that worked is lost.
+  - `meta/ensure_member` also answers a member that already holds the
+    name it is given, and makes nothing then: the gateway judges such a
+    request on that member's record, so a rule for the member's role or
+    for a label it carries passes it. It is therefore listed like the
+    changes of one agent in the entry above: to a caller an allow rule
+    gives the spawn, whatever the rule selects, unless a `deny` with no
+    selector takes it. It was listed only by a rule with no selector.
+  - Listed and refused, as before the list changed: `meta/ensure_member`
+    for a new name, to a caller whose rule gives the spawn for a role, a
+    label or another mob, or whom a `deny` with a selector keeps from
+    every name; and a fork or a helper under a name an allow rule lists,
+    where a member already holds that name. A Console whose access rules
+    are not enforced, or that has no access configuration, answers as
+    before.
 
 - **A scheduled fire addressed to a member by name is read against the
   member that holds the name now.** A launch reads such a fire against its
@@ -283,8 +409,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   from the moment the pass takes the session's slot, so it holds the wait
   for a pass permit and for the session's projection lock; the rule spaces
   a session's passes and promises neither a share of a processor nor a
-  time by which a pass ends. An event's own frame is shown at once, and a
-  timeline read is answered at once from the stored frames, as before.
+  time by which a pass ends. While a session's slot waits it holds nothing
+  of its runtime's registration, so a runtime that is shut down can be
+  opened again in the same process at once. An event's own frame is shown
+  at once, and a timeline read is answered at once from the stored frames,
+  as before.
   What a pass adds (history lines restored from the session, a notice's
   settlement, the assistant history snapshot) is shown by the next pass,
   after that wait.
@@ -356,6 +485,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- Ten texts held a run of ten to thirty spaces between two words, where a
+  line of the source had been joined, and are now written with single
+  spaces: two refusals of the `meta/identity/*` family (`change_denied` on a
+  launch that gives no enabled identity policy, "This launch gives no
+  identity creation policy, ...", and `decision_not_found` for a withdrawal
+  by a caller that is neither the person that asked for the held change nor
+  the host), the skip a memory dream records for a proposal it holds while
+  the operator scope is off, the refusal at `meta/init` of a
+  `runtime_options.live` that is neither a boolean nor an object, the
+  storage provider's error for a durability slot that is not declared
+  exactly once, the error for a continuity blob that reads neither as a
+  current document nor as a released 0.8.10 envelope, and four warning
+  lines of the log; a caller that shows or logs one of them showed the gap
+  as written, and no code, kind, member or other word of them changes.
+- TypeScript SDK, `agentMemory`: the builder takes the distiller's
+  output-token ceiling, as `maxOutputTokens` or `max_output_tokens`, and
+  forwards it to the gateway as
+  `runtime_options.agent_memory.distiller.max_output_tokens`. It refused
+  the ceiling as an unsupported option, though the gateway and the Python
+  builder take it.
 - Meta's gateways mark their runtime threads, so a wait for a durable
   registry write hands its worker back to the runtime (see the Core entry
   on a durable host that stopped making progress). See
@@ -470,6 +619,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `last_failure` that says what the record waits for. What is promised
   about when an instruction takes effect is unchanged. Core's changelog has
   the detail.
+
+- A gateway start names the agents whose stored record it cannot read.
+  When a mob's store holds an agent's record in a form the running build
+  does not know (a later build wrote it, and the deployment went back to
+  this one), or one whose content fails the record's own checks, Meerkat
+  reads the record as unreadable for that agent alone: the mob starts, its
+  other agents are restored, and the agent's name stays reserved with
+  nothing acting on it. The gateway took no notice of such an agent. One
+  that no roster lists (an agent created while the mob ran) was absent from
+  the identity bootstrap, from the ready report, from `meta/status` and
+  from the log, so it was found only by a call that named it. The
+  `meta/init` result and `meta/status` now carry `unreadable_identities`:
+  each such agent by name, with what its record says of why it does not
+  read. The gateway logs one warning at ready with their count and up to 8
+  names, and the `/healthz` JSON summary reads `degraded` and carries
+  `unreadable_identity_count` while there is one, naming none.
+  - Which records are named: a row that is still JSON and still states its
+    schema version as a number, 2 or later, and that this build cannot read
+    or that fails its checks (a later version, a value this build does not
+    know, a digest that does not match, the wrong mob or key), and a row
+    stored in the wrong storage class, whatever it holds. A row stored as it
+    should be that is no longer JSON, or that has lost its schema version,
+    is not recognised as an agent's record: it is not named, and the start
+    says nothing of it.
+  - A start that reads every record reports exactly what it reported
+    before: the fields are absent, and `/healthz` answers as it did.
+  - A readiness check that requires `ok` in the `/healthz` JSON summary
+    now fails while the mob holds such an agent, as it does for a broken
+    member. The plain-text answer stays `ok`.
+  - The `meta/init` result, the warning and `/healthz` speak of the
+    gateway's own mob. The two fields are in the JSON the gateway answers;
+    the Python and TypeScript SDKs' typed readers of the init result and of
+    the status do not carry them yet.
+  - Nothing else changes for the agent. Its record is kept as stored and
+    reads again under a build that knows its form, and reading the list
+    builds no member and wakes none. A candidate launch names the same
+    agents and writes nothing to do so.
+  - This holds for an agent's record. A journal row or a flow run record
+    that the running build cannot read still stops its whole mob, as
+    before: a hosted mob is kept quarantined with the cause, and when it
+    is the gateway's own mob the start fails with that cause.
+  - `unreadable_identities_error` replaces the list when the read of the
+    mob's identity entries is refused: whether the mob holds such an agent
+    is then not known.
+  - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
+
 - **Memory stage prompts are made in one pass, and a distill call sends its
   evidence once.** Two defects in how the distiller, the memory steward and
   the hygienist made a prompt from their prompt bundle are fixed.
@@ -506,26 +701,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - An open usage-audit verdict is settled when its record is rewritten or forgotten, in the transaction that changes the record and whoever changes it: the member's `memory` tool, a host call, the memory panel or the steward. Before, it stayed open, and the list of open verdicts (`meta/memory/panel/audit_verdicts`) kept naming records that no longer held the judged text. An update that is held for review settles nothing until it is released. A verdict queued on a revision that was already replaced or forgotten is stored settled. A settled verdict records what happened, who did it and when; the memory database keeps its schema version.
 - A second save of a run's verdict on a record (`StewardStore::save_dream_audit_verdicts` with a run id and a record it was given before) rewrites the verdict, its rationale and its time and leaves what settled it in place. Before, it opened a settled verdict again. The steward saves each run's verdicts once.
 - When the launch that speaks for its composition (the authoritative launch) opens a realm's memory database, open verdicts on records that were rewritten or forgotten earlier are settled from the record's status: at most 4,096 per open, the oldest first, with one log line that says how many. This is the one change a deployment sees without anybody acting, and it applies to a store an earlier release wrote. No verdict on a record that is still active is changed by it. Only a store that such a launch has told it serves it settles them: the stdio gateway tells the store it opens, and the library builder the store it opens and a bundled store it is given (a storage provider's, or one its host opened and handed to `agent_memory()`). Every other open counts them, says how many in one log line and writes nothing: a candidate launch's, a host's own open of the store, a store inside a host's own provider type, which the launch cannot tell, and the offline `storage migrate` verb. Their verdicts stay open until the authoritative launch that serves that store opens the realm.
-- **A profile's own prompt bundle must hold each placeholder below the
-  comment it opens with.** This concerns a host that loads a distiller or
-  hygienist calibration profile from a file (`DistillerProfile::load`,
-  `HygienistProfile::load`, and the calibration tools when their input
-  names a `profile_path`). A gateway uses the embedded bundles and is not
-  affected. An HTML comment that such a bundle opens with, after its title,
-  is no longer sent, like the comment of the embedded bundles. The loader
-  refuses a bundle that lacks a placeholder, and that check now looks at
-  the bundle as it is sent. A bundle that names a placeholder in its
-  opening comment and nowhere else used to pass, and the comment was sent
-  filled. It is now refused at the moment the profile is loaded, with the
-  existing profile error, which names the bundle and the placeholder:
-
-  ```text
-  distiller profile error: prompt bundle 'prompts/own.md' is missing placeholder `{{recent_tombstones}}`
-  ```
-
-  The hygienist's error is the same text after `hygienist profile error:`.
-  To keep such a bundle, write the placeholder into the bundle's text below
-  the comment, at the place where its content belongs in the prompt.
+- `meta_gateway identity-census` copies only the files it reads. Its
+  scratch copy held every top-level file of the state directory but the
+  registered backups, the quarantined files and the `-shm` indexes, so it
+  also copied the stores the census never opens: the Console log and the
+  metadata, schedule, WorkGraph, council, mob announcement and
+  extension-state stores, each with its log. On a directory with a large
+  Console log the scratch location needed that much room, and the run took
+  the time of the copy. Those stores are now left out, each with its `-wal`
+  and `-journal`; `runtime.sqlite`, the mob store, the continuity and
+  sessions databases and the directory's other files are copied as before,
+  and the report is unchanged. A Console log the census cannot read no
+  longer refuses it (`scratch_copy_failed`).
+  - A run that is killed leaves its scratch directory behind, as it always
+    did: `meta-identity-census-*` in the temporary directory, or
+    `.meta-identity-census-*` under `--scratch-dir`. The same holds for
+    `meta_gateway storage-migrate-native` (`.meta-storage-migrate-native-*`
+    in the state directory's parent, or under `--scratch-dir`). The verbs'
+    usage texts and the
+    [0.9.4 upgrade guide](docs/guides/upgrading-to-0-9-4.mdx) now say so.
+  - [Back up or move a gateway state directory](docs/guides/deployment.mdx#back-up-or-move-a-gateway-state-directory)
+    now says to look at the registered backups with
+    `meta_gateway storage-prune` before copying a state directory: a copy
+    of the whole directory copies them too.
 - A candidate launch (`mob_composition.authority = "candidate"`) no longer
   changes the gating state it shares with the authoritative launch.
   - It kept that state like any launch: it wrote it as soon as it started,

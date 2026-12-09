@@ -1107,15 +1107,18 @@ fn sweep_state_dir(
     // realm roots, each with the stores of the mobs hosted below it). What
     // lies beside a store or in a memory directory that is left out is
     // left out with it, and beside one that is shown a backup or a
-    // quarantined copy is shown by the time in its name.
-    sweep_artifacts(state_dir, |_| false, out);
+    // quarantined copy is shown by the time in its name. The prune verb's
+    // listing of this state directory holds the root and the memory roots,
+    // and not the child root.
+    sweep_artifacts(state_dir, Some(state_dir), |_| false, out);
     for memory_root in &memory_roots {
         for dir in memory_store_dirs_swept(memory_root, left_out) {
             if dir.as_path() == memory_root.as_path() {
-                sweep_artifacts(&dir, |_| false, out);
+                sweep_artifacts(&dir, Some(state_dir), |_| false, out);
             } else {
                 sweep_artifacts(
                     &dir,
+                    Some(state_dir),
                     |file| left_out.artifact_of_a_memory_dir(&dir, file),
                     out,
                 );
@@ -1126,6 +1129,7 @@ fn sweep_state_dir(
     if child_mob_root.is_dir() {
         sweep_artifacts(
             &child_mob_root,
+            None,
             |file| left_out.artifact_of_a_store(file),
             out,
         );
@@ -2400,7 +2404,17 @@ fn sweep_memory_root(
 /// directory of a hosted mob are swept with stores left out
 /// ([`MobStoresLeftOut::artifact_of_a_store`],
 /// [`MobStoresLeftOut::artifact_of_a_memory_dir`]).
-fn sweep_artifacts(dir: &Path, left_out: impl Fn(&Path) -> bool, out: &mut StorageDiagnosis) {
+///
+/// `pruned_from` is the state directory whose `meta_gateway storage-prune`
+/// listing holds the registered artifacts of `dir`, when one does: the
+/// finding of a backup or a quarantined file then names the verb with that
+/// directory ([`registered_artifact_message`]).
+fn sweep_artifacts(
+    dir: &Path,
+    pruned_from: Option<&Path>,
+    left_out: impl Fn(&Path) -> bool,
+    out: &mut StorageDiagnosis,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -2454,7 +2468,11 @@ fn sweep_artifacts(dir: &Path, left_out: impl Fn(&Path) -> bool, out: &mut Stora
                 StorageFinding::new(
                     FindingSeverity::Info,
                     FINDING_BACKUP_ARTIFACT,
-                    "migration backup artifact (`*.pre-<version>-<timestamp>`)",
+                    registered_artifact_message(
+                        "migration backup artifact (`*.pre-<version>-<timestamp>`)",
+                        &file,
+                        pruned_from,
+                    ),
                 )
                 .with_path(file.clone()),
             );
@@ -2463,11 +2481,41 @@ fn sweep_artifacts(dir: &Path, left_out: impl Fn(&Path) -> bool, out: &mut Stora
                 StorageFinding::new(
                     FindingSeverity::Info,
                     FINDING_QUARANTINE_ARTIFACT,
-                    "quarantined corrupt file (kept for inspection)",
+                    registered_artifact_message(
+                        "quarantined corrupt file (kept for inspection)",
+                        &file,
+                        pruned_from,
+                    ),
                 )
                 .with_path(file.clone()),
             );
         }
+    }
+}
+
+/// The message of a registered maintenance artifact's finding: `what` it
+/// is, then its size and its age, the two numbers `meta_gateway
+/// storage-prune` prints for it, and that verb with the state directory to
+/// give it. A registered artifact takes space until somebody removes it,
+/// and nothing removes one but that verb.
+///
+/// The verb lists a state directory's root and its memory roots
+/// ([`crate::storage_migrate::enumerate_state_dir_artifacts`]). Where its
+/// listing does not hold the artifact's directory (`pruned_from` is `None`:
+/// the directory of the hosted mobs' stores), the finding says so and
+/// sends nobody to the verb.
+fn registered_artifact_message(what: &str, file: &Path, pruned_from: Option<&Path>) -> String {
+    let (bytes, age_days) = crate::storage_migrate::artifact_size_and_age_days(file);
+    match pruned_from {
+        Some(state_dir) => format!(
+            "{what}: {bytes} bytes, {age_days} day(s) old; `meta_gateway storage-prune \
+             --state-dir {}` removes registered artifacts by age (a dry run unless `--apply`)",
+            state_dir.display()
+        ),
+        None => format!(
+            "{what}: {bytes} bytes, {age_days} day(s) old; `meta_gateway storage-prune` does not \
+             list this directory"
+        ),
     }
 }
 
@@ -5852,5 +5900,127 @@ mod tests {
                 assert!(!message.contains(name), "{message}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod registered_artifact_finding_tests {
+    use super::*;
+
+    const DAY: std::time::Duration = std::time::Duration::from_hours(24);
+
+    /// A file of `bytes` bytes at `path`, last modified `days` days ago.
+    fn artifact(path: &Path, bytes: usize, days: u32) {
+        std::fs::create_dir_all(path.parent().expect("a parent directory")).unwrap();
+        std::fs::write(path, vec![0_u8; bytes]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - DAY * days)
+            .unwrap();
+    }
+
+    /// The message of the one finding `code` at `path`.
+    fn message_at(diagnosis: &StorageDiagnosis, code: &str, path: &Path) -> String {
+        let found: Vec<&StorageFinding> = diagnosis
+            .findings
+            .iter()
+            .filter(|finding| finding.code == code && finding.path.as_deref() == Some(path))
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "{code} at {}: {:?}",
+            path.display(),
+            diagnosis.findings
+        );
+        found[0].message.clone()
+    }
+
+    /// A registered backup or quarantined file takes space until somebody
+    /// removes it, so its finding says how large and how old it is (the two
+    /// numbers `meta_gateway storage-prune` prints for it) and names that
+    /// verb with the state directory to give it: at the directory's root
+    /// and beside the realm files of a memory root alike.
+    #[tokio::test]
+    async fn a_registered_artifact_finding_names_its_size_its_age_and_the_prune_verb() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        let backup = state.join("runtime.sqlite.pre-0.9.4-1700000000.native-migration");
+        artifact(&backup, 4096, 45);
+        let quarantine = state.join("continuity.sqlite3.corrupt-1700000001");
+        artifact(&quarantine, 512, 3);
+        let memory_quarantine = state.join("agent-memory").join("alpha.sqlite3.corrupt-42");
+        artifact(&memory_quarantine, 7, 0);
+
+        let diagnosis = diagnose_state_dir(&DiagnoseScope::new(vec![state.to_path_buf()])).await;
+
+        let verb = format!(
+            "`meta_gateway storage-prune --state-dir {}` removes registered artifacts by age (a \
+             dry run unless `--apply`)",
+            state.display()
+        );
+        assert_eq!(
+            message_at(&diagnosis, FINDING_BACKUP_ARTIFACT, &backup),
+            format!(
+                "migration backup artifact (`*.pre-<version>-<timestamp>`): 4096 bytes, 45 \
+                 day(s) old; {verb}"
+            )
+        );
+        assert_eq!(
+            message_at(&diagnosis, FINDING_QUARANTINE_ARTIFACT, &quarantine),
+            format!(
+                "quarantined corrupt file (kept for inspection): 512 bytes, 3 day(s) old; {verb}"
+            )
+        );
+        assert_eq!(
+            message_at(&diagnosis, FINDING_QUARANTINE_ARTIFACT, &memory_quarantine),
+            format!(
+                "quarantined corrupt file (kept for inspection): 7 bytes, 0 day(s) old; {verb}"
+            )
+        );
+        // The numbers are the verb's own.
+        let listed = crate::storage_migrate::enumerate_state_dir_artifacts(state);
+        for (path, bytes, age_days) in [
+            (&backup, 4096, 45),
+            (&quarantine, 512, 3),
+            (&memory_quarantine, 7, 0),
+        ] {
+            let entry = listed
+                .iter()
+                .find(|entry| &entry.path == path)
+                .expect("the verb lists the artifact");
+            assert_eq!((entry.bytes, entry.age_days), (bytes, age_days));
+        }
+    }
+
+    /// The verb does not list the directory that holds the stores of the
+    /// mobs a launch hosts, so the finding of a registered artifact there
+    /// gives its size and age and says that the verb does not list it.
+    #[tokio::test]
+    async fn an_artifact_the_prune_verb_does_not_list_is_not_sent_to_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        let backup = crate::child_mob_storage::child_mob_root(state)
+            .join("mob-a.sqlite3.pre-0.9.4-1700000000");
+        artifact(&backup, 1024, 12);
+        assert_ne!(backup.parent(), Some(state), "a directory of its own");
+
+        let diagnosis = diagnose_state_dir(&DiagnoseScope::new(vec![state.to_path_buf()])).await;
+
+        assert_eq!(
+            message_at(&diagnosis, FINDING_BACKUP_ARTIFACT, &backup),
+            "migration backup artifact (`*.pre-<version>-<timestamp>`): 1024 bytes, 12 day(s) \
+             old; `meta_gateway storage-prune` does not list this directory"
+        );
+        assert!(
+            crate::storage_migrate::enumerate_state_dir_artifacts(state)
+                .iter()
+                .all(|entry| entry.path != backup),
+            "the verb's listing holds no file of that directory"
+        );
     }
 }

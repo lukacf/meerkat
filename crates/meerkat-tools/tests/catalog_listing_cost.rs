@@ -587,3 +587,169 @@ fn nothing_of_a_listing_is_kept_after_it() {
         before
     );
 }
+
+/// An exact source whose owner states its tools' execution contracts: one
+/// tool that runs detached only, one that owns its deadline.
+struct StatingSource {
+    catalog: Arc<[ToolCatalogEntry]>,
+}
+
+fn detached_only_contract() -> meerkat_core::ToolExecutionContract {
+    let detached = meerkat_core::DetachedToolExecutionPolicy::new(
+        meerkat_core::RunnerIdentity::new("test.stated", "v1").unwrap(),
+        meerkat_core::RestartClass::NonResumable,
+        meerkat_core::IdempotencyScope::ToolCall,
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+    meerkat_core::ToolExecutionContract::new(
+        std::collections::BTreeSet::from([meerkat_core::ToolExecutionMode::Detached]),
+        meerkat_core::ToolExecutionMode::Detached,
+        None,
+        Some(detached),
+    )
+    .unwrap()
+}
+
+fn tool_owned_deadline_contract() -> meerkat_core::ToolExecutionContract {
+    meerkat_core::ToolExecutionContract::default().with_tool_owned_deadline()
+}
+
+impl StatingSource {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            catalog: Arc::from([
+                ToolCatalogEntry::session_inline(
+                    Arc::new(ToolDef::new(
+                        "stated_detached",
+                        "a detached tool",
+                        object_schema(),
+                    )),
+                    true,
+                )
+                .with_execution_contract(detached_only_contract()),
+                ToolCatalogEntry::session_inline(
+                    Arc::new(ToolDef::new(
+                        "stated_deadline",
+                        "a tool that owns its deadline",
+                        object_schema(),
+                    )),
+                    true,
+                )
+                .with_execution_contract(tool_owned_deadline_contract()),
+            ]),
+        })
+    }
+}
+
+#[async_trait]
+impl AgentToolDispatcher for StatingSource {
+    fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+        self.catalog
+            .iter()
+            .map(|entry| Arc::clone(&entry.tool))
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn tool_catalog_capabilities(&self) -> ToolCatalogCapabilities {
+        ToolCatalogCapabilities {
+            exact_catalog: true,
+            may_require_catalog_control_plane: false,
+        }
+    }
+
+    fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
+        Arc::clone(&self.catalog)
+    }
+
+    async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+        Ok(ToolResult::new(call.id.to_string(), "{}".to_string(), false).into())
+    }
+}
+
+/// A tool under the builtin tool set keeps the execution contract its owner
+/// states, whether or not the builtin tool set's external side also holds a
+/// source that does not declare its catalog exact: it is listed with that
+/// contract at the root, and a call of the detached tool resolves detached
+/// and passes the root's plan check. The contract is the one the owner's
+/// own catalog entry of that name states, and nothing else of that entry.
+#[test]
+fn a_tool_under_the_builtins_keeps_its_owners_contract_beside_a_source_that_is_not_exact() {
+    let mut failures = Vec::new();
+    for beside_one_not_exact in [false, true] {
+        for surfaces_above in [0, 1] {
+            let stated = StatingSource::new();
+            let external: Arc<dyn AgentToolDispatcher> = if beside_one_not_exact {
+                Arc::new(DynamicToolComposite::new(vec![
+                    stated as Arc<dyn AgentToolDispatcher>,
+                    ChangingSource::new(false, &["x_one"]),
+                ]))
+            } else {
+                stated
+            };
+            let project = TempDir::new().expect("temp project root");
+            let mut root: Arc<dyn AgentToolDispatcher> = Arc::new(
+                CompositeDispatcher::new(
+                    Arc::new(MemoryTaskStore::new()),
+                    &BuiltinToolConfig::default(),
+                    Some(project.path().to_path_buf()),
+                    None,
+                    Some(external),
+                    None,
+                )
+                .expect("composite builds"),
+            );
+            for level in 0..surfaces_above {
+                root = Arc::new(DynamicToolComposite::new(vec![
+                    root,
+                    Arc::new(ExactSibling::new(&format!("surface{level}"), 1)),
+                ]));
+            }
+            let label = format!(
+                "beside a source that is not exact {beside_one_not_exact}, {surfaces_above} above"
+            );
+            let catalog = root.tool_catalog();
+            for (name, stated_contract) in [
+                ("stated_detached", detached_only_contract()),
+                ("stated_deadline", tool_owned_deadline_contract()),
+            ] {
+                match catalog.iter().find(|entry| entry.tool.name == name) {
+                    Some(entry) if entry.execution == stated_contract => {}
+                    Some(entry) => failures.push(format!(
+                        "{label}: {name} is listed with {:?}, its owner states {stated_contract:?}",
+                        entry.execution
+                    )),
+                    None => failures.push(format!("{label}: {name} is not listed")),
+                }
+            }
+            let args = serde_json::value::RawValue::from_string("{}".to_string()).unwrap();
+            let call = ToolCallView {
+                id: "stated-call",
+                name: "stated_detached",
+                args: &args,
+            };
+            let context = ToolDispatchContext::default();
+            let resolution = resolution();
+            match meerkat_core::resolve_tool_execution_plan_fenced(
+                &root,
+                call,
+                &context,
+                &resolution,
+            ) {
+                Ok(plan) => {
+                    if plan.mode() != meerkat_core::ToolExecutionMode::Detached {
+                        failures.push(format!("{label}: resolved {:?}", plan.mode()));
+                    }
+                    if let Err(error) =
+                        root.validate_resolved_execution_plan(call, &resolution, &plan)
+                    {
+                        failures.push(format!("{label}: the plan check refused: {error}"));
+                    }
+                }
+                Err(error) => failures.push(format!("{label}: resolution refused: {error}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

@@ -1227,6 +1227,14 @@ const DEFAULT_SESSION_LIMIT: usize = 16;
 /// Core's refusal of a session past [`DEFAULT_SESSION_LIMIT`].
 const DEFAULT_SESSION_LIMIT_REASON: &str = "Max sessions reached (16/16)";
 
+/// How the warning of a wake that is to be retried begins its reason when
+/// the step that was refused is a seat's first create.
+const MET_AT_FIRST_CREATE: &str = "failed to create the session of member";
+
+/// How that warning begins its reason when the step that was refused is the
+/// resume of the session a member already has.
+const MET_AT_SESSION_RESUME: &str = "the restore of durable session";
+
 /// The ticket of the turn a delivery sent with `track_turn` was accepted
 /// with.
 fn ticket_of(delivery: &Value) -> Option<String> {
@@ -1241,15 +1249,19 @@ fn ticket_of(delivery: &Value) -> Option<String> {
 /// holds every answer. One delivery is answered with the retryable wake
 /// refusal (`-32052`, `identity_wake_retryable`): nothing of it is accepted,
 /// the member stays seated, and `meta/status` names no broken member. The
-/// gateway's log names the limit (`limit_reason`) in a warning. Once the
-/// held turns have ended, the same delivery, sent again, is accepted, its
-/// turn completes, and the identity's completion cursor counts it.
+/// gateway's log names the limit (`limit_reason`) in a warning, and that
+/// warning says where the wake met it (`met_at`: the words Core's restore
+/// gives the step that was refused, which tell a first create from the
+/// resume of a session). Once the held turns have ended, the same delivery,
+/// sent again, is accepted, its turn completes, and the identity's
+/// completion cursor counts it.
 fn one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later(
     home: &mut ReadyReportHome,
     lazy: &mut ReadyReportBoot,
     model: &HeldModel,
     members: usize,
     limit_reason: &str,
+    met_at: &str,
 ) {
     let requests: Vec<(String, &str, Value)> = roster_identities(members)
         .into_iter()
@@ -1315,8 +1327,11 @@ fn one_wake_past_the_session_limit_is_refused_retryably_and_wakes_later(
     );
     let limit_lines = lazy.stderr_lines_with(limit_reason);
     assert!(
-        limit_lines.iter().any(|line| line.contains("WARN")),
-        "the gateway's log names the limit the wake met, in a warning: {limit_lines:?}\n{}",
+        limit_lines
+            .iter()
+            .any(|line| line.contains("WARN") && line.contains(met_at)),
+        "the gateway's log names the limit the wake met, in a warning that says where \
+         ({met_at:?}): {limit_lines:?}\n{}",
         kept_of_the_run(home, lazy, &requests, &deliveries, &looks)
     );
 
@@ -1408,6 +1423,7 @@ fn a_member_past_the_default_session_limit_is_refused_retryably_and_wakes_once_a
         &model,
         members,
         DEFAULT_SESSION_LIMIT_REASON,
+        MET_AT_FIRST_CREATE,
     );
     lazy.stop();
 }
@@ -1473,6 +1489,7 @@ fn a_member_with_a_session_woken_past_the_session_limit_is_refused_retryably_and
         &model,
         3,
         SESSION_LIMIT_REASON,
+        MET_AT_SESSION_RESUME,
     );
     lazy.stop();
 }

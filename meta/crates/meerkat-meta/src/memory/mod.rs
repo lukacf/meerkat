@@ -14,8 +14,10 @@ pub mod distiller;
 pub mod events;
 pub mod factory_handle;
 pub mod guards;
+pub mod guidance;
 pub mod hygienist;
 pub mod own_memory_only;
+pub mod promotion_read;
 pub(crate) mod prompt_render;
 pub mod records;
 pub mod review;
@@ -31,8 +33,9 @@ pub mod verdicts;
 
 pub use capabilities::{
     DreamAuditVerdict, DreamRunAudit, EvidenceRefResolver, GATED_PROMOTION_EXPIRY_MS,
-    MemoryPanelStore, PanelRecordsPage, PendingHarvest, PendingPromotion, PendingProposal,
-    PersistedDreamRun, ScopeOverview, StewardStore, TaintableStore,
+    GatedPromotionCommit, GatedPromotionEnd, MemoryPanelStore, PanelRecordsPage, PendingHarvest,
+    PendingPromotion, PendingProposal, PersistedDreamRun, ScopeOverview, StewardStore,
+    TaintableStore,
 };
 pub use coordinator::{
     MobScopeResolver, RecallCoordinator, ScopeBudget, TurnInjection, TurnInjectionSkip,
@@ -42,9 +45,9 @@ pub use coordinator::{
 pub use dispatch_taint::{DispatchTaintSlot, TaintObservingLlmClient};
 pub use distiller::{
     CompactionDiscardSource, CompactionFollowUp, DistillCause, DistillOutcome,
-    DistillerClientHandle, DistillerConfig, DistillerEngine, DistillerError, DistillerProfile,
-    DistillerTriggers, FactoryDistillerHandle, HnswDiscardSource, SessionStoreTranscriptSource,
-    TombstoneMeta, TombstoneSource, TranscriptSource,
+    DistillerClientHandle, DistillerConfig, DistillerEngine, DistillerError, DistillerOptions,
+    DistillerProfile, DistillerTriggers, FactoryDistillerHandle, HnswDiscardSource,
+    SessionStoreTranscriptSource, TombstoneMeta, TombstoneSource, TranscriptSource,
 };
 pub use events::{MemoryEventSink, MemoryTimelineEvent};
 pub use factory_handle::{
@@ -52,6 +55,7 @@ pub use factory_handle::{
     RecordProvenance, SelectedRecordFetch,
 };
 pub use guards::{BackgroundBudget, BackgroundBudgetConfig, BudgetDenied, BudgetPermit};
+pub use guidance::{MAX_STAGE_GUIDANCE_BYTES, StageGuidance, StageGuidanceError};
 pub use hygienist::{
     AppliedRevision, DistillationGate, FactoryHygienistHandle, HygieneCause, HygieneOutcome,
     HygienistClientHandle, HygienistConfig, HygienistEngine, HygienistError, HygienistProfile,
@@ -59,6 +63,10 @@ pub use hygienist::{
     SessionServiceRevisionSeam, SpanReference, SpanReferenceSource, StoreSpanReferenceSource,
     TranscriptRevisionSeam, ValidatedRevision, distiller_follow_up, parse_revision_reply,
     validate_revision,
+};
+pub use promotion_read::{
+    PendingMemoryPromotion, PendingMemoryPromotions, PendingPromotionGate, PendingPromotionSource,
+    PromotionSourceForm,
 };
 pub use records::{
     AGENT_MEMORY_TARGET_OWNER, CalibrationRef, EvidenceRef, InjectionLogEntry, InjectionSurface,
@@ -80,7 +88,7 @@ pub use staged::{
 pub use steward::{
     DreamOutcome, DreamRun, FactoryStewardHandle, MemoryConflictBridge, MemoryGatingBridge,
     MobPurposeSource, PromotionGateResolver, SessionStoreEvidenceResolver, StewardClientHandle,
-    StewardConfig, StewardEngine, StewardError, StewardProfile, StewardTriggers,
+    StewardConfig, StewardEngine, StewardError, StewardOptions, StewardProfile, StewardTriggers,
     StewardWriteScopes,
 };
 pub use taint::{

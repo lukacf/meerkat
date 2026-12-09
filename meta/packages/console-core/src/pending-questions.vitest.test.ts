@@ -13,7 +13,9 @@ import {
   questionSetDismissParams,
   questionSetEntries,
   questionSetRefusal,
+  questionSetRefusedAnswer,
   questionSetShownWhole,
+  sameQuestionAnswer,
   utf8ByteLength,
   type QuestionSet,
 } from "./pending-questions";
@@ -68,6 +70,13 @@ const rpcError = (code: number, data?: string | Record<string, unknown>, message
 const refusedError = (token: string) => rpcError(
   -32602, { kind: "decision_refused", decision_refusal: { kind: token } }, `decision ${PENDING_ID} refused the input: ${token}`,
 );
+/** The gateway's answer to a reply at fault in one field: invalid params
+ * with its sentence, the field tagged by `name`, and the rule it breaks. */
+const FIELD_SENTENCE = "the question `q1` has no choice `mars`";
+const fieldError = (field: unknown, reason: unknown, message = FIELD_SENTENCE) => rpcError(
+  -32602, { kind: "decision_field_invalid", field, reason }, message,
+);
+const FIELD_WORDS = "Part of this reply was not accepted, so nothing was sent. Correct it, then send again.";
 /** Whether a snapshot holds nothing of the wire set: no id, asking agent,
  * digest, title, prompt, label or question and choice id. */
 const nothingKept = (snapshot: unknown) => {
@@ -375,6 +384,96 @@ describe("questionSetRefusal", () => {
     expect(questionSetRefusal(new Error("network"))).toBeNull();
     expect(questionSetRefusal(rpcError(-32000))).toBeNull();
     expect(questionSetRefusal(rpcError(-32056))).toBeNull();
+  });
+
+  it("reads a reply at fault in one field with the field, the rule it breaks and the gateway's sentence", () => {
+    expect(questionSetRefusal(fieldError({ name: "answer", question_id: "q1" }, "unknown_choice"))).toEqual({
+      kind: "field_invalid", words: FIELD_WORDS, detail: FIELD_SENTENCE,
+      field: { name: "answer", questionId: "q1" }, reason: "unknown_choice",
+    });
+    // The other fields of the request, each by its name.
+    for (const name of ["answers", "decision", "presented_digest", "approver_id", "reason"]) {
+      expect(questionSetRefusal(fieldError({ name }, "required"))).toEqual({
+        kind: "field_invalid", words: FIELD_WORDS, detail: FIELD_SENTENCE, field: { name }, reason: "required",
+      });
+    }
+    // Every rule the gateway writes, by its name.
+    for (const reason of [
+      "required", "malformed", "not_accepted", "no_answers", "unknown_question", "repeated_question", "unanswered_given",
+      "unknown_choice", "free_text_not_allowed", "empty_free_text", "free_text_too_long",
+    ]) {
+      expect(questionSetRefusal(fieldError({ name: "answers" }, reason))?.reason).toBe(reason);
+    }
+  });
+
+  it("reads a field or a rule it does not know by name as the plain refusal, and never as another field or rule", () => {
+    const plain = { kind: "not_accepted", words: "The gateway did not accept this reply, so nothing was sent. Check it, then send again.", detail: FIELD_SENTENCE };
+    // A later gateway's rule, and a later gateway's field: what the gateway
+    // said is kept in its own sentence, and nothing is named.
+    expect(questionSetRefusal(fieldError({ name: "answer", question_id: "q1" }, "too_many_words"))).toEqual(plain);
+    expect(questionSetRefusal(fieldError({ name: "attachment" }, "unknown_choice"))).toEqual(plain);
+    expect(questionSetRefusal(fieldError({ name: "attachment" }, "too_many_words"))).toEqual(plain);
+    // An answer that names no question, or a field that is no object, is no field.
+    for (const field of [{ name: "answer" }, { name: "answer", question_id: 7 }, { name: "answer", question_id: "  " }, "answers", ["answers"], null, undefined, { name: 3 }]) {
+      expect(questionSetRefusal(fieldError(field, "required"))).toEqual(plain);
+    }
+    for (const reason of [7, null, undefined, { kind: "required" }, "Required"]) {
+      expect(questionSetRefusal(fieldError({ name: "answers" }, reason))).toEqual(plain);
+    }
+    // Under another code such a refusal says nothing this console reads: the outcome stays uncertain.
+    expect(questionSetRefusal(rpcError(-32000, { kind: "decision_field_invalid", field: { name: "answers" }, reason: "too_many_words" }))).toBeNull();
+    // So does one whose field and rule this console lists: a field is read
+    // under invalid params alone, as the SDKs read it.
+    expect(questionSetRefusal(rpcError(-32000, { kind: "decision_field_invalid", field: { name: "answer", question_id: "q1" }, reason: "unknown_choice" }, FIELD_SENTENCE))).toBeNull();
+    // A question id every object has is an id like any other.
+    expect(questionSetRefusal(fieldError({ name: "answer", question_id: "__proto__" }, "unknown_choice"))?.field).toEqual({ name: "answer", questionId: "__proto__" });
+  });
+});
+
+describe("questionSetRefusedAnswer", () => {
+  const refused = (field: unknown, reason: unknown) => questionSetRefusal(fieldError(field, reason))!;
+
+  it("names the question whose answer the gateway refused, in words by the rule the answer breaks", () => {
+    expect(questionSetRefusedAnswer(set(), refused({ name: "answer", question_id: "q1" }, "unknown_choice")))
+      .toEqual({ questionId: "q1", words: "This choice is not one of the question's choices. Pick one of them, then send again." });
+    expect(questionSetRefusedAnswer(set(), refused({ name: "answer", question_id: "q1" }, "free_text_not_allowed")))
+      .toEqual({ questionId: "q1", words: "This question takes no written reply. Pick one of its choices, then send again." });
+    expect(questionSetRefusedAnswer(set(), refused({ name: "answer", question_id: "q2" }, "empty_free_text")))
+      .toEqual({ questionId: "q2", words: "The written reply is empty. Write a reply or pick a choice, then send again." });
+    expect(questionSetRefusedAnswer(set(), refused({ name: "answer", question_id: "q2" }, "free_text_too_long")))
+      .toEqual({ questionId: "q2", words: `The written reply is too long: it may hold at most ${FREE_TEXT_MAX_BYTES} bytes. Shorten it, then send again.` });
+    expect(questionSetRefusedAnswer(set(), refused({ name: "answer", question_id: "q1" }, "repeated_question")))
+      .toEqual({ questionId: "q1", words: "This question was answered twice in one reply. Answer it once, then send again." });
+    expect(questionSetRefusedAnswer(set(), refused({ name: "answer", question_id: "q1" }, "unanswered_given")))
+      .toEqual({ questionId: "q1", words: "This question was sent as unanswered. Answer it or clear it, then send again." });
+    // A rule that is not one of an answer's own: the answer is named, in plain words.
+    for (const reason of ["malformed", "required", "not_accepted"]) {
+      expect(questionSetRefusedAnswer(set(), refused({ name: "answer", question_id: "q1" }, reason)))
+        .toEqual({ questionId: "q1", words: "This answer was not accepted. Change it, then send again." });
+    }
+  });
+
+  it("names no question for another field, a question the set does not show, or another refusal", () => {
+    // A rule this console does not know: the refusal is the plain one, and no question is marked.
+    expect(questionSetRefusedAnswer(set(), refused({ name: "answer", question_id: "q1" }, "too_many_words"))).toBeNull();
+    expect(questionSetRefusedAnswer(set(), refused({ name: "answers" }, "no_answers"))).toBeNull();
+    expect(questionSetRefusedAnswer(set(), refused({ name: "presented_digest" }, "malformed"))).toBeNull();
+    expect(questionSetRefusedAnswer(set(), refused({ name: "answer", question_id: "q9" }, "unknown_question"))).toBeNull();
+    expect(questionSetRefusedAnswer(set(), refused({ name: "answer", question_id: "__proto__" }, "unknown_choice"))).toBeNull();
+    expect(questionSetRefusedAnswer(set(), questionSetRefusal(refusedError("subject_changed"))!)).toBeNull();
+    expect(questionSetRefusedAnswer(set(), questionSetRefusal(rpcError(-32602, undefined, "answers: unknown choice"))!)).toBeNull();
+    expect(questionSetRefusedAnswer(set(), undefined)).toBeNull();
+  });
+
+  it("tells one answer from another: a choice by its id, a written reply by its words without the space at its ends", () => {
+    expect(sameQuestionAnswer({ kind: "choice", choiceId: "eu" }, { kind: "choice", choiceId: "eu" })).toBe(true);
+    expect(sameQuestionAnswer({ kind: "choice", choiceId: "eu" }, { kind: "choice", choiceId: "us" })).toBe(false);
+    expect(sameQuestionAnswer({ kind: "free_text", text: " Later " }, { kind: "free_text", text: "Later" })).toBe(true);
+    expect(sameQuestionAnswer({ kind: "free_text", text: "Later" }, { kind: "free_text", text: "Sooner" })).toBe(false);
+    expect(sameQuestionAnswer({ kind: "free_text", text: "eu" }, { kind: "choice", choiceId: "eu" })).toBe(false);
+    expect(sameQuestionAnswer({ kind: "choice", choiceId: "eu" }, undefined)).toBe(false);
+    expect(sameQuestionAnswer(undefined, { kind: "choice", choiceId: "eu" })).toBe(false);
+    expect(sameQuestionAnswer(undefined, undefined)).toBe(true);
   });
 });
 
@@ -889,6 +988,144 @@ describe("createQuestionSetResource", () => {
     expect(snapshot.sets.map((entry) => entry.pendingId)).toEqual([PENDING_ID]);
     expect(snapshot.decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind: "not_accepted", detail: "answers: unknown choice" } });
     expect(questionSetEntries(snapshot).map((entry) => entry.set.pendingId)).toEqual([PENDING_ID]);
+    resource.dispose();
+  });
+
+  it("shows a reply at fault in one field as refused at once, with the field, and sends the corrected reply to the same set", async () => {
+    const c = clock(); const sent: unknown[] = [];
+    let reads = 0; let release: (() => void) | undefined;
+    const resource = createQuestionSetResource({
+      scopeKey: "a", environment: c.environment,
+      // The read that follows the refused reply is held until the row lets
+      // it go; the gateway lists the set until it took a reply.
+      load: async () => {
+        reads++;
+        if (reads === 2) await new Promise<void>((resolve) => { release = resolve; });
+        return { question_sets: sent.length < 2 ? [wire()] : [] };
+      },
+      decide: async (params) => {
+        sent.push(params);
+        if (sent.length === 1) throw fieldError({ name: "answer", question_id: "q1" }, "unknown_choice");
+        return accepted("answered");
+      },
+    });
+    await tick();
+    const first = { q1: { kind: "choice", choiceId: "eu" }, q2: { kind: "choice", choiceId: "night" } } as const;
+    const refusedReply = resource.answer(PENDING_ID, first);
+    await tick();
+    // The gateway said the set is open: the card does not wait for a read
+    // to say so, and the set is listed and answerable.
+    expect(reads).toBe(2);
+    const refused = resource.getSnapshot();
+    expect(refused.decisions[PENDING_ID]).toEqual({
+      phase: "refused", action: "answer", answers: first, error: FIELD_WORDS,
+      refusal: { kind: "field_invalid", words: FIELD_WORDS, detail: FIELD_SENTENCE, field: { name: "answer", questionId: "q1" }, reason: "unknown_choice" },
+    });
+    expect(refused.sets.map((entry) => entry.pendingId)).toEqual([PENDING_ID]);
+    expect(refused.readOnly).toBe(false);
+    release?.(); await refusedReply;
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind: "field_invalid" } });
+    expect(resource.getSnapshot().notices).toEqual([]);
+    // The corrected reply: the same set, on the same digest.
+    await resource.answer(PENDING_ID, { ...first, q1: { kind: "choice", choiceId: "us" } });
+    expect(sent).toEqual([
+      { pending_id: PENDING_ID, decision: "approve", presented_digest: DIGEST, answers: [
+        { question_id: "q1", answer: { kind: "choice", choice_id: "eu" } }, { question_id: "q2", answer: { kind: "choice", choice_id: "night" } },
+      ] },
+      { pending_id: PENDING_ID, decision: "approve", presented_digest: DIGEST, answers: [
+        { question_id: "q1", answer: { kind: "choice", choice_id: "us" } }, { question_id: "q2", answer: { kind: "choice", choice_id: "night" } },
+      ] },
+    ]);
+    expect(resource.getSnapshot().closed.map((entry) => [entry.set.pendingId, entry.outcome])).toEqual([[PENDING_ID, "answered"]]);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "answered" });
+    resource.dispose();
+  });
+
+  it("sends a corrected reply the person sends while the read after the refusal is still on its way", async () => {
+    const c = clock(); const sent: unknown[] = [];
+    let reads = 0; let release: (() => void) | undefined;
+    const resource = createQuestionSetResource({
+      scopeKey: "a", environment: c.environment,
+      // The read that follows the refused reply is held until the row lets
+      // it go; the gateway lists the set until it took a reply.
+      load: async () => {
+        reads++;
+        if (reads === 2) await new Promise<void>((resolve) => { release = resolve; });
+        return { question_sets: sent.length < 2 ? [wire()] : [] };
+      },
+      decide: async (params) => {
+        sent.push(params);
+        if (sent.length === 1) throw fieldError({ name: "answer", question_id: "q1" }, "unknown_choice");
+        return accepted("answered");
+      },
+    });
+    await tick();
+    const first = { q1: { kind: "choice", choiceId: "eu" }, q2: { kind: "choice", choiceId: "night" } } as const;
+    const refusedReply = resource.answer(PENDING_ID, first);
+    await tick();
+    // The card shows the refusal and offers Send while the read is held.
+    expect(reads).toBe(2);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind: "field_invalid" } });
+    // The person corrects the answer and sends at once: the reply goes out,
+    // as a reply of its own, and is not taken for the one already refused.
+    const correctedReply = resource.answer(PENDING_ID, { ...first, q1: { kind: "choice", choiceId: "us" } });
+    await tick();
+    expect(sent).toEqual([
+      { pending_id: PENDING_ID, decision: "approve", presented_digest: DIGEST, answers: [
+        { question_id: "q1", answer: { kind: "choice", choice_id: "eu" } }, { question_id: "q2", answer: { kind: "choice", choice_id: "night" } },
+      ] },
+      { pending_id: PENDING_ID, decision: "approve", presented_digest: DIGEST, answers: [
+        { question_id: "q1", answer: { kind: "choice", choice_id: "us" } }, { question_id: "q2", answer: { kind: "choice", choice_id: "night" } },
+      ] },
+    ]);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "answered" });
+    // The held read ends: both replies are settled, the set is closed as
+    // answered, and nothing of the refused reply is left on the card.
+    release?.(); await refusedReply; await correctedReply;
+    expect(sent).toHaveLength(2);
+    expect(resource.getSnapshot().sets).toEqual([]);
+    expect(resource.getSnapshot().closed.map((entry) => [entry.set.pendingId, entry.outcome])).toEqual([[PENDING_ID, "answered"]]);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "answered" });
+    expect(resource.getSnapshot().notices).toEqual([]);
+    // A third Send finds no open set: nothing more goes out.
+    await resource.answer(PENDING_ID, first);
+    expect(sent).toHaveLength(2);
+    resource.dispose();
+  });
+
+  it("shows a reply a later gateway refused by a rule this console does not know as not accepted, as it did before fields were named", async () => {
+    const c = clock(); const sent: unknown[] = [];
+    const resource = createQuestionSetResource({
+      scopeKey: "a", environment: c.environment,
+      load: async () => ({ question_sets: sent.length < 2 ? [wire()] : [] }),
+      decide: async (params) => {
+        sent.push(params);
+        if (sent.length === 1) throw fieldError({ name: "answer", question_id: "q1" }, "too_many_words", "the answer to `q1` holds too many words");
+        return accepted("answered");
+      },
+    });
+    await tick();
+    const first = { q1: { kind: "choice", choiceId: "eu" } } as const;
+    await resource.answer(PENDING_ID, first);
+    // No field and no rule is read: the reply was not accepted, in the
+    // gateway's own sentence, and the set the gateway still lists stays.
+    const refused = resource.getSnapshot();
+    expect(refused.decisions[PENDING_ID]).toEqual({
+      phase: "refused", action: "answer", answers: first,
+      error: "The gateway did not accept this reply, so nothing was sent. Check it, then send again.",
+      refusal: {
+        kind: "not_accepted", words: "The gateway did not accept this reply, so nothing was sent. Check it, then send again.",
+        detail: "the answer to `q1` holds too many words",
+      },
+    });
+    expect(questionSetRefusedAnswer(refused.sets[0]!, refused.decisions[PENDING_ID]?.refusal)).toBeNull();
+    expect(refused.sets.map((entry) => entry.pendingId)).toEqual([PENDING_ID]);
+    expect(refused.readOnly).toBe(false);
+    expect(refused.notices).toEqual([]);
+    // The same set takes the next reply.
+    await resource.answer(PENDING_ID, { q1: { kind: "choice", choiceId: "us" } });
+    expect(sent).toHaveLength(2);
+    expect(resource.getSnapshot().closed.map((entry) => [entry.set.pendingId, entry.outcome])).toEqual([[PENDING_ID, "answered"]]);
     resource.dispose();
   });
 

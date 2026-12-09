@@ -42,12 +42,22 @@ use super::UnifiedRuntime;
 /// drain. Only the JSON summary reads the broken members and the count of
 /// the agents whose record cannot be read; a count that could not be read
 /// (`None`) changes nothing in the summary.
+///
+/// `missing_trust_count` is the number of entries the gateway's start
+/// reported of the trust it is missing (`None` before a start has reported,
+/// and on a runtime no gateway start reports for). The summary carries it as
+/// a count that names nothing, when it is above zero, and its `status` is
+/// not changed for it: missing trust is a report, and what the start found
+/// stays what it found until the next start. A read of the recorded links
+/// that the store refused is no entry and is not counted: the start's own
+/// report says that it does not know.
 async fn healthz_response(
     headers: HeaderMap,
     job_health_projection: Arc<std::sync::RwLock<Option<serde_json::Value>>>,
     broken_members: impl std::future::Future<Output = Vec<(meerkat_mob::AgentIdentity, String)>>,
     unreadable_identities: impl std::future::Future<Output = Option<usize>>,
     lifecycle_projection: Option<crate::identity_first::LifecycleProjectionStatus>,
+    missing_trust_count: Option<usize>,
 ) -> axum::response::Response {
     if !wants_health_summary(&headers) {
         return "ok".into_response();
@@ -103,6 +113,13 @@ async fn healthz_response(
         }
         public_projection["lifecycle_projection"] =
             serde_json::to_value(&lifecycle_projection).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(count) = missing_trust_count.filter(|count| *count > 0) {
+        // A count and no name: a probe's reader is no audience of a path,
+        // a paired host's key or a link's members. The status is left as
+        // it is: the report says what the start found, not that the
+        // gateway is out of service.
+        public_projection["missing_trust_count"] = serde_json::json!(count);
     }
     Json(public_projection).into_response()
 }
@@ -503,6 +520,20 @@ impl UnifiedRuntime {
         // the table holds register now, each later one when it is made.
         self.other_mobs()
             .console_projection_built(aggregator.clone(), payload_policy);
+        // The host's retention of the console log: declared on the
+        // projection that owns the log, and run from here on. A candidate
+        // launch counts and removes nothing.
+        if let Some(retention) = self.console_log_retention {
+            match aggregator.declare_log_retention(retention, self.console_log_retention_mode()) {
+                Ok(()) => aggregator.spawn_log_retention_runs(),
+                Err(error) => tracing::error!(
+                    %error,
+                    retention_ms = retention.retention_ms(),
+                    "the console log retention this runtime declares is not applied: nothing \
+                     is removed from the console log"
+                ),
+            }
+        }
         aggregator
     }
 
@@ -757,6 +788,9 @@ impl UnifiedRuntime {
         // Late-bound: a gateway installs its identity runtime after the
         // router is built.
         let health_identity_runtime = Arc::clone(self.default_mob().identity_plane.slot());
+        // Late-bound too: the gateway's start reports the trust it is
+        // missing after the router is built.
+        let health_missing_trust = Arc::clone(&self.start_missing_trust);
         let health: Router = Router::new().route(
             "/healthz",
             get(move |headers: HeaderMap| {
@@ -767,6 +801,9 @@ impl UnifiedRuntime {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_ref()
                     .map(|identities| identities.lifecycle_projection_status());
+                let missing_trust_count = health_missing_trust
+                    .get()
+                    .map(|report| report.entries.len());
                 async move {
                     let census_runtime = health_runtime.clone();
                     let broken_members = async move {
@@ -788,6 +825,7 @@ impl UnifiedRuntime {
                         broken_members,
                         unreadable_identities,
                         lifecycle_projection,
+                        missing_trust_count,
                     )
                     .await
                 }
@@ -1663,6 +1701,7 @@ model = "gpt-5.5"
             std::future::ready(Vec::new()),
             std::future::ready(Some(0)),
             None,
+            None,
         )
         .await;
         assert_eq!(text.status(), axum::http::StatusCode::OK);
@@ -1680,6 +1719,7 @@ model = "gpt-5.5"
             projection,
             std::future::ready(Vec::new()),
             std::future::ready(Some(0)),
+            None,
             None,
         )
         .await;
@@ -1717,6 +1757,7 @@ model = "gpt-5.5"
                     projection,
                     std::future::ready(Vec::new()),
                     std::future::ready(count),
+                    None,
                     None,
                 )
                 .await;
@@ -1757,12 +1798,76 @@ model = "gpt-5.5"
                 Some(2)
             },
             None,
+            None,
         )
         .await;
         assert_eq!(text.status(), axum::http::StatusCode::OK);
         assert!(
             !read.load(std::sync::atomic::Ordering::SeqCst),
             "the plain-text answer reads no count"
+        );
+    }
+
+    /// The JSON summary counts the entries the gateway's start reported of
+    /// the trust it is missing and names none of them, and its status is
+    /// not changed for it: missing trust is a report. No report and a
+    /// report with no entry add nothing, and the plain-text liveness answer
+    /// stays `ok`.
+    #[tokio::test]
+    async fn healthz_counts_the_missing_trust_a_start_reported_and_keeps_its_status() {
+        let summary = |count: Option<usize>| async move {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ACCEPT, "application/json".parse().expect("accept"));
+            let json = healthz_response(
+                headers,
+                Arc::new(std::sync::RwLock::new(None)),
+                std::future::ready(Vec::new()),
+                std::future::ready(Some(0)),
+                None,
+                count,
+            )
+            .await;
+            let body = axum::body::to_bytes(json.into_body(), usize::MAX)
+                .await
+                .expect("json body");
+            serde_json::from_slice::<serde_json::Value>(&body).expect("json")
+        };
+
+        let body = summary(Some(3)).await;
+        assert_eq!(body["missing_trust_count"], 3, "{body}");
+        assert_eq!(
+            body["status"], "ok",
+            "the status is not changed for it: {body}"
+        );
+        assert!(
+            body.get("missing_trust").is_none(),
+            "the summary names nothing: {body}"
+        );
+
+        for count in [Some(0), None] {
+            let body = summary(count).await;
+            assert!(
+                body.get("missing_trust_count").is_none(),
+                "{count:?}: {body}"
+            );
+            assert_eq!(body["status"], "ok", "{count:?}: {body}");
+        }
+
+        let text = healthz_response(
+            HeaderMap::new(),
+            Arc::new(std::sync::RwLock::new(None)),
+            std::future::ready(Vec::new()),
+            std::future::ready(Some(0)),
+            None,
+            Some(3),
+        )
+        .await;
+        assert_eq!(text.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(text.into_body(), usize::MAX)
+                .await
+                .expect("text body"),
+            "ok"
         );
     }
 
@@ -1785,6 +1890,7 @@ model = "gpt-5.5"
             projection,
             std::future::ready(broken),
             std::future::ready(Some(0)),
+            None,
             None,
         )
         .await;
@@ -1822,6 +1928,7 @@ model = "gpt-5.5"
             },
             std::future::ready(Some(0)),
             None,
+            None,
         )
         .await;
         assert_eq!(text.status(), axum::http::StatusCode::OK);
@@ -1837,6 +1944,7 @@ model = "gpt-5.5"
             projection,
             std::future::ready(broken),
             std::future::ready(Some(0)),
+            None,
             None,
         )
         .await;
@@ -1875,6 +1983,7 @@ model = "gpt-5.5"
                     std::future::ready(Vec::new()),
                     std::future::ready(Some(0)),
                     status,
+                    None,
                 )
                 .await;
                 let body = axum::body::to_bytes(json.into_body(), usize::MAX)

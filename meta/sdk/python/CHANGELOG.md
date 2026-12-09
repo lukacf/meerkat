@@ -100,6 +100,42 @@ All notable changes to the Python SDK are documented here.
   start, and it names the listed agents only: a stored agent the roster no
   longer lists is not in it. The call takes no roster. A candidate launch
   answers it too; it wakes no agent and writes nothing.
+- `MobHandle.hosts()`, `MobHandle.bind_host(descriptor)` and
+  `MobHandle.revoke_host(host_id)` list, bind and revoke the member hosts
+  (`rkat mob host`) of a running mob (`meta/mob_hosts/list`,
+  `meta/mob_hosts/bind` and `meta/mob_hosts/revoke`), on the handle of the
+  launch's mob and on the handle of a named mob. The mob is not recreated
+  and its agents keep their sessions. They need a gateway that serves the
+  three methods.
+  - `hosts()` returns a `MobHostStatus` for each host a bind was started
+    for: `host_id`, `bind_phase` (`"bound"` or `"requested"`, also
+    `MOB_HOST_BIND_PHASE_BOUND` and `MOB_HOST_BIND_PHASE_REQUESTED`),
+    `bound`, `materialized_member_count`, and for a bound host `endpoint`,
+    `authority_epoch`, `capabilities` (a `MobHostCapabilities`) and what
+    the mob observed of it (`control_reachability`, `last_seen_ms`,
+    `freshness_reason`).
+  - `bind_host` takes the object of the binding descriptor file the member
+    host wrote and returns a `MobBindHostResult` (`host_id`, `capabilities`,
+    `authority_epoch`); `host_id` is the `placement` of an agent to be
+    placed on the host. `revoke_host` returns a `MobRevokeHostResult`
+    (`host_id`, `released_members`).
+  - The descriptor holds the host's one-time bootstrap token. It is sent
+    once, in the bind request, and nothing of it is kept or quoted: no
+    attribute, no cache, no log record, no exception.
+  - What the mob answers is raised as the `RpcError` the gateway answered,
+    with the mob's code, data and message: `-32026` with the host named
+    when the request made no connection to the host's address, `-32602`
+    when the host rejected the bind, `-32028` when the host has since ended
+    the binding the mob's entry names. The mob keeps running after each. A
+    candidate launch's refusal of a bind or a revoke is raised as
+    `AnnouncementRefusedError` (`candidate_launch`).
+  - `MobHostOutcomeUncertainError` (an `RpcError`, `-32602` with data
+    `kind` `MOB_HOST_OUTCOME_UNCERTAIN_KIND`) is raised when the host's
+    address took a bind or a revoke and no usable answer came: the outcome
+    is not known, and the mob's actor has stopped until the gateway is
+    started again. It has `command`, `host_id` and `actor_stopped`.
+  - The transport waits at least 90 seconds for the answer of a bind and
+    150 for that of a revoke.
 - `DecisionFieldInvalidError`: `gating_answer()`, `gating_dismiss()` and
   `gating_acknowledge()` raise it when the gateway refuses a request for an
   open question set or alert that is at fault in one field (`-32602` with

@@ -2344,10 +2344,12 @@ jobs:
     # then 37m44s and 40m28s on main pushes 42497143053 and 42463179911.
     # On the 0.9.14 release branch push the connect-console-composition row
     # built cold for 69m03s and was cancelled at the 70 minutes a push had
-    # then; it passed only in a rerun.
-    # A push or dispatch gets 110 minutes; a pull request runs only the suites
+    # then; it passed only in a rerun. On main push 48319089466 its build
+    # took 109m29s, its tests passed, and the 110 minutes a push had then
+    # ended the job in the same second.
+    # A push or dispatch gets 150 minutes; a pull request runs only the suites
     # outside the chain and keeps 30.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 110 }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 150 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.integration_matrix) }}
@@ -2609,10 +2611,12 @@ jobs:
     # for about 22 min before its tests run; Connect's rows build longer:
     # tests connect 1/2 took 54m17s on main push 42497143053, and both
     # Connect rows were cancelled at the old 60 minutes on release-branch
-    # push 42321043843. The nested-Cargo canaries'
+    # push 42321043843. On main pushes 48281723968 and 48319089466 the two
+    # Connect rows took 107 to 115 minutes of the 120 a row had then, so a
+    # row gets 180. The nested-Cargo canaries'
     # binary has rows of its own, one count partition per canary, so the
     # canaries run side by side on separate runners instead of one at a time.
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.closure_test_matrix) }}
@@ -2736,7 +2740,7 @@ jobs:
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
     if: ${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_rest_count != '0' }}
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.closure_test_rest_matrix) }}

@@ -12336,6 +12336,8 @@ impl MobBuilder {
             host_build_preparation_bound: member_residency.wake_timeout,
             host_read_handle: &host_read_handle,
             unreadable_view_is_retryable: false,
+            // A start records a member past the session limit Broken.
+            session_limit_is_retryable: false,
             operator_instruction_bodies: &operator_instruction_bodies,
             operator_instruction_journal: Some(epoch_events),
             operator_instruction_member_rows: None,
@@ -14117,6 +14119,17 @@ pub(super) struct ResumeMemberRestoreContext<'a> {
     /// then ends retryable. A start's restore pass fails only that member
     /// with the read failure as its diagnostic (the boot rule).
     pub(super) unreadable_view_is_retryable: bool,
+    /// Whether a session the service refuses for its limit on sessions with
+    /// live work ([`session_limit_refused`]) ends the restore retryable: a
+    /// wake that answers a caller, for a member the mob owes no boot work
+    /// (the wake's own decision, made from its cause when its restore is
+    /// dispatched). Its member stays Dormant, not Broken, and the caller
+    /// asks again once such work has ended. Every other restore records
+    /// such a member Broken: a start's restore pass, and a wake the mob
+    /// opens or owes itself, which the mob would otherwise repeat for as
+    /// long as the limit held. Every member a start builds keeps its place
+    /// until its first run, so there the limit need not clear at all.
+    pub(super) session_limit_is_retryable: bool,
     /// The bodies of the mob's Active operator-instruction records: a member
     /// whose restore mints its session carries its snapshot in it. A wake
     /// hands the shared records' bodies and where the woken member's own
@@ -14422,8 +14435,11 @@ pub(super) enum RetryableRestoreCause {
     BuildPreparation,
     /// A seat's first create met a session store, runtime authority, hosting
     /// claim or provider credential that is unavailable for now
-    /// ([`seat_create_failure_is_retryable`]): the member stays Dormant
-    /// with its session unborn, and a later delivery wakes it again.
+    /// ([`seat_create_failure_is_retryable`]), or, at a wake that answers a
+    /// caller for a member that owes no boot work, a session service with
+    /// every place under its limit taken ([`session_limit_refused`]): the
+    /// member stays Dormant with its session unborn, and a later delivery
+    /// wakes it again.
     SeatCreateUnavailable,
     /// The restore met work still in flight on the member's session, or a
     /// store that could not serve it now ([`restore_error_is_retryable`];
@@ -14436,9 +14452,13 @@ pub(super) enum RetryableRestoreCause {
     /// actor that a release, a retirement or a stop of the member removed,
     /// still ending at the bound of the restore's wait for it, see
     /// [`previous_session_actor_still_ending`]; the session's identity still
-    /// held in the process with no live session of it):
-    /// the member stays Dormant with its boot obligation owed, and its retry
-    /// joins the work still in flight.
+    /// held in the process with no live session of it; at a wake that
+    /// answers a caller for a member that owes no boot work, a session the
+    /// service refused for its limit on sessions with live work,
+    /// [`session_limit_refused`]):
+    /// the member stays Dormant. A member that owes boot work keeps that
+    /// obligation, and its retry joins the work still in flight; a member
+    /// refused for the limit owes none, and its next caller wakes it.
     RestoreUnavailable,
     /// The durable authority of the member's session moved while the member
     /// was resumed: a store-only write of the session (an operator
@@ -14662,6 +14682,23 @@ pub(super) fn session_error_is_retryable(error: &meerkat_core::service::SessionE
         | SessionError::Unsupported(_)
         | SessionError::ExternalWriteFenceConflict { .. }
         | SessionError::ForkInstructionRefused(_) => false,
+    }
+}
+
+/// Whether `error` is the session service's refusal for its limit on
+/// sessions with live work
+/// ([`meerkat_core::service::SessionError::is_session_limit_reached`]), read
+/// from the refusal's typed data and never from its message. The limit
+/// clears when such work ends. [`session_error_is_retryable`] does not name
+/// it: a start's restore pass, and every wake the mob opens or owes itself,
+/// records a member past the limit Broken, and only a wake that answers a
+/// caller for a member that owes no boot work ends retryable for it (the
+/// restore context's `session_limit_is_retryable`).
+pub(super) fn session_limit_refused(error: &MobError) -> bool {
+    match error {
+        MobError::SharedLifecycleFailure(inner) => session_limit_refused(inner),
+        MobError::SessionError(error) => error.is_session_limit_reached(),
+        _ => false,
     }
 }
 
@@ -16615,7 +16652,13 @@ async fn provision_durable_member_restore_body(
                     ),
                     cause: RetryableRestoreCause::RestoreUnavailable,
                 }
-            } else if let Some(cause) = retryable_durable_provision_failure(&error) {
+            } else if let Some(cause) = retryable_durable_provision_failure(&error).or_else(|| {
+                // The session limit is such a cause only for a wake that
+                // answers a caller, of a member that owes no boot work:
+                // every other restore records a member past it Broken.
+                (ctx.session_limit_is_retryable && session_limit_refused(&error))
+                    .then_some(RetryableRestoreCause::RestoreUnavailable)
+            }) {
                 // Nothing was provisioned (the provision's own transaction
                 // rolled its preparation back), and the cause clears on its
                 // own: the member is not broken for it. Its restore takes a
@@ -16788,12 +16831,16 @@ async fn provision_fresh_member_restore_body(
         // refused it: a start or a wake goes on with every other member. A
         // cause that clears on its own leaves the member Dormant with its
         // session unborn, for a later delivery to wake; any other breaks it.
+        // The session limit is such a cause only for a wake that answers a
+        // caller, of a member that owes no boot work.
         Err(error) if session == FreshRestoreSession::UnbornSeat => {
             let reason = format!(
                 "failed to create the session of member '{}': {error}",
                 entry.agent_identity
             );
-            if seat_create_failure_is_retryable(&error) {
+            if seat_create_failure_is_retryable(&error)
+                || (ctx.session_limit_is_retryable && session_limit_refused(&error))
+            {
                 MemberRestoreProvisionOutcome::Retryable {
                     reason,
                     cause: RetryableRestoreCause::SeatCreateUnavailable,

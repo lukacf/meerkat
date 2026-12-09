@@ -113,21 +113,42 @@ Agent-facing discovery tools use typed key fields:
 | `skill_invoke_function` | `source_uuid`, `skill_name`, function name, arguments | Invoke a skill-defined structured function. |
 
 These five tools are default-disabled in `SkillToolSet`. A custom
-`BuiltinToolConfig` must explicitly enable them. Current factory-built CLI,
-REST, and JSON-RPC sessions do not do so, and a later `ToolScope` allow-list
-cannot make an uncomposed tool callable.
+`BuiltinToolConfig` must explicitly enable them. Factory-built CLI, REST,
+JSON-RPC and MCP server sessions enable two of them, `skill_list_resources`
+and `skill_read_resource`, when the session is built with the builtin tools
+on and its realm's configuration declares a skill resource
+(`[skills.resources]`); they enable none of the other three. A later
+`ToolScope` allow-list cannot make an uncomposed tool callable.
 
 What the two resource tools serve depends on the source. The embedded source
 serves the artifacts registered with a skill. A filesystem source serves
-what was declared on it when it was built, and nothing without a
-declaration: a named skill's own `references/*.md`
-(`FilesystemSkillSource::with_skill_resources`), and shared documents of
-its plugin for the skills a declaration names, each listed under their keys
-as `shared/<path inside the plugin root>`
-(`FilesystemSkillSource::declare_shared_document`, or
-`with_shared_document` in a builder chain). A skill no declaration names
-answers as before. See
+what is declared for it, and nothing without a declaration: a named skill's
+own `references/*.md` (`skills.resources.skills` in configuration,
+`FilesystemSkillSource::with_skill_resources` in Rust), and shared documents
+of its plugin for the skills a declaration names, each listed under their
+keys as `shared/<path inside the plugin root>`
+(`skills.resources.shared_documents` in configuration,
+`FilesystemSkillSource::declare_shared_document` or `with_shared_document`
+in Rust). A skill no declaration names answers as before. See
 [Filesystem skill resources](/guides/skills#filesystem-skill-resources).
+
+`[skills.resources]` in a realm's configuration:
+
+| Key | Value |
+|-----|-------|
+| `skills` | Skill keys (`{ source_uuid, skill_name }`) that serve their own `references/*.md`. |
+| `shared_documents[].plugin_root` | Absolute path of the plugin directory. |
+| `shared_documents[].document` | Path of the Markdown document inside the plugin root: plain names joined by `/`, ending in a `.md` file name. |
+| `shared_documents[].skills` | Skill keys that read the document; at least one. |
+
+Both lists compose along a realm's parent chain, parent first, and a child
+removes nothing. An unknown member of the section fails the load of the
+document. A write that states a declaration which is wrong without a look
+at the file system is refused with the configuration key and one of the
+reason codes `no_skill`, `plugin_root_not_absolute`,
+`document_path_refused`, `listing_name_taken` and
+`too_many_shared_documents` (the list can grow); see
+[Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration).
 
 ## Rendering
 

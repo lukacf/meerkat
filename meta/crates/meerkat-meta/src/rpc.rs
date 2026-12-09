@@ -32,6 +32,7 @@ pub(crate) mod identity_methods;
 pub(crate) mod memory_methods;
 pub(crate) mod memory_scope_methods;
 pub(crate) mod mob_addressing;
+pub(crate) mod mob_host_methods;
 pub(crate) mod mob_hosting;
 pub(crate) mod mob_methods;
 pub(crate) mod operator_methods;
@@ -2349,10 +2350,15 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
 /// Flow Editor change ([`candidate_launch_refuses_mobpack_change`]); or a
 /// change of the mobs of the host
 /// ([`mob_hosting::is_mob_hosting_mutating_method`]): a create, a stop, a
-/// resume or a destroy of a mob is the authoritative launch's. Reads
+/// resume or a destroy of a mob is the authoritative launch's; or a change
+/// of a mob's member hosts
+/// ([`mob_host_methods::is_mob_host_mutating_method`]): a bind and a revoke
+/// write the mob's journal and its host authority record, and a revoke ends
+/// the materializations a host holds. Reads
 /// still answer: the declaration read, the grant reads, the WorkGraph reads,
 /// the draft reads, a deploy plan, a structural validation, a BigQuery
-/// read and the list of the host's mobs among them.
+/// read, the list of the host's mobs and the list of a mob's member hosts
+/// among them.
 pub(crate) fn candidate_launch_refuses(
     method: &str,
     params: &Value,
@@ -2366,6 +2372,7 @@ pub(crate) fn candidate_launch_refuses(
         || workgraph_methods::is_workgraph_mutating_method(method)
         || work_register_methods::is_work_register_host_mutating_method(method)
         || mob_hosting::is_mob_hosting_mutating_method(method)
+        || mob_host_methods::is_mob_host_mutating_method(method)
         || candidate_launch_refuses_host_execution(method, params)
         || candidate_launch_refuses_mobpack_change(method, params, state_dir)
 }
@@ -3278,6 +3285,11 @@ async fn handle_unified_rpc_json_inner(
             // it cannot SERVE these. Advertising what a surface cannot serve is the
             // same defect as serving what it does not advertise.
             methods.extend_from_slice(mob_methods::MEMBER_DECLARATION_METHODS);
+            // A mob's member hosts, derived from the family's registry: the
+            // stdio dispatch serves them on the handle of the mob a request
+            // names, as it serves the declaration family, and no other
+            // surface does.
+            methods.extend_from_slice(mob_host_methods::MOB_HOST_METHODS);
             // The scoped tool grant family, derived from its registry: a grant
             // names an identity the identity runtime serves, so the family is
             // served and advertised with it.
@@ -5102,6 +5114,38 @@ async fn handle_unified_rpc_json_inner(
                         code: -32601,
                         message: format!(
                             "{method} is registered in the member-declaration family but has no dispatcher arm"
+                        ),
+                        data: None,
+                    }),
+                },
+            }
+        }
+        // ONE arm for a mob's member hosts, from the family's registry: each
+        // method is one call of the handle of the mob the request names.
+        // The stdio host is the mob's operator, which runs the mob's other
+        // host verbs through that handle; the Console serves none of these.
+        method if mob_host_methods::is_mob_host_method(method) => {
+            let mob = request_mob!();
+            let handle = mob.mob_handle();
+            match mob_host_methods::handle_mob_host_rpc(
+                &handle,
+                method,
+                response_id.clone(),
+                &request.params,
+            )
+            .await
+            {
+                Some(response) => response,
+                // Unreachable while the guard and the handler read the same
+                // registry; a divergence answers a method error.
+                None => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32601,
+                        message: format!(
+                            "{method} is registered in the member host family but has no dispatcher arm"
                         ),
                         data: None,
                     }),

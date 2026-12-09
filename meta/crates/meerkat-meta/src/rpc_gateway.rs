@@ -21526,7 +21526,10 @@ external_addressable = true
     let mob_store_was_there = persistent_state.is_some()
         && !gateway_options.mob.mob_storage_ephemeral
         && storage_layout.event_log_db().exists();
-    let mut start_missing_trust = crate::unified_runtime::cross_mob::StartMissingTrust::default();
+    // The signing key's path, when this start mints the key over a state
+    // directory that was already in use: set where the key is loaded, and
+    // handed to the report of the trust this start is missing.
+    let mut minted_key_over_used_state: Option<PathBuf> = None;
     // One Meta runtime per state directory: claim it before any store opens
     // in it. The claim lives with this run's resources, which drop after the
     // runtime is shut down.
@@ -24486,13 +24489,9 @@ external_addressable = true
                 Ok(keys) => {
                     // A key minted over a directory that was already in use
                     // replaces one that peers may have pinned. The mint is
-                    // as it was; the start now says that it happened.
+                    // as it was; the start's report says that it happened.
                     if !key_was_there && mob_store_was_there {
-                        start_missing_trust.entries.push(
-                            crate::unified_runtime::cross_mob::MissingTrust::GatewayKeyMintedOverExistingState {
-                                path: key_path.display().to_string(),
-                            },
-                        );
+                        minted_key_over_used_state = Some(key_path);
                     }
                     Some(keys)
                 }
@@ -24510,17 +24509,13 @@ external_addressable = true
         }
         None => Some(crate::GatewayPeerKeys::ephemeral()),
     };
+    // Installing the keys loads the paired runtime hosts' file: a refused
+    // file leaves no pairing in force, which the start's report says. A
+    // candidate launch that found no key installed none and loaded no such
+    // file: a directory that holds pairings and no key is refused above.
     if let Some(gateway_peer_keys) = gateway_peer_keys {
         runtime.set_gateway_peer_keys(gateway_peer_keys);
     }
-    // The load of the paired runtime hosts' file, which installing the keys
-    // just made: a refused file leaves no pairing in force, and until now
-    // said so to nobody. A candidate launch that found no key installed
-    // none and loaded no such file: a directory that holds pairings and no
-    // key is refused above.
-    start_missing_trust
-        .entries
-        .extend(runtime.runtime_host_pairings_missing_trust());
     let control_listen_address = match control_listen.as_ref() {
         Some(addr) => {
             let authorizer = Arc::new(ControlAuthorizer::with_grants_for_audience(
@@ -25057,15 +25052,13 @@ external_addressable = true
     // Present only when there is an entry, so a start that misses none
     // writes the result it always wrote; links whose list, or whose own
     // document, could not be read are said to be unknown, never written as
-    // none. Wire-additive.
-    let recorded_links = crate::unified_runtime::cross_mob::unreadable_cross_gateway_links(
-        runtime.persistent_metadata(),
-    )
-    .await;
-    start_missing_trust.entries.extend(recorded_links.links);
-    start_missing_trust.links_not_read = recorded_links.not_read;
+    // none. Wire-additive. The observations are the runtime's, the same
+    // `meta_gateway` reports by; the warnings are written below, once this
+    // init goes on to report ready.
+    let start_missing_trust = runtime
+        .observe_start_missing_trust(minted_key_over_used_state.as_deref())
+        .await;
     start_missing_trust.write_into(&mut init_result);
-    runtime.record_start_missing_trust(start_missing_trust.clone());
     // The decisions the connection tells its host of without a list are
     // read here, before Ready is published: the list of the open decisions
     // is so not made right after Ready, when another owner of the store may
@@ -25123,31 +25116,7 @@ external_addressable = true
         ),
     }
     // Under the same rule: kinds and counts only, no path, key or name.
-    if !start_missing_trust.entries.is_empty() {
-        tracing::warn!(
-            missing_trust_count = start_missing_trust.entries.len(),
-            kinds = %start_missing_trust.kinds_for_log(),
-            "the start found trust it is missing: nothing is refused, repaired or sent again \
-             for it (`missing_trust` in the init result and in `meta/status` names each)"
-        );
-    }
-    match &start_missing_trust.links_not_read {
-        None => {}
-        Some(crate::unified_runtime::cross_mob::LinksNotRead::List { error }) => tracing::warn!(
-            %error,
-            "the recorded cross-gateway links could not be listed at ready: whether one of them \
-             is unreadable is not known (`missing_trust_error` in the init result)"
-        ),
-        Some(crate::unified_runtime::cross_mob::LinksNotRead::Documents {
-            documents,
-            first_error,
-        }) => tracing::warn!(
-            documents,
-            error = %first_error,
-            "recorded cross-gateway link documents could not be read at ready: whether one of \
-             them is unreadable is not known (`missing_trust_error` in the init result)"
-        ),
-    }
+    start_missing_trust.log_at_ready();
     // The dispatch loop's one SIGINT/SIGTERM listener, registered before any
     // work is admitted and held across every admission below. A signal that
     // lands while the loop handles a request is kept for the next admission;

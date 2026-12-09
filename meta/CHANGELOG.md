@@ -212,6 +212,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `DistillerEngine::with_options` and `StewardEngine::with_options`, with
   `guidance()` on both engines. `DistillerConfig`, `StewardConfig` and
   `MemoryEnginesConfig` keep their members.
+
+- Rust API of `meerkat-meta`, for a gateway binary:
+  `UnifiedRuntime::report_start_missing_trust` makes the report of the trust
+  a start is missing (see Fixed). A gateway binary calls it once, when it is
+  ready to answer its launcher and after `set_gateway_peer_keys`, with the
+  path of its signing key when this start minted the key over a state
+  directory that was already in use. The call adds what the load of the
+  paired runtime hosts' file left missing and the recorded links this build
+  cannot read, keeps the report for `meta/status`, writes the ready-time
+  warnings, and answers the members for the init answer. `meta_gateway`
+  calls it. The stdio gateway makes the same observations and writes the
+  same warnings by the same code in two steps, because it writes them only
+  once its init goes on to report ready. Nothing else becomes public, and
+  no wire type or stored data changes.
+
 - Host store realms: a host whose store declared segmented session documents
   (Core's `HostStore::session_document_layout`) can save them whole again
   before it goes back to a release that cannot read them.
@@ -2033,9 +2048,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     is then not known.
   - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
 
-- A stdio gateway's start says which trust it is missing. A start that found
-  no signing key in a state directory that was already in use minted a new
-  one without a word, although every gateway and runtime host that had
+- A gateway's start says which trust it is missing. A start that found
+  no signing key, although its state directory was already in use, minted
+  a new one without a word, and every gateway and runtime host that had
   pinned the old key refuses the new one. A file of paired runtime hosts
   that did not load was refused whole, as it should be, and the refusal was
   kept where nobody read it until a placement failed. A recorded link to
@@ -2050,9 +2065,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     repaired, paired or sent again because of one. The pairing file is
     still refused whole and kept as it is: honouring the records of it
     that do read is not part of this change.
-  - It is the stdio gateway's (`rpc_gateway`) report. `meta_gateway` makes
-    none, at its start or in `meta/status`: there the field's absence says
-    nothing.
+  - Both gateways make the report, by the same observations. The stdio
+    gateway (`rpc_gateway`) answers it in its `meta/init` result and in
+    `meta/status`. `meta_gateway` answers the same members in its one init
+    answer and writes the same warnings; it serves no `meta/status` that
+    carries the report, so there the init answer and the log are where it
+    is read. `meta_gateway` keeps its signing key and its file of paired
+    runtime hosts in its gateway home, the stdio gateway in its state
+    directory: an entry's `path` says where. That gateway home is one for
+    its environment and is shared by every state directory `meta_gateway`
+    serves there, so the minted key is reported by the one start that
+    minted it, for the state directory that start served: the first start
+    over another state directory finds the key and reports nothing, though
+    its peers pinned the old key too.
+  - On both gateways the `/healthz` JSON summary carries
+    `missing_trust_count`, the number of entries the start reported. It
+    names none, and the summary's `status` is not changed for it. A read
+    of the recorded links that the store refused is no entry and is not
+    counted.
+  - A file of paired runtime hosts that a later release wrote loads in
+    this build, as before, and until now this build's next save of the
+    file removed everything in it that this build did not know, at every
+    depth and for every host: the first successful probe of any paired
+    host rewrote the whole file from this build's own members. A save now
+    changes only what this build changed. The file's own members beside
+    its table of hosts are written back unchanged. A record this build has
+    not changed since it read it is written back whole, as the file wrote
+    it. A record this build changed (the host was paired again, or
+    observed) is written from this build's members, followed by the
+    record's own members it does not know, unchanged. So a deployment that
+    goes back to this release and forward again finds what the later
+    release wrote (only a return to this release or a later one is
+    protected: a release before this one still drops what it does not
+    know), with one limit: in a record this build changed, members nested
+    in its cached facts (`last_facts`) are written as this build knows
+    them, also after a health observation that read no facts anew. Cached
+    facts are a copy of what the host says about itself, and the host says
+    it again: a release that knows those members writes them again at its
+    own next probe of the host, and this build's probe does not. It
+    happens soon for a host the gateway can reach, since a gateway that
+    speaks for its composition probes its paired hosts and saves after
+    each probe that succeeds (a candidate launch probes none and saves
+    nothing); only the record of a host it cannot reach stays as it was
+    read. The report
+    names what this build holds and does not know, and not members inside
+    cached facts: `runtime_host_pairings_members_unknown` for the file's
+    own members, and `runtime_host_pairing_members_unknown` for a record's
+    own, by its host key, each with the members' names and never a value.
+    This build keeps what it does not know and reports it, and does not
+    honour it. Forgetting a pairing drops what its record held. A file
+    this build wrote is written byte for byte as before.
   - A start that is missing nothing reports exactly what it reported
     before: the field is absent.
   - The minted key is reported by the one start that minted it. The next
@@ -2061,7 +2123,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     started again. The pairing file and an unreadable link are reported by
     every start that finds them.
   - A candidate launch reports the pairing file and an unreadable link as
-    the authoritative launch does.
+    the authoritative launch does, and writes neither: it mints no key and
+    never saves the pairing file, so what it reports as held is written
+    back by the launch that speaks for the composition. Over a state
+    directory that holds no key it installs none and reads no pairing
+    file, and reports nothing of either.
   - The field is in the JSON the gateway answers to the process that
     launched it and to a caller of its own `meta/status`. The Console's
     `meta/status` does not carry it, and the Python and TypeScript SDKs'

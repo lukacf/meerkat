@@ -265,9 +265,10 @@ export function WorkOrdersPanel({
   // list of every order is held (it was answered, and is shown).
   const ownIds = React.useRef<ReadonlySet<string>>(new Set());
   const everyHeld = React.useRef(false);
-  /** The gateway refused the list of every order for access while the
-   * panel held that list: the caller is no operator of the host any more,
-   * whatever the door said when the page was drawn. Nothing the panel held
+  /** The panel learns, while it holds the list of every order, that the
+   * caller is no operator of the host any more: the gateway refused that
+   * list for access, whatever the door said when the page was drawn, or
+   * the door says so itself now. Nothing the panel held
    * as one is kept. The list goes with its load (its orders and its cursor
    * with it); the detail of an order that only that list held is closed
    * and does not open again by itself; and what the panel read of work
@@ -286,6 +287,9 @@ export function WorkOrdersPanel({
   const reload = React.useCallback(() => {
     const mine = (turn.current += 1);
     const reading = asked.current;
+    // The door says no longer that the caller is an operator: the list of every order is not asked, and nothing
+    // the panel held of it is kept.
+    if (!reading.some(({ key }) => key === "all")) noOperatorAnyMore();
     setInFlight(reading.length);
     setMore("idle");
     // What is shown stays shown while it is read again; a list that is asked no longer is dropped.

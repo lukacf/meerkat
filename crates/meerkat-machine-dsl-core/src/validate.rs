@@ -415,6 +415,8 @@ pub fn validate(def: &MachineDef) -> Result<(), Error> {
         for t in &def.transitions {
             if let Err(msg) = crate::gen_schema::derive_from_phases(def, t) {
                 errors.push(Error::new(t.span, msg));
+            } else if let Err(msg) = crate::phase_guard_fidelity::validate_transition(def, t) {
+                errors.push(Error::new(t.span, msg));
             }
         }
     }

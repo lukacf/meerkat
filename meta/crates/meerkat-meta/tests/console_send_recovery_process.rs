@@ -1663,3 +1663,690 @@ fn side_chat_built_while_its_mob_starts(agent_owes_work: bool, private: bool) {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// A shared skill document declared in the host configuration
+// ---------------------------------------------------------------------------
+
+const TEAM_SOURCE: &str = "dc256086-0d2f-4f61-a307-320d4148107f";
+const OTHER_SOURCE: &str = "a93d587d-8f44-438f-8189-6e8cf549f6e7";
+const LIST_RESOURCES: &str = "skill_list_resources";
+const READ_RESOURCE: &str = "skill_read_resource";
+/// The listed name of the plugin's document `docs/conventions.md`.
+const SHARED_DOCUMENT: &str = "shared/docs/conventions.md";
+/// The listed name of the reference the skill `alpha` has of its own.
+const OWN_REFERENCE: &str = "references/guide.md";
+const CONVENTIONS_BODY: &str = "CONVENTIONS-BODY";
+const CONVENTIONS: &str = "# Conventions\n\nCONVENTIONS-BODY read by two skills of one plugin\n";
+const GUIDE: &str = "# Guide\n\nGUIDE-BODY a reference of one skill\n";
+
+/// Two plugin directories under `root`: `team`, whose skills `alpha` and
+/// `beta` sit beside one document (`docs/conventions.md`), `alpha` with a
+/// reference of its own, and `other`, with the skill `gamma`.
+fn write_plugins(root: &Path) {
+    for (plugin, skill) in [("team", "alpha"), ("team", "beta"), ("other", "gamma")] {
+        let dir = root.join(plugin).join("skills").join(skill);
+        std::fs::create_dir_all(&dir).expect("skill directory");
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {skill}\ndescription: the skill {skill}\n---\nBody of {skill}.\n"),
+        )
+        .expect("write the skill");
+    }
+    let team = root.join("team");
+    let references = team.join("skills").join("alpha").join("references");
+    std::fs::create_dir_all(&references).expect("references directory");
+    std::fs::write(references.join("guide.md"), GUIDE).expect("write the reference");
+    std::fs::create_dir_all(team.join("docs")).expect("docs directory");
+    std::fs::write(team.join("docs").join("conventions.md"), CONVENTIONS)
+        .expect("write the shared document");
+}
+
+/// [`host_config_text`] with what the row's host says of skills: the two
+/// plugins' skills directories as filesystem repositories, `alpha` named
+/// for its own references and, when `shared_document` is given, the
+/// document of the plugin `team` at that path declared for `alpha` and
+/// `beta`.
+fn host_config_with_skills(
+    base_url: &str,
+    plugins: &Path,
+    shared_document: Option<&str>,
+) -> String {
+    let team = plugins.join("team");
+    let repositories = format!(
+        r#"
+[[skills.repositories]]
+name = "team"
+source_uuid = "{TEAM_SOURCE}"
+type = "filesystem"
+path = "{team_skills}"
+
+[[skills.repositories]]
+name = "other"
+source_uuid = "{OTHER_SOURCE}"
+type = "filesystem"
+path = "{other_skills}"
+
+[skills.resources]
+skills = [{{ source_uuid = "{TEAM_SOURCE}", skill_name = "alpha" }}]
+"#,
+        team_skills = team.join("skills").display(),
+        other_skills = plugins.join("other").join("skills").display(),
+    );
+    let shared = shared_document.map_or_else(String::new, |document| {
+        format!(
+            r#"
+[[skills.resources.shared_documents]]
+plugin_root = "{plugin_root}"
+document = "{document}"
+skills = [
+  {{ source_uuid = "{TEAM_SOURCE}", skill_name = "alpha" }},
+  {{ source_uuid = "{TEAM_SOURCE}", skill_name = "beta" }},
+]
+"#,
+            plugin_root = team.display(),
+        )
+    });
+    format!("{}{repositories}{shared}", host_config_text(base_url))
+}
+
+/// [`boot`] for a mob whose agent has the builtin tools on
+/// (`[profiles.specialist.tools] builtins = true`).
+fn boot_with_builtin_tools(label: &str, state: &Path, host_config: &Path) -> Gateway {
+    let mut gateway = Gateway::start(label, None);
+    let response = gateway.request(
+        "meta/init",
+        json!({
+            "persistent_state": state,
+            "mob_config": format!("{}builtins = true\n", mob_config()),
+            "has_roster_provider": true,
+            "runtime_options": {
+                "meerkat_config_path": host_config,
+                "identity_bootstrap_mode": { "mode": "eager_materialize" },
+                "http_listen": "127.0.0.1:0",
+                "auth_config": {
+                    "provider": "jwt",
+                    "shared_secret": SECRET,
+                    "email_allowlist": [U1_EMAIL, U2_EMAIL]
+                }
+            }
+        }),
+        INIT_TIMEOUT,
+    );
+    assert!(
+        response.get("error").is_none(),
+        "[{label}] init failed: {response}\n{}",
+        gateway.stderr_tail()
+    );
+    gateway.http_base_url = response["result"]["http_base_url"]
+        .as_str()
+        .expect("HTTP base URL")
+        .trim_end_matches('/')
+        .to_string();
+    gateway
+}
+
+fn skill_key(source: &str, skill: &str) -> Value {
+    json!({ "source_uuid": source, "skill_name": skill })
+}
+
+fn resource_at(source: &str, skill: &str, path: &str) -> Value {
+    json!({ "source_uuid": source, "skill_name": skill, "path": path })
+}
+
+/// What one call of a skill resource tool came to: the tools the model was
+/// offered in the request that carried the call's result (the next request
+/// of that turn), and the text of that result.
+struct ResourceAnswer {
+    offered: Vec<String>,
+    text: String,
+}
+
+impl ResourceAnswer {
+    fn offers(&self, tool: &str) -> bool {
+        self.offered.iter().any(|name| name == tool)
+    }
+
+    fn json(&self) -> Option<Value> {
+        serde_json::from_str(&self.text).ok()
+    }
+
+    /// The paths the answer lists, sorted, when it is a listing.
+    fn listed(&self) -> Option<Vec<String>> {
+        let answer = self.json()?;
+        let mut paths: Vec<String> = answer["artifacts"]
+            .as_array()?
+            .iter()
+            .filter_map(|artifact| artifact["path"].as_str().map(str::to_string))
+            .collect();
+        paths.sort();
+        Some(paths)
+    }
+
+    /// The content the answer holds, when it is a resource that was read.
+    fn content(&self) -> Option<String> {
+        self.json()?["artifact"]["content"]
+            .as_str()
+            .map(str::to_string)
+    }
+
+    /// Whether this is the answer for a skill the session may load that is
+    /// served no resource: an empty listing, or the listing tool's
+    /// statement that the skill is listed and no source returned a listing
+    /// for it. A skill the session cannot load is answered as not found.
+    fn lists_nothing_for_a_listed_skill(&self) -> bool {
+        self.listed().is_some_and(|paths| paths.is_empty())
+            || self
+                .text
+                .contains("is listed, but no source returned a resource listing")
+    }
+
+    /// Whether the answer holds nothing of the shared document: no content
+    /// was read, and the document's text is not in the answer.
+    fn holds_nothing_of_the_document(&self) -> bool {
+        self.content().is_none() && !self.text.contains(CONVENTIONS_BODY)
+    }
+}
+
+/// One Console send that asks the agent's model for one call of `tool`
+/// with `arguments`, and what the model was sent back for it: the tool
+/// message that ends the next request of that turn. `marker` names the send
+/// in the model's log, so it must be no part of another send's marker.
+fn resource_call(
+    gateway: &mut Gateway,
+    log: &Arc<Mutex<ModelLog>>,
+    bearer: &str,
+    marker: &str,
+    tool: &str,
+    arguments: Value,
+) -> ResourceAnswer {
+    console_turn(
+        gateway,
+        log,
+        bearer,
+        IDENTITY,
+        &format!("{marker} {CALL_TOOL}{tool} {arguments}"),
+        marker,
+    );
+    let mut answer = None;
+    let answered = eventually(SETTLE_TIMEOUT, || {
+        gateway.pump();
+        answer = log.lock().unwrap().requests.iter().find_map(|request| {
+            let messages = request["messages"].as_array()?;
+            let last = messages.last()?;
+            if last["role"] != "tool" {
+                return None;
+            }
+            // A result belongs to the turn of the newest user message
+            // before it.
+            let asked = messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")?;
+            if !message_text(asked).contains(marker) {
+                return None;
+            }
+            let offered: Vec<String> = request["tools"]
+                .as_array()
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|offer| offer["function"]["name"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ResourceAnswer {
+                offered,
+                text: message_text(last),
+            })
+        });
+        answer.is_some()
+    });
+    assert!(
+        answered,
+        "[{}] the call {marker} of {tool} is answered\n{}",
+        gateway.label,
+        gateway.stderr_tail()
+    );
+    answer.expect("the answer was found")
+}
+
+/// The lines of the gateway's log that name a shared document of
+/// `[skills.resources]` by its configuration key.
+fn shared_document_log_lines(gateway: &Gateway) -> Vec<String> {
+    gateway
+        .stderr
+        .lock()
+        .map(|lines| {
+            lines
+                .iter()
+                .filter(|line| line.contains("skills.resources.shared_documents["))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// With the document declared for `alpha` and `beta`: the agent's model is
+/// offered the two skill resource tools, each of the two skills lists the
+/// document and reads it, and `gamma`, a skill of another plugin, is served
+/// nothing of it. The sends are named `<prefix>-1` to `<prefix>-6`. Returns
+/// what `alpha` and `beta` listed.
+fn assert_the_declared_document_is_served(
+    gateway: &mut Gateway,
+    log: &Arc<Mutex<ModelLog>>,
+    bearer: &str,
+    prefix: &str,
+) -> (ResourceAnswer, ResourceAnswer) {
+    let marker = |step: usize| format!("{prefix}-{step}");
+    let alpha = resource_call(
+        gateway,
+        log,
+        bearer,
+        &marker(1),
+        LIST_RESOURCES,
+        skill_key(TEAM_SOURCE, "alpha"),
+    );
+    assert!(
+        alpha.offers(LIST_RESOURCES) && alpha.offers(READ_RESOURCE),
+        "the agent's model is offered the two skill resource tools: {:?}",
+        alpha.offered
+    );
+    assert_eq!(
+        alpha.listed(),
+        Some(vec![OWN_REFERENCE.to_string(), SHARED_DOCUMENT.to_string()]),
+        "`alpha` lists its own reference and the shared document: {}",
+        alpha.text
+    );
+    let beta = resource_call(
+        gateway,
+        log,
+        bearer,
+        &marker(2),
+        LIST_RESOURCES,
+        skill_key(TEAM_SOURCE, "beta"),
+    );
+    assert_eq!(
+        beta.listed(),
+        Some(vec![SHARED_DOCUMENT.to_string()]),
+        "`beta` lists the shared document and nothing else: {}",
+        beta.text
+    );
+    for (step, skill) in [(3, "alpha"), (4, "beta")] {
+        let read = resource_call(
+            gateway,
+            log,
+            bearer,
+            &marker(step),
+            READ_RESOURCE,
+            resource_at(TEAM_SOURCE, skill, SHARED_DOCUMENT),
+        );
+        assert_eq!(
+            read.content().as_deref(),
+            Some(CONVENTIONS),
+            "`{skill}` reads the shared document: {}",
+            read.text
+        );
+    }
+    let gamma = resource_call(
+        gateway,
+        log,
+        bearer,
+        &marker(5),
+        LIST_RESOURCES,
+        skill_key(OTHER_SOURCE, "gamma"),
+    );
+    assert!(
+        gamma.lists_nothing_for_a_listed_skill(),
+        "`gamma`, a skill of another plugin, loads and is served no resource: {}",
+        gamma.text
+    );
+    let read = resource_call(
+        gateway,
+        log,
+        bearer,
+        &marker(6),
+        READ_RESOURCE,
+        resource_at(OTHER_SOURCE, "gamma", SHARED_DOCUMENT),
+    );
+    assert!(
+        read.holds_nothing_of_the_document(),
+        "`gamma` reads nothing of the shared document: {}",
+        read.text
+    );
+    (alpha, beta)
+}
+
+/// A document of a plugin that the host configuration declares for two of
+/// the plugin's skills is listed and read by each of them through the
+/// gateway, by an agent whose profile has the builtin tools on.
+///
+/// - boot A: the host configuration declares the document for `alpha` and
+///   `beta`. Each of them lists it and reads it; `gamma`, a skill of
+///   another plugin, is served nothing of it.
+/// - boot B: the same state, after the declaration was taken out of the
+///   file. Neither skill is served the document any more.
+/// - boot C: the same state, with the document declared by a path that has
+///   a parent step. The gateway logs the declaration by its configuration
+///   key and serves nothing for it, while the skills still load and
+///   `alpha` still reads the reference of its own.
+#[test]
+fn a_shared_skill_document_declared_in_the_host_configuration_is_served_through_the_gateway() {
+    let state = tempfile::tempdir().expect("state dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let plugins_dir = tempfile::tempdir().expect("plugins dir");
+    let plugins = plugins_dir
+        .path()
+        .canonicalize()
+        .expect("canonical plugins dir");
+    write_plugins(&plugins);
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("config.toml");
+    let declare = |shared_document: Option<&str>| {
+        std::fs::write(
+            &host_config,
+            host_config_with_skills(&base_url, &plugins, shared_document),
+        )
+        .expect("write host config");
+    };
+    let u1 = token("user-one-subject", U1_EMAIL);
+    let team = |skill: &str| skill_key(TEAM_SOURCE, skill);
+    let shared_of = |skill: &str| resource_at(TEAM_SOURCE, skill, SHARED_DOCUMENT);
+
+    // Boot A: the document is declared for `alpha` and `beta`.
+    declare(Some("docs/conventions.md"));
+    let mut boot_a = boot_with_builtin_tools("skills-a", state.path(), &host_config);
+    let (alpha_declared, beta_declared) =
+        assert_the_declared_document_is_served(&mut boot_a, &log, &u1, "RES-A");
+    boot_a.shutdown_and_reap();
+    let logged = shared_document_log_lines(&boot_a);
+    assert!(
+        logged.is_empty(),
+        "a declaration that is served is not logged as one that is not: {logged:?}"
+    );
+    drop(boot_a);
+
+    // Boot B: the same state; the file no longer declares the document.
+    declare(None);
+    let mut boot_b = boot_with_builtin_tools("skills-b", state.path(), &host_config);
+    let alpha_removed = resource_call(
+        &mut boot_b,
+        &log,
+        &u1,
+        "RES-B-1",
+        LIST_RESOURCES,
+        team("alpha"),
+    );
+    assert_eq!(
+        alpha_removed.listed(),
+        Some(vec![OWN_REFERENCE.to_string()]),
+        "once the declaration is gone `alpha` lists its own reference only: {}",
+        alpha_removed.text
+    );
+    let beta_removed = resource_call(
+        &mut boot_b,
+        &log,
+        &u1,
+        "RES-B-2",
+        LIST_RESOURCES,
+        team("beta"),
+    );
+    assert!(
+        beta_removed.lists_nothing_for_a_listed_skill(),
+        "once the declaration is gone `beta` still loads and is served no resource: {}",
+        beta_removed.text
+    );
+    for (marker, skill) in [("RES-B-3", "alpha"), ("RES-B-4", "beta")] {
+        let read = resource_call(
+            &mut boot_b,
+            &log,
+            &u1,
+            marker,
+            READ_RESOURCE,
+            shared_of(skill),
+        );
+        assert!(
+            read.holds_nothing_of_the_document(),
+            "once the declaration is gone `{skill}` reads nothing of the document: {}",
+            read.text
+        );
+    }
+    boot_b.shutdown_and_reap();
+    drop(boot_b);
+
+    // Boot C: the same state; the document is declared by a path with a
+    // parent step, which names the same file.
+    declare(Some("../team/docs/conventions.md"));
+    let mut boot_c = boot_with_builtin_tools("skills-c", state.path(), &host_config);
+    let alpha_refused = resource_call(
+        &mut boot_c,
+        &log,
+        &u1,
+        "RES-C-1",
+        LIST_RESOURCES,
+        team("alpha"),
+    );
+    assert_eq!(
+        alpha_refused.listed(),
+        Some(vec![OWN_REFERENCE.to_string()]),
+        "a refused declaration lists nothing for `alpha` beside its own reference: {}",
+        alpha_refused.text
+    );
+    let read = resource_call(
+        &mut boot_c,
+        &log,
+        &u1,
+        "RES-C-2",
+        READ_RESOURCE,
+        resource_at(TEAM_SOURCE, "alpha", OWN_REFERENCE),
+    );
+    assert_eq!(
+        read.content().as_deref(),
+        Some(GUIDE),
+        "the declaration beside the refused one is served: `alpha` reads its own reference: {}",
+        read.text
+    );
+    for (marker, skill, source) in [
+        ("RES-C-3", "beta", TEAM_SOURCE),
+        ("RES-C-4", "gamma", OTHER_SOURCE),
+    ] {
+        let listing = resource_call(
+            &mut boot_c,
+            &log,
+            &u1,
+            marker,
+            LIST_RESOURCES,
+            skill_key(source, skill),
+        );
+        assert!(
+            listing.lists_nothing_for_a_listed_skill(),
+            "beside a refused declaration `{skill}` still loads and is served no resource: {}",
+            listing.text
+        );
+    }
+    for (marker, skill) in [("RES-C-5", "alpha"), ("RES-C-6", "beta")] {
+        let read = resource_call(
+            &mut boot_c,
+            &log,
+            &u1,
+            marker,
+            READ_RESOURCE,
+            shared_of(skill),
+        );
+        assert!(
+            read.holds_nothing_of_the_document(),
+            "a refused declaration serves `{skill}` nothing of the document: {}",
+            read.text
+        );
+    }
+    let mut refused = Vec::new();
+    let logged = eventually(Duration::from_secs(30), || {
+        refused = shared_document_log_lines(&boot_c);
+        !refused.is_empty()
+    });
+    assert!(
+        logged
+            && refused
+                .iter()
+                .all(|line| line.contains("skills.resources.shared_documents[0]")),
+        "the gateway logs the refused declaration by its configuration key: {refused:?}\n{}",
+        boot_c.stderr_tail()
+    );
+    boot_c.shutdown_and_reap();
+
+    eprintln!(
+        "shared skill document evidence: declared: alpha lists {:?}, beta lists {:?}; \
+         declaration removed: alpha lists {:?}; declaration refused: alpha lists {:?}, \
+         logged {:?}",
+        alpha_declared.listed(),
+        beta_declared.listed(),
+        alpha_removed.listed(),
+        alpha_refused.listed(),
+        refused.first()
+    );
+}
+
+/// A `meta_gateway` over `workspace`, with its output collected as
+/// [`Gateway::start`] collects an `rpc_gateway`'s. The workspace's
+/// `config/mob.toml` is the mob of these rows with the builtin tools on,
+/// the gateway's home lies under the workspace, and the host configuration
+/// file is the one its init parameter `meerkat_config_path` names.
+fn boot_meta_gateway_with_builtin_tools(
+    label: &str,
+    workspace: &Path,
+    host_config: &Path,
+) -> Gateway {
+    let definition = workspace.join("config");
+    std::fs::create_dir_all(&definition).expect("workspace config directory");
+    std::fs::write(
+        definition.join("mob.toml"),
+        format!("{}builtins = true\n", mob_config()),
+    )
+    .expect("write the mob definition");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_meta_gateway"));
+    command
+        .current_dir(workspace)
+        .env("XDG_STATE_HOME", workspace.join("xdg-state"))
+        .env("XDG_CONFIG_HOME", workspace.join("xdg-config"))
+        .env_remove("RUST_LOG")
+        .env_remove("META_CONSOLE_FAULT")
+        .env_remove("META_HTTP_LISTEN_ADDR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for name in [
+        "RKAT_ANTHROPIC_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "RKAT_OPENAI_API_KEY",
+        "OPENAI_API_KEY",
+        "RKAT_GEMINI_API_KEY",
+        "GEMINI_API_KEY",
+        "RKAT_SELF_HOSTED_API_KEY",
+    ] {
+        command.env_remove(name);
+    }
+    let mut child = command.spawn().expect("spawn meta_gateway");
+    let stdin = child.stdin.take().expect("gateway stdin");
+    let stdout = child.stdout.take().expect("gateway stdout");
+    let child_stderr = child.stderr.take().expect("gateway stderr");
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let stderr = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&stderr);
+    thread::spawn(move || {
+        for line in BufReader::new(child_stderr).lines() {
+            let Ok(line) = line else { break };
+            let Ok(mut sink) = sink.lock() else { break };
+            if sink.len() < 4_000 {
+                sink.push(line);
+            }
+        }
+    });
+    let mut gateway = Gateway {
+        label: label.to_string(),
+        child,
+        stdin: Some(stdin),
+        lines: rx,
+        stderr,
+        next_id: 0,
+        http_base_url: String::new(),
+    };
+    let response = gateway.request(
+        "meta/init",
+        json!({
+            "workspace_root": workspace,
+            "persistent_sessions": true,
+            "identity_roster": [{ "identity": IDENTITY, "profile": "specialist" }],
+            "meerkat_config_path": host_config,
+            "http_listen": "127.0.0.1:0",
+            "auth_config": {
+                "provider": "jwt",
+                "shared_secret": SECRET,
+                "email_allowlist": [U1_EMAIL, U2_EMAIL]
+            }
+        }),
+        INIT_TIMEOUT,
+    );
+    assert!(
+        response.get("error").is_none(),
+        "[{label}] init failed: {response}\n{}",
+        gateway.stderr_tail()
+    );
+    gateway.http_base_url = response["result"]["http_base_url"]
+        .as_str()
+        .expect("HTTP base URL")
+        .trim_end_matches('/')
+        .to_string();
+    gateway
+}
+
+/// The same through `meta_gateway`, which is given the host configuration
+/// file by its init parameter `meerkat_config_path`: each of the two skills
+/// lists the declared document and reads it, and the other plugin's skill
+/// is served nothing of it.
+#[test]
+fn a_shared_skill_document_declared_in_the_host_configuration_is_served_through_meta_gateway() {
+    let workspace_dir = tempfile::tempdir().expect("workspace dir");
+    let workspace = workspace_dir
+        .path()
+        .canonicalize()
+        .expect("canonical workspace dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let plugins_dir = tempfile::tempdir().expect("plugins dir");
+    let plugins = plugins_dir
+        .path()
+        .canonicalize()
+        .expect("canonical plugins dir");
+    write_plugins(&plugins);
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("gateway-config.toml");
+    std::fs::write(
+        &host_config,
+        host_config_with_skills(&base_url, &plugins, Some("docs/conventions.md")),
+    )
+    .expect("write host config");
+    let u1 = token("user-one-subject", U1_EMAIL);
+
+    let mut gateway = boot_meta_gateway_with_builtin_tools("skills-meta", &workspace, &host_config);
+    let (alpha, beta) = assert_the_declared_document_is_served(&mut gateway, &log, &u1, "RES-M");
+    let logged = shared_document_log_lines(&gateway);
+    assert!(
+        logged.is_empty(),
+        "a declaration that is served is not logged as one that is not: {logged:?}"
+    );
+
+    eprintln!(
+        "shared skill document evidence (meta_gateway): alpha lists {:?}, beta lists {:?}",
+        alpha.listed(),
+        beta.listed()
+    );
+}

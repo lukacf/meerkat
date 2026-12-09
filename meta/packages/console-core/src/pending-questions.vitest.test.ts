@@ -1336,6 +1336,113 @@ describe("createQuestionSetResource", () => {
     resource.dispose();
   });
 
+  it.each([
+    ["an answer that was lost", ["lost"]],
+    ["an answer that does not confirm the outcome", ["unconfirmed"]],
+    ["a retry, not sent, of a reply whose answer was lost", ["lost", "not_sent"]],
+  ] as const)("shows %s as not confirmed only once the reply is over, so that a Send pressed in the moment it is shown goes out", async (_label, script) => {
+    const c = clock(); const sent: unknown[] = [];
+    let reads = 0; let release: (() => void) | undefined;
+    const heldRead = script.length + 1;
+    const resource = createQuestionSetResource({
+      scopeKey: "a", environment: c.environment,
+      // The read after the last scripted reply is held; the gateway lists
+      // the set until it took a reply.
+      load: async () => {
+        reads++;
+        if (reads === heldRead) await new Promise<void>((resolve) => { release = resolve; });
+        return { question_sets: sent.length <= script.length ? [wire()] : [] };
+      },
+      decide: async (params) => {
+        sent.push(params);
+        const step = script[sent.length - 1];
+        if (step === "lost") throw new Error("network down");
+        if (step === "unconfirmed") return { pending_id: PENDING_ID, kind: "question_set" };
+        if (step === "not_sent") throw Object.assign(new Error("caller unknown"), { transportFailure: "caller_unknown" });
+        return accepted("answered");
+      },
+    });
+    const answers = { q1: { kind: "choice", choiceId: "eu" } } as const;
+    await tick();
+    // The replies before the last one, each to its end.
+    for (let index = 0; index < script.length - 1; index++) await resource.answer(PENDING_ID, answers);
+    // From here on the person presses Send in the very moment the card
+    // shows "Not confirmed" on a list it has read: the earliest press that
+    // card can take.
+    let pressed: Promise<void> | undefined;
+    resource.subscribe(() => {
+      const snapshot = resource.getSnapshot();
+      if (pressed || snapshot.status !== "ready" || snapshot.readOnly || snapshot.decisions[PENDING_ID]?.phase !== "failed") return;
+      pressed = resource.answer(PENDING_ID, answers);
+    });
+    const last = resource.answer(PENDING_ID, answers);
+    await tick(); await tick(); await tick();
+    expect(reads).toBe(heldRead);
+    // The reply is not over: the read after it is on its way. The card
+    // reads as sending and shows no state whose buttons would do nothing.
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toEqual({ phase: "submitting", action: "answer", answers });
+    expect(pressed).toBeUndefined();
+    release?.(); await last;
+    await tick(); await tick(); await tick();
+    // "Not confirmed" was shown, the press went out, and the gateway took it.
+    expect(pressed).toBeDefined();
+    await pressed;
+    expect(sent).toHaveLength(script.length + 1);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "answered" });
+    resource.dispose();
+  });
+
+  it("shows a lost answer as not confirmed on the last list when the read after it fails too, sends nothing while that list is out of date, and sends again after the next read", async () => {
+    const c = clock(); const sent: unknown[] = []; let down = false;
+    const resource = createQuestionSetResource({
+      scopeKey: "a", environment: c.environment,
+      load: async () => {
+        if (down) throw new Error("network down");
+        return { question_sets: sent.length < 2 ? [wire()] : [] };
+      },
+      decide: async (params) => {
+        sent.push(params);
+        if (sent.length === 1) { down = true; throw new Error("network down"); }
+        return accepted("answered");
+      },
+    });
+    const answers = { q1: { kind: "choice", choiceId: "eu" } } as const;
+    await tick();
+    await resource.answer(PENDING_ID, answers);
+    const snapshot = resource.getSnapshot();
+    expect(snapshot.status).toBe("stale");
+    expect(snapshot.sets.length).toBe(1);
+    expect(snapshot.decisions[PENDING_ID]).toMatchObject({ phase: "failed", action: "answer", answers });
+    // The list is out of date: nothing is sent on it, which is why the card
+    // offers no button in this state.
+    await resource.answer(PENDING_ID, answers);
+    await resource.dismiss(PENDING_ID);
+    expect(sent).toHaveLength(1);
+    // The next read succeeds and still lists the set: the resend goes out.
+    down = false; await resource.refresh();
+    expect(resource.getSnapshot().status).toBe("ready");
+    await resource.answer(PENDING_ID, answers);
+    expect(sent).toHaveLength(2);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "answered" });
+    resource.dispose();
+  });
+
+  it("says in the line of a set that leaves in the very read after a lost answer that the reply could not be confirmed", async () => {
+    const c = clock(); let lost = false;
+    const resource = createQuestionSetResource({
+      scopeKey: "a", environment: c.environment,
+      load: async () => ({ question_sets: lost ? [] : [wire()] }),
+      decide: async () => { lost = true; throw new Error("network down"); },
+    });
+    await tick();
+    await resource.answer(PENDING_ID, { q1: { kind: "choice", choiceId: "eu" } });
+    const snapshot = resource.getSnapshot();
+    expect(snapshot.sets).toEqual([]);
+    expect(snapshot.decisions).toEqual({});
+    expect(snapshot.notices.map((notice) => notice.kind)).toEqual(["sent_unconfirmed"]);
+    resource.dispose();
+  });
+
   it("shows a reply a later gateway refused by a rule this console does not know as not accepted, as it did before fields were named", async () => {
     const c = clock(); const sent: unknown[] = [];
     const resource = createQuestionSetResource({

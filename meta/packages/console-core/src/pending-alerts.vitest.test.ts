@@ -519,6 +519,100 @@ describe("createAlertResource", () => {
     resource.dispose();
   });
 
+  it.each([
+    ["an answer that was lost", ["lost"]],
+    ["an answer that does not confirm the outcome", ["unconfirmed"]],
+    ["a retry, not sent, of an acknowledgement whose answer was lost", ["lost", "not_sent"]],
+  ] as const)("shows %s as not confirmed only once the acknowledgement is over, so that one pressed in the moment it is shown goes out", async (_label, script) => {
+    // The read after the last scripted acknowledgement is held; the gateway
+    // lists the alert until it took an acknowledgement.
+    let release: (() => void) | undefined;
+    const heldRead = script.length + 1;
+    const held = resourceOver({
+      decide: (params) => {
+        const step = script[held.state.sent.length - 1];
+        if (step === "lost") throw new Error("network down");
+        if (step === "unconfirmed") return { pending_id: params.pending_id, kind: "alert" };
+        if (step === "not_sent") throw Object.assign(new Error("caller unknown"), { transportFailure: "caller_unknown" });
+        return acknowledged(params.pending_id);
+      },
+      load: async () => {
+        if (held.state.loads === heldRead) await new Promise<void>((resolve) => { release = resolve; });
+        return { alerts: held.state.sent.length <= script.length ? held.state.list : [] };
+      },
+    });
+    await tick();
+    // The acknowledgements before the last one, each to its end.
+    for (let index = 0; index < script.length - 1; index++) await held.resource.acknowledge(PENDING_ID);
+    // From here on the person presses Acknowledge in the very moment the
+    // card shows "Not confirmed" on a list it has read: the earliest press
+    // that card can take.
+    let pressed: Promise<void> | undefined;
+    held.resource.subscribe(() => {
+      const snapshot = held.resource.getSnapshot();
+      if (pressed || snapshot.status !== "ready" || snapshot.readOnly || snapshot.decisions[PENDING_ID]?.phase !== "failed") return;
+      pressed = held.resource.acknowledge(PENDING_ID);
+    });
+    const last = held.resource.acknowledge(PENDING_ID);
+    await tick(); await tick(); await tick();
+    expect(held.state.loads).toBe(heldRead);
+    // The acknowledgement is not over: the read after it is on its way. The
+    // card reads as sending and shows no state whose button would do nothing.
+    expect(held.resource.getSnapshot().decisions[PENDING_ID]).toEqual({ phase: "submitting" });
+    expect(pressed).toBeUndefined();
+    release?.(); await last;
+    await tick(); await tick(); await tick();
+    // "Not confirmed" was shown, the press went out, and the gateway took it.
+    expect(pressed).toBeDefined();
+    await pressed;
+    expect(held.state.sent).toHaveLength(script.length + 1);
+    expect(held.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "acknowledged" });
+    held.resource.dispose();
+  });
+
+  it("shows a lost answer as not confirmed on the last list when the read after it fails too, sends nothing while that list is out of date, and sends again after the next read", async () => {
+    let down = false;
+    const failing = resourceOver({
+      decide: (params) => {
+        if (failing.state.sent.length === 1) { down = true; throw new Error("network down"); }
+        return acknowledged(params.pending_id);
+      },
+      load: () => {
+        if (down) throw new Error("network down");
+        return { alerts: failing.state.sent.length < 2 ? failing.state.list : [] };
+      },
+    });
+    await tick();
+    await failing.resource.acknowledge(PENDING_ID);
+    const snapshot = failing.resource.getSnapshot();
+    expect(snapshot.status).toBe("stale");
+    expect(snapshot.alerts.length).toBe(1);
+    expect(snapshot.decisions[PENDING_ID]).toMatchObject({ phase: "failed" });
+    // The list is out of date: nothing is sent on it, which is why the card
+    // offers no button in this state.
+    await failing.resource.acknowledge(PENDING_ID);
+    expect(failing.state.sent).toHaveLength(1);
+    // The next read succeeds and still lists the alert: the resend goes out.
+    down = false; await failing.resource.refresh();
+    expect(failing.resource.getSnapshot().status).toBe("ready");
+    await failing.resource.acknowledge(PENDING_ID);
+    expect(failing.state.sent).toHaveLength(2);
+    expect(failing.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "acknowledged" });
+    failing.resource.dispose();
+  });
+
+  it("says in the line of an alert that leaves in the very read after a lost answer that the acknowledgement could not be confirmed", async () => {
+    const { resource, state } = resourceOver({ decide: () => { state.list = []; throw new Error("network down"); } });
+    await tick();
+    await resource.acknowledge(PENDING_ID);
+    const snapshot = resource.getSnapshot();
+    expect(snapshot.alerts).toEqual([]);
+    expect(snapshot.decisions).toEqual({});
+    expect(snapshot.notices).toMatchObject([{ kind: "sent_unconfirmed" }]);
+    expect(nothingKept(snapshot)).toBe(true);
+    resource.dispose();
+  });
+
   it("shows nothing on a gateway without alerts, and reads no more", async () => {
     for (const failure of [
       rpcError(-32601),

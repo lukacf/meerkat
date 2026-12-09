@@ -2825,11 +2825,11 @@ impl SpiRealm {
     ///
     /// A scope that is free is taken at once. A call that has to wait is
     /// counted in the realm's hand-over record while it is queued
-    /// ([`super::handoff`]), so the scope's holder lets it go on the release
+    /// (`super::handoff`), so the scope's holder lets it go on the release
     /// thread. Dropping this future leaves the queues it joined the same way.
     /// A wait that lasts is reported with what the record says of the scope
     /// then: the store call that holds it, when that call gave its name
-    /// ([`Self::lock_scopes_for`]), or that it was let go and is not taken
+    /// (`Self::lock_scopes_for`), or that it was let go and is not taken
     /// yet.
     pub async fn lock_scopes(&self, ids: &[ScopeId]) -> Vec<ScopeGuard> {
         self.lock_scopes_as(None, ids).await

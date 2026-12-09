@@ -2012,7 +2012,7 @@ impl McpConnection {
                 .map_err(|error| McpError::from_egress(&config.name, error))?;
         }
         let connection_id = crate::McpConnectionId::allocate()?;
-        let protected_metadata = ProtectedMetadataState::default();
+        let protected_metadata = ProtectedMetadataState::for_server(&config.name);
         // Refusal precedes process spawn, SSE startup and HTTP transport effects.
         let client = ClientServiceSelection::select(config, client_factory.as_deref())?;
         let mut stdio_child = None;
@@ -2046,7 +2046,6 @@ impl McpConnection {
                 match client
                     .serve(
                         ProtectedStdioTransport::new(stdout, stdin, protected_metadata.clone())
-                            .for_server(&config.name)
                             .with_end_record(custody.diagnostics_handle()),
                     )
                     .await
@@ -2368,7 +2367,7 @@ impl McpConnection {
                 egress: None,
                 shut_down: false,
             })?;
-        let protected_metadata = ProtectedMetadataState::default();
+        let protected_metadata = ProtectedMetadataState::for_server(&config.name);
         let session_expiry = SessionExpiryRecorder::default();
         let recorder = recorder.unwrap_or_default();
         let egress = EgressGuard::new(http_egress.clone());

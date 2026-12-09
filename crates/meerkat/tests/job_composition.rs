@@ -3133,7 +3133,46 @@ mod shell_family_monitor {
             "staging: the session's own job ended by itself: {:?}",
             finished.terminal_result
         );
+        // The job's end owes the session one run of its own. The rows that
+        // start here archive a session at rest: one whose owed run is over.
+        assert!(
+            own_job_end_run_over(&lifetime, &session_id).await,
+            "staging: the run the session is owed for its own job's end did not end"
+        );
         (lifetime, session_id, recorded)
+    }
+
+    /// Waits until the run a session is owed for its own job's end is over:
+    /// a completed run has taken every end in the session's completion feed
+    /// (the registry's agent-applied cursor is at the feed's watermark), no
+    /// turn is active and the registration is not leaving. `false` when a
+    /// minute passes first.
+    async fn own_job_end_run_over(lifetime: &Lifetime, session_id: &SessionId) -> bool {
+        use meerkat::SessionService as _;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_mins(1);
+        loop {
+            let registry = lifetime.adapter.ops_lifecycle_registry(session_id).await;
+            let taken = registry.is_some_and(|registry| {
+                let feed = registry.completion_feed_handle();
+                let batch = meerkat_core::completion_feed::CompletionFeed::list_since(&*feed, 0);
+                !batch.entries.is_empty()
+                    && registry.completion_cursor_snapshot().agent_applied_cursor >= batch.watermark
+            });
+            let active = lifetime
+                .service
+                .read(session_id)
+                .await
+                .ok()
+                .map(|view| view.state.is_active);
+            let leaving = lifetime.adapter.registration_leaving(session_id).await;
+            if taken && active == Some(false) && !leaving {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     /// The end of an archived session's jobs reaches that session's shell
@@ -4099,11 +4138,11 @@ mod job_end_wakes_starter_rows {
     const CHANNEL_ENDED: &str = "(the event channel ended)";
     /// The prompt of every row's start turn.
     const START_PROMPT: &str = "start the job, then wait for it";
-    /// The timeout of a job the chain row holds until a file exists: far
-    /// past the row's own length. The shell's default for a background job
-    /// is 30 seconds, which a slow run of the row outlasts: the held job
-    /// then ends by its timeout, and that end is read as the end the row
-    /// was waiting for.
+    /// The timeout of a job a row holds until a file exists: far past the
+    /// row's own length. The shell's default for a background job is 30
+    /// seconds, which a slow run of a row outlasts: the held job then ends
+    /// by its timeout, and that end is told to the agent, or read as the
+    /// end the row was waiting for.
     const HELD_JOB_TIMEOUT_SECS: u64 = 300;
 
     type ScriptedCall = (String, &'static str, serde_json::Value);
@@ -5081,6 +5120,16 @@ mod job_end_wakes_starter_rows {
             .await
         }
 
+        /// The agent starts one background job that the row holds until a
+        /// file exists (`command` is a [`held_job`]), with a timeout the row
+        /// cannot outlast ([`held_background_job`]): on the shell's default
+        /// of 30 seconds a slow run of the row lets the job end by its
+        /// timeout, and that end is told to the agent as any other.
+        async fn start_held_job(&self, call_id: &str, command: &str) -> String {
+            self.start_job_with(call_id, held_background_job(command))
+                .await
+        }
+
         async fn start_job_with(&self, call_id: &str, call: serde_json::Value) -> String {
             let row = self.host.row;
             self.host.stand_in.push(call_id, "shell", call);
@@ -5161,6 +5210,65 @@ mod job_end_wakes_starter_rows {
             }
         }
 
+        /// Waits until the session's operation registry holds the end of
+        /// `job_id`: its completion feed is what a turn's next request, and
+        /// a wake, read. `false` when `deadline` passes first.
+        async fn end_in_the_registry_by(&self, job_id: &str, deadline: Instant) -> bool {
+            loop {
+                let registry = self
+                    .host
+                    .adapter
+                    .ops_lifecycle_registry(&self.session_id)
+                    .await;
+                let ended = registry.is_some_and(|registry| {
+                    let feed = registry.completion_feed_handle();
+                    // An operation's display name holds its job's id.
+                    meerkat_core::completion_feed::CompletionFeed::list_since(&*feed, 0)
+                        .entries
+                        .iter()
+                        .any(|entry| entry.display_name.contains(job_id))
+                });
+                if ended {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(SAMPLE).await;
+            }
+        }
+
+        /// Beside a turn that starts a background job with the call
+        /// `start_call` and then runs a foreground call held on `release`
+        /// ([`held_foreground_call`]): waits until the session's registry
+        /// holds that job's end, then lets the foreground call go. Whether
+        /// the end came within the job-end bound; the call is let go either
+        /// way, so the turn ends.
+        async fn let_go_once_its_job_ended(&self, start_call: &str, release: &Path) -> bool {
+            let deadline = Instant::now() + JOB_END_BOUND;
+            let mut ended = false;
+            while !ended && Instant::now() < deadline {
+                let job_id = self
+                    .host
+                    .stand_in
+                    .answer(start_call)
+                    .as_deref()
+                    .and_then(job_id_in);
+                ended = match job_id {
+                    Some(job_id) => {
+                        self.end_in_the_registry_by(&job_id, Instant::now() + SAMPLE)
+                            .await
+                    }
+                    None => {
+                        tokio::time::sleep(SAMPLE).await;
+                        false
+                    }
+                };
+            }
+            std::fs::write(release, b"go").expect("let the foreground call go");
+            ended
+        }
+
         /// How many events named `name` arrived at or after `from_ms`.
         fn events_named(&self, name: &str, from_ms: u128) -> usize {
             self.events
@@ -5218,6 +5326,22 @@ mod job_end_wakes_starter_rows {
         )
     }
 
+    /// The `shell` call of a foreground command that a row holds until a file
+    /// exists: the turn stays in that call until the row lets it go. It
+    /// stands where a fixed sleep stood for "a job ends while the turn runs":
+    /// the row lets the call go once the job's end is in the session's
+    /// registry, however long a loaded host takes over that, so the turn's
+    /// next request carries the end.
+    fn held_foreground_call(release: &Path) -> serde_json::Value {
+        serde_json::json!({
+            "command": format!(
+                "while [ ! -f '{}' ]; do sleep 0.05; done",
+                release.display()
+            ),
+            "timeout_secs": HELD_JOB_TIMEOUT_SECS,
+        })
+    }
+
     /// The acceptance row. The agent starts a background job in its own turn
     /// and goes idle; the job's end, and nothing else, gives it one run; the
     /// agent's observed next action in that run is derived from the matched
@@ -5238,7 +5362,9 @@ mod job_end_wakes_starter_rows {
             ("twin", "r1_twin_start", TWIN_RESULT),
         ] {
             let release = host.temp.path().join(format!("RELEASE-{round}"));
-            let job_id = agent.start_job(call_id, &held_job(&release, result)).await;
+            let job_id = agent
+                .start_held_job(call_id, &held_job(&release, result))
+                .await;
 
             // Idle, by reads that are not the stand-in's: the start turn's
             // own completion returned above, the service says no turn runs,
@@ -5266,6 +5392,12 @@ mod job_end_wakes_starter_rows {
             let released_at = host.now();
             std::fs::write(&release, b"go").expect("release the job");
             let woke = host.request_after(requests_idle, JOB_END_BOUND).await;
+            // The woken run is waited for until it is over, however long a
+            // loaded host takes over it. The quiet window after it is for a
+            // second run.
+            let run_over = agent
+                .no_run_in_flight_by(released_at, Instant::now() + TURN_BOUND)
+                .await;
             tokio::time::sleep(QUIET_WINDOW).await;
             agent.print_events(released_at);
 
@@ -5277,7 +5409,7 @@ mod job_end_wakes_starter_rows {
             let acted: Vec<Acted> = host.stand_in.acted().split_off(acts_idle);
             let used = host.stand_in.result_used_for(&job_id);
             println!(
-                "OBS {row} {round}: after the release (+{released_at} ms) woke={woke}; new model requests {new_requests}; runs started {runs_started}, completed {runs_completed}"
+                "OBS {row} {round}: after the release (+{released_at} ms) woke={woke}; no run in flight before the quiet window: {run_over}; new model requests {new_requests}; runs started {runs_started}, completed {runs_completed}"
             );
             println!(
                 "OBS {row} {round}: job blocks in the new part of the first new request: {blocks:?}"
@@ -5505,7 +5637,7 @@ mod job_end_wakes_starter_rows {
         assert_eq!(here.host_prompt("say ok").await, "completed");
         let release = host.temp.path().join("RELEASE");
         let job_id = other
-            .start_job("r4_start", &held_job(&release, "r4-token"))
+            .start_held_job("r4_start", &held_job(&release, "r4-token"))
             .await;
         let requests_idle = host.stand_in.calls();
 
@@ -6219,19 +6351,25 @@ mod job_end_wakes_starter_rows {
         let row = host.row;
         let agent = host.agent().await;
         // One turn: the agent starts a short job, then runs a foreground
-        // command that outlasts it, so the job ends while the turn runs.
+        // command that the row holds until the job's end is in the session's
+        // registry, so the job ends while the turn runs.
+        let busy = host.temp.path().join("R6-BUSY-GO");
         host.stand_in.push(
             "r6_start",
             "shell",
             serde_json::json!({ "command": "printf r6-token", "background": true }),
         );
-        host.stand_in.push(
-            "r6_busy",
-            "shell",
-            serde_json::json!({ "command": "sleep 2" }),
-        );
+        host.stand_in
+            .push("r6_busy", "shell", held_foreground_call(&busy));
         let from = host.now();
-        let outcome = agent.host_prompt(START_PROMPT).await;
+        let (outcome, ended_in_the_turn) = tokio::join!(
+            agent.host_prompt(START_PROMPT),
+            agent.let_go_once_its_job_ended("r6_start", &busy)
+        );
+        assert!(
+            ended_in_the_turn,
+            "staging: the job's end did not reach the session's registry while the turn's call was held"
+        );
         let job_id = job_id_in(&host.stand_in.answer("r6_start").unwrap_or_default())
             .expect("the start call's answer names no job id");
         let requests_after_turn = host.stand_in.calls();
@@ -6567,6 +6705,12 @@ mod job_end_wakes_starter_rows {
         let woke_again = host
             .request_after(requests_after_prompt, JOB_END_BOUND)
             .await;
+        // The run that end started is waited for until it is over: the row
+        // counts the requests made so far once it is, and a request of that
+        // run must not be taken for the held job's.
+        let run_after_prompt_over = agent
+            .no_run_in_flight_by(prompt_from, Instant::now() + TURN_BOUND)
+            .await;
         tokio::time::sleep(QUIET_WINDOW).await;
         agent.print_events(prompt_from);
         let runs_after_prompt = agent.events_named("run_started", prompt_from);
@@ -6579,7 +6723,7 @@ mod job_end_wakes_starter_rows {
             .filter(|block| block.persisted)
             .collect();
         println!(
-            "OBS {row} after the host's prompt on the same session: job {job_after_prompt}; its end woke the agent: {woke_again}; runs started since the prompt {runs_after_prompt}; the durable record in the new run's first request: {record_after:?}"
+            "OBS {row} after the host's prompt on the same session: job {job_after_prompt}; its end woke the agent: {woke_again}; no run in flight before the quiet window: {run_after_prompt_over}; runs started since the prompt {runs_after_prompt}; the durable record in the new run's first request: {record_after:?}"
         );
 
         // The job the agent held through all of it ends last.
@@ -6666,7 +6810,7 @@ mod job_end_wakes_starter_rows {
         host.stand_in.on_job_block(OnJobBlock::UseResult);
         let release = host.temp.path().join("RELEASE");
         let own = agent
-            .start_job("r11_start", &held_job(&release, "r11-own-result"))
+            .start_held_job("r11_start", &held_job(&release, "r11-own-result"))
             .await;
         let requests_idle = host.stand_in.calls();
         let from = host.now();
@@ -6757,7 +6901,7 @@ mod job_end_wakes_starter_rows {
             .spawn_job_for_call(
                 &held_job(&release_holder, "q1-holder-result"),
                 None,
-                30,
+                HELD_JOB_TIMEOUT_SECS,
                 "q1-host-call",
             )
             .await
@@ -6767,7 +6911,7 @@ mod job_end_wakes_starter_rows {
         // The agent's own job: over the limit, so it waits.
         let release_own = host.temp.path().join("RELEASE-own");
         let own = agent
-            .start_job("q1_start", &held_job(&release_own, RESULT))
+            .start_held_job("q1_start", &held_job(&release_own, RESULT))
             .await;
         let receipt = host.stand_in.answer("q1_start").unwrap_or_default();
         let (own_record_waiting, _) = host.durable(&own).await;
@@ -7024,7 +7168,7 @@ mod job_end_wakes_starter_rows {
             host.stand_in.push(
                 call_id,
                 "shell",
-                serde_json::json!({ "command": held_job(&release, result), "background": true }),
+                held_background_job(&held_job(&release, result)),
             );
         }
         // The turn's last answer waits for the row.
@@ -7045,14 +7189,25 @@ mod job_end_wakes_starter_rows {
             std::fs::write(&release, b"go").expect("release both jobs");
             let first_end = host.durable_terminal_within(&first, JOB_END_BOUND).await;
             let second_end = host.durable_terminal_within(&second, JOB_END_BOUND).await;
-            // Both ends are in the registry before the turn may end.
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Both ends are in the session's registry before the turn may
+            // end.
+            let registry_deadline = Instant::now() + JOB_END_BOUND;
+            let first_in_the_registry = agent
+                .end_in_the_registry_by(&first, registry_deadline)
+                .await;
+            let second_in_the_registry = agent
+                .end_in_the_registry_by(&second, registry_deadline)
+                .await;
             println!(
-                "OBS {row} both jobs ended while the turn waited for its last answer (+{} ms): {first} {first_end:?}; {second} {second_end:?}; model requests so far {}",
+                "OBS {row} both jobs ended while the turn waited for its last answer (+{} ms): {first} {first_end:?}; {second} {second_end:?}; in the session's registry: {first_in_the_registry}, {second_in_the_registry}; model requests so far {}",
                 host.now(),
                 host.stand_in.calls()
             );
             assert!(first_end.is_some() && second_end.is_some(), "a job did not end");
+            assert!(
+                first_in_the_registry && second_in_the_registry,
+                "staging: an end did not reach the session's registry while the turn's last answer was held"
+            );
             std::fs::write(&answer, b"go").expect("let the turn end");
             (first, second)
         })
@@ -7065,6 +7220,12 @@ mod job_end_wakes_starter_rows {
         );
         let turn_ended_at = host.now();
         let woke = host.request_after(requests_after_turn, JOB_END_BOUND).await;
+        // The woken run acts on one result per request: it is waited for
+        // until it is over, however long a loaded host takes over it. The
+        // quiet window after it is for a second run.
+        let run_over = agent
+            .no_run_in_flight_by(turn_ended_at, Instant::now() + TURN_BOUND)
+            .await;
         tokio::time::sleep(QUIET_WINDOW).await;
         agent.print_events(from);
         let runs = agent.events_named("run_started", turn_ended_at);
@@ -7081,7 +7242,7 @@ mod job_end_wakes_starter_rows {
             host.stand_in.result_used_for(&second),
         );
         println!(
-            "OBS {row} after the turn ended (+{turn_ended_at} ms): woke={woke}; runs started {runs}; durable records in the new run's first request: {records:?}; the results the agent used: {used:?}"
+            "OBS {row} after the turn ended (+{turn_ended_at} ms): woke={woke}; no run in flight before the quiet window: {run_over}; runs started {runs}; durable records in the new run's first request: {records:?}; the results the agent used: {used:?}"
         );
 
         // A later turn of the host's: each record is in the transcript once.
@@ -7771,6 +7932,29 @@ mod job_end_wakes_starter_rows {
         job_id
     }
 
+    /// [`host_job_ended`] while a turn of the agent is in a foreground call
+    /// held on `release` ([`held_foreground_call`]): the call is let go once
+    /// the session's registry holds the job's end, so the turn's next
+    /// request carries it however long a loaded host takes over the job.
+    async fn host_job_ended_in_a_held_call(
+        host: &Host,
+        agent: &Agent<'_>,
+        command: &str,
+        call: &str,
+        release: &Path,
+    ) -> String {
+        let job_id = host_job_ended(host, agent, command, call).await;
+        let in_the_registry = agent
+            .end_in_the_registry_by(&job_id, Instant::now() + JOB_END_BOUND)
+            .await;
+        std::fs::write(release, b"go").expect("let the foreground call go");
+        assert!(
+            in_the_registry,
+            "staging: the host job's end did not reach the session's registry while the turn's call was held"
+        );
+        job_id
+    }
+
     /// How many `background_job_completed` events the session's channel
     /// carried at or after `from_ms`.
     fn job_end_events(agent: &Agent<'_>, from_ms: u128) -> usize {
@@ -7794,7 +7978,7 @@ mod job_end_wakes_starter_rows {
         // registration.
         let keep = host.temp.path().join("RELEASE-KEEP");
         let kept = agent
-            .start_job("r13_keep", &held_job(&keep, "r13-kept"))
+            .start_held_job("r13_keep", &held_job(&keep, "r13-kept"))
             .await;
         let from = host.now();
         let job_id = host_job_ended(&host, &agent, "printf r13-token", "r13-host-call").await;
@@ -7874,22 +8058,27 @@ mod job_end_wakes_starter_rows {
         let row = host.row;
         let agent = host.agent().await;
         // One turn: the agent starts a job, then runs a foreground command
-        // that outlasts it, so the job ends while the turn runs and the
-        // turn's next request carries the notice. The provider fails that
-        // request.
+        // that the row holds until the job's end is in the session's
+        // registry, so the job ends while the turn runs and the turn's next
+        // request carries the notice. The provider fails that request.
+        let busy = host.temp.path().join("R14-BUSY-GO");
         host.stand_in.push(
             "r14_start",
             "shell",
             serde_json::json!({ "command": "sleep 1; printf r14-token", "background": true }),
         );
-        host.stand_in.push(
-            "r14_busy",
-            "shell",
-            serde_json::json!({ "command": "sleep 4" }),
-        );
+        host.stand_in
+            .push("r14_busy", "shell", held_foreground_call(&busy));
         host.stand_in.fail_next_job_block_requests(1);
         let from = host.now();
-        let failed_turn = agent.host_prompt(START_PROMPT).await;
+        let (failed_turn, ended_in_the_turn) = tokio::join!(
+            agent.host_prompt(START_PROMPT),
+            agent.let_go_once_its_job_ended("r14_start", &busy)
+        );
+        assert!(
+            ended_in_the_turn,
+            "staging: the job's end did not reach the session's registry while the turn's call was held"
+        );
         let job_id = job_id_in(&host.stand_in.answer("r14_start").unwrap_or_default())
             .expect("the start call's answer names no job id");
         let after_failed = host.stand_in.calls();
@@ -8003,7 +8192,7 @@ mod job_end_wakes_starter_rows {
         // registration.
         let keep = host.temp.path().join("RELEASE-KEEP");
         let kept = agent
-            .start_job("r16_keep", &held_job(&keep, "r16-kept"))
+            .start_held_job("r16_keep", &held_job(&keep, "r16-kept"))
             .await;
         let from = host.now();
         let first = host_job_ended(&host, &agent, "printf r16-first", "r16-first-call").await;
@@ -8068,7 +8257,7 @@ mod job_end_wakes_starter_rows {
         // registration.
         let keep = host.temp.path().join("RELEASE-KEEP");
         let kept = agent
-            .start_job("r17_keep", &held_job(&keep, "r17-kept"))
+            .start_held_job("r17_keep", &held_job(&keep, "r17-kept"))
             .await;
         let from = host.now();
         let taken = host_job_ended(&host, &agent, "printf r17-taken", "r17-taken-call").await;
@@ -8137,7 +8326,7 @@ mod job_end_wakes_starter_rows {
         // registration.
         let keep = host.temp.path().join("RELEASE-KEEP");
         let kept = agent
-            .start_job("r18_keep", &held_job(&keep, "r18-kept"))
+            .start_held_job("r18_keep", &held_job(&keep, "r18-kept"))
             .await;
         let from = host.now();
         let job_id = host_job_ended(&host, &agent, "printf r18-token", "r18-host-call").await;
@@ -8323,11 +8512,11 @@ mod job_end_wakes_starter_rows {
         tag: &str,
         cancel: bool,
     ) -> UnfinishedTurn {
-        host.stand_in.push(
-            &format!("{tag}_busy"),
-            "shell",
-            serde_json::json!({ "command": "sleep 4" }),
-        );
+        // The foreground command is held until the host job's end is in the
+        // session's registry.
+        let busy = host.temp.path().join(format!("{tag}-BUSY-GO"));
+        host.stand_in
+            .push(&format!("{tag}_busy"), "shell", held_foreground_call(&busy));
         if cancel {
             let never = host.temp.path().join("NEVER-RELEASED");
             *host
@@ -8342,11 +8531,12 @@ mod job_end_wakes_starter_rows {
         let meanwhile = async {
             // The turn's first request is out: its foreground command runs.
             let first_sent = host.request_after(before, TURN_BOUND).await;
-            let job_id = host_job_ended(
+            let job_id = host_job_ended_in_a_held_call(
                 host,
                 agent,
                 &format!("printf {tag}-token"),
                 &format!("{tag}-host-call"),
+                &busy,
             )
             .await;
             // The turn's second request carries the notice.
@@ -8939,16 +9129,14 @@ mod job_end_wakes_starter_rows {
         let host = Host::open("R27").await;
         let row = host.row;
         let agent = host.agent().await;
-        host.stand_in.push(
-            "r27_busy_one",
-            "shell",
-            serde_json::json!({ "command": "sleep 3" }),
-        );
-        host.stand_in.push(
-            "r27_busy_two",
-            "shell",
-            serde_json::json!({ "command": "sleep 3" }),
-        );
+        // Each foreground command is held until the end of the host's job
+        // that ends during it is in the session's registry.
+        let busy_one = host.temp.path().join("R27-BUSY-ONE-GO");
+        let busy_two = host.temp.path().join("R27-BUSY-TWO-GO");
+        host.stand_in
+            .push("r27_busy_one", "shell", held_foreground_call(&busy_one));
+        host.stand_in
+            .push("r27_busy_two", "shell", held_foreground_call(&busy_two));
         let never = host.temp.path().join("NEVER-RELEASED");
         *host
             .stand_in
@@ -8965,12 +9153,25 @@ mod job_end_wakes_starter_rows {
         let meanwhile = async {
             // The first command runs; the first job ends during it.
             let first_sent = host.request_after(before, TURN_BOUND).await;
-            let first = host_job_ended(&host, &agent, "printf r27-first", "r27-first-call").await;
+            let first = host_job_ended_in_a_held_call(
+                &host,
+                &agent,
+                "printf r27-first",
+                "r27-first-call",
+                &busy_one,
+            )
+            .await;
             // The second request tells the first end and starts the second
             // command; the second job ends during it.
             let second_sent = host.request_after(before + 1, TURN_BOUND).await;
-            let second =
-                host_job_ended(&host, &agent, "printf r27-second", "r27-second-call").await;
+            let second = host_job_ended_in_a_held_call(
+                &host,
+                &agent,
+                "printf r27-second",
+                "r27-second-call",
+                &busy_two,
+            )
+            .await;
             // The third request tells the second end and is held.
             let third_sent = host.request_after(before + 2, TURN_BOUND).await;
             let interrupted = format!(
@@ -9207,16 +9408,23 @@ mod job_end_wakes_starter_rows {
         let host = Host::open("R29").await;
         let row = host.row;
         let agent = host.agent().await;
-        host.stand_in.push(
-            "r29_busy",
-            "shell",
-            serde_json::json!({ "command": "sleep 3" }),
-        );
+        // The foreground command is held until the host job's end is in the
+        // session's registry.
+        let busy = host.temp.path().join("R29-BUSY-GO");
+        host.stand_in
+            .push("r29_busy", "shell", held_foreground_call(&busy));
         let from = host.now();
         let before = host.stand_in.calls();
         let meanwhile = async {
             let first_sent = host.request_after(before, TURN_BOUND).await;
-            let job_id = host_job_ended(&host, &agent, "printf r29-token", "r29-host-call").await;
+            let job_id = host_job_ended_in_a_held_call(
+                &host,
+                &agent,
+                "printf r29-token",
+                "r29-host-call",
+                &busy,
+            )
+            .await;
             (first_sent, job_id)
         };
         let (settling_turn, (first_sent, job_id)) =
@@ -9500,7 +9708,7 @@ mod job_end_wakes_starter_rows {
         // is idle, as in R13.
         let keep = host.temp.path().join("RELEASE-KEEP");
         let kept = agent
-            .start_job("r34_keep", &held_job(&keep, "r34-kept"))
+            .start_held_job("r34_keep", &held_job(&keep, "r34-kept"))
             .await;
         let from = host.now();
         let idle = host.stand_in.calls();
@@ -10089,17 +10297,23 @@ mod job_end_wakes_starter_rows {
         let session_id = agent.session_id.clone();
         let from = host.now();
 
-        // The settled end: told in a turn that completes.
-        host.stand_in.push(
-            "r33_busy",
-            "shell",
-            serde_json::json!({ "command": "sleep 3" }),
-        );
+        // The settled end: told in a turn that completes. Its foreground
+        // command is held until the host job's end is in the session's
+        // registry.
+        let settled_busy = host.temp.path().join("R33-SETTLED-BUSY-GO");
+        host.stand_in
+            .push("r33_busy", "shell", held_foreground_call(&settled_busy));
         let before = host.stand_in.calls();
         let meanwhile = async {
             let first_sent = host.request_after(before, TURN_BOUND).await;
-            let job_id =
-                host_job_ended(&host, &agent, "printf r33-settled", "r33-settled-call").await;
+            let job_id = host_job_ended_in_a_held_call(
+                &host,
+                &agent,
+                "printf r33-settled",
+                "r33-settled-call",
+                &settled_busy,
+            )
+            .await;
             (first_sent, job_id)
         };
         let (settling_turn, (first_sent, settled)) =
@@ -10274,20 +10488,26 @@ mod job_end_wakes_starter_rows {
         // session's tools: the host's realm on the session's registry.
         let route = host.host_route_manager(&session_id).await;
         // One turn: the agent starts a short job, then runs a foreground
-        // command that outlasts it, so the job ends while the turn runs.
+        // command that the row holds until the job's end is in the session's
+        // registry, so the job ends while the turn runs.
+        let busy = host.temp.path().join("R34-BUSY-GO");
         host.stand_in.push(
             "r34_start",
             "shell",
             serde_json::json!({ "command": "printf r34-token", "background": true }),
         );
-        host.stand_in.push(
-            "r34_busy",
-            "shell",
-            serde_json::json!({ "command": "sleep 2" }),
-        );
+        host.stand_in
+            .push("r34_busy", "shell", held_foreground_call(&busy));
         let from = host.now();
         let before = host.stand_in.calls();
-        let settling_turn = agent.host_prompt(START_PROMPT).await;
+        let (settling_turn, ended_in_the_turn) = tokio::join!(
+            agent.host_prompt(START_PROMPT),
+            agent.let_go_once_its_job_ended("r34_start", &busy)
+        );
+        assert!(
+            ended_in_the_turn,
+            "staging: the job's end did not reach the session's registry while the turn's call was held"
+        );
         let job_id = job_id_in(&host.stand_in.answer("r34_start").unwrap_or_default())
             .expect("the start call's answer names no job id");
         let after_settled = host.stand_in.calls();

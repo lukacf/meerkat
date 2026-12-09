@@ -197,6 +197,9 @@ pub use meerkat_core::{
     // Tool category override (tri-state for resume upgrade semantics)
     ToolCategoryOverride,
     ToolDef,
+    // What the host of a build says about tool discovery
+    ToolDiscovery,
+    ToolDiscoveryMode,
     ToolGateway,
     ToolGatewayBuilder,
     // Canonical typed tool identity (K8a fold)
@@ -661,6 +664,7 @@ pub mod controller_route;
 mod factory;
 #[cfg(not(target_arch = "wasm32"))]
 mod host_auth;
+mod inline_by_choice;
 mod kept_native_tools;
 #[cfg(not(target_arch = "wasm32"))]
 mod mcp_service_secrets;

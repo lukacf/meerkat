@@ -172,6 +172,7 @@ pub mod store;
 pub mod terminal_status;
 pub mod tool_grant;
 pub mod traits;
+mod worker_wait;
 
 use meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata as RuntimeStampedTurnMetadata;
 use std::any::Any;

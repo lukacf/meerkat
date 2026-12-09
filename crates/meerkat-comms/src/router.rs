@@ -27,7 +27,7 @@ use crate::signed_extras::{BesideEnvelope, SignedKindExtras};
 #[cfg(target_arch = "wasm32")]
 use crate::tokio;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::transport::codec::{EnvelopeFrame, TransportCodec};
+use crate::transport::codec::{EnvelopeFrame, RawFrameCodec, ReceivedFrame, decode_envelope_frame};
 use crate::transport::{PeerAddr, TransportError};
 use crate::trust::{TrustEntry, TrustError, TrustStore, TrustedPeersView};
 use crate::types::{Envelope, MessageKind};
@@ -1009,7 +1009,7 @@ impl Router {
         let sent_id = frame.envelope.id;
         let sent_to = frame.envelope.to;
 
-        let mut framed = Framed::new(stream, TransportCodec::new(self.config.max_message_bytes));
+        let mut framed = Framed::new(stream, RawFrameCodec::new(self.config.max_message_bytes));
         framed.send(frame).await?;
         if wait_for_ack {
             match tokio::time::timeout(
@@ -1018,23 +1018,41 @@ impl Router {
             )
             .await
             {
-                Ok(Some(Ok(frame))) => {
-                    // Validate ACK: signature, sender, recipient, and in_reply_to
-                    if let MessageKind::Ack { in_reply_to } = frame.envelope.kind {
-                        if self.require_peer_auth {
-                            if !frame.verify_signature() {
-                                return Ok(HandOver::AnsweredOtherwise);
-                            }
-                            if frame.envelope.from != sent_to {
-                                return Ok(HandOver::AnsweredOtherwise);
-                            }
-                            // Verify ACK is addressed to us (prevents misrouted/injected ACKs)
-                            if frame.envelope.to != self.keypair.public_key() {
-                                return Ok(HandOver::AnsweredOtherwise);
-                            }
-                        } else if frame.envelope.to != self.keypair.public_key() {
+                Ok(Some(Ok(raw))) => {
+                    let frame = if self.require_peer_auth {
+                        // The answer is checked before it is decoded: its
+                        // signature, that it comes from the peer the frame
+                        // was sent to, and that it is addressed to this
+                        // identity (prevents misrouted/injected ACKs).
+                        let Ok(received) = ReceivedFrame::read(raw) else {
+                            return Ok(HandOver::Unanswered);
+                        };
+                        let Some(header) = received.envelope_header() else {
+                            return Ok(HandOver::Unanswered);
+                        };
+                        let Some(verified) = received.verify_envelope(header) else {
+                            return Ok(HandOver::AnsweredOtherwise);
+                        };
+                        let header = verified.header();
+                        if header.from != sent_to || header.to != self.keypair.public_key() {
                             return Ok(HandOver::AnsweredOtherwise);
                         }
+                        let Ok(frame) = verified.decode() else {
+                            return Ok(HandOver::Unanswered);
+                        };
+                        frame
+                    } else {
+                        let Ok(frame) = decode_envelope_frame(raw) else {
+                            return Ok(HandOver::Unanswered);
+                        };
+                        // Verify ACK is addressed to us (prevents misrouted/injected ACKs)
+                        if frame.envelope.to != self.keypair.public_key() {
+                            return Ok(HandOver::AnsweredOtherwise);
+                        }
+                        frame
+                    };
+                    // Validate ACK: kind and in_reply_to
+                    if let MessageKind::Ack { in_reply_to } = frame.envelope.kind {
                         if in_reply_to != sent_id {
                             return Ok(HandOver::AnsweredOtherwise);
                         }
@@ -1704,7 +1722,8 @@ impl Router {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         use crate::transport::send_status_frame::{
-            PeerFrame, PeerFrameCodec, SendStatusBody, SendStatusFrame,
+            SendStatusBody, SendStatusFrame, UncheckedFrame, VerifiedSendStatus,
+            decode_unchecked_frame,
         };
         use meerkat_core::PeerSendUnanswered;
 
@@ -1719,32 +1738,50 @@ impl Router {
         let question_id = question.id;
         let mut framed = Framed::new(
             &mut stream,
-            PeerFrameCodec::new(self.config.max_message_bytes),
+            RawFrameCodec::new(self.config.max_message_bytes),
         );
         framed
             .send(question)
             .await
             .map_err(|_| PeerSendUnanswered::PeerNotReachable)?;
-        let received = match tokio::time::timeout(
+        let raw = match tokio::time::timeout(
             Duration::from_secs(self.config.ack_timeout_secs),
             framed.next(),
         )
         .await
         {
-            Ok(Some(Ok(PeerFrame::SendStatus(received)))) => received,
+            Ok(Some(Ok(raw))) => raw,
             _ => return Err(PeerSendUnanswered::PeerCannotAnswer),
         };
-        let from_the_peer = !self.require_peer_auth
-            || (received.verify_signature() && received.frame.from == to_pubkey);
-        let to_this_identity = received.frame.to == self.keypair.public_key();
+        let this_identity = self.keypair.public_key();
+        let received = if self.require_peer_auth {
+            // The answer is checked before it is decoded: it is a status
+            // frame, its signature holds, it comes from the peer the
+            // question was sent to and it is addressed to this identity.
+            let checked = ReceivedFrame::read(raw).ok().and_then(|received| {
+                let header = received.send_status_header()?;
+                let verified = received.verify_send_status(header)?;
+                let header = verified.header();
+                (header.from == to_pubkey && header.to == this_identity).then_some(verified)
+            });
+            match checked.map(VerifiedSendStatus::decode) {
+                Some(Ok(frame)) => frame,
+                _ => return Err(PeerSendUnanswered::PeerCannotAnswer),
+            }
+        } else {
+            match decode_unchecked_frame(raw) {
+                Ok(UncheckedFrame::SendStatus(frame)) if frame.to == this_identity => frame,
+                _ => return Err(PeerSendUnanswered::PeerCannotAnswer),
+            }
+        };
         let SendStatusBody::Answer {
             in_reply_to,
             answer,
-        } = received.frame.send_status
+        } = received.send_status
         else {
             return Err(PeerSendUnanswered::PeerCannotAnswer);
         };
-        if !(from_the_peer && to_this_identity && in_reply_to == question_id) {
+        if in_reply_to != question_id {
             return Err(PeerSendUnanswered::PeerCannotAnswer);
         }
         Ok(answer)
@@ -1963,10 +2000,13 @@ fn should_wait_for_ack(kind: &MessageKind) -> bool {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 pub(crate) mod tests {
+    mod answer_order_rows;
+
     use super::*;
     use crate::identity::PubKey;
     use crate::inbox::Inbox;
     use crate::peer_meta::PeerMeta;
+    use crate::transport::codec::TransportCodec;
 
     fn test_router() -> Router {
         let (_inbox, inbox_sender) = Inbox::new_transport_only();

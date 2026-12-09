@@ -1,0 +1,17 @@
+# Workflow lint fixture support: a composite action with one required input.
+# The fixtures use it from scripts/tests/fixtures/workflow-lint; no workflow
+# under .github/workflows does.
+name: Fixture action
+description: A composite action with one required input, for the workflow lint fixtures.
+inputs:
+  component:
+    description: The component the step names.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Show the component
+      shell: bash
+      env:
+        COMPONENT: ${{ inputs.component }}
+      run: echo "${COMPONENT}"

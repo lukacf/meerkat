@@ -34382,6 +34382,13 @@ impl MobActor {
                     let result = Box::pin(self.seal_declared_roster(desired, intent_named)).await;
                     let _ = reply_tx.send(result);
                 }
+                MobCommand::PreviewDeclaredEntries {
+                    declarations,
+                    reply_tx,
+                } => {
+                    let result = Box::pin(self.preview_declared_entries(declarations)).await;
+                    let _ = reply_tx.send(result);
+                }
                 MobCommand::OpenDeclaredApply { reply_tx } => {
                     let result = self.open_declared_apply().map(|verdict| {
                         if verdict == mob_dsl::DeclaredApplyOpenVerdict::Opened {

@@ -1,0 +1,21 @@
+# Workflow lint fixture support: a reusable workflow with one optional
+# input. The fixtures call it from scripts/tests/fixtures/workflow-lint;
+# GitHub runs reusable workflows only from .github/workflows, and nothing
+# runs this one.
+name: Fixture reusable workflow
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: The mode the caller selects.
+        required: false
+        default: warm
+        type: string
+jobs:
+  show:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Show the mode
+        env:
+          MODE: ${{ inputs.mode }}
+        run: echo "${MODE}"

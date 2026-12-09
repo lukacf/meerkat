@@ -3570,6 +3570,10 @@ impl MachineCleanupTaskSpawner {
             .worker_threads(2)
             .thread_name("meerkat-machine-cleanup")
             .thread_stack_size(stack_bytes)
+            // A task here that waits for an operations registry's durable
+            // write, or for its turn behind one, hands its worker back to
+            // this runtime (`crate::worker_wait`).
+            .on_thread_start(crate::worker_wait::mark_own_runtime_thread)
             .enable_all()
             .build()
             .map_err(|error| {

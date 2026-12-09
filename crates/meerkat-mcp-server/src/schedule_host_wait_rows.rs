@@ -422,7 +422,7 @@ async fn a_wait_an_agent_opened_ends_at_its_deadline_as_exactly_one_turn_on_the_
             wake.last_messages.contains(&item_id)
                 && wake
                     .last_messages
-                    .contains("its deadline passed and the item is still open"),
+                    .contains("its deadline passed and the item was still open then"),
             "the wake says which item and why: {}",
             wake.last_messages
         );

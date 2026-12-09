@@ -24,6 +24,12 @@ All notable changes to the Python SDK are documented here.
   - `usage` is the last field in each class, so existing positional
     arguments and positional patterns keep their meaning.
   - See the Meta changelog for what to add up and what not to.
+- `.agent_memory(distiller={...}, steward={...})` takes `guidance` in both
+  blocks: a deployment's text, at most 4096 bytes of UTF-8, on what belongs
+  in agent memory and what belongs in another system. The builder sends
+  the value as written; the gateway checks it at init and refuses a text
+  that is longer, empty, no string or holds a marker of its own section.
+  See the Meta changelog.
 - `handle.list_agent_memory_verdicts(identity, *, realm=None, cursor=None, limit=None)`
   reads the records of an identity that an open usage-audit verdict of the
   memory steward stands against (`meta/agent_memory/verdicts`). It returns
@@ -64,6 +70,16 @@ All notable changes to the Python SDK are documented here.
   start, and it names the listed agents only: a stored agent the roster no
   longer lists is not in it. The call takes no roster. A candidate launch
   answers it too; it wakes no agent and writes nothing.
+
+### Changed
+
+- `agent_memory`: a stage (`distiller`, `steward`, `hygienist`) that is
+  given `max_output_tokens` and `maxOutputTokens` with different values is
+  refused with a `ValueError` (`agent_memory <stage> got max_output_tokens
+  and maxOutputTokens with different values`). Such a call passed until
+  now, and `max_output_tokens` won without a word. The same value under
+  both spellings is forwarded, and either spelling alone is forwarded as
+  before.
 
 ## 0.9.21
 

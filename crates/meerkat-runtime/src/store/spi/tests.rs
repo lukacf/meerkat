@@ -2636,6 +2636,78 @@ async fn a_commit_dropped_after_a_chunk_batch_landed_does_not_poison_the_realm_a
         .expect("another scope commits");
 }
 
+// A dropped batch that deletes. The scope exists; a commit on a task
+// removes its only entry, which deletes the scope; the send applies the
+// delete and answers that its outcome is unknown, the head read and every
+// later send stay unavailable, and the task is aborted inside that settle.
+// The host no longer holds a scope the writer still knows at a version,
+// and the next re-acquire does not read that as another writer's. It is the
+// update the two chunk delete paths send (a delete with its previous version
+// known), reached here through a commit on a task.
+#[tokio::test(start_paused = true)]
+async fn a_commit_dropped_after_its_delete_landed_does_not_poison_the_realm_at_a_reacquire() {
+    let timing = FenceTiming::try_new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
+    let host = Arc::new(TestHost::with_timing(timing));
+    let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+        .await
+        .unwrap();
+    let id = ScopeId::new(TEST_FAMILY, "deleted");
+    commit_one(&realm, &id, one_entry())
+        .await
+        .expect("the scope is created and acknowledged");
+    let stored = host.scopes_of(ScopeKind::Record).len();
+    {
+        let mut faults = host.faults.lock().unwrap();
+        faults.indeterminate_after_apply = 1;
+        faults.load_head_unavailable = 1000;
+        faults.landed_retry_unavailable = 1000;
+    }
+    let sent = host.commits_started.load(Ordering::Acquire);
+    let call = {
+        let realm = Arc::clone(&realm);
+        let id = id.clone();
+        tokio::spawn(async move {
+            let guards = realm.lock_scopes(std::slice::from_ref(&id)).await;
+            let mut scopes = ArmedScopes::new(Arc::clone(&realm), guards);
+            scopes.arm();
+            scopes
+                .commit_in_place(vec![(0, ScopeDelta::Changes(vec![("entry".into(), None)]))])
+                .await
+        })
+    };
+    while host.commits_started.load(Ordering::Acquire) < sent + 2 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    {
+        let mut faults = host.faults.lock().unwrap();
+        faults.load_head_unavailable = 0;
+        faults.landed_retry_unavailable = 0;
+    }
+    assert_eq!(
+        host.scopes_of(ScopeKind::Record).len() + 1,
+        stored,
+        "the dropped call's delete landed"
+    );
+    assert!(
+        realm.scope_poisoned(&id),
+        "the dropped call poisoned its scope"
+    );
+    host.faults.lock().unwrap().renew_unavailable = 1;
+    // The renew at 1 s fails; the tick at 2 s re-acquires and lists.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        realm.realm_poisoned().is_none(),
+        "{:?}",
+        realm.realm_poisoned()
+    );
+    assert!(realm.lease_is_live());
+    commit_one(&realm, &ScopeId::new(TEST_FAMILY, "other"), one_entry())
+        .await
+        .expect("another scope commits");
+}
+
 // Unrun until the candidate's validation. A dispatch reads an open window at
 // once, with no host call. On a writer that one timed-out renew stopped, it
 // waits for the re-acquire (here the background one, whose listing answers

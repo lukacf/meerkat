@@ -1269,6 +1269,10 @@ fn the_store_gate_is_taken_exclusive_only_through_exclusive_gate() {
 // one of those scopes, or for the gate, is told that name (`handoff.rs`). A
 // method that passes another method's name, or none, fails here, and so
 // does a helper that calls another and does not pass its `name` on.
+//
+// The step by which a name reaches the record is read as well: `locked`
+// is in the list, so a helper that gives `locked` anything but its `name`
+// fails here too.
 #[test]
 fn every_store_call_names_its_own_method_to_the_scopes_it_locks() {
     let source = include_str!("runtime.rs");
@@ -1448,14 +1452,16 @@ mod source_guard {
     }
 
     /// The helpers through which a store call locks its scopes or takes the
-    /// gate whole.
-    pub(super) const STORE_CALL_HELPERS: [&str; 6] = [
+    /// gate whole. `locked` is the step by which `call` and `mutate` reach
+    /// the scopes: each passes its name on to it.
+    pub(super) const STORE_CALL_HELPERS: [&str; 7] = [
         "call",
         "mutate",
         "mob_host_scopes",
         "cross_scope_read",
         "cross_scope_read_per_runtime",
         "exclusive_gate",
+        "locked",
     ];
 
     /// Every call of such a helper on `self` in `code` (`self.<helper>(`,
@@ -1471,7 +1477,10 @@ mod source_guard {
         let patterns = STORE_CALL_HELPERS.map(|helper| (format!("self.{helper}("), helper));
         let mut calls = Vec::new();
         for at in 0..compact.len() {
-            if at > 0 && is_identifier(compact[at - 1]) {
+            // The byte before `self` in the code itself, not in its compact
+            // form: `myself.call(` is no call on `self`, and a call that
+            // follows a keyword (`match self.call(`) is one.
+            if origin[at] > 0 && is_identifier(code[origin[at] - 1]) {
                 continue;
             }
             for (pattern, helper) in &patterns {

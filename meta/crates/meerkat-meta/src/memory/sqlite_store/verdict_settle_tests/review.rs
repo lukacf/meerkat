@@ -550,7 +550,8 @@ async fn the_kept_revisions_are_the_ones_a_keep_settled() -> Result<(), Box<dyn 
 
 /// A purge of a record's content blanks the reason of each keep on the
 /// revisions it blanks: a reason can quote its record. Who kept it, and
-/// when, stay.
+/// when, stay. The steward's rationale, which can restate the record too,
+/// is blanked with it.
 #[tokio::test]
 async fn a_purge_blanks_the_reason_of_a_keep() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
@@ -617,7 +618,8 @@ async fn a_purge_blanks_the_reason_of_a_keep() -> Result<(), Box<dyn Error>> {
             }))
         );
         assert_eq!(after.resolved_at_ms, row.resolved_at_ms);
-        assert_eq!(after.rationale, row.rationale);
+        assert!(!row.rationale.is_empty(), "{row:?}");
+        assert_eq!(after.rationale, "");
     }
     Ok(())
 }

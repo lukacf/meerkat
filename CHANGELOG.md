@@ -503,14 +503,17 @@ them.
   read sees the writes before it. The session's adapter around its
   WorkGraph tools keeps that order, and the time recorded for a WorkGraph
   call, and its deadline, now run from the response's dispatch: they
-  include the call's wait for the WorkGraph calls before it. A call cut by
-  its deadline while a write of it is under way in the store keeps its
-  place until that write has been made and told, so the session's next
-  WorkGraph call is applied after it; a call cut at any other point lets
-  the next one start at once. The cost: that next call waits for the cut
-  write, which is at most the store's wait for the file's write lock (one
-  minute) and the write itself, and its own deadline runs meanwhile. A host
-  that hands the bare tool surface to an agent, with no
+  include the call's wait for the WorkGraph calls before it. A WorkGraph
+  call that waits for its place keeps one of the places a round gives its
+  calls at a time (`tools.max_concurrent`, ten by default), so behind ten or
+  more WorkGraph calls of one response another tool of that response waits
+  for a place too. A call cut by its deadline while a write of it is under
+  way in the store keeps its place until that write has been made and told,
+  so the session's next WorkGraph call is applied after it; a call cut at
+  any other point lets the next one start at once. The cost: that next call
+  waits for the cut write, which is at most the store's wait for the file's
+  write lock (one minute) and the write itself, and its own deadline runs
+  meanwhile. A host that hands the bare tool surface to an agent, with no
   such adapter, gets no order: the store work of a response's calls then
   runs at the same time. What changes for a caller: a deadline or an abort
   can now end the caller while its transaction is still running; before,
@@ -533,20 +536,51 @@ them.
   When the runtime shuts down, a transaction that has begun runs to its end
   where the runtime waits for its blocking threads; a call whose work no
   blocking thread had begun is not run, and a caller still there is
-  answered `WorkGraphError::BackingStoreUnavailable`. Three kinds of tool
-  call still run their store work on the caller's thread, the wait for the
-  file's write lock included, and can still hold a runtime worker and the
-  other calls of their batch for that long. First, a work order input that
-  stands on an answer of the host, because its commit runs inside the
-  host's hold: on a host of mob members (the mob crate's work order host, a
-  Meerkat Meta gateway) that is every offer, accept, decline, withdrawal,
-  closure and sever between members or exchange counterparts. Second, the
+  answered `WorkGraphError::BackingStoreUnavailable`. A work order input
+  that stands on an answer of the host is handed over with the host's hold:
+  on a host of mob members (the mob crate's work order host, a Meerkat Meta
+  gateway) that is every offer, accept, decline, withdrawal, closure and
+  sever between members or exchange counterparts. The store begins its
+  write, and so waits for the file's write lock, before it asks the hold,
+  and the host's hold (`WorkOrderHostFacts::commit_while_current`) is now
+  asked on the blocking thread that runs the write, where it was asked on a
+  thread of the caller's runtime: a hold must not lean on the calling task
+  (a task-local value, a guard the task already holds) or on being on a
+  worker thread of the runtime. The notice a store gives its host's wait
+  timer after a commit (`WorkWaitTimer::wakes_may_be_owed`) is given on
+  that blocking thread too, for every write. `WorkGraphStore`
+  gains one provided method for it, `commit_order_step_held`, which takes a
+  hold the caller owns; its provided body calls `commit_order_step_while`
+  on the caller's thread, so a store written against the earlier trait, and
+  a store that wraps another and forwards the borrowed form, answer as they
+  did. Two kinds of tool call still run their store work on the caller's
+  thread, the wait for the file's write lock included, and can still hold a
+  runtime worker and the other calls of their batch for that long: the
   responsibility register's tools (`workgraph_register_*`), whose store is
-  not handed over. Third, the short read by which `workgraph_wait` on a
+  not handed over, and the short read by which `workgraph_wait` on a
   checklist and `workgraph_wait_status` ask whether the store keeps named
   audiences. A keyed create under a host's admission fence runs on the
   caller's thread as before, and so does a call made with no tokio runtime;
   the attention ledger is not handed over. Nothing stored changes.
+- SQLite realms: opening a stored session reads less of it. A load checks
+  the session's stored head against its rows, and that check read some of
+  the session's compaction records twice: the ones made since the head's
+  lineage was last re-based, which is every record the store keeps for a
+  session of up to four compactions under the default retention, and
+  between none and all of them for an older session. It reads each record
+  once now. The check also fetched rows of the transcript more than once.
+  Where no compaction was made since the head's lineage was last re-based,
+  it now fetches each row once: that is a session that never compacted and
+  has grown since it was first stored, whose rows were each fetched twice,
+  and a session whose latest compaction re-based the lineage, where the
+  rows that compaction left were fetched twice and the rows added since
+  three times. A session with a compaction made since then gains less: the
+  rows added after its latest compaction are fetched once less often, and
+  the rest of its transcript is fetched as often as before. A resume with a
+  run in flight checked the session's committed boundary twice and checks
+  it once. Every check is made as before and nothing stored changes; what a
+  caller can see is time, at a session's first use after a restart, where
+  several such loads follow each other, and right after a compaction.
 - The work order guidance (the built-in `work-orders` skill, now version 5)
   and the description of `workgraph_order_pending` say when an agent reads
   the offers made to it: once when its turn begins and when a party tells it
@@ -634,6 +668,27 @@ them.
   helper (`DelegationHelperRetirement::Retired`, `Failed` or `Pending`; the
   serialized outcome gains `retirement_pending: true` in the `Pending` case
   only).
+
+- A `delegate` whose helper finished its turn as the call's wait ended is
+  answered the result whenever the call learns of it while it still waits.
+  When its wait ended, the call cancelled the helper and then looked for a
+  finished turn for a quarter of a second only. A turn whose end reached the
+  call later than that (its last commit was slow, the host was busy) was
+  answered `delegate_helper_ended` with `reason: max_run_elapsed` and no
+  result, although the helper had finished and the call was still waiting
+  for the helper's retirement. The call now cancels and retires the helper
+  and goes on waiting for the turn's end beside that; once the helper is
+  gone it waits for as long as it waits for any helper's end. A turn that
+  had finished is answered as a result, as any completed turn is, and a call
+  whose own wait ends first answers the error it always answered, saying
+  what became of the helper. A deployment that configures nothing sees a
+  different answer only where a finished result was thrown away: a helper
+  that was cancelled in a model call or a tool call is answered what it was
+  answered before, and so is a helper that could not be retired or whose mob
+  no longer runs. One answer can come later than before: when the helper is
+  gone before the cancelled turn's end has reached the call, the call answers
+  when that end is delivered or when its own wait ends, where before it gave
+  up on that end a quarter of a second after the helper was gone.
 
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
   complete member state and topology epoch unchanged. The first recovery
@@ -876,6 +931,22 @@ them.
   leaves the wrapper in place and points `SCCACHE_PATH` at a pass-through
   that runs the compiler command; a job whose wrapper is sccache gets the
   empty wrapper as before. CI only.
+
+- **A journal read that one row stops names the row.** When a mob's journal
+  holds a row the running build cannot decode (a later build wrote an event
+  kind this one does not know, and the deployment went back to this one),
+  the SQLite mob store fails the read, as before, and its error now ends
+  with the row's cursor: `... (journal row at cursor 41)`. The decode's own
+  text still comes first, so a reader of the start of the text reads what
+  it read. This holds for the replay a mob's load makes, for `poll`, and
+  for the store's reads of the whole journal with no running mob (the
+  definition read, the owner read and the member binding history read).
+  The scans of the journal inside the store's own writes still give the
+  decode's text without the cursor. A start that fails on a journal, or
+  keeps a hosted mob aside for it, carries that text as its cause, so the
+  row is found without reading the journal by hand. Nothing else changes:
+  the row is not skipped, and the mob does not start.
+
 - Finalizing compaction usually avoids rebuilding the whole session memory index. With a memory
   store, a compaction's close took time that grew with the rows the
   session's conversation had put into memory: finalizing the compaction
@@ -915,6 +986,21 @@ them.
   the session's index loaded. This process's searches of that session can
   then return stale results, repeatedly, until the session's index is next
   built. Search results otherwise, and the stored format, are unchanged.
+
+- A finite switch turn that is consumed is named in the machine's restore
+  effect. `MeerkatMachine`'s `RestoreConsumedFiniteSwitchTurn` arm cleared
+  the turn's request id in its update and read it in its
+  `SwitchTurnFiniteOverrideRestored` effect, and an effect reads the state
+  the update leaves: the generated authority emitted the effect with an
+  empty request id, and `meerkat-machine-kernels` with the opt-in
+  `test-oracle` feature refused the input with an evaluation error. The arm
+  now leaves the id in place. After a consumed switch the machine's
+  in-memory state therefore holds the id of that request where it held
+  none. That state is not written to a store, the routing status reads the
+  id only while a turn override is active, and the next finite switch turn
+  replaces it, so what a session stores and reports is unchanged and no
+  other build, older or newer, reads the value. No code in this repository
+  reads the effect's request id.
 
 - `meerkat-machine-kernels`, with the opt-in `test-oracle` feature:
   `KernelValue::None` now sorts before the one-entry map that represents
@@ -1090,6 +1176,29 @@ them.
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+- One tool call, and the building of an agent, no longer cost more with
+  every tool surface a member carries. Since 0.9.20, and in 0.9.21, when
+  one of an agent's tool sources did not declare its catalogue exact, the
+  work for one tool call (builtin or external) and for building the agent
+  doubled with every tool surface composed above that source (comms,
+  schedule, WorkGraph, memory, mob and host tools). Every member with the
+  mob tools was such a member, because the mob operator tools do not
+  declare an exact catalogue. A host with its own `AgentToolDispatcher`
+  that builds its list on each request saw that list built many thousands
+  of times for one call. Each source is now listed once per listing, so the
+  work grows by a fixed amount per surface, and the builtin tool set lists
+  its external tools once per catalogue instead of once per external tool
+  name. What is listed, which source wins a name and every refusal are
+  unchanged.
+- A tool under the builtin tool set keeps the execution contract its owner
+  states also when the builtin tool set's external tools hold a source that
+  does not declare its catalogue exact. Such a tool was listed with the
+  default contract: a tool that runs detached was refused at the plan check
+  ("requested tool execution mode Detached is not supported"), and a tool
+  that owns its deadline was cut by the default one. The contract is taken
+  from the owner's own catalogue entry of that name, as the other composed
+  levels already did; nothing else of that entry changes how the tool is
+  listed.
 - Comms: a listener that authenticates its peers checks a received frame
   before it decodes it. Peer authentication is the default
   (`require_peer_auth`), so a deployment that configures nothing has this

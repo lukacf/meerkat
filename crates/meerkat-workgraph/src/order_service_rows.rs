@@ -42,6 +42,9 @@ use crate::{WorkGraphError, WorkStatus};
 const REALM: &str = "realm.alpha";
 const INCARNATION: &str = "0190a7c8-1111-4222-8333-444455556666";
 
+#[cfg(not(target_arch = "wasm32"))]
+mod held_inputs_on_a_file;
+
 type Between = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// One use of an exchange as a row's host saw it: the party of this graph

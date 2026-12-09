@@ -10148,8 +10148,11 @@ meanwhile, and nothing of it is lost.
 Not every damaged row is named. A row is read as an agent's record only
 while it is still JSON and still states its schema version as a number, 2
 or later. A row that is no longer JSON, or that has lost its schema
-version, is not recognised as an agent's record: the list does not name it,
-and the start says nothing of it. One exception is named whatever it holds:
+version, is not recognised as an agent's record: the list does not name it.
+A start records one thing for such a row, readable by name only: the
+convergence status of the name the row is stored under reads
+`repair_blocked`, with `malformed identity intent row <digest>: <detail>`
+as its detail. One exception is named whatever it holds:
 a row stored in the wrong storage class, which is judged first.
 
 The list names every such agent to the process that launched the gateway,

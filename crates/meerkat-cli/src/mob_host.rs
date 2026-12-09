@@ -1285,6 +1285,7 @@ mod tests {
         MemberRowPersistenceAuthority, MobHostActorError, MobHostBindingPersistence,
         MobHostBindingRecord, MobHostRevocationReceipt,
     };
+    use meerkat_mob::store::ForkedParticipantStore as _;
     use meerkat_runtime::RuntimeStore as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1431,12 +1432,159 @@ mod tests {
         }
     }
 
+    struct StartupCapabilities {
+        inner: meerkat_mob::store::SqliteForkedParticipantStore,
+        reads: AtomicUsize,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl meerkat_mob::store::ForkedParticipantStore for StartupCapabilities {
+        async fn insert_reserved(
+            &self,
+            record: &meerkat_mob::store::ForkedParticipantRecord,
+        ) -> Result<meerkat_mob::store::ForkedParticipantRecord, meerkat_mob::store::MobStoreError>
+        {
+            self.inner.insert_reserved(record).await
+        }
+        async fn load_by_capability_id(
+            &self,
+            id: &meerkat_mob::forked_participant::ForkedParticipantCapabilityId,
+        ) -> Result<
+            Option<meerkat_mob::store::ForkedParticipantRecord>,
+            meerkat_mob::store::MobStoreError,
+        > {
+            self.inner.load_by_capability_id(id).await
+        }
+        async fn load_by_request_id(
+            &self,
+            id: &meerkat_mob::forked_participant::ForkedParticipantRequestId,
+        ) -> Result<
+            Option<meerkat_mob::store::ForkedParticipantRecord>,
+            meerkat_mob::store::MobStoreError,
+        > {
+            self.inner.load_by_request_id(id).await
+        }
+        async fn load_by_fork_session_id(
+            &self,
+            id: &meerkat_core::SessionId,
+        ) -> Result<
+            Option<meerkat_mob::store::ForkedParticipantRecord>,
+            meerkat_mob::store::MobStoreError,
+        > {
+            self.inner.load_by_fork_session_id(id).await
+        }
+        async fn load_exact(
+            &self,
+            reference: &meerkat_mob::forked_participant::ForkedParticipantRef,
+        ) -> Result<meerkat_mob::store::ForkedParticipantRecord, meerkat_mob::store::MobStoreError>
+        {
+            self.inner.load_exact(reference).await
+        }
+        async fn commit(
+            &self,
+            record: &meerkat_mob::store::ForkedParticipantRecord,
+        ) -> Result<meerkat_mob::store::ForkedParticipantRecord, meerkat_mob::store::MobStoreError>
+        {
+            self.inner.commit(record).await
+        }
+        async fn list_all(
+            &self,
+        ) -> Result<
+            Vec<meerkat_mob::store::ForkedParticipantRecord>,
+            meerkat_mob::store::MobStoreError,
+        > {
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.entered.notify_one();
+                self.release
+                    .acquire()
+                    .await
+                    .expect("initial sweep gate open")
+                    .forget();
+            }
+            self.inner.list_all().await
+        }
+    }
+
+    fn initial_sweep_substrate(
+        persistence: &StartupPersistence,
+    ) -> (HostMemberSubstrate, Arc<StartupCapabilities>) {
+        let root = persistence._state.path();
+        let stores = meerkat_mob::SqliteMobStores::open(root.join("capabilities.sqlite3"))
+            .expect("real capability store");
+        let capabilities = Arc::new(StartupCapabilities {
+            inner: stores.forked_participant_store(),
+            reads: AtomicUsize::new(0),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let sessions: Arc<dyn meerkat::SessionStore> = Arc::new(
+            meerkat::SqliteSessionStore::open(root.join("sessions.sqlite3"))
+                .expect("session store"),
+        );
+        let bundle = meerkat::PersistenceBundle::new(
+            sessions.clone(),
+            persistence.store.clone(),
+            Arc::new(meerkat_store::MemoryBlobStore::default()),
+        )
+        .expect("runtime persistence");
+        let factory = AgentFactory::new(root.join("sessions"))
+            .session_store(sessions)
+            .builtins(false)
+            .shell(false);
+        let (service, runtime_adapter) = crate::build_cli_runtime_backed_service_with_defaults(
+            factory,
+            Config::default(),
+            bundle,
+            root.join("config_state.json"),
+            None,
+            None,
+            None,
+        )
+        .expect("real CLI session service");
+        let substrate = HostMemberSubstrate {
+            session_service: service.clone(),
+            runtime_adapter,
+            member_runtime_registration_hook: None,
+            tool_consequence_policy_registry: None,
+            durable_event_log: None,
+            realm_backend_persistent: true,
+            member_identity_root: root.join("identities"),
+            preflight_probe: Arc::new(StartupProbe),
+            forked_participant_realm: Some(RealmId::parse("global").expect("capability realm")),
+            forked_participant_store: Some(capabilities.clone()),
+            forked_participant_source_runtime: Some(service),
+        };
+        (substrate, capabilities)
+    }
+
     struct StartupProbe;
 
     #[async_trait]
     impl ProviderPresenceProbe for StartupProbe {
         async fn resolvable_providers(&self) -> Result<Vec<Provider>, ProviderPresenceProbeError> {
             Ok(Vec::new())
+        }
+    }
+
+    #[async_trait]
+    impl MaterializePreflightProbe for StartupProbe {
+        async fn preflight_llm_identity(
+            &self,
+            _identity: &meerkat_core::SessionLlmIdentity,
+            _resume_prior: Option<&meerkat_core::SessionLlmIdentity>,
+            _custom_models: &std::collections::BTreeMap<
+                String,
+                meerkat_core::config::CustomModelConfig,
+            >,
+            _preferred_realm: Option<&meerkat_core::RealmId>,
+            _auth_lease_handle: &meerkat_core::handles::GeneratedAuthLeaseHandle,
+        ) -> Result<
+            meerkat_mob::runtime::host_materialize::MaterializeLlmPreflightOutcome,
+            ProviderPresenceProbeError,
+        > {
+            Ok(meerkat_mob::runtime::host_materialize::MaterializeLlmPreflightOutcome::ModelUnresolvable)
         }
     }
 
@@ -1455,6 +1603,17 @@ mod tests {
 
     fn start_held_member_host(
         persistence: Arc<StartupPersistence>,
+    ) -> (
+        Arc<meerkat_comms::CommsRuntime>,
+        tokio::sync::oneshot::Receiver<String>,
+        tokio::task::JoinHandle<anyhow::Result<StartedIngress>>,
+    ) {
+        start_held_member_host_with_substrate(persistence, None)
+    }
+
+    fn start_held_member_host_with_substrate(
+        persistence: Arc<StartupPersistence>,
+        member_host: Option<HostMemberSubstrate>,
     ) -> (
         Arc<meerkat_comms::CommsRuntime>,
         tokio::sync::oneshot::Receiver<String>,
@@ -1499,7 +1658,7 @@ mod tests {
                     live_endpoint: None,
                     descriptor_watch_tx,
                     descriptor_sink: Arc::new(StartupDescriptorSink),
-                    member_host: None,
+                    member_host,
                     forked_participant_sweep_interval: None,
                 }
             })
@@ -1573,14 +1732,32 @@ mod tests {
         );
     }
 
-    /// Exercise both real store-read boundaries in the CLI composition. Read 1
-    /// precedes registry commit; read 2 is post-commit recovery reconciliation,
-    /// after member revival but before the readiness watch and responder drain.
-    async fn assert_startup_refuses_until_ready(held_read: usize) {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum StartupBoundary {
+        BeforeIdentityCommit,
+        PostCommitRecovery,
+        InitialCapabilitySweep,
+    }
+
+    /// Gate real store calls: the first binding read precedes registry commit,
+    /// the second is post-revival reconciliation, and the first capability
+    /// list belongs to the initial maintenance pass. Each must finish before
+    /// the responder's address begins accepting connections.
+    async fn assert_startup_refuses_until_ready(boundary: StartupBoundary) {
         use meerkat_contracts::wire::supervisor_bridge::{
             BridgeCommand, BridgeHostRevokePayload, BridgePeerSpec, BridgeProtocolVersion,
         };
-        let persistence = Arc::new(StartupPersistence::new(held_read));
+        let persistence = Arc::new(StartupPersistence::new(match boundary {
+            StartupBoundary::BeforeIdentityCommit => 1,
+            StartupBoundary::PostCommitRecovery => 2,
+            StartupBoundary::InitialCapabilitySweep => 0,
+        }));
+        let (member_host, capabilities) = if boundary == StartupBoundary::InitialCapabilitySweep {
+            let (substrate, capabilities) = initial_sweep_substrate(&persistence);
+            (Some(substrate), Some(capabilities))
+        } else {
+            (None, None)
+        };
         let sender = meerkat_comms::Keypair::generate();
         let mob_id = "startup-revoke";
         persistence.seed_binding(mob_id, &sender).await;
@@ -1604,9 +1781,13 @@ mod tests {
             mob_id: mob_id.to_string(),
         }))
         .expect("typed revoke command");
-        let (runtime, address, startup) = start_held_member_host(Arc::clone(&persistence));
+        let (runtime, address, startup) =
+            start_held_member_host_with_substrate(Arc::clone(&persistence), member_host);
         let address = address.await.expect("bound address");
-        tokio::time::timeout(Duration::from_secs(5), persistence.entered.notified())
+        let entered = capabilities
+            .as_ref()
+            .map_or(&persistence.entered, |capabilities| &capabilities.entered);
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
             .expect("real startup read is held");
         let envelope = startup_envelope(
@@ -1630,8 +1811,10 @@ mod tests {
                 answer.is_err(),
                 "startup must never acknowledge before the responder runs"
             );
-            eprintln!("startup read {held_read}: connected before ready, then no ack: {answer:?}");
-        } else if held_read == 2 {
+            eprintln!(
+                "startup boundary {boundary:?}: connected before ready, then no ack: {answer:?}"
+            );
+        } else if boundary != StartupBoundary::BeforeIdentityCommit {
             // Even recovery longer than the acceptor's whole-connection
             // deadline must not retain any sender's bytes for later service.
             tokio::time::sleep(deadline + Duration::from_millis(50)).await;
@@ -1647,7 +1830,11 @@ mod tests {
                 .expect("read retained binding")
                 .is_none()
         );
-        persistence.release.add_permits(1);
+        if let Some(capabilities) = &capabilities {
+            capabilities.release.add_permits(1);
+        } else {
+            persistence.release.add_permits(1);
+        }
         let (acceptor, mut actor) = tokio::time::timeout(Duration::from_secs(5), startup)
             .await
             .expect("startup resumes")
@@ -1679,7 +1866,7 @@ mod tests {
             .expect("read before explicit send")
             .is_some();
         eprintln!(
-            "startup read {held_read}: refused={refused}, held={}, revoked before explicit retry={revoked_before_retry}",
+            "startup boundary {boundary:?}: refused={refused}, held={}, revoked before explicit retry={revoked_before_retry}",
             held_queue.total_count
         );
         let retry = startup_envelope(
@@ -1713,7 +1900,7 @@ mod tests {
         actor.shutdown().await;
         assert!(
             refused,
-            "startup read {held_read} accepted a connection before its responder was ready"
+            "startup boundary {boundary:?} accepted a connection before its responder was ready"
         );
         assert_eq!(
             held_queue.total_count, 0,
@@ -1736,12 +1923,17 @@ mod tests {
 
     #[tokio::test]
     async fn member_host_startup_refuses_connections_before_identity_commit() {
-        assert_startup_refuses_until_ready(1).await;
+        assert_startup_refuses_until_ready(StartupBoundary::BeforeIdentityCommit).await;
     }
 
     #[tokio::test]
     async fn member_host_startup_refuses_connections_during_post_commit_recovery() {
-        assert_startup_refuses_until_ready(2).await;
+        assert_startup_refuses_until_ready(StartupBoundary::PostCommitRecovery).await;
+    }
+
+    #[tokio::test]
+    async fn member_host_startup_refuses_connections_during_initial_capability_sweep() {
+        assert_startup_refuses_until_ready(StartupBoundary::InitialCapabilitySweep).await;
     }
 
     #[tokio::test]

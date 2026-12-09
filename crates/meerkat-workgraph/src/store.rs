@@ -2085,14 +2085,11 @@ fn item_revision_event_seq_in<'a>(
 }
 
 /// How many events a reader's read asks the ledger for at a time while it
-/// fills a page with the events the reader is given.
+/// fills a page with the events the reader is given. In the SQLite store
+/// that is how many keys one statement reads: the payload of an event is
+/// read by its sequence, one event at a time, and only where the event may
+/// be given.
 const READER_EVENT_BATCH: usize = 256;
-
-/// How many bytes of stored events one such read of the SQLite store holds
-/// at a time: a batch ends at the event that reaches them, so a batch of
-/// large events is not read whole to be judged.
-#[cfg(not(target_arch = "wasm32"))]
-const READER_EVENT_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 /// How many events a reader's mark asks the ledger for first, from its
 /// newest event: the newest event is nearly always one the reader is given.
@@ -9576,25 +9573,40 @@ impl OnThisThread<'_> {
             while page.len() < visible_limit {
                 let wanted = (visible_limit - page.len()).max(READER_EVENT_BATCH);
                 filter.limit = Some(wanted);
-                // A batch ends at its events or at its bytes: events that
-                // are read to be judged are not all held at once.
-                let batch =
-                    read_sqlite_public_event_records(conn, &filter, READER_EVENT_BATCH_BYTES)?;
-                for (record, size) in batch.rows {
+                // The next events by their keys, without their payloads. An
+                // event whose row is filed under an item the reader is not
+                // given is closed by that item and passed over here; the
+                // payload of an event that may be given is read by its
+                // sequence, one event at a time, and the event is judged
+                // whole.
+                let keys = list_sqlite_public_event_keys(conn, &filter)?;
+                let ledger_ended = keys.len() < wanted;
+                let last_seq = keys.last().map(|key| key.seq);
+                for key in keys {
+                    if !judgment.row_leaves_event_open(key.item_id.as_deref())? {
+                        continue;
+                    }
+                    let Some((mut record, size)) =
+                        select_sqlite_event_json::<WorkGraphEventRecord>(conn, key.seq)?
+                    else {
+                        continue;
+                    };
+                    record.event.seq = Some(key.seq);
                     if !judgment.reads_event(&record.event)? {
                         continue;
                     }
-                    let seq = record.event.seq;
                     bytes = bytes.saturating_add(size);
                     page.push(record);
                     // The read ends at an event the reader is given: at its
                     // limit, or at the bytes it was asked to hold.
                     if page.len() == visible_limit || bytes >= max_bytes {
-                        return Ok(WorkGraphEventRecordsRead::new(page, bytes, seq));
+                        return Ok(WorkGraphEventRecordsRead::new(page, bytes, Some(key.seq)));
                     }
                 }
-                match batch.continues_after {
-                    Some(seq) if filter.after_seq.is_none_or(|after| seq > after) => {
+                match last_seq {
+                    Some(seq)
+                        if !ledger_ended && filter.after_seq.is_none_or(|after| seq > after) =>
+                    {
                         filter.after_seq = Some(seq);
                     }
                     _ => break,
@@ -12056,11 +12068,64 @@ fn list_sqlite_public_event_rows<T>(
     filter: &WorkGraphEventFilter,
     read_row: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>, WorkGraphError> {
+    list_sqlite_public_event_columns(conn, filter, "seq, event_json", read_row)
+}
+
+/// One row of the event ledger as its key columns hold it: its sequence and
+/// the item it is filed under. Its payload is not read.
+#[cfg(not(target_arch = "wasm32"))]
+struct SqliteEventKey {
+    seq: i64,
+    item_id: Option<String>,
+}
+
+/// The keys of the public events of `filter`, in sequence order, cut at its
+/// limit. No payload is read: the two columns precede the event's JSON in
+/// the row.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_sqlite_public_event_keys(
+    conn: &Connection,
+    filter: &WorkGraphEventFilter,
+) -> Result<Vec<SqliteEventKey>, WorkGraphError> {
+    list_sqlite_public_event_columns(conn, filter, "seq, item_id", |row| {
+        Ok(SqliteEventKey {
+            seq: row.get(0)?,
+            item_id: row.get(1)?,
+        })
+    })
+}
+
+/// The event `seq` of the ledger, read by its sequence as a `T`, with the
+/// size in bytes of its stored JSON; `None` where the ledger holds no such
+/// row.
+#[cfg(not(target_arch = "wasm32"))]
+fn select_sqlite_event_json<T: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    seq: i64,
+) -> Result<Option<(T, usize)>, WorkGraphError> {
+    conn.query_row(
+        "SELECT event_json FROM workgraph_events WHERE seq = ?1",
+        params![seq],
+        |row| row_json_with_size::<T>(row, 0),
+    )
+    .optional()
+    .map_err(|err| WorkGraphError::Store(err.to_string()))
+}
+
+/// The columns `columns` of the public events of `filter`, in sequence
+/// order, cut at its limit, each row read by `read_row`.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_sqlite_public_event_columns<T>(
+    conn: &Connection,
+    filter: &WorkGraphEventFilter,
+    columns: &str,
+    read_row: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, WorkGraphError> {
     let limit = filter.limit.unwrap_or(usize::MAX);
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let (sql, params) = sqlite_public_event_rows_statement(filter, limit);
+    let (sql, params) = sqlite_public_event_rows_statement(filter, limit, columns);
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -12071,13 +12136,13 @@ fn list_sqlite_public_event_rows<T>(
         .map_err(|err| WorkGraphError::Store(err.to_string()))
 }
 
-/// The statement that reads the rows (`seq`, `event_json`) of the public
-/// events of `filter` in sequence order, cut at `limit`, with its
-/// parameters.
+/// The statement that reads the columns `columns` of the public events of
+/// `filter` in sequence order, cut at `limit`, with its parameters.
 #[cfg(not(target_arch = "wasm32"))]
 fn sqlite_public_event_rows_statement(
     filter: &WorkGraphEventFilter,
     limit: usize,
+    columns: &str,
 ) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
     let mut clauses = vec![
         "event_kind != 'ExecutionBound'".to_string(),
@@ -12100,7 +12165,7 @@ fn sqlite_public_event_rows_statement(
     }
     params.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
     let sql = format!(
-        "SELECT seq, event_json FROM workgraph_events WHERE {} ORDER BY seq ASC LIMIT ?{}",
+        "SELECT {columns} FROM workgraph_events WHERE {} ORDER BY seq ASC LIMIT ?{}",
         clauses.join(" AND "),
         params.len()
     );
@@ -12136,7 +12201,7 @@ fn read_sqlite_public_event_records(
     if limit == 0 {
         return Ok(read);
     }
-    let (sql, params) = sqlite_public_event_rows_statement(filter, limit);
+    let (sql, params) = sqlite_public_event_rows_statement(filter, limit, "seq, event_json");
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
@@ -12271,8 +12336,12 @@ impl crate::audience::AudienceObservation for SqliteNamespace<'_> {
 }
 
 /// The sequence of the newest event of a namespace that `reader` is given:
-/// the ledger is read from its newest event, a few at a time and then more,
-/// and the read ends at the first event the reader is given.
+/// the ledger is read from its newest event by its keys, a few at a time
+/// and then more, and the read ends at the first event the reader is given.
+/// An event whose row is filed under an item the reader is not given is
+/// closed by that item and passed over by its key; the payload of an event
+/// that may be given is read by its sequence, and the event is judged
+/// whole.
 #[cfg(not(target_arch = "wasm32"))]
 fn newest_sqlite_event_seq_for_reader(
     conn: &Connection,
@@ -12292,35 +12361,45 @@ fn newest_sqlite_event_seq_for_reader(
     let mut before_seq = None;
     let mut wanted = READER_NEWEST_FIRST_BATCH;
     loop {
-        let batch = list_sqlite_events_newest_first(
+        let keys = list_sqlite_event_keys_newest_first(
             conn, realm_id, namespace, after_seq, before_seq, wanted,
         )?;
-        if let Some(seq) = judgment.newest_given(&batch)? {
-            return Ok(Some(seq));
+        for key in &keys {
+            if !judgment.row_leaves_event_open(key.item_id.as_deref())? {
+                continue;
+            }
+            let Some((mut event, _)) = select_sqlite_event_json::<WorkGraphEvent>(conn, key.seq)?
+            else {
+                continue;
+            };
+            event.seq = Some(key.seq);
+            if judgment.reads_event(&event)? {
+                return Ok(Some(key.seq));
+            }
         }
-        match batch.last().and_then(|event| event.seq) {
-            Some(seq) if batch.len() == wanted => before_seq = Some(seq),
+        match keys.last() {
+            Some(key) if keys.len() == wanted => before_seq = Some(key.seq),
             _ => return Ok(None),
         }
         wanted = wanted.saturating_mul(4).min(READER_EVENT_BATCH);
     }
 }
 
-/// The events of one namespace between two sequences (both excluded), the
-/// newest first, cut at `limit`: every kind, as [`latest_sqlite_event_seq`]
-/// counts them.
+/// The keys of the events of one namespace between two sequences (both
+/// excluded), the newest first, cut at `limit`: every kind, as
+/// [`latest_sqlite_event_seq`] counts them. No payload is read.
 #[cfg(not(target_arch = "wasm32"))]
-fn list_sqlite_events_newest_first(
+fn list_sqlite_event_keys_newest_first(
     conn: &Connection,
     realm_id: &str,
     namespace: &WorkNamespace,
     after_seq: Option<i64>,
     before_seq: Option<i64>,
     limit: usize,
-) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
+) -> Result<Vec<SqliteEventKey>, WorkGraphError> {
     let mut stmt = conn
         .prepare(
-            "SELECT seq, event_json FROM workgraph_events
+            "SELECT seq, item_id FROM workgraph_events
              WHERE realm_id = ?1 AND namespace = ?2 AND seq > ?3 AND seq < ?4
              ORDER BY seq DESC LIMIT ?5",
         )
@@ -12335,10 +12414,10 @@ fn list_sqlite_events_newest_first(
                 i64::try_from(limit).unwrap_or(i64::MAX)
             ],
             |row| {
-                let seq = row.get::<_, i64>(0)?;
-                let mut event = row_json::<WorkGraphEvent>(row, 1)?;
-                event.seq = Some(seq);
-                Ok(event)
+                Ok(SqliteEventKey {
+                    seq: row.get(0)?,
+                    item_id: row.get(1)?,
+                })
             },
         )
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;

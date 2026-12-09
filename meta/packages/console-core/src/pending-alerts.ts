@@ -396,12 +396,19 @@ export function createAlertResource(input: {
         }
         for (const alert of alerts) if (!places.has(alert.pendingId)) places.set(alert.pendingId, ++lastPlace);
         const closed = snapshot.closed.filter((old) => !ids.has(old.alert.pendingId));
-        // An acknowledgement the gateway did not accept, without saying
-        // whether its alert is still there: still listed, the card says so;
-        // no longer listed, the alert went with the others above.
+        // A refusal that waited for the list: no longer listed, the alert
+        // went with the others above; still listed, the card says so. An
+        // acknowledgement that is still registered shows its own refusal
+        // when it ends, in the step in which it gives up its registration:
+        // shown here, the card would offer a button whose press is handed
+        // to that acknowledgement and sends nothing, for as long as it waits
+        // for a read that a refresh asked for meanwhile.
         let decisions = snapshot.decisions;
-        for (const [id, refused] of unsettled) if (ids.has(id)) decisions = { ...decisions, [id]: refused };
-        unsettled.clear();
+        for (const [id, refused] of Array.from(unsettled)) {
+          if (ids.has(id) && decisionJobs.has(id)) continue;
+          if (ids.has(id)) decisions = { ...decisions, [id]: refused };
+          unsettled.delete(id);
+        }
         // What the gateway said of the person holds through the decide's own
         // read; the successful read after it lets the cards offer the button
         // again.
@@ -525,14 +532,20 @@ export function createAlertResource(input: {
         ++decisionGeneration;
         --deciding;
         if (!disposed && !denied) await refresh(true);
-        // The read that follows the acknowledgement settles a refusal that
-        // waited for it. When that read failed, the last list stands.
+        // This acknowledgement is over. It gives up its registration before
+        // anything of it is shown, so that the card never shows a refusal
+        // while a press would still be handed to this acknowledgement. (An
+        // alert has one acknowledgement at a time: the registration is its
+        // own.)
+        decisionJobs.delete(pendingId);
+        // The reads that followed the acknowledgement said whether the alert
+        // is still listed, and a refusal that waited for them is shown now.
+        // When the read failed, the last list stands.
         const waiting = unsettled.get(pendingId);
         if (waiting && deciding === 0 && !disposed && !denied) {
           unsettled.delete(pendingId);
           setDecision(pendingId, waiting);
         }
-        decisionJobs.delete(pendingId);
       }
     })();
     decisionJobs.set(pendingId, job);

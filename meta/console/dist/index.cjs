@@ -28607,8 +28607,11 @@ function createQuestionSetResource(input) {
         for (const set3 of sets) if (!places.has(set3.pendingId)) places.set(set3.pendingId, ++lastPlace);
         const closed = snapshot.closed.filter((old) => !ids.has(old.set.pendingId));
         let decisions = snapshot.decisions;
-        for (const [id, refused2] of unsettled) if (ids.has(id)) decisions = { ...decisions, [id]: refused2 };
-        unsettled.clear();
+        for (const [id, refused2] of Array.from(unsettled)) {
+          if (ids.has(id) && decisionJobs.has(id)) continue;
+          if (ids.has(id)) decisions = { ...decisions, [id]: refused2 };
+          unsettled.delete(id);
+        }
         if (hold) {
           if (hold.reads > 0) hold.reads -= 1;
           else hold = void 0;
@@ -28716,12 +28719,13 @@ function createQuestionSetResource(input) {
         ++decisionGeneration;
         --deciding;
         if (!disposed && !denied) await refresh(true);
-        const waiting = unsettled.get(pendingId);
+        const registered = decisionJobs.get(pendingId) === job;
+        if (registered) decisionJobs.delete(pendingId);
+        const waiting = registered ? unsettled.get(pendingId) : void 0;
         if (waiting && deciding === 0 && !disposed && !denied) {
           unsettled.delete(pendingId);
           setDecision(pendingId, waiting);
         }
-        if (decisionJobs.get(pendingId) === job) decisionJobs.delete(pendingId);
       }
     })();
     decisionJobs.set(pendingId, job);
@@ -28977,8 +28981,11 @@ function createAlertResource(input) {
         for (const alert of alerts) if (!places.has(alert.pendingId)) places.set(alert.pendingId, ++lastPlace);
         const closed = snapshot.closed.filter((old) => !ids.has(old.alert.pendingId));
         let decisions = snapshot.decisions;
-        for (const [id, refused2] of unsettled) if (ids.has(id)) decisions = { ...decisions, [id]: refused2 };
-        unsettled.clear();
+        for (const [id, refused2] of Array.from(unsettled)) {
+          if (ids.has(id) && decisionJobs.has(id)) continue;
+          if (ids.has(id)) decisions = { ...decisions, [id]: refused2 };
+          unsettled.delete(id);
+        }
         if (hold) {
           if (hold.reads > 0) hold.reads -= 1;
           else hold = void 0;
@@ -29084,12 +29091,12 @@ function createAlertResource(input) {
         ++decisionGeneration;
         --deciding;
         if (!disposed && !denied) await refresh(true);
+        decisionJobs.delete(pendingId);
         const waiting = unsettled.get(pendingId);
         if (waiting && deciding === 0 && !disposed && !denied) {
           unsettled.delete(pendingId);
           setDecision(pendingId, waiting);
         }
-        decisionJobs.delete(pendingId);
       }
     })();
     decisionJobs.set(pendingId, job);
@@ -101960,7 +101967,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "5f9ce74c41e9".trim() : "";
+  const named = true ? "64492f5e477b".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

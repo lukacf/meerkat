@@ -675,12 +675,19 @@ export function createQuestionSetResource(input: {
         }
         for (const set of sets) if (!places.has(set.pendingId)) places.set(set.pendingId, ++lastPlace);
         const closed = snapshot.closed.filter((old) => !ids.has(old.set.pendingId));
-        // A reply the gateway did not accept, without saying whether its set
-        // is still there: still listed, the card says so; no longer listed,
-        // the set went with the others above.
+        // A refusal that waited for the list: no longer listed, the set went
+        // with the others above; still listed, the card says so. A reply
+        // that is still registered shows its own refusal when it ends, in
+        // the step in which it gives up its registration: shown here, the
+        // card would offer a Send and a Dismiss that are handed to that
+        // reply and send nothing, for as long as the reply waits for a read
+        // that a refresh asked for meanwhile.
         let decisions = snapshot.decisions;
-        for (const [id, refused] of unsettled) if (ids.has(id)) decisions = { ...decisions, [id]: refused };
-        unsettled.clear();
+        for (const [id, refused] of Array.from(unsettled)) {
+          if (ids.has(id) && decisionJobs.has(id)) continue;
+          if (ids.has(id)) decisions = { ...decisions, [id]: refused };
+          unsettled.delete(id);
+        }
         // What the gateway said of the person holds through the decide's own
         // read; the successful read after it lets the cards offer Send again.
         if (hold) { if (hold.reads > 0) hold.reads -= 1; else hold = undefined; }
@@ -814,17 +821,24 @@ export function createQuestionSetResource(input: {
         ++decisionGeneration;
         --deciding;
         if (!disposed && !denied) await refresh(true);
-        // The read that follows the decision settles a refusal that waited
-        // for it. When that read failed, the last list stands: the reply was
-        // not accepted, and the next read that succeeds says the rest. (While
-        // another decision is on its way, its own read settles this one.)
-        const waiting = unsettled.get(pendingId);
+        // This reply is over. It gives up its registration before anything
+        // of it is shown, so that the card never shows a refusal while a
+        // Send would still be handed to this reply. A later reply to the
+        // same set may hold the registration by now (after a reply at fault
+        // in one field): then that reply, not this one, settles what waits
+        // under the set's id.
+        const registered = decisionJobs.get(pendingId) === job;
+        if (registered) decisionJobs.delete(pendingId);
+        // The reads that followed the decision said whether the set is still
+        // listed, and a refusal that waited for them is shown now. When the
+        // read failed, the last list stands: the reply was not accepted, and
+        // the next read that succeeds says the rest. (While another decision
+        // is on its way, its own read settles this one.)
+        const waiting = registered ? unsettled.get(pendingId) : undefined;
         if (waiting && deciding === 0 && !disposed && !denied) {
           unsettled.delete(pendingId);
           setDecision(pendingId, waiting);
         }
-        // A later reply to the same set may hold the registration by now.
-        if (decisionJobs.get(pendingId) === job) decisionJobs.delete(pendingId);
       }
     })();
     decisionJobs.set(pendingId, job);

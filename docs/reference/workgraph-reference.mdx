@@ -566,6 +566,28 @@ An event may carry typed facts committed with the same mutation:
 
 These are ledger facts, not wake instructions. WorkGraph owns no timer.
 
+The facts of a write are derived from what its item is joined to. `item_ready`
+is decided by the edges that end at the item and the items they start from,
+its blockers and its children; a close also judges each parent of the item,
+by that parent's own children and blockers. The SQLite store reads those by
+key inside the write's transaction and reads no other item or edge of the
+namespace: a write does not cost more with the finished work its namespace
+keeps, and a stored record that the build cannot decode fails a write only
+where the write is joined to it or would end the work of the namespace. What
+a write is joined to is read whole: a write of a parent reads each of its
+children, and the close of a child each child of its parent.
+`namespace_terminal` is asked only by a write that makes its own item
+terminal and is joined to no open item: a child closed under a parent that is
+still open does not ask. The store then reads the items of the namespace from
+the most recently updated back until it finds one that is not terminal: every
+item when the write ends the work of the namespace, and otherwise every item
+finished since the newest open one was last written. A record it cannot read
+is passed over; where no open item is found behind it the write fails,
+because the answer would stand on that record.
+Two writes are judged by what can be reached from the ends of a link and read
+their whole namespace: a new link, and an order step that makes an item under
+a parent. The Memory store reads what it holds.
+
 Snapshots are single-namespace atomic observations containing captured store
 time, event high-water mark, bounded items, included edges/attention bindings,
 and machine-derived `ready_item_ids`.

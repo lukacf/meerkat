@@ -4238,9 +4238,10 @@ async fn run_member_readiness_step(
 ///
 /// A step that did not finish in time, on a slow host, says nothing about
 /// the member, so no caller records the member Broken for it. A member held
-/// Waking for its first readiness is left Dormant with its session kept and
-/// its wake retried; a Live member is woken again on its live session. Every
-/// other readiness failure stays the member's own.
+/// Waking for its first readiness is left Dormant with its session kept: its
+/// next wake binds that session, and the mob retries the wake itself where
+/// the member owes its boot work. A Live member is woken again on its live
+/// session. Every other readiness failure stays the member's own.
 fn readiness_step_outlasted_its_bound(error: &MobError) -> bool {
     matches!(error, MobError::ReadyWaitTimedOut { .. })
 }

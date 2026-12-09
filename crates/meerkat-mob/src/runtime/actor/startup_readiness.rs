@@ -27,9 +27,12 @@
 //! One readiness outcome is no failure of the member: a bounded step that
 //! outlasted its bound (`readiness_step_outlasted_its_bound`), which on a
 //! slow host says nothing about the member. A boot member's attempt then
-//! ends retryable: the member is Dormant with its session kept and its wake
-//! retried. A Live member is woken again through the drift arm, on its live
-//! session.
+//! ends retryable: the member is Dormant with its session kept, and its next
+//! wake binds that session. Where it owes its boot work (a member a boot
+//! plan selected) the mob retries that wake itself; a member an explicit
+//! resume rebuilt while it was live owes none and waits for its next
+//! delivery. A Live member is woken again through the drift arm, on its
+//! live session.
 
 use super::*;
 
@@ -110,7 +113,7 @@ impl MobActor {
 
     /// Settle every member held Waking for this readiness pass from its
     /// outcome: Live once its readiness succeeded (Live means ready), Dormant
-    /// again with its wake retried when its step outlasted its bound
+    /// again with any wake it owes retried when its step outlasted its bound
     /// ([`Self::leave_held_member_wakeable`]), Broken with the readiness
     /// failure otherwise (member-scoped; the pass goes on). A held member
     /// the pass recorded Broken before its readiness (its
@@ -341,11 +344,13 @@ impl MobActor {
     /// ([`readiness_step_outlasted_its_bound`]), which is not the member's
     /// failure. Its attempt ends retryable, as a wake that outlasts the wake
     /// bound ends: MobMachine holds the member Dormant with whatever boot
-    /// work it owed still owed, and the owed retry is armed. Nothing built
-    /// for the member is released: its session stays live with everything
-    /// its registration recovered, and the member's next wake binds that
-    /// session and builds nothing. A stale attempt (the member's attempt
-    /// closed meanwhile) is the machine's no-op.
+    /// work it owed still owed, and the retry of owed work is armed (a
+    /// member that owes none, one an explicit resume rebuilt while it was
+    /// live, waits for its next delivery). Nothing built for the member is
+    /// released: its session stays live with everything its registration
+    /// recovered, and the member's next wake binds that session and builds
+    /// nothing. A stale attempt (the member's attempt closed meanwhile) is
+    /// the machine's no-op.
     async fn leave_held_member_wakeable(
         &mut self,
         entry: &RosterEntry,

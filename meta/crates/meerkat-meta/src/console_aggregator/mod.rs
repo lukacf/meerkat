@@ -12600,9 +12600,62 @@ struct StoredConsoleEvent {
     opportunistic_refresh_identity: Option<String>,
 }
 
+/// What became of a unit of console events
+/// ([`project_console_event_unit`]).
+enum UnitOutcome {
+    /// The log took the unit, or there was nothing to store: one result an
+    /// event.
+    Answered(Vec<ConsoleLogResult<()>>),
+    /// The unit was not stored: nothing of it is in the log, and nothing
+    /// else has heard of it.
+    NotStored(ConsoleLogError),
+}
+
 /// Project `commit`, console events of the registration `entry` in the
-/// order its event store sent them, as one unit of the console log, and
-/// answer one result an event.
+/// order its event store sent them, and answer one result an event.
+///
+/// The events are stored as one unit of the console log
+/// ([`project_console_event_unit`]). When the log does not store a unit of
+/// several events, each of them is offered again as a unit of its own, in
+/// order, before the caller takes a new event: an event that cannot be
+/// written then costs that one event, as it did when every event was
+/// written alone, and the others are stored and shown. A log that takes
+/// nothing answers each event as not written, one after the other, as it
+/// answered each single append.
+async fn project_console_events_for(
+    inner: Arc<AggregatorInner>,
+    entry: RuntimeEntry,
+    commit: Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>,
+) -> Vec<ConsoleLogResult<()>> {
+    // The events of a unit of several, kept to be offered again one at a
+    // time when the unit is not stored.
+    let again = (commit.len() > 1).then(|| commit.clone());
+    let error = match project_console_event_unit(inner.clone(), entry.clone(), commit).await {
+        UnitOutcome::Answered(results) => return results,
+        UnitOutcome::NotStored(error) => error,
+    };
+    let Some(again) = again else {
+        return vec![Err(error)];
+    };
+    tracing::warn!(
+        runtime_key = %entry.runtime_key,
+        events = again.len(),
+        %error,
+        "a commit of console events was not stored: each of its events is offered again alone"
+    );
+    let mut results = Vec::with_capacity(again.len());
+    for envelope in again {
+        let outcome =
+            project_console_event_unit(inner.clone(), entry.clone(), vec![envelope]).await;
+        results.push(match outcome {
+            UnitOutcome::Answered(mut answered) => answered.pop().unwrap_or(Ok(())),
+            UnitOutcome::NotStored(error) => Err(error),
+        });
+    }
+    results
+}
+
+/// Project `commit` as one unit of the console log.
 ///
 /// Before the log is asked, each event is prepared on its own
 /// ([`prepare_console_event`]); an event that fails there is answered as
@@ -12610,13 +12663,13 @@ struct StoredConsoleEvent {
 /// prepared are then stored together with the watermark of the last of
 /// them ([`ConsoleLogStore::append_frames`]: one commit of the console log
 /// file, off the runtime's workers). A frame the log refuses is its own
-/// event's answer and leaves the others stored; when the unit itself is
-/// not stored, every event of it is answered as not written, no frame is
-/// shown, the watermark stays, and neither the members' last activity nor
-/// the tracking of streamed blocks has heard of it. Only after the commit
-/// are the frames sent to the open streams, in the events' order, the
-/// streamed blocks followed and compacted, and the events' session history
-/// passes asked.
+/// event's answer and leaves the others stored. When the unit itself is
+/// not stored ([`UnitOutcome::NotStored`]), no frame is shown, the
+/// watermark stays, and neither the members' last activity nor the
+/// tracking of streamed blocks has heard of it. Only after the commit are
+/// the frames sent to the open streams, in the events' order, the streamed
+/// blocks followed and compacted, and the events' session history passes
+/// asked.
 ///
 /// The watermark is the cursor of the last event that was prepared. When
 /// the log then refuses that event's own frame the watermark stands on it:
@@ -12630,11 +12683,11 @@ struct StoredConsoleEvent {
 /// A registration of a mob beside the default mob hands its events over
 /// one at a time and records no watermark in the log: the cursor of the
 /// last event it wrote is kept in its own gate.
-async fn project_console_events_for(
+async fn project_console_event_unit(
     inner: Arc<AggregatorInner>,
     entry: RuntimeEntry,
     commit: Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>,
-) -> Vec<ConsoleLogResult<()>> {
+) -> UnitOutcome {
     let mut prepared = Vec::with_capacity(commit.len());
     for envelope in commit {
         prepared.push(prepare_console_event(&inner, &entry, envelope).await);
@@ -12701,7 +12754,7 @@ async fn project_console_events_for(
         });
     }
     let Some(last) = stored.last() else {
-        return results;
+        return UnitOutcome::Answered(results);
     };
     // A mob's registration keeps the cursor of the last event it wrote in
     // its own gate, and no store's watermark under the mob's key is written
@@ -12740,18 +12793,8 @@ async fn project_console_events_for(
     };
     let outcomes = match outcomes {
         Ok(outcomes) => outcomes,
-        Err(error) => {
-            // The unit is not stored: each of its events is answered as
-            // not written, and nothing else has heard of it.
-            let text = error.to_string();
-            let mut first = Some(error);
-            for event in &stored {
-                results[event.at] = Err(first
-                    .take()
-                    .unwrap_or_else(|| std::io::Error::other(text.clone()).into()));
-            }
-            return results;
-        }
+        // The unit is not stored, and nothing else has heard of it.
+        Err(error) => return UnitOutcome::NotStored(error),
     };
     for ((at, block_row), outcome) in appended.into_iter().zip(outcomes) {
         let outcome = match outcome {
@@ -12848,7 +12891,7 @@ async fn project_console_events_for(
             );
         }
     }
-    results
+    UnitOutcome::Answered(results)
 }
 
 fn console_event_should_refresh_session_history(frame: &NewConsoleFrame) -> bool {

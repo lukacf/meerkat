@@ -268,11 +268,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   alone costs one commit where it cost two. The frames of a commit are
   shown once it is stored, in the events' order, so behind a busy log
   they arrive together where they arrived one by one. A frame the log
-  refuses is that event's failure and leaves the others stored; a commit
-  that fails stores and shows nothing of its events, which are offered
-  again when the runtime's retained events are next replayed, as a single
-  event that failed was. After a lag, the recovery still stops at an
-  event that fails, now after the commit that holds it.
+  refuses is that event's failure and leaves the others stored. A commit
+  of several events that the log does not store as a whole stores and
+  shows nothing, and its events are then offered again one at a time
+  before new events are taken, so an event that cannot be written costs
+  that one event, as before; the gateway's log says so once for the
+  commit and once for each event that is still not written. Such an event
+  is offered again when the events its runtime retains are next replayed
+  in the same process (after a lag, or when the runtime is registered
+  again), as a single event that failed was. After a lag, the recovery
+  still stops at an event that fails, now after the commit that holds it.
   `ConsoleLogStore` has one more method, `append_frames`, with a provided
   form that calls `append_if_absent` for each frame and then
   `record_source_watermark`: a host's own store compiles unchanged and
@@ -280,7 +285,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   mob a host serves beside its default mob cost one commit each, as
   before; that commit runs off the runtime's workers as well. The log's
   other writes (the removal of a streamed block's delta rows, a session
-  history pass, a Console send's records) are made where they were.
+  history pass, a Console send's records) are made where they were. A
+  graceful shutdown stores the events of its own final drain by the same
+  commits; the events that still waited for the projection when the
+  shutdown began are not written, as before.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made

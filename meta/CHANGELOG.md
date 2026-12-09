@@ -802,23 +802,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   for a pass permit and for the session's projection lock; the rule spaces
   a session's passes and promises neither a share of a processor nor a
   time by which a pass ends. While a session's slot waits it holds nothing
-  of its runtime's registration, so a runtime that is shut down can be
-  opened again in the same process at once. An event's own frame is shown
-  at once, and a timeline read is answered at once from the stored frames,
-  as before.
+  of its runtime's registration, so a waiting slot does not keep a runtime
+  that was shut down from being opened again in the same process. An
+  event's own frame is shown at once, and a timeline read is answered at
+  once from the stored frames, as before.
   What a pass adds (history lines restored from the session, a notice's
   settlement, the assistant history snapshot) is shown by the next pass,
   after that wait.
   Two cases wait longer than five seconds. A pass that fails because the
   Console log changed under it (`retry required` in the gateway's log) is
   run again under the same rule, after a wait that doubles for each such
-  pass in a row, thirty seconds at most; until now every sweep ran it
-  again, which kept an idle gateway busy beside a second writer of its
-  Console log. And a session that changes without an event is read by the
-  first five-second sweep that finds its slot free: a sweep that meets a
-  pass of the session in flight, or the wait after one, asks nothing of it,
-  so such a change can wait one sweep more, about ten seconds after the
-  pass before it ended.
+  pass in a row, thirty seconds at most, and then its session's own share
+  of that wait, the last hexadecimal digit of the session's id in
+  sixteenths of it: thirty plus up to twenty-eight for the session's
+  share. One commit by another connection fails the pass of every session
+  that was reading, and the share runs those passes again apart instead of
+  together at every retry. Only the pass that is run again waits for the
+  share: a forced pass, or one that asks the settled read, that is owed
+  when the share begins or asked while it runs starts at once. Until now
+  every sweep ran such a pass again, which kept an idle gateway busy
+  beside a second writer of its Console log. And a session that changes
+  without an event is read by the first five-second sweep that finds its
+  slot free: a sweep that meets a pass of the session in flight, or the
+  wait after one, asks nothing of it, so such a change can wait one sweep
+  more, about ten seconds after the pass before it ended.
   What stands: every pass still builds the whole list of a session's
   settled appends and writes it into each notice snapshot; a session that
   left the cache of 16 sessions is scanned again from its stored frames;
@@ -832,6 +839,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   later read that could not answer (a degraded session, a failed store
   read, a governed input whose result may no longer be disclosed) used to
   turn it provisional again.
+- Console: a gateway stored every console event of a runtime registered
+  for the default mob by two commits of the Console log, one for the
+  event's frame and one for the place the projection had read to, each
+  with a sync of the log's file, and made both on a worker thread of its
+  runtime. A member that streams, or that runs tools, produces events
+  faster than a disk syncs, so the projection fell behind and, for the
+  length of every sync, one worker of the runtime ran nothing else, the
+  members' tool rounds among it. The events that wait for a runtime's
+  projection are now stored together, their frames and that place in one
+  commit, on a thread kept for blocking work: 64 events at most, and no
+  further event once their payloads reach 4 MiB. An event that arrives
+  alone costs one commit where it cost two. The frames of a commit are
+  shown once it is stored, in the events' order, so behind a busy log
+  they arrive together where they arrived one by one. A frame the log
+  refuses is that event's failure and leaves the others stored. A commit
+  of several events that the log does not store as a whole stores and
+  shows nothing, and its events are then offered again one at a time
+  before new events are taken, so an event that cannot be written costs
+  that one event, as before; the gateway's log says so once for the
+  commit and once for each event that is still not written. Such an event
+  is offered again when the events its runtime retains are next replayed
+  in the same process (after a lag, or when the runtime is registered
+  again), as a single event that failed was. After a lag, the recovery
+  still stops at an event that fails, now after the commit that holds it.
+  `ConsoleLogStore` has one more method, `append_frames`, with a provided
+  form that calls `append_if_absent` for each frame and then
+  `record_source_watermark`: a host's own store compiles unchanged and
+  is called as it was until it implements the method. The events of a
+  mob a host serves beside its default mob cost one commit each, as
+  before; that commit runs off the runtime's workers as well. The log's
+  other writes (the removal of a streamed block's delta rows, a session
+  history pass, a Console send's records) are made where they were. A
+  graceful shutdown stores the events of its own final drain by the same
+  commits; the events that still waited for the projection when the
+  shutdown began are not written, as before.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made

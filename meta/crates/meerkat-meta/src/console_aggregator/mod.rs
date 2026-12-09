@@ -15,6 +15,9 @@ mod delta_compaction;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod delta_compaction_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+mod event_batch_tests;
 pub(crate) mod faults;
 mod last_activity;
 #[cfg(test)]
@@ -336,6 +339,9 @@ struct AggregatorInner {
     // more is owed. The owed pass keeps the latest requested registration
     // incarnation.
     targeted_session_backfills: tokio::sync::Mutex<BTreeMap<String, Option<OwedSessionPass>>>,
+    // Wakes the slots that wait out their session's own share of a wait
+    // when a pass becomes owed to a slot ([`wait_out_session_share`]).
+    session_pass_asked: tokio::sync::Notify,
     opportunistic_session_backfills: tokio::sync::Mutex<BTreeSet<String>>,
     // Coalesce live host observations independently of blocking history reads.
     // Keys and pending native targets contain no tool result or UI data.
@@ -1556,6 +1562,7 @@ impl MetaConsoleAggregator {
                 event_tx,
                 active_session_backfills: tokio::sync::Mutex::new(BTreeMap::new()),
                 targeted_session_backfills: tokio::sync::Mutex::new(BTreeMap::new()),
+                session_pass_asked: tokio::sync::Notify::new(),
                 opportunistic_session_backfills: tokio::sync::Mutex::new(BTreeSet::new()),
                 session_backfill_permits: Arc::new(Semaphore::new(
                     options.max_concurrent_session_backfills,
@@ -1691,6 +1698,7 @@ impl MetaConsoleAggregator {
                 event_tx: owner.event_tx.clone(),
                 active_session_backfills: tokio::sync::Mutex::new(BTreeMap::new()),
                 targeted_session_backfills: tokio::sync::Mutex::new(BTreeMap::new()),
+                session_pass_asked: tokio::sync::Notify::new(),
                 opportunistic_session_backfills: tokio::sync::Mutex::new(BTreeSet::new()),
                 session_backfill_permits: owner.session_backfill_permits.clone(),
                 session_backfill_authorities: std::sync::Mutex::new(BTreeMap::new()),
@@ -2081,39 +2089,56 @@ impl MetaConsoleAggregator {
                             break;
                         }
                     }
-                    received = live_rx.recv() => match received {
-                        Ok(envelope) => {
-                            if let Err(error) = project_console_event(
-                                inner.clone(),
-                                &runtime_key_for_live,
-                                envelope,
-                            )
-                            .await
-                            {
-                                warn_event_not_written(
+                    received = live_rx.recv() => {
+                        // The event just received and those that waited
+                        // behind it are stored by one commit.
+                        let ended = match received {
+                            Ok(envelope) => {
+                                let (commit, ended) = waiting_events(envelope, &mut live_rx);
+                                for error in project_console_event_commit(
+                                    inner.clone(),
                                     &runtime_key_for_live,
-                                    "live projection",
-                                    &error,
-                                );
+                                    commit,
+                                )
+                                .await
+                                .into_iter()
+                                .filter_map(Result::err)
+                                {
+                                    warn_event_not_written(
+                                        &runtime_key_for_live,
+                                        "live projection",
+                                        &error,
+                                    );
+                                }
+                                ended
                             }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if let Err(error) = recover_lagged_source_events(
-                                inner.clone(),
-                                &runtime_key_for_live,
-                                &events_for_live_recovery,
-                            )
-                            .await
-                            {
-                                warn_event_not_written(
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                Some(broadcast::error::TryRecvError::Lagged(skipped))
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                Some(broadcast::error::TryRecvError::Closed)
+                            }
+                        };
+                        match ended {
+                            None | Some(broadcast::error::TryRecvError::Empty) => {}
+                            Some(broadcast::error::TryRecvError::Lagged(_)) => {
+                                if let Err(error) = recover_lagged_source_events(
+                                    inner.clone(),
                                     &runtime_key_for_live,
-                                    "lag recovery",
-                                    &error,
-                                );
+                                    &events_for_live_recovery,
+                                )
+                                .await
+                                {
+                                    warn_event_not_written(
+                                        &runtime_key_for_live,
+                                        "lag recovery",
+                                        &error,
+                                    );
+                                }
                             }
+                            Some(broadcast::error::TryRecvError::Closed) => break,
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    },
+                    }
                 }
             }
         });
@@ -2133,13 +2158,12 @@ impl MetaConsoleAggregator {
                 ingestion_state = next;
             }
             if let Ok(events) = events_for_replay.replay_all(None).await {
-                for envelope in events {
-                    if let Err(error) =
-                        project_console_event(inner.clone(), &runtime_key_for_replay, envelope)
-                            .await
-                    {
-                        warn_event_not_written(&runtime_key_for_replay, "replay", &error);
-                    }
+                for error in project_console_events(inner.clone(), &runtime_key_for_replay, events)
+                    .await
+                    .into_iter()
+                    .filter_map(Result::err)
+                {
+                    warn_event_not_written(&runtime_key_for_replay, "replay", &error);
                 }
             }
             spawn_session_history_backfill(
@@ -2167,22 +2191,18 @@ impl MetaConsoleAggregator {
     /// [`Self::unregister_runtime`] detaches the live projection, which may
     /// stop before it receives them. Projection dedupes on the source event
     /// id, so an event the live projection already wrote is not written
-    /// twice. Every event is attempted; the first failure is returned.
+    /// twice. Every event is attempted, stored by as few commits as their
+    /// number and size allow; the first failure is returned.
     pub(crate) async fn project_runtime_events(
         &self,
         runtime_key: &str,
         events: Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>,
     ) -> ConsoleLogResult<()> {
-        let mut first_error = None;
-        for envelope in events {
-            if let Err(error) =
-                project_console_event(self.inner.clone(), runtime_key, envelope).await
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
-        }
-        first_error.map_or(Ok(()), Err)
+        project_console_events(self.inner.clone(), runtime_key, events)
+            .await
+            .into_iter()
+            .find_map(Result::err)
+            .map_or(Ok(()), Err)
     }
 
     /// Register the console events of the mob `mob`, a mob the host serves
@@ -11475,8 +11495,9 @@ impl std::error::Error for HistoryPassRunAgain {}
 /// The least a pass that has to be run again waits
 /// ([`session_pass_wait`]).
 const SESSION_PASS_AGAIN_FIRST: Duration = Duration::from_millis(250);
-/// The most a pass that has to be run again waits: as long as a member's
-/// status stays unread after reads that did not answer
+/// The most a pass that has to be run again waits before its session's own
+/// share of the wait ([`session_pass_share`]): as long as a member's status
+/// stays unread after reads that did not answer
 /// ([`STATUS_UNKNOWN_BACKOFF_MAX`]).
 const SESSION_PASS_AGAIN_LONGEST: Duration = STATUS_UNKNOWN_BACKOFF_MAX;
 
@@ -11485,10 +11506,12 @@ const SESSION_PASS_AGAIN_LONGEST: Duration = STATUS_UNKNOWN_BACKOFF_MAX;
 /// ([`session_pass_floor`]), and after `again_in_a_row` passes in a row
 /// that have to be run again ([`HistoryPassRunAgain`]) the floor or a
 /// quarter of a second, whichever is longer, doubled for each such pass
-/// after the first, thirty seconds at most. A console log that another
-/// connection keeps committing to costs each session a pass per wait, not a
-/// pass per commit, and a session is read again thirty seconds after the
-/// commits stop at the latest.
+/// after the first, thirty seconds at most. The pass that is run again then
+/// waits its session's own share of that wait ([`session_pass_share`]):
+/// thirty plus up to twenty-eight for the session's share. A console log
+/// that another connection keeps committing to costs each session a pass
+/// per wait, not a pass per commit, and a session is read again that long
+/// after the commits stop at the latest.
 fn session_pass_wait(session_id: &str, pass_took: Duration, again_in_a_row: u32) -> Duration {
     let floor = session_pass_floor(session_id, pass_took);
     if again_in_a_row == 0 {
@@ -11498,6 +11521,55 @@ fn session_pass_wait(session_id: &str, pass_took: Duration, again_in_a_row: u32)
         .max(SESSION_PASS_AGAIN_FIRST)
         .saturating_mul(1 << again_in_a_row.saturating_sub(1).min(16))
         .min(SESSION_PASS_AGAIN_LONGEST)
+}
+
+/// The share of `wait` that a pass of `session_id` which is run again
+/// waits on top of it: the last hexadecimal digit of the session's id, in
+/// sixteenths of the wait (none to fifteen sixteenths). One commit of
+/// another connection fails the pass of every session that was reading,
+/// and without a share of their own those passes would be run again at the
+/// same moment after every wait; the share is fixed by the id, so they are
+/// run again apart, and as far apart each time. With the longest wait that
+/// is thirty plus up to twenty-eight for the session's share.
+fn session_pass_share(session_id: &str, wait: Duration) -> Duration {
+    let sixteenths = session_id
+        .chars()
+        .next_back()
+        .and_then(|last| last.to_digit(16))
+        .unwrap_or(0);
+    wait.saturating_mul(sixteenths) / 16
+}
+
+/// Wait out `share`, the session's own share of the wait before a pass
+/// that is run again ([`session_pass_share`]), in the slot `active_key`.
+/// Only the pass that is run again waits for it: a pass that is owed to
+/// the slot when the share begins, or that becomes owed while it runs (a
+/// forced request, or one that asks the settled read), ends it at once.
+async fn wait_out_session_share(inner: &AggregatorInner, active_key: &str, share: Duration) {
+    if share.is_zero() {
+        return;
+    }
+    let ends = tokio::time::Instant::now() + share;
+    loop {
+        // Listen before the look: a pass that becomes owed after the look
+        // wakes this wait.
+        let asked = inner.session_pass_asked.notified();
+        tokio::pin!(asked);
+        asked.as_mut().enable();
+        let owed = inner
+            .targeted_session_backfills
+            .lock()
+            .await
+            .get(active_key)
+            .is_some_and(Option::is_some);
+        if owed {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(ends) => return,
+            () = &mut asked => {}
+        }
+    }
 }
 
 /// Run the pass that was asked of `target`'s session, in the session's one
@@ -11516,8 +11588,12 @@ fn session_pass_wait(session_id: &str, pass_took: Duration, again_in_a_row: u32)
 /// flight: the pass in flight reads for it, and what changes after that
 /// pass has read is asked again by the next discovery sweep.
 /// A pass the console log changed under ([`HistoryPassRunAgain`]) is run
-/// again by the slot after its wait, and said in the log each time. While
-/// the slot waits it holds nothing of a registration: what it owes and
+/// again by the slot after its wait, and said in the log each time. It
+/// waits its session's own share of that wait more
+/// ([`session_pass_share`]), so that the sessions whose passes failed
+/// together are run again apart; a pass that is owed to the slot ends that
+/// share at once ([`wait_out_session_share`]).
+/// While the slot waits it holds nothing of a registration: what it owes and
 /// what it runs again are kept without the registration's entry
 /// ([`WaitingSessionPass`]) and get it back after the wait, so a runtime
 /// that is shut down while a slot of its sessions waits is not kept alive
@@ -11575,6 +11651,9 @@ async fn run_targeted_session_history_backfill(
                         pass: WaitingSessionPass::of(&target),
                         force_refresh,
                     });
+                    // A slot that waits out its session's own share of a
+                    // wait runs what is owed now.
+                    inner.session_pass_asked.notify_waiters();
                 }
                 return Ok(());
             }
@@ -11626,6 +11705,12 @@ async fn run_targeted_session_history_backfill(
         let wait = session_pass_wait(&session_id, started.elapsed(), again_in_a_row);
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
+        }
+        if run_again.is_some() {
+            // A pass that is run again waits its session's own share of
+            // the wait more, unless a pass is owed to the slot.
+            wait_out_session_share(&inner, &active_key, session_pass_share(&session_id, wait))
+                .await;
         }
         let mut active = inner.targeted_session_backfills.lock().await;
         // What is owed, and a pass that is run again, get the entry of
@@ -11888,8 +11973,17 @@ async fn recover_lagged_source_events(
         .await?;
     match console_events.replay_all(watermark.as_deref()).await {
         Ok(events) => {
-            for envelope in events {
-                project_console_event(inner.clone(), runtime_key, envelope).await?;
+            // The recovery stops at a failure, as before: now after the
+            // commit that holds it.
+            for commit in commits_of(events) {
+                if let Some(error) =
+                    project_console_event_commit(inner.clone(), runtime_key, commit)
+                        .await
+                        .into_iter()
+                        .find_map(Result::err)
+                {
+                    return Err(error);
+                }
             }
         }
         Err(err) => {
@@ -12174,35 +12268,195 @@ async fn recover_lagged_mob_events(
     Ok(WrittenForRegistration::Written)
 }
 
-/// Project one console event of the runtime registered under
+/// The most console events the projection stores by one commit, so the
+/// time it holds the console log for a commit is bounded however many
+/// events wait.
+const EVENTS_A_COMMIT: usize = 64;
+/// The payload bytes after which a commit takes no further event: large
+/// events do not hold the log for as long as [`EVENTS_A_COMMIT`] of them
+/// take.
+const PAYLOAD_BYTES_A_COMMIT: usize = 4 * 1024 * 1024;
+
+/// How much of one commit is taken: its events and their payload bytes.
+#[derive(Default)]
+struct CommitFill {
+    events: usize,
+    payload_bytes: usize,
+}
+
+impl CommitFill {
+    fn take(&mut self, envelope: &crate::console_contracts::ConsoleIdentityEventEnvelope) {
+        self.events += 1;
+        self.payload_bytes = self
+            .payload_bytes
+            .saturating_add(payload_bytes(&envelope.data));
+    }
+
+    /// Whether the commit takes one more event.
+    fn has_room(&self) -> bool {
+        self.events < EVENTS_A_COMMIT && self.payload_bytes < PAYLOAD_BYTES_A_COMMIT
+    }
+}
+
+/// The bytes `payload` takes as text. A payload that does not serialize
+/// counts as none: the log answers it when it is stored.
+fn payload_bytes(payload: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = serde_json::to_writer(&mut count, payload);
+    count.0
+}
+
+/// `events` cut into the commits the projection stores them by, in order:
+/// each holds [`EVENTS_A_COMMIT`] events at most and ends with the event
+/// that takes its payloads to [`PAYLOAD_BYTES_A_COMMIT`].
+fn commits_of(
+    events: Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>,
+) -> Vec<Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>> {
+    let mut commits = Vec::new();
+    let mut commit = Vec::new();
+    let mut fill = CommitFill::default();
+    for envelope in events {
+        if !fill.has_room() {
+            commits.push(std::mem::take(&mut commit));
+            fill = CommitFill::default();
+        }
+        fill.take(&envelope);
+        commit.push(envelope);
+    }
+    if !commit.is_empty() {
+        commits.push(commit);
+    }
+    commits
+}
+
+/// The events of one commit of a live projection: `first`, which it just
+/// received, and those its channel hands over at once, in the channel's
+/// order, while the commit has room. With them, what ended the taking when
+/// it was neither an empty channel nor a full commit: the receiver lagged,
+/// or the channel closed.
+fn waiting_events(
+    first: crate::console_contracts::ConsoleIdentityEventEnvelope,
+    waiting: &mut broadcast::Receiver<crate::console_contracts::ConsoleIdentityEventEnvelope>,
+) -> (
+    Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>,
+    Option<broadcast::error::TryRecvError>,
+) {
+    let mut fill = CommitFill::default();
+    fill.take(&first);
+    let mut commit = vec![first];
+    while fill.has_room() {
+        match waiting.try_recv() {
+            Ok(envelope) => {
+                fill.take(&envelope);
+                commit.push(envelope);
+            }
+            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(ended) => return (commit, Some(ended)),
+        }
+    }
+    (commit, None)
+}
+
+/// Project `events`, console events of the runtime registered under
+/// `runtime_key` in the order its event store sent them, and answer one
+/// result an event. The events are stored by as few commits as their
+/// number and size allow ([`commits_of`]).
+async fn project_console_events(
+    inner: Arc<AggregatorInner>,
+    runtime_key: &str,
+    events: Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>,
+) -> Vec<ConsoleLogResult<()>> {
+    let mut results = Vec::with_capacity(events.len());
+    for commit in commits_of(events) {
+        results.extend(project_console_event_commit(inner.clone(), runtime_key, commit).await);
+    }
+    results
+}
+
+/// Project the events of one commit of the runtime registered under
 /// `runtime_key`. The console events of a mob the host serves beside its
 /// default mob are not projected by their key: each is projected for the
 /// registration its task was started under ([`project_mob_console_event`]),
 /// so a registration found under a mob's key here writes nothing.
-async fn project_console_event(
+async fn project_console_event_commit(
     inner: Arc<AggregatorInner>,
     runtime_key: &str,
-    envelope: crate::console_contracts::ConsoleIdentityEventEnvelope,
-) -> ConsoleLogResult<()> {
+    commit: Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>,
+) -> Vec<ConsoleLogResult<()>> {
     let Some(entry) = registered_entry(&inner, runtime_key) else {
-        return Ok(());
+        return commit.iter().map(|_| Ok(())).collect();
     };
     if entry.mob.is_some() {
         tracing::debug!(
             runtime_key,
             "a mob's console event is projected for its registration, not by its key"
         );
-        return Ok(());
+        return commit.iter().map(|_| Ok(())).collect();
     }
-    project_console_event_for(inner, entry, envelope).await
+    project_console_events_for(inner, entry, commit).await
 }
 
-/// Project one console event for the registration `entry`.
+/// Project one console event of the runtime registered under
+/// `runtime_key`: a commit of one ([`project_console_event_commit`]).
+#[cfg(test)]
+async fn project_console_event(
+    inner: Arc<AggregatorInner>,
+    runtime_key: &str,
+    envelope: crate::console_contracts::ConsoleIdentityEventEnvelope,
+) -> ConsoleLogResult<()> {
+    project_console_event_commit(inner, runtime_key, vec![envelope])
+        .await
+        .pop()
+        .unwrap_or(Ok(()))
+}
+
+/// Project one console event for the registration `entry`: a commit of one
+/// ([`project_console_events_for`]).
 async fn project_console_event_for(
     inner: Arc<AggregatorInner>,
     entry: RuntimeEntry,
     envelope: crate::console_contracts::ConsoleIdentityEventEnvelope,
 ) -> ConsoleLogResult<()> {
+    project_console_events_for(inner, entry, vec![envelope])
+        .await
+        .pop()
+        .unwrap_or(Ok(()))
+}
+
+/// A console event the projection prepared: everything it does for the
+/// event before the console log is asked to store anything.
+struct PreparedConsoleEvent {
+    source_cursor: String,
+    /// The frame to append, as the log is to store it (its member witness
+    /// set, its payload redacted), with its part in a streamed block; none
+    /// for an event that stores no frame.
+    frame: Option<(NewConsoleFrame, Option<delta_compaction::BlockRow>)>,
+    assistant_refresh: AssistantHistoryRefreshReason,
+    refresh_identity: Option<String>,
+    application_refresh_identity: Option<String>,
+    opportunistic_refresh_identity: Option<String>,
+}
+
+/// Prepare one console event of the registration `entry`: build its frame,
+/// read its member witness and redact its payload. Nothing is written.
+/// `None` is the opening marker of a mob's own event store, which stores
+/// nothing.
+async fn prepare_console_event(
+    inner: &Arc<AggregatorInner>,
+    entry: &RuntimeEntry,
+    envelope: crate::console_contracts::ConsoleIdentityEventEnvelope,
+) -> ConsoleLogResult<Option<PreparedConsoleEvent>> {
     // The store of a mob beside the default mob opens with a marker of its
     // own making (`runtime_bootstrapped`, under the system identity): it
     // says when the host first named the mob, which is no event of the mob.
@@ -12212,18 +12466,18 @@ async fn project_console_event_for(
         && envelope.identity == SYSTEM_EVENT_IDENTITY
         && envelope.event_type == "runtime_bootstrapped"
     {
-        return Ok(());
+        return Ok(None);
     }
-    let mut frame = frame_from_console_event(&entry, envelope);
+    let mut frame = frame_from_console_event(entry, envelope);
     retain_legacy_reasoning_replay_key(inner.store.as_ref(), &mut frame).await?;
     // A frame is witnessed by what the event itself names, never by its
     // member's name: this projection also runs when the retained events are
     // replayed (at a registration, after a lag), and by then another member
     // can hold the name.
     frame.source.member_provenance = witness_named_by_frame(
-        &inner,
+        inner,
         inner.store.as_ref(),
-        &entry,
+        entry,
         &frame,
         matches!(frame.kind.as_str(), "interaction_started" | "run_started"),
     )
@@ -12261,145 +12515,381 @@ async fn project_console_event_for(
     } else {
         None
     };
-    if frame.identity == SYSTEM_EVENT_IDENTITY {
+    let frame = if frame.identity == SYSTEM_EVENT_IDENTITY {
         // The runtime's event store writes only its own events under the
         // system identity; it refuses every member event under one.
-        append_and_emit_runtime_plane(
-            &inner,
-            frame,
-            entry.visibility_policy.clone(),
-            FrameWriter::Registration(&entry),
-        )
-        .await?;
+        Some((frame, None))
     } else if crate::console_contracts::is_runtime_plane_identity(&frame.identity) {
         // No runtime event carries the gap-marker identity: drop it, and
-        // still advance past it below.
+        // still advance past it.
         crate::console_contracts::warn_runtime_plane_member_drop(
             &frame.identity,
             None,
             &frame.identity,
             "runtime console events",
         );
+        None
     } else if kickoff_without_witness {
         tracing::debug!(
             identity = %frame.identity,
             "console log wrote no spawn kickoff: it names no session whose member can be read"
         );
+        None
     } else {
-        append_member_console_event(&inner, &entry, frame).await?;
-    }
-    if entry.mob.is_some() {
-        // A mob's registration keeps the cursor of the last event it wrote
-        // in its own gate, and no store's watermark under the mob's key is
-        // written or read: whatever mob held the id next would read it.
-        mob_writers_of(&inner).wrote(&entry.runtime_key, entry.registration_id, &source_cursor);
-    } else {
-        inner
-            .store
-            .record_source_watermark(
-                &entry.runtime_key,
-                ConsoleFrameSourceKind::ConsoleEvent,
-                &source_cursor,
-            )
-            .await?;
-    }
-    // The session-history passes and the tool application refresh below
-    // find their member by its name among the members of the registration's
-    // own mob: an event of another mob's member asks for that mob's member,
-    // never for the default mob's member of that name.
-    if let Some(identity) = refresh_identity {
-        spawn_session_history_backfill_for_identity(
-            inner.clone(),
-            entry.mob.clone(),
-            identity,
-            true,
-            assistant_refresh,
-        );
-    } else if let Some(identity) = opportunistic_refresh_identity {
-        spawn_opportunistic_session_history_backfill_for_identity(
-            inner.clone(),
-            entry.mob.clone(),
-            identity,
-        );
-    }
-    if let Some(identity) = application_refresh_identity {
-        tool_application_projection::spawn_for_identity(inner, entry.mob.clone(), identity);
-    }
-    Ok(())
+        // The frame's part in a streamed block is read from the payload
+        // its event carried, before any redaction.
+        let block_row = delta_compaction::BlockRow::of(&frame);
+        Some((frame, block_row))
+    };
+    let frame = match frame {
+        Some((mut frame, block_row)) => {
+            // A frame whose event named its member carries the witness
+            // already; every other frame's witness is captured here.
+            let witness = match frame.source.member_provenance.take() {
+                Some(provenance) => FrameWitness::Member(Box::new(provenance)),
+                None => capture_frame_witness(inner, &frame).await?,
+            };
+            redact_frame(entry.visibility_policy.as_ref(), &mut frame);
+            // The frame is written for this registration: a mob's
+            // registration writes that mob's frames under its own key, a
+            // runtime registered for the default mob no frame that names a
+            // mob.
+            if entry.mob.is_some() != frame.mob_id.is_some()
+                || (entry.mob.is_some() && entry.runtime_key != frame.runtime_key)
+            {
+                return Err(std::io::Error::other(format!(
+                    "a frame under `{}` is not written for the registration under `{}`",
+                    frame.runtime_key, entry.runtime_key
+                ))
+                .into());
+            }
+            frame.source.member_provenance = match witness {
+                FrameWitness::Member(provenance) => Some(*provenance),
+                FrameWitness::NoMember(reason) => {
+                    tracing::debug!(
+                        identity = %frame.identity,
+                        kind = %frame.kind,
+                        ?reason,
+                        "console log stores a frame with no member witness"
+                    );
+                    None
+                }
+            };
+            Some((frame, block_row))
+        }
+        None => None,
+    };
+    Ok(Some(PreparedConsoleEvent {
+        source_cursor,
+        frame,
+        assistant_refresh,
+        refresh_identity,
+        application_refresh_identity,
+        opportunistic_refresh_identity,
+    }))
 }
 
-/// Append a member's console event. A streamed block's delta rows go once
-/// the block's complete row is stored (see [`delta_compaction`]): the delta
-/// append and the compaction share one lock, so a replay of a removed delta
-/// is recognised and not stored again.
-async fn append_member_console_event(
-    inner: &AggregatorInner,
-    entry: &RuntimeEntry,
-    frame: NewConsoleFrame,
-) -> ConsoleLogResult<()> {
-    let policy = entry.visibility_policy.clone();
-    match delta_compaction::BlockRow::of(&frame) {
-        None => {
-            append_and_emit_written_by(inner, frame, policy, FrameWriter::Registration(entry))
-                .await?;
-        }
-        Some(delta_compaction::BlockRow::Delta {
-            key,
-            source_sequence,
-        }) => {
-            let mut blocks = inner.streamed_blocks.lock().await;
-            let now_ms = current_time_ms();
-            if blocks.replays_removed_delta(&entry.runtime_key, &key, source_sequence, now_ms) {
-                return Ok(());
+/// What an event of a commit still owes once the commit is stored.
+struct StoredConsoleEvent {
+    /// The event's place in its commit.
+    at: usize,
+    source_cursor: String,
+    assistant_refresh: AssistantHistoryRefreshReason,
+    refresh_identity: Option<String>,
+    application_refresh_identity: Option<String>,
+    opportunistic_refresh_identity: Option<String>,
+}
+
+/// What became of a unit of console events
+/// ([`project_console_event_unit`]).
+enum UnitOutcome {
+    /// The log took the unit, or there was nothing to store: one result an
+    /// event.
+    Answered(Vec<ConsoleLogResult<()>>),
+    /// The unit was not stored: nothing of it is in the log, and nothing
+    /// else has heard of it.
+    NotStored(ConsoleLogError),
+}
+
+/// Project `commit`, console events of the registration `entry` in the
+/// order its event store sent them, and answer one result an event.
+///
+/// The events are stored as one unit of the console log
+/// ([`project_console_event_unit`]). When the log does not store a unit of
+/// several events, each of them is offered again as a unit of its own, in
+/// order, before the caller takes a new event: an event that cannot be
+/// written then costs that one event, as it did when every event was
+/// written alone, and the others are stored and shown. A log that takes
+/// nothing answers each event as not written, one after the other, as it
+/// answered each single append.
+async fn project_console_events_for(
+    inner: Arc<AggregatorInner>,
+    entry: RuntimeEntry,
+    commit: Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>,
+) -> Vec<ConsoleLogResult<()>> {
+    // The events of a unit of several, kept to be offered again one at a
+    // time when the unit is not stored.
+    let again = (commit.len() > 1).then(|| commit.clone());
+    let error = match project_console_event_unit(inner.clone(), entry.clone(), commit).await {
+        UnitOutcome::Answered(results) => return results,
+        UnitOutcome::NotStored(error) => error,
+    };
+    let Some(again) = again else {
+        return vec![Err(error)];
+    };
+    tracing::warn!(
+        runtime_key = %entry.runtime_key,
+        events = again.len(),
+        %error,
+        "a commit of console events was not stored: each of its events is offered again alone"
+    );
+    let mut results = Vec::with_capacity(again.len());
+    for envelope in again {
+        let outcome =
+            project_console_event_unit(inner.clone(), entry.clone(), vec![envelope]).await;
+        results.push(match outcome {
+            UnitOutcome::Answered(mut answered) => answered.pop().unwrap_or(Ok(())),
+            UnitOutcome::NotStored(error) => Err(error),
+        });
+    }
+    results
+}
+
+/// Project `commit` as one unit of the console log.
+///
+/// Before the log is asked, each event is prepared on its own
+/// ([`prepare_console_event`]); an event that fails there is answered as
+/// not written and the others go on. The frames of the events that were
+/// prepared are then stored together with the watermark of the last of
+/// them ([`ConsoleLogStore::append_frames`]: one commit of the console log
+/// file, off the runtime's workers). A frame the log refuses is its own
+/// event's answer and leaves the others stored. When the unit itself is
+/// not stored ([`UnitOutcome::NotStored`]), no frame is shown, the
+/// watermark stays, and neither the members' last activity nor the
+/// tracking of streamed blocks has heard of it. Only after the commit are
+/// the frames sent to the open streams, in the events' order, the streamed
+/// blocks followed and compacted, and the events' session history passes
+/// asked.
+///
+/// The watermark is the cursor of the last event that was prepared. When
+/// the log then refuses that event's own frame the watermark stands on it:
+/// a replay from the watermark starts with that event, so it is tried
+/// again as it would have been.
+///
+/// A streamed block's rows are appended, followed and compacted under the
+/// tracker's lock, as for a single event: a replay of a removed delta is
+/// recognised and not stored again.
+///
+/// A registration of a mob beside the default mob hands its events over
+/// one at a time and records no watermark in the log: the cursor of the
+/// last event it wrote is kept in its own gate.
+async fn project_console_event_unit(
+    inner: Arc<AggregatorInner>,
+    entry: RuntimeEntry,
+    commit: Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>,
+) -> UnitOutcome {
+    let mut prepared = Vec::with_capacity(commit.len());
+    for envelope in commit {
+        prepared.push(prepare_console_event(&inner, &entry, envelope).await);
+    }
+    let has_block_rows = prepared.iter().any(|event| {
+        matches!(
+            event,
+            Ok(Some(PreparedConsoleEvent {
+                frame: Some((_, Some(_))),
+                ..
+            }))
+        )
+    });
+    let mut blocks = if has_block_rows {
+        Some(inner.streamed_blocks.lock().await)
+    } else {
+        None
+    };
+    let now_ms = current_time_ms();
+    let mut results: Vec<ConsoleLogResult<()>> = Vec::with_capacity(prepared.len());
+    let mut stored: Vec<StoredConsoleEvent> = Vec::new();
+    let mut frames: Vec<NewConsoleFrame> = Vec::new();
+    // For each frame handed to the log: its event's place and its part in
+    // a streamed block.
+    let mut appended: Vec<(usize, Option<delta_compaction::BlockRow>)> = Vec::new();
+    for (at, event) in prepared.into_iter().enumerate() {
+        let event = match event {
+            Err(error) => {
+                results.push(Err(error));
+                continue;
             }
-            let outcome =
-                append_and_emit_written_by(inner, frame, policy, FrameWriter::Registration(entry))
-                    .await?;
-            if let Some(cursor) = outcome.frame.cursor.seq() {
-                blocks.delta_stored(&entry.runtime_key, key, cursor, now_ms);
+            Ok(None) => {
+                results.push(Ok(()));
+                continue;
             }
-        }
-        Some(delta_compaction::BlockRow::Complete {
-            key,
-            source_sequence,
-        }) => {
-            let outcome =
-                append_and_emit_written_by(inner, frame, policy, FrameWriter::Registration(entry))
-                    .await?;
-            if outcome.disposition != AppendDisposition::Inserted {
-                return Ok(());
-            }
-            let Some(complete) = outcome.frame.cursor.seq() else {
-                return Ok(());
+            Ok(Some(event)) => event,
+        };
+        results.push(Ok(()));
+        if let Some((frame, block_row)) = event.frame {
+            let replays_removed_delta = match (&block_row, blocks.as_mut()) {
+                (
+                    Some(delta_compaction::BlockRow::Delta {
+                        key,
+                        source_sequence,
+                    }),
+                    Some(blocks),
+                ) => {
+                    blocks.replays_removed_delta(&entry.runtime_key, key, *source_sequence, now_ms)
+                }
+                _ => false,
             };
-            let mut blocks = inner.streamed_blocks.lock().await;
-            let Some(first_delta) =
-                blocks.complete_stored(&entry.runtime_key, &key, current_time_ms())
-            else {
-                return Ok(());
-            };
-            let compaction = ConsoleDeltaCompaction::new(
-                entry.runtime_key.clone(),
-                key.identity.clone(),
-                key.kind,
-                key.assistant_message_id.clone(),
-                ConsoleCursor::from_seq(first_delta),
-                ConsoleCursor::from_seq(complete),
-            )
-            // The block's member is of the registration's mob.
-            .in_mob(entry.mob.clone());
-            match inner.store.compact_message_deltas(&compaction).await {
-                Ok(0) => {}
-                Ok(_) => blocks.compacted(&entry.runtime_key, &key, source_sequence),
-                Err(error) => tracing::warn!(
-                    %error,
-                    identity = %key.identity,
-                    "console log kept a streamed block's delta rows: their removal failed"
-                ),
+            if !replays_removed_delta {
+                frames.push(frame);
+                appended.push((at, block_row));
             }
+        }
+        stored.push(StoredConsoleEvent {
+            at,
+            source_cursor: event.source_cursor,
+            assistant_refresh: event.assistant_refresh,
+            refresh_identity: event.refresh_identity,
+            application_refresh_identity: event.application_refresh_identity,
+            opportunistic_refresh_identity: event.opportunistic_refresh_identity,
+        });
+    }
+    let Some(last) = stored.last() else {
+        return UnitOutcome::Answered(results);
+    };
+    // A mob's registration keeps the cursor of the last event it wrote in
+    // its own gate, and no store's watermark under the mob's key is written
+    // or read: whatever mob held the id next would read it.
+    let watermark = entry.mob.is_none().then_some((
+        entry.runtime_key.as_str(),
+        ConsoleFrameSourceKind::ConsoleEvent,
+        last.source_cursor.as_str(),
+    ));
+    let frame_count = frames.len();
+    let outcomes = if frames.is_empty() && watermark.is_none() {
+        Ok(Vec::new())
+    } else {
+        // A mob's registration gives a permit for its write, kept until
+        // the log answered; one that ended gives none, and nothing of the
+        // event is written.
+        match mob_write_permit(&inner, &entry) {
+            Err(error) => Err(error),
+            Ok(_in_flight) => {
+                inner
+                    .last_activity
+                    .append_frames(inner.store.as_ref(), frames, watermark)
+                    .await
+            }
+        }
+    };
+    let outcomes = match outcomes {
+        Ok(outcomes) if outcomes.len() == frame_count => Ok(outcomes),
+        Ok(outcomes) => Err(ConsoleLogError::from(std::io::Error::other(format!(
+            "the console log answered {} results for {frame_count} frames",
+            outcomes.len()
+        )))),
+        Err(error) => Err(error),
+    };
+    let outcomes = match outcomes {
+        Ok(outcomes) => outcomes,
+        // The unit is not stored, and nothing else has heard of it.
+        Err(error) => return UnitOutcome::NotStored(error),
+    };
+    for ((at, block_row), outcome) in appended.into_iter().zip(outcomes) {
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                results[at] = Err(error);
+                continue;
+            }
+        };
+        if outcome.disposition == AppendDisposition::Inserted {
+            let _ = inner.event_tx.send(ConsoleTimelineEvent::ConsoleFrame {
+                frame: outcome.frame.clone(),
+            });
+        }
+        match (block_row, blocks.as_mut()) {
+            (Some(delta_compaction::BlockRow::Delta { key, .. }), Some(blocks)) => {
+                if let Some(cursor) = outcome.frame.cursor.seq() {
+                    blocks.delta_stored(&entry.runtime_key, key, cursor, now_ms);
+                }
+            }
+            (
+                Some(delta_compaction::BlockRow::Complete {
+                    key,
+                    source_sequence,
+                }),
+                Some(blocks),
+            ) => {
+                if outcome.disposition == AppendDisposition::Inserted
+                    && let Some(complete) = outcome.frame.cursor.seq()
+                    && let Some(first_delta) =
+                        blocks.complete_stored(&entry.runtime_key, &key, current_time_ms())
+                {
+                    let compaction = ConsoleDeltaCompaction::new(
+                        entry.runtime_key.clone(),
+                        key.identity.clone(),
+                        key.kind,
+                        key.assistant_message_id.clone(),
+                        ConsoleCursor::from_seq(first_delta),
+                        ConsoleCursor::from_seq(complete),
+                    )
+                    // The block's member is of the registration's mob.
+                    .in_mob(entry.mob.clone());
+                    match inner.store.compact_message_deltas(&compaction).await {
+                        Ok(0) => {}
+                        Ok(_) => blocks.compacted(&entry.runtime_key, &key, source_sequence),
+                        Err(error) => tracing::warn!(
+                            %error,
+                            identity = %key.identity,
+                            "console log kept a streamed block's delta rows: their removal failed"
+                        ),
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    Ok(())
+    drop(blocks);
+    for event in stored {
+        if results[event.at].is_err() {
+            continue;
+        }
+        if entry.mob.is_some() {
+            mob_writers_of(&inner).wrote(
+                &entry.runtime_key,
+                entry.registration_id,
+                &event.source_cursor,
+            );
+        }
+        // The session-history passes and the tool application refresh
+        // below find their member by its name among the members of the
+        // registration's own mob: an event of another mob's member asks
+        // for that mob's member, never for the default mob's member of
+        // that name.
+        if let Some(identity) = event.refresh_identity {
+            spawn_session_history_backfill_for_identity(
+                inner.clone(),
+                entry.mob.clone(),
+                identity,
+                true,
+                event.assistant_refresh,
+            );
+        } else if let Some(identity) = event.opportunistic_refresh_identity {
+            spawn_opportunistic_session_history_backfill_for_identity(
+                inner.clone(),
+                entry.mob.clone(),
+                identity,
+            );
+        }
+        if let Some(identity) = event.application_refresh_identity {
+            tool_application_projection::spawn_for_identity(
+                inner.clone(),
+                entry.mob.clone(),
+                identity,
+            );
+        }
+    }
+    UnitOutcome::Answered(results)
 }
 
 fn console_event_should_refresh_session_history(frame: &NewConsoleFrame) -> bool {

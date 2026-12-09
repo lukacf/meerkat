@@ -318,6 +318,41 @@ fn latest_activity_sql() -> String {
 pub trait ConsoleLogStore: Send + Sync {
     async fn append_if_absent(&self, frame: NewConsoleFrame) -> ConsoleLogResult<AppendOutcome>;
 
+    /// Append `frames` in order and then record `watermark` (a runtime key,
+    /// a source kind and that source's cursor), as one unit where the store
+    /// can make it one: the frames and the watermark are stored together or
+    /// not at all. The answer holds one result a frame, in order. A frame
+    /// the store refuses is that frame's `Err` and leaves the other frames
+    /// and the watermark as they are; an `Err` of the call itself means
+    /// that nothing of the unit was stored.
+    ///
+    /// The projection of console events calls it with the events that
+    /// waited for it, so that their frames and the watermark of the last of
+    /// them cost one commit ([`SqliteConsoleLogStore`] makes them one
+    /// transaction).
+    ///
+    /// The provided form is what a store written before this method did
+    /// for one event after the other: [`Self::append_if_absent`] for each
+    /// frame, then [`Self::record_source_watermark`]. It is not one unit:
+    /// when the record of the watermark fails it answers that error with
+    /// the frames it appended stored. A store that wraps another forwards
+    /// this method to keep the wrapped store's one commit.
+    async fn append_frames(
+        &self,
+        frames: Vec<NewConsoleFrame>,
+        watermark: Option<(&str, ConsoleFrameSourceKind, &str)>,
+    ) -> ConsoleLogResult<Vec<ConsoleLogResult<AppendOutcome>>> {
+        let mut outcomes = Vec::with_capacity(frames.len());
+        for frame in frames {
+            outcomes.push(self.append_if_absent(frame).await);
+        }
+        if let Some((runtime_key, source_kind, source_cursor)) = watermark {
+            self.record_source_watermark(runtime_key, source_kind, source_cursor)
+                .await?;
+        }
+        Ok(outcomes)
+    }
+
     /// Set the status of the default mob's frame `frame_id`. The operation
     /// names no mob, so it changes a frame of the host's default mob alone:
     /// a frame of another mob is not found by it
@@ -2391,6 +2426,246 @@ impl SqliteConsoleLogStore {
     }
 }
 
+/// What the row of a frame holds beside the frame's own fields: computed
+/// before the log is touched.
+struct FrameRow {
+    id: String,
+    payload_json: String,
+    member_provenance_json: Option<String>,
+    update_marker_shares_provenance: bool,
+}
+
+impl FrameRow {
+    fn of(frame: &NewConsoleFrame) -> ConsoleLogResult<Self> {
+        let id = frame
+            .id
+            .clone()
+            .unwrap_or_else(|| stable_frame_id(&frame.dedupe_key));
+        let mut payload = frame.payload.clone();
+        let mut update_marker_shares_provenance = false;
+        // Update markers share the outer witness. Hydrate the complete nested
+        // frame on read, keeping the public store contract unchanged.
+        if frame.kind == "frame_updated"
+            && frame.source.member_provenance.is_some()
+            && let Some(source) = payload
+                .get_mut("frame")
+                .and_then(|value| value.get_mut("source"))
+            && source.get("member_provenance")
+                == frame
+                    .source
+                    .member_provenance
+                    .as_ref()
+                    .and_then(|provenance| serde_json::to_value(provenance).ok())
+                    .as_ref()
+            && let Some(source) = source.as_object_mut()
+        {
+            source.remove("member_provenance");
+            update_marker_shares_provenance = true;
+        }
+        let payload_json = serde_json::to_string(&payload).map_err(into_boxed)?;
+        let member_provenance_json = frame
+            .source
+            .member_provenance
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(into_boxed)?;
+        Ok(Self {
+            id,
+            payload_json,
+            member_provenance_json,
+            update_marker_shares_provenance,
+        })
+    }
+
+    /// Insert the row of `frame`, a frame of the mob `frame_mob` (empty:
+    /// the default mob), with its member witness, on the transaction `tx`
+    /// its caller holds. `keyed` is whether the log has the mob column. An
+    /// `Err` leaves the transaction to its caller.
+    fn insert(
+        &self,
+        tx: &Connection,
+        frame: &NewConsoleFrame,
+        frame_mob: &str,
+        keyed: bool,
+    ) -> ConsoleLogResult<()> {
+        let (mob_name, mob_value) = if keyed {
+            (", mob_id", ", ?21")
+        } else {
+            ("", " WHERE ?21 = ''")
+        };
+        let member_provenance_id = if let Some(provenance) = self.member_provenance_json.as_ref() {
+            tx.execute(
+                "INSERT OR IGNORE INTO console_member_provenance(payload_json) VALUES (?1)",
+                params![provenance],
+            )
+            .map_err(into_boxed)?;
+            Some(
+                tx.query_row(
+                    "SELECT id FROM console_member_provenance WHERE payload_json = ?1",
+                    params![provenance],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(into_boxed)?,
+            )
+        } else {
+            None
+        };
+        let inserted = tx.execute(
+            &format!(
+                "INSERT INTO console_frames (
+                id, dedupe_key, timestamp_ms, runtime_key, identity,
+                conversation_id, session_id, kind, status, frame_version, updated_at_ms, payload_json,
+                source_kind, source_cursor, source_event_id, interaction_id,
+                parent_frame_id, caused_by_frame_id, turn_id, run_id, member_provenance_id, update_marker_shares_provenance{mob_name}
+            ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, NULL, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20{mob_value}"
+            ),
+            params![
+                self.id,
+                frame.dedupe_key,
+                frame.timestamp_ms as i64,
+                frame.runtime_key,
+                frame.identity,
+                frame.conversation_id,
+                frame.session_id,
+                frame.kind,
+                frame.status.as_str(),
+                self.payload_json,
+                frame.source.kind.as_str(),
+                frame.source.source_cursor,
+                frame.source_event_id,
+                frame.interaction_id,
+                frame.parent_frame_id,
+                frame.caused_by_frame_id,
+                frame.turn_id,
+                frame.run_id,
+                member_provenance_id,
+                self.update_marker_shares_provenance,
+                frame_mob,
+            ],
+        )
+        .map_err(into_boxed)?;
+        if inserted != 1 {
+            return Err(boxed_error(
+                "a console log without the mob column stores frames of the default mob only",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Record `source_cursor` as the watermark of `source_kind` under
+/// `runtime_key`, on the connection or transaction `conn`.
+fn upsert_source_watermark(
+    conn: &Connection,
+    runtime_key: &str,
+    source_kind: &ConsoleFrameSourceKind,
+    source_cursor: &str,
+) -> ConsoleLogResult<()> {
+    conn.execute(
+        "INSERT INTO console_source_watermarks (
+            runtime_key, source_kind, source_cursor, last_ingested_at_ms
+        ) VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT(runtime_key, source_kind) DO UPDATE SET
+            source_cursor = excluded.source_cursor,
+            last_ingested_at_ms = excluded.last_ingested_at_ms",
+        params![
+            runtime_key,
+            source_kind.as_str(),
+            source_cursor,
+            current_time_ms() as i64,
+        ],
+    )
+    .map_err(into_boxed)?;
+    Ok(())
+}
+
+impl SqliteConsoleLogStore {
+    /// [`ConsoleLogStore::append_frames`] of this store, as it runs with
+    /// the connection held: one transaction for the frames and the
+    /// watermark, taken for writing at its start, and a savepoint for each
+    /// frame, so a frame the log refuses is rolled back alone. Each frame
+    /// comes with the mob it is of, as the store keeps it.
+    fn append_frames_in_one_commit(
+        conn: &Mutex<Connection>,
+        watermarks: &Mutex<HashMap<(String, String), String>>,
+        db_path: &Path,
+        frames: Vec<(NewConsoleFrame, String)>,
+        watermark: Option<(String, ConsoleFrameSourceKind, String)>,
+    ) -> ConsoleLogResult<Vec<ConsoleLogResult<AppendOutcome>>> {
+        let _fence = Self::fence_of(db_path)?;
+        let mut conn = conn
+            .lock()
+            .map_err(|_| boxed_error("console log lock poisoned"))?;
+        refuse_a_later_version(&conn)?;
+        // The first frame of a member of another mob moves the log to
+        // schema version 4, before the transaction, as a single append's
+        // does.
+        if frames.iter().any(|(_, frame_mob)| !frame_mob.is_empty()) {
+            ensure_mob_keyed(&mut conn)?;
+        }
+        let mut tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(into_boxed)?;
+        // The transaction holds the log for writing: no other connection
+        // moves it before the statements below run.
+        let keyed = mob_keyed(&tx);
+        let mut outcomes = Vec::with_capacity(frames.len());
+        for (frame, frame_mob) in &frames {
+            let outcome = Self::append_in(&mut tx, frame, frame_mob, keyed);
+            if outcome.is_err() && tx.is_autocommit() {
+                // The log ended the transaction itself (a failure it does
+                // not survive): nothing of the unit is stored.
+                return outcome.map(|_| Vec::new());
+            }
+            outcomes.push(outcome);
+        }
+        if let Some((runtime_key, source_kind, source_cursor)) = watermark.as_ref() {
+            upsert_source_watermark(&tx, runtime_key, source_kind, source_cursor)?;
+        }
+        tx.commit().map_err(into_boxed)?;
+        if let Some((runtime_key, source_kind, source_cursor)) = watermark {
+            watermarks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    (runtime_key, source_kind.as_str().to_string()),
+                    source_cursor,
+                );
+        }
+        Ok(outcomes)
+    }
+
+    /// One frame of [`Self::append_frames_in_one_commit`]: the look for its
+    /// key among the frames of its mob, and its insert under a savepoint of
+    /// its own when no frame holds the key.
+    fn append_in(
+        tx: &mut rusqlite::Transaction<'_>,
+        frame: &NewConsoleFrame,
+        frame_mob: &str,
+        keyed: bool,
+    ) -> ConsoleLogResult<AppendOutcome> {
+        refuse_a_blank_frame_mob(frame)?;
+        if let Some(existing) = select_frame_by_dedupe(tx, frame_mob, &frame.dedupe_key)? {
+            return Ok(AppendOutcome {
+                disposition: AppendDisposition::Existing,
+                frame: existing,
+            });
+        }
+        let row = FrameRow::of(frame)?;
+        let savepoint = tx.savepoint().map_err(into_boxed)?;
+        // A refused insert drops the savepoint, which rolls it back.
+        row.insert(&savepoint, frame, frame_mob, keyed)?;
+        savepoint.commit().map_err(into_boxed)?;
+        let inserted = select_frame_by_dedupe(tx, frame_mob, &frame.dedupe_key)?
+            .ok_or_else(|| boxed_error("inserted console frame was not readable"))?;
+        Ok(AppendOutcome {
+            disposition: AppendDisposition::Inserted,
+            frame: inserted,
+        })
+    }
+}
+
 #[async_trait::async_trait]
 impl ConsoleLogStore for SqliteConsoleLogStore {
     fn send_dedupe_durability(&self) -> ConsoleSendDedupeDurability {
@@ -2428,39 +2703,7 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
             });
         }
 
-        let id = frame
-            .id
-            .clone()
-            .unwrap_or_else(|| stable_frame_id(&frame.dedupe_key));
-        let mut payload = frame.payload.clone();
-        let mut update_marker_shares_provenance = false;
-        // Update markers share the outer witness. Hydrate the complete nested
-        // frame on read, keeping the public store contract unchanged.
-        if frame.kind == "frame_updated"
-            && frame.source.member_provenance.is_some()
-            && let Some(source) = payload
-                .get_mut("frame")
-                .and_then(|value| value.get_mut("source"))
-            && source.get("member_provenance")
-                == frame
-                    .source
-                    .member_provenance
-                    .as_ref()
-                    .and_then(|provenance| serde_json::to_value(provenance).ok())
-                    .as_ref()
-            && let Some(source) = source.as_object_mut()
-        {
-            source.remove("member_provenance");
-            update_marker_shares_provenance = true;
-        }
-        let payload_json = serde_json::to_string(&payload).map_err(into_boxed)?;
-        let member_provenance_json = frame
-            .source
-            .member_provenance
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(into_boxed)?;
+        let row = FrameRow::of(&frame)?;
         // A frame of a member of another mob needs the mob column: the
         // first one moves the log to schema version 4. Until then the log
         // stores frames of the default mob only, in the schema it had. A
@@ -2473,68 +2716,9 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
         // default mob, and such a frame is stored the same on a log another
         // connection moves before the statement runs: the column's default
         // is the empty mob.
-        let (mob_name, mob_value) = if mob_keyed(&conn) {
-            (", mob_id", ", ?21")
-        } else {
-            ("", " WHERE ?21 = ''")
-        };
+        let keyed = mob_keyed(&conn);
         let tx = conn.transaction().map_err(into_boxed)?;
-        let member_provenance_id = if let Some(provenance) = member_provenance_json {
-            tx.execute(
-                "INSERT OR IGNORE INTO console_member_provenance(payload_json) VALUES (?1)",
-                params![provenance],
-            )
-            .map_err(into_boxed)?;
-            Some(
-                tx.query_row(
-                    "SELECT id FROM console_member_provenance WHERE payload_json = ?1",
-                    params![provenance],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(into_boxed)?,
-            )
-        } else {
-            None
-        };
-        let inserted = tx.execute(
-            &format!(
-                "INSERT INTO console_frames (
-                id, dedupe_key, timestamp_ms, runtime_key, identity,
-                conversation_id, session_id, kind, status, frame_version, updated_at_ms, payload_json,
-                source_kind, source_cursor, source_event_id, interaction_id,
-                parent_frame_id, caused_by_frame_id, turn_id, run_id, member_provenance_id, update_marker_shares_provenance{mob_name}
-            ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, NULL, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20{mob_value}"
-            ),
-            params![
-                id,
-                frame.dedupe_key,
-                frame.timestamp_ms as i64,
-                frame.runtime_key,
-                frame.identity,
-                frame.conversation_id,
-                frame.session_id,
-                frame.kind,
-                frame.status.as_str(),
-                payload_json,
-                frame.source.kind.as_str(),
-                frame.source.source_cursor,
-                frame.source_event_id,
-                frame.interaction_id,
-                frame.parent_frame_id,
-                frame.caused_by_frame_id,
-                frame.turn_id,
-                frame.run_id,
-                member_provenance_id,
-                update_marker_shares_provenance,
-                frame_mob,
-            ],
-        )
-        .map_err(into_boxed)?;
-        if inserted != 1 {
-            return Err(boxed_error(
-                "a console log without the mob column stores frames of the default mob only",
-            ));
-        }
+        row.insert(&tx, &frame, frame_mob, keyed)?;
         tx.commit().map_err(into_boxed)?;
         let inserted = select_frame_by_dedupe(&conn, frame_mob, &frame.dedupe_key)?
             .ok_or_else(|| boxed_error("inserted console frame was not readable"))?;
@@ -2542,6 +2726,41 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
             disposition: AppendDisposition::Inserted,
             frame: inserted,
         })
+    }
+
+    async fn append_frames(
+        &self,
+        frames: Vec<NewConsoleFrame>,
+        watermark: Option<(&str, ConsoleFrameSourceKind, &str)>,
+    ) -> ConsoleLogResult<Vec<ConsoleLogResult<AppendOutcome>>> {
+        // The mob each frame is of, as this store keeps it, is read here:
+        // the store's default mob stays with the store.
+        let frames: Vec<(NewConsoleFrame, String)> = frames
+            .into_iter()
+            .map(|frame| {
+                let frame_mob =
+                    mob_column(self.default_mob.stored(frame.mob_id.as_ref())).to_string();
+                (frame, frame_mob)
+            })
+            .collect();
+        let watermark = watermark.map(|(runtime_key, source_kind, source_cursor)| {
+            (
+                runtime_key.to_string(),
+                source_kind,
+                source_cursor.to_string(),
+            )
+        });
+        let conn = Arc::clone(&self.conn);
+        let watermarks = Arc::clone(&self.watermarks);
+        let db_path = self.db_path.clone();
+        // One transaction and one sync, off the runtime's workers: nothing
+        // else of the caller's runtime waits for the log's write. The write
+        // does not ask whether its caller still waits: a commit that was
+        // handed over lands, with its frames and its watermark together.
+        on_a_blocking_thread(move |_caller| {
+            Self::append_frames_in_one_commit(&conn, &watermarks, &db_path, frames, watermark)
+        })
+        .await
     }
 
     async fn update_frame_status(
@@ -3084,21 +3303,7 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
             .lock()
             .map_err(|_| boxed_error("console log lock poisoned"))?;
         refuse_a_later_version(&conn)?;
-        conn.execute(
-            "INSERT INTO console_source_watermarks (
-                runtime_key, source_kind, source_cursor, last_ingested_at_ms
-            ) VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT(runtime_key, source_kind) DO UPDATE SET
-                source_cursor = excluded.source_cursor,
-                last_ingested_at_ms = excluded.last_ingested_at_ms",
-            params![
-                runtime_key,
-                source_kind.as_str(),
-                source_cursor,
-                current_time_ms() as i64,
-            ],
-        )
-        .map_err(into_boxed)?;
+        upsert_source_watermark(&conn, runtime_key, &source_kind, source_cursor)?;
         self.watermarks
             .lock()
             .map_err(|_| boxed_error("console watermark lock poisoned"))?

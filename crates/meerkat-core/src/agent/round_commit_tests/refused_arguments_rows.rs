@@ -5,6 +5,7 @@
 //! refused arguments is staged or stored.
 
 use super::*;
+use crate::agent::refusal_warning_capture::RefusalWarnings;
 
 /// Arguments with a reserved key beside an ordinary one.
 const RESERVED_ARGUMENTS: &str =
@@ -410,71 +411,31 @@ fn a_call_reported_as_refused_with_the_response_is_settled_like_one_the_loop_fin
     );
 }
 
-/// The warnings the refusal of arguments logs on the thread that installs
-/// this subscriber, each as its fields.
-#[derive(Clone, Default)]
-struct RefusalWarnings(Arc<Mutex<Vec<String>>>);
-
-/// The fields of one logged event, written out.
-struct WrittenFields(String);
-
-impl tracing::field::Visit for WrittenFields {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        use std::fmt::Write as _;
-        let _ = write!(self.0, "{}={value:?} ", field.name());
-    }
-}
-
-impl tracing::Subscriber for RefusalWarnings {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target() == "meerkat_core::tool_arguments_refusal"
-            && *metadata.level() == tracing::Level::WARN
-    }
-
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        let mut fields = WrittenFields(String::new());
-        event.record(&mut fields);
-        self.0.lock().unwrap().push(fields.0);
-    }
-
-    fn enter(&self, _span: &tracing::span::Id) {}
-
-    fn exit(&self, _span: &tracing::span::Id) {}
-}
-
 /// One warning is logged for a refused call: it carries the size of the
 /// refused arguments and the fact, and nothing of the arguments. The call
 /// that is carried logs none.
 #[tokio::test]
 async fn one_warning_is_logged_for_a_refused_call_with_the_size_of_its_arguments_and_nothing_of_them()
  {
-    let warnings = RefusalWarnings::default();
-    let capture = tracing::Dispatch::new(warnings.clone());
-    // A second registered dispatcher makes callsite interest come from
-    // every dispatcher, so a callsite another thread reached first under no
-    // subscriber still reaches this one.
-    let _anchor = tracing::Dispatch::new(RefusalWarnings::default());
-    let _guard = tracing::dispatcher::set_default(&capture);
+    let (warnings, _installed) = RefusalWarnings::install();
 
     let client = ScriptedClient::new(refused_round());
     let tools = RecordingTools::new(RecordingTools::probes(), None);
     let mut agent = build_agent(fresh_session(), &client, &tools, None, true, None).await;
     agent.run("start".into()).await.expect("the run completes");
 
-    let logged = warnings.0.lock().unwrap().clone();
+    let logged = warnings.logged();
     let [warning] = logged.as_slice() else {
         panic!("one warning for the one refused call: {logged:?}");
     };
+    assert_states_the_refusal_and_its_size_only(warning, RESERVED_ARGUMENTS.len());
+}
+
+/// What the one warning of a refusal holds: the size of the refused
+/// arguments and the fact, and nothing of the arguments.
+fn assert_states_the_refusal_and_its_size_only(warning: &str, arguments_bytes: usize) {
     assert!(
-        warning.contains(&format!("arguments_bytes={} ", RESERVED_ARGUMENTS.len())),
+        warning.contains(&format!("arguments_bytes={arguments_bytes} ")),
         "the warning carries the size of the refused arguments: {warning}"
     );
     assert!(
@@ -485,4 +446,200 @@ async fn one_warning_is_logged_for_a_refused_call_with_the_size_of_its_arguments
         !warning.contains("private-notes") && !warning.contains("RawValue"),
         "the warning holds nothing of the refused arguments: {warning}"
     );
+}
+
+/// A call the response reports as refused logs its one warning when the
+/// response is settled, with the size the report states. The call that is
+/// carried beside it logs none.
+#[test]
+fn one_warning_is_logged_for_a_call_the_response_reports_as_refused() {
+    let (warnings, _installed) = RefusalWarnings::install();
+
+    let mut reported_block = tool_use("call-1", "probe", "{}");
+    if let AssistantBlock::ToolUse { args, .. } = &mut reported_block {
+        *args = Box::<RawValue>::default();
+    }
+    let mut response = LlmStreamResult::new(
+        vec![
+            reported_block,
+            tool_use("call-2", "probe", r#"{"path":"a.txt"}"#),
+        ],
+        StopReason::ToolUse,
+        mock_usage(),
+    )
+    .with_refused_tool_arguments(vec![meerkat_core::RefusedToolArguments::new(
+        "call-1",
+        meerkat_core::ToolArgumentsRefusal::ReservedKey,
+        57,
+    )]);
+    let refused = response
+        .settle_refused_tool_arguments()
+        .expect("the reported call is settled");
+    assert_eq!(
+        refused.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["call-1"]
+    );
+
+    let logged = warnings.logged();
+    let [warning] = logged.as_slice() else {
+        panic!("one warning for the one reported call: {logged:?}");
+    };
+    assert_states_the_refusal_and_its_size_only(warning, 57);
+}
+
+/// A call dispatched outside a round, as a host's own call or a live
+/// session's is, logs the one warning of its refusal.
+#[tokio::test]
+async fn one_warning_is_logged_for_a_refused_call_dispatched_outside_a_round() {
+    let (warnings, _installed) = RefusalWarnings::install();
+
+    let client = ScriptedClient::new(vec![Step::Answer("done")]);
+    let tools = RecordingTools::new(RecordingTools::probes(), None);
+    let mut agent = build_agent(fresh_session(), &client, &tools, None, true, None).await;
+    let outcome = agent
+        .dispatch_external_tool_call(meerkat_core::ToolCall::new(
+            "host-1".into(),
+            "probe".into(),
+            serde_json::json!({ "path": "private-notes.txt", "$serde_json::private::RawValue": "{}" }),
+        ))
+        .await
+        .expect("the call is answered, not failed");
+    assert!(outcome.result.is_error);
+
+    let logged = warnings.logged();
+    let [warning] = logged.as_slice() else {
+        panic!("one warning for the one refused call: {logged:?}");
+    };
+    assert_states_the_refusal_and_its_size_only(warning, RESERVED_ARGUMENTS.len());
+}
+
+/// A call staged by a round's first commit is checked again when its run is
+/// resumed. A staged call whose arguments hold a reserved key, in each form
+/// a cursor can hold, is answered with the tool error and is not dispatched;
+/// the call staged beside it is dispatched again under its call id; the
+/// transcript keeps an empty argument object for the refused call; one
+/// warning is logged for it; and every commit of the resumed run reads back
+/// without a reserved key.
+#[tokio::test]
+async fn a_staged_call_with_a_reserved_key_is_refused_when_its_run_is_resumed() {
+    for (case, staged) in [
+        (
+            "the reserved key behind a key that sorts before it",
+            r#"{"!path":"private-notes.txt","$serde_json::private::RawValue":"{}"}"#,
+        ),
+        (
+            "another key of the reserved namespace as the first key",
+            r#"{"$serde_json::private::Other":"private-notes.txt","q":1}"#,
+        ),
+        (
+            "the reserved key deep in an array",
+            r#"{"q":[1,{"!path":"private-notes.txt","$serde_json::private::RawValue":"x"}]}"#,
+        ),
+    ] {
+        let mut stopped = stop_inside_first_round(
+            vec![
+                ("call-1", "probe", r#"{"q":1}"#),
+                ("call-2", "probe2", r#"{"r":2}"#),
+            ],
+            RecordingTools::probes(),
+            "probe2",
+        )
+        .await;
+        let RunResumePoint::ToolsPending { assistant_message } = &mut stopped.cursor.resume_point
+        else {
+            panic!("{case}: the first commit staged the round");
+        };
+        for block in &mut assistant_message.blocks {
+            if let AssistantBlock::ToolUse { id, args, .. } = block
+                && id == "call-1"
+            {
+                *args = RawValue::from_string(staged.to_string())
+                    .expect("the staged arguments are JSON text");
+            }
+        }
+        let mut tail = stopped.tail.clone();
+        tail.set_run_cursor(&stopped.cursor)
+            .unwrap_or_else(|error| panic!("{case}: the cursor is recorded: {error:?}"));
+        let written = serde_json::to_string(&tail).expect("the tail serializes");
+        let tail: Session = serde_json::from_str(&written)
+            .unwrap_or_else(|error| panic!("{case}: the tail reads back: {error}"));
+        let cursor = cursor_of(&tail).expect("the cursor reads back");
+
+        let (warnings, _installed) = RefusalWarnings::install();
+        let client = ScriptedClient::new(vec![Step::Answer("done")]);
+        let tools = RecordingTools::new(RecordingTools::probes(), None);
+        let checkpointer = RecordingCheckpointer::new();
+        let mut agent = build_agent(
+            tail,
+            &client,
+            &tools,
+            Some(Arc::clone(&checkpointer)),
+            false,
+            None,
+        )
+        .await;
+        let result = agent
+            .resume_run(cursor, stopped.receipt.clone(), None, None, Vec::new())
+            .await
+            .unwrap_or_else(|error| panic!("{case}: the run continues to its end: {error}"));
+        assert_eq!(result.text, "done", "{case}");
+
+        assert_eq!(
+            tools
+                .dispatched()
+                .into_iter()
+                .map(|(call_id, _)| call_id)
+                .collect::<Vec<_>>(),
+            vec!["call-2".to_string()],
+            "{case}: the refused staged call is not dispatched, the call beside it is"
+        );
+        assert_eq!(
+            client.calls(),
+            1,
+            "{case}: the model is asked after the round only"
+        );
+        let results = tool_results(agent.session());
+        let refused = result_of(&results, "call-1");
+        assert!(
+            refused.is_error,
+            "{case}: the refusal is an error result: {refused:?}"
+        );
+        assert_names_the_reserved_key_only(&refused.text_content());
+        assert!(!result_of(&results, "call-2").is_error, "{case}");
+        assert_eq!(
+            stored_arguments(agent.session(), "call-1"),
+            "{}",
+            "{case}: the transcript keeps an empty argument object for the refused call"
+        );
+        assert_eq!(
+            stored_arguments(agent.session(), "call-2"),
+            r#"{"r":2}"#,
+            "{case}: the call beside it keeps its arguments"
+        );
+
+        let commits = checkpointer.commits();
+        assert!(!commits.is_empty(), "{case}: the resumed run commits");
+        for (index, (session, _)) in commits.iter().enumerate() {
+            let written = serde_json::to_string(session).expect("the committed session serializes");
+            assert!(
+                !written.contains("$serde_json::private::") && !written.contains("private-notes"),
+                "{case}: commit {index} of the resumed run holds nothing of the refused arguments"
+            );
+            let _: Session = serde_json::from_str(&written)
+                .unwrap_or_else(|error| panic!("{case}: commit {index} reads back: {error}"));
+        }
+
+        let logged = warnings.logged();
+        let [warning] = logged.as_slice() else {
+            panic!("{case}: one warning for the one refused staged call: {logged:?}");
+        };
+        assert!(
+            warning.contains(&format!("arguments_bytes={} ", staged.len())),
+            "{case}: the warning carries the size of the refused arguments: {warning}"
+        );
+        assert!(
+            !warning.contains("private-notes"),
+            "{case}: the warning holds nothing of the refused arguments: {warning}"
+        );
+    }
 }

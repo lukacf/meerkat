@@ -37,6 +37,8 @@ mod operator_instruction_run_start_tests;
 #[cfg(all(test, feature = "workspace-tests"))]
 mod operator_instruction_turn_tests;
 pub(crate) mod reasoning_preference;
+#[cfg(all(test, feature = "workspace-tests"))]
+mod refusal_warning_capture;
 pub(crate) mod request_reasoning_effort;
 #[cfg(all(test, feature = "workspace-tests"))]
 mod request_reasoning_effort_tests;

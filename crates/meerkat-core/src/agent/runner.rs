@@ -5691,7 +5691,8 @@ mod skill_activation_effect_tests {
     /// reserves for itself is answered by an invalid-arguments tool error
     /// that names the reserved keys, wherever the key stands among the keys
     /// of its object: no hook is handed the arguments, and the tool is not
-    /// entered.
+    /// entered. One warning is logged for the refusal, with the size of the
+    /// arguments and nothing of them.
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn an_application_call_with_a_reserved_key_in_its_arguments_is_answered_by_a_tool_error_naming_the_reserved_key()
@@ -5738,6 +5739,9 @@ mod skill_activation_effect_tests {
                 serde_json::json!({"!path": "x", "$serde_json::private::RawValue": "{}"}),
             ),
         ] {
+            let (warnings, _installed) =
+                crate::agent::refusal_warning_capture::RefusalWarnings::install();
+            let arguments_bytes = serde_json::to_string(&arguments).unwrap().len();
             let entered = Arc::new(AtomicBool::new(false));
             let handed = Arc::new(std::sync::Mutex::new(Vec::new()));
             let mut agent = with_test_turn_state_handle(AgentBuilder::new())
@@ -5808,18 +5812,27 @@ mod skill_activation_effect_tests {
                 == Some("invalid_arguments");
             let was_entered = entered.load(Ordering::SeqCst);
             let handed = handed.lock().unwrap().clone();
+            let logged = warnings.logged();
+            let one_warning_with_the_size_only = matches!(
+                logged.as_slice(),
+                [warning] if warning.contains(&format!("arguments_bytes={arguments_bytes} "))
+                    && warning.contains("reserved")
+                    && !warning.contains("RawValue")
+            );
             every_case_is_refused &= refused_as_invalid_arguments
                 && names_the_reserved_keys_only
                 && !was_entered
-                && handed.is_empty();
+                && handed.is_empty()
+                && one_warning_with_the_size_only;
             observed.push(format!(
-                "{case}: {answer}; tool entered: {was_entered}; calls handed to a pre-tool hook: {handed:?}"
+                "{case}: {answer}; tool entered: {was_entered}; calls handed to a pre-tool hook: {handed:?}; warnings: {logged:?}"
             ));
         }
         assert!(
             every_case_is_refused,
             "each call is answered by an invalid-arguments tool error that names the reserved \
-             keys only, before any hook and without entering the tool:\n{}",
+             keys only, before any hook and without entering the tool, and logs one warning \
+             with the size of its arguments:\n{}",
             observed.join("\n")
         );
     }

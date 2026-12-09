@@ -222,8 +222,9 @@ pub use boot_plan::{
 mod declared_apply;
 pub use declared_apply::{
     DECLARED_APPLY_CHUNK, DeclaredBuild, DeclaredEntry, DeclaredEntryNote, DeclaredEntryOutcome,
-    DeclaredEntryRefusal, DeclaredEntryVerdict, DeclaredRoster, DeclaredRosterOutcome,
-    FirstBootRequest, NotAdoptedReason, UnlistedEntryOutcome,
+    DeclaredEntryPreview, DeclaredEntryRefusal, DeclaredEntryVerdict, DeclaredResume,
+    DeclaredRoster, DeclaredRosterOutcome, DeclaredRosterPreview, FirstBootRequest,
+    NotAdoptedReason, UnlistedEntryOutcome,
 };
 mod dormant_seat;
 pub use dormant_seat::DormantSeatOutcome;
@@ -529,15 +530,17 @@ pub use delegation::{
     BOUNDED_DELEGATION_REPORT_INSTRUCTION_V1, DelegationCancellationHandle,
     DelegationExecutionError, DelegationExecutionHandle, DelegationExecutionOutcome,
     DelegationExecutionRequest, DelegationExecutionService, DelegationExecutionSource,
-    DelegationHelperEnd, DelegationHelperEnded, DelegationMemberOptions, DelegationParentContext,
-    DelegationRunBounds, DelegationRunFailure, DelegationTerminalizedExecution,
-    DelegationTurnTerminal, LiveDelegationTerminalEvidence, render_bounded_delegation_task,
+    DelegationHelperEnd, DelegationHelperEnded, DelegationHelperRetirement,
+    DelegationMemberOptions, DelegationParentContext, DelegationRunBounds, DelegationRunFailure,
+    DelegationTerminalizedExecution, DelegationTurnTerminal, LiveDelegationTerminalEvidence,
+    render_bounded_delegation_task,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use delegation::{
     helper_tool_bound_slot_for_test, hold_delegation_limit_for_test,
-    hold_delegation_start_for_test, lose_delegation_run_for_test,
+    hold_delegation_retirement_for_test, hold_delegation_start_for_test,
+    lose_delegation_run_for_test,
 };
 pub use delivery_scope::{
     DeliveryScopeDecodeError, LineageSteps, MEMBER_DELIVERY_SCOPE_VERSION, MemberBinding,

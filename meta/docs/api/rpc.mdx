@@ -2712,7 +2712,12 @@ The words and the reasons are closed vocabularies: a new one is a breaking
 change. The sentences in `detail` are for a person to read and may change.
 
 On the Console (`POST /console/rpc`) the method needs `agent.view` and is
-served for the launch mob. A caller is answered the agents the caller may
+served for the launch mob. It is served to an administrator and to a caller
+a rule gives `agent.view` with no resource selector: a caller who views
+agents only through a rule that selects some is refused it, though
+[`meta/identity/list`](#meta%2Fidentity%2Flist-and-meta%2Fidentity%2Fget)
+is served to that caller (see [On the Console](#on-the-console)). A caller
+is answered the agents the caller may
 view, each decided as
 [`meta/identity/list`](#meta%2Fidentity%2Flist-and-meta%2Fidentity%2Fget)
 decides an agent it lists: by its name, and again as its registered record

@@ -509,7 +509,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     refused them for the Console's own mob.
   - Not decided here, and as it was: a caller who may create agents and
     views none is refused the directory, so the New agent form reads no
-    profile for that caller. A Console whose access rules are not
+    profile for that caller; and `meta/identity/launch_preview`, which is
+    not one of the four, is served to an administrator and to a caller
+    who views agents by a rule with no selector, and to no caller who
+    views agents by a selector only. A Console whose access rules are not
     enforced, or that has no access configuration, answers as before.
 
 - Console: a page read of the SQLite Console log (a timeline read, and each

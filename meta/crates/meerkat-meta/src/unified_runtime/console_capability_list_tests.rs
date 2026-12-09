@@ -1599,3 +1599,29 @@ async fn the_reads_that_name_no_agent_are_listed_to_a_caller_who_views_some_agen
         );
     }
 }
+
+/// The preview of the mob's next start names no agent either, and is not
+/// one of the four: the door judges it on no agent, as it was written, so a
+/// caller who views agents by a rule that names them is refused it and is
+/// not listed it. Whether it is to follow the list is not decided.
+#[tokio::test]
+async fn the_launch_preview_is_not_served_to_a_caller_who_views_agents_by_a_rule_that_names_them() {
+    use crate::rpc::identity_methods::IDENTITY_LAUNCH_PREVIEW;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut host = launch_of_the_rows(&temp).await;
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let to_the_reader =
+        console_rpc(&app, READER, IDENTITY_LAUNCH_PREVIEW, serde_json::json!({})).await;
+    let listed_to_the_reader = listed_to(&app, READER).await;
+    shut_down(&host, &[]).await;
+    assert_eq!(
+        refusal_of_the_rules(&to_the_reader),
+        the_view_refused(),
+        "{to_the_reader}"
+    );
+    assert!(
+        !listed_to_the_reader.contains(IDENTITY_LAUNCH_PREVIEW),
+        "{listed_to_the_reader:?}"
+    );
+}

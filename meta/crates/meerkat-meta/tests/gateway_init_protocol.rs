@@ -1851,6 +1851,589 @@ fn a_candidate_launch_names_the_same_agent_and_leaves_the_mob_store_as_it_was() 
     production.stop();
 }
 
+/// The words of the gateway's ready-time warning for trust it is missing.
+const MISSING_TRUST_LOG_MESSAGE: &str = "the start found trust it is missing";
+
+/// The file of the runtime hosts a gateway has paired, in its state directory.
+const PAIRED_HOSTS_FILE: &str = "runtime-host-pairings.json";
+
+/// A health status no released build knows: the word of a later form.
+const LATER_FORM_HEALTH_STATUS: &str = "a_status_this_build_does_not_know";
+
+/// The kinds of the entries of `report`'s `missing_trust`, in the report's
+/// order; none when the report carries no such member.
+fn missing_trust_kinds(report: &Value) -> Vec<String> {
+    report["missing_trust"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    entry["kind"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("an entry names its kind: {entry}"))
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Write a file of paired runtime hosts into `state` that holds one record
+/// this build reads and one of a later form, whose health status is a word
+/// this build does not know. Answers the two host keys, the readable
+/// record's first.
+fn write_paired_hosts_with_a_record_of_a_later_form(state: &std::path::Path) -> (String, String) {
+    let readable = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let later = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let mut hosts = serde_json::Map::new();
+    hosts.insert(
+        readable.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:1",
+            "host_label": "a host this build reads",
+            "paired_at_unix_secs": 1,
+            "pairing_generation": 1,
+        }),
+    );
+    hosts.insert(
+        later.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:2",
+            "host_label": "a host a later build paired",
+            "paired_at_unix_secs": 2,
+            "pairing_generation": 1,
+            "last_health_status": LATER_FORM_HEALTH_STATUS,
+        }),
+    );
+    std::fs::write(
+        state.join(PAIRED_HOSTS_FILE),
+        serde_json::to_vec_pretty(&json!({ "hosts": hosts })).expect("encode the pairing file"),
+    )
+    .expect("write the pairing file");
+    (readable, later)
+}
+
+/// A start that finds no signing key in a state directory that was already
+/// in use mints a new one, as before, and now says so. Every peer that
+/// pinned the old key refuses this gateway until it is paired again, and
+/// until now nothing told the operator. The ready report and `meta/status`
+/// carry one `missing_trust` entry, and the gateway warns once. The start
+/// is not refused, its agents are restored, and the next start, which finds
+/// the key this one minted, has nothing to say.
+#[test]
+fn a_start_that_mints_its_key_over_a_used_state_directory_says_so() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    let seated = home.boot("init-mt1-seat", 3, json!({}), false);
+    assert!(
+        seated.settled.get("missing_trust").is_none(),
+        "a first start mints its key over an empty directory and says nothing: {}",
+        seated.settled
+    );
+    seated.stop();
+    let key = state.join("peer_key.ed25519");
+    let first_key = std::fs::read(&key).expect("the first launch left its signing key");
+    std::fs::remove_file(&key).expect("remove the signing key");
+
+    let mut again = home.boot("init-mt1-again", 3, json!({}), false);
+    let settled = again.settled.clone();
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        ["gateway_key_minted_over_existing_state"],
+        "the ready report says that this start minted its key over a directory in use: {settled}"
+    );
+    let entry = &settled["missing_trust"][0];
+    assert_eq!(object_keys(entry), ["kind", "path"], "{entry}");
+    assert_eq!(entry["path"], json!(key.display().to_string()), "{entry}");
+    let mut settled_keys: Vec<&str> = HEALTHY_INIT_RESULT_KEYS.to_vec();
+    settled_keys.extend(["init_id", "missing_trust", "outcome"]);
+    settled_keys.sort_unstable();
+    assert_eq!(
+        object_keys(&settled),
+        settled_keys,
+        "the ready report is a healthy start's with the one member more: {settled}"
+    );
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "meta/status says the same: {status}"
+    );
+    assert_ne!(
+        std::fs::read(&key).expect("the start minted a key"),
+        first_key,
+        "the key is a new one, as before"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = again.stderr_lines_with(MISSING_TRUST_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        warnings[0].contains("gateway_key_minted_over_existing_state"),
+        "{warnings:?}"
+    );
+    again.stop();
+
+    let third = home.boot("init-mt1-third", 3, json!({}), false);
+    assert!(
+        third.settled.get("missing_trust").is_none(),
+        "the next start finds the key the last one minted: {}",
+        third.settled
+    );
+    third.stop();
+}
+
+/// A start whose file of paired runtime hosts holds one record of a later
+/// form refuses the whole file, as before: no pairing is in force, and a
+/// later pairing cannot be pinned over one this build could not read. Until
+/// now the refusal was kept in silence. The ready report and `meta/status`
+/// name the file with the load's own error, and the one record that does
+/// not decode by its host key; the record this build reads is not named.
+/// The start is not refused, and the file is left as it was.
+#[test]
+fn a_start_names_the_paired_host_whose_record_this_build_cannot_read() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt2-seat", 3, json!({}), false).stop();
+    let (readable, later) = write_paired_hosts_with_a_record_of_a_later_form(&state);
+    let file = state.join(PAIRED_HOSTS_FILE);
+    let written = std::fs::read(&file).expect("the pairing file");
+
+    let mut again = home.boot("init-mt2-again", 3, json!({}), false);
+    let settled = again.settled.clone();
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        [
+            "runtime_host_pairings_unreadable",
+            "runtime_host_pairing_unreadable"
+        ],
+        "the ready report names the file and the one record: {settled}"
+    );
+    let whole = &settled["missing_trust"][0];
+    assert_eq!(object_keys(whole), ["detail", "kind", "path"], "{whole}");
+    assert_eq!(whole["path"], json!(file.display().to_string()), "{whole}");
+    assert!(
+        whole["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains(LATER_FORM_HEALTH_STATUS)),
+        "the file's entry carries the load's own error: {whole}"
+    );
+    let one = &settled["missing_trust"][1];
+    assert_eq!(object_keys(one), ["detail", "host_key", "kind"], "{one}");
+    assert_eq!(one["host_key"], json!(later), "{one}");
+    assert!(
+        one["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains(LATER_FORM_HEALTH_STATUS)),
+        "the record's entry says what does not decode: {one}"
+    );
+    assert!(
+        !settled["missing_trust"].to_string().contains(&readable),
+        "the record this build reads is not named: {settled}"
+    );
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "meta/status says the same: {status}"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = again.stderr_lines_with(MISSING_TRUST_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        !warnings[0].contains(&later) && !warnings[0].contains(LATER_FORM_HEALTH_STATUS),
+        "the warning carries kinds and counts only: {warnings:?}"
+    );
+    again.stop();
+    assert_eq!(
+        std::fs::read(&file).expect("the pairing file"),
+        written,
+        "the start left the pairing file byte for byte"
+    );
+}
+
+/// A candidate launch answers the same over the same state directory, and
+/// saying it writes nothing to the two trust files: the pairing file and the
+/// signing key are byte for byte what they were.
+#[test]
+fn a_candidate_launch_names_the_same_missing_trust_and_leaves_the_trust_files_as_they_were() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt3-seat", 3, json!({}), false).stop();
+    let (_readable, later) = write_paired_hosts_with_a_record_of_a_later_form(&state);
+    let file = state.join(PAIRED_HOSTS_FILE);
+    let key = state.join("peer_key.ed25519");
+    let written = std::fs::read(&file).expect("the pairing file");
+    let signing_key = std::fs::read(&key).expect("the signing key");
+
+    let mut candidate = home.boot(
+        "init-mt3-candidate",
+        3,
+        json!({ "mob_composition": { "authority": "candidate" } }),
+        false,
+    );
+    let settled = candidate.settled.clone();
+    let status = candidate.call("status", "meta/status", json!({}));
+    candidate.stop();
+    let file_kept = std::fs::read(&file).expect("the pairing file") == written;
+    let key_kept = std::fs::read(&key).expect("the signing key") == signing_key;
+
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        [
+            "runtime_host_pairings_unreadable",
+            "runtime_host_pairing_unreadable"
+        ],
+        "a candidate's ready report names the file and the one record (the candidate left the \
+         pairing file byte for byte: {file_kept}; the signing key: {key_kept}): {settled}"
+    );
+    assert_eq!(settled["missing_trust"][1]["host_key"], json!(later));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "a candidate's meta/status says the same: {status}"
+    );
+    assert!(
+        file_kept,
+        "the candidate left the pairing file byte for byte"
+    );
+    assert!(key_kept, "the candidate left the signing key byte for byte");
+
+    let production = home.boot("init-mt3-production", 3, json!({}), false);
+    assert_eq!(
+        production.settled["missing_trust"], settled["missing_trust"],
+        "the production launch after it says the same: {}",
+        production.settled
+    );
+    production.stop();
+}
+
+/// The gateway's ready-time warning when its store refused the list of the
+/// recorded links to other gateways.
+const LINKS_NOT_LISTED_LOG_MESSAGE: &str =
+    "the recorded cross-gateway links could not be listed at ready";
+
+/// The gateway's ready-time warning when its store refused documents of
+/// that list.
+const LINK_DOCUMENTS_NOT_READ_LOG_MESSAGE: &str =
+    "recorded cross-gateway link documents could not be read at ready";
+
+/// The start of the stored key of every document that records a link to
+/// another gateway, in the gateway's metadata store.
+const LINK_DOCUMENT_ROW_PREFIX: &str = "realm_document/cross_gateway_link/";
+
+/// The gateway's metadata store under `state`: where it keeps the documents
+/// that record its members' links to other gateways.
+fn metadata_store_of(state: &std::path::Path) -> std::path::PathBuf {
+    state.join("meta_metadata.sqlite3")
+}
+
+/// What follows [`LINK_DOCUMENT_ROW_PREFIX`] in the stored key of the
+/// document that records the link of `member` of the ready-report mob to the
+/// member `peer_name` of another gateway, as the gateway writes it.
+fn link_document_key_rest(member: &str, peer_name: &str) -> String {
+    format!(
+        "{}:{READY_REPORT_MOB_ID}/{}:{member}/{peer_name}",
+        READY_REPORT_MOB_ID.len(),
+        member.len()
+    )
+}
+
+/// Write one row under the link documents' prefix into the metadata store
+/// under `state`, from outside the gateway: the bytes that follow the
+/// prefix in its key, and its value as SQLite stores it. The store must be
+/// one a launch left. A row the gateway's own writes cannot make (a value
+/// that is not text, a key that is not UTF-8) is what a damaged file holds.
+fn write_a_link_document_row(
+    state: &std::path::Path,
+    key_rest: &[u8],
+    value: rusqlite::types::Value,
+) {
+    let store = rusqlite::Connection::open(metadata_store_of(state))
+        .expect("the metadata store the first launch left");
+    store
+        .busy_timeout(Duration::from_secs(10))
+        .expect("set a busy timeout");
+    let written = store
+        .execute(
+            "INSERT INTO meta_metadata (mob_id, key, value) VALUES ('', CAST(?1 AS TEXT), ?2)",
+            rusqlite::params![
+                [LINK_DOCUMENT_ROW_PREFIX.as_bytes(), key_rest].concat(),
+                value
+            ],
+        )
+        .expect("write the link document's row");
+    assert_eq!(written, 1, "one row written");
+}
+
+/// Every row under the link documents' prefix in the metadata store under
+/// `state`, as SQLite stores it: the key's bytes and the value, in key
+/// order.
+fn link_document_rows(state: &std::path::Path) -> Vec<(Vec<u8>, rusqlite::types::Value)> {
+    let store = rusqlite::Connection::open(metadata_store_of(state)).expect("the metadata store");
+    store
+        .busy_timeout(Duration::from_secs(10))
+        .expect("set a busy timeout");
+    let mut read = store
+        .prepare(
+            "SELECT CAST(key AS BLOB), value FROM meta_metadata
+             WHERE mob_id = '' AND substr(CAST(key AS BLOB), 1, ?1) = ?2
+             ORDER BY 1",
+        )
+        .expect("prepare the read of the link documents");
+    read.query_map(
+        rusqlite::params![
+            LINK_DOCUMENT_ROW_PREFIX.len(),
+            LINK_DOCUMENT_ROW_PREFIX.as_bytes()
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .expect("read the link documents")
+    .collect::<Result<Vec<_>, _>>()
+    .expect("every row of a link document")
+}
+
+/// A document of a later form: one this build does not decode as a link.
+fn a_link_document_of_a_later_form() -> rusqlite::types::Value {
+    rusqlite::types::Value::Text(json!({ "v": 2, LATER_FORM_MEMBER: true }).to_string())
+}
+
+/// A start over a recorded link to another gateway that this build cannot
+/// read keeps the document as it is and does not give its wake contact to
+/// the mob, as before. Until now one warning said so, and it named the mob
+/// and no link. The ready report and `meta/status` name the link by its
+/// document's key, with the mob, the member and the peer the key holds. The
+/// start is not refused, its agents are restored, and the document is left
+/// byte for byte.
+#[test]
+fn a_start_names_the_recorded_link_this_build_cannot_read() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt4-seat", 3, json!({}), false).stop();
+    assert_eq!(
+        link_document_rows(&state),
+        Vec::new(),
+        "a launch with no link to another gateway records none"
+    );
+    let member = roster_identities(3).remove(0);
+    let peer_name = "another-mob/worker/remote";
+    let key_rest = link_document_key_rest(&member, peer_name);
+    write_a_link_document_row(
+        &state,
+        key_rest.as_bytes(),
+        a_link_document_of_a_later_form(),
+    );
+    let written = link_document_rows(&state);
+    assert_eq!(written.len(), 1, "the one document: {written:?}");
+
+    let mut again = home.boot("init-mt4-again", 3, json!({}), false);
+    let settled = again.settled.clone();
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        ["cross_gateway_link_unreadable"],
+        "the ready report names the link this build cannot read: {settled}"
+    );
+    let entry = &settled["missing_trust"][0];
+    assert_eq!(
+        object_keys(entry),
+        ["key", "kind", "member", "mob_id", "peer_name"],
+        "{entry}"
+    );
+    assert_eq!(
+        entry["key"],
+        json!(format!("cross_gateway_link/{key_rest}")),
+        "{entry}"
+    );
+    assert_eq!(entry["mob_id"], json!(READY_REPORT_MOB_ID), "{entry}");
+    assert_eq!(entry["member"], json!(member), "{entry}");
+    assert_eq!(entry["peer_name"], json!(peer_name), "{entry}");
+    let mut settled_keys: Vec<&str> = HEALTHY_INIT_RESULT_KEYS.to_vec();
+    settled_keys.extend(["init_id", "missing_trust", "outcome"]);
+    settled_keys.sort_unstable();
+    assert_eq!(
+        object_keys(&settled),
+        settled_keys,
+        "every read of the links was answered, so the report says nothing of a read: {settled}"
+    );
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "meta/status says the same: {status}"
+    );
+    assert!(
+        status["result"].get("missing_trust_error").is_none(),
+        "{status}"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = again.stderr_lines_with(MISSING_TRUST_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    assert!(
+        warnings[0].contains("cross_gateway_link_unreadable")
+            && !warnings[0].contains(&key_rest)
+            && !warnings[0].contains(peer_name),
+        "the warning carries kinds and counts only: {warnings:?}"
+    );
+    again.stop();
+    assert_eq!(
+        link_document_rows(&state),
+        written,
+        "the start left the document byte for byte"
+    );
+}
+
+/// A start whose store refuses a read of the recorded links says that it
+/// does not know, and never writes not known as none. A document whose own
+/// read is refused leaves that link not known beside the links the other
+/// documents established: `missing_trust_error` stands beside the entries.
+/// A refused list leaves every link not known: `missing_trust_error` stands
+/// alone. In both the start is not refused, the gateway warns once, and the
+/// rows are left byte for byte. Shown with rows only a damaged file holds:
+/// a document that is not text, then a key that is not UTF-8.
+#[test]
+fn a_start_whose_store_refuses_a_recorded_link_says_that_it_does_not_know() {
+    let home = ReadyReportHome::new();
+    let state = home.root.path().join("state");
+    home.boot("init-mt5-seat", 3, json!({}), false).stop();
+    let member = roster_identities(3).remove(0);
+    let later = link_document_key_rest(&member, "another-mob/worker/later");
+    write_a_link_document_row(&state, later.as_bytes(), a_link_document_of_a_later_form());
+    let not_text = link_document_key_rest(&member, "another-mob/worker/not-text");
+    write_a_link_document_row(
+        &state,
+        not_text.as_bytes(),
+        rusqlite::types::Value::Blob(vec![0xff, 0xfe]),
+    );
+    let written = link_document_rows(&state);
+    assert_eq!(written.len(), 2, "the two documents: {written:?}");
+
+    let mut again = home.boot("init-mt5-document", 3, json!({}), false);
+    let settled = again.settled.clone();
+    assert_eq!(
+        missing_trust_kinds(&settled),
+        ["cross_gateway_link_unreadable"],
+        "the document that was read is judged as before: {settled}"
+    );
+    assert_eq!(
+        settled["missing_trust"][0]["key"],
+        json!(format!("cross_gateway_link/{later}")),
+        "{settled}"
+    );
+    let not_known = settled["missing_trust_error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the report says that a document was not read: {settled}"));
+    assert!(
+        not_known.contains("could not be read: 1"),
+        "one document was not read: {not_known}"
+    );
+    assert!(
+        !not_known.contains(&not_text),
+        "the text carries the store's error, not the document's key: {not_known}"
+    );
+    let mut settled_keys: Vec<&str> = HEALTHY_INIT_RESULT_KEYS.to_vec();
+    settled_keys.extend(["init_id", "missing_trust", "missing_trust_error", "outcome"]);
+    settled_keys.sort_unstable();
+    assert_eq!(object_keys(&settled), settled_keys, "{settled}");
+    let status = again.call("status", "meta/status", json!({}));
+    assert_eq!(
+        status["result"]["missing_trust"], settled["missing_trust"],
+        "meta/status says the same: {status}"
+    );
+    assert_eq!(
+        status["result"]["missing_trust_error"], settled["missing_trust_error"],
+        "meta/status says the same: {status}"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut again),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = again.stderr_lines_with(LINK_DOCUMENTS_NOT_READ_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    again.stop();
+    assert_eq!(
+        link_document_rows(&state),
+        written,
+        "the start left the documents byte for byte"
+    );
+
+    write_a_link_document_row(
+        &state,
+        &[0xff, 0xfe],
+        rusqlite::types::Value::Text("a document".to_string()),
+    );
+    let written = link_document_rows(&state);
+    assert_eq!(written.len(), 3, "the three rows: {written:?}");
+
+    let mut third = home.boot("init-mt5-list", 3, json!({}), false);
+    let settled = third.settled.clone();
+    assert!(
+        settled.get("missing_trust").is_none(),
+        "no document was read, so no link is named: {settled}"
+    );
+    assert!(
+        settled["missing_trust_error"].is_string(),
+        "the report says that the links were not read: {settled}"
+    );
+    let mut settled_keys: Vec<&str> = HEALTHY_INIT_RESULT_KEYS.to_vec();
+    settled_keys.extend(["init_id", "missing_trust_error", "outcome"]);
+    settled_keys.sort_unstable();
+    assert_eq!(object_keys(&settled), settled_keys, "{settled}");
+    let status = third.call("status", "meta/status", json!({}));
+    assert!(
+        status["result"].get("missing_trust").is_none(),
+        "meta/status says the same: {status}"
+    );
+    assert_eq!(
+        status["result"]["missing_trust_error"], settled["missing_trust_error"],
+        "meta/status says the same: {status}"
+    );
+    assert_eq!(
+        members_listed_not_broken(&mut third),
+        roster_identities(3)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "the roster's members are restored and none is broken"
+    );
+    let warnings = third.stderr_lines_with(LINKS_NOT_LISTED_LOG_MESSAGE);
+    assert_eq!(warnings.len(), 1, "one ready-time warning: {warnings:?}");
+    // The warning of entries is written before the one just read.
+    let warnings_of_entries = third
+        .gateway
+        .stderr_lines
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|line| line.contains(MISSING_TRUST_LOG_MESSAGE))
+        .count();
+    assert_eq!(
+        warnings_of_entries, 0,
+        "a start that names no entry writes no warning of entries"
+    );
+    third.stop();
+    assert_eq!(
+        link_document_rows(&state),
+        written,
+        "the start left the rows byte for byte"
+    );
+}
+
 #[test]
 fn refusal_before_the_first_durable_phase_settles_failed_with_no_durable_effects() {
     let mut gateway = Gateway::spawn();

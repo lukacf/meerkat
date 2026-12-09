@@ -676,11 +676,11 @@ calls a set timed out by the browser's clock.
 | The card says | When |
 |---------------|------|
 | **Answer needed** | The set is open and you can answer it |
-| **Sending** | Your answers, or your dismissal, are on their way; both buttons are disabled. Where the gateway refused them, the card stays so until the Console has read the questions again, and then says **Not accepted** if the set is still listed; on a slow read that takes as long as the read. Three refusals are shown at once: a set that was already answered, closed or timed out (its card leaves), a part of the reply that the gateway named, and what the gateway said of you ("only a signed-in person can answer", "you no longer have permission") |
+| **Sending** | Your answers, or your dismissal, are on their way; both buttons are disabled. Where the gateway refused them, or its answer was lost, the card stays so until the Console has tried to read the questions again, and while another reply from this page is on its way, until that one is over too; on a slow read that takes as long as the read. If the set is still listed the card then says **Not confirmed** where the answer was lost, and **Not accepted** where the reply was refused (after a read that failed, **May be out of date** first, until the questions are read again). Three refusals are shown at once: a set that was already answered, closed or timed out (its card leaves), a part of the reply that the gateway named, and what the gateway said of you ("only a signed-in person can answer", "you no longer have permission") |
 | **Answered** ("Your answers were sent to" the agent, "which continues with them.") | The gateway confirmed your answers; the card lists what was chosen for each question |
 | **Dismissed** ("Dismissed: no answer is coming, and" the agent "was told so.") | The gateway confirmed your dismissal |
 | **Not accepted**, with one sentence that says why and what to do | The reply did not reach the agent and the set is still listed. You can change the answers and send again as soon as the card offers Send: at once, except after "only a signed-in person can answer" and "you no longer have permission", when every card stays locked until the Console has read the questions again (its next successful read; it reads every 15 seconds while the page is visible). The sentences: part of the reply was not accepted (the gateway named the part at fault: [correct it and send again](#correcting-an-answer)); the questions changed after you opened them (read them again, then answer); you are not one of the people who can answer this question; only a signed-in person can answer (sign in as yourself, then send again); you no longer have permission to answer questions here (ask an administrator for the permission to decide); this browser is now signed in as someone else, or your sign-in ended (nothing was changed); the reply was not accepted and nothing was changed (the request was stopped before the gateway took it up: sign in again if you are asked to, then send again); the gateway did not accept the reply (its own sentence is under **Details**) or did not take it (the kind of its refusal is under **Details**) |
-| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your answer, or your dismissal, arrived. If the question is still listed after the next refresh, send or dismiss it again. A retry that is stopped before the gateway takes it up leaves the card as it is: it says nothing about the first reply, which may have arrived. A caller who can no longer reply on the card is told why instead |
+| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your answer, or your dismissal, arrived. The card says so once the Console has tried to read the questions again and no other reply from this page is on its way. If the question is still listed after the next refresh, send or dismiss it again: the buttons work as soon as the questions have been read, and are disabled while they cannot be read, since nothing is sent on a list that may be out of date. A retry that is stopped before the gateway takes it up puts the card back to **Not confirmed**: it says nothing about the first reply, which may have arrived. A caller who can no longer reply on the card is told why instead |
 | **May be out of date** | The list is not current. Either a read failed ("The Console could not read the questions again just now ... It keeps trying"), or no list was read for a while, as while a reply is on its way or when the tab just came back ("The Console has not read the questions for a while ... It is reading them again"). A caller who can answer is told they can once it has |
 | **Sign in to answer** | The caller is not a signed-in person: the questions are shown and nothing can be sent. Sign in as yourself |
 | **No permission** | The gateway said you may no longer decide: no card offers Send until the Console has read the questions again. Ask an administrator for the permission to decide |
@@ -772,10 +772,10 @@ the presented digest are under **Technical details**.
 | The card says | When |
 |---------------|------|
 | **Needs acknowledgement** | The alert is open and you can acknowledge it |
-| **Sending** | Your acknowledgement is on its way; the button is disabled. Where the gateway refused it, the card stays so until the Console has read the alerts again, and then says **Not accepted** if the alert is still listed; on a slow read that takes as long as the read. Two refusals are shown at once: an alert that was already acknowledged, closed or timed out (its card leaves), and what the gateway said of you ("only a signed-in person can acknowledge", "you no longer have permission") |
+| **Sending** | Your acknowledgement is on its way; the button is disabled. Where the gateway refused it, or its answer was lost, the card stays so until the Console has tried to read the alerts again, and while another acknowledgement from this page is on its way, until that one is over too; on a slow read that takes as long as the read. If the alert is still listed the card then says **Not confirmed** where the answer was lost, and **Not accepted** where the acknowledgement was refused (after a read that failed, **May be out of date** first, until the alerts are read again). Two refusals are shown at once: an alert that was already acknowledged, closed or timed out (its card leaves), and what the gateway said of you ("only a signed-in person can acknowledge", "you no longer have permission") |
 | **Acknowledged** ("You acknowledged this alert at" the time) | The gateway confirmed your acknowledgement, with its own time |
 | **Not accepted**, with one sentence that says why and what to do | The acknowledgement was not taken and the alert is still listed: the alert changed after you opened it; you are not one of the people who can acknowledge it; only a signed-in person can acknowledge; you no longer have permission; this browser is now signed in as someone else, or your sign-in ended; the request was stopped before the gateway took it up. The gateway's own sentence, where it gave one, is under **Details** |
-| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your acknowledgement arrived. If the alert is still listed after the next refresh, acknowledge it again |
+| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your acknowledgement arrived. The card says so once the Console has tried to read the alerts again and no other acknowledgement from this page is on its way. If the alert is still listed after the next refresh, acknowledge it again: the button works as soon as the alerts have been read, and is disabled while they cannot be read, since nothing is sent on a list that may be out of date |
 | **May be out of date** | The list of alerts is not current; the button is disabled until the Console has read it again |
 | **Sign in to acknowledge** | The caller is not a signed-in person: the alert is shown and nothing can be sent |
 | **No permission** | The gateway said you may no longer decide. Ask an administrator for the permission to decide |
@@ -1539,7 +1539,10 @@ ready, to finish, and first "Finished N of M" while finished items are
 hidden (the gateway says how many finished, not how each one ended) or
 "Done N of M" with them shown. While finished items are hidden, a goal's card
 and frame say how many of its items are open ("3 open"); with them shown
-they say how many are done ("1 of 4 done").
+they say how many are done ("1 of 4 done"). An item is ready when the gateway
+calls it ready at the read, unless a link among the items read shows it as
+still blocked; the blocker count an item stores, which the runtime writes
+when it checks that item, is not read.
 
 While finished items are hidden the panel holds none of them, and three
 things read differently than with them shown. An open item that waits on a
@@ -1586,7 +1589,13 @@ counts such links, and "Draw every link between goals" in the panel menu
 draws them all. Selecting a card opens the same drawer. **Show its
 dependencies** in the drawer (from either view) redraws the picture as that
 one item with everything that blocks it and everything it blocks, across
-goals, and **Back to all work** returns. The wheel scrolls the picture, Ctrl
+goals. That picture opens as Fit shows it.
+On a pane too narrow to hold the drawer beside it (under 900 px) the drawer
+closes as the picture opens; on a wider pane the drawer stays beside the
+picture. **Back to all work** returns, with the item brought back into view.
+The keyboard focus follows each way: to the item's card, or to the drawer
+where one opens with the picture. A click on a card, or Enter on it, opens
+that item's drawer again. The wheel scrolls the picture, Ctrl
 or Cmd with the wheel zooms, dragging the background pans, and Fit shows the
 whole picture down to a quarter of full size (of a picture taller than that,
 its top). The Graph draws at most 300 cards: when more are shown it
@@ -1617,7 +1626,9 @@ are read again when an item joined or left the unfinished ones, and for a
 person's own refresh: the refresh button, a change they make in the panel,
 docking the panel. An item that is created and finished between two reads
 never joins the unfinished ones as the panel sees them: it is counted with the
-next count, and the refresh button counts at once. A change of the layout while the panel stays on screen
+next count. While signals that the ledger changed keep coming, the finished
+items are counted again once the last count is a minute old; the refresh
+button counts at once. A change of the layout while the panel stays on screen
 reads the unfinished items once. With finished items shown: the 1,000 most recently updated
 items of every status and, when the ledger holds more, the unfinished items
 in a second read, so that open work is never left out for a long history; a

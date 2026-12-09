@@ -1077,9 +1077,9 @@ await client.patchConfig({
 
 A declaration is in force for the next session the server builds: nothing is
 restarted, and a session built before the write keeps the tools it was built
-with. The two tools are builtin tools, so a session is offered them only when
-it is created with the builtin tools on (`enableBuiltins: true`, or
-`tools.builtins_enabled = true` in the realm's configuration).
+with. The two tools are builtin tools. `rkat-rpc` offers a session the
+builtin tools unless it is created with `enableBuiltins: false`; such a
+session is offered neither tool.
 `listSkills()` answers from the skill sources the process started with: the
 keys of a repository added in this process are listed from the next process
 on. A declaration can be written without listing, since a key is the

@@ -193,7 +193,7 @@ describe("skill resources through the configuration methods", () => {
     // and nothing else is sent.
     const sentence =
       "Invalid config: skills.resources.shared_documents[0]: " +
-      "plugin root 'plugins/team' must be an absolute path";
+      "plugin root 'plugins/team' is not an absolute path (plugin_root_not_absolute)";
     const data = {
       type: "skill_resource_declaration_refused",
       key: "skills.resources.shared_documents[0]",

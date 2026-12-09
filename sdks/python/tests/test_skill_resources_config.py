@@ -258,7 +258,7 @@ async def test_a_refused_declaration_raises_its_typed_refusal() -> None:
     sent."""
     sentence = (
         "Invalid config: skills.resources.shared_documents[0]: "
-        "plugin root 'plugins/team' must be an absolute path"
+        "plugin root 'plugins/team' is not an absolute path (plugin_root_not_absolute)"
     )
     data = {
         "type": "skill_resource_declaration_refused",

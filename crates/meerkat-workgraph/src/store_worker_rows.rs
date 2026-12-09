@@ -407,13 +407,39 @@ fn the_reads_an_agent_makes_most_are_handed_to_a_blocking_thread() {
     );
 }
 
+/// What a row makes the write it cuts through: it decides how much of the
+/// write its caller's store work owner counts once the caller is gone.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Through {
+    /// The store itself. The call's work on its blocking thread is counted.
+    TheStore,
+    /// The service. The store call is counted, and so is the rest of the
+    /// write's unit, which goes on to tell of the write.
+    TheService,
+}
+
+impl Through {
+    fn counted_once_cut(self) -> usize {
+        match self {
+            Self::TheStore => 1,
+            Self::TheService => 2,
+        }
+    }
+}
+
 /// Starts `write` on `runtime` under a store work owner while the row holds
 /// the write lock of the file at `path`, and drops its caller once the
 /// write waits on its blocking thread. The write is counted for the caller
-/// that left; the row then gives the lock back and waits until the store
-/// work that caller started has ended.
-fn cut_while_its_write_waits<W>(runtime: &tokio::runtime::Runtime, path: &Path, write: W)
-where
+/// that left, as much as a write made through `through` is; the row then
+/// gives the lock back and waits until the store work that caller started
+/// has ended, and with it the rest of a service write's unit: its notices
+/// are given by then.
+pub(crate) fn cut_while_its_write_waits<W>(
+    runtime: &tokio::runtime::Runtime,
+    path: &Path,
+    through: Through,
+    write: W,
+) where
     W: Future + Send + 'static,
     W::Output: Send + 'static,
 {
@@ -448,8 +474,8 @@ where
     );
     assert_eq!(
         owner.in_flight(),
-        1,
-        "the write of the caller that left is still counted"
+        through.counted_once_cut(),
+        "the write of the caller that left is still counted, as a write through {through:?} is"
     );
 
     held.release();
@@ -491,7 +517,7 @@ fn a_store_call_whose_caller_is_dropped_runs_to_its_end_and_is_counted_until_the
 
     // A create.
     let service = service_over(&store);
-    cut_while_its_write_waits(&runtime, &path, async move {
+    cut_while_its_write_waits(&runtime, &path, Through::TheService, async move {
         service
             .create(titled("written for a caller that left"))
             .await
@@ -525,7 +551,7 @@ fn a_store_call_whose_caller_is_dropped_runs_to_its_end_and_is_counted_until_the
         let store = store.clone();
         let claim = claim.clone();
         let (realm_id, namespace) = (created.realm_id.clone(), created.namespace.clone());
-        cut_while_its_write_waits(&runtime, &path, async move {
+        cut_while_its_write_waits(&runtime, &path, Through::TheStore, async move {
             store
                 .claim_item_atomically(&realm_id, &namespace, claim, chrono::Utc::now())
                 .await
@@ -576,7 +602,7 @@ fn a_store_call_whose_caller_is_dropped_runs_to_its_end_and_is_counted_until_the
     {
         let store = store.clone();
         let step = offer_step(&order);
-        cut_while_its_write_waits(&runtime, &path, async move {
+        cut_while_its_write_waits(&runtime, &path, Through::TheStore, async move {
             store.commit_order_step(step).await
         });
     }
@@ -748,7 +774,36 @@ const WRITTEN_ON_THREAD: &str = "written on thread";
 fn a_store_call_that_was_slow_says_so_with_the_time_of_each_part() {
     let slow = crate::store::slow_call::SLOW_STORE_CALL;
     let lines = WarnLines::default();
+    // Keep callsite registration interested even if another test thread
+    // without a subscriber reaches the warning first.
+    let _callsite_anchor = tracing::Dispatch::new(WarnLines::default());
     let _capturing = tracing::subscriber::set_default(lines.clone());
+
+    // Another row can reach the warning first without a subscriber while
+    // this row's capture is installed. Complete that call on another thread
+    // before this row's calls, using a separate store and notice counter.
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the other row's runtime");
+        let dir = tempfile::tempdir().expect("the other row's directory");
+        let path = dir.path().join("workgraph.sqlite3");
+        let store = opened(&path);
+        let service = service_over(&store);
+        let held = HeldWriteLock::take(&path);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(slow + Duration::from_millis(300));
+            held.release();
+        });
+        runtime
+            .block_on(service.create(titled("another row's slow write")))
+            .expect("the other row's write");
+        releaser.join().expect("the other row's lock was released");
+    })
+    .join()
+    .expect("the other row's slow call ended");
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

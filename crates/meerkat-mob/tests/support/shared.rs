@@ -721,6 +721,9 @@ pub struct FailingOnceSessionService {
     recorded_instruction_records: std::sync::Mutex<Vec<RecordedInstructionRecord>>,
     instruction_record_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     instruction_records_held: AtomicU64,
+    resume_verdict_gate:
+        std::sync::Mutex<Option<(meerkat_core::SessionId, Arc<tokio::sync::Semaphore>)>>,
+    resume_verdicts_held: AtomicU64,
     keep_durable_tails: AtomicBool,
     withheld_durable_tails: std::sync::Mutex<Option<meerkat_core::service::DurableResumeHold>>,
     fail_durable_tail_settles: AtomicBool,
@@ -838,6 +841,8 @@ impl FailingOnceSessionService {
             recorded_instruction_records: std::sync::Mutex::new(Vec::new()),
             instruction_record_gate: std::sync::Mutex::new(None),
             instruction_records_held: AtomicU64::new(0),
+            resume_verdict_gate: std::sync::Mutex::new(None),
+            resume_verdicts_held: AtomicU64::new(0),
             keep_durable_tails: AtomicBool::new(false),
             withheld_durable_tails: std::sync::Mutex::new(None),
             fail_durable_tail_settles: AtomicBool::new(false),
@@ -959,6 +964,59 @@ impl FailingOnceSessionService {
     /// [`Self::hold_instruction_records`].
     pub fn instruction_records_held(&self) -> u64 {
         self.instruction_records_held.load(Ordering::SeqCst)
+    }
+
+    /// Hold every resume verdict of `session_id`, once its owner issued it,
+    /// until the returned gate has a permit for it
+    /// ([`tokio::sync::Semaphore::add_permits`]). The restore that asked for
+    /// the verdict stands between it and the member's provision meanwhile.
+    pub fn hold_resume_verdicts(
+        &self,
+        session_id: meerkat_core::SessionId,
+    ) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self
+            .resume_verdict_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((session_id, Arc::clone(&gate)));
+        gate
+    }
+
+    /// Hold no later resume verdict. One already at the gate still waits for
+    /// its permit.
+    pub fn serve_resume_verdicts(&self) {
+        *self
+            .resume_verdict_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// How many resume verdicts reached the gate of
+    /// [`Self::hold_resume_verdicts`].
+    pub fn resume_verdicts_held(&self) -> u64 {
+        self.resume_verdicts_held.load(Ordering::SeqCst)
+    }
+
+    /// Wait at the gate of [`Self::hold_resume_verdicts`], if it holds
+    /// `session_id`'s verdicts.
+    async fn hold_resume_verdict(&self, session_id: &meerkat_core::SessionId) {
+        let gate = {
+            let held = self
+                .resume_verdict_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held.as_ref()
+                .filter(|(held_session, _)| held_session == session_id)
+                .map(|(_, gate)| Arc::clone(gate))
+        };
+        if let Some(gate) = gate {
+            self.resume_verdicts_held.fetch_add(1, Ordering::SeqCst);
+            gate.acquire()
+                .await
+                .expect("the resume verdict gate stays open")
+                .forget();
+        }
     }
 
     /// Keep every durable tail at a cold start: the settle answers as the
@@ -1309,18 +1367,24 @@ impl meerkat_mob::MobSessionService for FailingOnceSessionService {
         &self,
         session_id: &meerkat_core::SessionId,
     ) -> Result<meerkat_mob::SessionResumeVerdict, meerkat_core::service::SessionError> {
-        self.inner
+        let verdict = self
+            .inner
             .materialize_session_resume_verdict(session_id)
-            .await
+            .await;
+        self.hold_resume_verdict(session_id).await;
+        verdict
     }
 
     async fn materialize_session_resume_verdict_under_runtime_turn_boundary(
         &self,
         session_id: &meerkat_core::SessionId,
     ) -> Result<meerkat_mob::SessionResumeVerdict, meerkat_core::service::SessionError> {
-        self.inner
+        let verdict = self
+            .inner
             .materialize_session_resume_verdict_under_runtime_turn_boundary(session_id)
-            .await
+            .await;
+        self.hold_resume_verdict(session_id).await;
+        verdict
     }
 
     async fn settle_durable_tail_before_cold_start(

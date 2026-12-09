@@ -175,7 +175,10 @@ scratch space and not semantic memory.
   `truncated: true` has more matching items (`total_items` counts them all);
   pass its `next_cursor` back as `cursor` to read the next page rather than
   raising `limit`. `workgraph_events` pages forward with `after_seq` set to
-  the previous page's `next_after_seq`.
+  the previous page's `next_after_seq`, until `truncated` is false. With
+  `exclude_own` or `labels` one call reads a bounded stretch of the history,
+  so a page can say `truncated: true` with fewer events than `limit`, or
+  with none: that is not the end of the feed.
 - `workgraph_list` and `workgraph_ready` answer one short row for each item,
   as `rows`: its `id`, `title`, `status`, `priority`, `owner`, `revision`,
   `due_at`, `finish_by` (when it has that target), labels, `evidence_count`

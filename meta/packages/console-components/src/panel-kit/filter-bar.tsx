@@ -62,6 +62,7 @@ export function FilterBar({
   chips,
   onClear,
   clearLabel = "Clear",
+  clearTestId,
   modified: modifiedProp,
   ariaLabel = "Filters",
   className,
@@ -73,6 +74,7 @@ export function FilterBar({
   /** Restores the defaults; Clear shows while anything differs. */
   onClear?: () => void;
   clearLabel?: string;
+  clearTestId?: string;
   /** Whether anything differs from the default; by default a search text
    * or a pressed chip. */
   modified?: boolean;
@@ -147,7 +149,7 @@ export function FilterBar({
       ) : null}
       {children}
       {onClear && modified ? (
-        <button type="button" className="cc-filterbar__clear" onClick={onClear}>
+        <button type="button" className="cc-filterbar__clear" data-testid={clearTestId} onClick={onClear}>
           {clearLabel}
         </button>
       ) : null}

@@ -148,6 +148,17 @@ export interface LayoutOptions {
   width: number;
   height: number;
   density: "comfortable" | "compact";
+  /**
+   * Layered: cards with no link to another card of their block wrap into a
+   * grid at `width`, instead of stacking in the block's first column.
+   */
+  wrapLoose?: boolean;
+  /**
+   * Layered: a link that skips ranks runs straight along its lower end's
+   * row, and the ranks between leave that row free, so the link does not
+   * run through a card.
+   */
+  clearSkippedRows?: boolean;
 }
 
 export function emptyLayout(kind: VizLayoutKind): GraphLayout {

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from .jobs import DetachedJobExecution
@@ -10,6 +10,25 @@ if TYPE_CHECKING:
 
 
 _ARTIFACT_PART_MAX_BYTES = 256
+
+#: What a callback tool can say about its discovery on the build wire.
+_TOOL_DISCOVERIES = ("inline", "deferred")
+
+
+def validate_tool_discovery(discovery: Any) -> str | None:
+    """``discovery`` when a callback tool can say it, or ``None`` when unsaid.
+
+    ``"deferred"`` lets the tool wait behind the member's deferred tool
+    catalog; ``"inline"`` sends it with every request. ``None`` leaves the
+    choice unsaid: the tool's wire object carries no ``discovery`` key, and
+    the gateway sends the tool with every request. Anything else raises
+    ``ValueError``.
+    """
+    if discovery is None:
+        return None
+    if not isinstance(discovery, str) or discovery not in _TOOL_DISCOVERIES:
+        raise ValueError(f"discovery must be 'inline' or 'deferred', got {discovery!r}")
+    return discovery
 
 
 @dataclass(frozen=True)
@@ -401,6 +420,7 @@ class SessionBuildOptions:
         input_schema: dict[str, Any] | None = None,
         execution: DetachedJobExecution | None = None,
         artifact: ToolArtifactRef | None = None,
+        discovery: Literal["inline", "deferred"] | None = None,
     ) -> None:
         """Register a callable tool with the agent.
 
@@ -416,6 +436,13 @@ class SessionBuildOptions:
             execution: Optional detached-job declaration and host runner.
             artifact: Optional installed artifact this handler came from,
                 verified by the gateway against the host's installed artifacts.
+            discovery: ``"deferred"`` lets the tool wait behind the member's
+                deferred tool catalog: its definition is sent to the model
+                only after the model has found the tool with
+                ``tool_catalog_search`` and loaded it with
+                ``tool_catalog_load``. ``"inline"``, or leaving it out, sends
+                the definition with every request, as before. It changes how
+                the tool is offered, never who may use it.
         """
         if not isinstance(name, str):
             raise TypeError(f"tool name must be a string, got {type(name).__name__}: {name!r}")
@@ -437,9 +464,11 @@ class SessionBuildOptions:
             raise TypeError(
                 f"artifact must be ToolArtifactRef, got {type(artifact).__name__}: {artifact!r}"
             )
+        validate_tool_discovery(discovery)
         # Registering a name again replaces its handler AND all of its
         # metadata: a registration without an artifact never inherits the
-        # previous handler's artifact (or description, schema, execution).
+        # previous handler's artifact (or description, schema, execution,
+        # discovery).
         if name not in self._tools:
             self._tools.append(name)
         self._tool_defs.pop(name, None)
@@ -450,6 +479,7 @@ class SessionBuildOptions:
             or input_schema is not None
             or execution is not None
             or artifact is not None
+            or discovery is not None
         ):
             tool_def: dict[str, Any] = {"name": name}
             if description:
@@ -461,6 +491,8 @@ class SessionBuildOptions:
                 self._job_executions[name] = execution
             if artifact is not None:
                 tool_def["artifact"] = artifact.to_wire()
+            if discovery is not None:
+                tool_def["discovery"] = discovery
             self._tool_defs[name] = tool_def
 
     @property

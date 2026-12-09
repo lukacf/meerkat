@@ -26,6 +26,7 @@ use serde_json::value::RawValue;
 use tokio::sync::{Notify, mpsc};
 
 mod no_action_rows;
+mod refused_arguments_rows;
 
 fn mock_usage() -> Usage {
     TurnUsage::host_declared(
@@ -163,10 +164,34 @@ struct RecordingTools {
     /// Hold the first call (it signals `entered`) until the row releases
     /// it, so the row can act while the round's tools run.
     release_first_call: Mutex<Option<Arc<Notify>>>,
+    /// A tool whose execution class is told from its arguments: Detached
+    /// under a runner that cannot resume when they say `"background": true`,
+    /// Fast otherwise.
+    background_tool: Option<&'static str>,
+    /// The call ids an execution plan was resolved for.
+    plans_resolved: Mutex<Vec<String>>,
 }
+
+/// The runner of [`RecordingTools`]'s background tool.
+const BACKGROUND_RUNNER: &str = "recording.background";
 
 impl RecordingTools {
     fn new(tools: Vec<ToolDef>, hang_on: Option<&'static str>) -> Arc<Self> {
+        Self::build(tools, hang_on, None)
+    }
+
+    /// Like [`Self::new`], with the tool `name` as one whose call runs
+    /// Detached under a runner that cannot resume when its arguments say
+    /// `"background": true`, and Fast otherwise.
+    fn with_background_tool(tools: Vec<ToolDef>, name: &'static str) -> Arc<Self> {
+        Self::build(tools, None, Some(name))
+    }
+
+    fn build(
+        tools: Vec<ToolDef>,
+        hang_on: Option<&'static str>,
+        background_tool: Option<&'static str>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             tools: tools.into_iter().map(Arc::new).collect(),
             dispatched: Mutex::new(Vec::new()),
@@ -175,7 +200,36 @@ impl RecordingTools {
             boundary_cancel: Mutex::new(None),
             fence_on_first_dispatch: Mutex::new(None),
             release_first_call: Mutex::new(None),
+            background_tool,
+            plans_resolved: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The call ids an execution plan was resolved for, in order.
+    fn plans_resolved(&self) -> Vec<String> {
+        self.plans_resolved.lock().unwrap().clone()
+    }
+
+    /// What the background tool declares: Fast by default, and Detached
+    /// under a runner that cannot resume.
+    fn background_contract() -> meerkat_core::ToolExecutionContract {
+        let detached = meerkat_core::DetachedToolExecutionPolicy::new(
+            meerkat_core::RunnerIdentity::new(BACKGROUND_RUNNER, "v1").unwrap(),
+            meerkat_core::RestartClass::NonResumable,
+            meerkat_core::IdempotencyScope::InteractionAndArguments,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        meerkat_core::ToolExecutionContract::new(
+            std::collections::BTreeSet::from([
+                meerkat_core::ToolExecutionMode::Fast,
+                meerkat_core::ToolExecutionMode::Detached,
+            ]),
+            meerkat_core::ToolExecutionMode::Fast,
+            None,
+            Some(detached),
+        )
+        .unwrap()
     }
 
     /// Hold the first call until the returned signal is notified.
@@ -209,6 +263,74 @@ impl RecordingTools {
 impl AgentToolDispatcher for RecordingTools {
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
         Arc::clone(&self.tools)
+    }
+
+    /// The catalog a dispatcher has by default, with the background tool's
+    /// contract on its entry.
+    fn tool_catalog(&self) -> Arc<[meerkat_core::ToolCatalogEntry]> {
+        self.tools
+            .iter()
+            .map(|tool| {
+                let entry = meerkat_core::ToolCatalogEntry::session_inline(Arc::clone(tool), true);
+                if self.background_tool == Some(tool.name.as_str()) {
+                    entry.with_execution_contract(Self::background_contract())
+                } else {
+                    entry
+                }
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    /// Resolves as a dispatcher does by default, and records the call. The
+    /// background tool's mode is read from its arguments.
+    fn resolve_execution_plan(
+        &self,
+        call: ToolCallView<'_>,
+        _dispatch_context: &ToolDispatchContext,
+        resolution_context: &meerkat_core::ToolExecutionResolutionContext,
+    ) -> Result<meerkat_core::ResolvedToolExecutionPlan, meerkat_core::ToolExecutionResolutionError>
+    {
+        self.plans_resolved
+            .lock()
+            .unwrap()
+            .push(call.id.to_string());
+        let catalog = self.tool_catalog();
+        let entry = catalog
+            .iter()
+            .find(|entry| entry.tool.name == call.name)
+            .ok_or_else(|| meerkat_core::ToolExecutionResolutionError::NotFound {
+                tool_name: call.name.to_string(),
+            })?;
+        if let Some(reason) = entry.callability.unavailable_reason() {
+            return Err(meerkat_core::ToolExecutionResolutionError::Unavailable {
+                tool_name: call.name.to_string(),
+                reason,
+            });
+        }
+        let deadlines = resolution_context.deadlines().clone();
+        if self.background_tool != Some(call.name) {
+            return entry
+                .execution
+                .resolve_default(deadlines)
+                .map_err(meerkat_core::ToolExecutionResolutionError::from);
+        }
+        let arguments: serde_json::Value =
+            serde_json::from_str(call.args.get()).map_err(|error| {
+                meerkat_core::ToolExecutionResolutionError::InvalidArguments {
+                    tool_name: call.name.to_string(),
+                    reason: error.to_string(),
+                }
+            })?;
+        let mode = if arguments["background"] == true {
+            meerkat_core::ToolExecutionMode::Detached
+        } else {
+            meerkat_core::ToolExecutionMode::Fast
+        };
+        entry
+            .execution
+            .resolve(mode, deadlines)
+            .map_err(meerkat_core::ToolExecutionResolutionError::from)
     }
 
     async fn dispatch(

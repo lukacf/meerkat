@@ -1520,8 +1520,12 @@ impl RemoteHostLifecycle {
     }
 
     /// [`Self::load`] for a launch that does not speak for its composition
-    /// (a candidate): the pairings are read and answer placements, and
-    /// nothing probes a host or saves the file.
+    /// (a candidate): the pairings are read, and nothing probes a host or
+    /// saves the file. Whether a host can take a member is known from a
+    /// probe the host answered in this process, and a read-only lifecycle
+    /// makes none: [`Self::placement`] answers
+    /// [`RemoteHostLifecycleError::NotAuthenticatedThisBoot`] for every
+    /// paired host for as long as the launch runs.
     pub(crate) fn load_read_only(
         path: impl Into<PathBuf>,
         policy: HostReconnectPolicy,
@@ -1536,7 +1540,11 @@ impl RemoteHostLifecycle {
         self.paired_at_load
     }
 
-    /// The refusal of a read-only lifecycle, when this is one.
+    /// The refusal of a read-only lifecycle, when this is one. It is the
+    /// pairing file's I/O error with the reason in words
+    /// ([`READ_ONLY_LIFECYCLE`]): both error enums of this module are
+    /// public and exhaustive, and a variant of its own would break a host
+    /// that matches them.
     fn refuse_when_read_only(&self) -> Result<(), RemoteHostLifecycleError> {
         if self.read_only {
             return Err(RemoteHostLifecycleError::Pairing(HostPairingError::Io {

@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::contact_directory::ContactDirectory;
-use crate::identity_first::gateway_bridges::SDK_CALLBACK_SOURCE_ID;
+use crate::identity_first::gateway_bridges::{CallbackToolDiscovery, SDK_CALLBACK_SOURCE_ID};
 use crate::runtime::cross_mob_control::{ControlAuthorizer, ControlGrantTable, ControlListenAddr};
 use crate::shutdown_signal::ShutdownSignal;
 use crate::unified_runtime::EventLogError;
@@ -15330,9 +15330,9 @@ impl crate::identity_first::gateway_bridges::CallbackBridge for StdioCallbackBri
 
 /// One SDK-registered callback tool as it crosses the `callback/build_agent`
 /// response wire: a bare name string (legacy shape) or
-/// `{name, description?, input_schema?}` so the agent — and the live
-/// projection's `live_visible_tool_defs` — see the real argument schema
-/// instead of the permissive `{"type": "object"}` placeholder.
+/// `{name, description?, input_schema?, discovery?}`, so that the agent and
+/// the live projection's `live_visible_tool_defs` see the real argument
+/// schema instead of the permissive `{"type": "object"}` placeholder.
 struct CallbackToolSpec {
     name: String,
     description: Option<String>,
@@ -15341,6 +15341,9 @@ struct CallbackToolSpec {
     /// The installed artifact this tool's handler came from; verified against
     /// the host's installed artifacts before the build publishes any tool.
     artifact: Option<meerkat_core::ToolArtifactRef>,
+    /// Whether the tool is sent with every request or may wait behind the
+    /// member's deferred tool catalog. A bare name is inline.
+    discovery: CallbackToolDiscovery,
 }
 
 /// Typed outcome of the runtime-inbox backlog read behind the
@@ -16073,6 +16076,7 @@ impl CallbackToolSpec {
                 input_schema: None,
                 execution: ToolExecutionContract::default(),
                 artifact: None,
+                discovery: CallbackToolDiscovery::default(),
             });
         }
         let Some(object) = value.as_object() else {
@@ -16122,12 +16126,14 @@ impl CallbackToolSpec {
                     .map_err(|error| format!("tool '{name}' artifact is invalid: {error}"))?,
             ),
         };
+        let discovery = CallbackToolDiscovery::of_wire_tool(&name, object)?;
         Ok(Self {
             name,
             description,
             input_schema,
             execution,
             artifact,
+            discovery,
         })
     }
 }
@@ -16213,7 +16219,7 @@ impl CallbackToolDispatcher {
         tools: Vec<CallbackToolSpec>,
         detached_jobs: Option<DetachedCallbackJobRuntime>,
     ) -> Self {
-        let entries: Vec<(Arc<ToolDef>, ToolExecutionContract)> = tools
+        let entries: Vec<(Arc<ToolDef>, ToolExecutionContract, CallbackToolDiscovery)> = tools
             .into_iter()
             .map(|tool| {
                 (
@@ -16237,17 +16243,23 @@ impl CallbackToolDispatcher {
                         }),
                     }),
                     tool.execution,
+                    tool.discovery,
                 )
             })
             .collect();
         let tool_defs = entries
             .iter()
-            .map(|(tool, _)| Arc::clone(tool))
+            .map(|(tool, _, _)| Arc::clone(tool))
             .collect::<Vec<_>>();
+        // A tool that opted into discovery is a deferred entry, owned by the
+        // SDK host's callback source; every other tool is the inline entry it
+        // always was.
         let tool_catalog = entries
             .into_iter()
-            .map(|(tool, execution)| {
-                ToolCatalogEntry::session_inline(tool, true).with_execution_contract(execution)
+            .map(|(tool, execution, discovery)| {
+                discovery
+                    .catalog_entry(tool)
+                    .with_execution_contract(execution)
             })
             .collect::<Vec<_>>();
         let reconcile_registered_catalog = detached_jobs
@@ -21666,6 +21678,24 @@ external_addressable = true
             .with_shell_limits(shell_limits.clone())
             .comms(true)
             .mcp_apps(gateway_options.console_ui.mcp_apps_sandbox_url.is_some());
+        // The state directory is the members' runtime root: Meerkat keeps
+        // the record of each process a member's tool starts under it, so a
+        // start that follows a kill stops what the killed process left
+        // running and answers a shell call that was in flight as
+        // interrupted, in place of running it again. The root's two other
+        // readers (the skill repositories' root and the realm scope root)
+        // fell back to this same directory before.
+        //
+        // A candidate launch takes no root. Giving one starts the sweep that
+        // stops and records the processes of every session under it, and a
+        // candidate acts nowhere; it builds no member, so it has no call of
+        // its own to record.
+        if gateway_options
+            .composition_authority
+            .speaks_for_composition()
+        {
+            factory = factory.runtime_root(state_path);
+        }
         // This launch's provider credential store replaces the process
         // default before the host composes the factory (its host auth service
         // and realm MCP installation read it) and before the factory is
@@ -25323,10 +25353,33 @@ impl crate::MemoryGatingBridge for GatewayMemoryGatingBridge {
 /// ([`promotions_a_candidate_leaves`]); the next start of the launch that
 /// speaks for the composition settles it.
 ///
+/// The promotions that wait are read before the steward listens. From its
+/// registration on, the runtime tells the steward of the timeouts the
+/// restore of the gating state applied
+/// ([`UnifiedRuntime::register_gating_resolution_observer`]), by a task of
+/// its own, and the steward settles their promotions as the replay here
+/// does. A promotion is settled by whichever of the two comes first, and
+/// the other finds it settled and does nothing. A set read after the
+/// registration would hold such a promotion or not by which came first,
+/// and the number this returns would follow it.
+///
 /// Returns the number of promotions settled.
 async fn serve_steward_promotion_gates(
     runtime: &Arc<UnifiedRuntime>,
     steward: &Arc<crate::memory::StewardEngine>,
+) -> usize {
+    serve_steward_promotion_gates_then(runtime, steward, std::future::ready(())).await
+}
+
+/// [`serve_steward_promotion_gates`], with `once_the_steward_listens`
+/// awaited between the steward's registration and the replay of the ends
+/// that came before it. A gateway awaits nothing there. A row holds the
+/// replay until the steward has settled what the runtime told it, which is
+/// the other of the two orders a start can take.
+async fn serve_steward_promotion_gates_then(
+    runtime: &Arc<UnifiedRuntime>,
+    steward: &Arc<crate::memory::StewardEngine>,
+    once_the_steward_listens: impl std::future::Future<Output = ()>,
 ) -> usize {
     if !runtime.speaks_for_composition() {
         match promotions_a_candidate_leaves(runtime, steward).await {
@@ -25355,13 +25408,28 @@ async fn serve_steward_promotion_gates(
         }
         return 0;
     }
+    let waiting = match steward.waiting_promotions().await {
+        Ok(waiting) => Some(waiting),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "agent memory steward: the promotions that wait could not be read; none is \
+                 settled at this start"
+            );
+            None
+        }
+    };
     runtime
         .register_gating_resolution_observer(Arc::new(crate::PromotionGateResolver::new(
             Arc::clone(steward),
             tokio::runtime::Handle::current(),
         )))
         .await;
-    let settled = settle_promotions_whose_gate_ended(runtime, steward).await;
+    once_the_steward_listens.await;
+    let settled = match &waiting {
+        Some(waiting) => settle_promotions_whose_gate_ended(runtime, steward, waiting).await,
+        None => 0,
+    };
     if settled > 0 {
         tracing::info!(
             settled,
@@ -25623,23 +25691,20 @@ async fn gate_ends_no_steward_heard(
 /// and a start that cannot write it settles nothing.
 ///
 /// A promotion under a pre-epoch sequential pending id is left as it is, as
-/// a notice under one is. Returns how many promotions this call settled; a
-/// later call finds them settled.
+/// a notice under one is.
+///
+/// `waiting` is the promotions that waited before the steward listened
+/// ([`serve_steward_promotion_gates`] reads them there). The steward may
+/// settle one of them while this runs, on hearing from the runtime of the
+/// timeout its gate got when the gating state was restored; the replay
+/// then finds it settled and does nothing. Returns how many of `waiting`
+/// no longer wait once the replay is through, the same number whichever of
+/// the two settled them; a later call finds them settled.
 async fn settle_promotions_whose_gate_ended(
     runtime: &UnifiedRuntime,
     steward: &crate::memory::StewardEngine,
+    waiting: &[crate::memory::capabilities::PendingPromotion],
 ) -> usize {
-    let waiting = match steward.waiting_promotions().await {
-        Ok(waiting) => waiting,
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "agent memory steward: the promotions that wait could not be read; none is \
-                 settled at this start"
-            );
-            return 0;
-        }
-    };
     if waiting.is_empty() {
         return 0;
     }
@@ -25666,7 +25731,7 @@ async fn settle_promotions_whose_gate_ended(
         return 0;
     }
     let mut replayed = false;
-    for promotion in &waiting {
+    for promotion in waiting {
         // A gate held past its deadline is ended by the owner's next call
         // that applies deadlines, and this launch's steward hears of it.
         for notice in gate_ends_no_steward_heard(runtime, promotion).await.ends {
@@ -25674,7 +25739,8 @@ async fn settle_promotions_whose_gate_ended(
                 pending_id = %notice.pending_id,
                 record_id = %promotion.record_id,
                 cause = %notice.cause,
-                "agent memory steward: replaying the end of a gate no steward heard"
+                "agent memory steward: replaying the end of a gate that ended before the \
+                 steward listened"
             );
             steward.resolve_gating_notice(notice).await;
             replayed = true;
@@ -25683,8 +25749,9 @@ async fn settle_promotions_whose_gate_ended(
     if !replayed {
         return 0;
     }
-    // What this call settled: the promotions that waited and no longer do.
-    // A promotion re-keyed to a successor it still waits on is not one.
+    // What this start settled: the promotions that waited before the steward
+    // listened and no longer do. A promotion re-keyed to a successor it
+    // still waits on is not one.
     match steward.waiting_promotions().await {
         Ok(still_waiting) => {
             let still_waiting: BTreeSet<&str> = still_waiting
@@ -29930,12 +29997,30 @@ mob = true
         call_seen: tokio::sync::Notify,
     }
 
-    /// The scripted SDK host: every `callback/build_agent` registers the host
-    /// tool, and every build other than the delegator's also registers the
-    /// child-only tool. Every `callback/call_tool` gets an answer.
+    /// The tools a scripted SDK host registers for one build, from the
+    /// build's options.
+    type HostTools = Arc<dyn Fn(&Value) -> Vec<Value> + Send + Sync>;
+
+    /// What the inheritance rows' SDK host registers: the host tool for every
+    /// build, and the child-only tool for every build other than the
+    /// delegator's.
+    fn inheritance_host_tools() -> HostTools {
+        Arc::new(|options: &Value| {
+            let mut tools = vec![host_tool(HOST_TOOL)];
+            if options["profile_name"] != DELEGATOR {
+                tools.push(host_tool(CHILD_ONLY_TOOL));
+            }
+            tools
+        })
+    }
+
+    /// The scripted SDK host: every `callback/build_agent` registers the
+    /// tools `host_tools` names for that build. Every `callback/call_tool`
+    /// gets an answer.
     fn answer_sdk_host(
         mut stdout_rx: mpsc::Receiver<GatewayStdoutLine>,
         bridge: StdioCallbackBridge,
+        host_tools: HostTools,
     ) -> (Arc<SdkHostLog>, tokio::task::JoinHandle<()>) {
         let log = Arc::new(SdkHostLog::default());
         let sink = Arc::clone(&log);
@@ -29946,10 +30031,7 @@ mob = true
                 let result = match request["method"].as_str() {
                     Some("callback/build_agent") => {
                         let options = request["params"]["options"].clone();
-                        let mut tools = vec![host_tool(HOST_TOOL)];
-                        if options["profile_name"] != DELEGATOR {
-                            tools.push(host_tool(CHILD_ONLY_TOOL));
-                        }
+                        let tools = host_tools(&options);
                         sink.builds.lock().expect("build log").push(options);
                         json!({"tools": tools})
                     }
@@ -30132,9 +30214,21 @@ mob = true
         _state: tempfile::TempDir,
     }
 
+    /// The composition of the inheritance rows: its SDK host registers
+    /// [`inheritance_host_tools`].
     async fn compose(
         model: Arc<dyn meerkat_client::LlmClient>,
         definition: MobDefinition,
+    ) -> Composition {
+        compose_with_host_tools(model, definition, inheritance_host_tools()).await
+    }
+
+    /// The composition, with an SDK host that registers `host_tools` for
+    /// every build.
+    async fn compose_with_host_tools(
+        model: Arc<dyn meerkat_client::LlmClient>,
+        definition: MobDefinition,
+        host_tools: HostTools,
     ) -> Composition {
         let temp = tempfile::tempdir().expect("temp dir");
         let state = temp.path();
@@ -30170,7 +30264,7 @@ mob = true
             );
         let (stdout_tx, stdout_rx) = mpsc::channel(16);
         let bridge = StdioCallbackBridge::new(stdout_tx);
-        let (sdk_host, responder) = answer_sdk_host(stdout_rx, bridge.clone());
+        let (sdk_host, responder) = answer_sdk_host(stdout_rx, bridge.clone(), host_tools);
         let service = Arc::new(meerkat_session::PersistentSessionService::new(
             StdioCallbackAgentBuilder {
                 inner,
@@ -30660,6 +30754,615 @@ comms = true
             source(&first),
             source(&second)
         );
+    }
+
+    /// The host tools of the discovery rows: one the SDK host registers the
+    /// plain way, and three report tools it can opt into discovery.
+    const CLOCK_TOOL: &str = "clock_now";
+    const WEEKLY_TOOL: &str = "weekly_report";
+    const WEEKLY_DESCRIPTION: &str = "Build the weekly report";
+    const MONTHLY_TOOL: &str = "monthly_report";
+    /// The report tool the member's own tool policy denies in the rows that
+    /// deny one.
+    const AUDIT_TOOL: &str = "audit_export";
+    const AUDIT_DESCRIPTION: &str = "Export the weekly audit report";
+    /// The deferred catalog's two control tools.
+    const CATALOG_SEARCH: &str = "tool_catalog_search";
+    const CATALOG_LOAD: &str = "tool_catalog_load";
+    /// The input of the discovery rows, and the ids of the calls their model
+    /// makes for it.
+    const DISCOVERY_PROBE: &str = "CALLBACK-DISCOVERY-PROBE";
+    const SEARCH_CALL_ID: &str = "call-catalog-search";
+    const LOAD_CALL_ID: &str = "call-catalog-load";
+    const DENIED_CALL_ID: &str = "call-denied-tool";
+    const FOUND_CALL_ID: &str = "call-found-tool";
+
+    /// What the discovery rows' SDK host registers for every build: the clock
+    /// tool with no `discovery` key, and the three report tools with the
+    /// `discovery` the row gives (with none, the key is left out).
+    fn report_host_tools(discovery: Option<&'static str>) -> HostTools {
+        Arc::new(move |_options: &Value| {
+            let described = |name: &str, description: &str| {
+                json!({
+                    "name": name,
+                    "description": description,
+                    "input_schema": {"type": "object"}
+                })
+            };
+            let mut tools = vec![described(CLOCK_TOOL, "Read the current time")];
+            for (name, description) in [
+                (WEEKLY_TOOL, WEEKLY_DESCRIPTION),
+                (MONTHLY_TOOL, "Build the monthly report"),
+                (AUDIT_TOOL, AUDIT_DESCRIPTION),
+            ] {
+                let mut tool = described(name, description);
+                if let Some(discovery) = discovery {
+                    tool["discovery"] = json!(discovery);
+                }
+                tools.push(tool);
+            }
+            tools
+        })
+    }
+
+    /// The scripted model of the discovery rows. From the request that first
+    /// holds the probe until its answer, it keeps the tool definitions of
+    /// each request it is sent and the result of each call it made, and walks
+    /// the catalog the way a model does: a search of two words, a load of the
+    /// tool it wants together with one its member is denied, a call of the
+    /// denied tool all the same, a call of the loaded tool, and an answer. A
+    /// request that offers no catalog search is answered at once.
+    #[derive(Clone, Default)]
+    struct DiscoveringModel {
+        requests: Arc<std::sync::Mutex<Vec<Vec<Arc<ToolDef>>>>>,
+        results: Arc<std::sync::Mutex<BTreeMap<String, (bool, String)>>>,
+        answered: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl meerkat_client::LlmClient for DiscoveringModel {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a meerkat_client::LlmRequest,
+        ) -> meerkat_client::types::LlmStream<'a> {
+            // The probe reaches a member wrapped as its runtime delivers it,
+            // so look for its text in the serialized messages.
+            let transcript = serde_json::to_string(&request.messages).unwrap_or_default();
+            let probed =
+                transcript.contains(DISCOVERY_PROBE) && !self.answered.load(Ordering::SeqCst);
+            let mut call = None;
+            if probed {
+                self.requests
+                    .lock()
+                    .expect("requests")
+                    .push(request.tools.clone());
+                let mut results = self.results.lock().expect("results");
+                for message in &request.messages {
+                    if let meerkat_core::Message::ToolResults { results: batch, .. } = message {
+                        for result in batch {
+                            results.insert(
+                                result.tool_use_id.clone(),
+                                (result.is_error, result.text_content()),
+                            );
+                        }
+                    }
+                }
+                let offered = |name: &str| request.tools.iter().any(|tool| tool.name == name);
+                call = if !results.contains_key(SEARCH_CALL_ID) {
+                    offered(CATALOG_SEARCH).then(|| {
+                        (
+                            SEARCH_CALL_ID,
+                            CATALOG_SEARCH,
+                            json!({"query": "weekly report"}),
+                        )
+                    })
+                } else if !results.contains_key(LOAD_CALL_ID) {
+                    Some((
+                        LOAD_CALL_ID,
+                        CATALOG_LOAD,
+                        json!({"names": [WEEKLY_TOOL, AUDIT_TOOL]}),
+                    ))
+                } else if !results.contains_key(DENIED_CALL_ID) {
+                    Some((DENIED_CALL_ID, AUDIT_TOOL, json!({})))
+                } else if !results.contains_key(FOUND_CALL_ID) {
+                    offered(WEEKLY_TOOL).then(|| (FOUND_CALL_ID, WEEKLY_TOOL, json!({})))
+                } else {
+                    None
+                };
+                if call.is_none() {
+                    self.answered.store(true, Ordering::SeqCst);
+                }
+            }
+            let [usage, done] = crate::mob_handle_runtime::test_llm_usage::usage_then_done(
+                request,
+                meerkat_core::Provider::OpenAI,
+                if call.is_some() {
+                    meerkat_core::StopReason::ToolUse
+                } else {
+                    meerkat_core::StopReason::EndTurn
+                },
+            );
+            let lead = match call {
+                Some((id, name, args)) => meerkat_client::LlmEvent::ToolCallComplete {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    args,
+                    meta: None,
+                },
+                None => meerkat_client::LlmEvent::TextDelta {
+                    delta: "done".to_string(),
+                    meta: None,
+                },
+            };
+            Box::pin(futures::stream::iter(vec![Ok(lead), Ok(usage), Ok(done)]))
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::OpenAI
+        }
+
+        async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+            Ok(())
+        }
+    }
+
+    /// What one probed turn showed: the tool definitions of each request the
+    /// model was sent from the probe to its answer, the result of each call
+    /// it made (whether it is an error, and its text), and the params of
+    /// every tool call the SDK host got.
+    struct Probed {
+        requests: Vec<Vec<Arc<ToolDef>>>,
+        results: BTreeMap<String, (bool, String)>,
+        host_calls: Vec<Value>,
+    }
+
+    impl Probed {
+        /// The names among `wanted` that request `index` carried, in the
+        /// order of `wanted`.
+        fn sent(&self, index: usize, wanted: &[&str]) -> Vec<String> {
+            wanted
+                .iter()
+                .filter(|name| self.requests[index].iter().any(|tool| tool.name == **name))
+                .map(|name| (*name).to_string())
+                .collect()
+        }
+
+        /// The result of the call `call_id` as JSON.
+        fn answer(&self, call_id: &str) -> Value {
+            let (_, text) = self
+                .results
+                .get(call_id)
+                .unwrap_or_else(|| panic!("no result of {call_id}: {:?}", self.results));
+            serde_json::from_str(text).unwrap_or_else(|_| panic!("{call_id} answered JSON: {text}"))
+        }
+
+        fn new(model: &DiscoveringModel, sdk_host: &SdkHostLog) -> Self {
+            Self {
+                requests: model.requests.lock().expect("requests").clone(),
+                results: model.results.lock().expect("results").clone(),
+                host_calls: sdk_host.calls.lock().expect("call log").clone(),
+            }
+        }
+    }
+
+    /// The four host tools and the two control tools, the names the
+    /// discovery rows look for in a request.
+    const HOST_TOOLS: [&str; 4] = [CLOCK_TOOL, WEEKLY_TOOL, MONTHLY_TOOL, AUDIT_TOOL];
+    const CONTROL_TOOLS: [&str; 2] = [CATALOG_LOAD, CATALOG_SEARCH];
+
+    /// A member whose profile mounts no mob tools, whose SDK host registers
+    /// `host_tools` and whose spawn denies the tools `denied` names, takes
+    /// the probe as a person's input through the gateway's own composition.
+    async fn probe_a_member_without_the_mob_tools(
+        host_tools: HostTools,
+        denied: &[&str],
+    ) -> Probed {
+        let definition = MobDefinition::from_toml(&format!(
+            r#"
+[mob]
+id = "callback-discovery-{}-{}"
+
+[profiles.assistant]
+model = "gpt-5.5"
+external_addressable = true
+runtime_mode = "autonomous_host"
+
+[profiles.assistant.tools]
+comms = true
+"#,
+            std::process::id(),
+            NEXT_MOB.fetch_add(1, Ordering::SeqCst)
+        ))
+        .expect("mob definition");
+        let model = DiscoveringModel::default();
+        let composition =
+            compose_with_host_tools(Arc::new(model.clone()), definition, host_tools).await;
+        let handle = composition.runtime.handle();
+        let member = meerkat_mob::AgentIdentity::from("report-assistant");
+        let mut spawn = meerkat_mob::SpawnMemberSpec::new(
+            meerkat_mob::ProfileName::from("assistant"),
+            member.clone(),
+        );
+        if !denied.is_empty() {
+            spawn = spawn.with_tool_access_policy(meerkat_core::ops::ToolAccessPolicy::DenyList(
+                denied.iter().copied().collect(),
+            ));
+        }
+        handle.ensure_member(spawn).await.expect("seat the member");
+        let entry = handle
+            .get_member(&member)
+            .await
+            .expect("roster read")
+            .expect("member entry");
+        let person = meerkat_core::PrincipalRef::in_domain(
+            meerkat_core::PrincipalKind::Human,
+            "alice",
+            meerkat_core::TrustDomainId::new("oidc-issuer:https://issuer.example")
+                .expect("trust domain"),
+        )
+        .expect("person");
+        let interaction = uuid::Uuid::new_v4();
+        let turn = handle
+            .start_host_human_input_bounded(
+                entry.agent_runtime_id.clone(),
+                entry.fence_token,
+                meerkat_mob::WorkSpec::new(
+                    meerkat_core::types::ContentInput::Text(DISCOVERY_PROBE.to_string()),
+                    meerkat_mob::WorkOrigin::External,
+                )
+                .with_interaction_id(meerkat_core::interaction::InteractionId(interaction))
+                .with_requester(person),
+                meerkat_core::types::HandlingMode::Queue,
+                meerkat_mob::MobDeliveryIdentity::new("console-send", interaction.to_string())
+                    .expect("delivery identity"),
+                std::time::Instant::now() + BOUND,
+            )
+            .await
+            .expect("the person's input is admitted");
+        tokio::time::timeout(BOUND, turn.wait())
+            .await
+            .expect("the person's turn completes within the bound")
+            .expect("the person's turn commits");
+        let probed = Probed::new(&model, &composition.sdk_host);
+        let _ = tokio::time::timeout(BOUND, handle.shutdown()).await;
+        composition.responder.abort();
+        probed
+    }
+
+    /// The check on what the model is sent. An SDK host registers one tool
+    /// the plain way and opts three into discovery; the member's own tool
+    /// policy denies one of the three.
+    ///
+    /// - Every request carries the plain tool and the two control tools.
+    /// - No request before the load carries an opted-in tool's definition.
+    /// - A search of two words answers the permitted tool that holds them as
+    ///   a phrase, then the permitted tool that holds one of them. The denied
+    ///   tool holds both words and is neither answered nor counted.
+    /// - The load takes the permitted tool and refuses the denied one, and
+    ///   every request after it carries the loaded tool's definition as the
+    ///   SDK host registered it, and no other opted-in tool's.
+    /// - A call of the denied tool is refused by the tool policy and never
+    ///   reaches the SDK host; the call of the loaded tool does.
+    /// - No request carries the denied tool's definition.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_opted_in_host_callback_tool_is_found_loaded_and_then_sent() {
+        let probed = probe_a_member_without_the_mob_tools(
+            report_host_tools(Some("deferred")),
+            &[AUDIT_TOOL],
+        )
+        .await;
+        let names = |index: usize| {
+            probed.requests[index]
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(!probed.requests.is_empty(), "the model was sent the probe");
+        assert_eq!(
+            (probed.sent(0, &HOST_TOOLS), probed.sent(0, &CONTROL_TOOLS)),
+            (
+                vec![CLOCK_TOOL.to_string()],
+                vec![CATALOG_LOAD.to_string(), CATALOG_SEARCH.to_string()]
+            ),
+            "the first request carries the plain host tool and the control tools, and no \
+             opted-in tool: {:?}",
+            names(0)
+        );
+        assert_eq!(
+            probed.requests.len(),
+            5,
+            "search, load, the denied call, the found call, the answer: {:?}",
+            probed.results
+        );
+        for request in 0..probed.requests.len() {
+            assert_eq!(
+                probed.sent(request, &CONTROL_TOOLS),
+                vec![CATALOG_LOAD.to_string(), CATALOG_SEARCH.to_string()],
+                "request {request} carries the two control tools: {:?}",
+                names(request)
+            );
+            let expected = if request < 2 {
+                vec![CLOCK_TOOL.to_string()]
+            } else {
+                vec![CLOCK_TOOL.to_string(), WEEKLY_TOOL.to_string()]
+            };
+            assert_eq!(
+                probed.sent(request, &HOST_TOOLS),
+                expected,
+                "request {request}: before the load no opted-in tool, after it the loaded one \
+                 and no other: {:?}",
+                names(request)
+            );
+        }
+        let loaded = probed.requests[2]
+            .iter()
+            .find(|tool| tool.name == WEEKLY_TOOL)
+            .expect("the loaded tool's definition");
+        assert_eq!(loaded.description, WEEKLY_DESCRIPTION);
+        assert_eq!(loaded.input_schema, json!({"type": "object"}));
+        assert!(
+            probed
+                .requests
+                .iter()
+                .flatten()
+                .all(|tool| { tool.name != AUDIT_TOOL && tool.description != AUDIT_DESCRIPTION }),
+            "no request carries the denied tool's definition"
+        );
+
+        let found = probed.answer(SEARCH_CALL_ID);
+        assert_eq!(
+            found["results"]
+                .as_array()
+                .expect("search rows")
+                .iter()
+                .map(|row| row["name"].as_str().expect("row name"))
+                .collect::<Vec<_>>(),
+            vec![WEEKLY_TOOL, MONTHLY_TOOL],
+            "the permitted tool that holds the phrase, then the one that holds one word: {found}"
+        );
+        assert_eq!(found["total_matches"], 2, "{found}");
+        let search_text = found.to_string();
+        assert!(
+            !search_text.contains(AUDIT_TOOL) && !search_text.contains(AUDIT_DESCRIPTION),
+            "the denied tool is not found, by name or by description: {search_text}"
+        );
+
+        let load = probed.answer(LOAD_CALL_ID);
+        assert_eq!(load["accepted_names"], json!([WEEKLY_TOOL]), "{load}");
+        let refused = load["resolutions"]
+            .as_array()
+            .expect("load resolutions")
+            .iter()
+            .find(|resolution| resolution["name"] == AUDIT_TOOL)
+            .expect("the denied tool's resolution");
+        assert_eq!(refused["accepted"], false, "{load}");
+
+        let (is_error, text) = &probed.results[DENIED_CALL_ID];
+        assert!(
+            *is_error && text.contains("is not allowed by policy") && text.contains(AUDIT_TOOL),
+            "a call of the denied tool is refused by the tool policy: {text}"
+        );
+        assert_eq!(
+            probed
+                .host_calls
+                .iter()
+                .map(|call| call["tool"].as_str().expect("called tool"))
+                .collect::<Vec<_>>(),
+            vec![WEEKLY_TOOL],
+            "the SDK host got the call of the loaded tool and no other: {:?}",
+            probed.host_calls
+        );
+        assert_eq!(
+            probed.results[FOUND_CALL_ID],
+            (false, "answered by the SDK host".to_string())
+        );
+    }
+
+    /// An SDK host that sets no `discovery` gets the requests it got before:
+    /// every host tool its member may use is sent with every request, and no
+    /// control tool is composed for them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn host_callback_tools_without_a_discovery_are_sent_with_every_request() {
+        let probed =
+            probe_a_member_without_the_mob_tools(report_host_tools(None), &[AUDIT_TOOL]).await;
+        assert_eq!(probed.requests.len(), 1, "{:?}", probed.results);
+        assert_eq!(
+            (probed.sent(0, &HOST_TOOLS), probed.sent(0, &CONTROL_TOOLS)),
+            (
+                vec![
+                    CLOCK_TOOL.to_string(),
+                    WEEKLY_TOOL.to_string(),
+                    MONTHLY_TOOL.to_string()
+                ],
+                Vec::<String>::new()
+            ),
+            "every permitted host tool, and no control tool"
+        );
+        assert!(probed.host_calls.is_empty(), "{:?}", probed.host_calls);
+    }
+
+    /// The limit: a member whose profile mounts the mob tools has no deferred
+    /// catalog, so it is sent every host tool with every request, opted into
+    /// discovery or not, and no control tool. The row prints the size of that
+    /// member's first request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_with_the_mob_tools_is_sent_every_host_tool_opted_in_or_not() {
+        let model = DiscoveringModel::default();
+        let composition = compose_with_host_tools(
+            Arc::new(model.clone()),
+            definition(),
+            report_host_tools(Some("deferred")),
+        )
+        .await;
+        let handle = composition.runtime.handle();
+        let delegator = meerkat_mob::AgentIdentity::from(DELEGATOR);
+        handle
+            .ensure_member(meerkat_mob::SpawnMemberSpec::new(
+                meerkat_mob::ProfileName::from(DELEGATOR),
+                delegator.clone(),
+            ))
+            .await
+            .expect("seat the member");
+        let bounded = meerkat_mob::BoundedResultSpec::new("turn", 4096).expect("bounded result");
+        let work = handle
+            .start_work_for_identity_bounded(
+                delegator,
+                meerkat_mob::WorkSpec::new(
+                    meerkat_core::types::ContentInput::Text(DISCOVERY_PROBE.to_string()),
+                    meerkat_mob::WorkOrigin::Internal,
+                ),
+                meerkat_core::types::HandlingMode::Queue,
+                bounded.clone(),
+            )
+            .await
+            .expect("start the member's turn");
+        tokio::time::timeout(BOUND, work.wait_bounded(bounded))
+            .await
+            .expect("the member's turn completes within the bound")
+            .expect("the member's turn succeeds");
+        let probed = Probed::new(&model, &composition.sdk_host);
+        let _ = tokio::time::timeout(BOUND, handle.shutdown()).await;
+        composition.responder.abort();
+
+        assert_eq!(probed.requests.len(), 1, "{:?}", probed.results);
+        assert_eq!(
+            (probed.sent(0, &HOST_TOOLS), probed.sent(0, &CONTROL_TOOLS)),
+            (
+                HOST_TOOLS
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                Vec::<String>::new()
+            ),
+            "every host tool, opted in or not, and no control tool"
+        );
+        let first = &probed.requests[0];
+        eprintln!(
+            "first request of a member whose profile mounts the mob tools: {} tool definitions, \
+             {} bytes of name, description and input schema; of these the four host tools hold \
+             {} bytes",
+            first.len(),
+            definition_volume(first.iter()),
+            definition_volume(
+                first
+                    .iter()
+                    .filter(|tool| HOST_TOOLS.iter().any(|name| tool.name == *name))
+            ),
+        );
+        let mut sizes = first
+            .iter()
+            .map(|tool| {
+                (
+                    definition_volume(std::iter::once(tool)),
+                    tool.name.to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        sizes.sort_unstable_by(|left, right| right.cmp(left));
+        eprintln!("bytes by definition, largest first: {sizes:?}");
+    }
+
+    /// The bytes of name, description and input schema of `tools`: the
+    /// measure the deferred catalog's own threshold uses.
+    fn definition_volume<'a>(tools: impl Iterator<Item = &'a Arc<ToolDef>>) -> usize {
+        tools
+            .map(|tool| {
+                tool.name.len() + tool.description.len() + tool.input_schema.to_string().len()
+            })
+            .sum()
+    }
+
+    /// A callback tool's `discovery` decides its entry in its build's
+    /// catalog: `"deferred"` makes it an entry that may wait behind the
+    /// deferred catalog, owned by the SDK host's callback source; a bare
+    /// name, no key, `null` and `"inline"` leave it the inline entry it was.
+    /// Every tool stays listed and the catalog stays exact.
+    #[test]
+    fn a_callback_tool_that_opts_into_discovery_is_a_deferred_entry_of_its_catalog() {
+        let specs = [
+            json!("bare_name"),
+            json!({"name": "no_key"}),
+            json!({"name": "null_key", "discovery": null}),
+            json!({"name": "said_inline", "discovery": "inline"}),
+            json!({"name": "opted_in", "discovery": "deferred"}),
+        ]
+        .iter()
+        .map(|tool| CallbackToolSpec::parse(tool).expect("tool spec"))
+        .collect::<Vec<_>>();
+        let dispatcher = CallbackToolDispatcher::new(
+            StdioCallbackBridge::new(mpsc::channel(1).0),
+            "build-1".to_string(),
+            specs,
+            None,
+        );
+        let inline = meerkat_core::ToolCatalogDeferredEligibility::InlineOnly;
+        assert_eq!(
+            AgentToolDispatcher::tool_catalog(&dispatcher)
+                .iter()
+                .map(|entry| (
+                    entry.tool.name.to_string(),
+                    entry.deferred_eligibility.clone()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("bare_name".to_string(), inline.clone()),
+                ("no_key".to_string(), inline.clone()),
+                ("null_key".to_string(), inline.clone()),
+                ("said_inline".to_string(), inline),
+                (
+                    "opted_in".to_string(),
+                    meerkat_core::ToolCatalogDeferredEligibility::DeferredEligible {
+                        provenance: ToolProvenance {
+                            kind: ToolSourceKind::Callback,
+                            source_id: SDK_CALLBACK_SOURCE_ID.into(),
+                            artifact: None,
+                        },
+                    }
+                ),
+            ]
+        );
+        assert_eq!(
+            AgentToolDispatcher::tools(&dispatcher)
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>(),
+            vec!["bare_name", "no_key", "null_key", "said_inline", "opted_in"]
+        );
+        assert!(
+            AgentToolDispatcher::tool_catalog_capabilities(&dispatcher).exact_catalog,
+            "a build's callback tools are their own exact catalog"
+        );
+    }
+
+    /// A `discovery` that is neither `"inline"` nor `"deferred"` refuses the
+    /// tool entry, and with it the build's answer, the way a malformed
+    /// `execution` does.
+    #[test]
+    fn a_callback_tool_with_an_unknown_discovery_is_refused() {
+        for discovery in [
+            json!("lazy"),
+            json!("Deferred"),
+            json!(""),
+            json!(true),
+            json!(1),
+            json!({"mode": "deferred"}),
+        ] {
+            let tool = json!({"name": "weekly_report", "discovery": discovery});
+            let refusal = CallbackToolSpec::parse(&tool).err();
+            assert!(
+                refusal.as_deref().is_some_and(|reason| {
+                    reason.contains("weekly_report") && reason.contains("discovery")
+                }),
+                "{tool} is refused with a reason that names the tool and the key: {refusal:?}"
+            );
+        }
     }
 }
 
@@ -33817,6 +34520,12 @@ mod steward_promotion_gate_tests {
         /// speak for the mob's composition and stands beside the launch
         /// that does.
         ListeningInACandidate,
+        /// The steward listens, and the start replays the ends that came
+        /// before it only once the steward has settled every promotion
+        /// that waited: the order in which the steward, told by the runtime
+        /// of a timeout the restore applied, settles its promotion before
+        /// the start's replay reaches it.
+        ListeningAndSettlingFirst,
     }
 
     /// A launch whose steward can ask a promotion and whose host can read
@@ -33941,7 +34650,9 @@ mod steward_promotion_gate_tests {
                     ))),
                 })
                 .with_composition_authority(match wired {
-                    Steward::Listening | Steward::NotListening => {
+                    Steward::Listening
+                    | Steward::NotListening
+                    | Steward::ListeningAndSettlingFirst => {
                         crate::mob_composition_manifest::CompositionAuthority::Authoritative
                     }
                     Steward::ListeningInACandidate => {
@@ -34042,6 +34753,26 @@ mod steward_promotion_gate_tests {
             let settled_at_start = match wired {
                 Steward::Listening | Steward::ListeningInACandidate => {
                     serve_steward_promotion_gates(&runtime, &steward).await
+                }
+                Steward::ListeningAndSettlingFirst => {
+                    serve_steward_promotion_gates_then(&runtime, &steward, async {
+                        // The steward settles what the runtime tells it in a
+                        // task of its own. The replay is held until no
+                        // promotion waits any more.
+                        crate::test_wait::poll_until(
+                            "the steward settles every promotion that waited, on hearing of \
+                             the end of its gate from the runtime",
+                            crate::test_wait::STRUCTURAL_BACKSTOP,
+                            async || {
+                                steward
+                                    .waiting_promotions()
+                                    .await
+                                    .is_ok_and(|waiting| waiting.is_empty())
+                            },
+                        )
+                        .await;
+                    })
+                    .await
                 }
                 Steward::NotListening => 0,
             };
@@ -34759,6 +35490,49 @@ mod steward_promotion_gate_tests {
             pending_id,
             "a new gate"
         );
+        let _ = launch.shut_down().await;
+    }
+
+    /// A start counts a promotion the same whichever of two paths settles
+    /// it first. A gate whose deadline passed while the gateway was down
+    /// ends when the gating state is restored. The runtime tells the
+    /// steward of that end once it listens, by a task of its own, and the
+    /// start replays the same end. Here the replay is held until the
+    /// steward has settled the promotion on hearing of it. The start counts
+    /// it all the same: it read the promotions that wait before the steward
+    /// listened. The promotion is settled once, as a timeout settles one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_counts_the_promotion_its_steward_settled_before_the_replay() {
+        let launch = Launch::first().await;
+        let (note, gate) = launch.raise(TITLE, BODY).await;
+        let pending_id = id_of(&gate);
+        let state = launch.shut_down().await;
+        // The gateway stays down past the gate's deadline.
+        let mut stored = state.gating_state().await;
+        let request = stored
+            .pending
+            .iter_mut()
+            .find(|entry| entry.pending_id == pending_id)
+            .expect("the stored gating state holds the gate");
+        request.deadline_at_ms = request.created_at_ms;
+        state.store_gating_state(Some(&stored)).await;
+
+        let launch = Launch::start(state, json!({}), Steward::ListeningAndSettlingFirst).await;
+        assert_eq!(
+            launch.settled_at_start, 1,
+            "the start counts the promotion its steward settled before the replay"
+        );
+        assert_eq!(launch.promotion(&pending_id), "expired");
+        launch.audit_row("timeout_fallback", &pending_id).await;
+        assert!(launch.pending().await.is_empty());
+        assert!(
+            launch.shared_titles().await.is_empty(),
+            "a timeout approves nothing"
+        );
+        assert!(matches!(
+            launch.record(&note).await.status,
+            RecordStatus::Quarantined { .. }
+        ));
         let _ = launch.shut_down().await;
     }
 

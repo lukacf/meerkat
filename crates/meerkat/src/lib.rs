@@ -513,9 +513,12 @@ pub use meerkat_workgraph::{
     AttentionReconciliationScope, AttentionRecordAwaitingReconciliation,
 };
 // The WorkGraph event feed: an event as its store recorded it, the feed's
-// page and filters, and the store face that records who wrote an event.
+// page and filters, the store face that records who wrote an event, and
+// what that face's bounded read answers, so that a store written against
+// this crate can name it and override the read.
 pub use meerkat_workgraph::{
-    WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
+    WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphEventRecordsRead, WorkGraphFeedFilter,
+    WorkGraphFeedPage,
 };
 
 // Work orders. The order service is on `WorkGraphService`: a host binds the

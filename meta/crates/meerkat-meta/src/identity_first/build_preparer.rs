@@ -472,7 +472,9 @@ impl IdentityBuildPreparer {
     /// runtime remembers writing for the identity is dropped
     /// ([`IdentityRuntime::forget_written_tools`]): it is of the member as
     /// built before. A refused preparation is followed by no build, so no
-    /// report of it is awaited.
+    /// report of it is awaited: the entry it put for its build is removed.
+    /// Where it met the entry of an earlier build, that build's report is
+    /// still outstanding, and the entry stays.
     async fn prepare_identity_member<M>(
         &self,
         member: &MobAgentIdentity,
@@ -492,7 +494,10 @@ impl IdentityBuildPreparer {
             .prepare_build_of(member, identity, runtime, management)
             .await;
         if prepared.is_err() {
-            self.lock_state().building.remove(member);
+            let mut state = self.lock_state();
+            if !state.reports_unplaced.contains(member) {
+                state.building.remove(member);
+            }
         }
         prepared
     }

@@ -16289,6 +16289,10 @@ pub(super) async fn provision_durable_member_restore(
 }
 
 /// [`provision_durable_member_restore`]'s body, built in a frame of its own.
+///
+/// It resolves the profile the member is restored on and answers the
+/// restore's provision with that profile. What the restore does on the
+/// profile, and every way it ends, is [`durable_member_restore_outcome`]'s.
 #[cfg(feature = "runtime-adapter")]
 async fn provision_durable_member_restore_body(
     ctx: &ResumeMemberRestoreContext<'_>,
@@ -16298,31 +16302,70 @@ async fn provision_durable_member_restore_body(
     authorized_resume: super::session_service::AuthorizedSessionResume,
     base: &crate::machines::mob_machine::MobMachineAuthority,
 ) -> Result<MemberRestoreProvision, MobError> {
-    const PROFILE_CONTEXT: &str = RESUME_EXISTING_MEMBER_PROFILE_AUTHORITY;
-    let definition = ctx.definition;
     let restore_spec = &seated.restore_spec;
-    let restore_profile_override = restore_spec.override_profile.clone();
-    let restore_model_override = restore_spec.model_override.clone();
-    let restore_labels = restore_spec
-        .labels
-        .clone()
-        .unwrap_or_else(|| entry.labels.clone());
-    let stored_session = *authorized_resume.session.clone();
     // Prefer customizer/roster effective_profile_override on restore for lifecycle safety.
-    let mut profile = if let Some(ref p) = restore_profile_override {
+    let mut profile = if let Some(p) = restore_spec.override_profile.as_ref() {
         p.clone()
     } else {
-        definition
+        ctx.definition
             .resolve_profile(&entry.role, ctx.realm_profile_store)
             .await?
     };
-    if let Some(model) = restore_model_override.as_ref() {
+    if let Some(model) = restore_spec.model_override.as_ref() {
         profile.model.clone_from(model);
     }
     super::fork_build::apply_resume_provider_params(
         &mut profile,
         restore_spec.resume_provider_params.as_ref(),
     );
+    let outcome = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        durable_member_restore_outcome(
+            ctx,
+            entry,
+            seated,
+            bridge_session_id,
+            authorized_resume,
+            base,
+            &mut profile,
+        )
+    })
+    .await?;
+    Ok(MemberRestoreProvision {
+        profile,
+        profile_context: RESUME_EXISTING_MEMBER_PROFILE_AUTHORITY,
+        outcome,
+    })
+}
+
+/// What the restore of `entry`'s durable session comes to on `profile`, the
+/// profile [`provision_durable_member_restore_body`] resolved: the profile's
+/// build tools are composed here, and the member is provisioned on it.
+///
+/// Every way the restore ends is an outcome here, a failure included
+/// ([`MemberRestoreProvisionOutcome::Failed`]). Its caller makes the one
+/// [`MemberRestoreProvision`] of the restore from the outcome. That value
+/// holds the member's whole profile, and at opt-level 0 each exit that built
+/// one reserved its own slots for it; this body's poll frame lies beneath the
+/// member's provision for as long as it runs, so those slots were part of the
+/// worker stack every restore needs.
+#[cfg(feature = "runtime-adapter")]
+async fn durable_member_restore_outcome(
+    ctx: &ResumeMemberRestoreContext<'_>,
+    entry: &RosterEntry,
+    seated: &SeatedMemberRestore,
+    bridge_session_id: &SessionId,
+    authorized_resume: super::session_service::AuthorizedSessionResume,
+    base: &crate::machines::mob_machine::MobMachineAuthority,
+    profile: &mut crate::profile::Profile,
+) -> Result<MemberRestoreProvisionOutcome, MobError> {
+    const PROFILE_CONTEXT: &str = RESUME_EXISTING_MEMBER_PROFILE_AUTHORITY;
+    let definition = ctx.definition;
+    let restore_spec = &seated.restore_spec;
+    let restore_labels = restore_spec
+        .labels
+        .clone()
+        .unwrap_or_else(|| entry.labels.clone());
+    let stored_session = *authorized_resume.session.clone();
     let ceiling = if seated.row_tool_overrides.is_some() {
         match super::identity_change::committed_rebuild_ceiling(
             &stored_session,
@@ -16331,9 +16374,7 @@ async fn provision_durable_member_restore_body(
         ) {
             Ok(ceiling) => ceiling,
             Err(error) => {
-                return Ok(MemberRestoreProvision::failed(
-                    profile,
-                    PROFILE_CONTEXT,
+                return Ok(MemberRestoreProvisionOutcome::Failed(
                     member_restore_failure(bridge_session_id, error.to_string()),
                 ));
             }
@@ -16342,11 +16383,11 @@ async fn provision_durable_member_restore_body(
         restore_spec.inherited_tool_filter.clone()
     };
     super::identity_change::compose_build_tools(
-        &mut profile,
+        profile,
         seated.row_tool_overrides.as_ref(),
         definition,
         ceiling.as_ref(),
-        restore_profile_override.is_some(),
+        restore_spec.override_profile.is_some(),
     );
     // The member's own fork of the recovered authority stands in for the
     // provision authority: its turn applies the same inputs to the mob's.
@@ -16355,7 +16396,7 @@ async fn provision_durable_member_restore_body(
         &mut authority,
         &entry.agent_identity,
         &entry.role,
-        &profile,
+        profile,
         None,
         PROFILE_CONTEXT,
     )?;
@@ -16369,105 +16410,36 @@ async fn provision_durable_member_restore_body(
         ctx.realm_profile_store,
         &entry.agent_identity,
         &entry.role,
-        &profile,
+        profile,
     )
     .await?;
-    // The tool discovery choice the member's build carries: resolved once,
-    // for the composition of its local tool sources and for the build. A
-    // failure to read the role's realm profile here is the failure the
-    // build itself would meet.
-    let tool_discovery = match build::member_tool_discovery(
-        definition,
-        &entry.role,
-        &build_profile,
-        ctx.realm_profile_store,
-    )
-    .await
+    // The member's create request is built in a frame of its own
+    // ([`durable_member_restore_request`]): the build config and the request
+    // made of it are that step's temporaries, and none of them lies beneath
+    // the provision below. This body holds the request behind a pointer.
+    let req = match meerkat_runtime::stack_relief::box_in_own_frame(|| {
+        durable_member_restore_request(DurableMemberRestoreRequest {
+            ctx,
+            entry,
+            seated,
+            bridge_session_id,
+            profile: &*profile,
+            build_profile: &build_profile,
+            default_ext,
+            ceiling,
+            restore_labels,
+            stored_session,
+        })
+    })
+    .await?
     {
-        Ok(tool_discovery) => tool_discovery,
-        Err(error) => {
-            return Ok(MemberRestoreProvision::failed(
-                profile,
-                PROFILE_CONTEXT,
-                member_restore_failure(bridge_session_id, error.to_string()),
+        Ok(req) => req,
+        Err(reason) => {
+            return Ok(MemberRestoreProvisionOutcome::Failed(
+                member_restore_failure(bridge_session_id, reason),
             ));
         }
     };
-    let resumed_config = build::build_resumed_agent_config_under(
-        build::BuildResumedAgentConfigParams {
-            base: build::BuildAgentConfigParams {
-                mob_id: &definition.id,
-                profile_name: &entry.role,
-                agent_identity: &entry.agent_identity,
-                profile: &build_profile,
-                definition,
-                realm_profile_store: ctx.realm_profile_store,
-                external_tools: compose_external_tools_for_profile(
-                    &profile,
-                    &tool_discovery,
-                    ctx.tool_bundles,
-                    ctx.tool_handle.clone(),
-                    default_ext,
-                    seated.restore_overlay.clone(),
-                    None,
-                )?,
-                compaction_curator_override: restore_spec.compaction_curator_override.clone(),
-                context: restore_spec.context.clone(),
-                labels: Some(restore_labels.clone()),
-                additional_instructions: restore_spec.additional_instructions.clone(),
-                shell_env: restore_spec.shell_env.clone(),
-                mob_tool_authority_context: None,
-                mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
-                inherited_tool_filter: ceiling,
-                tool_access_policy: restore_spec.tool_access_policy.clone(),
-                system_prompt_override: restore_spec.system_prompt_override.clone(),
-            },
-            expected_session_id: bridge_session_id,
-            resume_from_role: seated.restore_resume_from_role.as_ref(),
-            resumed_session: stored_session,
-        },
-        &tool_discovery,
-    )
-    .await;
-    let mut resumed_config = match resumed_config {
-        Ok(config) => config,
-        Err(error) => {
-            return Ok(MemberRestoreProvision::failed(
-                profile,
-                PROFILE_CONTEXT,
-                member_restore_failure(bridge_session_id, error.to_string()),
-            ));
-        }
-    };
-    super::tools::attach_declared_bundle_tools(
-        &mut resumed_config,
-        super::tools::resolve_profile_bundle_tools(&profile, ctx.tool_bundles),
-    );
-    apply_restore_spec_build_inputs(&mut resumed_config, restore_spec);
-    resumed_config.keep_alive = entry.runtime_mode == crate::MobRuntimeMode::AutonomousHost;
-    // A fork-derived member is rebuilt with its persisted lineage.
-    resumed_config.fork_source = entry.fork_source.clone();
-    if let Some(ref auth_binding) = restore_spec.auth_binding {
-        resumed_config.auth_binding = Some(auth_binding.clone());
-    }
-    // The restore spec's policy choice (the host customizer's, for an
-    // ordinary member) wins over the durable binding; no choice keeps it.
-    // The current registry realizes either: a durable Provider binding
-    // cannot carry the process-local registry.
-    build::apply_application_tool_policy_choice(
-        &mut resumed_config,
-        restore_spec.application_tool_policy.clone(),
-    );
-    resumed_config.tool_consequence_policy_registry = ctx.tool_consequence_policy_registry.cloned();
-    if let Some(reconcile_client) = ctx.default_llm_client.cloned() {
-        resumed_config.llm_client_override = Some(reconcile_client);
-    }
-    let prompt = format!(
-        "You have been spawned as '{}' (role: {}) in mob '{}'.",
-        entry.agent_identity, entry.role, definition.id
-    );
-    let mut req = build::to_create_session_request(&resumed_config, prompt.into());
-    apply_restore_spec_budget_limits(&mut req, restore_spec);
     let peer_name = match super::actor::render_member_comms_name(
         definition.id.as_str(),
         entry.role.as_str(),
@@ -16475,9 +16447,7 @@ async fn provision_durable_member_restore_body(
     ) {
         Ok(name) => name,
         Err(error) => {
-            return Ok(MemberRestoreProvision::failed(
-                profile,
-                PROFILE_CONTEXT,
+            return Ok(MemberRestoreProvisionOutcome::Failed(
                 member_restore_failure(
                     bridge_session_id,
                     format!(
@@ -16498,9 +16468,7 @@ async fn provision_durable_member_restore_body(
         ) {
             Ok(owner) => owner,
             Err(error) => {
-                return Ok(MemberRestoreProvision::failed(
-                    profile,
-                    PROFILE_CONTEXT,
+                return Ok(MemberRestoreProvisionOutcome::Failed(
                     member_restore_failure(
                         bridge_session_id,
                         format!(
@@ -16514,9 +16482,7 @@ async fn provision_durable_member_restore_body(
     if let Err(error) =
         authorize_durable_member_restoration(&mut authority, entry, profile.external_addressable)
     {
-        return Ok(MemberRestoreProvision::failed(
-            profile,
-            PROFILE_CONTEXT,
+        return Ok(MemberRestoreProvisionOutcome::Failed(
             member_restore_failure(
                 bridge_session_id,
                 format!("MobMachine refused durable member restoration: {error}"),
@@ -16527,9 +16493,7 @@ async fn provision_durable_member_restore_body(
     let continuity_intent = match entry_continuity_intent(ctx.recorded_continuity, entry) {
         Ok(intent) => intent,
         Err(reason) => {
-            return Ok(MemberRestoreProvision::failed(
-                profile,
-                PROFILE_CONTEXT,
+            return Ok(MemberRestoreProvisionOutcome::Failed(
                 member_restore_failure(bridge_session_id, reason),
             ));
         }
@@ -16539,16 +16503,12 @@ async fn provision_durable_member_restore_body(
         prepare_member_build_before_provision(ctx, entry, bridge_session_id, &authority, seated)
             .await?
     {
-        return Ok(MemberRestoreProvision {
-            profile,
-            profile_context: PROFILE_CONTEXT,
-            outcome,
-        });
+        return Ok(outcome);
     }
     let outcome = match ctx
         .provisioner
         .provision_member(super::provisioner::ProvisionMemberRequest {
-            create_session: req,
+            create_session: *req,
             authorized_resume: Some(authorized_resume),
             session_origin: super::provisioner::ProvisionSessionOrigin::ResumedDurable,
             binding: crate::RuntimeBinding::Session,
@@ -16703,11 +16663,144 @@ async fn provision_durable_member_restore_body(
             }
         }
     };
-    Ok(MemberRestoreProvision {
+    Ok(outcome)
+}
+
+/// What [`durable_member_restore_request`] builds a restored member's create
+/// request from.
+#[cfg(feature = "runtime-adapter")]
+struct DurableMemberRestoreRequest<'a, 'ctx> {
+    ctx: &'a ResumeMemberRestoreContext<'ctx>,
+    entry: &'a RosterEntry,
+    seated: &'a SeatedMemberRestore,
+    bridge_session_id: &'a SessionId,
+    /// The profile the member is restored on, its build tools composed.
+    profile: &'a crate::profile::Profile,
+    /// The profile the member's build runs on.
+    build_profile: &'a crate::profile::Profile,
+    default_ext: Option<Arc<dyn meerkat_core::AgentToolDispatcher>>,
+    ceiling: Option<meerkat_core::InheritedToolVisibilityAuthority>,
+    restore_labels: BTreeMap<String, String>,
+    stored_session: meerkat_core::Session,
+}
+
+/// The create request of a restored member's durable session: the tool
+/// discovery choice its build carries, its composed tool sources, the
+/// resumed build config, and the request made of that config.
+///
+/// `Ok(Err(reason))` is a build that failed on what the member's role or its
+/// stored session says. The caller answers it as the member's failed
+/// restore, with `reason` as its text. `Err` is the caller's own error.
+///
+/// One step of [`durable_member_restore_outcome`], built in a frame of its
+/// own. The build config and the request are large, and at opt-level 0 every
+/// temporary of a body has a stack slot of its own: built in the caller's
+/// body, they lay beneath the member's provision for as long as it ran. Here
+/// they are gone before the provision starts, and the request is returned
+/// behind a pointer.
+#[cfg(feature = "runtime-adapter")]
+async fn durable_member_restore_request(
+    params: DurableMemberRestoreRequest<'_, '_>,
+) -> Result<Result<Box<meerkat_core::service::CreateSessionRequest>, String>, MobError> {
+    let DurableMemberRestoreRequest {
+        ctx,
+        entry,
+        seated,
+        bridge_session_id,
         profile,
-        profile_context: PROFILE_CONTEXT,
-        outcome,
-    })
+        build_profile,
+        default_ext,
+        ceiling,
+        restore_labels,
+        stored_session,
+    } = params;
+    let definition = ctx.definition;
+    let restore_spec = &seated.restore_spec;
+    // The tool discovery choice the member's build carries: resolved once,
+    // for the composition of its local tool sources and for the build. A
+    // failure to read the role's realm profile here is the failure the
+    // build itself would meet.
+    let tool_discovery = match build::member_tool_discovery(
+        definition,
+        &entry.role,
+        build_profile,
+        ctx.realm_profile_store,
+    )
+    .await
+    {
+        Ok(tool_discovery) => tool_discovery,
+        Err(error) => return Ok(Err(error.to_string())),
+    };
+    let resumed_config = build::build_resumed_agent_config_under(
+        build::BuildResumedAgentConfigParams {
+            base: build::BuildAgentConfigParams {
+                mob_id: &definition.id,
+                profile_name: &entry.role,
+                agent_identity: &entry.agent_identity,
+                profile: build_profile,
+                definition,
+                realm_profile_store: ctx.realm_profile_store,
+                external_tools: compose_external_tools_for_profile(
+                    profile,
+                    &tool_discovery,
+                    ctx.tool_bundles,
+                    ctx.tool_handle.clone(),
+                    default_ext,
+                    seated.restore_overlay.clone(),
+                    None,
+                )?,
+                compaction_curator_override: restore_spec.compaction_curator_override.clone(),
+                context: restore_spec.context.clone(),
+                labels: Some(restore_labels),
+                additional_instructions: restore_spec.additional_instructions.clone(),
+                shell_env: restore_spec.shell_env.clone(),
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
+                inherited_tool_filter: ceiling,
+                tool_access_policy: restore_spec.tool_access_policy.clone(),
+                system_prompt_override: restore_spec.system_prompt_override.clone(),
+            },
+            expected_session_id: bridge_session_id,
+            resume_from_role: seated.restore_resume_from_role.as_ref(),
+            resumed_session: stored_session,
+        },
+        &tool_discovery,
+    )
+    .await;
+    let mut resumed_config = match resumed_config {
+        Ok(config) => config,
+        Err(error) => return Ok(Err(error.to_string())),
+    };
+    super::tools::attach_declared_bundle_tools(
+        &mut resumed_config,
+        super::tools::resolve_profile_bundle_tools(profile, ctx.tool_bundles),
+    );
+    apply_restore_spec_build_inputs(&mut resumed_config, restore_spec);
+    resumed_config.keep_alive = entry.runtime_mode == crate::MobRuntimeMode::AutonomousHost;
+    // A fork-derived member is rebuilt with its persisted lineage.
+    resumed_config.fork_source = entry.fork_source.clone();
+    if let Some(ref auth_binding) = restore_spec.auth_binding {
+        resumed_config.auth_binding = Some(auth_binding.clone());
+    }
+    // The restore spec's policy choice (the host customizer's, for an
+    // ordinary member) wins over the durable binding; no choice keeps it.
+    // The current registry realizes either: a durable Provider binding
+    // cannot carry the process-local registry.
+    build::apply_application_tool_policy_choice(
+        &mut resumed_config,
+        restore_spec.application_tool_policy.clone(),
+    );
+    resumed_config.tool_consequence_policy_registry = ctx.tool_consequence_policy_registry.cloned();
+    if let Some(reconcile_client) = ctx.default_llm_client.cloned() {
+        resumed_config.llm_client_override = Some(reconcile_client);
+    }
+    let prompt = format!(
+        "You have been spawned as '{}' (role: {}) in mob '{}'.",
+        entry.agent_identity, entry.role, definition.id
+    );
+    let mut req = build::to_create_session_request(&resumed_config, prompt.into());
+    apply_restore_spec_budget_limits(&mut req, restore_spec);
+    Ok(Ok(Box::new(req)))
 }
 
 /// The restore spec's build inputs a spawn's build takes and the restore's

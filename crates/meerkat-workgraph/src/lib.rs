@@ -177,6 +177,8 @@ mod admission_tests;
 #[cfg(test)]
 mod blocked_close_rows;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod event_read_rows;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod feed_actor_tests;
 #[cfg(test)]
 mod order_service_tests;

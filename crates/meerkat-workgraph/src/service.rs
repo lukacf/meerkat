@@ -7755,14 +7755,17 @@ mod tests {
 
     /// Where another writer's writes land in a reader's call: before or
     /// after the nth read the store below counts in it, after the store
-    /// answered whether it ever held an audience, or before the store reads
-    /// its attention weighing ledger.
+    /// answered whether it ever held an audience, before the store reads
+    /// its attention weighing ledger, or before the first read a page of
+    /// ready items, of a snapshot or of events makes (its mark, its
+    /// namespace or its events).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Lands {
         Before(usize),
         After(usize),
         AfterTheQuestion,
         BeforeTheLedger,
+        BeforeAPageRead,
     }
 
     /// A built-in store with two things added: writes of another writer
@@ -7772,14 +7775,20 @@ mod tests {
     /// run, a list of bindings, an admission read by its key, a keyed
     /// insert, a read of one item, a list of items and a read of targets.
     /// What a reader is judged by (the store's decision from an item's id,
-    /// the namespace's graph) is named and not counted. It wraps its store
-    /// and answers what that store answers, but for the records of
-    /// incomplete ends a row gave it to answer.
+    /// the namespace's graph) is named and not counted. A read of the event
+    /// ledger for a reader (its mark, a page of its events) is named for
+    /// the reader it was made for: by the method's name for a reader of
+    /// every audience, with ", judged" behind it for a reader an audience
+    /// could hide something from; and a page of events is kept with the
+    /// limit it was asked with. It wraps its store and answers what that
+    /// store answers, but for the records of incomplete ends a row gave it
+    /// to answer.
     struct WritesAmongReads {
         inner: Arc<dyn WorkGraphStore>,
         reads: AtomicUsize,
         meanwhile: tokio::sync::Mutex<Option<(Lands, Meanwhile)>>,
         calls: std::sync::Mutex<Vec<&'static str>>,
+        event_pages: std::sync::Mutex<Vec<(bool, Option<usize>)>>,
         incomplete_ends: std::sync::Mutex<Option<AttentionIncompleteEndsView>>,
     }
 
@@ -7790,8 +7799,19 @@ mod tests {
                 reads: AtomicUsize::new(0),
                 meanwhile: tokio::sync::Mutex::new(None),
                 calls: std::sync::Mutex::new(Vec::new()),
+                event_pages: std::sync::Mutex::new(Vec::new()),
                 incomplete_ends: std::sync::Mutex::new(None),
             }
+        }
+
+        /// The pages of events asked since the last call of this, in order:
+        /// whether each was asked for a reader of every audience, and the
+        /// limit it was asked with.
+        fn take_event_pages(&self) -> Vec<(bool, Option<usize>)> {
+            self.event_pages
+                .lock()
+                .map(|mut pages| std::mem::take(&mut *pages))
+                .unwrap_or_default()
         }
 
         /// The ledger's records of incomplete ends, as this store answers
@@ -8021,8 +8041,41 @@ mod tests {
             realm_id: &str,
             namespace: &WorkNamespace,
         ) -> Result<(DateTime<Utc>, Vec<WorkItem>, Vec<WorkEdge>), crate::WorkGraphError> {
+            self.land(Lands::BeforeAPageRead).await;
             self.note("read_namespace_graph");
             self.inner.read_namespace_graph(realm_id, namespace).await
+        }
+
+        async fn read_namespace_snapshot(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+        ) -> Result<crate::store::WorkGraphNamespaceRead, crate::WorkGraphError> {
+            self.land(Lands::BeforeAPageRead).await;
+            self.note("read_namespace_snapshot");
+            self.inner
+                .read_namespace_snapshot(realm_id, namespace)
+                .await
+        }
+
+        async fn list_public_events_for_reader(
+            &self,
+            filter: WorkGraphEventFilter,
+            reader: &crate::WorkGraphAudienceGrant,
+        ) -> Result<Vec<WorkGraphEvent>, crate::WorkGraphError> {
+            self.land(Lands::BeforeAPageRead).await;
+            let every = reader.reads_every_audience();
+            self.note(if every {
+                "list_public_events_for_reader"
+            } else {
+                "list_public_events_for_reader, judged"
+            });
+            if let Ok(mut pages) = self.event_pages.lock() {
+                pages.push((every, filter.limit));
+            }
+            self.inner
+                .list_public_events_for_reader(filter, reader)
+                .await
         }
 
         async fn reader_is_given_item(
@@ -8043,7 +8096,12 @@ mod tests {
             filter: WorkGraphEventFilter,
             reader: &crate::WorkGraphAudienceGrant,
         ) -> Result<Option<i64>, crate::WorkGraphError> {
-            self.note("latest_event_seq_for_reader");
+            self.land(Lands::BeforeAPageRead).await;
+            self.note(if reader.reads_every_audience() {
+                "latest_event_seq_for_reader"
+            } else {
+                "latest_event_seq_for_reader, judged"
+            });
             self.inner.latest_event_seq_for_reader(filter, reader).await
         }
 
@@ -9098,9 +9156,12 @@ mod tests {
         FencedKeyedCreate,
         HeldItemView,
         ListPage,
+        ReadyPage,
+        Snapshot,
+        EventsPage,
     }
 
-    const COUNTED_READS: [CountedRead; 10] = [
+    const COUNTED_READS: [CountedRead; 13] = [
         CountedRead::Get,
         CountedRead::GetView,
         CountedRead::AttentionBinding,
@@ -9111,6 +9172,17 @@ mod tests {
         CountedRead::FencedKeyedCreate,
         CountedRead::HeldItemView,
         CountedRead::ListPage,
+        CountedRead::ReadyPage,
+        CountedRead::Snapshot,
+        CountedRead::EventsPage,
+    ];
+
+    /// The three pages a reader was judged for in every store: the ready
+    /// items, a snapshot and the events.
+    const PAGE_READS: [CountedRead; 3] = [
+        CountedRead::ReadyPage,
+        CountedRead::Snapshot,
+        CountedRead::EventsPage,
     ];
 
     /// The store calls `service` makes for one `read`, by name, in order.
@@ -9188,6 +9260,24 @@ mod tests {
                     .list_page(WorkItemFilter::default())
                     .await
                     .expect("the list page");
+            }
+            CountedRead::ReadyPage => {
+                service
+                    .ready_page(crate::ReadyWorkFilter::default())
+                    .await
+                    .expect("the ready page");
+            }
+            CountedRead::Snapshot => {
+                service
+                    .snapshot(crate::WorkGraphSnapshotFilter::default())
+                    .await
+                    .expect("the snapshot");
+            }
+            CountedRead::EventsPage => {
+                service
+                    .events_page(WorkGraphEventFilter::default())
+                    .await
+                    .expect("the events page");
             }
         }
         scene.store.take_calls()
@@ -9340,14 +9430,28 @@ mod tests {
                 .copied()
                 .filter(|call| *call != "audience_history")
                 .collect();
+            // A read of the event ledger says by its name whether it was
+            // made for a reader an audience could hide something from.
+            let ledger_read_for_its_reader = judged.iter().any(|call| call.ends_with(", judged"));
             assert!(
                 judged.len() > of_every.len()
+                    || ledger_read_for_its_reader
                     || judged
                         .iter()
                         .any(|call| *call == "read_namespace_graph" || *call == "list_edges"),
                 "{name}, has held an audience, {read:?}: the default reader was not judged: \
                  {of_default:?}"
             );
+            if matches!(
+                read,
+                CountedRead::ReadyPage | CountedRead::Snapshot | CountedRead::EventsPage
+            ) {
+                assert!(
+                    ledger_read_for_its_reader,
+                    "{name}, has held an audience, {read:?}: the default reader's mark and \
+                     events were not read for its own grant: {of_default:?}"
+                );
+            }
             if matches!(read, CountedRead::FencedKeyedCreate) {
                 assert_eq!(
                     of_default, fenced_before,
@@ -9458,6 +9562,36 @@ mod tests {
                 .iter()
                 .find(|listed| listed.id == item)
                 .map(as_text),
+            // The keyed item is a plain open item with no blocker: it is
+            // ready for as long as its reader is given it.
+            CountedRead::ReadyPage => service
+                .ready_page(crate::ReadyWorkFilter::default())
+                .await
+                .expect("the ready page")
+                .items
+                .iter()
+                .find(|listed| listed.id == held.keyed.id)
+                .map(as_text),
+            CountedRead::Snapshot => service
+                .snapshot(crate::WorkGraphSnapshotFilter::default())
+                .await
+                .expect("the snapshot")
+                .items
+                .iter()
+                .find(|listed| listed.id == item)
+                .map(as_text),
+            CountedRead::EventsPage => {
+                let of_the_item: Vec<serde_json::Value> = service
+                    .events_page(WorkGraphEventFilter::default())
+                    .await
+                    .expect("the events page")
+                    .events
+                    .iter()
+                    .filter(|event| event.item_id.as_ref() == Some(&item))
+                    .map(as_text)
+                    .collect();
+                (!of_the_item.is_empty()).then(|| json!(of_the_item))
+            }
         }
     }
 
@@ -9617,6 +9751,145 @@ mod tests {
     #[tokio::test]
     async fn the_first_audience_written_during_a_fenced_keyed_create_is_judged() {
         the_first_audience_written_before_or_inside_a_read(CountedRead::FencedKeyedCreate).await;
+    }
+
+    /// THE THREE PAGES ASK THEIR STORE AFTER THE READ TOO. The ready items,
+    /// a snapshot and a page of events are read as a reader of every
+    /// audience reads them where the store then says that it never held an
+    /// audience. The host writes the store's first audience, and behind it
+    /// what the reader must not be answered, at two places of the reader's
+    /// call: before the page's first read (what was read unjudged is
+    /// dropped once the store says "has held", and the reader is judged)
+    /// and after the question (the reader is answered what it read, which
+    /// was read before the first audience; its next read is judged).
+    async fn the_first_audience_written_during_a_page_read(read: CountedRead) {
+        let held = a_store_that_never_held_an_audience(a_memory_store()).await;
+        assert!(
+            answered(read, &held.every, &held).await.is_some(),
+            "{read:?}: nothing to read before"
+        );
+        held.scene
+            .store
+            .set(
+                Lands::BeforeAPageRead,
+                the_first_audience_and_what_is_written_behind_it(&held),
+            )
+            .await;
+        let answer = answered(read, &held.default, &held).await;
+        assert!(
+            held.scene.store.landed().await,
+            "{read:?}: the first audience was not written before the page's first read"
+        );
+        assert_eq!(
+            answer, None,
+            "{read:?}: answered what was read of an item behind the store's first audience"
+        );
+
+        let held = a_store_that_never_held_an_audience(a_memory_store()).await;
+        let before = answered(read, &held.every, &held).await;
+        assert!(before.is_some(), "{read:?}: nothing to read before");
+        held.scene
+            .store
+            .set(
+                Lands::AfterTheQuestion,
+                the_first_audience_and_what_is_written_behind_it(&held),
+            )
+            .await;
+        let answer = answered(read, &held.default, &held).await;
+        assert!(
+            held.scene.store.landed().await,
+            "{read:?}: the page asked its store nothing, so the first audience was not written \
+             after the question: its reader was judged in a store that never held an audience"
+        );
+        assert_eq!(
+            answer, before,
+            "{read:?}: a read its store cleared is the one made before the first audience"
+        );
+        assert_eq!(
+            answered(read, &held.default, &held).await,
+            None,
+            "{read:?}: the next read, after the first audience, is not judged"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_audience_written_during_a_page_read_is_judged() {
+        for read in PAGE_READS {
+            the_first_audience_written_during_a_page_read(read).await;
+        }
+    }
+
+    /// A PAGE OF EVENTS IN A STORE THAT NEVER HELD AN AUDIENCE IS THE PAGE A
+    /// READER OF EVERY AUDIENCE READS. The default reader's page of two
+    /// events asks its store once, as a reader of every audience, for three
+    /// (the page and the one event past it that says whether more follow),
+    /// reads its mark as that reader, and then asks the store whether it
+    /// ever held an audience. Its plain read of two events asks for two.
+    /// Neither asks for a batch larger than the page, and neither reads a
+    /// mark judged event by event.
+    async fn an_events_page_is_read_plainly_where_the_store_never_held_an_audience(
+        inner: Arc<dyn WorkGraphStore>,
+        name: &str,
+    ) {
+        let NeverHeld { scene, default, .. } = a_store_that_never_held_an_audience(inner).await;
+        let two = || WorkGraphEventFilter {
+            limit: Some(2),
+            ..WorkGraphEventFilter::default()
+        };
+        scene.store.take_calls();
+        scene.store.take_event_pages();
+        let page = default.events_page(two()).await.expect("the events page");
+        assert_eq!(
+            (page.events.len(), page.truncated),
+            (2, Some(true)),
+            "{name}: the scene holds more than two public events"
+        );
+        assert_eq!(
+            scene.store.take_event_pages(),
+            vec![(true, Some(3))],
+            "{name}: a page of two events is one read of three, made as a reader of every \
+             audience"
+        );
+        assert_eq!(
+            scene.store.take_calls(),
+            vec![
+                "list_public_events_for_reader",
+                "latest_event_seq_for_reader",
+                "audience_history"
+            ],
+            "{name}: the page, its mark and one question"
+        );
+        let events = default.events(two()).await.expect("the events");
+        assert_eq!(events.len(), 2, "{name}");
+        assert_eq!(
+            scene.store.take_event_pages(),
+            vec![(true, Some(2))],
+            "{name}: a read of two events is one read of two, made as a reader of every audience"
+        );
+        assert_eq!(
+            scene.store.take_calls(),
+            vec!["list_public_events_for_reader", "audience_history"],
+            "{name}: the events and one question"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_events_page_is_read_plainly_in_a_memory_store_that_never_held_an_audience() {
+        an_events_page_is_read_plainly_where_the_store_never_held_an_audience(
+            a_memory_store(),
+            "memory store",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_events_page_is_read_plainly_in_a_sqlite_store_that_never_held_an_audience() {
+        let (_dir, store) = a_sqlite_store();
+        an_events_page_is_read_plainly_where_the_store_never_held_an_audience(
+            store,
+            "SQLite store",
+        )
+        .await;
     }
 
     const WRITTEN_AFTER_THE_FENCE_AGAIN: &str = "written after the fenced read, again";

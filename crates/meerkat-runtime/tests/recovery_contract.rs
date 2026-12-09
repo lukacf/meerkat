@@ -6723,6 +6723,9 @@ struct RecordingPublications {
     published: tokio::sync::watch::Sender<usize>,
     /// While `true`, a settled run's terminal publication waits.
     run_terminals_held: tokio::sync::watch::Sender<bool>,
+    /// Pause one callback after its RunFailed event has been recorded.
+    recorded_run_terminal_hold:
+        std::sync::Mutex<Option<(RunId, tokio::sync::oneshot::Receiver<()>)>>,
 }
 
 impl RecordingPublications {
@@ -6731,6 +6734,7 @@ impl RecordingPublications {
             events: std::sync::Mutex::new(Vec::new()),
             published: tokio::sync::watch::channel(0).0,
             run_terminals_held: tokio::sync::watch::channel(false).0,
+            recorded_run_terminal_hold: std::sync::Mutex::new(None),
         })
     }
 
@@ -6743,6 +6747,21 @@ impl RecordingPublications {
     /// Let the held settled runs' terminal publications go on.
     fn release_run_terminals(&self) {
         self.run_terminals_held.send_replace(false);
+    }
+
+    /// Hold this run's next settled-run callback after it records RunFailed
+    /// but before it returns, so the loop cannot drain its receipt yet.
+    fn hold_next_recorded_run_terminal(&self, run_id: RunId) -> tokio::sync::oneshot::Sender<()> {
+        let (release, held) = tokio::sync::oneshot::channel();
+        assert!(
+            self.recorded_run_terminal_hold
+                .lock()
+                .unwrap()
+                .replace((run_id, held))
+                .is_none(),
+            "a recorded run terminal is already held"
+        );
+        release
     }
 
     fn events(&self) -> Vec<meerkat_core::event::AgentEvent> {
@@ -6839,6 +6858,20 @@ impl meerkat_core::lifecycle::CoreExecutorPublicationHandle for RecordingPublica
             recorded.len()
         };
         self.published.send_replace(count);
+        let held = {
+            let mut held = self.recorded_run_terminal_hold.lock().unwrap();
+            if held
+                .as_ref()
+                .is_some_and(|(run_id, _)| run_id == settled.run_id())
+            {
+                held.take().map(|(_, receiver)| receiver)
+            } else {
+                None
+            }
+        };
+        if let Some(held) = held {
+            let _ = held.await;
+        }
         Ok(())
     }
 }
@@ -9529,11 +9562,16 @@ async fn a_host_settle_with_no_kept_run_answers_not_retained() {
 /// yet, so the runtime loop has not settled it) both join that settlement
 /// and both answer it settled once the loop has run; the input ends once,
 /// cancelled. A third settle, a retry after a lost reply, answers that
-/// nothing is retained; the input's receipt reads cancelled and nothing ran.
-/// RED before: no such verb.
+/// nothing is retained. Settled proves committed cancellation, while the
+/// receipt stays pending until the loop drains its terminal completion.
+/// Even observing RunFailed does not prove that later finalization: hold
+/// its publisher after recording the event, then wait for the receipt only
+/// after letting the loop continue. Nothing runs at either boundary.
 #[tokio::test]
 async fn a_repeated_host_settle_joins_the_pending_settlement() {
-    use meerkat_runtime::terminal_status::{InputTerminalReceiptRead, InteractionSelector};
+    use meerkat_runtime::terminal_status::{
+        InputTerminalReceiptRead, InputTerminalReceiptWait, InteractionSelector,
+    };
 
     let store = Arc::new(InMemoryRuntimeStore::new());
     let (session_id, run_id, input) = a_kept_run(&store, InputLifecycleState::Staged).await;
@@ -9555,48 +9593,52 @@ async fn a_repeated_host_settle_joins_the_pending_settlement() {
         .await
         .expect("bind the runtime placement");
 
-    let first = tokio::spawn({
-        let machine = Arc::clone(&machine);
-        let session_id = session_id.clone();
-        async move { machine.settle_retained_run(&session_id).await }
-    });
-    let second = tokio::spawn({
-        let machine = Arc::clone(&machine);
-        let session_id = session_id.clone();
-        async move { machine.settle_retained_run(&session_id).await }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Poll each request before attaching the loop. Neither is polled again
+    // until RunFailed proves the retained mark is gone, so both Settled
+    // answers below prove these polls accepted and joined the settlement.
+    // Ignore cooperative budget only for the controlled polls: Pending must
+    // mean the semantic wait, not a forced yield before accepting the request.
+    let mut first = Box::pin(machine.settle_retained_run(&session_id));
+    let mut second = Box::pin(machine.settle_retained_run(&session_id));
     assert!(
-        !first.is_finished() && !second.is_finished(),
+        futures::poll!(tokio::task::unconstrained(first.as_mut())).is_pending()
+            && futures::poll!(tokio::task::unconstrained(second.as_mut())).is_pending(),
         "with no runtime loop yet, both settles wait for the run's settlement"
     );
 
     let executor = PublishingRuns::new();
+    let release_publication = executor
+        .publications
+        .hold_next_recorded_run_terminal(run_id.clone());
     machine
         .ensure_session_with_executor(session_id.clone(), Box::new(executor.clone()))
         .await
         .expect("attach the executor");
-    for (label, settle) in [("first", first), ("second", second)] {
-        let settled = tokio::time::timeout(std::time::Duration::from_secs(10), settle)
-            .await
-            .unwrap_or_else(|_| panic!("the {label} settle answers once the loop settled the run"))
-            .expect("the settle task completes")
-            .expect("the settle is accepted");
-        assert!(
-            matches!(
-                &settled,
-                meerkat_runtime::RetainedRunSettlement::Settled { run_id: settled_run, .. }
-                    if settled_run == &run_id
-            ),
-            "the {label} settle answers the kept run settled: {settled:?}"
-        );
-    }
     executor.publications.wait_for(1).await;
     assert_eq!(
         executor.publications.run_failures(&run_id).len(),
         1,
         "the run is settled once"
     );
+    for (label, settle) in [("first", first), ("second", second)] {
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(10), settle)
+            .await
+            .unwrap_or_else(|_| panic!("the {label} settle answers once the loop settled the run"))
+            .expect("the settle is accepted");
+        assert!(
+            matches!(
+                &settled,
+                meerkat_runtime::RetainedRunSettlement::Settled { run_id: settled_run, inputs }
+                    if settled_run == &run_id
+                        && inputs.len() == 1
+                        && inputs[0].input_id == *input.id()
+                        && inputs[0].terminal == InputTerminalOutcome::Abandoned {
+                            reason: meerkat_runtime::input_state::InputAbandonReason::Cancelled,
+                        }
+            ),
+            "the {label} settle answers the kept run settled: {settled:?}"
+        );
+    }
 
     let retry = machine
         .settle_retained_run(&session_id)
@@ -9615,6 +9657,37 @@ async fn a_repeated_host_settle_joins_the_pending_settlement() {
         .await
         .expect("the input's receipt reads")
         .expect("the input has a receipt");
+    assert!(
+        matches!(
+            &read.report,
+            InputTerminalReceiptRead::Pending {
+                input_id,
+                phase: InputLifecycleState::Abandoned,
+                terminal: Some(InputTerminalOutcome::Abandoned {
+                    reason: meerkat_runtime::input_state::InputAbandonReason::Cancelled,
+                }),
+                last_run_id: Some(receipt_run),
+                attempt_count: 1,
+            } if input_id == input.id() && receipt_run == &run_id
+        ),
+        "settlement committed, but RunFailed publication precedes receipt finalization: {read:?}"
+    );
+    let mut receipt_wait = Box::pin(machine.wait_input_terminal_receipt(&session_id, input.id()));
+    assert!(
+        futures::poll!(tokio::task::unconstrained(receipt_wait.as_mut())).is_pending(),
+        "the receipt wait must not mistake committed cancellation for finalization"
+    );
+    release_publication
+        .send(())
+        .expect("the loop is waiting in the recorded RunFailed callback");
+    let read = tokio::time::timeout(std::time::Duration::from_secs(10), receipt_wait)
+        .await
+        .expect("the input's receipt finalizes once the loop can drain it")
+        .expect("the receipt wait succeeds")
+        .expect("the input has a receipt");
+    let InputTerminalReceiptWait::Resolved(read) = read else {
+        panic!("the registered input's receipt resolves, not {read:?}");
+    };
     let InputTerminalReceiptRead::Finalized(receipt) = read.report else {
         panic!(
             "the settled input's receipt is finalized, not {:?}",

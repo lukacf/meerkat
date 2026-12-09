@@ -895,7 +895,10 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     setViewport((current) => zoomAt(current, factor, size.width / 2, size.height / 2), true);
   }, [setViewport, size.width, size.height]);
   const reveal = React.useCallback((id: string) => {
-    const box = boxesRef.current.get(id);
+    // Where the node is laid out, which is where it is drawn once a move to
+    // a new picture has ended: a reveal made while the cards still move goes
+    // to where the card will be, not to where it is on its way.
+    const box = layoutRef.current.nodes.get(id) ?? boxesRef.current.get(id);
     if (!box || size.width <= 0) return;
     setViewport((current) => revealViewport(current, { x: box.x, y: box.y, w: Math.max(box.w, 24 / current.scale), h: Math.max(box.h, 24 / current.scale) }, size.width, size.height), false);
   }, [setViewport, size.width, size.height]);

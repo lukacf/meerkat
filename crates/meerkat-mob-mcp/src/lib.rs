@@ -46828,9 +46828,16 @@ mod tests {
             );
         }
 
-        /// The answer of a task that must end now.
+        /// Wait for work the row started, with the library's hang guard.
+        async fn eventually<T>(call: impl std::future::Future<Output = T>, what: &str) -> T {
+            tokio::time::timeout(HANG_GUARD, call)
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {what} to complete"))
+        }
+
+        /// The answer of a task whose work must complete.
         async fn answer_of<T>(task: tokio::task::JoinHandle<T>) -> T {
-            tokio::time::timeout(Duration::from_mins(1), task)
+            tokio::time::timeout(HANG_GUARD, task)
                 .await
                 .expect("the task ends")
                 .expect("the task")
@@ -49622,6 +49629,10 @@ mod tests {
             };
             still_awaits_its_serve(LAUNCH, &state, &composition).await;
 
+            assert!(
+                held.iter().all(|lookup| !lookup.is_finished()),
+                "all lookups stay held until the launch's first serve"
+            );
             composition
                 .panic_once
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -49642,7 +49653,7 @@ mod tests {
                 "the serve ends with the composition's panic: {ended:?}"
             );
             assert!(state.launch_serve_awaited().await.is_none());
-            at_once(released, "the registered launch waiter")
+            eventually(released, "the registered launch waiter")
                 .await
                 .expect("the launch waiter was woken");
             // The lookups are released and read the set as it is. The load
@@ -49650,7 +49661,7 @@ mod tests {
             // lookup answers that store's typed quarantine, or the mob once
             // a lookup's own attempt has loaded it.
             for lookup in held {
-                match at_once(lookup, "a lookup after the launch gate opened")
+                match eventually(lookup, "a lookup after the launch gate opened")
                     .await
                     .expect("the lookup task")
                 {
@@ -49738,12 +49749,12 @@ mod tests {
 
             // The serve goes on without its caller and ends the wait.
             hold.release.notify_one();
-            at_once(released, "the registered launch waiter")
+            eventually(released, "the registered launch waiter")
                 .await
                 .expect("the launch waiter was woken");
             for lookup in held {
                 assert_eq!(
-                    at_once(lookup, "a lookup after the launch gate opened")
+                    eventually(lookup, "a lookup after the launch gate opened")
                         .await
                         .expect("the lookup task")
                         .expect("a held lookup is served once the dropped serve has ended"),

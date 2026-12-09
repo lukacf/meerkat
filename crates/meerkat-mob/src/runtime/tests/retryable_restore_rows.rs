@@ -1419,3 +1419,337 @@ fn only_a_changed_authority_resume_refusal_is_a_retryable_restore_error() {
             .into_mob_error();
     assert!(!restore_error_is_retryable(&archived), "{archived}");
 }
+
+// ---------------------------------------------------------------------------
+// A durable provision that meets a cause which clears on its own: runtime
+// authority that cannot be acquired now for a reason that passes by itself,
+// an external write authority that could not be checked without waiting, a
+// provider credential the build cannot get now
+// ---------------------------------------------------------------------------
+
+/// How a row makes the build of a member's durable session fail.
+#[derive(Clone, Copy)]
+enum ProvisionFailure {
+    /// The session error `make` builds.
+    Error(fn() -> SessionError),
+    /// The typed provider-auth failure of this kind, as the facade reports a
+    /// provider credential a build could not get.
+    ProviderAuth(meerkat_core::AuthErrorKind),
+}
+
+impl ProvisionFailure {
+    async fn set(self, service: &MockSessionService, session: &SessionId) {
+        match self {
+            Self::Error(make) => {
+                service
+                    .set_create_session_failure_error(session, make)
+                    .await;
+            }
+            Self::ProviderAuth(kind) => {
+                service
+                    .set_create_session_provider_auth_failure(session, kind)
+                    .await;
+            }
+        }
+    }
+}
+
+/// Runtime authority for the session could not be acquired now, for a reason
+/// that passes by itself: the custody of the controller's credential is
+/// busy.
+fn runtime_authority_busy() -> SessionError {
+    SessionError::RuntimeUnavailable {
+        reason: meerkat_runtime::traits::ControllerReadinessFailure::Busy,
+    }
+}
+
+/// Runtime authority for the session cannot be acquired, for a reason that
+/// does not pass by itself: the custody of the controller's credential does
+/// not support the session's scope.
+fn runtime_authority_unsupported_scope() -> SessionError {
+    SessionError::RuntimeUnavailable {
+        reason: meerkat_runtime::traits::ControllerReadinessFailure::UnsupportedScope,
+    }
+}
+
+/// The session's external write authority could not be checked without
+/// waiting.
+fn write_fence_backoff() -> SessionError {
+    SessionError::ExternalWriteFenceBackoff {
+        reason: "the external write authority could not be checked without waiting".to_string(),
+    }
+}
+
+/// The session's hosting claim cannot be taken now, for a reason other than
+/// another holder.
+fn hosting_claim_unavailable() -> SessionError {
+    SessionError::HostingUnavailable {
+        id: SessionId::new(),
+    }
+}
+
+/// A wake whose provision fails for `failure`, a cause that clears on its
+/// own, ends for a retry: the member is dormant again, never broken, and
+/// once the cause has cleared its next wake in the same process builds it.
+async fn a_wake_whose_durable_provision_fails_for_now_ends_retryable_and_its_retry_resumes(
+    failure: ProvisionFailure,
+) {
+    let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
+    failure.set(&service, &session).await;
+
+    let first = wake_and_read(&resumed, &service, &member).await;
+    service.clear_create_session_failure(&session).await;
+
+    first
+        .assert_retryable_and_resumed_by_the_next_wake(&resumed, &service, &member)
+        .await;
+}
+
+/// A wake whose provision finds runtime authority for the member's session
+/// busy (the custody of the controller's credential is held now) ends for a
+/// retry, and the member's next wake builds it once the custody is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_finds_runtime_authority_busy_ends_retryable_and_its_retry_resumes()
+ {
+    a_wake_whose_durable_provision_fails_for_now_ends_retryable_and_its_retry_resumes(
+        ProvisionFailure::Error(runtime_authority_busy),
+    )
+    .await;
+}
+
+/// A wake whose provision finds that the session's external write authority
+/// could not be checked without waiting ends for a retry, and the member's
+/// next wake builds it once the check answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_meets_a_write_fence_backoff_ends_retryable_and_its_retry_resumes()
+ {
+    a_wake_whose_durable_provision_fails_for_now_ends_retryable_and_its_retry_resumes(
+        ProvisionFailure::Error(write_fence_backoff),
+    )
+    .await;
+}
+
+/// A wake whose provision cannot get the member's provider credential
+/// because the operating-system credential store cannot answer now ends for
+/// a retry, and the member's next wake builds it once the store answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_meets_an_unavailable_credential_store_ends_retryable_and_its_retry_resumes()
+ {
+    a_wake_whose_durable_provision_fails_for_now_ends_retryable_and_its_retry_resumes(
+        ProvisionFailure::ProviderAuth(meerkat_core::AuthErrorKind::CredentialStoreUnavailable),
+    )
+    .await;
+}
+
+/// A wake whose provision cannot get the member's provider credential
+/// because a lookup of it is already in flight ends for a retry, and the
+/// member's next wake builds it once the lookup has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_meets_a_pending_credential_lookup_ends_retryable_and_its_retry_resumes()
+ {
+    a_wake_whose_durable_provision_fails_for_now_ends_retryable_and_its_retry_resumes(
+        ProvisionFailure::ProviderAuth(meerkat_core::AuthErrorKind::CredentialAccessPending),
+    )
+    .await;
+}
+
+/// A wake whose provision cannot get the member's provider credential
+/// because the credential's source (a token exchange, say) cannot answer now
+/// ends for a retry: the member is dormant again, never broken, and once the
+/// source answers its next wake in the same process builds it. The member is
+/// not recorded broken for it, so the refused wake says so where its host
+/// reads it: one warning that names the member, the cause and the failure's
+/// own text.
+///
+/// A current-thread runtime, so the actor's warning reaches this thread's
+/// capture.
+#[tokio::test]
+async fn a_wake_whose_durable_provision_meets_an_unavailable_credential_source_ends_retryable_and_its_retry_resumes()
+ {
+    // A second registered dispatch keeps callsite interest per thread.
+    let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+    let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
+    ProvisionFailure::ProviderAuth(meerkat_core::AuthErrorKind::SourceUnavailable)
+        .set(&service, &session)
+        .await;
+
+    let (warnings, capture) = capture_warnings();
+    let first = wake_and_read(&resumed, &service, &member).await;
+    drop(capture);
+    service.clear_create_session_failure(&session).await;
+
+    first
+        .assert_retryable_and_resumed_by_the_next_wake(&resumed, &service, &member)
+        .await;
+    let warnings = warnings.lock().expect("captured warnings lock");
+    let warned = warnings
+        .iter()
+        .filter(|fields| {
+            field(fields, "tracing.level") == Some("WARN")
+                && field(fields, "agent_identity") == Some(member.as_str())
+                && field(fields, "cause") == Some("RestoreUnavailable")
+                && field(fields, "reason")
+                    .is_some_and(|reason| reason.contains("kind=source_unavailable"))
+        })
+        .count();
+    assert_eq!(
+        warned, 1,
+        "the refused wake writes one warning that names the member, the cause \
+         (RestoreUnavailable) and the credential failure's own text; the warnings and errors of \
+         the wake: {warnings:?}"
+    );
+}
+
+/// An eager start restores its members as it starts. A member whose durable
+/// provision fails for `failure`, a cause that clears on its own, is left
+/// Dormant by that restore, never Broken, and the start answers: the member
+/// is its own outcome. Once the cause has cleared, the member's next wake
+/// builds it.
+async fn an_eager_start_whose_members_durable_provision_fails_for_now_does_not_break_it(
+    failure: ProvisionFailure,
+) {
+    let (service, storage, member, session) =
+        seat_member_with_provider_params_then_crash(false).await;
+    failure.set(&service, &session).await;
+
+    let resumed = tokio::time::timeout(
+        ROW_STEP,
+        Box::pin(
+            MobBuilder::for_resume(storage)
+                .with_session_service(service.clone())
+                .with_member_restore_policy(MemberRestorePolicy::Eager)
+                .resume(),
+        ),
+    )
+    .await
+    .expect("the start answers")
+    .expect("the start succeeds");
+    service.clear_create_session_failure(&session).await;
+    assert_eq!(
+        resumed.status().await.expect("the started mob answers"),
+        MobState::Running
+    );
+    let status = resumed
+        .member_status(&member)
+        .await
+        .expect("the member's status");
+    assert_ne!(
+        status.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "a provision that cannot finish now never breaks the member at a start: {status:?}"
+    );
+    assert!(
+        status.error.is_none(),
+        "the member carries no restore failure: {status:?}"
+    );
+
+    tokio::time::timeout(ROW_STEP, resumed.ensure_member_live(&member))
+        .await
+        .expect("the member's next wake answers")
+        .expect("the member's next wake builds it");
+    assert_eq!(
+        phase_of(&resumed, &member),
+        Some(dsl::MemberMaterializationPhase::Live)
+    );
+}
+
+/// An eager start whose member's provision finds runtime authority for its
+/// session busy leaves the member dormant, not broken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eager_start_whose_members_durable_provision_finds_runtime_authority_busy_does_not_break_it()
+ {
+    an_eager_start_whose_members_durable_provision_fails_for_now_does_not_break_it(
+        ProvisionFailure::Error(runtime_authority_busy),
+    )
+    .await;
+}
+
+/// An eager start whose member's provision finds that the session's external
+/// write authority could not be checked without waiting leaves the member
+/// dormant, not broken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eager_start_whose_members_durable_provision_meets_a_write_fence_backoff_does_not_break_it()
+ {
+    an_eager_start_whose_members_durable_provision_fails_for_now_does_not_break_it(
+        ProvisionFailure::Error(write_fence_backoff),
+    )
+    .await;
+}
+
+/// An eager start whose member's provision cannot get the member's provider
+/// credential now, because its source cannot answer, leaves the member
+/// dormant, not broken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eager_start_whose_members_durable_provision_meets_an_unavailable_credential_source_does_not_break_it()
+ {
+    an_eager_start_whose_members_durable_provision_fails_for_now_does_not_break_it(
+        ProvisionFailure::ProviderAuth(meerkat_core::AuthErrorKind::SourceUnavailable),
+    )
+    .await;
+}
+
+/// A wake whose provision fails for `failure`, a cause that does not clear
+/// on its own, breaks the member, as before: its later wakes answer the
+/// recorded failure.
+async fn a_wake_whose_durable_provision_fails_for_good_still_breaks_the_member(
+    failure: ProvisionFailure,
+) {
+    let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
+    failure.set(&service, &session).await;
+
+    let first = wake_and_read(&resumed, &service, &member).await;
+    assert!(
+        matches!(&first.answer, Err(MobError::MemberRestoreFailed { .. })),
+        "a cause that does not clear on its own fails the member's restore: {:?}",
+        first.answer
+    );
+    assert_eq!(
+        first.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "the member is broken: {:?}",
+        first.error
+    );
+    let again = tokio::time::timeout(ROW_STEP, resumed.ensure_member_live(&member))
+        .await
+        .expect("the later wake answers");
+    assert!(
+        matches!(&again, Err(MobError::MemberRestoreFailed { .. })),
+        "a later wake answers the recorded failure: {again:?}"
+    );
+}
+
+/// A wake whose provision cannot take the session's hosting claim breaks the
+/// member, as a session another runtime owner hosts does: the claim is not
+/// fought for, and the member is not woken again and again against it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_cannot_take_its_hosting_claim_still_breaks_the_member() {
+    a_wake_whose_durable_provision_fails_for_good_still_breaks_the_member(ProvisionFailure::Error(
+        hosting_claim_unavailable,
+    ))
+    .await;
+}
+
+/// A wake whose provision cannot acquire runtime authority for a reason
+/// that does not pass by itself (the credential custody does not support
+/// the session's scope) breaks the member: runtime authority is read by its
+/// reason, and the same wake would answer the same until the configuration
+/// changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_has_no_runtime_authority_for_its_scope_still_breaks_the_member()
+ {
+    a_wake_whose_durable_provision_fails_for_good_still_breaks_the_member(ProvisionFailure::Error(
+        runtime_authority_unsupported_scope,
+    ))
+    .await;
+}
+
+/// A wake whose provision meets a provider credential that needs an action
+/// (the account needs a new sign-in) breaks the member: the same wake would
+/// answer the same until someone signs in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_needs_a_new_sign_in_still_breaks_the_member() {
+    a_wake_whose_durable_provision_fails_for_good_still_breaks_the_member(
+        ProvisionFailure::ProviderAuth(meerkat_core::AuthErrorKind::UserReauthRequired),
+    )
+    .await;
+}

@@ -832,7 +832,7 @@ fn an_order_step_under_an_owned_hold_whose_caller_is_dropped_runs_to_its_end() {
     assert!(hold.asked()[0].1, "inside the store's write");
 
     let repeated = runtime
-        .block_on(store.commit_order_step_held(offer_step(&order), hold.clone()))
+        .block_on(store.commit_order_step_held(offer_step(&order), hold))
         .expect("the repeat of the step");
     assert!(
         matches!(

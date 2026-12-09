@@ -4340,6 +4340,13 @@ const ACTOR_ANSWER_BOUND: Duration = Duration::from_secs(5);
 /// The longest a row waits for one actor command before it reports the
 /// actor as held.
 const ACTOR_HELD_CAP: Duration = Duration::from_mins(2);
+/// How long a destroy may take in a row that holds a kickoff notice's send.
+/// A destroy is more than one actor step: it retires the active members and
+/// clears the mob's persisted storage before it answers, and on a loaded
+/// host that alone has taken six seconds. The bound only has to tell a
+/// destroy that went on from one that sat out the held notice's send, which
+/// lasts the sender's whole send budget (30 s), so it stands clear of both.
+const DESTROY_NOT_HELD_BOUND: Duration = Duration::from_secs(20);
 
 /// A mob whose workers are wired to each other by role at their spawn, so a
 /// new worker's kickoff notices go to every worker seated before it.
@@ -4543,11 +4550,17 @@ async fn a_kickoff_notice_to_a_waking_peer_leaves_the_actor_free() {
     fixture
         .wait_residency(&peer, Some(mob_dsl::MemberMaterializationPhase::Live))
         .await;
+    // The started notice is waited for as long as any other step of these
+    // rows ([`WAIT`]), not for [`STEP`]: its delivery joins the peer's wake,
+    // and on a loaded host that has taken more than five seconds. The wait
+    // ends as soon as the notice is there; a notice that is lost never
+    // arrives, and one that held the actor shows in the actor's answer time
+    // measured above.
     let received = kickoff_notices_settled(
         &fixture,
         std::slice::from_ref(&peer),
         std::slice::from_ref(&member),
-        STEP,
+        WAIT,
     )
     .await;
     assert!(
@@ -5726,7 +5739,7 @@ async fn a_stop_with_a_kickoff_in_flight_does_not_wait_for_the_notice_it_emits_a
             && held_at_stop == (1, 0)
             && recorded_at_stop == 0
             && destroyed == Ok(true)
-            && destroy_answered_after < ACTOR_ANSWER_BOUND
+            && destroy_answered_after < DESTROY_NOT_HELD_BOUND
             && sent_after_destroy == 0,
         "a stop with a kickoff in flight waited for the notice it emitted, or the notice \
          outlived a destroy: {pending_before_stop} cancelled notice(s) before the stop (0 \
@@ -5735,8 +5748,8 @@ async fn a_stop_with_a_kickoff_in_flight_does_not_wait_for_the_notice_it_emits_a
          {stop_answered_after:?} after the member's run ended (bound {ACTOR_ANSWER_BOUND:?}) \
          with the notice (arrived, sent) {held_at_stop:?} ((1, 0) expected) and \
          {recorded_at_stop} record(s) of it (0 expected); the destroy answered {destroyed:?} \
-         after {destroy_answered_after:?}; {sent_after_destroy} send(s) of the notice went on \
-         after the destroy (0 expected)"
+         after {destroy_answered_after:?} (bound {DESTROY_NOT_HELD_BOUND:?}); \
+         {sent_after_destroy} send(s) of the notice went on after the destroy (0 expected)"
     );
     assert!(
         records.len() == 1

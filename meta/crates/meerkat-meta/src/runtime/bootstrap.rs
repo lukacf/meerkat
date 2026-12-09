@@ -211,6 +211,7 @@ pub fn start_meta_runtime_with_options(
         gating_pending_order: Vec::new(),
         gating_audit: Vec::new(),
         gating_resolution_observers: GatingResolutionObservers::default(),
+        gating_ends_told_once_stored: None,
         gating_notice_queue: Vec::new(),
         gating_notices_held: Vec::new(),
         gating_escalation_routes: GatingEscalationRoutes::default(),

@@ -3408,6 +3408,13 @@ fn agent_definition_catalog(
                     {
                         fields.insert("durable".to_string(), Value::Bool(true));
                     }
+                    // So does what the member's profile holds in its tools
+                    // table beside the tool ids, when the member carries it.
+                    if let Some(keys) = editor_other_tool_keys(member)
+                        && let Some(fields) = template.as_object_mut()
+                    {
+                        fields.insert(OTHER_TOOL_KEYS.to_string(), Value::Object(keys.clone()));
+                    }
                     template
                 });
             }
@@ -3479,6 +3486,7 @@ fn runtime_agent_definition_source_from_definition(
     let mut document =
         project_definition_to_editor_document(definition, "", Some(&name), Value::Null)?;
     document.mob_toml = None;
+    drop_other_tool_keys(&mut document);
     let validation = validate_document(&document);
     Ok(json!({
         "id": format!("runtime_profiles_{}", sanitize_identifier(&mob_id)),
@@ -3654,6 +3662,7 @@ fn runtime_flow_registry_row_from_definition(
         Some(flow_id),
     )?;
     document.mob_toml = None;
+    drop_other_tool_keys(&mut document);
     let validation = validate_document(&document);
     let validation_value = serde_json::to_value(&validation).unwrap_or(Value::Null);
     Ok(json!({
@@ -12029,6 +12038,14 @@ fn normalize_member_update_patch(
                     .ok_or_else(|| "update_member durable must be a boolean".to_string())?;
                 normalized.insert("durable".to_string(), Value::Bool(durable));
             }
+            // The editor shows no control for these keys and carries them as
+            // the pack wrote them: a patch could drop a deny list or a grant
+            // gate, or put a server table into a profile.
+            OTHER_TOOL_KEYS => {
+                return Err(format!(
+                    "update_member cannot mutate {OTHER_TOOL_KEYS}; the editor carries a profile's other tool keys as its mob.toml holds them"
+                ));
+            }
             "role" | "schema" | "tools" | "skills" => {
                 return Err(format!(
                     "update_member cannot mutate {key}; use the dedicated Meta operation"
@@ -12780,6 +12797,13 @@ fn member_from_agent_definition(definition: &Value, members: &Value) -> Result<V
         && let Some(fields) = member.as_object_mut()
     {
         fields.insert("durable".to_string(), Value::Bool(true));
+    }
+    // A definition that carries its profile's other tool keys seeds a member
+    // that carries them.
+    if let Some(keys) = editor_other_tool_keys(definition)
+        && let Some(fields) = member.as_object_mut()
+    {
+        fields.insert(OTHER_TOOL_KEYS.to_string(), Value::Object(keys.clone()));
     }
     Ok(member)
 }
@@ -16875,6 +16899,7 @@ fn document_from_owned_value(mut value: Value) -> Result<MobpackDocument, String
         document.mob_toml = Some(text);
     }
     upgrade_legacy_deploy_command(&mut document);
+    carry_other_tool_keys_from_stored_mob_toml(&mut document);
     Ok(document)
 }
 
@@ -17069,6 +17094,16 @@ fn project_definition_to_editor_document_for_flow(
                     && let Some(fields) = member.as_object_mut()
                 {
                     fields.insert("durable".to_string(), Value::Bool(true));
+                }
+                // What the profile's tools table holds beside the tool ids
+                // above travels with the member, so an edit and the export
+                // keep it. Carried only when the table holds such a key, so
+                // documents of packs without one keep their shape.
+                let other_tool_keys = other_tool_keys_from_config(&profile.tools)?;
+                if !other_tool_keys.is_empty()
+                    && let Some(fields) = member.as_object_mut()
+                {
+                    fields.insert(OTHER_TOOL_KEYS.to_string(), Value::Object(other_tool_keys));
                 }
                 members.push(member);
             }
@@ -19572,6 +19607,19 @@ fn emit_rendered_profile(
             "rust_bundles = {}",
             toml_array(&tool_config.rust_bundles)
         ));
+    }
+    // What the profile's tools table holds beside the keys above, as the
+    // member carries it. A key the tool ids write is written from the ids
+    // alone, so the table never holds a key twice (validation refuses such a
+    // member), and TOML has no null.
+    if let Some(keys) = editor_other_tool_keys(member) {
+        let shown = editor_shown_tool_keys();
+        for (key, value) in keys {
+            if value.is_null() || shown.contains(key.as_str()) {
+                continue;
+            }
+            lines.push(format!("{} = {}", toml_key(key), toml_value(value)));
+        }
     }
     lines.push(String::new());
 
@@ -24057,6 +24105,20 @@ fn validate_member_catalog_references(
                 path: Some(format!("members[{member_index}].durable")),
             });
         }
+
+        // The export writes these keys into the profile's tools table as the
+        // member carries them; say what it cannot write, rather than drop a
+        // key or write one twice.
+        if let Some(keys) = member.get(OTHER_TOOL_KEYS).filter(|value| !value.is_null())
+            && let Some(problem) = other_tool_keys_problem(keys)
+        {
+            diagnostics.push(MobpackDiagnostic {
+                severity: "error".to_string(),
+                code: "invalid_other_tool_keys".to_string(),
+                message: format!("member {OTHER_TOOL_KEYS} {problem}"),
+                path: Some(format!("members[{member_index}].{OTHER_TOOL_KEYS}")),
+            });
+        }
     }
 }
 
@@ -24779,6 +24841,194 @@ fn editor_durable(member: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// The editor member key that carries what a profile's tools table holds
+/// beside the keys the editor shows: one JSON object, set only when it
+/// holds something.
+const OTHER_TOOL_KEYS: &str = "otherToolKeys";
+
+/// The keys of a profile's tools table that the editor shows as the member's
+/// tool ids: the switches, the `mcp:<name>` sources and the `rust:<bundle>`
+/// bundles. The export writes them from those ids.
+fn editor_shown_tool_keys() -> BTreeSet<String> {
+    let mut keys = tool_config_bool_fields()
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    keys.insert("mcp".to_string());
+    keys.insert("rust_bundles".to_string());
+    keys
+}
+
+/// A profile's tools table as meerkat serializes it.
+fn tools_table(config: &ToolConfig) -> Result<serde_json::Map<String, Value>, String> {
+    match serde_json::to_value(config) {
+        Ok(Value::Object(table)) => Ok(table),
+        Ok(_) => Err("a profile tools table did not serialize as a table".to_string()),
+        Err(err) => Err(format!("a profile tools table did not serialize: {err}")),
+    }
+}
+
+/// What a profile's tools table holds beside the keys the editor shows: the
+/// table as meerkat serializes it, without those keys and without the keys
+/// a default table serializes to the same value. No key is named here, so a
+/// key meerkat adds to the table later is carried like the others.
+fn other_tool_keys_from_config(
+    config: &ToolConfig,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let defaults = tools_table(&ToolConfig::default())?;
+    let shown = editor_shown_tool_keys();
+    Ok(tools_table(config)?
+        .into_iter()
+        .filter(|(key, value)| !shown.contains(key) && defaults.get(key) != Some(value))
+        .collect())
+}
+
+/// The tool keys an editor member carries, when it holds any.
+fn editor_other_tool_keys(member: &Value) -> Option<&serde_json::Map<String, Value>> {
+    member
+        .get(OTHER_TOOL_KEYS)
+        .and_then(Value::as_object)
+        .filter(|keys| !keys.is_empty())
+}
+
+/// True when an editor member has no carried tool keys field at all.
+fn holds_no_other_tool_keys(member: &Value) -> bool {
+    member.get(OTHER_TOOL_KEYS).is_none_or(Value::is_null)
+}
+
+/// A member's carried tool keys as meerkat reads them: read as keys of a
+/// tools table and serialized again, so that two spellings of one value
+/// compare equal. `Err` says which key does not read. It never quotes a
+/// value: a server table can hold one that is not for a diagnostic.
+fn read_other_tool_keys(
+    keys: &serde_json::Map<String, Value>,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let read = |table: serde_json::Map<String, Value>| {
+        serde_json::from_value::<ToolConfig>(Value::Object(table))
+    };
+    match read(keys.clone()) {
+        Ok(config) => other_tool_keys_from_config(&config),
+        Err(_) => {
+            let unread = keys.iter().find(|(key, value)| {
+                let mut one = serde_json::Map::new();
+                one.insert((*key).clone(), (*value).clone());
+                read(one).is_err()
+            });
+            Err(match unread {
+                Some((key, _)) => format!(
+                    "holds '{key}', which does not read as that key of a profile tools table"
+                ),
+                None => "does not read as keys of a profile tools table".to_string(),
+            })
+        }
+    }
+}
+
+/// Why the export cannot write a member's carried tool keys into its
+/// profile's tools table, when it cannot.
+fn other_tool_keys_problem(keys: &Value) -> Option<String> {
+    let Some(keys) = keys.as_object() else {
+        return Some("must be a JSON object when set".to_string());
+    };
+    let shown = editor_shown_tool_keys();
+    if let Some(key) = keys.keys().find(|key| shown.contains(key.as_str())) {
+        return Some(format!(
+            "must not hold '{key}': the member's tools write that key"
+        ));
+    }
+    read_other_tool_keys(keys).err()
+}
+
+/// The names of the carried tool keys on which an editor member and its
+/// profile disagree, both as meerkat reads them. `Err` when either side
+/// cannot be read.
+fn other_tool_keys_differing(
+    member: &Value,
+    profile_tools: &ToolConfig,
+) -> Result<BTreeSet<String>, String> {
+    let editor = match editor_other_tool_keys(member) {
+        Some(keys) => read_other_tool_keys(keys)?,
+        None => serde_json::Map::new(),
+    };
+    let profile = other_tool_keys_from_config(profile_tools)?;
+    Ok(editor
+        .keys()
+        .chain(profile.keys())
+        .filter(|key| editor.get(key.as_str()) != profile.get(key.as_str()))
+        .cloned()
+        .collect())
+}
+
+/// A runtime projection is read by every authoring caller, one without host
+/// access included, so it keeps the shape it had: what a live profile's
+/// tools table holds beside the editor's tool ids (an MCP server table with
+/// its command, environment and headers among it) is not put into it.
+fn drop_other_tool_keys(document: &mut MobpackDocument) {
+    let Some(members) = document.members.as_array_mut() else {
+        return;
+    };
+    for member in members {
+        if let Some(fields) = member.as_object_mut() {
+            fields.remove(OTHER_TOOL_KEYS);
+        }
+    }
+}
+
+/// A draft an earlier release saved from a pack whose profiles hold such
+/// keys has members without `otherToolKeys`. While the stored mob.toml is
+/// the document's source (it has no flow projection) the export still
+/// writes that text, keys included, so a member that holds none takes its
+/// own profile's from it here. The draft then validates as it did and keeps
+/// the keys once it renders from its members. A member that holds keys is
+/// left as it is, and a stored text that is not the source is not read: it
+/// can be older than the members.
+fn carry_other_tool_keys_from_stored_mob_toml(document: &mut MobpackDocument) {
+    if !needs_editor_projection(document) {
+        return;
+    }
+    let Some(mob_toml) = document
+        .mob_toml
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return;
+    };
+    let Some(members) = document.members.as_array_mut() else {
+        return;
+    };
+    if !members.iter().any(holds_no_other_tool_keys) {
+        return;
+    }
+    // A text that does not parse is reported by validation.
+    let Ok(parsed) = MobDefinition::parse_toml(mob_toml) else {
+        return;
+    };
+    let profiles = parsed
+        .definition
+        .profiles
+        .iter()
+        .map(|(name, binding)| (name.to_string(), binding))
+        .collect::<BTreeMap<_, _>>();
+    for member in members {
+        if !holds_no_other_tool_keys(member) {
+            continue;
+        }
+        let Some(ProfileBinding::Inline(profile)) = profiles.get(&editor_profile_name(member))
+        else {
+            continue;
+        };
+        // A table that does not serialize is reported by the comparison.
+        let Ok(keys) = other_tool_keys_from_config(&profile.tools) else {
+            continue;
+        };
+        if !keys.is_empty()
+            && let Some(fields) = member.as_object_mut()
+        {
+            fields.insert(OTHER_TOOL_KEYS.to_string(), Value::Object(keys));
+        }
+    }
+}
+
 fn validate_mob_settings_match_definition(
     document: &MobpackDocument,
     definition: &MobDefinition,
@@ -25181,6 +25431,30 @@ fn validate_editor_projection_matches_definition(
                 ),
                 path: Some(format!("members[{member_index}].durable")),
             });
+        }
+        // Tool keys the member does not carry would be dropped by the next
+        // export that renders from the members, so the member must hold what
+        // the profile's tools table holds beside the tool ids. The message
+        // names the keys and never a value.
+        match other_tool_keys_differing(member, &profile.tools) {
+            Ok(differing) if differing.is_empty() => {}
+            outcome => {
+                let detail = match outcome {
+                    Ok(differing) => format!(
+                        "they differ in {}",
+                        differing.into_iter().collect::<Vec<_>>().join(", ")
+                    ),
+                    Err(reason) => reason,
+                };
+                diagnostics.push(MobpackDiagnostic {
+                    severity: "error".to_string(),
+                    code: "editor_profile_other_tool_keys_mismatch".to_string(),
+                    message: format!(
+                        "editor member {OTHER_TOOL_KEYS} do not match what profile '{profile_name}' holds in its tools table in mob.toml beside the tool ids ({detail}); import the mob.toml again to carry them"
+                    ),
+                    path: Some(format!("members[{member_index}].{OTHER_TOOL_KEYS}")),
+                });
+            }
         }
         let editor_schema_id = member
             .get("schema")
@@ -42118,5 +42392,621 @@ depends_on = ["plan"]
         let ordinary =
             member_from_agent_definition(by_role("reviewer"), &json!([])).expect("member");
         assert!(ordinary.get("durable").is_none());
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod other_tool_key_tests {
+    //! The keys of a profile's tools table that the editor does not show
+    //! (`deny`, `grant_gated`, `mcp_servers`, `bundles`, `web_search`)
+    //! through the editor document: the projection, an edit, the export,
+    //! the drift check, the `update_member` patch and the agent
+    //! definitions.
+
+    use super::*;
+
+    const PACK_OPENING: &str = r#"
+[mob]
+id = "tool-keys-pack"
+
+[profiles.planner]
+model = "gpt-5.5"
+skills = []
+peer_description = "Planner"
+runtime_mode = "turn_driven"
+
+[profiles.planner.tools]
+comms = true
+"#;
+
+    const PACK_REST: &str = r#"
+[profiles.reviewer]
+model = "gpt-5.5"
+skills = []
+peer_description = "Reviewer"
+runtime_mode = "turn_driven"
+
+[profiles.reviewer.tools]
+comms = true
+
+[flows.review]
+description = "Review flow"
+
+[flows.review.steps.plan]
+role = "planner"
+message = "Plan the work"
+
+[flows.review.steps.review]
+role = "reviewer"
+message = "Review the plan"
+depends_on = ["plan"]
+"#;
+
+    /// A pack whose planner profile holds `planner_tool_keys` in its tools
+    /// table beside `comms = true`. The reviewer profile holds none.
+    fn pack(planner_tool_keys: &str) -> String {
+        format!("{PACK_OPENING}{planner_tool_keys}\n{PACK_REST}")
+    }
+
+    const DENY: &str = "mob = true\ndeny = [\"mob_wire\", \"mob_unwire\"]";
+
+    fn imported(mob_toml: &str) -> MobpackDocument {
+        let result = import_mobpack(&json!({ "mob_toml": mob_toml })).expect("import");
+        assert!(
+            result["validation"]["ok"].as_bool().unwrap_or(false),
+            "{}",
+            result["validation"]
+        );
+        serde_json::from_value(result["document"].clone()).expect("document")
+    }
+
+    fn member_index(document: &MobpackDocument, role: &str) -> usize {
+        document
+            .members
+            .as_array()
+            .expect("members")
+            .iter()
+            .position(|member| member["role"] == role)
+            .expect("member for role")
+    }
+
+    fn member<'a>(document: &'a MobpackDocument, role: &str) -> &'a Value {
+        &document.members.as_array().expect("members")[member_index(document, role)]
+    }
+
+    fn tools_of(mob_toml: &str, profile: &str) -> ToolConfig {
+        let definition = MobDefinition::from_toml(mob_toml).expect("mob.toml parses");
+        definition
+            .profiles
+            .get(&meerkat_mob::ProfileName::from(profile))
+            .and_then(ProfileBinding::as_inline)
+            .expect("inline profile")
+            .tools
+            .clone()
+    }
+
+    fn update_member(
+        document: &MobpackDocument,
+        role: &str,
+        patch: Value,
+    ) -> Result<Value, String> {
+        let member_id = member(document, role)["id"]
+            .as_str()
+            .expect("member id")
+            .to_string();
+        apply_mobpack_authoring_operation(&json!({
+            "document": document,
+            "operation": {
+                "type": "update_member",
+                "member_id": member_id,
+                "patch": patch,
+            }
+        }))
+    }
+
+    /// The pack is imported into the editor's document, the planner's peer
+    /// description is edited there, and the document is rendered again.
+    fn rendered_after_an_edit(mob_toml: &str) -> String {
+        let mut document = imported(mob_toml);
+        // The editor document is the source from here on.
+        document.mob_toml = None;
+        let edited = update_member(
+            &document,
+            "planner",
+            json!({ "systemPrompt": "Planner, edited" }),
+        )
+        .expect("edit");
+        assert!(
+            edited["validation"]["ok"].as_bool().unwrap_or(false),
+            "{edited}"
+        );
+        let document: MobpackDocument =
+            serde_json::from_value(edited["document"].clone()).expect("document");
+        let rendered = render_editor_document_mob_toml(&document).expect("rendered mob.toml");
+        assert!(
+            rendered.contains("peer_description = \"Planner, edited\""),
+            "the edit is in the rendered pack: {rendered}"
+        );
+        rendered
+    }
+
+    /// The planner's tools table as the pack wrote it, and as the pack holds
+    /// it after an edit in the editor.
+    fn planner_tools_around_an_edit(planner_tool_keys: &str) -> (ToolConfig, ToolConfig) {
+        let mob_toml = pack(planner_tool_keys);
+        let rendered = rendered_after_an_edit(&mob_toml);
+        assert_eq!(
+            tools_of(&rendered, "reviewer"),
+            tools_of(&mob_toml, "reviewer"),
+            "a profile that holds none of the keys is written as before"
+        );
+        (
+            tools_of(&mob_toml, "planner"),
+            tools_of(&rendered, "planner"),
+        )
+    }
+
+    #[test]
+    fn a_deny_list_is_in_the_pack_after_an_edit() {
+        let (before, after) = planner_tools_around_an_edit(DENY);
+        assert_eq!(
+            before.deny,
+            vec!["mob_wire".to_string(), "mob_unwire".to_string()]
+        );
+        assert_eq!(after.deny, before.deny, "the profile's deny list");
+        assert_eq!(after, before, "the profile's tools table");
+    }
+
+    #[test]
+    fn a_grant_gate_is_in_the_pack_after_an_edit() {
+        let (before, after) = planner_tools_around_an_edit(
+            "grant_gated = { families = [\"shell\"], tools = [\"deploy\"], mcp_servers = [\"tickets\"] }",
+        );
+        assert!(!before.grant_gated.is_empty(), "{:?}", before.grant_gated);
+        assert_eq!(
+            after.grant_gated, before.grant_gated,
+            "the profile's grant gate"
+        );
+        assert_eq!(after, before, "the profile's tools table");
+    }
+
+    #[test]
+    fn an_mcp_server_table_is_in_the_pack_after_an_edit() {
+        let (before, after) = planner_tools_around_an_edit(
+            "\n[[profiles.planner.tools.mcp_servers]]\nname = \"tickets\"\ncommand = \"tickets-mcp\"\nargs = [\"--stdio\"]\nconnect_timeout_secs = 20\n",
+        );
+        assert_eq!(before.mcp_servers.len(), 1, "{:?}", before.mcp_servers);
+        assert_eq!(before.mcp_servers[0].name, "tickets");
+        assert_eq!(
+            after.mcp_servers, before.mcp_servers,
+            "the profile's MCP server table"
+        );
+        assert_eq!(after, before, "the profile's tools table");
+    }
+
+    #[test]
+    fn opted_bundles_are_in_the_pack_after_an_edit() {
+        let (before, after) = planner_tools_around_an_edit("bundles = [\"reports\"]");
+        assert_eq!(before.bundles, vec!["reports".to_string()]);
+        assert_eq!(after.bundles, before.bundles, "the profile's bundles");
+        assert_eq!(after, before, "the profile's tools table");
+    }
+
+    #[test]
+    fn a_web_search_key_is_in_the_pack_after_an_edit() {
+        for (line, stated) in [("web_search = true", true), ("web_search = false", false)] {
+            let (before, after) = planner_tools_around_an_edit(line);
+            assert_eq!(before.web_search, Some(stated), "{line}");
+            assert_eq!(
+                after.web_search, before.web_search,
+                "the profile's web search key, {line}"
+            );
+            assert_eq!(after, before, "the profile's tools table, {line}");
+        }
+    }
+
+    /// The lines of a profile's tools table in a rendered mob.toml.
+    fn tools_table_lines(rendered: &str, profile: &str) -> Vec<String> {
+        let header = format!("[profiles.{profile}.tools]");
+        rendered
+            .lines()
+            .skip_while(|line| *line != header)
+            .skip(1)
+            .take_while(|line| !line.trim().is_empty())
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn a_pack_without_such_keys_has_the_document_and_the_table_it_had() {
+        let mut document = imported(&pack(""));
+        for role in ["planner", "reviewer"] {
+            assert!(
+                member(&document, role).get("otherToolKeys").is_none(),
+                "{role} keeps its document shape"
+            );
+        }
+        document.mob_toml = None;
+        let rendered = render_editor_document_mob_toml(&document).expect("rendered mob.toml");
+        let switches = tool_config_bool_fields()
+            .into_iter()
+            .map(|field| format!("{field} = {}", field == "comms"))
+            .collect::<Vec<_>>();
+        for profile in ["planner", "reviewer"] {
+            assert_eq!(
+                tools_table_lines(&rendered, profile),
+                switches,
+                "the tools table of {profile} holds the switches and nothing else"
+            );
+        }
+    }
+
+    #[test]
+    fn the_document_carries_the_keys_only_where_a_profile_holds_them() {
+        let mob_toml = pack(&format!("{DENY}\nweb_search = false"));
+        let document = imported(&mob_toml);
+        assert_eq!(
+            member(&document, "planner")["otherToolKeys"],
+            json!({ "deny": ["mob_wire", "mob_unwire"], "web_search": false })
+        );
+        assert!(
+            member(&document, "reviewer").get("otherToolKeys").is_none(),
+            "a profile without such keys keeps its document shape"
+        );
+    }
+
+    /// A document whose stored mob.toml is its source: members and no flow
+    /// projection, so validation holds each member to its profile.
+    fn mob_toml_sourced() -> MobpackDocument {
+        MobpackDocument {
+            schema_version: MOBPACK_SCHEMA_VERSION.to_string(),
+            mob_id: "tool-keys-pack".to_string(),
+            name: "Tool Keys Pack".to_string(),
+            mob_settings: Value::Null,
+            members: json!([
+                {
+                    "id": "m_planner",
+                    "name": "planner",
+                    "role": "planner",
+                    "model": "gpt-5.5",
+                    "tools": ["comms", "mob"],
+                    "skills": [],
+                    "systemPrompt": "Planner",
+                    "profileBinding": "inline",
+                    "runtimeMode": "turn_driven",
+                    "otherToolKeys": { "deny": ["mob_wire", "mob_unwire"] }
+                },
+                {
+                    "id": "m_reviewer",
+                    "name": "reviewer",
+                    "role": "reviewer",
+                    "model": "gpt-5.5",
+                    "tools": ["comms"],
+                    "skills": [],
+                    "systemPrompt": "Reviewer",
+                    "profileBinding": "inline",
+                    "runtimeMode": "turn_driven"
+                }
+            ]),
+            instances: Value::Null,
+            edges: Value::Null,
+            frames: Value::Null,
+            schemas: Value::Null,
+            skill_realms: Value::Null,
+            flow: Value::Null,
+            launch_modes: Value::Null,
+            deploy: Value::Null,
+            mob_toml: Some(pack(DENY)),
+        }
+    }
+
+    fn other_tool_key_diagnostics(document: &MobpackDocument) -> Vec<(String, Option<String>)> {
+        validate_document(document)
+            .diagnostics
+            .into_iter()
+            .filter(|diagnostic| {
+                matches!(
+                    diagnostic.code.as_str(),
+                    "editor_profile_other_tool_keys_mismatch" | "invalid_other_tool_keys"
+                )
+            })
+            .map(|diagnostic| (diagnostic.code, diagnostic.path))
+            .collect()
+    }
+
+    #[test]
+    fn an_editor_member_that_lost_or_garbled_the_keys_is_refused() {
+        let at_the_planner = Some("members[0].otherToolKeys".to_string());
+        let mut document = mob_toml_sourced();
+        assert_eq!(
+            other_tool_key_diagnostics(&document),
+            Vec::new(),
+            "members that agree with the stored mob.toml pass"
+        );
+
+        // Lost: the next export would write the profile without its deny list.
+        if let Some(fields) = document.members[0].as_object_mut() {
+            fields.remove("otherToolKeys");
+        }
+        let validation = validate_document(&document);
+        assert!(!validation.ok, "{:?}", validation.diagnostics);
+        assert_eq!(
+            other_tool_key_diagnostics(&document),
+            vec![(
+                "editor_profile_other_tool_keys_mismatch".to_string(),
+                at_the_planner.clone()
+            )]
+        );
+
+        // Changed: another deny list than the profile's.
+        document.members[0]["otherToolKeys"] = json!({ "deny": ["mob_wire"] });
+        assert_eq!(
+            other_tool_key_diagnostics(&document),
+            vec![(
+                "editor_profile_other_tool_keys_mismatch".to_string(),
+                at_the_planner.clone()
+            )]
+        );
+
+        // No table of keys at all.
+        document.members[0]["otherToolKeys"] = json!("deny");
+        assert!(
+            other_tool_key_diagnostics(&document).contains(&(
+                "invalid_other_tool_keys".to_string(),
+                at_the_planner.clone()
+            )),
+            "{:?}",
+            validate_document(&document).diagnostics
+        );
+
+        // A key the editor shows as a tool id is written from the tool ids,
+        // so a second copy here would be written twice.
+        for shown in ["comms", "mcp", "rust_bundles"] {
+            let mut keys = serde_json::Map::new();
+            keys.insert("deny".to_string(), json!(["mob_wire", "mob_unwire"]));
+            keys.insert(shown.to_string(), json!(true));
+            document.members[0]["otherToolKeys"] = Value::Object(keys);
+            assert!(
+                other_tool_key_diagnostics(&document).contains(&(
+                    "invalid_other_tool_keys".to_string(),
+                    at_the_planner.clone()
+                )),
+                "{shown}: {:?}",
+                validate_document(&document).diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn update_member_does_not_take_the_keys() {
+        let mut document = imported(&pack(DENY));
+        document.mob_toml = None;
+        let refused = update_member(&document, "planner", json!({ "otherToolKeys": {} }))
+            .expect_err("the keys are carried as the pack wrote them, not patched");
+        assert!(refused.contains("otherToolKeys"), "{refused}");
+    }
+
+    #[test]
+    fn a_tool_added_or_removed_in_the_editor_leaves_the_keys() {
+        let mob_toml = pack(DENY);
+        let mut document = imported(&mob_toml);
+        document.mob_toml = None;
+        let planner_id = member(&document, "planner")["id"]
+            .as_str()
+            .expect("member id")
+            .to_string();
+        let removed = apply_mobpack_authoring_operation(&json!({
+            "document": document,
+            "operation": {
+                "type": "remove_member_tool",
+                "member_id": planner_id,
+                "tool_id": "mob",
+            }
+        }))
+        .expect("remove the mob switch");
+        let document: MobpackDocument =
+            serde_json::from_value(removed["document"].clone()).expect("document");
+        let rendered = render_editor_document_mob_toml(&document).expect("rendered mob.toml");
+        let after = tools_of(&rendered, "planner");
+        assert!(!after.mob, "the switch is off: {rendered}");
+        assert_eq!(
+            after.deny,
+            tools_of(&mob_toml, "planner").deny,
+            "the profile's deny list"
+        );
+    }
+
+    #[test]
+    fn agent_definitions_carry_the_keys_to_the_members_they_seed() {
+        let sources = json!([{
+            "id": "tool-keys-pack",
+            "name": "Tool keys pack",
+            "source": "test",
+            "document": {
+                "members": [
+                    {
+                        "role": "planner",
+                        "name": "planner",
+                        "profileBinding": "inline",
+                        "runtimeMode": "turn_driven",
+                        "model": "gpt-5.5",
+                        "tools": ["comms", "mob"],
+                        "otherToolKeys": { "deny": ["mob_wire", "mob_unwire"] }
+                    },
+                    {
+                        "role": "reviewer",
+                        "name": "reviewer",
+                        "profileBinding": "inline",
+                        "runtimeMode": "turn_driven",
+                        "model": "gpt-5.5",
+                        "tools": ["comms"]
+                    }
+                ]
+            }
+        }]);
+        let catalog = agent_definition_catalog(&sources, &[], &Value::Null, "test");
+        let definitions = catalog.as_array().expect("definitions");
+        let by_role = |role: &str| {
+            definitions
+                .iter()
+                .find(|definition| definition["role"] == role)
+                .expect("definition for role")
+        };
+        let keys = json!({ "deny": ["mob_wire", "mob_unwire"] });
+        assert_eq!(by_role("planner")["otherToolKeys"], keys);
+        assert!(by_role("reviewer").get("otherToolKeys").is_none());
+
+        let seeded = member_from_agent_definition(by_role("planner"), &json!([])).expect("member");
+        assert_eq!(seeded["otherToolKeys"], keys);
+        let ordinary =
+            member_from_agent_definition(by_role("reviewer"), &json!([])).expect("member");
+        assert!(ordinary.get("otherToolKeys").is_none());
+    }
+
+    #[test]
+    fn an_exported_archive_holds_the_keys_and_imports_with_them() {
+        let mob_toml = pack(DENY);
+        let mut document = imported(&mob_toml);
+        document.mob_toml = None;
+        let edited = update_member(
+            &document,
+            "planner",
+            json!({ "systemPrompt": "Planner, edited" }),
+        )
+        .expect("edit");
+        let export = export_mobpack(&json!({ "document": edited["document"] })).expect("export");
+        assert_eq!(
+            tools_of(&export.mob_toml, "planner"),
+            tools_of(&mob_toml, "planner"),
+            "the exported pack's tools table"
+        );
+
+        let again = import_mobpack(&json!({ "content_base64": export.content_base64 }))
+            .expect("import the exported archive");
+        assert!(
+            again["validation"]["ok"].as_bool().unwrap_or(false),
+            "{}",
+            again["validation"]
+        );
+        let document: MobpackDocument =
+            serde_json::from_value(again["document"].clone()).expect("document");
+        assert_eq!(
+            member(&document, "planner")["otherToolKeys"],
+            json!({ "deny": ["mob_wire", "mob_unwire"] })
+        );
+    }
+
+    /// A draft as an earlier release saved it: its members hold no carried
+    /// keys. `planner_keys` gives the planner some all the same.
+    fn earlier_draft(mut document: MobpackDocument, planner_keys: Option<Value>) -> Value {
+        for member in document.members.as_array_mut().expect("members") {
+            let fields = member.as_object_mut().expect("member");
+            fields.remove("otherToolKeys");
+            if fields["role"] == "planner"
+                && let Some(keys) = &planner_keys
+            {
+                fields.insert("otherToolKeys".to_string(), keys.clone());
+            }
+        }
+        serde_json::to_value(&document).expect("draft")
+    }
+
+    #[test]
+    fn an_earlier_draft_takes_the_keys_from_the_stored_mob_toml_it_exports() {
+        // The stored mob.toml is this draft's source: it has no flow
+        // projection, so the export writes that text.
+        let draft = earlier_draft(mob_toml_sourced(), None);
+        let loaded = document_from_value(&draft).expect("the draft loads");
+        assert_eq!(
+            member(&loaded, "planner")["otherToolKeys"],
+            json!({ "deny": ["mob_wire", "mob_unwire"] }),
+            "the member takes its profile's keys from the stored mob.toml"
+        );
+        assert!(
+            member(&loaded, "reviewer").get("otherToolKeys").is_none(),
+            "a profile without such keys gives its member none"
+        );
+        let validation = validate_document(&loaded);
+        assert!(validation.ok, "{:?}", validation.diagnostics);
+        let export = export_mobpack(&json!({ "document": draft })).expect("export");
+        assert_eq!(
+            tools_of(&export.mob_toml, "planner").deny,
+            vec!["mob_wire".to_string(), "mob_unwire".to_string()],
+            "the exported pack's deny list"
+        );
+    }
+
+    #[test]
+    fn an_earlier_draft_whose_member_holds_other_keys_is_left_as_it_is_and_refused() {
+        // The stored mob.toml is the source and holds two deny entries; the
+        // member holds one. Loading derives nothing over what a member holds.
+        let draft = earlier_draft(mob_toml_sourced(), Some(json!({ "deny": ["mob_wire"] })));
+        let loaded = document_from_value(&draft).expect("the draft loads");
+        assert_eq!(
+            member(&loaded, "planner")["otherToolKeys"],
+            json!({ "deny": ["mob_wire"] }),
+            "the member's keys are left as they are"
+        );
+        let validation = validate_document(&loaded);
+        assert!(!validation.ok, "{:?}", validation.diagnostics);
+        assert_eq!(
+            other_tool_key_diagnostics(&loaded),
+            vec![(
+                "editor_profile_other_tool_keys_mismatch".to_string(),
+                Some("members[0].otherToolKeys".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn a_draft_that_renders_from_its_members_takes_nothing_from_its_stored_mob_toml() {
+        // With a flow projection the members are the source, and the stored
+        // text can be older than they are: nothing is read back from it.
+        let draft = earlier_draft(imported(&pack(DENY)), None);
+        assert!(
+            draft["mob_toml"]
+                .as_str()
+                .is_some_and(|text| text.contains("mob_unwire")),
+            "the stored text still holds the deny list"
+        );
+        let loaded = document_from_value(&draft).expect("the draft loads");
+        assert!(member(&loaded, "planner").get("otherToolKeys").is_none());
+    }
+
+    #[test]
+    fn the_runtime_projections_hold_none_of_the_keys() {
+        let definition = MobDefinition::from_toml(&pack(&format!(
+            "{DENY}\nweb_search = false\n\n[[profiles.planner.tools.mcp_servers]]\nname = \"tickets\"\ncommand = \"tickets-mcp\"\n"
+        )))
+        .expect("mob.toml parses");
+        let flow_rows = runtime_flow_registry_rows_from_definition(&definition);
+        let profile_sources = runtime_agent_definition_sources_from_definition(&definition);
+        assert_eq!(flow_rows.len(), 1, "one row for the one flow");
+        assert_eq!(profile_sources.len(), 1, "one source for the profiles");
+        for row in flow_rows.iter().chain(&profile_sources) {
+            let members = row["document"]["members"].as_array().expect("members");
+            assert_eq!(members.len(), 2, "{row}");
+            for member in members {
+                assert!(
+                    member.get("otherToolKeys").is_none(),
+                    "a runtime projection keeps the member shape it had: {member}"
+                );
+            }
+            let text = row.to_string();
+            for held in ["tickets-mcp", "mob_unwire"] {
+                assert!(!text.contains(held), "{held} is not in the row: {text}");
+            }
+        }
+        let definitions = agent_definition_catalog(
+            &Value::Array(profile_sources),
+            &[],
+            &Value::Null,
+            "authoring",
+        );
+        for definition in definitions.as_array().expect("definitions") {
+            assert!(definition.get("otherToolKeys").is_none(), "{definition}");
+        }
     }
 }

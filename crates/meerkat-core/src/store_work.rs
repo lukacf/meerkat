@@ -15,8 +15,9 @@
 //! that hand store work to the blocking pool ask for the calling task's
 //! owner once per piece of work ([`begin_store_work`]):
 //! [`crate::session_hosting::spawn_blocking_holding_claim`], through which
-//! the SQLite runtime store and the SQLite session store run their blocking
-//! operations, and the runner of the mob crate's SQLite stores.
+//! the SQLite runtime store, the SQLite session store and the SQLite
+//! WorkGraph store run their blocking operations, and the runner of the mob
+//! crate's SQLite stores.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -95,8 +96,9 @@ tokio::task_local! {
 /// While `work` runs, every piece of blocking work that a runner named in
 /// this module's doc starts for the store work `work` itself awaits is
 /// counted by `owner`: the blocking operations of the SQLite runtime store
-/// and of the SQLite session store, the operations of the mob crate's
-/// SQLite stores, and file work run through that crate's runner. The count
+/// and of the SQLite session store, the calls the SQLite WorkGraph store
+/// hands to a blocking thread, the operations of the mob crate's SQLite
+/// stores, and file work run through that crate's runner. The count
 /// goes up when the work is handed to the blocking pool and down when it
 /// has returned, whether or not `work` is still there to take its answer.
 /// A caller that drops or aborts `work` can therefore wait for

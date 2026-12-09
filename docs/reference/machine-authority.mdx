@@ -1030,12 +1030,24 @@ that matches a retained terminal receipt, which the Existing arm declared
 before it answers. Twelve real overlaps go, leaving 183. All twelve were
 blocked by an empty domain in the CI profile, so the Meerkat empty-domain
 count falls from 99 to 87 and its ceiling with it.
-The measured action-firing ratchet now allows 12 unresolved pairs with neither
-action firing for MeerkatMachine and 2 for MobMachine, and zero for every
-other machine: 14 of 183 in total. This differs from the 146 pairs blocked by
-empty domains in the ordinary CI profiles. The nightly lane does not claim
-that all 183 pairs have been
-exercised, or that one representative owner covers every claim.
+Finite-switch approval priority guards remove six more structural pairs,
+leaving 177. A completed Meerkat CI exclusivity run measures 87 unresolved
+pairs: 6 have eligible payload domains and 81 are blocked by empty domains.
+After the CI profile's checked witnesses, 81 pairs have both actions firing
+and 6 have neither. These are aggregate action counts, not proof that each
+source phase fired.
+
+The CI ceilings now allow 81 empty-domain pairs and 6 pairs with neither
+action firing for MeerkatMachine. MobMachine retains its ceilings of 59 and 2;
+every other machine has zero allowance. The CI ceilings therefore allow 140
+empty-domain pairs and 8 pairs with neither action firing, out of 177.
+Deep retains zero empty-domain allowance and the previous action ceilings of
+12 for MeerkatMachine, 2 for MobMachine, and zero elsewhere. Its canonical
+exploration remains incomplete. Larger Deep payload domains do not establish
+coverage of the checked witnesses that run only in CI, so the CI measurement
+does not tighten Deep's action ceiling. The nightly lane does not claim that
+all 177 pairs have been exercised, or that one representative owner covers
+every claim.
 
 The declared-rows proof extracts only scalar conditions independent of the
 existential's bound row. Removing binder-dependent atoms weakens the positive

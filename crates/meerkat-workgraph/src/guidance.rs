@@ -5,7 +5,9 @@
 //! (`skills/work-orders/SKILL.md`), compiled into this crate. It is the
 //! product's own guidance, matched to a session by the session's own build:
 //! the agent factory gives it to a build whose composed tools include the
-//! order tools ([`work_order_tools_composed`]), as the product guidance
+//! order tools ([`work_order_tools_composed`]) and that shows the model at
+//! least one of them (its tool policy and its session's inherited tool
+//! ceiling leave one), as the product guidance
 //! [`work_order_product_guidance`]. No host, operator or caller passes it.
 //!
 //! The version is typed here, not read from the text. Every version that
@@ -103,7 +105,12 @@ const GUIDANCE_TOOLS: [&str; 8] = [
 /// Whether this build composes the native WorkGraph tools that the automatic
 /// guidance tells the agent to use. Hosts can mount individual tools. A
 /// missing, ambiguous or differently sourced name does not match the skill.
-/// This does not decide which operations a particular turn may perform.
+/// This does not decide which operations a particular turn may perform, and
+/// it reads what is mounted, not what the model is shown: the agent factory
+/// also asks whether the build's tool policy and its session's inherited
+/// tool ceiling show the model any of the order tools
+/// ([`crate::work_order_tool_names`]), and gives the text to no build that
+/// hides them all.
 pub fn work_order_tools_composed(tools: &[Arc<ToolDef>]) -> bool {
     GUIDANCE_TOOLS.iter().all(|&name| {
         let mut matching = tools.iter().filter(|tool| tool.name == name);

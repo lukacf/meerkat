@@ -455,7 +455,22 @@ pub enum MemberWakeRefusal {
     /// be checked without waiting, a provider credential whose source or
     /// store cannot answer now or whose lookup is in flight), or the mob's
     /// identity store could not serve the row of a store-owned member for
-    /// its build, or holds a row of it this build cannot read.
+    /// its build, or holds a row of it this build cannot read, or the
+    /// member's stored session was written again under every resume verdict
+    /// its restore took (a write that commits once is read by the restore's
+    /// next verdict, within the same wake). The member is dormant again and
+    /// its next wake starts from the session as it then stands.
+    ///
+    /// The refusal names none of these causes, and the member is not
+    /// recorded broken. Where the restore of the member's session ends for
+    /// a retry (a session or a store that cannot serve it now, a session
+    /// written again under every verdict), at a wake, a start or the lift
+    /// of a stopped mob, the cause is written to the host's log: a warning
+    /// with the member, the cause and the error's text, each time. A cause
+    /// that never clears is retried without end: by the mob's own retry of
+    /// a member that owes boot work
+    /// ([`crate::MobBuilder::with_member_wake_retry_backoff`]), and by every
+    /// delivery to the member.
     ResumeGateUnavailable,
     /// The mob's wake bound (`MobBuilder::with_member_wake_timeout`) ended
     /// before the member was ready. The member is dormant again.

@@ -421,6 +421,14 @@ mod whole_blob_read_error_tests {
 /// counted attempts, never wall clock (issue #1104).
 const OBSERVATION_LOAD_ATTEMPTS: usize = 8;
 
+/// How many passes one resume preparation makes, the first included, while
+/// the session's durable authority moves under the body a pass reads:
+/// counted passes, never wall clock. A store-only write of the session
+/// commits once and is read by the next pass; a session written during
+/// every one of these is answered as changed authority
+/// ([`PreparedCommittedBoundaryResume::AuthorityChangedDuringMaterialization`]).
+const RESUME_PREPARATION_PASSES: usize = 4;
+
 /// Bound on the wait for a session's turn-finalization boundary before a
 /// tail settle that does not hold it: a strict read running a settle an
 /// observation deferred (`settle_deferred_ended_tail_for_strict_read`), and a
@@ -2109,6 +2117,10 @@ pub enum PreparedCommittedBoundaryResume {
         observation: meerkat_runtime::store::RuntimeSessionResumeObservation,
         reason: String,
     },
+    /// The session's durable authority moved under the body of every pass
+    /// the preparation made (it observes and loads again a bounded number
+    /// of times): no body is served. Transient: nothing is kept, and a later
+    /// preparation reads the session as it then stands.
     AuthorityChangedDuringMaterialization {
         observation: meerkat_runtime::store::RuntimeSessionResumeObservation,
     },
@@ -24231,7 +24243,14 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     /// session-owner pipeline.
     ///
     /// The body is accepted only between equal backend-atomic resume
-    /// observations. A successful materialization returns a non-cloneable
+    /// observations. A body read between two different ones (a store-only
+    /// write of the session committed meanwhile) is never served: the
+    /// preparation observes and loads again, a bounded number of times, and
+    /// answers
+    /// [`PreparedCommittedBoundaryResume::AuthorityChangedDuringMaterialization`]
+    /// for a session written during every pass. That answer keeps nothing:
+    /// the next preparation starts clean. A successful materialization
+    /// returns a non-cloneable
     /// capability that the same service/store owner must later consume during
     /// actor creation; callers never reduce that proof to a boolean.
     ///
@@ -24301,6 +24320,46 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     }
 
     async fn prepare_committed_boundary_resume_hosted(
+        &self,
+        id: &SessionId,
+    ) -> Result<PreparedCommittedBoundaryResume, SessionError> {
+        // A store-only write of the session (the record of an operator
+        // instruction in a dormant session, for one) can commit while a pass
+        // reads: the observations around the pass's body then differ, and
+        // that body is never served. Such a write commits once, so the
+        // preparation observes and loads again, from its recovery on. A
+        // session written during every pass is answered as changed
+        // authority; nothing of the passes is kept, so the next preparation
+        // starts clean.
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            // A pass's future holds the state of the whole resume body.
+            // Built boxed in its own frame, it stays out of this poll frame.
+            let prepared = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                self.prepare_committed_boundary_resume_pass(id)
+            })
+            .await?;
+            match prepared {
+                PreparedCommittedBoundaryResume::AuthorityChangedDuringMaterialization {
+                    ..
+                } if passes < RESUME_PREPARATION_PASSES => {
+                    tracing::debug!(
+                        session_id = %id,
+                        passes,
+                        "the session's durable authority moved while its resume body was read; \
+                         the preparation observes and loads again"
+                    );
+                }
+                prepared => return Ok(prepared),
+            }
+        }
+    }
+
+    /// One pass of [`Self::prepare_committed_boundary_resume_hosted`]:
+    /// durable-tail recovery, then a body bracketed by equal observations,
+    /// or the answer that the authority changed between them.
+    async fn prepare_committed_boundary_resume_pass(
         &self,
         id: &SessionId,
     ) -> Result<PreparedCommittedBoundaryResume, SessionError> {
@@ -60847,13 +60906,37 @@ mod tests {
     /// first N `load_session_boundary_authority` reads, so the follow-up
     /// `materialize_head` raises `TranscriptRevisionConflict` exactly as a
     /// reader racing a head-canonical writer sees it; every later read reaches
-    /// the real store. Everything else delegates.
+    /// the real store. It can also commit a test's write before chosen
+    /// resume observations, as a writer does that lands between two reads of
+    /// a resume. Everything else delegates.
     struct StaleAuthorityRuntimeStore {
         inner: meerkat_runtime::SqliteRuntimeStore,
         stale: std::sync::Mutex<Option<meerkat_runtime::store::RuntimeSessionAuthority>>,
         stale_reads_remaining: AtomicUsize,
         stale_reads_served: AtomicUsize,
+        resume_observation_writes: std::sync::Mutex<Option<ResumeObservationWrites>>,
     }
+
+    /// A write a test commits before one of the store's resume observations:
+    /// run to completion before that observation is served.
+    type ResumeObservationWrite = Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+    >;
+
+    /// The writes [`StaleAuthorityRuntimeStore`] commits before resume
+    /// observations.
+    struct ResumeObservationWrites {
+        /// Resume observations served since the writes were armed; the
+        /// write's own reads are not counted.
+        observations: usize,
+        /// Whether a write commits before the observation of this number
+        /// (the first one served after arming is 1).
+        selects: fn(usize) -> bool,
+        write: ResumeObservationWrite,
+        /// A write is being committed.
+        writing: bool,
+    }
+
     impl StaleAuthorityRuntimeStore {
         fn new(inner: meerkat_runtime::SqliteRuntimeStore) -> Self {
             Self {
@@ -60861,7 +60944,35 @@ mod tests {
                 stale: std::sync::Mutex::new(None),
                 stale_reads_remaining: AtomicUsize::new(0),
                 stale_reads_served: AtomicUsize::new(0),
+                resume_observation_writes: std::sync::Mutex::new(None),
             }
+        }
+        /// Before each later resume observation whose number `selects` (the
+        /// first one served from now on is 1), run `write` to completion.
+        fn write_before_resume_observations(
+            &self,
+            selects: fn(usize) -> bool,
+            write: ResumeObservationWrite,
+        ) {
+            *self
+                .resume_observation_writes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(ResumeObservationWrites {
+                    observations: 0,
+                    selects,
+                    write,
+                    writing: false,
+                });
+        }
+        /// Serve resume observations without writing again: how many were
+        /// served while the writes were armed.
+        fn stop_writing_before_resume_observations(&self) -> usize {
+            self.resume_observation_writes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .map_or(0, |writes| writes.observations)
         }
         fn serve_stale_authority(
             &self,
@@ -60904,6 +61015,44 @@ mod tests {
                 return Ok(Some(stale));
             }
             self.inner.load_session_boundary_authority(runtime_id).await
+        }
+        async fn load_session_resume_observation(
+            &self,
+            runtime_id: &LogicalRuntimeId,
+        ) -> Result<
+            meerkat_runtime::store::RuntimeSessionResumeObservation,
+            meerkat_runtime::store::RuntimeStoreError,
+        > {
+            let write = {
+                let mut armed = self
+                    .resume_observation_writes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match armed.as_mut() {
+                    Some(writes) if !writes.writing => {
+                        writes.observations += 1;
+                        if (writes.selects)(writes.observations) {
+                            writes.writing = true;
+                            Some(Arc::clone(&writes.write))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(write) = write {
+                write().await;
+                if let Some(writes) = self
+                    .resume_observation_writes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                {
+                    writes.writing = false;
+                }
+            }
+            self.inner.load_session_resume_observation(runtime_id).await
         }
         fn session_authority_ops(&self) -> &dyn meerkat_runtime::store::RuntimeSessionAuthorityOps {
             self.inner.session_authority_ops()
@@ -63137,6 +63286,170 @@ mod tests {
             assert_eq!(target.target_generation(), 1);
             assert!(read.effective.is_empty(), "recording applies nothing");
             assert!(!service.has_live_session(&id).await.unwrap());
+        }
+
+        /// A dormant session over a co-located HeadCanonical SQLite store
+        /// pair, behind the store double that can commit a write before
+        /// chosen resume observations.
+        async fn dormant_head_canonical_session() -> (
+            Arc<StaleAuthorityRuntimeStore>,
+            Arc<PersistentSessionService<DummyBuilder>>,
+            SessionId,
+            tempfile::TempDir,
+        ) {
+            let (runtime_store, service, id, _superseded, storage_dir) =
+                stale_authority_observation_fixture().await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("discard the live actor before a cold resume");
+            (runtime_store, Arc::new(service), id, storage_dir)
+        }
+
+        /// The write the rows below commit before resume observations: the
+        /// mob's record of the session's next snapshot generation, store-only.
+        /// `generation` holds the last generation recorded.
+        fn next_record_write(
+            service: &Arc<PersistentSessionService<DummyBuilder>>,
+            id: &SessionId,
+            generation: &Arc<AtomicUsize>,
+        ) -> ResumeObservationWrite {
+            let service = Arc::clone(service);
+            let id = id.clone();
+            let generation = Arc::clone(generation);
+            Arc::new(move || {
+                let service = Arc::clone(&service);
+                let id = id.clone();
+                let next = generation.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move {
+                    let receipt = service
+                        .record_mob_instruction_target(&id, record(next as u64))
+                        .await
+                        .expect("a dormant session records the target store-only");
+                    assert_eq!(receipt.disposition, InstructionRecordDisposition::Recorded);
+                })
+            })
+        }
+
+        /// The generation the body a resume preparation answered holds.
+        fn prepared_target_generation(session: &Session) -> Option<u64> {
+            session
+                .instruction_target_state()
+                .expect("the target reads typed")
+                .map(|state| state.target_generation())
+        }
+
+        /// Operator-instruction records that commit while a resume
+        /// preparation reads the session, one after its first observation
+        /// and one while it loads the body, move the session's durable
+        /// authority under it both times. The preparation observes and loads
+        /// again: it answers a body that holds the last record, under the
+        /// observation the store answers afterwards.
+        #[tokio::test]
+        async fn a_resume_preparation_reads_again_over_records_committed_during_it() {
+            let (runtime_store, service, id, _storage_dir) = dormant_head_canonical_session().await;
+            let generation = Arc::new(AtomicUsize::new(0));
+            runtime_store.write_before_resume_observations(
+                |observation| observation == 2 || observation == 4,
+                next_record_write(&service, &id, &generation),
+            );
+
+            let prepared = service
+                .prepare_committed_boundary_resume(&id)
+                .await
+                .expect("the preparation answers");
+            let observations = runtime_store.stop_writing_before_resume_observations();
+
+            assert_eq!(
+                generation.load(Ordering::SeqCst),
+                2,
+                "both records committed during the preparation"
+            );
+            let (session, observation) = match prepared {
+                PreparedCommittedBoundaryResume::Materializable {
+                    session,
+                    observation,
+                    ..
+                } => (session, observation),
+                other => panic!(
+                    "a session written twice during its resume preparation is materializable \
+                     once it rests (after {observations} observations): {other:?}"
+                ),
+            };
+            assert_eq!(
+                prepared_target_generation(&session),
+                Some(2),
+                "the body holds the last record"
+            );
+            let current = runtime_store
+                .load_session_resume_observation(&LogicalRuntimeId::for_session(&id))
+                .await
+                .expect("observe the resume authority");
+            assert_eq!(
+                observation, current,
+                "the body is answered under the authority the store holds now"
+            );
+        }
+
+        /// A session that is written before every observation of its resume
+        /// preparation never lets it bracket a body. The preparation observes
+        /// and loads again a bounded number of times, then answers that the
+        /// authority changed; with the session at rest, the next preparation
+        /// starts clean and answers the body with the last record.
+        #[tokio::test]
+        async fn a_resume_preparation_over_a_session_that_never_rests_gives_up_and_the_next_starts_clean()
+         {
+            let (runtime_store, service, id, _storage_dir) = dormant_head_canonical_session().await;
+            let generation = Arc::new(AtomicUsize::new(0));
+            runtime_store.write_before_resume_observations(
+                |observation| observation > 1,
+                next_record_write(&service, &id, &generation),
+            );
+
+            let prepared = service
+                .prepare_committed_boundary_resume(&id)
+                .await
+                .expect("the preparation answers");
+            let observations = runtime_store.stop_writing_before_resume_observations();
+            assert!(
+                matches!(
+                    prepared,
+                    PreparedCommittedBoundaryResume::AuthorityChangedDuringMaterialization { .. }
+                ),
+                "a session that never rests is answered as changed authority: {prepared:?}"
+            );
+            // One pass of the preparation makes four observations.
+            assert_eq!(
+                observations,
+                RESUME_PREPARATION_PASSES * 4,
+                "the preparation observed and loaded again its bounded number of times"
+            );
+
+            let written = generation.load(Ordering::SeqCst) as u64;
+            let PreparedCommittedBoundaryResume::Materializable {
+                session,
+                observation,
+                ..
+            } = service
+                .prepare_committed_boundary_resume(&id)
+                .await
+                .expect("the next preparation answers")
+            else {
+                panic!("the next preparation, with the session at rest, is materializable");
+            };
+            assert_eq!(
+                prepared_target_generation(&session),
+                Some(written),
+                "the body holds the last record"
+            );
+            let current = runtime_store
+                .load_session_resume_observation(&LogicalRuntimeId::for_session(&id))
+                .await
+                .expect("observe the resume authority");
+            assert_eq!(
+                observation, current,
+                "the body is answered under the authority the store holds now"
+            );
         }
 
         /// Whether `error` is the refusal of a session commit by the failing

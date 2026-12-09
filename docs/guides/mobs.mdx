@@ -527,6 +527,9 @@ sends every permitted tool with every request.
   longer in the definition (or names a realm profile that is gone, or that
   no store is there to read) keeps what the profile it was built from says.
   A profile without the sub-table is stored as it was, without the key.
+- **Forked tool selections.** Children made by `fork_off`, `fork_member`, or a
+  local council do not inherit the source's loaded deferred tools; a child must
+  call `tool_catalog_load` before using them.
 - **Turning it on for a stored mob.** The sub-table is part of the mob
   definition, so adding or changing it is a definition change like any
   other. A Meta gateway refuses a launch whose declared definition differs

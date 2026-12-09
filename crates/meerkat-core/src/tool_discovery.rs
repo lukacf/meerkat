@@ -26,9 +26,11 @@ pub enum ToolDiscoveryMode {
     /// request and no catalog control tool is mounted, whatever a tool
     /// source declares.
     Inline,
-    /// The build's tools that may wait do wait, under the catalog's own
-    /// rule: what a build that states no mode does. The mode is carried to
-    /// the build, and no tool source reads it.
+    /// Let eligible tools wait under the catalog's own rules.
+    /// Supported local mob sources and an otherwise-empty factory base use
+    /// this explicit mode to report exact catalogs. Leaving the mode unset
+    /// preserves each source's previous behavior; already-exact sources can
+    /// defer without it.
     Deferred,
 }
 

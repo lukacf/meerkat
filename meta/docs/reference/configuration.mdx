@@ -1782,13 +1782,19 @@ At the deadline the item holder can also be owed a wake. On main after
 gateway can resolve it to one eligible member in the mob that owns the realm.
 It uses the delivery lane for the launch mob or a mob it serves beside it.
 It has up to seven days after the deadline to resolve a bare name. In 0.9.21
-that wake stayed owed. A candidate gateway runs no schedule host, so it
+that wake stayed owed. For those mobs a bare name and the id of a member
+owner key are both resolved among the members of the mob that can hold work
+themselves: a member private to a person holds none, and is not woken as a
+holder. A candidate gateway runs no schedule host, so it
 neither delivers nor expires these wakes. The member the claim names is woken, not
 the member that made the call. A holder the gateway cannot wake takes no
 turn.
-Where it is named as a member (a name no member of that mob has, a member of
-another mob) its wake ends as undeliverable seven days after the deadline;
-the wake of a principal or a label stays owed.
+Where it is named as a member and the gateway wakes no member for it (a name
+or a key's id no member of that mob that can hold work has, a member whose
+life ended, a member of another mob) its wake ends as undeliverable seven
+days after the deadline; an agent with no seated member is a member still,
+and its wake stays owed until it can be delivered; the wake of a principal
+or a label stays owed.
 The wake is a prompt that says which item's wait ended and how, with the
 wake's facts as its last line (the label `Work wait wake: ` and one JSON
 object), delivered to the session the member is in when the wake arrives; a

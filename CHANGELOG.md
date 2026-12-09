@@ -1094,6 +1094,30 @@ them.
   where a store call can be dropped while it waits without having begun
   its write (the Memory store waiting for its own lock), the write of a cut
   call is now made and told, where it was not made before.
+- An item write on the SQLite WorkGraph store reads what its item is joined
+  to, and no longer every item and edge of its namespace. A create, an
+  update, a claim, a release, added evidence, an observation of readiness, a
+  close and an order step that rewrites or makes an item each read and
+  decoded the whole realm and namespace inside their write transaction,
+  with the file's write lock held. One write cost more with every finished
+  item the namespace kept, every other writer of the file waited for it,
+  and one stored record that the build could not decode (an item or an edge
+  written by a later release) failed every write in its namespace. A write
+  now reads the edges that end at its item and the items they start from,
+  its blockers and its children, and a close also each parent of the item
+  with that parent's own children and blockers. An item or an edge the
+  write is not joined to is not read: it adds nothing to the write's cost,
+  and a record of it that cannot be decoded fails a read of it and a write
+  joined to it, and nothing else. The facts a write records (`item_ready`,
+  `lease_expired`, `namespace_terminal`) are the same. `namespace_terminal`
+  needs the rest of the namespace and is asked only by a write that makes
+  its own item terminal: the store reads the items from the most recently
+  updated back until it finds one that is not terminal, so a close beside
+  open work reads a few, and a close that ends the work of its namespace
+  reads every item of it, as before. Two writes still read their whole
+  namespace: a new link, and an order step that makes an item under a
+  parent, which are judged by what can be reached from the link's ends. The
+  Memory store is unchanged, and nothing stored changes.
 - A wait's deadline now wakes the holder of the item when the holder's claim
   names it by its name alone. A member that claims an item as itself writes
   an agent owner key that holds its name and no mob

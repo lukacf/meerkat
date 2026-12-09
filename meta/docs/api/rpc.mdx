@@ -6060,7 +6060,8 @@ session, but the member this process built may offer other tools (after an
 upgrade, for one). The two are told apart by the record's date: a record is
 never dated before the start of the process that wrote it. A clock set back
 between the two processes can make an earlier record pass for a later one;
-it cannot make a record of this process look earlier.
+it cannot make a record of this process look earlier. For a mob that a
+process starts later in its life, the start that counts is that mob's.
 
 The read of a member's live tools is given 10 seconds, for a member that is
 not in a run and for a member in a run for which no such record is written

@@ -1537,7 +1537,8 @@ work orders, with their own tools: the panel has no form to offer work.
   an order that was accepted is about the item its acceptance created. The
   Console takes that title from the work items its WorkGraph view holds.
   It holds none in a page that never showed WorkGraph, none of another
-  team, and not every finished one. For an item it does not hold the panel
+  team, and by default no finished one: WorkGraph reads finished items only
+  while they are shown there. For an item it does not hold the panel
   asks the gateway for that one item (`meta/workgraph/get`), once in the
   session of the page, for the orders it lists, right after it read them:
   one read by id for each such item, four at a time. Until the answer is
@@ -1547,12 +1548,14 @@ work orders, with their own tools: the panel has no form to offer work.
   filter the list by how an order stands, each with its count. **Mine**,
   offered where every order of the team is listed, shows your own orders
   only.
-- **The detail view** adds how the order stands in words, the holder's
+- **The detail view** adds how the order stands in words (what was offered,
+  and what became of it), the holder's
   result where the order was closed as completed (their own report, not a
   check of it), the work that was asked for (the description its offer gave
-  of new work, or the description of the item the order is about, which the
-  panel reads from the gateway when the detail opens), the terms of the
-  offer, and the order's history: who did what, and when.
+  of new work, or the description of the item the order is about, which
+  comes with the panel's read of that item; where the Console already
+  holds the item's title, the panel reads the item when the detail opens),
+  the terms of the offer, and the order's history: who did what, and when.
 - **What you can do** is in the detail view: accept or decline an offer made
   to you, take back an offer you made, close what you accepted (naming
   evidence recorded on the item), and end an order you offered whose holder

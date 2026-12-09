@@ -282,11 +282,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the order's history, and holds what you may do to the order, which is
   unchanged: accept or decline an offer, take back an offer, close what you
   accepted, end an order whose holder is gone. The list filters by how an
-  order stands. People and agents are named, an agent that left the roster
+  order stands. The detail says how an order stands in step with it: an
+  order that was taken or ended says what was offered and what became of
+  it, and no longer what accepting it would do. People and agents are
+  named, an agent that left the roster
   by its own name, and ids are technical details. An order about a work
   item is named by the item's title also where the Console does not hold
   the item (a page that never showed WorkGraph, an item of another team, a
-  finished item the WorkGraph view does not hold): the panel reads that one
+  finished item, which WorkGraph reads only while finished items are shown
+  there): the panel reads that one
   item from the gateway by its id, once in the session of the page, right
   after it read the orders it lists, and an order's detail shows the item's
   description as the work. See

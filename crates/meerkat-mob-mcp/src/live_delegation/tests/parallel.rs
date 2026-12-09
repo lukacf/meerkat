@@ -752,6 +752,28 @@ impl Fixture {
         .await;
     }
 
+    /// Wait until the schedule pass that follows `operation`'s blocked
+    /// hand-back has run and found nothing to start: the request is back in
+    /// the queue as blocked, and the pass marked it as told that it waits.
+    /// The machine holds the request Blocked before that pass runs, so a row
+    /// that changes what the request waits on reads this first.
+    async fn wait_for_settled_hand_back(&self, operation: &OperationId) {
+        wait_until(WAIT, || async {
+            self.coordinator
+                .schedules
+                .lock()
+                .await
+                .values()
+                .any(|schedule| {
+                    schedule
+                        .pending
+                        .get(operation)
+                        .is_some_and(|pending| pending.blocked && pending.queued_narrated)
+                })
+        })
+        .await;
+    }
+
     async fn narrations(&self) -> Vec<(LiveDelegationNarrationKind, String)> {
         self.control.narrations.lock().await.clone()
     }
@@ -3901,6 +3923,10 @@ async fn a_worker_that_completed_its_item_without_an_answer_releases_a_host_sent
         .expect("release behind the blocker");
     fx.client.release(second_call_index);
     fx.wait_for_schedule_state(&second, State::Blocked).await;
+    // The hand-back is settled before the first worker closes its item: a
+    // schedule pass that ran after that close and before the first worker's
+    // terminal would restart the waiting request without the result.
+    fx.wait_for_settled_hand_back(&second).await;
 
     // The first worker makes a tool call that succeeds, closes its own item
     // as completed, and ends its turn without any text.

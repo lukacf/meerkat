@@ -791,7 +791,10 @@ them.
   mob recorded it only while it was running. In a stopped or completed mob
   the host carried the revoke out, the mob then refused to record it, and
   because the outcome was no longer certain the mob's actor stopped until a
-  restart. 0.9.21 behaves so; earlier releases were not checked.
+  restart. 0.9.21 behaves so, by runs on its published binaries. By source
+  the machine has taken a host's revoke only in a running mob since 0.9.0
+  (read at 0.9.0, 0.9.10, 0.9.19 and 0.9.21); no release before 0.9.21 was
+  run.
   - `revoke_host` on a stopped mob answered that the revoke's outcome is
     uncertain, and the mob's actor was gone. Every later start took the
     unfinished revoke up again, the host answered it, and the mob's actor

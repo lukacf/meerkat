@@ -42,9 +42,13 @@
 //! its scope outside the record: the mob adapter's identity write fence,
 //! which is synchronous and takes the identity scope by a try-lock of its
 //! cell. The guards that are dropped where they stand are taken by an
-//! adapter while it opens, before it serves a call on those scopes: the
-//! runtime adapter's open, the mob adapter's claim of its families, and the
-//! load of a mob storage under its opening gate.
+//! adapter while it opens, before it serves a call on those scopes. In this
+//! crate and the mob crate those are the runtime adapter's open, the mob
+//! adapter's claim of its families, and the load of a mob storage under its
+//! opening gate. An adapter of another crate that takes its family's scopes
+//! while it is created as the realm's extension
+//! ([`super::realm::SpiRealm::extension`]), before any caller has it, is in
+//! the same case.
 //!
 //! The record also keeps, per scope, the store call that holds it and since
 //! when, for a call that gave its name
@@ -59,9 +63,11 @@
 //! the record or no call is queued for it any more, and a call that waits
 //! meanwhile says that instead of naming a holder. With neither a holder
 //! nor that mark, the scope's holder is not on record: a call that gave no
-//! name, or one that locked the cell directly; or the scope is passing on
+//! name, or one that locked the cell directly; or the scope is passing on,
 //! from a release that found no call queued for it and went to the release
-//! thread for another lock of the same call.
+//! thread for another lock of the same call, or from a release whose one
+//! queued call gave its wait up while the release was on its way. A call
+//! that comes in that moment is handed the scope by that release.
 //!
 //! The fence's try-lock is the one take the mark does not see. A scope that
 //! is let go with a call counted for it which has not yet joined the lock's
@@ -82,9 +88,10 @@
 //! What a line about a wait prints. A wait that has lasted two seconds is
 //! reported with a warning, and again every five seconds while it lasts; a
 //! wait that was reported writes one more warning when it ends
-//! ([`meerkat_core::slow_await::warn_if_slow`], which also writes a debug
-//! line when any watched wait starts and ends). A line carries three
-//! fields:
+//! ([`meerkat_core::slow_await::warn_if_slow`]). At debug level a wait also
+//! writes a line when it starts, and one when it ends if it was never
+//! reported. The line at the start carries `step` and `scope`; every other
+//! line carries three fields:
 //!
 //! - `step`: fixed words for the kind of wait: for a scope, for a share of
 //!   the gate, for the gate whole, for the end of a controller custody of

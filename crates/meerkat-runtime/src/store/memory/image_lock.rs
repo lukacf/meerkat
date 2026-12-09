@@ -22,7 +22,8 @@
 //!
 //! A call's wait for the end of a custody is a watched await: when it lasts
 //! it is reported, with how long the custody has held the image. The line
-//! that ends a reported wait names the image alone.
+//! that ends a reported wait names the image alone. A browser build writes
+//! none of these lines: the watched await keeps no timer there.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError, TryLockError};

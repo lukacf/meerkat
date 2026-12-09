@@ -37108,10 +37108,12 @@ mod steward_promotion_gate_tests {
     /// A candidate launch has no gating state of its own to write: the
     /// stored state is the state of the launch that speaks for the mob. A
     /// candidate starts over an open gate, and a host's own observer is
-    /// registered with it. Asked to store its gating state, the candidate
-    /// answers that it keeps none: the runtime has no writer to hand to an
-    /// observer, so no write is made before an observer is told and none is
-    /// tried again.
+    /// registered with it. The candidate says so in one line of its census,
+    /// a warning as every line of the census is, read here through the
+    /// capture that takes no line below WARN. Asked to store its gating
+    /// state, the candidate answers that it keeps none: the runtime has no
+    /// writer to hand to an observer, so no write is made before an
+    /// observer is told and none is tried again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_candidate_launch_has_no_gating_state_to_write_for_an_observer() {
         use crate::gating_persistence::GatingStateStored;
@@ -37129,10 +37131,28 @@ mod steward_promotion_gate_tests {
 
         let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
         assert!(!candidate.runtime.speaks_for_composition());
-        candidate
-            .runtime
-            .register_gating_resolution_observer(Arc::new(Unheard))
-            .await;
+        let ((), log) = crate::test_diagnostics::capture_warnings(
+            candidate
+                .runtime
+                .register_gating_resolution_observer(Arc::new(Unheard)),
+        )
+        .await;
+        let census: Vec<&str> = log
+            .lines()
+            .filter(|line| {
+                line.contains("candidate launch census")
+                    && line.contains("an observer of the ends of gating requests is registered")
+            })
+            .collect();
+        assert_eq!(
+            census.len(),
+            1,
+            "one line of the candidate's census says that the observer is registered: {log}"
+        );
+        assert!(
+            census.iter().all(|line| line.contains("WARN")),
+            "the line is a warning: {log}"
+        );
         assert_eq!(
             candidate.runtime.store_gating_state().await,
             GatingStateStored::NotKept,

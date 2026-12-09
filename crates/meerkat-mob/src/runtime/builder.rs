@@ -14451,8 +14451,9 @@ pub(super) enum RetryableRestoreCause {
     /// answers a caller for a member that owes no boot work, a session the
     /// service refused for its limit on sessions with live work,
     /// [`session_limit_refused`]):
-    /// the member stays Dormant with its boot obligation owed, and its retry
-    /// joins the work still in flight.
+    /// the member stays Dormant. A member that owes boot work keeps that
+    /// obligation, and its retry joins the work still in flight; a member
+    /// refused for the limit owes none, and its next caller wakes it.
     RestoreUnavailable,
     /// The durable authority of the member's session moved while the member
     /// was resumed: a store-only write of the session (an operator

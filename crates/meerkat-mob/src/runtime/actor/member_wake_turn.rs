@@ -82,6 +82,15 @@ struct WakeRun {
 /// member a start built keeps its place until its first run. A member that
 /// owes boot work is the same case one step later, whoever wakes it: every
 /// retryable end arms that retry for it.
+///
+/// An operator's wake is opened for whoever asked for the member by name: a
+/// host (`MobHandle::ensure_member_live`), the revival of a member found not
+/// live (a host's probe, a reload's re-attachment), a peer message that is
+/// to leave from the member's own comms runtime, and, once, the mob itself:
+/// the recovery, right after a start, of a member the start left out. A
+/// member left out because its registration needed a reload owes no boot
+/// work, so at the limit that recovery leaves it Dormant for its next
+/// delivery, where it was recorded Broken; nothing opens that wake again.
 pub(in crate::runtime) fn wake_retries_at_the_session_limit(
     cause: mob_dsl::MemberWakeCause,
     boot_work_owed: bool,
@@ -93,6 +102,21 @@ pub(in crate::runtime) fn wake_retries_at_the_session_limit(
         mob_dsl::MemberWakeCause::Boot | mob_dsl::MemberWakeCause::PlacedPeerWired => false,
     };
     answers_a_caller && !boot_work_owed
+}
+
+/// Whether a wake whose plan failed with `error` ends retryable, with its
+/// member Dormant and not Broken: the error clears on its own
+/// ([`restore_error_is_retryable`]), or it is the session service's refusal
+/// for its limit ([`session_limit_refused`]) and the limit ends this wake
+/// retryable (`session_limit_is_retryable`, the wake's own decision,
+/// [`wake_retries_at_the_session_limit`]). Any other failure of the plan
+/// breaks the member.
+pub(in crate::runtime) fn wake_plan_error_is_retryable(
+    session_limit_is_retryable: bool,
+    error: &MobError,
+) -> bool {
+    restore_error_is_retryable(error)
+        || (session_limit_is_retryable && session_limit_refused(error))
 }
 
 /// What rolls back the provision a wake made, captured from its receipt
@@ -813,8 +837,7 @@ impl MobActor {
                 // member owes no boot work: the limit clears when such work
                 // ends, and the caller asks again.
                 Err(error)
-                    if restore_error_is_retryable(&error)
-                        || (run.session_limit_is_retryable && session_limit_refused(&error)) =>
+                    if wake_plan_error_is_retryable(run.session_limit_is_retryable, &error) =>
                 {
                     meerkat_runtime::stack_relief::box_in_own_frame(|| {
                         self.end_member_wake_retryable(&run, error)
@@ -1934,12 +1957,16 @@ impl MobActor {
         self.fail_member_wake_with(run, diagnostic).await;
     }
 
-    /// End `run`'s attempt retryable for a restore error that clears on its
-    /// own ([`restore_error_is_retryable`]): nothing was provisioned, the
-    /// member is Dormant again with its boot obligation owed (its retry joins
-    /// the work still in flight), and its callers get the typed retryable
-    /// refusal. An explicit resume that waits on the member takes that as
-    /// the member's own outcome.
+    /// End `run`'s attempt retryable for a plan error that ends it so
+    /// ([`wake_plan_error_is_retryable`]): a restore error that clears on
+    /// its own ([`restore_error_is_retryable`]), or the session limit's
+    /// refusal at a wake the limit ends retryable. Nothing was provisioned,
+    /// the member is Dormant again, and its callers get the typed retryable
+    /// refusal. A member that owes boot work keeps that obligation, and its
+    /// retry joins the work still in flight; a member refused for the limit
+    /// owes none, so nothing wakes it but its next caller. An explicit
+    /// resume that waits on the member takes that as the member's own
+    /// outcome.
     ///
     /// The member is not recorded broken for such an error, so the line
     /// written here is where its host reads it: a warning each time, with

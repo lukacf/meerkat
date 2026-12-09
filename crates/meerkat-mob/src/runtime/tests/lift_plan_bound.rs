@@ -1136,3 +1136,41 @@ fn the_session_limit_ends_retryable_only_a_wake_that_answers_a_caller() {
         "(the wake's cause, boot work owed, retryable at the session limit)"
     );
 }
+
+/// The end of a wake whose plan failed reads that same decision. A plan
+/// that failed with the limit's refusal ends retryable only for a wake the
+/// limit ends retryable; a failure that clears on its own ends retryable for
+/// every wake; any other failure breaks the member, whatever the decision.
+#[test]
+fn a_wake_plan_that_met_the_session_limit_ends_retryable_only_by_the_wakes_decision() {
+    use crate::runtime::actor::member_wake_turn::wake_plan_error_is_retryable;
+
+    let limit = MobError::SessionError(session_limit_refusal());
+    let busy = MobError::SessionError(SessionError::Busy {
+        id: SessionId::new(),
+    });
+    let fault = MobError::Internal("a fault of the plan".to_string());
+    let answers = [
+        (
+            "the limit, at a wake the limit ends retryable",
+            wake_plan_error_is_retryable(true, &limit),
+        ),
+        (
+            "the limit, at any other wake",
+            wake_plan_error_is_retryable(false, &limit),
+        ),
+        (
+            "a busy session, at any other wake",
+            wake_plan_error_is_retryable(false, &busy),
+        ),
+        (
+            "a fault, at a wake the limit ends retryable",
+            wake_plan_error_is_retryable(true, &fault),
+        ),
+    ];
+    assert_eq!(
+        answers.map(|(_, retryable)| retryable),
+        [true, false, true, false],
+        "{answers:?}"
+    );
+}

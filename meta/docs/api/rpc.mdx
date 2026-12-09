@@ -7650,6 +7650,7 @@ its members, their sessions and its other hosts are as they were.
 | Code | `data` | When | What the mob then holds |
 |------|--------|------|-------------------------|
 | `-32026` | `{host}` | The request made no connection to the host's address (nothing listens there, for one). Nothing was sent | After a `bind`: the host is listed `requested` until a `revoke` clears it or the gateway is started again. After a `revoke`: the host stays `bound` and the revoke stays owed (below) |
+| `-32026` | `{timeout_ms}` | The mob could not send the request within its wait. Nothing was sent | As in the row above |
 | `-32602` | none | The host rejected the bind: the token is not the host's or an earlier bind used it (`InvalidBootstrapToken`), or another supervisor holds the host's binding for this mob id (`AlreadyBound`). The message names the host's reason | The host is listed `requested`; a `revoke` clears it |
 | `-32028` | `{}` | The host rejected the bind as naming a binding it has since ended (`StaleFence`): the mob's `requested` entry was made while another supervisor held the host, and that one has revoked | The entry stays; `revoke` it, then `bind` again |
 | `-32602` | none | A `bind` of a host whose revoke is still owed, a `revoke` of a host whose bind is unfinished (below), a descriptor whose identity is no key, a `host_id` the mob does not track | Unchanged |
@@ -7662,8 +7663,14 @@ descriptor that names the right address.
 A `revoke` refused `-32026` is owed: the host is down, and the mob ends a
 binding only with the host's answer. Until it has gone through, a `bind` of
 that host is refused. Send the same `revoke` again once the host's address
-takes connections again. A gateway that is started again while the host is
-down still lists the host `bound`, and the revoke is still owed.
+takes connections again. A gateway that is started again sends the owed
+revoke itself, and tries again while nothing takes a connection at the
+host's address: started while the host is down, it still lists the host
+`bound` and the revoke is still owed, and once the host serves, the binding
+ends with no revoke from the caller. A host that takes the owed revoke and
+does not answer leaves its outcome not known, and a start at which it still
+does not answer fails
+([below](#when-the-outcome-is-not-known)).
 
 ### When the outcome is not known
 

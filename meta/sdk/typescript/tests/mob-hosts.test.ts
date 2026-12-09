@@ -416,8 +416,9 @@ describe("MobHandle member host wrappers", () => {
       [-32025, { required: "admin_host", presented: ["list"] }],
       // A host whose address took no connection: nothing was sent to it.
       [-32026, { host: HOST_ID }],
-      // A request the mob could not send within its wait.
-      [-32026, { host: HOST_ID, timeout_ms: 60000 }],
+      // A request the mob could not send within its wait: nothing was sent,
+      // and this shape names no host.
+      [-32026, { timeout_ms: 60000 }],
       // A host that has since ended the binding the mob's entry names.
       [-32028, {}],
       // A host that refused the proof made from the token: no data.

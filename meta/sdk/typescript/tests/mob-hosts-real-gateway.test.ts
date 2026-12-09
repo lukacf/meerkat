@@ -34,8 +34,10 @@
  * What these rows do not show. A candidate launch's refusal: the SDK builder
  * starts no candidate launch, so that refusal is a row of the gateway's own
  * suite (`-32047`, `candidate_launch`) and of `mob-hosts.test.ts` (the SDK's
- * reading of it). A member placed on the bound host running a turn: the
- * member host would need a model.
+ * reading of it). A member placed on the bound host: no row places one, so a
+ * count of placed members above 0 and a revoke's released members are read
+ * in `mob-hosts.test.ts` only, and a placed member running a turn is not run
+ * at all (the member host would need a model).
  */
 
 import { describe, it } from "node:test";
@@ -1128,6 +1130,67 @@ describe("a mob's member hosts on a real gateway", () => {
               assert.equal(listed.length, 1);
               assert.equal(listed[0].hostId, hostId);
               assert.equal(listed[0].bound, true);
+            });
+          },
+          address,
+        );
+      });
+    },
+  );
+
+  it(
+    "a gateway started again sends an owed revoke once the host is back",
+    { skip: skipMemberHost },
+    async () => {
+      // A revoke refused because the host was down is owed. A gateway started
+      // again on that state still lists the host bound while it is down, and
+      // the mob runs. A gateway started when the host serves again sends the
+      // owed revoke itself: the binding ends with no revoke from the caller,
+      // and the host can be bound again.
+      await inScratch(async (dir) => {
+        const address = await closedLoopbackAddress();
+        await withMemberHost(
+          join(dir, "member-host"),
+          async (host) => {
+            const descriptor = await host.descriptor();
+            let hostId = "";
+            await withGateway(dir, async (runtime) => {
+              const mob = runtime.mobHandle();
+              const bound = await mob.bindHost(descriptor);
+              hostId = bound.hostId;
+              await host.stop();
+              const down = await refused(mob.revokeHost(hostId));
+              assert.equal(down.code, -32026, String(down));
+            });
+
+            await withGateway(dir, async (runtime) => {
+              const mob = runtime.mobHandle();
+              const listed = await mob.hosts();
+              assert.equal(listed.length, 1);
+              assert.equal(listed[0].hostId, hostId);
+              assert.equal(listed[0].bound, true);
+              assert.deepEqual(
+                (await mob.listMembers()).map((member) => member.agentIdentity).sort(),
+                [...AGENTS].sort(),
+              );
+            });
+
+            // The host is started while no gateway runs: a gateway that owes
+            // a revoke tries it again by itself, and such a try is not to
+            // reach the host's address before the host answers there.
+            await host.startAgain();
+            await withGateway(dir, async (runtime) => {
+              const mob = runtime.mobHandle();
+              const deadline = Date.now() + 150_000;
+              while ((await mob.hosts()).length > 0) {
+                assert.ok(Date.now() < deadline, "the owed revoke did not go through");
+                await new Promise((resolve) => setTimeout(resolve, 1000));
+              }
+
+              const again = await mob.bindHost(await host.descriptor());
+              assert.equal(again.hostId, hostId);
+              await mob.revokeHost(again.hostId);
+              assert.deepEqual(await mob.hosts(), []);
             });
           },
           address,

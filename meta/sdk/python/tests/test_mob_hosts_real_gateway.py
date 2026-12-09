@@ -30,8 +30,10 @@ No row makes a model call.
 What these rows do not show. A candidate launch's refusal: the SDK builder
 starts no candidate launch, so that refusal is a row of the gateway's own
 suite (``-32047``, ``candidate_launch``) and of ``test_mob_hosts.py`` (the
-SDK's reading of it). A member placed on the bound host running a turn: the
-member host would need a model.
+SDK's reading of it). A member placed on the bound host: no row places one,
+so a count of placed members above 0 and a revoke's released members are
+read in ``test_mob_hosts.py`` only, and a placed member running a turn is
+not run at all (the member host would need a model).
 
 Run:
     scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway
@@ -881,6 +883,47 @@ async def test_a_revoke_that_is_owed_is_still_owed_when_the_gateway_starts_again
             assert not isinstance(refused, MobHostOutcomeUncertainError)
             (listed,) = await mob.hosts()
             assert listed.host_id == bound.host_id and listed.bound
+
+
+@needs_a_member_host
+async def test_a_gateway_started_again_sends_an_owed_revoke_once_the_host_is_back(scratch):
+    """A revoke refused because the host was down is owed. A gateway started
+    again on that state still lists the host bound while it is down, and the
+    mob runs. A gateway started when the host serves again sends the owed
+    revoke itself: the binding ends with no revoke from the caller, and the
+    host can be bound again."""
+    address = _closed_loopback_address()
+    with member_host(scratch / "member-host", address=address) as host:
+        descriptor = await host.descriptor()
+        async with gateway(scratch) as runtime:
+            mob = runtime.mob_handle()
+            bound = await mob.bind_host(descriptor)
+            host.stop()
+            with pytest.raises(RpcError) as raised:
+                await mob.revoke_host(bound.host_id)
+            assert raised.value.code == -32026, raised.value
+
+        async with gateway(scratch) as runtime:
+            mob = runtime.mob_handle()
+            (listed,) = await mob.hosts()
+            assert listed.host_id == bound.host_id and listed.bound
+            assert sorted(member.agent_identity for member in await mob.list_members()) == sorted(_AGENTS)
+
+        # The host is started while no gateway runs: a gateway that owes a
+        # revoke tries it again by itself, and such a try is not to reach the
+        # host's address before the host answers there.
+        await host.start_again()
+        async with gateway(scratch) as runtime:
+            mob = runtime.mob_handle()
+            deadline = time.monotonic() + 150
+            while await mob.hosts():
+                assert time.monotonic() < deadline, "the owed revoke did not go through"
+                await asyncio.sleep(1)
+
+            again = await mob.bind_host(await host.descriptor())
+            assert again.host_id == bound.host_id
+            await mob.revoke_host(again.host_id)
+            assert await mob.hosts() == []
 
 
 @needs_a_member_host

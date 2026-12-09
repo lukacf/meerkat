@@ -25727,6 +25727,345 @@ mod tests {
         );
     }
 
+    /// A call queued behind a call that times out is not entered. Both calls
+    /// have the same deadline and there is one dispatch slot: the first call's
+    /// timeout frees the slot at the moment the queued call's own deadline
+    /// comes due. The first call spends a few milliseconds before it yields
+    /// (here: resolving its plan), which is the time by which a per-call clock
+    /// would put the queued call's deadline behind the first one's.
+    #[tokio::test]
+    async fn a_call_queued_behind_a_call_that_times_out_is_not_entered() {
+        struct SlowToResolve {
+            tools: Arc<[Arc<ToolDef>]>,
+            resolved: std::sync::atomic::AtomicUsize,
+            body_entries: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for SlowToResolve {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            fn resolve_execution_plan(
+                &self,
+                _call: ToolCallView<'_>,
+                _dispatch_context: &crate::ToolDispatchContext,
+                resolution_context: &crate::ToolExecutionResolutionContext,
+            ) -> Result<crate::ResolvedToolExecutionPlan, crate::ToolExecutionResolutionError>
+            {
+                // The first call of the batch takes a moment before it yields.
+                if self
+                    .resolved
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                crate::ToolExecutionContract::default()
+                    .resolve_default(resolution_context.deadlines().clone())
+                    .map_err(Into::into)
+            }
+
+            async fn dispatch(
+                &self,
+                _call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.body_entries
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending().await
+            }
+        }
+
+        let mut entered_queued = 0;
+        for _ in 0..20 {
+            let body_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dispatcher = Arc::new(SlowToResolve {
+                tools: Arc::from([Arc::new(ToolDef::new(
+                    "never_answers",
+                    "never answers",
+                    serde_json::json!({"type": "object"}),
+                ))]),
+                resolved: std::sync::atomic::AtomicUsize::new(0),
+                body_entries: Arc::clone(&body_entries),
+            });
+            let calls = (0..2)
+                .map(|index| {
+                    (
+                        index,
+                        ToolCallOwned {
+                            id: format!("call-{index}"),
+                            name: "never_answers".to_string(),
+                            args: serde_json::value::RawValue::from_string("{}".to_string())
+                                .unwrap(),
+                        },
+                    )
+                })
+                .collect();
+            let results = dispatch_tool_calls_boxed(
+                dispatcher,
+                crate::ToolDispatchContext::default(),
+                std::time::Duration::from_millis(40),
+                std::collections::HashMap::new(),
+                1,
+                calls,
+            )
+            .await;
+            for (_, _, result, _) in &results {
+                assert!(
+                    matches!(result, Err(ToolError::Timeout { timeout_ms: 40, .. })),
+                    "both calls time out at their 40 ms: {result:?}"
+                );
+            }
+            if body_entries.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+                entered_queued += 1;
+            }
+        }
+        assert_eq!(
+            entered_queued, 0,
+            "in {entered_queued} of 20 batches the queued call entered its tool body a moment before its own deadline"
+        );
+    }
+
+    /// Every call of a batch counts its deadline from one start, the
+    /// dispatch of the batch: the dispatch context of each call names the
+    /// same instant, also for a call behind one that takes a moment before
+    /// it yields (here: resolving its plan). A tool that owns its wait reads
+    /// that instant, so the calls of one batch end their waits together.
+    #[tokio::test]
+    async fn the_calls_of_a_batch_count_their_deadline_from_one_start() {
+        struct StartRecorder {
+            tools: Arc<[Arc<ToolDef>]>,
+            resolved: std::sync::atomic::AtomicUsize,
+            starts: Mutex<Vec<Option<crate::time_compat::Instant>>>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for StartRecorder {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            fn resolve_execution_plan(
+                &self,
+                _call: ToolCallView<'_>,
+                _dispatch_context: &crate::ToolDispatchContext,
+                resolution_context: &crate::ToolExecutionResolutionContext,
+            ) -> Result<crate::ResolvedToolExecutionPlan, crate::ToolExecutionResolutionError>
+            {
+                // The first call of the batch takes a moment before it yields.
+                if self
+                    .resolved
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                crate::ToolExecutionContract::default()
+                    .resolve_default(resolution_context.deadlines().clone())
+                    .map_err(Into::into)
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                Ok(ToolResult::new(call.id.to_string(), "done".to_string(), false).into())
+            }
+
+            async fn dispatch_with_context(
+                &self,
+                call: ToolCallView<'_>,
+                context: &ToolDispatchContext,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.starts.lock().unwrap().push(context.dispatch_started());
+                self.dispatch(call).await
+            }
+        }
+
+        let dispatcher = Arc::new(StartRecorder {
+            tools: Arc::from([Arc::new(ToolDef::new(
+                "answers",
+                "answers at once",
+                serde_json::json!({"type": "object"}),
+            ))]),
+            resolved: std::sync::atomic::AtomicUsize::new(0),
+            starts: Mutex::new(Vec::new()),
+        });
+        let calls = (0..2)
+            .map(|index| {
+                (
+                    index,
+                    ToolCallOwned {
+                        id: format!("call-{index}"),
+                        name: "answers".to_string(),
+                        args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let results = dispatch_tool_calls_boxed(
+            Arc::clone(&dispatcher),
+            crate::ToolDispatchContext::default(),
+            std::time::Duration::from_secs(10),
+            std::collections::HashMap::new(),
+            2,
+            calls,
+        )
+        .await;
+        for (_, _, result, _) in &results {
+            assert!(result.is_ok(), "both calls are answered: {result:?}");
+        }
+
+        let starts = dispatcher.starts.lock().unwrap().clone();
+        assert_eq!(starts.len(), 2, "both calls reached the tool: {starts:?}");
+        let first = starts[0].expect("the loop says when the first call's dispatch started");
+        let second = starts[1].expect("the loop says when the second call's dispatch started");
+        assert_eq!(
+            second.saturating_duration_since(first),
+            std::time::Duration::ZERO,
+            "the second call of the batch counts its deadline from a later start than the first"
+        );
+    }
+
+    /// A call that gets its dispatch slot with less than the floor left of
+    /// its deadline is not started. There is one slot; the first call holds
+    /// it for 1.9 seconds and is answered; the queued call has a deadline of
+    /// two seconds, so it gets the slot with at most a tenth of a second
+    /// left, under the fifth of a second that is its floor (a tenth of its
+    /// deadline). It is answered with its timeout at that moment and its
+    /// tool body is not entered.
+    #[tokio::test]
+    async fn a_call_that_gets_its_slot_with_less_than_the_floor_left_is_not_entered() {
+        let (results, body_entries) = dispatch_one_queued_call(
+            std::time::Duration::from_millis(1_900),
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            results[0].is_ok(),
+            "the call that held the slot is answered: {:?}",
+            results[0]
+        );
+        assert!(
+            matches!(
+                &results[1],
+                Err(ToolError::Timeout {
+                    name,
+                    timeout_ms: 2_000,
+                }) if name == "queued"
+            ),
+            "the queued call is answered with the timeout of its own two seconds: {:?}",
+            results[1]
+        );
+        assert_eq!(
+            body_entries, 1,
+            "the queued call entered its tool body with less than a tenth of its deadline left"
+        );
+    }
+
+    /// The other side of the floor: a call that gets its slot with more than
+    /// the floor left is started and runs with what is left. The first call
+    /// holds the one slot for 50 milliseconds; the queued call has a
+    /// deadline of ten seconds and a floor of one second.
+    #[tokio::test]
+    async fn a_call_that_gets_its_slot_with_the_floor_left_is_entered() {
+        let (results, body_entries) = dispatch_one_queued_call(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+        for result in &results {
+            assert!(result.is_ok(), "both calls are answered: {result:?}");
+        }
+        assert_eq!(body_entries, 2, "both calls entered their tool body");
+    }
+
+    /// Two calls through the loop's dispatch with one dispatch slot: the
+    /// first, `occupies_slot`, holds the slot for `held` and is answered;
+    /// the second, `queued`, has the deadline `queued_deadline` and answers
+    /// at once when it is entered. Answers the two results in call order and
+    /// how many calls entered their tool body.
+    async fn dispatch_one_queued_call(
+        held: std::time::Duration,
+        queued_deadline: std::time::Duration,
+    ) -> (
+        Vec<Result<crate::ops::ToolDispatchOutcome, ToolError>>,
+        usize,
+    ) {
+        struct HoldsTheSlot {
+            tools: Arc<[Arc<ToolDef>]>,
+            held: std::time::Duration,
+            body_entries: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for HoldsTheSlot {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.body_entries
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if call.name == "occupies_slot" {
+                    tokio::time::sleep(self.held).await;
+                }
+                Ok(ToolResult::new(call.id.to_string(), "done".to_string(), false).into())
+            }
+        }
+
+        let body_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatcher = Arc::new(HoldsTheSlot {
+            tools: Arc::from([
+                Arc::new(ToolDef::new(
+                    "occupies_slot",
+                    "holds the sole dispatch slot",
+                    serde_json::json!({"type": "object"}),
+                )),
+                Arc::new(ToolDef::new(
+                    "queued",
+                    "answers at once when it is entered",
+                    serde_json::json!({"type": "object"}),
+                )),
+            ]),
+            held,
+            body_entries: Arc::clone(&body_entries),
+        });
+        let calls = ["occupies_slot", "queued"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                (
+                    index,
+                    ToolCallOwned {
+                        id: format!("call-{index}"),
+                        name: name.to_string(),
+                        args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let results = dispatch_tool_calls_boxed(
+            dispatcher,
+            crate::ToolDispatchContext::default(),
+            std::time::Duration::from_mins(1),
+            std::collections::HashMap::from([("queued".to_string(), queued_deadline)]),
+            1,
+            calls,
+        )
+        .await;
+        let entered = body_entries.load(std::sync::atomic::Ordering::SeqCst);
+        let results = results
+            .into_iter()
+            .map(|(_, _, result, _)| result)
+            .collect();
+        (results, entered)
+    }
+
     #[tokio::test]
     async fn resolved_plan_cannot_erase_caller_owned_deadline() {
         struct DeadlineErasingDispatcher {

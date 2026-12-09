@@ -336,10 +336,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Which records are named: a row that is still JSON and still states its
     schema version as a number, 2 or later, and that this build cannot read
     or that fails its checks (a later version, a value this build does not
-    know, a digest that does not match, the wrong mob or key). A row that is
-    no longer JSON, or that has lost its schema version, is not recognised
-    as an agent's record: it is not named, and the start says nothing of
-    it.
+    know, a digest that does not match, the wrong mob or key), and a row
+    stored in the wrong storage class, whatever it holds. A row stored as it
+    should be that is no longer JSON, or that has lost its schema version,
+    is not recognised as an agent's record: it is not named, and the start
+    says nothing of it.
   - A start that reads every record reports exactly what it reported
     before: the fields are absent, and `/healthz` answers as it did.
   - A readiness check that requires `ok` in the `/healthz` JSON summary

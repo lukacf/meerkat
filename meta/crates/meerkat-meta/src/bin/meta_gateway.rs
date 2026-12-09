@@ -5253,6 +5253,7 @@ command = "files-server"
     /// id when that can be read, with the namespace named and nothing of the
     /// line.
     #[test]
+    #[allow(clippy::panic)]
     fn init_refuses_a_line_with_a_reserved_key_before_it_is_parsed() {
         let object = r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#;
         for (line, id) in [

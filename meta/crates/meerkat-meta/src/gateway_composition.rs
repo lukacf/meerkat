@@ -5217,6 +5217,7 @@ default_binding = "local"
 
     /// POST `text` as a JSON body to the echo route, in one piece or in
     /// pieces of 64 KiB, and answer the status and the answer's bytes.
+    #[allow(clippy::expect_used)]
     async fn post_echo(router: &axum::Router, text: &str, in_pieces: bool) -> (u16, Vec<u8>) {
         use tower::ServiceExt as _;
 
@@ -5338,6 +5339,7 @@ default_binding = "local"
     /// when the body is a JSON-RPC request. A long body whose nesting
     /// passes the bound behind the walk's own limit is ended there.
     #[tokio::test]
+    #[allow(clippy::expect_used)]
     async fn the_http_door_holds_a_json_body_to_the_bound_of_nesting() {
         /// The deepest nesting of arrays and objects that is taken.
         const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
@@ -5578,8 +5580,12 @@ default_binding = "local"
     /// own reading of the declaration and the extractor are asked of one
     /// list, the extractor in this row itself, and answer alike. A body
     /// that the extractor would take and the door did not walk would reach
-    /// its handler unchecked.
+    /// its handler unchecked. A declaration the extractor's own parser
+    /// refuses as malformed is held apart: no handler takes its body, and
+    /// the door, which reads a declaration up to its first semicolon, walks
+    /// it. The door may walk more than the extractor takes, never less.
     #[tokio::test]
+    #[allow(clippy::expect_used)]
     async fn the_http_door_reads_a_content_type_as_the_json_extractor_does() {
         use tower::ServiceExt as _;
 
@@ -5605,7 +5611,6 @@ default_binding = "local"
         for content_type in [
             "application/json",
             "application/json; charset=utf-8",
-            "application/json ;charset=utf-8",
             "APPLICATION/JSON",
             "Application/Json",
             "application/vnd.api+json",
@@ -5646,6 +5651,23 @@ default_binding = "local"
         assert!(
             !crate::reserved_json_keys::carries_json(&axum::http::HeaderMap::new()),
             "no content type"
+        );
+
+        // A space in front of the semicolon: the extractor's parser refuses
+        // the declaration, and the door walks the body.
+        let malformed = "application/json ;charset=utf-8";
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            malformed.parse().expect("a header value"),
+        );
+        assert!(
+            !taken_by_the_json_extractor(malformed).await,
+            "{malformed}: the extractor refuses the declaration"
+        );
+        assert!(
+            crate::reserved_json_keys::carries_json(&headers),
+            "{malformed}: the door walks the body"
         );
     }
 

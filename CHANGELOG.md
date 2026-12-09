@@ -1010,6 +1010,16 @@ them.
   them during replay.
   Once such an event is written, do not roll back to that reader or share the
   store with mixed pre-fix and fixed readers.
+- The CI rows that build or check `meerkat-meta`'s library test target give
+  that one compilation rustc's dependency graph. Without the graph the
+  compiler numbers every task of a compilation afresh, and a unit row's build
+  of one part of the target passed its 32-bit limit at the end of the build
+  (`assertion failed: value <= 0xFFFF_FF00`), as Clippy over the whole target
+  had before. `scripts/ci-clippy-sccache-wrapper` now adds `-C incremental`
+  to a plain build or check of that target too, and the unit, main-unit,
+  integration, archived main-unit and closure-check jobs of `ci.yml` take it
+  as their `RUSTC_WRAPPER`; every other crate of those jobs reaches sccache
+  unchanged. CI only.
 - A CI Clippy job that is left without sccache keeps its compiler wrapper.
   When the sccache release cannot be downloaded, or its server does not
   start, the setup action lets the job compile without sccache by writing an

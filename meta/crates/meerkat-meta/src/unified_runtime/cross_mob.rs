@@ -3956,33 +3956,69 @@ impl MissingTrust {
     }
 }
 
+/// Why a read of the recorded cross-gateway links is not whole. Whether a
+/// link it did not read is unreadable is then not known, which is not the
+/// same as none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinksNotRead {
+    /// The store refused the list of the link documents, with `error`: no
+    /// document was read.
+    List { error: String },
+    /// The store refused `documents` documents of the list; `first_error`
+    /// is its error for the first of them in key order. Every other
+    /// document was read and judged.
+    Documents {
+        documents: usize,
+        first_error: String,
+    },
+}
+
+impl std::fmt::Display for LinksNotRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // The store's own text and nothing more: what a refused list
+            // has read as since the report was added.
+            Self::List { error } => f.write_str(error),
+            Self::Documents {
+                documents,
+                first_error,
+            } => write!(
+                f,
+                "recorded cross-gateway link documents that could not be read: {documents}; \
+                 the first read's error: {first_error}"
+            ),
+        }
+    }
+}
+
 /// What a gateway's start found of the trust it is missing: the entries it
-/// could establish, and why the recorded cross-gateway links could not be
-/// listed when their read failed (whether one of them is unreadable is then
-/// not known, which is not the same as none).
+/// could establish, and why its read of the recorded cross-gateway links
+/// is not whole when the list of them, or a document of it, could not be
+/// read (whether one of them is unreadable is then not known, which is not
+/// the same as none).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct StartMissingTrust {
     pub(crate) entries: Vec<MissingTrust>,
-    pub(crate) links_error: Option<String>,
+    pub(crate) links_not_read: Option<LinksNotRead>,
 }
 
 impl StartMissingTrust {
     /// Whether the start has nothing to report: a healthy start's report
     /// carries no member for it.
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.links_error.is_none()
+        self.entries.is_empty() && self.links_not_read.is_none()
     }
 
     /// Add the report's members to `result`, the init result or the
     /// `meta/status` answer: `missing_trust` only when there is an entry,
-    /// `missing_trust_error` only when the links could not be listed.
+    /// `missing_trust_error` only when the read of the links is not whole.
     pub(crate) fn write_into(&self, result: &mut serde_json::Value) {
         if !self.entries.is_empty() {
             result["missing_trust"] =
                 serde_json::Value::Array(self.entries.iter().map(MissingTrust::to_json).collect());
         }
-        if let Some(error) = &self.links_error {
-            result["missing_trust_error"] = serde_json::Value::String(error.clone());
+        if let Some(not_read) = &self.links_not_read {
+            result["missing_trust_error"] = serde_json::Value::String(not_read.to_string());
         }
     }
 
@@ -4005,28 +4041,65 @@ impl StartMissingTrust {
     }
 }
 
+/// What a read of the recorded cross-gateway links established
+/// ([`unreadable_cross_gateway_links`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnreadableCrossGatewayLinks {
+    /// The links this build cannot read, sorted by key.
+    pub(crate) links: Vec<MissingTrust>,
+    /// Why the read is not whole, when it is not.
+    pub(crate) not_read: Option<LinksNotRead>,
+}
+
 /// The recorded cross-gateway links of `store` that this build cannot read:
 /// a document that does not decode as a [`CrossGatewayLink`], one of another
 /// format version, or one that names another mob than its key, which is how
 /// [`supply_recorded_wake_contacts`] judges a document before it hands the
 /// mob its contact. Sorted by key.
 ///
-/// It only reads. `Err` when the list of documents could not be read:
-/// whether one is unreadable is then not known. A document whose own read
-/// fails is passed over, as the supply passes over it, and a store that
-/// keeps no realm documents holds none.
+/// It only reads. A read the store refuses is said, never passed over: a
+/// refused list leaves every link not known, and a refused document leaves
+/// that link not known beside whatever the other documents established (the
+/// supply warns and goes on; a report that went on in silence would write
+/// not known as none). A document that is gone by the time it is read
+/// records no link, and a store that keeps no realm documents holds none.
 pub(crate) async fn unreadable_cross_gateway_links(
     store: &Arc<dyn crate::runtime::PersistentMetadataStore>,
-) -> Result<Vec<MissingTrust>, crate::runtime::MetadataStoreError> {
+) -> UnreadableCrossGatewayLinks {
+    let mut read = UnreadableCrossGatewayLinks::default();
     if store.realm_document_retention().is_none() {
-        return Ok(Vec::new());
+        return read;
     }
-    let mut keys = store.realm_document_keys(CROSS_GATEWAY_LINK_PREFIX).await?;
+    let mut keys = match store.realm_document_keys(CROSS_GATEWAY_LINK_PREFIX).await {
+        Ok(keys) => keys,
+        Err(error) => {
+            read.not_read = Some(LinksNotRead::List {
+                error: error.to_string(),
+            });
+            return read;
+        }
+    };
     keys.sort();
-    let mut unreadable = Vec::new();
     for key in keys {
-        let Ok(Some(document)) = store.realm_document(&key).await else {
-            continue;
+        let document = match store.realm_document(&key).await {
+            Ok(Some(document)) => document,
+            Ok(None) => continue,
+            Err(error) => {
+                read.not_read = Some(match read.not_read.take() {
+                    Some(LinksNotRead::Documents {
+                        documents,
+                        first_error,
+                    }) => LinksNotRead::Documents {
+                        documents: documents + 1,
+                        first_error,
+                    },
+                    _ => LinksNotRead::Documents {
+                        documents: 1,
+                        first_error: error.to_string(),
+                    },
+                });
+                continue;
+            }
         };
         let link = cross_gateway_link_name_of(&key);
         let readable = serde_json::from_str::<CrossGatewayLink>(&document).is_ok_and(|stored| {
@@ -4036,10 +4109,11 @@ pub(crate) async fn unreadable_cross_gateway_links(
                     .is_none_or(|name| name.mob_id == stored.mob_id)
         });
         if !readable {
-            unreadable.push(MissingTrust::CrossGatewayLinkUnreadable { key, link });
+            read.links
+                .push(MissingTrust::CrossGatewayLinkUnreadable { key, link });
         }
     }
-    Ok(unreadable)
+    read
 }
 
 /// Build a [`TrustedPeerDescriptor`] for an external (non-inproc) peer.
@@ -5004,9 +5078,11 @@ mod tests {
     }
 
     /// A start with nothing to report writes no member; one with entries
-    /// writes them in order; links that could not be listed are said to be
-    /// unknown beside whatever was established. The log line carries kinds
-    /// and counts and nothing of an entry's facts.
+    /// writes them in order; links that could not be read are said to be
+    /// unknown beside whatever was established, with the store's own text
+    /// for a refused list and the count of the refused documents with the
+    /// first one's error. The log line carries kinds and counts and nothing
+    /// of an entry's facts.
     #[test]
     fn a_starts_report_writes_its_members_only_when_it_has_something_to_say() {
         let mut result = serde_json::json!({ "kept": true });
@@ -5016,6 +5092,9 @@ mod tests {
         assert_eq!(result, serde_json::json!({ "kept": true }));
         assert_eq!(nothing.kinds_for_log(), "");
 
+        let list_refused = LinksNotRead::List {
+            error: "the list was refused".to_string(),
+        };
         let report = StartMissingTrust {
             entries: vec![
                 MissingTrust::RuntimeHostPairingsUnreadable {
@@ -5031,7 +5110,7 @@ mod tests {
                     detail: "why".to_string(),
                 },
             ],
-            links_error: Some("the list was refused".to_string()),
+            links_not_read: Some(list_refused.clone()),
         };
         assert!(!report.is_empty());
         report.write_into(&mut result);
@@ -5057,7 +5136,7 @@ mod tests {
 
         let unknown_only = StartMissingTrust {
             entries: Vec::new(),
-            links_error: Some("the list was refused".to_string()),
+            links_not_read: Some(list_refused),
         };
         assert!(!unknown_only.is_empty());
         let mut result = serde_json::json!({});
@@ -5066,6 +5145,25 @@ mod tests {
             result,
             serde_json::json!({ "missing_trust_error": "the list was refused" }),
             "links that could not be listed are never written as none"
+        );
+
+        let documents_refused = StartMissingTrust {
+            entries: Vec::new(),
+            links_not_read: Some(LinksNotRead::Documents {
+                documents: 2,
+                first_error: "the read was refused".to_string(),
+            }),
+        };
+        assert!(!documents_refused.is_empty());
+        let mut result = serde_json::json!({});
+        documents_refused.write_into(&mut result);
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "missing_trust_error": "recorded cross-gateway link documents that could not be \
+                                        read: 2; the first read's error: the read was refused"
+            }),
+            "link documents that could not be read are never written as none"
         );
     }
 
@@ -5079,9 +5177,9 @@ mod tests {
         let store: Arc<dyn crate::runtime::PersistentMetadataStore> =
             Arc::new(crate::runtime::InMemoryMetadataStore::new());
         assert_eq!(
-            unreadable_cross_gateway_links(&store).await.expect("scan"),
-            Vec::new(),
-            "a store that holds no link holds none unreadable"
+            unreadable_cross_gateway_links(&store).await,
+            UnreadableCrossGatewayLinks::default(),
+            "a store that holds no link holds none unreadable, and its read is whole"
         );
 
         keep_cross_gateway_link(&store, &a_link("ops", "lead", "readable"))
@@ -5117,11 +5215,12 @@ mod tests {
             .await
             .expect("keys");
 
-        let unreadable = unreadable_cross_gateway_links(&store).await.expect("scan");
+        let read = unreadable_cross_gateway_links(&store).await;
+        assert_eq!(read.not_read, None, "every read was answered");
         let mut expected = vec![later_version_key, other_mob_key, undecodable];
         expected.sort();
         assert_eq!(
-            unreadable
+            read.links
                 .iter()
                 .map(|entry| match entry {
                     MissingTrust::CrossGatewayLinkUnreadable { key, link } => {
@@ -5142,6 +5241,118 @@ mod tests {
             before,
             "the scan removed and wrote no document"
         );
+    }
+
+    /// Write the row of a realm document into the SQLite metadata store at
+    /// `path` from outside the store, with the row's key and value given as
+    /// SQLite stores them: what a damaged file holds, which the store's own
+    /// writes cannot make.
+    fn write_a_realm_document_row(
+        path: &std::path::Path,
+        key: rusqlite::types::Value,
+        value: rusqlite::types::Value,
+    ) {
+        let connection = rusqlite::Connection::open(path).expect("open the store's file");
+        connection
+            .busy_timeout(std::time::Duration::from_secs(10))
+            .expect("set a busy timeout");
+        let written = connection
+            .execute(
+                "INSERT INTO meta_metadata (mob_id, key, value) VALUES ('', ?1, ?2)",
+                rusqlite::params![key, value],
+            )
+            .expect("write the row");
+        assert_eq!(written, 1, "one row written");
+    }
+
+    /// A read the store refuses is said, never passed over. A document
+    /// whose own read is refused leaves that link not known, beside the
+    /// links the other documents established: the scan counts it and gives
+    /// the store's error for the first. A refused list leaves every link
+    /// not known. Shown over the SQLite store a gateway keeps, with rows
+    /// only a damaged file holds: a document that is not text, and a key
+    /// that is not UTF-8.
+    #[tokio::test]
+    async fn the_scan_says_which_read_the_store_refused_and_passes_over_none() {
+        let home = tempfile::tempdir().expect("a directory for the store");
+        let path = home.path().join("meta_metadata.sqlite3");
+        let store: Arc<dyn crate::runtime::PersistentMetadataStore> =
+            Arc::new(crate::runtime::SqliteMetadataStore::open(&path).expect("open the store"));
+        keep_cross_gateway_link(&store, &a_link("ops", "lead", "readable"))
+            .await
+            .expect("keep the readable link");
+        let mut later_version = a_link("ops", "lead", "later-version");
+        later_version.v = CROSS_GATEWAY_LINK_VERSION + 1;
+        let later_version_key = cross_gateway_link_key("ops", "lead", "later-version");
+        store
+            .set_realm_document(
+                &later_version_key,
+                Some(&serde_json::to_string(&later_version).expect("encode")),
+            )
+            .await
+            .expect("write");
+        for peer_name in ["not-text-one", "not-text-two"] {
+            write_a_realm_document_row(
+                &path,
+                rusqlite::types::Value::Text(format!(
+                    "realm_document/{}",
+                    cross_gateway_link_key("ops", "lead", peer_name)
+                )),
+                rusqlite::types::Value::Blob(vec![0xff, 0xfe]),
+            );
+        }
+
+        let read = unreadable_cross_gateway_links(&store).await;
+        assert_eq!(
+            read.links,
+            vec![MissingTrust::CrossGatewayLinkUnreadable {
+                link: cross_gateway_link_name_of(&later_version_key),
+                key: later_version_key,
+            }],
+            "the documents that were read are judged as before: the one of a later version is \
+             named, the readable one is not"
+        );
+        match &read.not_read {
+            Some(LinksNotRead::Documents {
+                documents,
+                first_error,
+            }) => {
+                assert_eq!(*documents, 2, "both refused documents are counted");
+                assert!(
+                    first_error.contains("metadata store io"),
+                    "the store's own error for the first: {first_error}"
+                );
+            }
+            other => panic!("two document reads were refused: {other:?}"),
+        }
+
+        // A key that is not UTF-8 under the links' prefix: the list of the
+        // link documents is refused, and no document is read.
+        let connection = rusqlite::Connection::open(&path).expect("open the store's file");
+        let written = connection
+            .execute(
+                "INSERT INTO meta_metadata (mob_id, key, value) \
+                 VALUES ('', CAST(?1 AS TEXT), 'a document')",
+                rusqlite::params![
+                    [
+                        format!("realm_document/{CROSS_GATEWAY_LINK_PREFIX}").as_bytes(),
+                        &[0xff, 0xfe][..]
+                    ]
+                    .concat()
+                ],
+            )
+            .expect("write the row");
+        assert_eq!(written, 1, "one row written");
+        drop(connection);
+        let read = unreadable_cross_gateway_links(&store).await;
+        assert_eq!(read.links, Vec::new(), "no document was read");
+        match &read.not_read {
+            Some(LinksNotRead::List { error }) => assert!(
+                error.contains("metadata store io"),
+                "the store's own error for the list: {error}"
+            ),
+            other => panic!("the list was refused: {other:?}"),
+        }
     }
 
     #[test]

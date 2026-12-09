@@ -24646,16 +24646,15 @@ external_addressable = true
     // and last the recorded cross-gateway links it cannot read, which are
     // read here. A report only: it refuses nothing and repairs nothing.
     // Present only when there is an entry, so a start that misses none
-    // writes the result it always wrote; links whose list could not be read
-    // are said to be unknown, never written as none. Wire-additive.
-    match crate::unified_runtime::cross_mob::unreadable_cross_gateway_links(
+    // writes the result it always wrote; links whose list, or whose own
+    // document, could not be read are said to be unknown, never written as
+    // none. Wire-additive.
+    let recorded_links = crate::unified_runtime::cross_mob::unreadable_cross_gateway_links(
         runtime.persistent_metadata(),
     )
-    .await
-    {
-        Ok(links) => start_missing_trust.entries.extend(links),
-        Err(error) => start_missing_trust.links_error = Some(error.to_string()),
-    }
+    .await;
+    start_missing_trust.entries.extend(recorded_links.links);
+    start_missing_trust.links_not_read = recorded_links.not_read;
     start_missing_trust.write_into(&mut init_result);
     runtime.record_start_missing_trust(start_missing_trust.clone());
     // The decisions the connection tells its host of without a list are
@@ -24723,12 +24722,22 @@ external_addressable = true
              for it (`missing_trust` in the init result and in `meta/status` names each)"
         );
     }
-    if let Some(error) = &start_missing_trust.links_error {
-        tracing::warn!(
+    match &start_missing_trust.links_not_read {
+        None => {}
+        Some(crate::unified_runtime::cross_mob::LinksNotRead::List { error }) => tracing::warn!(
             %error,
             "the recorded cross-gateway links could not be listed at ready: whether one of them \
              is unreadable is not known (`missing_trust_error` in the init result)"
-        );
+        ),
+        Some(crate::unified_runtime::cross_mob::LinksNotRead::Documents {
+            documents,
+            first_error,
+        }) => tracing::warn!(
+            documents,
+            error = %first_error,
+            "recorded cross-gateway link documents could not be read at ready: whether one of \
+             them is unreadable is not known (`missing_trust_error` in the init result)"
+        ),
     }
     // The dispatch loop's one SIGINT/SIGTERM listener, registered before any
     // work is admitted and held across every admission below. A signal that

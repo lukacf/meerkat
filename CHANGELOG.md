@@ -418,6 +418,21 @@ them.
   transition pairs across Idle, Attached and Running without changing the
   terminal outcomes returned by ordinary dispatch.
 
+- Supervisor rotation submission guards no longer overlap for a replay that
+  arrives after the supervisor was revoked. A rotation that ended keeps its
+  receipt, and a revoke of the supervisor, or a later bind of another one,
+  keeps it too. A replay of the same submission from the receipt's own
+  supervisor then matched two arms: the one that answers from the receipt,
+  and the one that refuses a sender who is not the bound supervisor. The
+  refusal now leaves such a replay to the receipt. Ordinary dispatch already
+  took the receipt's arm first, so the machine's answer is unchanged: the
+  replay is answered as the terminal operation it is, and a submission that
+  only shares the operation id, with another target, is still refused as a
+  sender mismatch. This removes twelve overlapping transition pairs across
+  the six phases. `meerkat-machine-kernels` with the opt-in `test-oracle`
+  feature refused such a replay as ambiguous and now gives the generated
+  authority's answer.
+
 - A `delegate` whose helper finished its turn no longer loses the result
   when the helper's retirement is slow. The call waits for that retirement
   only as long as its own wait allows (its wait, plus the time it gives a

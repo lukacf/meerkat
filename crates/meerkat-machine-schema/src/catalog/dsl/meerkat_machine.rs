@@ -42735,6 +42735,39 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || sender_peer_id != self.supervisor_bound_peer_id
                 || sender_signing_public_key != self.supervisor_bound_signing_public_key
             }
+            // A revoke clears the rotation in flight and keeps the terminal
+            // receipts, and so does a later bind. A replay that matches a
+            // retained receipt is answered by that receipt (the two Existing
+            // terminal arms), whoever is bound now, so it is not refused
+            // here. These are the Conflict arm's own terminal exclusions: an
+            // operation id that is only known, with another target or from
+            // another sender, is still refused.
+            guard "not_exact_authorized_terminal" {
+                !((self.supervisor_rotation_terminal_phases.get_copied(operation_id)
+                            == Some(SupervisorRotationPhase::Completed)
+                        && self.supervisor_rotation_terminal_next_names.get_cloned(operation_id) == Some(next_name)
+                        && self.supervisor_rotation_terminal_next_peer_ids.get_cloned(operation_id) == Some(next_peer_id)
+                        && self.supervisor_rotation_terminal_next_addresses.get_cloned(operation_id) == Some(next_address)
+                        && self.supervisor_rotation_terminal_next_signing_public_keys.get_cloned(operation_id) == Some(next_signing_public_key)
+                        && self.supervisor_rotation_terminal_next_epochs.get_copied(operation_id) == Some(next_epoch)
+                        && ((sender_peer_id == self.supervisor_rotation_terminal_next_peer_ids.get_cloned(operation_id)
+                                && sender_signing_public_key == self.supervisor_rotation_terminal_next_signing_public_keys.get_cloned(operation_id))
+                            || (self.supervisor_binding_kind == SupervisorBindingKind::Bound
+                                && sender_peer_id == self.supervisor_bound_peer_id
+                                && sender_signing_public_key == self.supervisor_bound_signing_public_key)))
+                    || (self.supervisor_rotation_terminal_phases.get_copied(operation_id)
+                            == Some(SupervisorRotationPhase::Rejected)
+                        && self.supervisor_rotation_terminal_next_names.get_cloned(operation_id) == Some(next_name)
+                        && self.supervisor_rotation_terminal_next_peer_ids.get_cloned(operation_id) == Some(next_peer_id)
+                        && self.supervisor_rotation_terminal_next_addresses.get_cloned(operation_id) == Some(next_address)
+                        && self.supervisor_rotation_terminal_next_signing_public_keys.get_cloned(operation_id) == Some(next_signing_public_key)
+                        && self.supervisor_rotation_terminal_next_epochs.get_copied(operation_id) == Some(next_epoch)
+                        && ((sender_peer_id == self.supervisor_rotation_terminal_previous_peer_ids.get_cloned(operation_id)
+                                && sender_signing_public_key == self.supervisor_rotation_terminal_previous_signing_public_keys.get_cloned(operation_id))
+                            || (self.supervisor_binding_kind == SupervisorBindingKind::Bound
+                                && sender_peer_id == self.supervisor_bound_peer_id
+                                && sender_signing_public_key == self.supervisor_bound_signing_public_key))))
+            }
             update {}
             to Idle
             emit SupervisorRotationSubmissionResolved {

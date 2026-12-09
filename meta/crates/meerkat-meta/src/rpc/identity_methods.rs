@@ -997,6 +997,15 @@ impl IdentityFamilySurface<'_> {
     }
 }
 
+/// What a withdrawal answers a caller that is neither the verified
+/// requester that asked for the held change nor the host's operator.
+fn withdrawal_by_neither() -> IdentityRefusal {
+    IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound).with_detail(
+        "A held change is withdrawn by the signed-in person that asked for it, or by the host: \
+         this caller is neither, and nothing was withdrawn.",
+    )
+}
+
 async fn withdraw(
     surface: &IdentityFamilySurface<'_>,
     params: &Value,
@@ -1011,11 +1020,7 @@ async fn withdraw(
             ..
         }
     ) {
-        return Err(
-            IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound).with_detail(
-                "A held change is withdrawn by the signed-in person that asked for it, or by                  the host: this caller is neither, and nothing was withdrawn.",
-            ),
-        );
+        return Err(withdrawal_by_neither());
     }
     let operation_id = named_operation(surface, params)?;
     let withdrawn = surface
@@ -2410,5 +2415,20 @@ mod tests {
             done.to_json()
         );
         assert_eq!(done.to_json()["outcome"], json!("done"));
+    }
+
+    /// A caller that is neither the requester of a held change nor the
+    /// host's operator withdraws nothing, and is told so in a sentence with
+    /// single spaces between the words: a caller shows the sentence as it is
+    /// given.
+    #[test]
+    fn a_withdrawal_by_neither_says_its_sentence_with_single_spaces() {
+        let refusal = withdrawal_by_neither();
+        assert_eq!(refusal.kind_token(), "decision_not_found");
+        assert_eq!(
+            refusal.detail(),
+            "A held change is withdrawn by the signed-in person that asked for it, or by the \
+             host: this caller is neither, and nothing was withdrawn."
+        );
     }
 }

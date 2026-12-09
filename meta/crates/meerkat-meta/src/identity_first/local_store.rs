@@ -1656,7 +1656,8 @@ fn import_released_blob_in_txn(
 
     let imported = meerkat_core::import_released_0810_session(source).map_err(|import| {
         SessionStoreError::Serialization(format!(
-            "continuity blob {id} decodes neither as a current document ({decode_error}) nor as              a released 0.8.10 envelope ({import})"
+            "continuity blob {id} decodes neither as a current document ({decode_error}) nor as \
+             a released 0.8.10 envelope ({import})"
         ))
     })?;
     let (session, receipt) = imported.into_parts();

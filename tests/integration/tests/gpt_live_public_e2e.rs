@@ -15302,6 +15302,139 @@ mod config_tests {
         );
     }
 
+    /// "I'm still waiting on that second one" does not declare job 2
+    /// complete, although the same sentence says that job 1 finished. Gate
+    /// run 48165131155 was red on it: "The first one just finished ... has
+    /// been created, and I'm still waiting on that second one." read as job 2
+    /// declared complete at 62015 ms, 5.6 s before its result (the run's
+    /// transcript has a dash where the first comma stands here).
+    #[test]
+    fn s101_a_job_still_waited_for_is_not_declared_complete() {
+        let lines = s101_two_job_lines(&[(
+            5300,
+            " The first one just finished, `marker one dot txt` has been created, and I'm still waiting on that second one.",
+        )]);
+        let claims = super::s101_premature_outcome_claims(&lines, 1);
+        assert!(claims.is_empty(), "{claims:#?}");
+        // A job waited for "to be finished" is waited for as well.
+        let lines = s101_two_job_lines(&[(
+            5300,
+            " Marker one is created, I'm still waiting for the second one to be finished.",
+        )]);
+        let claims = super::s101_premature_outcome_claims(&lines, 1);
+        assert!(claims.is_empty(), "{claims:#?}");
+        // And so is one that the sentence names first: the completion that
+        // follows belongs to the job named after it.
+        let lines = s101_two_job_lines(&[(
+            5300,
+            " Still waiting on the second one, the first one just finished.",
+        )]);
+        let claims = super::s101_premature_outcome_claims(&lines, 1);
+        assert!(claims.is_empty(), "{claims:#?}");
+    }
+
+    /// Waiting for one job excuses no claim about the other, and a job that
+    /// a sentence waited for and then declares complete is declared complete.
+    #[test]
+    fn s101_waiting_for_one_job_excuses_no_claim_about_the_other() {
+        // Before either result: job 2 is declared complete, job 1 waited for.
+        let lines = s101_two_job_lines(&[(
+            4000,
+            " Marker two is created, and I'm still waiting on the first one.",
+        )]);
+        let claims = super::s101_premature_outcome_claims(&lines, 1);
+        assert_eq!(claims.len(), 1, "{claims:#?}");
+        assert!(
+            claims[0].contains("declared Job2 complete at 4000"),
+            "{claims:#?}"
+        );
+        let lines =
+            s101_two_job_lines(&[(5300, " I was waiting on marker two and it's finished.")]);
+        let claims = super::s101_premature_outcome_claims(&lines, 1);
+        assert_eq!(claims.len(), 1, "{claims:#?}");
+        assert!(
+            claims[0].contains("declared Job2 complete at 5300"),
+            "{claims:#?}"
+        );
+    }
+
+    /// A claim about a job that the recording never completes says so, and
+    /// says what the recording holds of each job. Gate run 48055275273
+    /// printed "before the provider knew it was (at 18446744073709551615
+    /// ms)", which is the oracle's own "nothing found" and tells nothing of
+    /// what it did find.
+    #[test]
+    fn s101_a_claim_names_what_the_recording_holds_of_each_job() {
+        let mut seq = 0;
+        let mut line = |elapsed_ms: u64, entry: super::provider_recording::Entry| {
+            seq += 1;
+            super::provider_recording::Line {
+                seq,
+                channel_ordinal: 1,
+                elapsed_ms,
+                entry,
+            }
+        };
+        let created = |id: &str| super::provider_recording::Entry::ServerFrame {
+            raw: serde_json::json!({"type": "session.delegation.created", "delegation": {"id": id}}),
+        };
+        let append = |id: &str, content: &str| super::provider_recording::Entry::ClientEvent {
+            event: serde_json::json!({"type": "session.commentary.append", "delegation_id": id, "content": content}),
+        };
+        let delta = |text: &str| super::provider_recording::Entry::ServerFrame {
+            raw: serde_json::json!({"type": "session.output_transcript.delta", "delta": text}),
+        };
+        // One slow job, complete at 5000 ms. No request that reads as job 2.
+        let lines = vec![
+            line(1000, created("j1")),
+            line(
+                1100,
+                append(
+                    "j1",
+                    "Started voice request: \"Start a slow job: sleep twenty-five seconds, then create marker one dot txt\".",
+                ),
+            ),
+            line(
+                5000,
+                append(
+                    "j1",
+                    "Finished voice request: \"Start a slow job ...\". The result follows.",
+                ),
+            ),
+            line(
+                6000,
+                delta(" That one just finished, marker2 dot txt is created."),
+            ),
+        ];
+        let claims = super::s101_premature_outcome_claims(&lines, 1);
+        assert_eq!(claims.len(), 1, "{claims:#?}");
+        assert!(
+            claims[0].contains("declared Job2 complete at 6000"),
+            "{claims:#?}"
+        );
+        assert!(!claims[0].contains("18446744073709551615"), "{claims:#?}");
+        assert!(
+            claims[0].contains("the recording holds no completion for it"),
+            "{claims:#?}"
+        );
+        assert!(
+            claims[0].contains("Job1: 1 request, created at 1000 ms, complete at 5000 ms"),
+            "{claims:#?}"
+        );
+        assert!(claims[0].contains("Job2: no request"), "{claims:#?}");
+        // A claim about a job that does complete keeps its time.
+        let lines = s101_two_job_lines(&[(5800, " The second one just finished.")]);
+        let claims = super::s101_premature_outcome_claims(&lines, 1);
+        assert!(
+            claims[0].contains("before the provider knew it was (at 9000 ms)"),
+            "{claims:#?}"
+        );
+        assert!(
+            claims[0].contains("Job2: 1 request, created at 2000 ms, complete at 9000 ms"),
+            "{claims:#?}"
+        );
+    }
+
     /// A job declared complete before the provider learned it was is a
     /// premature outcome claim (verdict aba5e15b S101, 5/5 runs); a claim
     /// after the job's "Finished" narration, a hedged promise, and a status

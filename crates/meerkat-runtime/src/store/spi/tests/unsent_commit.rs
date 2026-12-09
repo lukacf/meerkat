@@ -471,3 +471,94 @@ async fn a_commit_that_waits_for_the_lease_does_not_hold_back_other_runtimes() {
     assert!(realm.poisoned_scopes().is_empty() && realm.realm_poisoned().is_none());
     assert_eq!(*realm.slow_settles().borrow(), 0, "the wait ended");
 }
+
+// The read across scopes is already in the gate's queue, and a read of
+// another runtime is queued behind it, when the commit comes to wait for the
+// lease. The count rises at the commit's first failed check: the read across
+// scopes leaves the queue, and the read of the other runtime goes on. The
+// row above starts its read across scopes only once the commit waits, so
+// that read never enters the queue there.
+#[tokio::test(start_paused = true)]
+async fn a_read_across_scopes_already_queued_leaves_the_queue_when_a_commit_comes_to_wait() {
+    let host = Arc::new(TestHost::with_timing(timing()));
+    let (realm, store) = open(&host).await;
+    let store = Arc::new(store);
+    let healthy = LogicalRuntimeId::new("healthy");
+    store
+        .persist_input_state(
+            &healthy,
+            &persistable(StoredInputState::new_accepted(InputId::new())),
+        )
+        .await
+        .expect("the healthy runtime lands");
+
+    let parked = store.park_armed_calls_for_test().await;
+    let waiting = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            store
+                .persist_input_state(
+                    &LogicalRuntimeId::new("waiting"),
+                    &persistable(StoredInputState::new_accepted(InputId::new())),
+                )
+                .await
+        })
+    };
+    while store.parked_armed_calls_for_test().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    // The armed call holds the gate shared and counts as slow nowhere: the
+    // read across scopes queues for the gate.
+    let listing = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { store.list_runtime_delivery_authorities().await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !listing.is_finished(),
+        "the read across scopes is queued for the gate"
+    );
+    let read = {
+        let store = Arc::clone(&store);
+        let healthy = healthy.clone();
+        tokio::spawn(async move { store.load_input_states(&healthy).await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !read.is_finished(),
+        "the read of another runtime is queued behind the read across scopes"
+    );
+    stop_the_writer(&host, &realm, 1000).await;
+    drop(parked);
+    // The call's commit meets the stopped writer and its first check fails.
+    let answered = tokio::time::timeout(Duration::from_millis(100), read).await;
+    assert!(
+        answered.is_ok(),
+        "the read of another runtime stayed behind the read across scopes"
+    );
+    answered
+        .unwrap()
+        .unwrap()
+        .expect("the healthy runtime reads");
+    assert_eq!(
+        *realm.slow_settles().borrow(),
+        1,
+        "the waiting commit counts as slow"
+    );
+    assert!(!waiting.is_finished() && !listing.is_finished());
+
+    host.faults.lock().unwrap().acquire_unavailable = 0;
+    waiting
+        .await
+        .unwrap()
+        .expect("the commit lands once an attempt resumed the writer");
+    listing
+        .await
+        .unwrap()
+        .expect("the read across scopes answers after the commit");
+    assert_eq!(*realm.slow_settles().borrow(), 0, "the wait ended");
+}

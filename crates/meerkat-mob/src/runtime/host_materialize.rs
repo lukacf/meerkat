@@ -706,6 +706,9 @@ fn decompile_portable_spec_with_env(
             web_search: spec.profile.tools.web_search,
             read_only: spec.profile.tools.read_only,
             deny: spec.profile.tools.deny.clone(),
+            // Nor does the portable spec carry a discovery choice: a member
+            // placed on this host is built with none.
+            discovery: Default::default(),
             // The host-surface MCP allowlist and rust bundles are
             // structurally absent from the portable vocabulary (A4) —
             // nothing to map.

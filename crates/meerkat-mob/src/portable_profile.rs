@@ -316,6 +316,9 @@ pub(crate) fn rehydrate_portable_profile(portable: &PortableProfile) -> Result<P
             web_search: portable.tools.web_search,
             read_only: portable.tools.read_only,
             deny: portable.tools.deny.clone(),
+            // The portable vocabulary carries no discovery choice: a profile
+            // that leaves its definition states none.
+            discovery: Default::default(),
             mcp: Vec::new(),
             mcp_servers,
             rust_bundles: Vec::new(),
@@ -427,6 +430,7 @@ mod tests {
                 web_search: None,
                 read_only: false,
                 deny: vec!["mob_wire".to_string()],
+                discovery: Default::default(),
                 mcp: Vec::new(),
                 mcp_servers: vec![stdio, sse, selected.clone()],
                 rust_bundles: Vec::new(),

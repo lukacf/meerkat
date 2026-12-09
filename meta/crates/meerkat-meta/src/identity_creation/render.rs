@@ -943,6 +943,9 @@ impl ProfileTools {
             web_search,
             read_only,
             deny,
+            // Named so that this compiles; the rendering shows a profile's
+            // discovery choice from the change that gives it an effect.
+            discovery: _,
             mcp,
             mcp_servers,
             rust_bundles,

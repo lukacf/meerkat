@@ -9733,6 +9733,7 @@ fn sample_definition() -> MobDefinition {
                 web_search: None,
                 read_only: false,
                 deny: Vec::new(),
+                discovery: Default::default(),
                 mcp: vec![],
                 mcp_servers: vec![],
                 rust_bundles: vec![],

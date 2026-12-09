@@ -379,7 +379,7 @@ pub fn layer_decision_schema() -> Result<serde_json::Value, serde_json::Error> {
     }
     // Nor the tool bundle opt-in, which the released schema does not carry,
     // nor the member tool grant gate and its definition, nor a profile's web
-    // search switch.
+    // search switch, nor its tool discovery sub-table and its definitions.
     if let Some(properties) = schema
         .pointer_mut("/$defs/ToolConfig/properties")
         .and_then(serde_json::Value::as_object_mut)
@@ -387,12 +387,15 @@ pub fn layer_decision_schema() -> Result<serde_json::Value, serde_json::Error> {
         properties.remove("bundles");
         properties.remove("grant_gated");
         properties.remove("web_search");
+        properties.remove("discovery");
     }
     if let Some(definitions) = schema
         .pointer_mut("/$defs")
         .and_then(serde_json::Value::as_object_mut)
     {
         definitions.remove("GrantGatedTools");
+        definitions.remove("ToolDiscoveryConfig");
+        definitions.remove("ToolDiscoveryMode");
     }
     // The gate's tool names were the only reference to the tool name
     // definitions the released schema does not carry (the set first, since
@@ -3905,6 +3908,55 @@ mod tests {
             derived.iter().any(|name| name == "web_search"),
             "{derived:?}"
         );
+    }
+
+    /// A profile's `tools.discovery` sub-table and its definitions are left
+    /// out of the pinned schema, which the released schema does not carry.
+    #[cfg(feature = "schema")]
+    #[test]
+    fn layer_decision_schema_leaves_the_tool_discovery_sub_table_out() {
+        let names = |schema: &serde_json::Value, pointer: &str| {
+            schema
+                .pointer(pointer)
+                .and_then(serde_json::Value::as_object)
+                .expect("an object")
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let pinned = layer_decision_schema().expect("canonical schema serializes");
+        let derived =
+            serde_json::to_value(schemars::schema_for!(LayerDecision)).expect("derived schema");
+        let properties = "/$defs/ToolConfig/properties";
+        assert!(
+            !names(&pinned, properties)
+                .iter()
+                .any(|name| name == "discovery"),
+            "{:?}",
+            names(&pinned, properties)
+        );
+        // The derived schema carries the field; the pin is what removes it.
+        assert!(
+            names(&derived, properties)
+                .iter()
+                .any(|name| name == "discovery"),
+            "{:?}",
+            names(&derived, properties)
+        );
+        for definition in ["ToolDiscoveryConfig", "ToolDiscoveryMode"] {
+            assert!(
+                !names(&pinned, "/$defs")
+                    .iter()
+                    .any(|name| name == definition),
+                "{definition} is left out of the pinned schema"
+            );
+            assert!(
+                names(&derived, "/$defs")
+                    .iter()
+                    .any(|name| name == definition),
+                "{definition} is in the derived schema"
+            );
+        }
     }
 
     /// A stdio MCP server's working directory is left out of the pinned

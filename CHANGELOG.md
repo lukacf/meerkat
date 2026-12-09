@@ -234,6 +234,22 @@ them.
   `LlmStreamResult` that ignores the report gets, for such a call, a block
   whose arguments are not an object and cannot be dispatched.
 
+- For a host: `SurfaceScheduleMobHost` (`meerkat`) has a new provided
+  method, `member_keyed`, answered with `MobMemberNamed`. A mob host can
+  say which member the id of a holder's member owner key
+  (`mob/<mob_id>/agent/<id>`) names, among the members it wakes as the
+  holder of a work item. The wait host asks it for the wake a wait owes the
+  holder of its item at its deadline, in the realm of the key's own mob,
+  inside the fired occurrence and before the delivery; a waiter named by
+  such a key is not asked for. `Member`: the wake is delivered by the key
+  itself, as before. `NoMember`: nobody is woken, the wait is told, and the
+  wake ends as undeliverable at the wait's deadline plus seven days, as for
+  a holder's name that names no member. `NotNow`: the question is put
+  again. The default states nothing, and the stock mob hosts keep it: on
+  them a holder named by a member owner key is woken, deferred or ended
+  exactly as before. A host that wraps a mob host that defines the method
+  forwards it.
+
 - `tool_catalog_search` reads a query of several words. The query is split at whitespace and read without regard to case, and a deferred tool that holds at least one of the words in its name or description is found. A tool that holds the whole query as one phrase is listed first, then the tools that hold more of its words; tools that match alike keep catalog order. The limit is applied after that order, and `total_matches` counts every match. Until now the whole query was matched as one substring, so a query such as `calendar event` found a tool only where those two words stood next to each other. A query of one word answers what it answered before, in the same order. A query of several words separated by single spaces still lists first, in catalog order, the tools that hold it as one phrase, which are the rows it answered before; the tools that hold only some of its words follow. A query of whitespace alone lists every deferred tool, as an empty or absent query does; it used to match nothing. The search tool's description and the description of its `query` argument tell the model so. A session that mounts the mob tools (a mob member whose profile sets `mob = true`) has no deferred catalog and so nothing to search: it is sent every tool definition in every request, as before. For a Rust host, `ToolScope::staged_session_filters` (`meerkat-core`) is new: it returns the session's staged tool filters composed, for a caller that asks about several names, and `staged_session_filters_allow_name` asks it for one.
 - `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
   the mob it created when it fails after it wrote the mob's creation. The
@@ -394,6 +410,11 @@ them.
     dropped-acquire row of `meerkat-store-conformance` takes that answer
     once it has dropped an acquire). Core waits it out at an open.
 
+- The address of a starting member host refuses connections until the host
+  is ready; its descriptor is written before that. An immediate bind after
+  descriptor creation can return `HostUnreachable`: nothing was sent, so retry
+  the bind once the host listens.
+
 - Transition-exclusivity checking now connects strict and tolerant map reads
   at known keys and carries equality through pure map reads and set membership.
   This closes twelve Mob work-rejection proof gaps without changing runtime
@@ -526,6 +547,25 @@ them.
     (stored state that cannot be decoded, for one) and every other resume
     refusal.
 
+- **A tool's definition is built once, not at every listing of the
+  tools.** A session's tools are listed several times for each tool call
+  (to resolve the call's plan, to validate it and to route it) and once for
+  each model request. At every listing the definitions of the built-in
+  tools (the task, utility, file, shell, blob file, web search, model
+  switch and skill tools), of the schedule tools and of the WorkGraph wait
+  and its status read were built again, their argument schemas included.
+  Each is now built once and listed from then on: a built-in tool's at the
+  first listing after the tool was registered, and a schedule tool's and
+  the WorkGraph wait's for as long as the tools they are built from list
+  the same definition. What a listing returns is unchanged. A definition is
+  built again when what it is read from changes: a built-in tool that is
+  registered again (the model switch with another model list, the file
+  tools after a host declares its paths), a schedule service that gains or
+  loses its condition host, a WorkGraph store that a host starts serving.
+  The image generation tool's definition is still built at every listing:
+  its description states what the host's planner documents at that moment.
+  No public API, wire form or stored form changes (`meerkat-tools`,
+  `meerkat-schedule`, `meerkat-workgraph`).
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
   (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to
@@ -1094,6 +1134,16 @@ them.
   them during replay.
   Once such an event is written, do not roll back to that reader or share the
   store with mixed pre-fix and fixed readers.
+- The CI rows that build or check `meerkat-meta`'s library test target give
+  that one compilation rustc's dependency graph. Without the graph the
+  compiler numbers every task of a compilation afresh, and a unit row's build
+  of one part of the target passed its 32-bit limit at the end of the build
+  (`assertion failed: value <= 0xFFFF_FF00`), as Clippy over the whole target
+  had before. `scripts/ci-clippy-sccache-wrapper` now adds `-C incremental`
+  to a plain build or check of that target too, and the unit, main-unit,
+  integration, archived main-unit and closure-check jobs of `ci.yml` take it
+  as their `RUSTC_WRAPPER`; every other crate of those jobs reaches sccache
+  unchanged. CI only.
 - A CI Clippy job that is left without sccache keeps its compiler wrapper.
   When the sccache release cannot be downloaded, or its server does not
   start, the setup action lets the job compile without sccache by writing an
@@ -1238,6 +1288,55 @@ them.
     `WorkGraphEventRecordsRead` beside the trait, so a store written
     against the facade can name it and override the read.
 
+- The in-memory runtime store, and a host store that keeps its image in it, no
+  longer leave the calls of every runtime waiting when a task ends a store
+  step and then blocks its thread. The image is taken for one step at a time
+  and is never passed to a call that is not running. A controller custody
+  keeps calls out as before, and all of them go on when it ends.
+
+- A host store call that waits for a runtime's scope, and a call that waits
+  for the store's gate, are no longer left behind a task that let the lock go
+  and then blocked its worker thread. On a multi-thread runtime a lock that a
+  call is waiting for is let go on a thread of the store's own
+  (`meerkat-store-release`, one per process, started on first use), so the
+  waiting call runs on any free worker. A call that is dropped while it
+  waits for such a lock leaves the lock's queue the same way. With no call
+  waiting, a release is immediate as before.
+
+- A host store call that waits for a lock another call holds no longer
+  waits without a word. A wait that has lasted two seconds logs a warning,
+  and again every five seconds while it lasts; a wait that was reported logs
+  one more warning when it ends. At debug level a wait also logs a line when
+  it starts, and one when it ends if it was never reported. The line at the
+  start carries `step` and `scope`; every other line carries three fields.
+  `step` is fixed words for the kind of wait: for a scope, for
+  a share of the runtime store's gate, for the gate whole, or for the end of
+  a controller custody of the in-memory runtime store. `elapsed_ms` is how
+  long the wait has lasted. `scope` is the lock and what the store knows of
+  it: the lock is a scope's id (its family's tag and its key), `the gate` or
+  `the in-memory image`. For a scope the line names the method of the
+  runtime store call that holds it and for how long, or says since when the
+  scope was let go for a call that is queued for it and has not taken it
+  yet, or says that its holder is not on record, which is what a wait behind
+  a call of a mob storage or of a Meta document reads: those calls give no
+  name. For the gate the line names the method that has it whole (a
+  cross-scope read or a controller custody) or the method of the read that
+  has waited longest to have it whole, each with its time, and a read that
+  waits for the gate whole is told which method inside has held a scope
+  longest. For the in-memory store it says how long the custody has lasted.
+  A line names other calls only, never the call whose wait it reports, and
+  the line that ends a wait names the lock alone. No stored value is in a
+  line. The key of a continuation key binding, which holds the binding's
+  owner and a key that the caller supplied, is left out of these lines: such
+  a scope is named by its family alone, `a ck scope`. A browser build logs
+  none of these lines. The store's other log lines are unchanged.
+
+- A read of a mob storage kept in a host store lets its scopes go the way a
+  write does, and so does a runtime write made under the storage's identity
+  fence, which holds the identity scope while the write runs. A call queued
+  behind either is no longer left behind a task that ended it and then
+  blocked its worker thread.
+
 - The `Meta row memory` warning of the CI rows that build `meerkat-meta` no
   longer fires on a runner with 48 GiB of memory or more. The step after
   such a row's tests or lint warns when more than 14 GiB were in use, a
@@ -1301,6 +1400,62 @@ them.
   made. A session whose stored row is gone answers "session not found"
   too, and the mob cannot tell the two apart: for such a member the line
   is the INFO one until the member is woken.
+
+- A host store writer no longer gives its realm up for a batch of its own
+  that a dropped commit left with the host. A commit runs on a task of its
+  own. When that task was dropped while the host held its batch (the
+  runtime it ran on ended, or the task panicked there), the scopes of the
+  batch were poisoned, which is right, but the batch was recorded nowhere:
+  the writer recorded what a batch did only when its commit returned. If
+  the host had applied the batch, the writer's next re-acquire found a
+  scope one version ahead of what it had recorded, read the batch as
+  another writer's, and poisoned the whole realm ("another writer committed
+  while this one was stopped; reopen the realm"), so every scope refused
+  until the process reopened the realm. A batch is now remembered from
+  before it is handed to the host until the host acknowledges it, as a
+  batch whose outcome stays unknown already was: the re-acquire accepts
+  each of its scopes at its previous or its next version, and the writer
+  resumes. The dropped call's scopes stay poisoned until the realm is
+  reopened, as before. The batches that write and delete chunks pass the
+  same record. What a re-acquire accepts for a remembered batch is what it
+  already accepted for one of unknown outcome, no wider: each of its
+  scopes at its previous or its next version. So after a call dropped
+  inside its settle, a batch of another writer that leaves exactly that
+  scope at one of those two versions is not told apart from the
+  remembered one; the scope is poisoned in this process and refuses until
+  the realm is reopened. A batch that another writer committed to any
+  other scope while this one was stopped still keeps it down, and so does
+  a further batch on a remembered scope. Not repaired: a dropped batch
+  that the host applies after the re-acquire's listing. It carries the old
+  token, which a host that keeps the fence refuses by then; if one let it
+  land, the following re-acquire gives the realm up, as before. A caller
+  cancelled while it waits for its commit was never affected (the commit's
+  task runs on and records its batch), nor was a process that ends soon
+  after the runtime of its commits has ended: it does not re-acquire.
+
+- MCP over stdio: a tool call whose answer this host cannot decode fails at
+  once. Such an answer was refused with a parse error written back to the
+  server, and the call it answered kept waiting: the model was told a
+  timeout at the tool's time limit (`[tools] default_timeout`, ten minutes
+  unless configured), although the server had answered. The call now ends
+  as a failed tool call with a fixed text, which says that this host could
+  not read the server's answer and that whatever the call did stands.
+  Nothing of the answer is in the error or in a log line, nothing is
+  written back to the server, and the connection goes on serving. An answer
+  in which an object uses a key that begins with `$serde_json::private::`,
+  the namespace the JSON layer keeps for itself, is not decoded at all and
+  ends its call the same way. An answer to the handshake or to tool
+  discovery that this host does not decode fails the setup at once, and
+  the setup failure of a stdio server reports it as a protocol error. A
+  line that names no request this host can end (a line that is no JSON, a
+  request id that is neither an integer nor a string, a request or a
+  notification of the server's own) is refused with a parse error as
+  before and ends no call. The first such line of a connection is now
+  logged as a warning with the server's name and the line's size, and
+  nothing of the line; later ones are logged at debug, as all of them were.
+  Servers reached over streamable HTTP or SSE are not changed. For a Rust
+  host, `ReservedJsonKey::in_request_bytes` (`meerkat-core`) is new: the
+  check for such a key in the bytes of JSON text, before the text is parsed.
 
 - Destroying a session whose runtime registration holds no runtime binding
   no longer announces a destroyed runtime. `MeerkatMachine` answered
@@ -1463,12 +1618,15 @@ them.
   written by a later release) failed every write in its namespace. A write
   now reads the edges that end at its item and the items they start from,
   its blockers and its children, and a close also each parent of the item
-  with that parent's own children and blockers. An item or an edge the
-  write is not joined to is not read: it adds nothing to the write's cost,
-  and a record of it that cannot be decoded fails a read of it, a write
-  joined to it, and the close that would end the work of its namespace,
-  and no other write. The facts a write records (`item_ready`,
-  `lease_expired`, `namespace_terminal`) are the same. `namespace_terminal`
+  with that parent's own children and blockers. An item the write is not
+  joined to is not read, and an edge it is not joined to is not decoded:
+  the key of each edge of the namespace is still passed over, once for each
+  write and once more for each parent at a close. A record the write is not
+  joined to adds nothing else to its cost, and one that cannot be decoded
+  fails a read of it, a write joined to it, and the close that would end
+  the work of its namespace, and no other write. The facts a write records
+  (`item_ready`, `lease_expired`, `namespace_terminal`) are the same.
+  `namespace_terminal`
   needs the rest of the namespace and is asked only by a write that makes
   its own item terminal and is joined to no open item: a child closed under
   a parent that is still open does not ask. The store then reads the items
@@ -1561,8 +1719,11 @@ them.
   nothing reads the item again then, so words in the present tense could be
   untrue when they were read. A deadline wake now ends `its deadline passed
   and the item was still open then` (it read `and the item is still open`),
-  and the holder's wake begins `A wait on work item <id>, which you held
-  then, ended:` (it read `which you hold`). The endings of a wait for
+  and the holder's wake begins `A wait on work item <id>, which was held
+  under your name then, ended:` (it read `which you hold`): the claim names
+  the holder, so the words say under whose name the item was held and are
+  true of a member seated under that name after the deadline too. The
+  endings of a wait for
   evidence and of a wait on a checklist follow: `the item had no new
   evidence then`, `the checklist was not complete then`, `no entry had
   gained evidence then`. The other endings, the wake's typed facts and what
@@ -1709,7 +1870,15 @@ them.
   not decode failed every party's list, and a party that was offered nothing
   paid for a decode of every undecided offer of the realm. A party whose own
   order cannot be decoded is still told so, and so is a read that names no
-  party. Nothing stored changes.
+  party. Three limits. The cut matches the party as this release stores it:
+  an order of the asking party that states its party in another stored
+  form, which only a later release could write, is left out of that party's
+  list without an error, where it failed the list before. A party whose id
+  holds a control character is not cut: its lists still decode every order
+  of the scope, and fail on another party's order that cannot be decoded.
+  And a read that names an exchange and no party (an observer's page, the
+  host's listing of carried orders) is not cut either and decodes every
+  order of the scope, as before. Nothing stored changes.
 
 ### Security
 
@@ -1768,6 +1937,23 @@ them.
   nothing kept. A store whose acquire answers at its first poll is not
   dropped and is not affected. Run the chapter against your store before
   you upgrade.
+
+- Sessions whose build mounts the work order tools. The work order guidance
+  changed in this release (the entry under Changed on the built-in
+  `work-orders` skill has the change), and every session that existed before
+  the upgrade, whose build mounts the work order tools and shows the model
+  at least one of them, is given the revised text once: one skill-context
+  block of about 2.4 KB at the head of the input of its next fresh run. A
+  member that first resumes an interrupted run is given it at the run after.
+  It is given once more after a compaction that folds that block away. The
+  earlier text stays in the session's transcript, and the revised text only
+  narrows it. A session on a governed runtime, or one built without a skill
+  engine, is given nothing and keeps the earlier text. A new session holds
+  the revised text only: in its first prompt, or, where that prompt is
+  pinned to a member's portable spec, as the same block at its first run.
+  Nothing fails and nothing is configured: an operator sees one more block
+  in the context of each such session, once, and once more after such a
+  compaction.
 
 - A mob that holds an unfinished host bind. With an earlier release a bind
   to an address that took no connection stopped the mob and left the bind

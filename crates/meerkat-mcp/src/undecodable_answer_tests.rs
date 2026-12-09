@@ -1,0 +1,1162 @@
+//! A line from a stdio tool server that this host does not decode.
+//!
+//! Over stdio each line of a server is one message. A line whose JSON text
+//! uses an object key in the namespace the JSON layer reserves for itself is
+//! not decoded at all, and a line can fail to decode for other reasons. When
+//! such a line is an answer whose request this host can tell (one `id` that
+//! is an integer or a string, and no `method`), that request ends at once
+//! with a fixed error: a tool call fails with a fixed text, nothing of the
+//! line reaches its caller or a log, nothing is written back, and the
+//! connection goes on serving. Any other line this host does not decode ends
+//! no request: it is refused as before with a parse error written back, one
+//! warning tells its size, and the request it may have been meant for ends
+//! when its caller stops waiting.
+//!
+//! Every row runs with the clock paused: a wait that nothing can end is over
+//! at once, and a wait that something ends takes no time.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::McpConnection;
+use crate::McpError;
+use crate::stdio_diagnostics::{classify_initialize_error, classify_service_error};
+use crate::transport::protected::ProtectedStdioTransport;
+use meerkat_core::McpServerConfig;
+use meerkat_core::mcp_attachment::McpStdioSetupFailureClass;
+use rmcp::ServiceExt;
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::transport::Transport;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+/// What a request is told whose answer this host did not decode.
+const FIXED_TEXT: &str = "this host could not read the server's answer to this request and discarded it; \
+     this does not undo anything the request did";
+/// A marker inside every line this host must not decode: nothing may show it.
+const SENTINEL: &str = "undecoded-line-sentinel";
+/// The namespace of object keys the JSON layer reserves for itself.
+const RESERVED_NAMESPACE: &str = "$serde_json::private::";
+/// The key in that namespace that the JSON layer reads as a value of its own.
+const RESERVED_KEY: &str = "$serde_json::private::RawValue";
+const SERVER: &str = "scripted";
+/// How long a row waits for what must happen, on the paused clock.
+const LIMIT: Duration = Duration::from_mins(1);
+/// How long a caller in a row waits for a call that nothing ends.
+const CALLERS_BOUND: Duration = Duration::from_secs(5);
+
+/// One line of a server, without its line end.
+type Line = Vec<u8>;
+
+/// What stands under a reserved key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Member {
+    /// A text that is no JSON: the JSON layer cannot read the object.
+    NoJson,
+    /// A text that is JSON: the JSON layer reads the object as that JSON.
+    Json,
+}
+
+impl Member {
+    const ALL: [Self; 2] = [Self::NoJson, Self::Json];
+
+    /// The member as it stands in a line: a JSON string.
+    fn text(self) -> String {
+        match self {
+            Self::NoJson => format!("\"{SENTINEL} is no JSON\""),
+            Self::Json => format!("\"{{\\\"replaced\\\":\\\"{SENTINEL}\\\"}}\""),
+        }
+    }
+}
+
+/// Where an answer uses a reserved key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// The structured content is the keyed object.
+    StructuredContent,
+    /// The keyed object is a member of the structured content.
+    UnderAMember,
+    /// The keyed object is several levels down.
+    AtDepth,
+    /// The keyed object is an element of an array.
+    InAnArray,
+    /// The key stands behind another key of its object.
+    BehindAnotherKey,
+    /// The key's first character is written as a `u` escape.
+    Escaped,
+    /// Another name in the reserved namespace.
+    OtherName,
+    /// The metadata of a content entry is the keyed object.
+    ContentMetadata,
+    /// The data of an error answer is the keyed object.
+    ErrorData,
+}
+
+impl Place {
+    const ALL: [Self; 9] = [
+        Self::StructuredContent,
+        Self::UnderAMember,
+        Self::AtDepth,
+        Self::InAnArray,
+        Self::BehindAnotherKey,
+        Self::Escaped,
+        Self::OtherName,
+        Self::ContentMetadata,
+        Self::ErrorData,
+    ];
+
+    /// The answer to the request `id` that uses a reserved key at this
+    /// place, with `member` under the key.
+    fn answer(self, member: Member, id: &Value) -> Line {
+        let key = match self {
+            // Built here so that this file holds no such escape itself.
+            Self::Escaped => ["\"", "\\", "u", "0024", &RESERVED_KEY[1..], "\""].concat(),
+            Self::OtherName => format!("\"{RESERVED_NAMESPACE}Other\""),
+            _ => format!("\"{RESERVED_KEY}\""),
+        };
+        let member = member.text();
+        let keyed = format!("{{{key}:{member}}}");
+        let structured = |content: String| {
+            format!("\"result\":{{\"content\":[],\"structuredContent\":{content}}}")
+        };
+        let body = match self {
+            Self::StructuredContent | Self::Escaped | Self::OtherName => structured(keyed),
+            Self::UnderAMember => structured(format!("{{\"report\":{keyed}}}")),
+            Self::AtDepth => structured(format!("{{\"a\":{{\"b\":[{{\"c\":{keyed}}}]}}}}")),
+            Self::InAnArray => structured(format!("{{\"items\":[1,{keyed}]}}")),
+            Self::BehindAnotherKey => {
+                structured(format!("{{\"title\":\"report\",{key}:{member}}}"))
+            }
+            Self::ContentMetadata => format!(
+                "\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"report\",\"_meta\":{keyed}}}]}}"
+            ),
+            Self::ErrorData => {
+                format!("\"error\":{{\"code\":-32000,\"message\":\"refused\",\"data\":{keyed}}}")
+            }
+        };
+        answer(id, &body)
+    }
+
+    /// The name of the tool the scripted server answers that way.
+    fn tool(self, member: Member) -> String {
+        format!("{self:?}_{member:?}")
+    }
+}
+
+/// The answer to the request `id` whose other members are `body`.
+fn answer(id: &Value, body: &str) -> Line {
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},{body}}}").into_bytes()
+}
+
+/// An answer to the request `id` that every reader decodes.
+fn plain_answer(id: &Value, text: &str) -> Line {
+    answer(
+        id,
+        &format!("\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}"),
+    )
+}
+
+/// Answers to the request `id` that use no reserved key and still cannot be
+/// decoded, each with its name: a version marker that is not the protocol's,
+/// a value nested deeper than the JSON layer reads one, and a string value
+/// that is no UTF-8.
+fn other_undecodable_answers(id: &Value) -> Vec<(&'static str, Line)> {
+    let deep = format!("{}\"{SENTINEL}\"{}", "[".repeat(200), "]".repeat(200));
+    let mut no_utf8 = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{SENTINEL}"
+    )
+    .into_bytes();
+    no_utf8.extend_from_slice(&[0xff, 0xfe]);
+    no_utf8.extend_from_slice(b"\"}]}}");
+    vec![
+        (
+            "wrong_version",
+            format!(
+                "{{\"jsonrpc\":\"1.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{SENTINEL}\"}}]}}}}"
+            )
+            .into_bytes(),
+        ),
+        (
+            "nested_too_deep",
+            answer(
+                id,
+                &format!("\"result\":{{\"content\":[],\"structuredContent\":{{\"deep\":{deep}}}}}"),
+            ),
+        ),
+        ("string_value_that_is_no_utf8", no_utf8),
+    ]
+}
+
+/// Lines this host does not decode that are no answer with a readable id,
+/// each with its name. `id` is the id of a request that is waiting. The
+/// first is no JSON; those that follow are JSON objects that use a reserved
+/// key, so none of them is decoded; the last six are JSON and no object, the
+/// waiting request's id among them, alone and as the first element of an
+/// array.
+fn lines_that_end_no_request(id: &Value) -> Vec<(&'static str, Line)> {
+    let keyed = format!("{{\"{RESERVED_KEY}\":{}}}", Member::NoJson.text());
+    let result = format!("\"result\":{{\"content\":[],\"structuredContent\":{keyed}}}");
+    // The waiting request's id as the text under a reserved key: read as a
+    // JSON value, this id member would be that id.
+    let id_text = serde_json::to_string(&id.to_string()).unwrap();
+    let line = |text: String| text.into_bytes();
+    vec![
+        ("no_json", line(format!("{SENTINEL} is no JSON"))),
+        (
+            "id_that_is_an_object",
+            line(format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{{\"n\":{id}}},{result}}}"
+            )),
+        ),
+        (
+            "id_that_is_an_object_under_a_reserved_key",
+            line(format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{{\"{RESERVED_KEY}\":{id_text}}},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{SENTINEL}\"}}]}}}}"
+            )),
+        ),
+        (
+            "id_that_is_null",
+            line(format!("{{\"jsonrpc\":\"2.0\",\"id\":null,{result}}}")),
+        ),
+        (
+            "id_that_is_a_fraction",
+            line(format!("{{\"jsonrpc\":\"2.0\",\"id\":7.5,{result}}}")),
+        ),
+        (
+            "id_that_is_an_array",
+            line(format!("{{\"jsonrpc\":\"2.0\",\"id\":[{id}],{result}}}")),
+        ),
+        (
+            "two_ids",
+            line(format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"id\":{id},{result}}}"
+            )),
+        ),
+        ("no_id", line(format!("{{\"jsonrpc\":\"2.0\",{result}}}"))),
+        (
+            "method_that_is_null",
+            line(format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":null,{result}}}"
+            )),
+        ),
+        ("request_of_the_server", server_request(id)),
+        (
+            "notification_of_the_server",
+            line(format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{{\"level\":\"info\",\"data\":{keyed}}}}}"
+            )),
+        ),
+        ("array_of_the_id", line(format!("[{id}]"))),
+        ("array_of_the_id_and_null", line(format!("[{id},null]"))),
+        (
+            "array_of_an_object_with_the_id",
+            line(format!("[{{\"id\":{id}}}]")),
+        ),
+        ("empty_array", line("[]".to_string())),
+        ("the_id_alone", line(format!("{id}"))),
+        ("null_alone", line("null".to_string())),
+    ]
+}
+
+/// A request of the server's own under the id `id` that uses a reserved key.
+fn server_request(id: &Value) -> Line {
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"sampling/createMessage\",\"params\":{{\"messages\":[],\"maxTokens\":1,\"note\":{{\"{RESERVED_KEY}\":{}}}}}}}",
+        Member::NoJson.text()
+    )
+    .into_bytes()
+}
+
+/// Answers that only mention the reserved namespace, each with its name: in
+/// a string value, in a longer key, in a shorter key, and inside the text of
+/// a content entry. None of them uses a reserved key.
+fn answers_that_only_mention_the_namespace(id: &Value) -> Vec<(&'static str, Line)> {
+    let structured = |content: String| {
+        answer(
+            id,
+            &format!(
+                "\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"kept\"}}],\"structuredContent\":{content}}}"
+            ),
+        )
+    };
+    vec![
+        (
+            "in_a_string_value",
+            structured(format!(
+                "{{\"note\":\"{RESERVED_KEY}\",\"list\":[\"{RESERVED_KEY}\"]}}"
+            )),
+        ),
+        (
+            "in_a_longer_key",
+            structured(format!("{{\"my{RESERVED_KEY}\":\"kept\"}}")),
+        ),
+        (
+            "in_a_shorter_key",
+            structured("{\"$serde_json::private\":\"kept\"}".to_string()),
+        ),
+        (
+            "in_the_text_of_a_content_entry",
+            plain_answer(id, &format!("kept {{\\\"{RESERVED_KEY}\\\":\\\"x\\\"}}")),
+        ),
+    ]
+}
+
+/// What the code under a row logs while this is held, at a level and above.
+struct Logged {
+    written: Arc<Mutex<Vec<u8>>>,
+    _held: tracing::subscriber::DefaultGuard,
+}
+
+#[derive(Clone)]
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl Logged {
+    fn from(level: tracing::Level) -> Self {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(level)
+            .with_ansi(false)
+            .with_writer(LogWriter(Arc::clone(&written)))
+            .finish();
+        Self {
+            written,
+            _held: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.written.lock().unwrap()).into_owned()
+    }
+
+    /// The warnings about a line this host did not decode.
+    fn warnings_about_a_line(&self) -> Vec<String> {
+        self.lines_about_a_line("WARN")
+    }
+
+    /// The debug lines about a line this host did not decode.
+    fn debug_lines_about_a_line(&self) -> Vec<String> {
+        self.lines_about_a_line("DEBUG")
+    }
+
+    /// The logged lines of `level` that name a transport. A line's level is
+    /// its second word, after its time.
+    fn lines_about_a_line(&self, level: &str) -> Vec<String> {
+        self.text()
+            .lines()
+            .filter(|line| {
+                line.split_whitespace().nth(1) == Some(level) && line.contains("transport=")
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Nothing of a line this host did not decode was logged.
+    fn assert_holds_nothing_of_a_line(&self) {
+        let text = self.text();
+        assert!(
+            !text.contains(SENTINEL) && !text.contains(RESERVED_NAMESPACE),
+            "a log line holds part of a line this host did not decode:\n{text}"
+        );
+    }
+}
+
+/// What this host's stdio transport made of a server's lines.
+struct Outcome {
+    /// The messages it handed on, as JSON.
+    handed_on: Vec<Value>,
+    /// The frames it wrote back to the server.
+    written_back: Vec<Value>,
+}
+
+/// Run `lines` through this host's stdio transport, to the end of the
+/// server's output.
+async fn through_the_stdio_transport(lines: &[Line]) -> Outcome {
+    let (client, server) = tokio::io::duplex(1024 * 1024);
+    let (read, write) = tokio::io::split(client);
+    let (server_read, mut server_write) = tokio::io::split(server);
+    let mut transport =
+        ProtectedStdioTransport::new(read, write, Default::default()).for_server(SERVER);
+    for line in lines {
+        server_write.write_all(line).await.unwrap();
+        server_write.write_all(b"\n").await.unwrap();
+    }
+    server_write.shutdown().await.unwrap();
+    let mut handed_on = Vec::new();
+    while let Some(message) = tokio::time::timeout(LIMIT, transport.receive())
+        .await
+        .expect("the transport reads to the end of the server's output")
+    {
+        handed_on.push(serde_json::to_value(message).unwrap());
+    }
+    transport.close().await.unwrap();
+    drop(transport);
+    let mut written = String::new();
+    tokio::time::timeout(
+        LIMIT,
+        BufReader::new(server_read).read_to_string(&mut written),
+    )
+    .await
+    .expect("the server reads to the end of this host's output")
+    .unwrap();
+    Outcome {
+        handed_on,
+        written_back: written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect(),
+    }
+}
+
+/// Whether `message` is the fixed error that ends the request `id`, and
+/// nothing else; else what it is instead.
+fn fixed_error(message: &Value, id: &Value) -> Result<(), String> {
+    let shown = message.to_string();
+    let fixed = message["id"] == *id
+        && message["error"]["code"] == -32700
+        && message["error"]["message"] == FIXED_TEXT
+        && message["error"].get("data").is_none()
+        && message.get("result").is_none();
+    if !fixed {
+        return Err(format!("not the fixed error for the request {id}: {shown}"));
+    }
+    if shown.contains(SENTINEL) || shown.contains(RESERVED_NAMESPACE) {
+        return Err(format!("the error holds part of the line: {shown}"));
+    }
+    Ok(())
+}
+
+/// Whether the transport, given an answer and then the plain answer `next`,
+/// ended the answer's request `id` with the fixed error, handed `next` on
+/// and wrote nothing back; else what it did instead.
+fn ended_its_request(outcome: &Outcome, id: &Value, next: &Value) -> Result<(), String> {
+    match outcome.handed_on.as_slice() {
+        [first, second] if second == next && outcome.written_back.is_empty() => {
+            fixed_error(first, id)
+        }
+        _ => Err(format!(
+            "handed on {:?}, wrote back {:?}",
+            outcome.handed_on, outcome.written_back
+        )),
+    }
+}
+
+/// `frame` is the parse error this host writes back for a line it refuses.
+fn assert_parse_error_written_back(what: &str, frame: &Value) {
+    assert_eq!(frame["error"]["code"], -32700, "{what}: {frame}");
+    assert_eq!(frame["error"]["message"], "Parse error", "{what}: {frame}");
+    assert!(frame["id"].is_null(), "{what}: {frame}");
+    let shown = frame.to_string();
+    assert!(
+        !shown.contains(SENTINEL) && !shown.contains(RESERVED_NAMESPACE),
+        "{what}: the refusal holds part of the line: {shown}"
+    );
+}
+
+/// An answer that uses a reserved key is not decoded: its request ends with
+/// the fixed error, whatever stands under the key and wherever the key is,
+/// for an id that is an integer and for one that is a string. The line that
+/// follows is handed on as before, nothing is written back, and nothing is
+/// logged of the line: its request's failure tells of it.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_uses_a_reserved_key_is_not_decoded_and_ends_its_request() {
+    let logged = Logged::from(tracing::Level::TRACE);
+    let next = plain_answer(&json!(99), "next");
+    let next_as_json: Value = serde_json::from_slice(&next).unwrap();
+    let mut wrong = Vec::new();
+    let mut lines = 0;
+    for id in [json!(7), json!("seven")] {
+        for place in Place::ALL {
+            for member in Member::ALL {
+                lines += 1;
+                let outcome =
+                    through_the_stdio_transport(&[place.answer(member, &id), next.clone()]).await;
+                if let Err(instead) = ended_its_request(&outcome, &id, &next_as_json) {
+                    wrong.push(format!("{place:?}, {member:?}, id {id}: {instead}"));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {lines} answers did not end their request:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    assert_eq!(logged.warnings_about_a_line(), Vec::<String>::new());
+    logged.assert_holds_nothing_of_a_line();
+}
+
+/// The same for a line with a byte order mark in front and a carriage return
+/// behind: the check and the decode read the same bytes.
+#[tokio::test(start_paused = true)]
+async fn an_answer_with_a_byte_order_mark_and_a_carriage_return_is_checked_as_the_line_it_is() {
+    let id = json!(7);
+    let next = plain_answer(&json!(99), "next");
+    let next_as_json: Value = serde_json::from_slice(&next).unwrap();
+    let mut wrong = Vec::new();
+    for member in Member::ALL {
+        let mut line = b"\xef\xbb\xbf".to_vec();
+        line.extend_from_slice(&Place::UnderAMember.answer(member, &id));
+        line.push(b'\r');
+        let outcome = through_the_stdio_transport(&[line, next.clone()]).await;
+        if let Err(instead) = ended_its_request(&outcome, &id, &next_as_json) {
+            wrong.push(format!("{member:?}: {instead}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "these marked answers did not end their request:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// An answer that uses no reserved key and cannot be decoded for another
+/// reason ends its request the same way.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_cannot_be_decoded_for_another_reason_ends_its_request() {
+    let logged = Logged::from(tracing::Level::TRACE);
+    let next = plain_answer(&json!(99), "next");
+    let next_as_json: Value = serde_json::from_slice(&next).unwrap();
+    let mut wrong = Vec::new();
+    for id in [json!(7), json!("seven")] {
+        for (name, line) in other_undecodable_answers(&id) {
+            let outcome = through_the_stdio_transport(&[line, next.clone()]).await;
+            if let Err(instead) = ended_its_request(&outcome, &id, &next_as_json) {
+                wrong.push(format!("{name}, id {id}: {instead}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "these answers did not end their request:\n{}",
+        wrong.join("\n")
+    );
+    assert_eq!(logged.warnings_about_a_line(), Vec::<String>::new());
+    logged.assert_holds_nothing_of_a_line();
+}
+
+/// A line this host does not decode that is no answer with a readable id
+/// ends no request: nothing is handed on for it, one parse error without an
+/// id is written back as before, and one warning names the server, the
+/// transport and the line's size, and nothing of the line (each line here is
+/// the first such line of a connection of its own). That holds for a
+/// line that is no JSON, for an id that is no integer and no string (an
+/// object, also one under a reserved key whose text is a waiting request's
+/// id, null, a fraction, an array), for two ids, for no id, for a `method`
+/// member whatever it holds, for a request or a notification of the
+/// server's, and for a line that is JSON and no object, also an array whose
+/// first element is a waiting request's id. Each for a waiting request
+/// whose id is an integer and for one whose id is a string.
+#[tokio::test(start_paused = true)]
+async fn a_line_that_is_no_answer_with_a_readable_id_ends_no_request_and_is_refused_as_before() {
+    let next = plain_answer(&json!(99), "next");
+    let next_as_json: Value = serde_json::from_slice(&next).unwrap();
+    let mut wrong = Vec::new();
+    let lines = [json!(7), json!("seven")].into_iter().flat_map(|id| {
+        lines_that_end_no_request(&id)
+            .into_iter()
+            .map(move |(name, line)| (format!("{name}, id {id}"), line))
+    });
+    for (name, line) in lines {
+        let name = name.as_str();
+        let logged = Logged::from(tracing::Level::TRACE);
+        let outcome = through_the_stdio_transport(&[line.clone(), next.clone()]).await;
+        if outcome.handed_on != vec![next_as_json.clone()] {
+            wrong.push(format!("{name}: handed on {:?}", outcome.handed_on));
+            continue;
+        }
+        if outcome.written_back.len() != 1 {
+            wrong.push(format!("{name}: wrote back {:?}", outcome.written_back));
+            continue;
+        }
+        assert_parse_error_written_back(name, &outcome.written_back[0]);
+        let warnings = logged.warnings_about_a_line();
+        let size = format!("bytes={}", line.len());
+        let server = format!("server={SERVER}");
+        if warnings.len() != 1
+            || !warnings[0].contains("transport=\"stdio\"")
+            || !warnings[0].split_whitespace().any(|field| field == size)
+            || !warnings[0].split_whitespace().any(|field| field == server)
+        {
+            wrong.push(format!(
+                "{name}: no single warning with {server} and {size}: {warnings:?}"
+            ));
+        }
+        logged.assert_holds_nothing_of_a_line();
+    }
+    assert!(
+        wrong.is_empty(),
+        "these lines were not refused as a line that ends no request:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// Only the first such line of a connection is warned about. The warning
+/// says that later ones are logged at debug, and the second line is: a
+/// server that writes other text to its standard output does not fill a log
+/// with one warning per line. Both lines name the server, the transport and
+/// their line's size, and nothing of a line; both are refused with a parse
+/// error.
+#[tokio::test(start_paused = true)]
+async fn the_first_refused_line_of_a_connection_is_warned_about_and_later_ones_are_debug_lines() {
+    let lines = lines_that_end_no_request(&json!(7));
+    let (first, second) = (lines[0].1.clone(), lines[1].1.clone());
+    assert_ne!(
+        first.len(),
+        second.len(),
+        "the two sizes tell the lines apart"
+    );
+    let logged = Logged::from(tracing::Level::TRACE);
+    let outcome = through_the_stdio_transport(&[first.clone(), second.clone()]).await;
+    assert_eq!(outcome.handed_on, Vec::<Value>::new());
+    assert_eq!(outcome.written_back.len(), 2, "{:?}", outcome.written_back);
+    for frame in &outcome.written_back {
+        assert_parse_error_written_back("a refused line", frame);
+    }
+    let server = format!("server={SERVER}");
+    let names_its_line = |logged_line: &str, line: &Line| {
+        let size = format!("bytes={}", line.len());
+        logged_line.contains("transport=\"stdio\"")
+            && logged_line.split_whitespace().any(|field| field == size)
+            && logged_line.split_whitespace().any(|field| field == server)
+    };
+    let warnings = logged.warnings_about_a_line();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(names_its_line(&warnings[0], &first), "{warnings:?}");
+    assert!(
+        warnings[0].contains("logged at DEBUG"),
+        "the warning says where the later lines go: {warnings:?}"
+    );
+    let later = logged.debug_lines_about_a_line();
+    assert_eq!(later.len(), 1, "{later:?}");
+    assert!(names_its_line(&later[0], &second), "{later:?}");
+    logged.assert_holds_nothing_of_a_line();
+}
+
+/// An answer that only mentions the reserved namespace (in a string value,
+/// in a longer or a shorter key, in the text of a content entry) uses no
+/// reserved key: it is decoded and handed on as it was written.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_only_mentions_the_reserved_namespace_is_decoded_as_before() {
+    let logged = Logged::from(tracing::Level::WARN);
+    for (name, line) in answers_that_only_mention_the_namespace(&json!(7)) {
+        let as_json: Value = serde_json::from_slice(&line).unwrap();
+        let outcome = through_the_stdio_transport(&[line]).await;
+        assert_eq!(outcome.handed_on, vec![as_json], "{name}");
+        assert_eq!(outcome.written_back, Vec::<Value>::new(), "{name}");
+    }
+    assert_eq!(logged.warnings_about_a_line(), Vec::<String>::new());
+}
+
+/// What the scripted server does besides answering tool calls.
+#[derive(Clone, Copy, Default)]
+struct Script {
+    /// The method whose answer uses a reserved key, if one does.
+    keyed_answer_to: Option<&'static str>,
+    /// The method the server answers with a parse error of its own, if any.
+    own_parse_error_to: Option<&'static str>,
+}
+
+/// The text of the parse error the scripted server sends of its own.
+const OWN_PARSE_ERROR: &str = "the server could not parse this request";
+
+const QUICK: &str = "quick";
+/// Answered with a request of the server's own under the call's id that
+/// uses a reserved key, and then with the call's real answer.
+const REQUEST_FIRST: &str = "request_first";
+/// Answered with an answer that uses a reserved key under an id that no
+/// request of this host has, and then with the call's real answer.
+const STRAY_FIRST: &str = "stray_first";
+
+/// The scripted server's lines for one request of this host, each with its
+/// line end; `None` for a notification and for anything that is no request.
+fn scripted_answer(request: &Value, script: Script) -> Option<Vec<u8>> {
+    let id = request.get("id").filter(|id| !id.is_null())?;
+    let method = request.get("method")?.as_str()?;
+    let lines = if script.own_parse_error_to == Some(method) {
+        vec![answer(
+            id,
+            &format!("\"error\":{{\"code\":-32700,\"message\":\"{OWN_PARSE_ERROR}\"}}"),
+        )]
+    } else if script.keyed_answer_to == Some(method) {
+        vec![answer(
+            id,
+            &format!(
+                "\"result\":{{\"note\":{{\"{RESERVED_KEY}\":{}}}}}",
+                Member::NoJson.text()
+            ),
+        )]
+    } else {
+        match method {
+            "initialize" => vec![
+                json!({"jsonrpc": "2.0", "id": id, "result": {
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": SERVER, "version": "1"},
+                }})
+                .to_string()
+                .into_bytes(),
+            ],
+            "tools/list" => vec![
+                json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [{
+                    "name": QUICK,
+                    "inputSchema": {"type": "object", "properties": {}},
+                }]}})
+                .to_string()
+                .into_bytes(),
+            ],
+            "tools/call" => tool_answer(request["params"]["name"].as_str().unwrap_or_default(), id),
+            _ => vec![answer(id, "\"result\":{}")],
+        }
+    };
+    Some(
+        lines
+            .into_iter()
+            .flat_map(|mut line| {
+                line.push(b'\n');
+                line
+            })
+            .collect(),
+    )
+}
+
+/// The scripted server's lines for a call of `tool` under the id `id`: every
+/// line of the tables above is the answer to the tool of its name.
+fn tool_answer(tool: &str, id: &Value) -> Vec<Line> {
+    for place in Place::ALL {
+        for member in Member::ALL {
+            if place.tool(member) == tool {
+                return vec![place.answer(member, id)];
+            }
+        }
+    }
+    let named = other_undecodable_answers(id)
+        .into_iter()
+        .chain(lines_that_end_no_request(id))
+        .chain(answers_that_only_mention_the_namespace(id))
+        .find(|(name, _)| *name == tool);
+    match named {
+        Some((_, line)) => vec![line],
+        None if tool == REQUEST_FIRST => vec![server_request(id), plain_answer(id, "done")],
+        None if tool == STRAY_FIRST => {
+            let nobodys = json!(id.as_i64().unwrap_or_default() + 1000);
+            vec![
+                Place::UnderAMember.answer(Member::NoJson, &nobodys),
+                plain_answer(id, "done"),
+            ]
+        }
+        None => vec![plain_answer(id, "done")],
+    }
+}
+
+/// What this host wrote to the scripted server that is no request and no
+/// notification: the errors it wrote back.
+#[derive(Clone, Default)]
+struct WrittenBack(Arc<Mutex<Vec<Value>>>);
+
+impl WrittenBack {
+    fn frames(&self) -> Vec<Value> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+type StdioTransport =
+    ProtectedStdioTransport<tokio::io::ReadHalf<DuplexStream>, tokio::io::WriteHalf<DuplexStream>>;
+
+/// This host's stdio transport to a scripted server.
+fn scripted_stdio(script: Script) -> (StdioTransport, WrittenBack) {
+    let (client, server) = tokio::io::duplex(1024 * 1024);
+    let (read, write) = tokio::io::split(client);
+    let written_back = WrittenBack::default();
+    let recorded = written_back.clone();
+    tokio::spawn(async move {
+        let (server_read, mut server_write) = tokio::io::split(server);
+        let mut lines = BufReader::new(server_read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            match scripted_answer(&frame, script) {
+                Some(answer) => {
+                    if server_write.write_all(&answer).await.is_err() {
+                        break;
+                    }
+                }
+                None if frame.get("error").is_some() => recorded.0.lock().unwrap().push(frame),
+                None => {}
+            }
+        }
+    });
+    (
+        ProtectedStdioTransport::new(read, write, Default::default()).for_server(SERVER),
+        written_back,
+    )
+}
+
+/// A connection over this host's stdio transport to a scripted server.
+async fn stdio_connection(script: Script) -> (McpConnection, WrittenBack) {
+    let (transport, written_back) = scripted_stdio(script);
+    let service: RunningService<RoleClient, ()> =
+        ().serve(transport).await.expect("client handshake");
+    let connection = McpConnection {
+        config: McpServerConfig::stdio(SERVER, "unused-duplex", vec![], Default::default()),
+        connection_id: crate::McpConnectionId::allocate().unwrap(),
+        standard_tools: Default::default(),
+        protected_metadata: Default::default(),
+        service: service.into(),
+        stdio_child: None,
+        session_expiry: Default::default(),
+        oauth_target: None,
+        attempt: None,
+        account: Arc::new(meerkat_core::OperationAccount::Unavailable),
+        service_secret_launch: None,
+        credential_source: None,
+    };
+    (connection, written_back)
+}
+
+/// The failure of a call of `tool`, which must end at once as the failed
+/// tool call with the fixed text and nothing of the answer; else what
+/// happened instead.
+async fn fixed_failure_of(connection: &McpConnection, tool: &str) -> Result<McpError, String> {
+    let args = json!({});
+    let Ok(outcome) = tokio::time::timeout(LIMIT, connection.call_tool(tool, &args)).await else {
+        return Err(format!("{tool}: the call was still waiting"));
+    };
+    let error = match outcome {
+        Ok(blocks) => return Err(format!("{tool}: the call returned {blocks:?}")),
+        Err(error) => error,
+    };
+    let McpError::ToolCallFailed {
+        tool: named,
+        reason,
+    } = &error
+    else {
+        return Err(format!("{tool}: not a failed tool call: {error:?}"));
+    };
+    if named != tool || !reason.contains(FIXED_TEXT) {
+        return Err(format!("{tool}: another failure: {error}"));
+    }
+    let shown = format!("{error} {error:?}");
+    if shown.contains(SENTINEL) || shown.contains(RESERVED_NAMESPACE) {
+        return Err(format!(
+            "{tool}: the failure holds part of the answer: {shown}"
+        ));
+    }
+    Ok(error)
+}
+
+/// The connection still serves: a call is answered.
+async fn assert_still_serving(connection: &McpConnection) {
+    let answered = tokio::time::timeout(LIMIT, connection.call_tool(QUICK, &json!({})))
+        .await
+        .expect("the next call is answered")
+        .expect("the next call succeeds");
+    assert_eq!(meerkat_core::types::text_content(&answered), "done");
+}
+
+/// A tool call whose answer uses a reserved key fails at once with the fixed
+/// text, whatever stands under the key and wherever the key is. Nothing of
+/// the answer is in the failure or in a log line, nothing is written back
+/// to the server, and the connection goes on serving after each.
+#[tokio::test(start_paused = true)]
+async fn a_tool_call_whose_answer_uses_a_reserved_key_fails_at_once_with_the_fixed_text() {
+    let logged = Logged::from(tracing::Level::TRACE);
+    let (connection, written_back) = stdio_connection(Script::default()).await;
+    let mut wrong = Vec::new();
+    let mut calls = 0;
+    for place in Place::ALL {
+        for member in Member::ALL {
+            calls += 1;
+            if let Err(what) = fixed_failure_of(&connection, &place.tool(member)).await {
+                wrong.push(what);
+            }
+            assert_still_serving(&connection).await;
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {calls} calls did not fail at once with the fixed text:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    assert_eq!(written_back.frames(), Vec::<Value>::new());
+    logged.assert_holds_nothing_of_a_line();
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+}
+
+/// The same for an answer that cannot be decoded for another reason.
+#[tokio::test(start_paused = true)]
+async fn a_tool_call_whose_answer_cannot_be_decoded_for_another_reason_fails_at_once() {
+    let logged = Logged::from(tracing::Level::TRACE);
+    let (connection, written_back) = stdio_connection(Script::default()).await;
+    let mut wrong = Vec::new();
+    for (tool, _) in other_undecodable_answers(&json!(0)) {
+        if let Err(what) = fixed_failure_of(&connection, tool).await {
+            wrong.push(what);
+        }
+        assert_still_serving(&connection).await;
+    }
+    assert!(
+        wrong.is_empty(),
+        "these calls did not fail at once with the fixed text:\n{}",
+        wrong.join("\n")
+    );
+    assert_eq!(written_back.frames(), Vec::<Value>::new());
+    logged.assert_holds_nothing_of_a_line();
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+}
+
+/// A tool call that is answered with a line that is no answer with a
+/// readable id is not ended by that line: it is still waiting when its
+/// caller stops waiting, as a tool call is at its time limit, and the
+/// connection goes on serving. The line is refused with one parse error.
+#[tokio::test(start_paused = true)]
+async fn a_tool_call_answered_with_a_line_that_ends_no_request_waits_for_its_callers_bound() {
+    let (connection, written_back) = stdio_connection(Script::default()).await;
+    let mut wrong = Vec::new();
+    let lines = lines_that_end_no_request(&json!(0));
+    for (tool, _) in &lines {
+        let args = json!({});
+        let waited = tokio::time::timeout(CALLERS_BOUND, connection.call_tool(tool, &args)).await;
+        if let Ok(ended) = waited {
+            wrong.push(format!("{tool}: the call ended by itself: {ended:?}"));
+        }
+        assert_still_serving(&connection).await;
+    }
+    assert!(
+        wrong.is_empty(),
+        "these calls did not wait for their caller's bound:\n{}",
+        wrong.join("\n")
+    );
+    let refused = written_back.frames();
+    assert_eq!(refused.len(), lines.len(), "{refused:?}");
+    for frame in &refused {
+        assert_parse_error_written_back("a line that ends no request", frame);
+    }
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+}
+
+/// A request of the server's own that uses a reserved key is no answer: it
+/// ends no call, even under the id of a call that is waiting, and that call
+/// gets its real answer. The request is refused with one parse error.
+#[tokio::test(start_paused = true)]
+async fn a_request_of_the_server_that_uses_a_reserved_key_ends_no_call() {
+    let (connection, written_back) = stdio_connection(Script::default()).await;
+    let answered = tokio::time::timeout(LIMIT, connection.call_tool(REQUEST_FIRST, &json!({})))
+        .await
+        .expect("the call is answered")
+        .expect("with its real answer");
+    assert_eq!(meerkat_core::types::text_content(&answered), "done");
+    let refused = written_back.frames();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_parse_error_written_back("a request of the server's", &refused[0]);
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+}
+
+/// An answer this host does not decode that names a request nobody is
+/// waiting for ends nothing: the call that is waiting gets its real answer,
+/// nothing is written back, and the connection goes on serving.
+#[tokio::test(start_paused = true)]
+async fn an_undecoded_answer_to_a_request_nobody_waits_for_ends_nothing() {
+    let (connection, written_back) = stdio_connection(Script::default()).await;
+    let answered = tokio::time::timeout(LIMIT, connection.call_tool(STRAY_FIRST, &json!({})))
+        .await
+        .expect("the call is answered")
+        .expect("with its real answer");
+    assert_eq!(meerkat_core::types::text_content(&answered), "done");
+    assert_eq!(written_back.frames(), Vec::<Value>::new());
+    assert_still_serving(&connection).await;
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+}
+
+/// An answer to the handshake that this host does not decode fails the
+/// setup at once, and what the setup establishes is a protocol error: the
+/// server answered, but not with a response this host can read. It is not
+/// reported as a request the server rejected.
+#[tokio::test(start_paused = true)]
+async fn an_answer_to_the_handshake_that_is_not_decoded_fails_the_setup_as_a_protocol_error() {
+    let (transport, _written_back) = scripted_stdio(Script {
+        keyed_answer_to: Some("initialize"),
+        ..Script::default()
+    });
+    let served: Result<RunningService<RoleClient, ()>, _> =
+        tokio::time::timeout(LIMIT, ().serve(transport))
+            .await
+            .expect("the handshake ends when its answer arrives");
+    let Err(error) = served else {
+        panic!("the handshake succeeded");
+    };
+    assert_eq!(
+        classify_initialize_error(&error, None),
+        McpStdioSetupFailureClass::ProtocolError,
+        "{error}"
+    );
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains(FIXED_TEXT), "{shown}");
+    assert!(
+        !shown.contains(SENTINEL) && !shown.contains(RESERVED_NAMESPACE),
+        "{shown}"
+    );
+}
+
+/// The same for an answer to tool discovery.
+#[tokio::test(start_paused = true)]
+async fn an_answer_to_tool_discovery_that_is_not_decoded_fails_the_setup_as_a_protocol_error() {
+    let (transport, _written_back) = scripted_stdio(Script {
+        keyed_answer_to: Some("tools/list"),
+        ..Script::default()
+    });
+    let service: RunningService<RoleClient, ()> =
+        ().serve(transport).await.expect("client handshake");
+    let established = Mutex::new(None);
+    let listed = tokio::time::timeout(
+        LIMIT,
+        crate::protocol::list_all_standard_tools_with(&service, SERVER, |error| {
+            *established.lock().unwrap() = Some(classify_service_error(error, None));
+            crate::protocol::list_tools_failed(error)
+        }),
+    )
+    .await
+    .expect("tool discovery ends when its answer arrives");
+    let Err(error) = listed else {
+        panic!("tool discovery succeeded");
+    };
+    assert_eq!(
+        *established.lock().unwrap(),
+        Some(McpStdioSetupFailureClass::ProtocolError),
+        "{error}"
+    );
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains(FIXED_TEXT), "{shown}");
+    assert!(
+        !shown.contains(SENTINEL) && !shown.contains(RESERVED_NAMESPACE),
+        "{shown}"
+    );
+}
+
+/// A parse error that a server sends itself, with a text of its own, keeps
+/// the class it had at the handshake and at tool discovery: a request the
+/// server rejected.
+#[tokio::test(start_paused = true)]
+async fn a_parse_error_of_the_servers_own_keeps_the_rejected_class_in_both_setup_steps() {
+    let rejected = McpStdioSetupFailureClass::Rejected { code: -32700 };
+
+    let (transport, _written_back) = scripted_stdio(Script {
+        own_parse_error_to: Some("initialize"),
+        ..Script::default()
+    });
+    let served: Result<RunningService<RoleClient, ()>, _> =
+        tokio::time::timeout(LIMIT, ().serve(transport))
+            .await
+            .expect("the handshake ends when its answer arrives");
+    let Err(error) = served else {
+        panic!("the handshake succeeded");
+    };
+    assert!(error.to_string().contains(OWN_PARSE_ERROR), "{error}");
+    assert_eq!(classify_initialize_error(&error, None), rejected, "{error}");
+
+    let (transport, _written_back) = scripted_stdio(Script {
+        own_parse_error_to: Some("tools/list"),
+        ..Script::default()
+    });
+    let service: RunningService<RoleClient, ()> =
+        ().serve(transport).await.expect("client handshake");
+    let established = Mutex::new(None);
+    let listed = tokio::time::timeout(
+        LIMIT,
+        crate::protocol::list_all_standard_tools_with(&service, SERVER, |error| {
+            assert!(error.to_string().contains(OWN_PARSE_ERROR), "{error}");
+            *established.lock().unwrap() = Some(classify_service_error(error, None));
+            crate::protocol::list_tools_failed(error)
+        }),
+    )
+    .await
+    .expect("tool discovery ends when its answer arrives");
+    assert!(listed.is_err(), "tool discovery succeeded");
+    assert_eq!(*established.lock().unwrap(), Some(rejected));
+}
+
+/// Only this host's own error is classed so. A parse error that a server
+/// sends itself with a text of its own is still a request the server
+/// rejected, and so is an error of another code with this host's text. The
+/// class is told by the code together with the fixed text, so the one error
+/// it cannot tell from this host's own is a parse error that a server sends
+/// with exactly that text.
+#[test]
+fn an_error_of_the_servers_own_is_still_classed_as_a_rejection() {
+    use rmcp::service::ClientInitializeError;
+    for error in [
+        rmcp::ErrorData::parse_error("Parse error", None),
+        rmcp::ErrorData::internal_error(FIXED_TEXT, None),
+    ] {
+        let rejected = McpStdioSetupFailureClass::Rejected { code: error.code.0 };
+        assert_eq!(
+            classify_initialize_error(&ClientInitializeError::JsonRpcError(error.clone()), None),
+            rejected,
+            "{error}"
+        );
+        assert_eq!(
+            classify_service_error(&rmcp::ServiceError::McpError(error.clone()), None),
+            rejected,
+            "{error}"
+        );
+    }
+    let same_text = rmcp::ErrorData::parse_error(FIXED_TEXT, None);
+    assert_eq!(
+        classify_initialize_error(
+            &ClientInitializeError::JsonRpcError(same_text.clone()),
+            None
+        ),
+        McpStdioSetupFailureClass::ProtocolError
+    );
+    assert_eq!(
+        classify_service_error(&rmcp::ServiceError::McpError(same_text), None),
+        McpStdioSetupFailureClass::ProtocolError
+    );
+}
+
+/// Tool calls over stdio whose answers this host did not decode, each with
+/// its failure: an answer that uses a reserved key over a text that is no
+/// JSON, one over a text that is JSON, and one with another cause. For the
+/// row that follows such a failure to what a model is given.
+pub(crate) async fn tool_calls_failed_over_stdio() -> Vec<(String, McpError)> {
+    let (connection, _written_back) = stdio_connection(Script::default()).await;
+    let mut failed = Vec::new();
+    for tool in [
+        Place::UnderAMember.tool(Member::NoJson),
+        Place::StructuredContent.tool(Member::Json),
+        "wrong_version".to_string(),
+    ] {
+        let error = fixed_failure_of(&connection, &tool)
+            .await
+            .unwrap_or_else(|what| panic!("{what}"));
+        failed.push((tool, error));
+    }
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+    failed
+}
+
+/// The fixed text such a failure tells.
+pub(crate) const TOLD: &str = FIXED_TEXT;
+/// What no such failure may show.
+pub(crate) const NEVER_SHOWN: [&str; 2] = [SENTINEL, RESERVED_NAMESPACE];

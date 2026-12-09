@@ -5769,6 +5769,33 @@ pub(crate) mod tests {
             })
         );
     }
+
+    /// A tool call whose answer this host did not decode reaches the model
+    /// as an ordinary failed tool call: its text is the fixed one, and
+    /// nothing of the answer is in the error, in what the model is given or
+    /// in the result a session keeps.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_whose_answer_was_not_decoded_is_a_failed_tool_call_without_the_answer() {
+        use crate::connection::undecodable_answer_tests as rows;
+        for (tool, error) in rows::tool_calls_failed_over_stdio().await {
+            let error = tool_call_error(&tool, error);
+            assert!(
+                matches!(error, ToolError::ExecutionFailed { .. }),
+                "{tool}: {error:?}"
+            );
+            let given = error.to_error_payload().to_string();
+            let outcome =
+                meerkat_core::ops::terminal_tool_outcome_for_error("call-1", error.clone());
+            assert!(outcome.result.is_error, "{tool}");
+            let kept = format!("{outcome:?}");
+            for shown in [format!("{error} {error:?}"), given, kept] {
+                assert!(shown.contains(rows::TOLD), "{tool}: {shown}");
+                for hidden in rows::NEVER_SHOWN {
+                    assert!(!shown.contains(hidden), "{tool}: {shown}");
+                }
+            }
+        }
+    }
     use crate::connection::McpConnection;
     use meerkat_core::ExternalToolSurfaceFailureCause;
     use meerkat_core::event::ToolConfigChangeOperation;

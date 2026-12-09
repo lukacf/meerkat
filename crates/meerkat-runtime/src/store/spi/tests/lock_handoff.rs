@@ -625,3 +625,125 @@ fn a_listing_given_up_in_the_gates_queue_by_a_task_that_then_yields_serves_every
         "gave the listing up",
     );
 }
+
+// A wait that is given up in a queue after the lock was assigned to it gives
+// the lock back when it is dropped. With no other call counted it does so in
+// place, and a call that arrives between its look at the count and that drop
+// must not be handed the lock there: handed in place, the call is woken on
+// the thread that gave the wait up. The row stands a second thread in that
+// gap, through a seam of the record that only tests compile, and asks how
+// the call it makes there came by the scope: it found it free, or it was
+// woken on a thread other than the one that gave the wait up. No runtime is
+// in the row: the two threads use the record as a worker's task does.
+#[test]
+fn a_call_that_arrives_while_a_wait_is_given_up_is_not_handed_the_lock_in_place() {
+    /// How long the row gives the second thread to queue once it asked.
+    const STAND: Duration = Duration::from_millis(300);
+
+    /// A waker that keeps the thread it was woken on.
+    struct WokenOn(std::sync::Mutex<Option<std::thread::ThreadId>>);
+    impl std::task::Wake for WokenOn {
+        fn wake(self: Arc<Self>) {
+            *self.0.lock().expect("the waker's record") = Some(std::thread::current().id());
+        }
+    }
+
+    let host = Arc::new(TestHost::new());
+    let opening = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime for the open");
+    let (realm, _store) = opening.block_on(open(&host));
+    let scope = ScopeId::new(RUNTIME_FAMILY, "given-up");
+    let cell = realm.cell(&scope);
+    let record = realm.handoff();
+
+    // The scope is held and a wait is queued for it. The holder lets go, so
+    // the scope is assigned to the wait, which is not polled again.
+    let holder = record
+        .try_or_queue_scope(&scope, &cell, None)
+        .expect("the scope is free");
+    let queued = record
+        .try_or_queue_scope(&scope, &cell, None)
+        .expect_err("the scope is taken");
+    let mut given_up = Box::pin(queued.wait(Box::pin(Arc::clone(&cell).lock_owned())));
+    assert!(
+        given_up
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending(),
+        "the wait queues for the held scope"
+    );
+    record.release(vec![holder], None);
+
+    // The second thread. Told to, it asks for the scope through the record.
+    let (ask, asked) = std::sync::mpsc::channel::<()>();
+    let (asking, asks) = std::sync::mpsc::channel::<()>();
+    let (queued_now, queues) = std::sync::mpsc::channel::<()>();
+    let woken_on = Arc::new(WokenOn(std::sync::Mutex::new(None)));
+    let arriving = std::thread::spawn({
+        let realm = Arc::clone(&realm);
+        let scope = scope.clone();
+        let cell = Arc::clone(&cell);
+        let woken_on = Arc::clone(&woken_on);
+        move || {
+            if asked.recv().is_err() {
+                return false;
+            }
+            let record = realm.handoff();
+            let _ = asking.send(());
+            let guard = match record.try_or_queue_scope(&scope, &cell, None) {
+                Ok(guard) => guard,
+                Err(queued) => {
+                    let mut wait = Box::pin(queued.wait(Box::pin(Arc::clone(&cell).lock_owned())));
+                    let waker = std::task::Waker::from(Arc::clone(&woken_on));
+                    let mut context = std::task::Context::from_waker(&waker);
+                    let mut polled = wait.as_mut().poll(&mut context);
+                    let _ = queued_now.send(());
+                    let waiting = std::time::Instant::now();
+                    loop {
+                        match polled {
+                            std::task::Poll::Ready(guard) => break guard,
+                            std::task::Poll::Pending => {
+                                assert!(
+                                    waiting.elapsed() < BOUND,
+                                    "the arriving call never has the scope"
+                                );
+                                std::thread::sleep(Duration::from_millis(1));
+                                polled = wait.as_mut().poll(&mut context);
+                            }
+                        }
+                    }
+                }
+            };
+            record.release(vec![guard], None);
+            true
+        }
+    });
+
+    // This thread gives the wait up. Where the wait is about to be dropped
+    // in place, the second thread asks, and this thread stays until that
+    // call is queued or cannot be.
+    crate::store::spi::handoff::test_seam::stand_at_the_next_in_place_leave(move || {
+        let _ = ask.send(());
+        if asks.recv_timeout(BOUND).is_ok() {
+            let _ = queues.recv_timeout(STAND);
+        }
+    });
+    drop(given_up);
+    assert!(
+        !crate::store::spi::handoff::test_seam::forget_the_stand(),
+        "the wait was not dropped in place: the row shows nothing"
+    );
+
+    assert!(
+        arriving.join().expect("the arriving thread"),
+        "the arriving call was made"
+    );
+    assert_ne!(
+        *woken_on.0.lock().expect("the waker's record"),
+        Some(std::thread::current().id()),
+        "a call that arrived while a wait was given up was handed the scope in place: it was \
+         woken on the thread that gave the wait up"
+    );
+}

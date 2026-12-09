@@ -790,10 +790,44 @@ impl<G: 'static> Future for QueuedLock<'_, G> {
 impl<G: 'static> Drop for QueuedLock<'_, G> {
     fn drop(&mut self) {
         let others_queued = self.queued.leave();
-        if let Some(acquire) = self.acquire.take()
-            && others_queued
-        {
+        let Some(acquire) = self.acquire.take() else {
+            return;
+        };
+        if others_queued {
             ReleaseThread::of_process().make_off_worker(Box::new(move || drop(acquire)));
+            return;
+        }
+        #[cfg(test)]
+        test_seam::a_wait_is_about_to_be_left_in_place();
+        drop(acquire);
+    }
+}
+
+/// A place for a row to stand where a wait that is given up in a queue is
+/// about to be dropped in place. Compiled for this crate's tests only.
+#[cfg(test)]
+pub(crate) mod test_seam {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static STAND: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Run `stand` on this thread, once, right before the next wait that
+    /// this thread gives up in a queue is dropped in place.
+    pub(crate) fn stand_at_the_next_in_place_leave(stand: impl FnOnce() + 'static) {
+        STAND.with(|slot| *slot.borrow_mut() = Some(Box::new(stand)));
+    }
+
+    /// Forget a stand that was not taken; whether there was one.
+    pub(crate) fn forget_the_stand() -> bool {
+        STAND.with(|slot| slot.borrow_mut().take()).is_some()
+    }
+
+    pub(super) fn a_wait_is_about_to_be_left_in_place() {
+        let stand = STAND.with(|slot| slot.borrow_mut().take());
+        if let Some(stand) = stand {
+            stand();
         }
     }
 }

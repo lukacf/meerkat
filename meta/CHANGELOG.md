@@ -495,7 +495,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     that item alone with everything that blocks it and everything it
     blocks, across goals. The picture opens as Fit shows it. On a pane too
     narrow to hold the drawer beside the picture (under 900 px) the drawer
-    closes as the picture opens. "Back to all work" returns, with the item
+    closes as the picture opens. An item that finishes while its picture is
+    shown there is hidden with the finished items, and the picture ends at
+    the next refresh; where its drawer is open the item stays, and the
+    picture with it. "Back to all work" returns, with the item
     brought back into view. The keyboard focus follows each way: to the
     item's card, or to the drawer where one opens with the picture. A click
     on a card, or Enter on it, opens that item's drawer again. Fit shows the

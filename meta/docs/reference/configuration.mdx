@@ -186,6 +186,17 @@ Past the limit a host meets one of two things:
   completion cursor does not move, and `meta/wait_for_completion` ends
   `timed_out` at its deadline. The member is not broken.
 
+A sender that must know whether its turn ran therefore sends with
+`track_turn` and waits on the returned ticket with `meta/wait_for_turn`, not
+on the identity's completion (the SDKs' `send_and_wait` and `sendAndWait` do
+both, and raise `TurnFailedError` for a turn that failed). The send itself
+answers without an error and with its ticket, also when its turn is dropped.
+This is so for a member in `turn_driven` mode. A send to a member in
+`autonomous_host` mode (the default) carries no ticket (see
+[Identity delivery and turn tickets](/api/rpc#identity-delivery-and-turn-tickets)),
+and this section does not describe what that member and its sender meet when
+a turn of it finds no capacity.
+
 A host that can send to more members than the limit at one moment sets the
 limit well above its largest burst. On the HTTP gateway the limit cannot be
 set.

@@ -2885,3 +2885,418 @@ fn live_token_admission_preserves_released_priority_for_recovered_states() {
     }
     assert_eq!(checked, 5760);
 }
+
+/// A supervisor rotation that ended leaves a terminal receipt under its
+/// operation id. A revoke of the supervisor clears the rotation in flight and
+/// keeps that receipt, and a later bind keeps it too. A replay of the
+/// submission must then find exactly one arm: the receipt answers a replay
+/// that matches it, and a submission that only shares the operation id is
+/// refused as it was. The typed authority takes the first arm that matches,
+/// so the answers pinned here are the released ones; this kernel must find
+/// one arm and give the same answer. Both executors are driven through the
+/// real inputs, so every state here is one the machine reaches.
+#[test]
+fn meerkat_rotation_replay_after_a_revoke_has_one_arm_and_keeps_the_released_answer() {
+    use std::collections::BTreeSet;
+
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        MeerkatMachineAuthority as Authority, MeerkatMachineEffect as Effect,
+        MeerkatMachineInput as Input, MeerkatMachineMutator as Mutator,
+        MeerkatMachineSignal as Signal, SessionId, SupervisorRotationRejectionKind as Rejection,
+        SupervisorRotationSubmissionResultKind as ResultKind,
+    };
+
+    // A supervisor identity: name, peer id, address, signing key.
+    type Identity = (&'static str, &'static str, &'static str, &'static str);
+    const FIRST: Identity = ("first", "first-peer", "first-address", "first-key");
+    const SECOND: Identity = ("second", "second-peer", "second-address", "second-key");
+    const TARGET: Identity = ("target", "target-peer", "target-address", "target-key");
+
+    #[derive(Debug, Clone, Copy)]
+    struct Submit {
+        operation_id: &'static str,
+        target: Identity,
+        target_epoch: u64,
+        preflight_rejected: bool,
+        sender: Identity,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        Bind(Identity, u64),
+        Submit(Submit),
+        Revoke(Identity, u64),
+        RevokeDone(Identity, u64),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Answer {
+        /// The retained receipt answers, with the rejection it recorded.
+        Receipt(Option<Rejection>),
+        /// No receipt answers and the sender is not the bound supervisor.
+        SenderMismatch,
+    }
+
+    fn typed(step: Step) -> Input {
+        match step {
+            Step::Bind((name, peer_id, address, key), epoch) => Input::BindSupervisor {
+                name: name.into(),
+                peer_id: peer_id.into(),
+                address: address.into(),
+                signing_public_key: key.into(),
+                epoch,
+            },
+            Step::Submit(submit) => Input::SubmitSupervisorRotation {
+                operation_id: submit.operation_id.into(),
+                next_name: submit.target.0.into(),
+                next_peer_id: submit.target.1.into(),
+                next_address: submit.target.2.into(),
+                next_signing_public_key: submit.target.3.into(),
+                next_epoch: submit.target_epoch,
+                preflight_rejection: submit
+                    .preflight_rejected
+                    .then_some(Rejection::InvalidTarget),
+                sender_peer_id: Some(submit.sender.1.into()),
+                sender_signing_public_key: Some(submit.sender.3.into()),
+            },
+            Step::Revoke((_, peer_id, _, _), epoch) => Input::RevokeSupervisor {
+                peer_id: peer_id.into(),
+                epoch,
+            },
+            Step::RevokeDone((_, peer_id, _, _), epoch) => Input::SupervisorTrustEdgeRevoked {
+                peer_id: peer_id.into(),
+                epoch,
+            },
+        }
+    }
+
+    fn oracle(step: Step) -> KernelInput {
+        let text = |value: &str| KernelValue::String(value.into());
+        let (variant, fields) = match step {
+            Step::Bind((name, peer_id, address, key), epoch) => (
+                "BindSupervisor",
+                vec![
+                    ("name", text(name)),
+                    ("peer_id", text(peer_id)),
+                    ("address", text(address)),
+                    ("signing_public_key", text(key)),
+                    ("epoch", KernelValue::U64(epoch)),
+                ],
+            ),
+            Step::Submit(submit) => (
+                "SubmitSupervisorRotation",
+                vec![
+                    ("operation_id", text(submit.operation_id)),
+                    ("next_name", text(submit.target.0)),
+                    ("next_peer_id", text(submit.target.1)),
+                    ("next_address", text(submit.target.2)),
+                    ("next_signing_public_key", text(submit.target.3)),
+                    ("next_epoch", KernelValue::U64(submit.target_epoch)),
+                    (
+                        "preflight_rejection",
+                        if submit.preflight_rejected {
+                            option_some(named_variant(
+                                "SupervisorRotationRejectionKind",
+                                "InvalidTarget",
+                            ))
+                        } else {
+                            KernelValue::None
+                        },
+                    ),
+                    ("sender_peer_id", option_some(text(submit.sender.1))),
+                    (
+                        "sender_signing_public_key",
+                        option_some(text(submit.sender.3)),
+                    ),
+                ],
+            ),
+            Step::Revoke((_, peer_id, _, _), epoch) => (
+                "RevokeSupervisor",
+                vec![
+                    ("peer_id", text(peer_id)),
+                    ("epoch", KernelValue::U64(epoch)),
+                ],
+            ),
+            Step::RevokeDone((_, peer_id, _, _), epoch) => (
+                "SupervisorTrustEdgeRevoked",
+                vec![
+                    ("peer_id", text(peer_id)),
+                    ("epoch", KernelValue::U64(epoch)),
+                ],
+            ),
+        };
+        KernelInput {
+            variant: input(variant),
+            fields: fields
+                .into_iter()
+                .map(|(name, value)| (field(name), value))
+                .collect(),
+        }
+    }
+
+    // The two ways a rotation ends with a receipt while the first supervisor
+    // stays bound at epoch 0: it adopts the current supervisor (completed),
+    // or its target fails the preflight (rejected).
+    let adopted = Submit {
+        operation_id: "rotation",
+        target: FIRST,
+        target_epoch: 0,
+        preflight_rejected: false,
+        sender: FIRST,
+    };
+    let refused = Submit {
+        operation_id: "rotation",
+        target: TARGET,
+        target_epoch: 1,
+        preflight_rejected: true,
+        sender: FIRST,
+    };
+    let completed = [Step::Bind(FIRST, 0), Step::Submit(adopted)];
+    let rejected = [Step::Bind(FIRST, 0), Step::Submit(refused)];
+    let revoke = [Step::Revoke(FIRST, 0)];
+    let rebind = [
+        Step::Revoke(FIRST, 0),
+        Step::RevokeDone(FIRST, 0),
+        Step::Bind(SECOND, 5),
+    ];
+    let invalid_target = Answer::Receipt(Some(Rejection::InvalidTarget));
+
+    // label, the steps that end the rotation, the steps after it, the replay,
+    // the one arm that answers, its answer.
+    let cells: [(&str, &[Step], &[Step], Submit, &str, Answer); 9] = [
+        (
+            "completed, still bound, same submission",
+            &completed,
+            &[],
+            adopted,
+            "ExistingCompleted",
+            Answer::Receipt(None),
+        ),
+        (
+            "completed, revoked, same submission",
+            &completed,
+            &revoke,
+            adopted,
+            "ExistingCompleted",
+            Answer::Receipt(None),
+        ),
+        (
+            "completed, revoked, same operation with another target epoch",
+            &completed,
+            &revoke,
+            Submit {
+                target_epoch: 1,
+                ..adopted
+            },
+            "Unavailable",
+            Answer::SenderMismatch,
+        ),
+        (
+            "completed, revoked, another operation",
+            &completed,
+            &revoke,
+            Submit {
+                operation_id: "another",
+                ..adopted
+            },
+            "Unavailable",
+            Answer::SenderMismatch,
+        ),
+        (
+            "completed, bound to a second supervisor, same submission from the first",
+            &completed,
+            &rebind,
+            adopted,
+            "ExistingCompleted",
+            Answer::Receipt(None),
+        ),
+        (
+            "completed, bound to a second supervisor, same submission from the second",
+            &completed,
+            &rebind,
+            Submit {
+                sender: SECOND,
+                ..adopted
+            },
+            "ExistingCompleted",
+            Answer::Receipt(None),
+        ),
+        (
+            "rejected, still bound, same submission",
+            &rejected,
+            &[],
+            refused,
+            "ExistingRejected",
+            invalid_target,
+        ),
+        (
+            "rejected, revoked, same submission",
+            &rejected,
+            &revoke,
+            refused,
+            "ExistingRejected",
+            invalid_target,
+        ),
+        (
+            "rejected, revoked, same operation with another target epoch",
+            &rejected,
+            &revoke,
+            Submit {
+                target_epoch: 2,
+                ..refused
+            },
+            "Unavailable",
+            Answer::SenderMismatch,
+        ),
+    ];
+
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let mut failures = Vec::new();
+    for (label, ending, after, replay, arm, answer) in cells {
+        let mut authority = Authority::new();
+        authority
+            .apply_signal(Signal::Initialize)
+            .expect("initialize");
+        authority
+            .apply(Input::RegisterSession {
+                session_id: SessionId("session".into()),
+                runtime_epoch_id: None,
+                initial_run_start_holds: Default::default(),
+            })
+            .expect("register");
+        let mut state = kernel
+            .transition_signal(
+                &kernel.initial_state().expect("oracle state"),
+                &KernelSignal {
+                    variant: signal("Initialize"),
+                    fields: BTreeMap::new(),
+                },
+            )
+            .expect("oracle initialize")
+            .next_state;
+        state = kernel
+            .transition(
+                &state,
+                &KernelInput {
+                    variant: input("RegisterSession"),
+                    fields: BTreeMap::from([
+                        (field("session_id"), named_string("SessionId", "session")),
+                        (field("runtime_epoch_id"), KernelValue::None),
+                        (
+                            field("initial_run_start_holds"),
+                            KernelValue::Set(BTreeSet::new()),
+                        ),
+                    ]),
+                },
+            )
+            .expect("oracle register")
+            .next_state;
+        for &step in ending.iter().chain(after) {
+            authority
+                .apply(typed(step))
+                .unwrap_or_else(|refusal| panic!("{label}: typed {step:?} refused: {refusal}"));
+            state = kernel
+                .transition(&state, &oracle(step))
+                .unwrap_or_else(|refusal| panic!("{label}: oracle {step:?} refused: {refusal}"))
+                .next_state;
+        }
+
+        let (result, rejection, previous) = match answer {
+            Answer::Receipt(rejection) => (ResultKind::ExistingTerminal, rejection, Some(FIRST)),
+            Answer::SenderMismatch => (ResultKind::Conflict, Some(Rejection::SenderMismatch), None),
+        };
+
+        let kernel_answer = kernel.transition(&state, &oracle(Step::Submit(replay)));
+        let kernel_agrees = match &kernel_answer {
+            Ok(outcome) => {
+                let optional =
+                    |value: Option<KernelValue>| value.map_or(KernelValue::None, option_some);
+                let expected = [
+                    (
+                        "result",
+                        named_variant(
+                            "SupervisorRotationSubmissionResultKind",
+                            &format!("{result:?}"),
+                        ),
+                    ),
+                    (
+                        "rejection",
+                        optional(rejection.map(|kind| {
+                            named_variant("SupervisorRotationRejectionKind", &format!("{kind:?}"))
+                        })),
+                    ),
+                    (
+                        "previous_peer_id",
+                        optional(previous.map(|identity| KernelValue::String(identity.1.into()))),
+                    ),
+                    (
+                        "previous_epoch",
+                        optional(previous.map(|_| KernelValue::U64(0))),
+                    ),
+                ];
+                outcome.transition == transition(&format!("SubmitSupervisorRotation{arm}Idle"))
+                    && outcome.next_state == state
+                    && matches!(
+                        outcome.effects.as_slice(),
+                        [resolved] if resolved.variant == effect("SupervisorRotationSubmissionResolved")
+                            && expected.iter().all(|(name, value)| {
+                                resolved.fields.get(&field(name)) == Some(value)
+                            })
+                    )
+            }
+            Err(_) => false,
+        };
+        let kernel_summary = match &kernel_answer {
+            Ok(outcome) => format!("{} emitting {:?}", outcome.transition, outcome.effects),
+            Err(refusal) => format!("refused: {refusal}"),
+        };
+
+        // The typed authority asserts one enabled arm in a debug build of
+        // this test, so its answer is taken behind a panic boundary.
+        let reached = authority.state().clone();
+        let mut probe = Authority::recover_from_state(reached.clone())
+            .expect("the reached state satisfies the invariants");
+        let typed_answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            probe
+                .apply(typed(Step::Submit(replay)))
+                .map(|applied| applied.effects().to_vec())
+        }));
+        let resolved = Effect::SupervisorRotationSubmissionResolved {
+            operation_id: replay.operation_id.into(),
+            result,
+            rejection,
+            previous_name: previous.map(|identity| identity.0.into()),
+            previous_peer_id: previous.map(|identity| identity.1.into()),
+            previous_address: previous.map(|identity| identity.2.into()),
+            previous_signing_public_key: previous.map(|identity| identity.3.into()),
+            previous_epoch: previous.map(|_| 0),
+        };
+        let typed_agrees = match &typed_answer {
+            Ok(Ok(effects)) => effects.as_slice() == [resolved] && probe.state() == &reached,
+            _ => false,
+        };
+        let typed_summary = match &typed_answer {
+            Ok(Ok(effects)) => format!("emitting {effects:?}"),
+            Ok(Err(refusal)) => format!("refused: {refusal}"),
+            Err(payload) => format!(
+                "panicked: {}",
+                payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("a payload that is no text")
+            ),
+        };
+
+        if !(kernel_agrees && typed_agrees) {
+            failures.push(format!(
+                "{label}: expected {arm} answering {answer:?}\n    kernel: {kernel_summary}\n    typed authority: {typed_summary}"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a replayed rotation submission must have one arm and keep its released answer:\n{}",
+        failures.join("\n")
+    );
+}

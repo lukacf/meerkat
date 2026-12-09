@@ -8307,6 +8307,11 @@ struct RuntimeNoticeObservation {
     verified_settled_digest: Option<String>,
     retained_bytes: usize,
     frontier_anchor: Option<(String, String)>,
+    /// The cursor the anchor frame was read at. Where the log's revision
+    /// moved, the anchor is looked for at that cursor again
+    /// ([`member_frames_stand`]): its key at another cursor says the log
+    /// gave its cursors out again.
+    frontier_anchor_cursor: u64,
     /// How many frames of the member the scans read at or below
     /// `observed_through`, of every session and kind: what the log is asked
     /// to count when its revision moves ([`member_frames_stand`]).
@@ -8346,6 +8351,7 @@ impl Default for RuntimeNoticeObservation {
             verified_settled_digest: None,
             retained_bytes: 0,
             frontier_anchor: None,
+            frontier_anchor_cursor: 0,
             member_frames: 0,
             member_frames_without_deltas: 0,
             restoration_search: None,
@@ -8804,6 +8810,14 @@ mod session_pass_floors {
 /// delta row it holds as its anchor is looked for where the place is
 /// taken up again.
 ///
+/// One log gives cursors out again: a log that names no mob, once its
+/// frames were cleared. Cleared through this console's own store, the log
+/// answers no count (below). Cleared by another holder of its file, it can
+/// hold as many frames of the member below the place as before, all of
+/// them other frames. So the frame the fold holds as its anchor must still
+/// be stored at the cursor it was read at: its key at another cursor, or
+/// nowhere, costs the place.
+///
 /// False for a log that does not answer: one that cannot count by member,
 /// and one whose frames were cleared or removed through it since, after
 /// which a cursor can be given out again. The place is then dropped and the
@@ -8823,6 +8837,17 @@ async fn member_frames_stand(
     // Nothing was read: there is no place to keep.
     if observation.observed_through == 0 {
         return Ok(false);
+    }
+    if let Some((dedupe, id)) = &observation.frontier_anchor {
+        let anchored_at = observation.frontier_anchor_cursor;
+        let in_place = inner
+            .store
+            .frame_by_dedupe_key_of_mob(mob, dedupe)
+            .await?
+            .is_some_and(|frame| frame.id == *id && frame.cursor.seq() == Some(anchored_at));
+        if !in_place {
+            return Ok(false);
+        }
     }
     let through = ConsoleCursor::from_seq(observation.observed_through);
     let Some(frames) = inner
@@ -8912,12 +8937,23 @@ async fn observe_runtime_notice_attempts_with_cache(
     {
         observation = RuntimeNoticeObservation::default();
     }
+    // What was folded stands under the revision read now
+    // ([`member_frames_stand`]).
+    let kept_across_a_moved_revision =
+        observation.observed_through > 0 && observation.prefix_revision != prefix_revision;
     observation.prefix_revision = prefix_revision.clone();
     observation.mob_id = mob;
     let mut prefix_digest = Sha256::new();
     if observation.observed_through == observed_through {
         if prefix_revision.is_none() {
             observation.prefix_digest = Some(to_hex(&prefix_digest.finalize()));
+        }
+        // Nothing lies behind the place, so no scan keeps the observation
+        // under the new revision with the count the log answered for it.
+        // It is kept here: the next observation asks the log nothing
+        // while that revision stands.
+        if kept_across_a_moved_revision {
+            cache_notice_observation(inner, key, &observation);
         }
         return Ok(observation);
     }
@@ -8974,11 +9010,13 @@ async fn observe_runtime_notice_attempts_with_cache(
                 if ConsoleDeltaKind::of_delta_frame_kind(&frame.kind).is_none() {
                     observation.member_frames_without_deltas += 1;
                 }
-                let anchor = Some((frame.dedupe_key.clone(), frame.id.clone()));
+                let anchor = (frame.dedupe_key.clone(), frame.id.clone());
+                let anchored_at = frame.cursor.seq().unwrap_or(0);
                 if delta_compaction::is_compactable_delta_row(&frame) {
-                    fallback_anchor = anchor;
+                    fallback_anchor = Some((anchor, anchored_at));
                 } else {
-                    observation.frontier_anchor = anchor;
+                    observation.frontier_anchor = Some(anchor);
+                    observation.frontier_anchor_cursor = anchored_at;
                 }
             }
             if frame
@@ -9092,8 +9130,11 @@ async fn observe_runtime_notice_attempts_with_cache(
     }
     // A prefix of delta rows alone still anchors, on its newest row: if
     // compaction removes it, the next observation rescans once.
-    if observation.frontier_anchor.is_none() {
-        observation.frontier_anchor = fallback_anchor;
+    if observation.frontier_anchor.is_none()
+        && let Some((anchor, anchored_at)) = fallback_anchor
+    {
+        observation.frontier_anchor = Some(anchor);
+        observation.frontier_anchor_cursor = anchored_at;
     }
     // The revision moved while the scan read: the scan stands when every
     // frame of the member it read still does (a commit of another

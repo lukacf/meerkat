@@ -10,6 +10,8 @@
 // helper only they use is unused in that build alone. Every other build
 // keeps the lints: a build without `unit-split`, and a build with every
 // feature (Clippy's), which compiles every part.
+// Where a file's last test module is another part's, only items follow an
+// earlier one in that build alone: `clippy::items_after_test_module` there.
 #![cfg_attr(
     all(
         feature = "unit-split",
@@ -19,7 +21,7 @@
             feature = "unit-part-3"
         ))
     ),
-    allow(unused_imports, dead_code)
+    allow(unused_imports, dead_code, clippy::items_after_test_module)
 )]
 
 pub(crate) mod boxed_future;

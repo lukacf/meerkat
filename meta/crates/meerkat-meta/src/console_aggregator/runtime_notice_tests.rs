@@ -3215,9 +3215,11 @@ async fn clearing_the_timeline_frames_keeps_no_attempt_reads() -> ConsoleLogResu
 /// The state a row's pass finds the session's member in.
 type RefreshGate = assistant_history_refresh::AssistantHistoryRefreshGate;
 
-/// A session whose committed boundary a durable runtime store answers, the
-/// registration its passes run under, and what those passes read: the
-/// session's document, its member's status and the pages of the console log.
+/// A session whose committed boundary a durable runtime store answers
+/// ([`Self::with_no_boundary_read`]: nothing answers it), the registration
+/// its passes run under, and what those passes read: the session's
+/// document, its member's status and the pages of its member's stored
+/// frames.
 ///
 /// The document is one image, the same at every read: an answer with an
 /// identity of its own and a notice of the runtime. A pass is forced, and it
@@ -3244,22 +3246,35 @@ struct PassReads {
 
 impl UnchangedSession {
     async fn new() -> ConsoleLogResult<Self> {
+        Self::over(true).await
+    }
+
+    /// The same session over a runtime that no durable runtime store
+    /// answers for: nothing says where the session's committed boundary
+    /// stands.
+    async fn with_no_boundary_read() -> ConsoleLogResult<Self> {
+        Self::over(false).await
+    }
+
+    async fn over(boundary_answered: bool) -> ConsoleLogResult<Self> {
         let durable: Arc<dyn meerkat_runtime::RuntimeStore> =
             Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
         let (temp, runtime, service) =
             super::tests::build_stress_runtime_with_durable_runtime_store(
                 0,
                 Duration::ZERO,
-                Some(durable.clone()),
+                boundary_answered.then(|| durable.clone()),
             )
             .await;
         let session = SessionId::new();
-        super::tests::commit_fixture_session_boundary(
-            durable.as_ref(),
-            &session.to_string(),
-            "committed",
-        )
-        .await;
+        if boundary_answered {
+            super::tests::commit_fixture_session_boundary(
+                durable.as_ref(),
+                &session.to_string(),
+                "committed",
+            )
+            .await;
+        }
         let store = Arc::new(ObservedStore::new(Vec::new(), None));
         let aggregator = MetaConsoleAggregator::new(store.clone());
         let target = AttemptReadFixture::register(&aggregator, &runtime, &session)?;
@@ -3268,9 +3283,10 @@ impl UnchangedSession {
             .runtime
             .session_boundary_authority(&target.session_id)
             .await
-            .is_none()
+            .is_some()
+            != boundary_answered
         {
-            return Err("the session's committed boundary cannot be read".into());
+            return Err("the session's committed boundary is not read as the row needs it".into());
         }
         let answer: Message = serde_json::from_value(json!({
             "role": "block_assistant",
@@ -3311,8 +3327,10 @@ impl UnchangedSession {
     }
 
     /// One forced pass over the session, asked for `reason`, that finds the
-    /// member in the state `gate` names. If it reads the session's document
-    /// it reads `document`; with none, that read fails.
+    /// member in the state `gate` names when it reads the member's status.
+    /// As the console's own status read, a pass that owes no settled read
+    /// reads none, whatever state the member is in. If the pass reads the
+    /// session's document it reads `document`; with none, that read fails.
     async fn run(
         &self,
         reason: AssistantHistoryRefreshReason,
@@ -3327,8 +3345,13 @@ impl UnchangedSession {
             self.base.aggregator.inner.clone(),
             target,
             true,
-            move |_, _, _, _| {
-                status_reads.fetch_add(1, Ordering::SeqCst);
+            move |_, _, _, settled_read_owed| {
+                let gate = if settled_read_owed {
+                    status_reads.fetch_add(1, Ordering::SeqCst);
+                    gate
+                } else {
+                    RefreshGate::PositiveOnly
+                };
                 Box::pin(std::future::ready(gate))
             },
         )
@@ -3342,6 +3365,36 @@ impl UnchangedSession {
             AssistantHistoryRefreshReason::Recovery,
             gate,
             Some(self.document.clone()),
+        )
+        .await
+    }
+
+    /// [`Self::pass`] with a commit of the session landing under it: after
+    /// the pass read the session's committed boundary, and before its status
+    /// read answers that the member is settled.
+    async fn pass_a_commit_lands_under(&self) -> ConsoleLogResult<()> {
+        script_backfill_pages(&self.base.service, [Some(self.document.clone())]);
+        let status_reads = self.status_reads.clone();
+        let durable = self.durable.clone();
+        let session = self.base.session.to_string();
+        backfill_one_session_history_with_refresh_observer(
+            self.base.aggregator.inner.clone(),
+            self.base.target.clone(),
+            true,
+            move |_, _, _, _| {
+                status_reads.fetch_add(1, Ordering::SeqCst);
+                let durable = durable.clone();
+                let session = session.clone();
+                Box::pin(async move {
+                    super::tests::commit_fixture_session_boundary(
+                        durable.as_ref(),
+                        &session,
+                        "landed under the pass",
+                    )
+                    .await;
+                    RefreshGate::Settled
+                })
+            },
         )
         .await
     }
@@ -3409,9 +3462,9 @@ impl UnchangedSession {
     }
 
     /// `passes` forced passes of the session as it stands read nothing of
-    /// it: not its document and no page of the console log. Each asks for
-    /// its member's status, as before, and finds it settled. They store
-    /// nothing.
+    /// it: not its document and no page of its member's stored frames. Each
+    /// asks for its member's status, as before, and finds it settled. They
+    /// store nothing.
     async fn passes_read_nothing(&self, passes: usize) -> ConsoleLogResult<()> {
         let documents = self.document_reads();
         let statuses = self.status_reads.load(Ordering::SeqCst);
@@ -3445,8 +3498,8 @@ impl UnchangedSession {
                 stored: Vec::new(),
             },
             "a forced pass of a session nothing moved in reads no session document and no page \
-             of the console log, asks for its member's status once and stores nothing; stored: \
-             {:?}",
+             of its member's stored frames, asks for its member's status once and stores \
+             nothing; stored: {:?}",
             stored
                 .iter()
                 .map(|row| row.dedupe_key.as_str())
@@ -3455,15 +3508,22 @@ impl UnchangedSession {
         Ok(())
     }
 
-    /// The next forced pass reads the session's document, once, and the
-    /// passes after it read nothing of the session again.
+    /// The next forced pass reads the session's document, once, and asks
+    /// for its member's status once; the passes after it read nothing of the
+    /// session again.
     async fn is_read_once_more(&self, moved: &str) -> ConsoleLogResult<()> {
         let documents = self.document_reads();
+        let statuses = self.status_reads.load(Ordering::SeqCst);
         self.pass(RefreshGate::Settled).await?;
         assert_eq!(
             self.document_reads(),
             documents + 1,
             "{moved}: the next forced pass reads the session's document"
+        );
+        assert_eq!(
+            self.status_reads.load(Ordering::SeqCst),
+            statuses + 1,
+            "{moved}: the pass that reads the document asks for its member's status once"
         );
         self.read_until_nothing_is_stored().await?;
         self.passes_read_nothing(1).await?;
@@ -3731,8 +3791,9 @@ async fn a_forced_pass_that_finds_its_member_unsettled_goes_on_as_before() -> Co
 
 /// A forced pass that owes no settled read (the pass an event that is no
 /// boundary of the session asks) does not ask for the member's status, and
-/// it is not ended early: it reads the session as before. What it verifies
-/// is verified without that status, so the next pass that owes the settled
+/// it is not ended early, though nothing of the session moved and its
+/// member is settled: it reads the session as before. What it verifies is
+/// verified without that status, so the next pass that owes the settled
 /// read makes it, once.
 #[tokio::test]
 async fn a_forced_pass_that_owes_no_settled_read_reads_as_before() -> ConsoleLogResult<()> {
@@ -3741,10 +3802,11 @@ async fn a_forced_pass_that_owes_no_settled_read_reads_as_before() -> ConsoleLog
     fixture.passes_read_nothing(1).await?;
 
     let documents = fixture.document_reads();
+    let statuses = fixture.status_reads.load(Ordering::SeqCst);
     fixture
         .run(
             AssistantHistoryRefreshReason::PositiveOnly,
-            RefreshGate::PositiveOnly,
+            RefreshGate::Settled,
             Some(fixture.document.clone()),
         )
         .await?;
@@ -3752,6 +3814,11 @@ async fn a_forced_pass_that_owes_no_settled_read_reads_as_before() -> ConsoleLog
         fixture.document_reads(),
         documents + 1,
         "a forced pass that owes no settled read reads the session, as before"
+    );
+    assert_eq!(
+        fixture.status_reads.load(Ordering::SeqCst),
+        statuses,
+        "and asks for no status, though its member is settled"
     );
     fixture
         .is_read_once_more("a pass that verified the session without its member's status")
@@ -4033,7 +4100,7 @@ async fn a_forced_pass_publishes_what_a_failed_pass_read_settled() -> ConsoleLog
     fixture
         .run(
             AssistantHistoryRefreshReason::PositiveOnly,
-            RefreshGate::PositiveOnly,
+            RefreshGate::Settled,
             None,
         )
         .await?;
@@ -4060,6 +4127,211 @@ async fn a_forced_pass_publishes_what_a_failed_pass_read_settled() -> ConsoleLog
     );
     fixture.read_until_nothing_is_stored().await?;
     fixture.passes_read_nothing(2).await?;
+    fixture.base.runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// A pass reads the session's committed boundary at its start and its
+/// member's status after that, and a commit of the session can land in
+/// between: the member is then settled over a boundary the pass did not
+/// read. A pass that found the member settled reads the boundary again, and
+/// reads the session when the boundary moved.
+///
+/// RED before that second read: the pass ends over the boundary it read at
+/// its start, and what was committed since is left to the next sweep.
+#[tokio::test]
+async fn a_commit_that_lands_while_a_pass_asks_for_the_status_makes_it_read() -> ConsoleLogResult<()>
+{
+    let fixture = UnchangedSession::new().await?;
+    fixture.read_until_nothing_is_stored().await?;
+    fixture.passes_read_nothing(1).await?;
+
+    let documents = fixture.document_reads();
+    fixture.pass_a_commit_lands_under().await?;
+    assert!(
+        fixture.document_reads() > documents,
+        "a pass under which a commit of the session landed reads the session"
+    );
+    fixture.base.runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// A runtime that no durable runtime store answers for cannot say where a
+/// session's committed boundary stands, so nothing says that no commit of
+/// the session moved it. A boundary that is not answered now and was not
+/// answered at the last pass is no equal boundary: every forced pass of
+/// such a session reads it, as before.
+#[tokio::test]
+async fn a_session_whose_boundary_nothing_answers_is_read_by_every_forced_pass()
+-> ConsoleLogResult<()> {
+    let fixture = UnchangedSession::with_no_boundary_read().await?;
+    fixture.read_until_nothing_is_stored().await?;
+
+    let documents = fixture.document_reads();
+    let statuses = fixture.status_reads.load(Ordering::SeqCst);
+    for _ in 0..3 {
+        fixture.pass(RefreshGate::Settled).await?;
+    }
+    assert_eq!(
+        fixture.document_reads(),
+        documents + 3,
+        "each forced pass reads the document of a session whose boundary nothing answers"
+    );
+    assert_eq!(
+        fixture.status_reads.load(Ordering::SeqCst),
+        statuses + 3,
+        "and asks for its member's status once"
+    );
+    fixture.base.runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// Frames also go from the log through its own store: the frames of a mob
+/// that is destroyed are removed. The log's revision moves with them, so
+/// what the passes verified of any session was verified against a log that
+/// is no more, and the next forced pass of a session reads it, once.
+#[tokio::test]
+async fn a_forced_pass_reads_in_full_after_a_mobs_frames_were_removed() -> ConsoleLogResult<()> {
+    let fixture = UnchangedSession::new().await?;
+    let second = meerkat_mob::MobId::from("second");
+    let mut of_the_second = frame(
+        "a-frame-of-the-second-mob",
+        &fixture.base.session,
+        "run_started",
+        json!({}),
+    );
+    of_the_second.mob_id = Some(second.clone());
+    fixture.base.store.append_if_absent(of_the_second).await?;
+    fixture.read_until_nothing_is_stored().await?;
+    fixture.passes_read_nothing(1).await?;
+
+    assert_eq!(
+        fixture
+            .base
+            .store
+            .inner
+            .remove_frames_of_mob(&second)
+            .await?,
+        1,
+        "precondition: the second mob's frame went"
+    );
+    fixture
+        .is_read_once_more("the frames of another mob removed from the log")
+        .await?;
+    fixture.base.runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// A status read that does not answer is kept for the member wherever the
+/// pass made it, also ahead of its other reads: the member's status is then
+/// not read again before its backoff ends. A pass that may not ask cannot
+/// find the member settled, so it is not ended early over a session nothing
+/// moved in: it reads the session as before and keeps the settled read as
+/// owed. Here the image the earlier passes verified stands through the
+/// passes that do not find the member settled (the index is kept as a
+/// frontier alone).
+#[tokio::test]
+async fn a_forced_pass_that_may_not_ask_for_its_members_status_reads_as_before()
+-> ConsoleLogResult<()> {
+    let fixture = UnchangedSession::new().await?;
+    fixture.read_until_nothing_is_stored().await?;
+    force_frontier_only_cache(&fixture.base.aggregator, &fixture.base.session)?;
+    fixture.passes_read_nothing(1).await?;
+    let target = &fixture.base.target;
+    let member = (
+        target.entry.registration_id,
+        RUNTIME.to_string(),
+        target.record.identity.clone(),
+        target.session_id.clone(),
+    );
+    let unanswered_reads = || -> ConsoleLogResult<Option<u32>> {
+        Ok(fixture
+            .base
+            .aggregator
+            .inner
+            .status_unknown_backoff
+            .lock()
+            .map_err(|_| std::io::Error::other("status backoff lock poisoned"))?
+            .get(&member)
+            .map(|backoff| backoff.unknown_reads))
+    };
+    assert_eq!(
+        unanswered_reads()?,
+        None,
+        "precondition: no backoff runs for the member"
+    );
+
+    let statuses = fixture.status_reads.load(Ordering::SeqCst);
+    fixture.pass(RefreshGate::StatusUnknown).await?;
+    assert_eq!(
+        fixture.status_reads.load(Ordering::SeqCst),
+        statuses + 1,
+        "the pass asks for its member's status once"
+    );
+    assert_eq!(
+        unanswered_reads()?,
+        Some(1),
+        "a status read that did not answer starts the member's backoff"
+    );
+    assert!(
+        fixture.retry_kept()?,
+        "and the pass keeps the settled read as owed"
+    );
+
+    // The backoff is held open, so that the next pass falls inside it
+    // however long this row is kept from running.
+    fixture
+        .base
+        .aggregator
+        .inner
+        .status_unknown_backoff
+        .lock()
+        .map_err(|_| std::io::Error::other("status backoff lock poisoned"))?
+        .insert(
+            member.clone(),
+            StatusUnknownBackoff {
+                unknown_reads: 1,
+                not_before: tokio::time::Instant::now() + Duration::from_secs(600),
+            },
+        );
+    let documents = fixture.document_reads();
+    let statuses = fixture.status_reads.load(Ordering::SeqCst);
+    fixture.pass(RefreshGate::Settled).await?;
+    assert_eq!(
+        fixture.status_reads.load(Ordering::SeqCst),
+        statuses,
+        "a pass inside the backoff asks for no status"
+    );
+    assert_eq!(
+        fixture.document_reads(),
+        documents + 1,
+        "and reads the session, as before"
+    );
+    assert!(fixture.retry_kept()?, "and keeps the settled read as owed");
+
+    // No pass leaves a backoff running with no settled read owed: the pass
+    // whose status read did not answer keeps one. It is taken out by hand
+    // here, so that the backoff alone keeps the next pass from asking.
+    fixture
+        .base
+        .aggregator
+        .inner
+        .assistant_history_retries
+        .lock()
+        .map_err(|_| std::io::Error::other("retry lock poisoned"))?
+        .remove(&member);
+    let documents = fixture.document_reads();
+    fixture.pass(RefreshGate::Settled).await?;
+    assert_eq!(
+        fixture.status_reads.load(Ordering::SeqCst),
+        statuses,
+        "nor does a pass inside the backoff that owed nothing from before"
+    );
+    assert_eq!(
+        fixture.document_reads(),
+        documents + 1,
+        "and it reads the session too"
+    );
     fixture.base.runtime.mob_handle().stop().await?;
     Ok(())
 }

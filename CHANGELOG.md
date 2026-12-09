@@ -1074,9 +1074,12 @@ them.
   no longer runs. One answer can come later than before: when the helper is
   gone before the cancelled turn's end has reached the call, the call answers
   when that end is delivered or when its own wait ends, where before it gave
-  up on that end a quarter of a second after the helper was gone. A finished
-  turn whose end reaches the call in the very instant its own wait ends is
-  answered as a result too.
+  up on that end a quarter of a second after the helper was gone. What
+  reaches the call in the very instant its own wait ends is its answer too:
+  a finished turn is answered as a result, a failed turn as its failure, and
+  a run that ended at its limit with the end its helper came to. Before, the
+  call answered `reason: max_run_elapsed` in that instant, and what had
+  reached it was in no log.
 
 - A `delegate` that returns its helper's result with the helper's end still
   under way (`helper: "end_pending"`) no longer waits for the record of the

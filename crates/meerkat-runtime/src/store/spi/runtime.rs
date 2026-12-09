@@ -851,11 +851,15 @@ impl SpiRuntimeStore {
     /// Every session the realm lists is examined, archived, retired and
     /// destroyed ones included, up to 16 at once. A session whose body is in
     /// memory answers from memory. For any other the store reads the
-    /// session's journal rows and no chunk: a whole document above the
-    /// inline limit sits in a chunk and is not read (a smaller one is in the
-    /// rows). So the first call after a restart reads the rows of every
-    /// session at rest. A session found without segments is remembered until
-    /// its body loads, so a later call does not read it again.
+    /// session's journal rows, with the chunks its rows spilled to, and the
+    /// chunk of no entry: a whole document above the inline limit is such an
+    /// entry and is not read (a smaller one is in the rows). So the first
+    /// call after a restart reads the rows of every session at rest. The
+    /// rows of a session that holds segments carry the segments, so
+    /// examining it reads about what a load of it reads, and every call
+    /// reads them again while the session is at rest and holds segments. A
+    /// session found without segments is remembered until its body loads, so
+    /// a later call does not read it again.
     ///
     /// A session the store refuses (poisoned or quarantined), or whose rows
     /// do not read, is answered in [`SegmentedSessions::unexamined`] with
@@ -1788,6 +1792,12 @@ impl SpiRuntimeStore {
             .lock()
             .await
             .is_loaded()
+    }
+
+    /// Whether the adapter holds a record of the manifests a runtime's
+    /// scope keeps.
+    pub(crate) fn manifests_recorded_for_test(&self, runtime_id: &str) -> bool {
+        self.documents.recorded_for_test(runtime_id)
     }
 }
 

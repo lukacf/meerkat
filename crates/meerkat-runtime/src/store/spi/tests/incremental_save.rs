@@ -828,17 +828,19 @@ async fn realm_wide_answers(store: &SpiRuntimeStore) -> Result<usize, RuntimeSto
 /// its rows on the host. The next process opens the realm (nothing of an idle
 /// session is read at open) and reads the session: the answer is typed, the
 /// stored data is corrupt, and no document reaches the caller. A second read
-/// answers the same. Nothing of the document reached memory, so the session's
-/// scope is not poisoned: the realm's session listing, its delivery authority
-/// listing and its controller custody answer, and another session of the
-/// realm is served. Answers the refusal's text.
+/// reads the session's rows again and answers the same. Nothing of the
+/// document reached memory, so the session's scope stays unloaded and is not
+/// poisoned: the realm's session listing, its delivery authority listing and
+/// its controller custody answer before the first read and after the second,
+/// and another session of the realm is read, saved and read back. Answers the
+/// refusal's text.
 async fn refused_after(alter: impl FnOnce(&TestHost, &LogicalRuntimeId)) -> String {
     let host = segmented_host();
     let opened = open(&host).await;
     let session = long_session(6, 64 * 1024);
     let runtime_id = LogicalRuntimeId::for_session(session.id());
     commit_base(&opened.1, &runtime_id, &session).await;
-    let other = long_session(2, 64 * 1024);
+    let mut other = long_session(2, 64 * 1024);
     let other_id = LogicalRuntimeId::for_session(other.id());
     commit_base(&opened.1, &other_id, &other).await;
     drop(opened);
@@ -846,6 +848,13 @@ async fn refused_after(alter: impl FnOnce(&TestHost, &LogicalRuntimeId)) -> Stri
 
     host.expire_lease();
     let reopened = open(&host).await;
+    assert_eq!(
+        realm_wide_answers(&reopened.1).await.expect(
+            "the session listing, the delivery authority listing and the controller custody \
+             answer before the altered session is read"
+        ),
+        2
+    );
     let read = reopened
         .1
         .load_committed_whole_blob_snapshot(&runtime_id)
@@ -855,6 +864,11 @@ async fn refused_after(alter: impl FnOnce(&TestHost, &LogicalRuntimeId)) -> Stri
         Err(RuntimeStoreError::Corrupt(refusal)) => refusal,
         other => unreachable!("the altered session reads as corrupt data, not as {other:?}"),
     };
+    assert!(
+        !reopened.1.runtime_loaded_for_test(&runtime_id.0).await,
+        "the session's scope is not loaded after the read"
+    );
+    let rows_read = host.rows_read_bytes();
     let again = reopened
         .1
         .load_committed_whole_blob_snapshot(&runtime_id)
@@ -865,19 +879,33 @@ async fn refused_after(alter: impl FnOnce(&TestHost, &LogicalRuntimeId)) -> Stri
         "a second read answers the same: {again:?}"
     );
     assert!(
+        host.rows_read_bytes() > rows_read,
+        "the second read read the session's rows again"
+    );
+    assert!(
+        !reopened.1.runtime_loaded_for_test(&runtime_id.0).await,
+        "the session's scope stays unloaded"
+    );
+    assert!(
         !reopened.0.has_poisoned_scopes(),
         "the session's scope is not poisoned"
     );
     assert_eq!(
         realm_wide_answers(&reopened.1).await.expect(
             "the session listing, the delivery authority listing and the controller custody \
-             answer"
+             answer after the reads"
         ),
         2
     );
     assert!(
         committed_document(&reopened.1, &other_id).await == document(&other),
         "another session of the realm is served"
+    );
+    append_round(&mut other, 0);
+    commit_base(&reopened.1, &other_id, &other).await;
+    assert!(
+        committed_document(&reopened.1, &other_id).await == document(&other),
+        "and saved, and read back"
     );
     refusal
 }
@@ -972,6 +1000,241 @@ async fn a_segmented_session_that_does_not_hold_together_fails_the_open_that_rea
         ),
         "{refused:?}"
     );
+}
+
+/// The rows `runtime`'s scope holds on the host, by index.
+fn host_rows(host: &TestHost, runtime: &LogicalRuntimeId) -> BTreeMap<u64, Vec<u8>> {
+    let prefix = runtime_scope_prefix(runtime);
+    host.scopes_of(ScopeKind::Session)
+        .into_iter()
+        .find(|(name, _)| name.starts_with(&prefix))
+        .map(|(_, scope)| scope.rows)
+        .expect("the runtime's scope is on the host")
+}
+
+/// Put `rows` back as `runtime`'s rows on the host, behind Core's back.
+fn restore_host_rows(host: &TestHost, runtime: &LogicalRuntimeId, rows: &BTreeMap<u64, Vec<u8>>) {
+    host.alter_rows(
+        ScopeKind::Session,
+        &runtime_scope_prefix(runtime),
+        |index, row| {
+            if let Some(bytes) = rows.get(&index) {
+                row.clone_from(bytes);
+            }
+        },
+    )
+    .expect("the runtime's scope is on the host");
+    assert!(
+        host_rows(host, runtime) == *rows,
+        "the rows are as they were saved"
+    );
+}
+
+// What answering corrupt without poisoning rests on: a load that does not
+// hold together leaves nothing behind. A segmented session at rest loses a
+// segment's row behind Core. The read answers corrupt. Memory then holds of
+// the runtime exactly what it held before the read, and nothing of a
+// document; the scope is not loaded, the adapter recorded no manifest for it
+// and no scope is poisoned. Then the row is put back on the host, in the same
+// process: the read answers the document, a save of the session lands in the
+// declared form, and the document reads back, in this process and in the
+// next.
+#[tokio::test]
+async fn a_load_that_answers_corrupt_leaves_nothing_in_memory_and_nothing_recorded() {
+    let host = segmented_host();
+    let opened = open(&host).await;
+    let mut session = long_session(6, 64 * 1024);
+    let runtime_id = LogicalRuntimeId::for_session(session.id());
+    commit_base(&opened.1, &runtime_id, &session).await;
+    drop(opened);
+    let saved = host_rows(&host, &runtime_id);
+    alter_first_segment(&host, &runtime_id, |key, _| RowOp::Delete(key));
+
+    host.expire_lease();
+    let opened = open(&host).await;
+    let before = opened.1.export_runtime_for_test(&runtime_id.0).await;
+    assert!(
+        !before.contains_key("ss"),
+        "nothing of an idle session's document is read at open"
+    );
+    let read = opened
+        .1
+        .load_committed_whole_blob_snapshot(&runtime_id)
+        .await
+        .map(|document| document.is_some());
+    assert!(
+        matches!(
+            &read,
+            Err(RuntimeStoreError::Corrupt(refusal))
+                if refusal.contains("that its scope does not hold")
+        ),
+        "{read:?}"
+    );
+    assert!(
+        opened.1.export_runtime_for_test(&runtime_id.0).await == before,
+        "memory holds of the runtime what it held before the read"
+    );
+    assert!(
+        !opened.1.runtime_loaded_for_test(&runtime_id.0).await,
+        "the scope is not loaded"
+    );
+    assert!(
+        !opened.1.manifests_recorded_for_test(&runtime_id.0),
+        "the adapter recorded no manifest for it"
+    );
+    assert!(!opened.0.has_poisoned_scopes(), "no scope is poisoned");
+
+    restore_host_rows(&host, &runtime_id, &saved);
+    assert!(
+        committed_document(&opened.1, &runtime_id).await == document(&session),
+        "with its row back, the same process reads the document"
+    );
+    assert!(
+        opened.1.runtime_loaded_for_test(&runtime_id.0).await
+            && opened.1.manifests_recorded_for_test(&runtime_id.0),
+        "the load that held together is in memory, with its manifest recorded"
+    );
+    assert!(
+        opened
+            .1
+            .export_runtime_for_test(&runtime_id.0)
+            .await
+            .contains_key("ss"),
+        "memory holds the document"
+    );
+
+    append_round(&mut session, 0);
+    commit_base(&opened.1, &runtime_id, &session).await;
+    let form = stored_form(&host, &runtime_id);
+    assert!(
+        form.session_manifest && form.segments > 0 && !form.whole_session,
+        "the next save lands in the declared form: {form:?}"
+    );
+    assert!(
+        committed_document(&opened.1, &runtime_id).await == document(&session),
+        "and reads back"
+    );
+    let opened = reopen(&host, opened).await;
+    assert!(
+        committed_document(&opened.1, &runtime_id).await == document(&session),
+        "in the next process too"
+    );
+    assert!(!opened.0.has_poisoned_scopes(), "no scope is poisoned");
+}
+
+// The same for a load that fails half way. A runtime that ended while a run's
+// candidate was on the host keeps two documents as segments, and no open
+// reads it. The candidate's manifest is altered behind Core, so the load puts
+// the committed document together and then fails at the candidate. The read
+// answers corrupt, and nothing of either document is in memory, the committed
+// one included: memory holds of the runtime what it held before the read, the
+// scope is not loaded, no manifest is recorded and no scope is poisoned, and
+// the realm's session listing, its delivery authority listing and its
+// controller custody answer. With the manifest as it was saved, the same
+// process reads both documents, and so does the next.
+#[tokio::test]
+async fn a_load_that_fails_at_its_second_document_leaves_nothing_of_the_first() {
+    let host = segmented_host();
+    let opened = open(&host).await;
+    let mut session = long_session(6, 64 * 1024);
+    let base = document(&session);
+    let runtime_id = LogicalRuntimeId::for_session(session.id());
+    commit_base(&opened.1, &runtime_id, &session).await;
+    let mut run = Run::start(&opened.1, &runtime_id).await;
+    append_round(&mut session, 0);
+    run.round(&opened.1, &runtime_id, &session)
+        .await
+        .expect("the round commits");
+    opened
+        .1
+        .commit_machine_lifecycle(
+            &runtime_id,
+            crate::store::recovery_obligation::scan_contract::ended_lifecycle(
+                RuntimeState::Retired,
+            ),
+            &[],
+        )
+        .await
+        .expect("the runtime ends");
+    let form = stored_form(&host, &runtime_id);
+    assert!(
+        form.session_manifest && form.candidate_manifest && form.segments > 0,
+        "the scope holds both documents as segments: {form:?}"
+    );
+    drop(opened);
+    let saved = host_rows(&host, &runtime_id);
+    let altered = alter_operations(&host, &runtime_id, |operations| {
+        let Some(RowOp::Put(_, manifest)) = operations
+            .iter_mut()
+            .find(|operation| matches!(operation, RowOp::Put(key, _) if key == "wptm"))
+        else {
+            return false;
+        };
+        // The document's length follows the manifest's four byte magic.
+        let mut bytes = manifest.to_vec();
+        bytes[4] ^= 1;
+        *manifest = Arc::new(bytes);
+        true
+    });
+    assert_eq!(altered, 1, "the candidate's manifest was altered");
+
+    host.expire_lease();
+    let opened = open(&host).await;
+    let before = opened.1.export_runtime_for_test(&runtime_id.0).await;
+    assert!(
+        !before.contains_key("ss") && !before.contains_key("wptb"),
+        "no document of a runtime that ended is read at open"
+    );
+    let read = opened
+        .1
+        .load_committed_whole_blob_snapshot(&runtime_id)
+        .await
+        .map(|document| document.is_some());
+    assert!(
+        matches!(
+            &read,
+            Err(RuntimeStoreError::Corrupt(refusal))
+                if refusal.contains("do not add up to the document's length")
+        ),
+        "{read:?}"
+    );
+    assert!(
+        opened.1.export_runtime_for_test(&runtime_id.0).await == before,
+        "memory holds of the runtime what it held before the read: neither document"
+    );
+    assert!(
+        !opened.1.runtime_loaded_for_test(&runtime_id.0).await,
+        "the scope is not loaded"
+    );
+    assert!(
+        !opened.1.manifests_recorded_for_test(&runtime_id.0),
+        "the adapter recorded no manifest, the committed document's included"
+    );
+    assert!(!opened.0.has_poisoned_scopes(), "no scope is poisoned");
+    realm_wide_answers(&opened.1).await.expect(
+        "the session listing, the delivery authority listing and the controller custody answer",
+    );
+
+    restore_host_rows(&host, &runtime_id, &saved);
+    assert!(
+        committed_document(&opened.1, &runtime_id).await == base,
+        "with the manifest as it was saved, the same process reads the committed document"
+    );
+    assert!(
+        candidate_document(&opened.1, &runtime_id).await == Some(document(&session)),
+        "and the candidate"
+    );
+    assert!(
+        opened.1.manifests_recorded_for_test(&runtime_id.0),
+        "the load that held together recorded the manifests"
+    );
+    let opened = reopen(&host, opened).await;
+    assert!(
+        committed_document(&opened.1, &runtime_id).await == base
+            && candidate_document(&opened.1, &runtime_id).await == Some(document(&session)),
+        "the next process reads both"
+    );
+    assert!(!opened.0.has_poisoned_scopes(), "no scope is poisoned");
 }
 
 // With nothing declared the adapter hands the journal exactly what a call

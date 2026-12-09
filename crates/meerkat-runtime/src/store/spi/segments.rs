@@ -507,6 +507,16 @@ impl SegmentedDocuments {
         self.record(runtime_id, Stored::default());
     }
 
+    /// Test support: whether this layer holds a record of manifests for
+    /// `runtime_id`.
+    #[cfg(test)]
+    pub(super) fn recorded_for_test(&self, runtime_id: &str) -> bool {
+        self.stored
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(runtime_id)
+    }
+
     /// Rewrite the changes one call makes to a runtime's scope (`changes`,
     /// from its `export`) for the host.
     ///

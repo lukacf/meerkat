@@ -3051,31 +3051,38 @@ if (section()) {
 // third kind of wrapper fails here until the action's fallback knows it, the
 // two Clippy jobs must name the Clippy wrapper, and no step of a workflow
 // that uses the action may write a RUSTC_WRAPPER of its own. This row reads
-// lines, so such a workflow may mention the variable in one spelling only,
+// lines, so such a workflow may name the variable in one spelling only,
 // `RUSTC_WRAPPER: <wrapper>` on a line of an `env`: a key in quotes, a flow
-// mapping or a line of a script would name or write a wrapper that was never
-// compared here, and fails for that.
+// mapping or a line of a script that sets or unsets it would name or write a
+// wrapper that was never compared here, and fails for that. A line may read
+// the variable, in the forms `reads` lists: a read names no wrapper.
 if (section()) {
   const workflows = resolve(root, ".github/workflows");
   const clippyWrapper = "${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper";
+  // `${RUSTC_WRAPPER}` and `${RUSTC_WRAPPER:-<word>}` in a script, and
+  // `env.RUSTC_WRAPPER` in an expression. A mention that is left on a line
+  // once these are taken out names, sets or unsets the variable (`:=` assigns)
+  // or reads it in a form that is not read here: `$RUSTC_WRAPPER`, or a
+  // default that is more than a word, since a command in it could write.
+  const reads = /\$\{RUSTC_WRAPPER(?::-[\w./-]*)?\}|\benv\.RUSTC_WRAPPER\b/g;
+  const withoutReads = (line) => line.replace(reads, "");
+  const namesTheVariable = (line) => !line.trim().startsWith("#") && withoutReads(line).includes("RUSTC_WRAPPER");
   const users = readdirSync(workflows)
     .filter((name) => /\.ya?ml$/.test(name))
     .map((name) => ({ name, text: readFileSync(join(workflows, name), "utf8") }))
     .filter(({ text }) => text.includes("uses: ./.github/actions/setup-sccache-ci"));
   assert.ok(users.some(({ name }) => name === "ci.yml"), "ci.yml sets up sccache through the repository's action");
   for (const { name, text } of users) {
-    const mentions = text
-      .split("\n")
-      .filter((line) => !line.trim().startsWith("#") && line.includes("RUSTC_WRAPPER"));
+    const mentions = text.split("\n").filter((line) => namesTheVariable(line));
     assert.deepEqual(
-      mentions.filter((line) => line.includes("RUSTC_WRAPPER=")).map((line) => line.trim()),
+      mentions.filter((line) => withoutReads(line).includes("RUSTC_WRAPPER=")).map((line) => line.trim()),
       [],
-      `${name}: no step of a workflow that uses the sccache action writes RUSTC_WRAPPER itself`,
+      `${name}: no step of a workflow that uses the sccache action writes RUSTC_WRAPPER itself; a line that only prints it must not spell \`RUSTC_WRAPPER=\``,
     );
     assert.deepEqual(
       mentions.filter((line) => !/^ +RUSTC_WRAPPER: \S/.test(line)).map((line) => line.trim()),
       [],
-      `${name}: a workflow that uses the sccache action mentions RUSTC_WRAPPER only as \`RUSTC_WRAPPER: <wrapper>\` on a line of an env`,
+      `${name}: a workflow that uses the sccache action names RUSTC_WRAPPER only as \`RUSTC_WRAPPER: <wrapper>\` on a line of an env, and reads it only as \${RUSTC_WRAPPER}, \${RUSTC_WRAPPER:-<word>} or env.RUSTC_WRAPPER`,
     );
     const wrappers = mentions.map((line) => line.trim().slice("RUSTC_WRAPPER: ".length));
     assert.ok(wrappers.length > 0, `${name}: a job that sets up sccache names its RUSTC_WRAPPER`);
@@ -3091,9 +3098,9 @@ if (section()) {
     assert.ok(lines.includes(`      RUSTC_WRAPPER: ${clippyWrapper}`), `${job}: the job's RUSTC_WRAPPER is the Clippy wrapper`);
     // Once, for the whole job: a step that named a wrapper of its own, were
     // it sccache itself, would lint without the Clippy wrapper. Every line of
-    // the job that mentions the variable counts, whatever its spelling.
+    // the job that names the variable counts, whatever its spelling.
     assert.deepEqual(
-      lines.filter((line) => line.includes("RUSTC_WRAPPER")),
+      lines.filter((line) => namesTheVariable(line)),
       [`      RUSTC_WRAPPER: ${clippyWrapper}`],
       `${job}: the job names its RUSTC_WRAPPER once, for the whole job, and no step of it names another`,
     );

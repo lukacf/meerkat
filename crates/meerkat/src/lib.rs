@@ -1160,6 +1160,47 @@ pub fn skill_resource_declarations_widen(
     }
 }
 
+/// The source ids whose skills the skill resource declarations `resources`
+/// grant something, as the filesystem skill source's own constructors take
+/// the declarations (`meerkat_skills::SkillResourceGrants::sources`).
+///
+/// A declaration follows its source id, not a directory: the filesystem
+/// repository configured under one of these ids decides where the declared
+/// skills, and their own resources, are read from. A host that lets a
+/// writer change skill repositories and not skill resources asks this to
+/// know which repositories are the host's alone (the MCP server's config
+/// tool does).
+///
+/// A build without the `skills` feature, and wasm32, serve no skill
+/// resource and cannot ask the source: there every source id a key of the
+/// section names is answered.
+pub fn skill_resource_declared_sources(
+    resources: &meerkat_core::skills_config::SkillResourcesConfig,
+) -> std::collections::BTreeSet<meerkat_core::skills::SourceUuid> {
+    #[cfg(all(feature = "skills", not(target_arch = "wasm32")))]
+    {
+        meerkat_skills::SkillResourceGrants::of(resources)
+            .sources()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+    #[cfg(not(all(feature = "skills", not(target_arch = "wasm32"))))]
+    {
+        resources
+            .skills
+            .iter()
+            .chain(
+                resources
+                    .shared_documents
+                    .iter()
+                    .flat_map(|document| &document.skills),
+            )
+            .map(|key| key.source_uuid.clone())
+            .collect()
+    }
+}
+
 // Contracts re-exports
 pub use meerkat_contracts::{
     self as contracts, CapabilitiesResponse, CapabilityHint, CapabilityId, CapabilityRegistration,

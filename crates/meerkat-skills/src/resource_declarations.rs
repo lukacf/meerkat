@@ -342,6 +342,18 @@ impl SkillResourceGrants {
     pub fn is_within(&self, other: &Self) -> bool {
         self.own.is_subset(&other.own) && self.shared.is_subset(&other.shared)
     }
+
+    /// The source ids whose skills are granted something. A grant follows
+    /// its source id: whoever decides which directory the filesystem source
+    /// of one of these ids is built over decides where the granted skills,
+    /// and their own resources, are read from.
+    pub fn sources(&self) -> BTreeSet<&SourceUuid> {
+        self.own
+            .iter()
+            .map(|(source_uuid, _)| source_uuid)
+            .chain(self.shared.iter().map(|(_, _, source_uuid, _)| source_uuid))
+            .collect()
+    }
 }
 
 /// `[skills.resources]` as repository resolution applies it to the
@@ -671,6 +683,12 @@ mod tests {
             vec![conventions("/opt/plugins/team", vec![alpha(), beta()])],
         ));
         assert!(granted.is_within(&granted), "the same section is within");
+        assert_eq!(
+            granted.sources(),
+            BTreeSet::from([&SourceUuid::parse(SOURCE).unwrap()]),
+            "the grants name one source"
+        );
+        assert!(SkillResourceGrants::default().sources().is_empty());
         // The same grants in another order, and the document's skills in
         // two declarations.
         let rewritten = resources(

@@ -4395,7 +4395,10 @@ fn added_or_changed_launching_entry(
 /// does not compile until it is placed as the host's or not.
 struct HostAdministeredSkills<'a> {
     /// Judged entry by entry, by transport: a stdio or git repository
-    /// launches a process ([`added_or_changed_launching_entry`]).
+    /// launches a process ([`added_or_changed_launching_entry`]), and a
+    /// filesystem repository of a source id that a resource declaration
+    /// names decides where the declared skills are read from
+    /// ([`moved_declared_skill_repository`]).
     repositories: &'a [meerkat_core::skills_config::SkillRepositoryConfig],
     /// Judged by what it grants ([`widened_skill_resources`]): which files
     /// of the host a skill resource tool reads.
@@ -4439,6 +4442,59 @@ fn widened_skill_resources(committed: &Config, candidate: &Config) -> bool {
         HostAdministeredSkills::of(&committed.skills).resources,
         HostAdministeredSkills::of(&candidate.skills).resources,
     )
+}
+
+/// Whether `candidate` holds, for a source id that its skill resource
+/// declarations name, a filesystem skills repository that `committed` does
+/// not hold as the same whole entry: one added, changed or pointed at
+/// another directory. A declaration follows its source id, so the directory
+/// that id's skills are read from is part of what the declaration grants,
+/// and choosing it is the host's as the declaration is. A repository of a
+/// source id no declaration names is not looked at, and neither is a
+/// removal: without its repository a declaration serves nothing.
+///
+/// The declarations are the ones in force after the write, read as the
+/// skill source takes them ([`meerkat::skill_resource_declared_sources`]);
+/// this tool adds none, so each of them is the host's. Every transport is
+/// named with no wildcard arm.
+///
+/// The refusal runs it twice, as for launching entries: on the realm's own
+/// document and on what the realm composes along its parent chain.
+fn moved_declared_skill_repository(
+    committed: &Config,
+    candidate: &Config,
+) -> Result<bool, serde_json::Error> {
+    use meerkat_core::skills_config::SkillRepoTransport;
+
+    let skills = HostAdministeredSkills::of(&candidate.skills);
+    let declared = meerkat::skill_resource_declared_sources(skills.resources);
+    if declared.is_empty() {
+        return Ok(false);
+    }
+    // A skills repository has no equality of its own: whole entries are
+    // compared as they serialize.
+    let committed_repositories = HostAdministeredSkills::of(&committed.skills)
+        .repositories
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    for repository in skills.repositories {
+        let takes_declarations = match &repository.transport {
+            SkillRepoTransport::Filesystem { .. } => true,
+            // Only a filesystem source takes a declaration. A stdio or a
+            // git repository is a launching entry and judged as one.
+            SkillRepoTransport::Stdio { .. }
+            | SkillRepoTransport::Git { .. }
+            | SkillRepoTransport::Http { .. } => false,
+        };
+        if takes_declarations
+            && declared.contains(&repository.source_uuid)
+            && !committed_repositories.contains(&serde_json::to_value(repository)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What a write changes in the shell section a realm composes, when the
@@ -4703,23 +4759,26 @@ fn servers_the_bindings_name(
 /// supplies is read from or sent (a realm's provider routes:
 /// [`added_or_changed_credential_route`]), or that adds to or widens which
 /// files of the host a skill resource tool reads (`skills.resources`:
-/// [`widened_skill_resources`]), with the refusal of a write that would
-/// administer `[confinement]`. Nothing is written. Two comparisons, either
-/// refuses:
+/// [`widened_skill_resources`]; the filesystem repository of a source id a
+/// declaration names: [`moved_declared_skill_repository`]), with the
+/// refusal of a write that would administer `[confinement]`. Nothing is
+/// written. Two comparisons, either refuses:
 ///
 /// - the realm's own document holds, after the write, a launching entry or
 ///   a route entry it does not hold now as the same whole entry (so a copy
 ///   of a parent's entry is not written into the realm either), or skill
 ///   resource declarations that grant something its declarations do not
-///   grant now;
+///   grant now, or another filesystem repository for a source id its
+///   declarations name;
 /// - the realm composes, after the write, a launching entry, a shell
 ///   program, a looser shell command policy or a route entry that it does
 ///   not compose now, or skill resource declarations that grant something
-///   the ones it composes now do not: a realm composes its parent chain's
-///   entries, declarations and realm sections and takes its shell section
-///   whole, so a change of its own parent edge, the removal of an own entry
-///   that shadowed a parent's, or a write of another shell key alone can
-///   bring one into force.
+///   the ones it composes now do not, or another filesystem repository for
+///   a source id they name: a realm composes its parent chain's entries,
+///   declarations and realm sections and takes its shell section whole, so
+///   a change of its own parent edge, the removal of an own entry that
+///   shadowed a parent's, or a write of another shell key alone can bring
+///   one into force.
 ///
 /// The compositions are the ones a session of the realm is built from,
 /// with the hooks as a session layers them (the first entry of an id, then
@@ -4768,6 +4827,15 @@ async fn refuse_launching_entries(
             "this tool does not add or widen a skill resource declaration \
              (`skills.resources`): after this write a skill would be served a resource it is \
              not served now"
+                .to_string(),
+            RESOURCES,
+        )
+    } else if moved_declared_skill_repository(&committed, candidate).map_err(serialize_error)? {
+        (
+            "this tool does not add or change the filesystem skills repository \
+             (`skills.repositories`) of a source id that a skill resource declaration names: \
+             a declaration follows its source id, so where that id's skills are read from is \
+             part of what it grants"
                 .to_string(),
             RESOURCES,
         )
@@ -4843,6 +4911,18 @@ async fn refuse_launching_entries(
                  (`skills.resources`) that serve a skill a resource it is not served now (a \
                  realm composes the declarations of its parent chain), and this tool does not \
                  bring one into force"
+                    .to_string(),
+                RESOURCES,
+            )
+        } else if moved_declared_skill_repository(&composed_committed, &composed_candidate)
+            .map_err(serialize_error)?
+        {
+            (
+                "after this write the realm would compose, for a source id that a skill \
+                 resource declaration in force names, a filesystem skills repository \
+                 (`skills.repositories`) that it does not compose now (a realm composes the \
+                 repositories and the declarations of its parent chain), and this tool does \
+                 not bring one into force"
                     .to_string(),
                 RESOURCES,
             )

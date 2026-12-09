@@ -398,6 +398,20 @@ fn make_earlier_form(path: &Path, item: &WorkItem) {
     );
 }
 
+/// Rewrite the stored record of a finished `item` so that it still decodes
+/// but the item machine cannot class it: its status is no longer the one
+/// its machine state holds.
+fn make_unclassifiable(path: &Path, item: &WorkItem) {
+    rewrite_stored(
+        path,
+        ("workgraph_items", "item_json", "item_id", item.id.as_str()),
+        |record| {
+            assert_eq!(record["status"], json!("completed"), "a finished item");
+            record["status"] = json!("failed");
+        },
+    );
+}
+
 /// A finished item that this build cannot decode, joined to nothing, fails
 /// no write of another item. A read of that item itself still says that it
 /// cannot be read.
@@ -664,6 +678,69 @@ async fn a_record_that_cannot_be_read_fails_the_close_that_would_end_the_work_of
             events_before,
             "newest: {newest}: no event was recorded"
         );
+    }
+}
+
+/// A record that still decodes but that the item machine cannot class is
+/// held to the same as one that does not decode, also where it is joined to
+/// the closed item. A parent is closed whose only child is such a record,
+/// the record written last. Beside an open item the close is made and does
+/// not say that the namespace is done; with no open item left it fails and
+/// writes nothing.
+#[tokio::test]
+async fn a_joined_record_the_machine_cannot_class_is_held_to_the_same() {
+    for open_beside in [true, false] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("workgraph.sqlite3");
+        let service = service_over(&path);
+        // Written first, where there is one: every other record is newer.
+        if open_beside {
+            created(&service, "still open").await;
+        }
+        let parent = created(&service, "a parent").await;
+        let child = created(&service, "its child").await;
+        linked(&service, "parent", &child, &parent).await;
+        let child = closed_as(&service, &child, "completed")
+            .await
+            .expect("the child is finished");
+        make_unclassifiable(&path, &child);
+        assert_eq!(written_last(&path), child.id.as_str());
+        let events = async || {
+            service
+                .events(WorkGraphEventFilter::default())
+                .await
+                .expect("the events")
+        };
+        let events_before = events().await.len();
+        let before = stored(&service, &parent).await;
+
+        let answered = closed_as(&service, &parent, "completed").await;
+        if open_beside {
+            answered.expect("the close beside open work");
+            let events = events().await;
+            let last = events.last().expect("the last event");
+            assert_eq!(last.kind, WorkGraphEventKind::Closed);
+            assert_eq!(last.item_id.as_ref(), Some(&parent.id));
+            assert!(
+                !last
+                    .facts
+                    .iter()
+                    .any(|fact| matches!(fact, WorkGraphFact::NamespaceTerminal { .. })),
+                "an item is still open: {:?}",
+                last.facts
+            );
+        } else {
+            assert!(
+                matches!(answered, Err(WorkGraphError::Store(_))),
+                "{answered:?}"
+            );
+            assert_eq!(
+                stored(&service, &parent).await,
+                before,
+                "the parent is as it was"
+            );
+            assert_eq!(events().await.len(), events_before, "no event was recorded");
+        }
     }
 }
 

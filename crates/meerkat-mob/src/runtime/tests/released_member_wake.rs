@@ -978,7 +978,7 @@ async fn a_previous_session_actor_that_never_ends_refuses_every_wake_and_never_b
         .expect("query MobMachine state")
         .member_boot_obligation_owed
         .get(&machine_member)
-        .cloned();
+        .copied();
     let creates_before = service.recorded_create_requests().await.len();
     service.hold_removed_actor_exit(&session);
 
@@ -1033,7 +1033,7 @@ async fn a_previous_session_actor_that_never_ends_refuses_every_wake_and_never_b
         machine_state
             .member_boot_obligation_owed
             .get(&machine_member)
-            .cloned(),
+            .copied(),
         owed_before,
         "what the mob owes the member is kept"
     );

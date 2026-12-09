@@ -1198,11 +1198,30 @@ impl AgentToolDispatcher for CompositeDispatcher {
                     }
                 }
             } else {
+                // An external side that is not exact is listed from its
+                // `tools()`; each tool keeps the execution contract its own
+                // catalog entry of that name states (the default where it
+                // states none), and nothing else of that entry: the rule the
+                // composing gateways apply to such a child.
+                let stated = ext.tool_catalog();
+                let mut contracts: std::collections::HashMap<
+                    &str,
+                    &meerkat_core::ToolExecutionContract,
+                > = std::collections::HashMap::new();
+                for entry in stated.iter() {
+                    contracts
+                        .entry(entry.tool.name.as_str())
+                        .or_insert(&entry.execution);
+                }
                 for tool in ext.tools().iter() {
                     if seen_external.insert(tool.name.to_string())
                         && self.local_tool_owner(&tool.name).is_none()
                     {
-                        catalog.push(ToolCatalogEntry::session_inline(Arc::clone(tool), true));
+                        let entry = ToolCatalogEntry::session_inline(Arc::clone(tool), true);
+                        catalog.push(match contracts.get(tool.name.as_str()) {
+                            Some(contract) => entry.with_execution_contract((*contract).clone()),
+                            None => entry,
+                        });
                     }
                 }
             }

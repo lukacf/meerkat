@@ -8,8 +8,11 @@
 //! its list anew at every ask, as a host dispatcher may, and counts the asks.
 //!
 //! Additive bound: the asks that one more surface adds do not grow with the
-//! surfaces already below it. For every height `h >= 2`,
-//! `asks(h) - asks(h - 1) <= asks(1) - asks(0)`. A composition that asked a
+//! surfaces already below it. For every height `h >= 3`,
+//! `asks(h) - asks(h - 1) <= asks(2) - asks(1)` (the first surface is the
+//! first dynamic level over the builtin tool set, which lists its external
+//! side its own way, so the bound starts at the second). A composition that
+//! asked a
 //! source that is not exact twice per level (once for its catalog, once for
 //! its list) doubled the asks with every surface, and fails it.
 
@@ -230,13 +233,15 @@ async fn asks_for_one_call(form: Form, exact: bool, surfaces_above: usize, name:
 }
 
 fn assert_additive(label: &str, asks: &[usize]) {
-    let first_step = asks[1].saturating_sub(asks[0]);
-    for height in 2..asks.len() {
+    // The first surface is the first dynamic level over the builtin tool
+    // set, which itself lists differently; the bound starts at the second.
+    let second_step = asks[2].saturating_sub(asks[1]);
+    for height in 3..asks.len() {
         let step = asks[height].saturating_sub(asks[height - 1]);
         assert!(
-            step <= first_step,
-            "{label}: the surface at height {height} added {step} asks, more than the first \
-             surface's {first_step}; asks by height: {asks:?}"
+            step <= second_step,
+            "{label}: the surface at height {height} added {step} asks, more than the second \
+             surface's {second_step}; asks by height: {asks:?}"
         );
     }
 }

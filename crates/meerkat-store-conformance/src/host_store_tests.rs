@@ -721,6 +721,9 @@ enum AfterFiveLapses {
     /// above the highest token, carrying a superseded lease. The highest
     /// token is still the current one.
     NamesAGrantItNeverMade,
+    /// Where no lease is live, the highest token itself as a grant,
+    /// carrying a superseded lease.
+    NamesTheHighestTokenAgain,
 }
 
 impl Shape {
@@ -1298,6 +1301,14 @@ impl SteppedAcquire {
             AfterFiveLapses::NamesAGrantItNeverMade => {
                 return Ok(FenceGrant {
                     token: FenceToken::new(above.get() + 1),
+                    superseded_lease: self.inner.fence_timing().lease(),
+                });
+            }
+            // No lease is live, and the handle answers the highest token
+            // once more.
+            AfterFiveLapses::NamesTheHighestTokenAgain => {
+                return Ok(FenceGrant {
+                    token: above,
                     superseded_lease: self.inner.fence_timing().lease(),
                 });
             }
@@ -2466,6 +2477,26 @@ async fn store_answering_a_grant_it_never_made_fails_the_host_store_chapter() {
         failure
             .detail()
             .contains("must answer FencedOut with token"),
+        "{}",
+        failure.detail()
+    );
+    assert_eq!(factory.notes_of("pass 2: "), Vec::<String>::new());
+}
+
+// The answer is a grant above the holder's token, as every grant is. A
+// handle that answers the holder's own token once more, with a lease, fails
+// as before the row took that answer: it is no grant at all.
+#[tokio::test]
+async fn store_answering_the_holders_token_again_with_a_lease_fails_the_host_store_chapter() {
+    let shape = Shape::leaving(Leaves::Nothing)
+        .after_five_lapses(AfterFiveLapses::NamesTheHighestTokenAgain);
+    let factory = SteppedAcquireFactory::new(shape).dropping_at(&[AcquireDrop::AfterWakes(1)]);
+    let failure = chapters::host_store(&factory)
+        .await
+        .expect_err("the holder's own token as a grant fails the second pass");
+    assert_eq!(failure.step(), "an_acquire_dropped_part_way");
+    assert!(
+        failure.detail().contains("must answer a token above"),
         "{}",
         failure.detail()
     );

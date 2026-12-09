@@ -5,12 +5,18 @@
 //! The pending turn is the one of the controller restart row of
 //! `tests/cross_host_flows.rs`: a flow step against a member placed on a real
 //! member host, refused there, whose outcome record write the host loses.
+//! The row lives here and not beside that one because writing a record as a
+//! later release would have left it is the crate's own test seam.
+//!
 //! That target's controlling mob runs on the fixture's custom store
-//! composition, which holds no agents' records, and an integration target
-//! can neither pair an identity store with the journal nor write a record as
-//! a later release would have left it: both are the crate's own. So the row
-//! lives here, over the same fixture, with the controller's identity store
-//! paired with its journal as `MobStorage::in_memory` pairs them.
+//! composition. A start reads created agents' records from that
+//! composition's identity store, paired with the journal or not, and names
+//! an agent whose record it cannot read. What a custom composition lacks is
+//! the identity member store, and without it the mob's own read of a stored
+//! record (`identity_records`) answers no row. So the controller's identity
+//! store is paired with its journal here, as `MobStorage::in_memory` pairs
+//! them, for that read alone: the row reads the record back through the mob
+//! to show that it is left as written.
 
 use super::placement_support as placement;
 use super::*;
@@ -206,9 +212,9 @@ struct RestartedController {
 /// actor's volatile tasks, writing nothing, and resume over the same stores.
 /// These are the steps of the fixture's crash restart
 /// (`ControllingMob::crash_restart`). That one rebuilds the fixture's custom
-/// composition, which would leave the identity store unpaired and the mob
-/// without its agents' records; here the resumed storage keeps the pairing
-/// the mob was created with.
+/// composition, which has no identity member store: the restarted mob would
+/// still name the agent, but its read of the stored record would answer no
+/// row. Here the resumed storage keeps the pairing the mob was created with.
 async fn crash_restart_keeping_the_identity_pairing(
     controlling: placement::ControllingMob,
     paired: &InMemoryMobIdentityStore,
@@ -292,8 +298,9 @@ async fn a_controller_restart_resolves_its_pending_remote_turn_once_and_names_th
         .await
         .expect("spawn the member host");
 
-    // The controller holds its agents' records: its identity store is paired
-    // with its journal, which the fixture's custom composition leaves out.
+    // The controller can read its agents' records back: its identity store
+    // is paired with its journal, which the fixture's custom composition
+    // leaves out.
     let composed = Arc::new(std::sync::Mutex::new(None));
     let controlling = placement::create_controlling_mob_with_customizer_definition_and_storage(
         "recover-both",

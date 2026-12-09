@@ -3330,6 +3330,134 @@ impl LaneFires {
     pub(crate) fn new(fires: EndedHolderFires, schedules: ScheduleService) -> Self {
         Self { fires, schedules }
     }
+
+    /// The fire of a Console caller's scheduled send, for the Console's
+    /// send path to have read against the member it sends to
+    /// ([`ConsoleFire`]): the fire of the occurrence `occurrence_id` of the
+    /// schedule `schedule_id`, for the send `send`. It is taken before the
+    /// send path finds that member
+    /// ([`EndedHolderFires::before_a_member_is_read`]).
+    pub(crate) fn console_fire(
+        &self,
+        schedule_id: &meerkat::ScheduleId,
+        occurrence_id: &meerkat::OccurrenceId,
+        send: &crate::console_schedules::ConsoleScheduledSend,
+    ) -> ConsoleFireOf {
+        ConsoleFireOf {
+            admitted_before: self.fires.before_a_member_is_read(),
+            mob_id: send.mob(&self.fires.default_mob),
+            member: send.identity.clone(),
+            schedule_id: schedule_id.clone(),
+            occurrence_id: occurrence_id.clone(),
+            read: self.clone(),
+        }
+    }
+}
+
+/// The fire of a Console caller's scheduled send, as the console schedules'
+/// runnable hands it to the Console's send path with the send
+/// ([`crate::console_schedules::ConsoleScheduleDoor::send`]). The send path
+/// reads it over the journal of the mob it serves ([`Self::over`]).
+pub(crate) struct ConsoleFireOf {
+    read: LaneFires,
+    schedule_id: meerkat::ScheduleId,
+    occurrence_id: meerkat::OccurrenceId,
+    /// The mob and the name the send is addressed to, as the guard of the
+    /// fires addressed to a name reads them
+    /// ([`EndedHolderGuardedRunnables`]).
+    mob_id: meerkat_mob::MobId,
+    member: String,
+    admitted_before: Option<crate::private_owners::CreatesAdmitted>,
+}
+
+impl ConsoleFireOf {
+    /// The fire's read for the Console send path whose mob's handle is
+    /// `journal`: the record reads that mob's journal on.
+    pub(crate) fn over(self, journal: MobHandle) -> ConsoleFire {
+        ConsoleFire {
+            of: self,
+            journal,
+            not_sent: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+/// The read of the fire of a Console caller's scheduled send against the
+/// member the Console's send path sends to.
+///
+/// The send path finds the member it sends to itself, after the fire was
+/// read against the member the roster held then
+/// ([`EndedHolderGuardedRunnables`]). A lane of the send path asks this
+/// read about the member it found, before it reserves or records anything
+/// for the send, and then sends to that member under the member's own
+/// runtime id. So the member the fire is read against is the member the
+/// send reaches, or the send is refused by that member's fence.
+///
+/// The read is made where the member the lane found is the member the
+/// send's name spells in its mob's roster ([`Self::names`]). A send whose
+/// name the Console resolves to a member of another name, or to a member of
+/// a mob inside the mob, is read before the send path only, as before.
+pub(crate) struct ConsoleFire {
+    of: ConsoleFireOf,
+    /// The handle of the mob the send path serves.
+    journal: MobHandle,
+    /// Why the send is not made, once a read of the fire said so.
+    not_sent: std::sync::Mutex<Option<String>>,
+}
+
+impl ConsoleFire {
+    /// Whether `roster_member`, a member of the mob the send path serves,
+    /// is the member the send's name spells in that mob's roster: the
+    /// member the fire's reads are noted under. A lane asks only about a
+    /// member of that mob.
+    pub(crate) fn names(&self, roster_member: &str) -> bool {
+        crate::member_comms_id::roster_member_id_for_supplied_id(&self.of.member).as_str()
+            == roster_member
+    }
+
+    /// Read the fire against the member the send is about to be made to,
+    /// seated at `generation`. `true`: the send goes on, to that member.
+    /// `false`: it is not made, and [`Self::not_sent`] says why.
+    pub(crate) async fn lets_through(&self, generation: meerkat_mob::Generation) -> bool {
+        let fire = FireOfALane {
+            attempt: FireAttempt::Fire,
+            schedule_id: &self.of.schedule_id,
+            occurrence_id: Some(&self.of.occurrence_id),
+        };
+        let read = self
+            .of
+            .read
+            .fires
+            .read_in_hand(
+                InHand {
+                    generation,
+                    journal: &self.journal,
+                    admitted_before: self.of.admitted_before.clone(),
+                },
+                &fire,
+                &self.of.read.schedules,
+                self.of.mob_id.as_str(),
+                &self.of.member,
+            )
+            .await;
+        let why = match read {
+            FireRead::Deliver => return true,
+            FireRead::Kept(detail) | FireRead::Ended(detail) | FireRead::Refused(detail) => detail,
+        };
+        *self
+            .not_sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(why);
+        false
+    }
+
+    /// Why the send was not made, where a read of the fire said so.
+    pub(crate) fn not_sent(&self) -> Option<String> {
+        self.not_sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// The reader a lane hands the identity runtime with a fire's dispatch

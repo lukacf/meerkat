@@ -74,10 +74,10 @@
 //!   machine declares, named once. Started from a state in which the named
 //!   invariants hold, the walk proves every read of the option in the
 //!   transition, wherever it stands; with any one of them left out it does
-//!   not. So the line holds wherever the invariant holds. A read before the
-//!   guard that selects the invariant's case, a read after the arm's own
-//!   write of the option, and an arm that does not meet the invariant's
-//!   condition are refused.
+//!   not. So the line holds wherever the invariant holds. The invariant is
+//!   no reason for a read that stands before the guard that selects its
+//!   case, for a read that follows the arm's own write of the option, or on
+//!   an arm that does not meet its condition.
 //! * `unproven`: no invariant the machine declares proves the read by
 //!   itself. The line pins how many reads of the option nothing supports
 //!   (`option*2` for two), so one more of them is refused as well.

@@ -143,6 +143,38 @@ fn interaction_stream_abandon_reason_for_send_error(
     }
 }
 
+/// How a send reads a failure that certifies nothing was sent: the send
+/// never held a connection to the peer's address, so no byte of the envelope
+/// left this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotSentReading {
+    /// The typed transport failure, [`SendError::Transport`]: the caller is
+    /// told that the peer cannot have received the envelope. The
+    /// exact-correlation peer requests read it so, for a caller that must
+    /// know whether its command can have reached the peer.
+    Typed,
+    /// An ambiguous delivery, [`SendError::AmbiguousDelivery`], with the
+    /// text such a send has always answered: what every other send reads.
+    /// By decision, not by oversight: the public send path still answers an
+    /// ambiguous delivery for a dial that never completed, because that
+    /// answer is documented and callers match on it. Answering every send
+    /// typed is a breaking change of its own, to be made with its own note.
+    Ambiguous,
+}
+
+/// The text of a send that never held a connection to its peer's address.
+fn no_connection_detail(error: &crate::router::SendError) -> String {
+    match error {
+        // The send's wait ended while the dial was still waiting.
+        crate::router::SendError::PeerOffline => {
+            "no connection was made: the dial did not complete within the send's wait".to_string()
+        }
+        crate::router::SendError::Io(cause) => format!("no connection was made: {cause}"),
+        crate::router::SendError::Transport(cause) => format!("no connection was made: {cause}"),
+        other => format!("no connection was made: {other}"),
+    }
+}
+
 #[derive(Clone)]
 pub struct PeerRequestResponseAuthority {
     peer_interaction: Arc<dyn meerkat_core::handles::PeerInteractionHandle>,
@@ -1467,6 +1499,7 @@ impl CoreCommsRuntime for CommsRuntime {
                         None,
                         None,
                         governed_origin,
+                        NotSentReading::Ambiguous,
                     )
                     .await;
                 self.record_peer_send_if_it_may_have_left(to.peer_id, interaction_id, &sent);
@@ -1685,6 +1718,7 @@ impl CoreCommsRuntime for CommsRuntime {
                         None,
                         None,
                         None,
+                        NotSentReading::Ambiguous,
                     )
                     .await;
                 self.record_peer_send_if_it_may_have_left(to.peer_id, interaction_id, &sent);
@@ -3589,22 +3623,69 @@ impl CommsRuntime {
         ),
         SendError,
     > {
+        self.send_peer_command_reading(
+            route,
+            envelope_id,
+            kind,
+            content_taint,
+            governed_origin,
+            extras,
+            NotSentReading::Ambiguous,
+        )
+        .await
+    }
+
+    /// [`Self::send_peer_command_with_extras`], reading a send that made no
+    /// connection to the peer's address as `not_sent` says.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the send's own arguments, and how its caller reads a send that made no connection"
+    )]
+    async fn send_peer_command_reading(
+        &self,
+        route: &PeerRoute,
+        envelope_id: Uuid,
+        kind: crate::types::MessageKind,
+        content_taint: Option<meerkat_core::comms::SendTaintOverride>,
+        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        extras: crate::signed_extras::SignedKindExtras,
+        not_sent: NotSentReading,
+    ) -> Result<
+        (
+            crate::router::SendOutcome,
+            Option<Vec<meerkat_core::comms::PeerMessageMember>>,
+        ),
+        SendError,
+    > {
         let kind = self.hydrate_message_kind_for_transport(kind).await?;
+        let connection = crate::router::ConnectionOfASend::default();
         let result = self
             .router
-            .send_with_extras(
+            .send_with_extras_observed(
                 route.peer_id,
                 envelope_id,
                 kind,
                 content_taint,
                 governed_origin,
                 extras,
+                &connection,
             )
             .await;
         match result {
             Ok(outcome) => Ok(outcome),
             Err(crate::router::SendError::PeerNotFound(peer_id)) => {
                 Err(SendError::PeerNotFound(peer_id.to_string()))
+            }
+            // The send never held a connection to the peer's address: no
+            // byte of the envelope left this process, so the peer cannot
+            // have received it. A caller that reads such a send typed is
+            // told so, and its request is closed as a failed send.
+            Err(
+                error @ (crate::router::SendError::PeerOffline
+                | crate::router::SendError::Transport(_)
+                | crate::router::SendError::Io(_)),
+            ) if not_sent == NotSentReading::Typed && !connection.was_made() => {
+                Err(SendError::Transport(no_connection_detail(&error)))
             }
             Err(crate::router::SendError::PeerOffline) => Err(SendError::AmbiguousDelivery {
                 envelope_id,
@@ -3721,6 +3802,12 @@ impl CommsRuntime {
     /// before dispatch. This owner performs the machine `request_sent`
     /// transition, optional stream reservation, signed envelope construction,
     /// transport send, and failure cleanup exactly once for every peer Request.
+    ///
+    /// `not_sent` says how the caller reads a send that never held a
+    /// connection to the peer's address. Read typed, it is a failed send
+    /// like any other: [`SendError::Transport`], the reserved stream
+    /// abandoned and the machine's `request_send_failed` driven. Read
+    /// ambiguous, it keeps the sent and reserved projections, as before.
     #[allow(clippy::too_many_arguments)]
     async fn send_peer_request_with_id_lifecycle(
         &self,
@@ -3736,6 +3823,7 @@ impl CommsRuntime {
         reply_endpoint: Option<meerkat_core::comms::PeerAddress>,
         send_deadline: Option<Instant>,
         governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        not_sent: NotSentReading,
     ) -> Result<SendReceipt, SendError> {
         if reply_endpoint
             .as_ref()
@@ -3776,21 +3864,27 @@ impl CommsRuntime {
             return Err(err);
         }
 
-        let send_future = self.send_peer_command_with_id(
-            to,
-            interaction_id,
-            crate::types::MessageKind::Request {
-                intent,
-                params,
-                blocks,
-                reply_endpoint,
-                content_taint: None,
-                handling_mode: Some(handling_mode),
-                objective_id,
-            },
-            content_taint,
-            governed_origin,
-        );
+        let send_future = async {
+            self.send_peer_command_reading(
+                to,
+                interaction_id,
+                crate::types::MessageKind::Request {
+                    intent,
+                    params,
+                    blocks,
+                    reply_endpoint,
+                    content_taint: None,
+                    handling_mode: Some(handling_mode),
+                    objective_id,
+                },
+                content_taint,
+                governed_origin,
+                crate::signed_extras::SignedKindExtras::default(),
+                not_sent,
+            )
+            .await
+            .map(|(outcome, _took)| outcome)
+        };
         let send_result = if let Some(deadline) = send_deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -3851,6 +3945,9 @@ impl CommsRuntime {
     /// supplied signed socket endpoint. No session-drain waiter is registered;
     /// callers that own their own drain/wait loop use the returned correlation
     /// id from [`SendReceipt::PeerRequestSent`].
+    ///
+    /// A send that made no connection to the peer's address answers as
+    /// [`Self::send_peer_request_at_endpoint_with_id`] says.
     pub async fn send_peer_request_at_endpoint(
         &self,
         to: PeerRoute,
@@ -3871,7 +3968,8 @@ impl CommsRuntime {
     /// Send a standard peer Request with a caller-minted exact correlation id.
     ///
     /// This is the no-declared-endpoint counterpart of
-    /// [`Self::send_peer_request_at_endpoint_with_id`].
+    /// [`Self::send_peer_request_at_endpoint_with_id`], and answers a send
+    /// that made no connection to the peer's address as it does.
     pub async fn send_peer_request_with_id(
         &self,
         interaction_id: Uuid,
@@ -3892,6 +3990,7 @@ impl CommsRuntime {
             None,
             None,
             None,
+            NotSentReading::Typed,
         )
         .await
     }
@@ -3901,6 +4000,10 @@ impl CommsRuntime {
     /// transport I/O. An elapsed deadline therefore returns
     /// [`SendError::AmbiguousDelivery`] and deliberately does not drive
     /// `request_send_failed`.
+    ///
+    /// A send that ended inside the deadline without ever holding a
+    /// connection to the peer's address is a failed send, as
+    /// [`Self::send_peer_request_at_endpoint_with_id`] says.
     pub async fn send_peer_request_with_id_before(
         &self,
         interaction_id: Uuid,
@@ -3922,6 +4025,7 @@ impl CommsRuntime {
             None,
             Some(deadline),
             None,
+            NotSentReading::Typed,
         )
         .await
     }
@@ -3933,6 +4037,19 @@ impl CommsRuntime {
     /// ambiguous without losing the peer-interaction retry witness. This does
     /// not impose a transport deadline itself; the owner that minted the id
     /// applies its one absolute operation deadline around this future.
+    ///
+    /// A caller of the exact-correlation sends must know whether its request
+    /// can have reached the peer, so a send that never held a connection to
+    /// the peer's address is told apart from an ambiguous delivery: the dial
+    /// failed, the send's wait ended while the dial was still waiting, or
+    /// the address is one that is never dialled. No byte of the envelope
+    /// left this process then. Such a send answers [`SendError::Transport`]
+    /// and drives `request_send_failed`, so the request is closed in the
+    /// session's machine and can be sent again. Once a connection was made,
+    /// a send without its acknowledgement stays
+    /// [`SendError::AmbiguousDelivery`]. The same failure of a
+    /// `CommsCommand::PeerRequest` reads as an ambiguous delivery, as it
+    /// always has.
     pub async fn send_peer_request_at_endpoint_with_id(
         &self,
         interaction_id: Uuid,
@@ -3954,6 +4071,7 @@ impl CommsRuntime {
             Some(reply_endpoint),
             None,
             None,
+            NotSentReading::Typed,
         )
         .await
     }
@@ -3983,6 +4101,7 @@ impl CommsRuntime {
             Some(reply_endpoint),
             Some(deadline),
             None,
+            NotSentReading::Typed,
         )
         .await
     }
@@ -4070,6 +4189,7 @@ impl CommsRuntime {
                 reply_endpoint,
                 None,
                 None,
+                NotSentReading::Ambiguous,
             )
             .await
         {
@@ -5218,6 +5338,11 @@ mod tests {
     #[path = "send_size_tests.rs"]
     mod send_size_tests;
     mod send_status_rows;
+    // What an exact-correlation peer request answers when its send made no
+    // connection to the peer's address.
+    #[cfg(feature = "workspace-tests")]
+    #[path = "not_sent_rows.rs"]
+    mod not_sent_rows;
 
     #[cfg(feature = "workspace-tests")]
     #[path = "marks_receipt_rows.rs"]

@@ -590,6 +590,7 @@ pub use reasoning_effort::{
     UnknownReasoningEffortCause, direct_route_observation, resolve_reasoning_effort,
     supported_reasoning_levels,
 };
+pub use reserved_json_key::{RESERVED_JSON_KEY_NAMESPACE, ReservedJsonKey, ReservedJsonKeyWalk};
 pub use retry::{
     DEFAULT_STREAM_INACTIVITY_TIMEOUT, LlmRetryFailure, LlmRetryFailureKind, LlmRetryPlan,
     LlmRetrySchedule, MIN_MODEL_STREAM_INACTIVITY_TIMEOUT, RetryPolicy, select_retry_delay,
@@ -696,9 +697,8 @@ pub use session::{
     SystemRowPruneCommit, SystemRowPruneRefusal, SystemRowRef, effective_operator_instructions,
     materialize_operator_instruction_messages, validate_operator_instruction_messages,
 };
-// Product guidance: a compiled-in skill a build matches to its session by
-// its composed tools, and where the session stands with it.
-pub use reserved_json_key::{RESERVED_JSON_KEY_NAMESPACE, ReservedJsonKey};
+// Product guidance: a compiled-in skill a build matches to its session,
+// and where the session stands with it.
 pub use session::{
     GuidanceBuildRoad, GuidanceDeferReason, GuidanceRoad, GuidanceRunStartOutcome,
     GuidanceStateError, GuidanceUnavailableReason, ProductGuidance, SESSION_GUIDANCE_STATE_KEY,

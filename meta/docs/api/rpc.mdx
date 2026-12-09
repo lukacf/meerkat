@@ -2659,7 +2659,7 @@ preview never guesses one.
 |----------|--------|--------------|
 | `kept` | `keep` | The agent's member keeps its seat: its role and runtime mode are the roster's |
 | `runtime_mode_restamp` | `keep` | The member is seated under the roster's role in another runtime mode: it is restamped with the roster's mode on its own session |
-| `seat_owed` | `create`, `keep` or `change_role` | No member holds the agent, and the start owes it its seat. `create` when the stored mob holds no session for it to continue on. `keep` when it holds one, which the agent comes back on. `change_role` when that session was last built under another role and the launch declares the migration from it |
+| `seat_owed` | `create`, `keep` or `change_role` | No member holds the agent, and the start owes it its seat. `create` when the stored mob holds no session for it to continue on. `keep` when it holds one. `change_role` when that session was last built under another role and the launch declares the migration from it. For both, the agent comes back on that session only where `session.state` says it can be continued. Where it is `unrestorable` (see `durable_copy_missing`), the start seats the agent on a fresh session if the session is the one the stored mob archived for it, and refuses the agent if the session is the one of the launch's pending first-boot row. Where it is `unknown_until_launch`, the agent comes back on that session if the session store still holds it, and what the start does otherwise is known at the start |
 | `hosted_on_first_use` | `create` | No member holds the agent, which is placed on another host or bound to an external runtime: its host creates its member on its first use |
 | `await_held_creation` | `create` | The agent was never created and the host holds its creation |
 | `preparation_pending` | `create` | The agent was never seated and awaits its host's preparation |
@@ -2702,7 +2702,7 @@ durable copy of it. No session is opened.
 | `no_stored_session` | `fresh` | The stored mob records no session for the agent to continue on |
 | `first_boot_fresh` | `fresh` | The launch's first-boot row starts the agent on a fresh session |
 | `rotation` | `fresh` | The start moves the agent's member to a fresh session |
-| `durable_copy_missing` | `unrestorable` | A build created the agent's stored session, and the session store holds no durable copy of it. An agent owed its seat is then seated on a fresh session, with the notice that its history is unavailable; what becomes of a seated member is decided at its wake |
+| `durable_copy_missing` | `unrestorable` | A build created the agent's stored session, and the session store holds no durable copy of it. An agent owed its seat on the session the stored mob archived for it is then seated on a fresh session, with the notice that its history is unavailable; one owed its seat on the session of the launch's pending first-boot row is refused, and no fresh life is started for it; what becomes of a seated member is decided at its wake |
 | `member_broken` | `unrestorable` | The stored mob holds the agent's member broken: it could not restore it |
 | `no_local_session` | `unknown_until_launch` | The agent's member is bound to no session of this host |
 | `session_not_read` | `unknown_until_launch` | The agent's stored session could not be read |
@@ -5118,15 +5118,100 @@ typed result as an input of its own. A refused request decides nothing:
     "data": { "kind": "decision_refused", "decision_refusal": { "kind": "not_open" } }
   }
   ```
-- A request at fault is `-32602` invalid params with a sentence and no
-  data: an invalid answer set, a missing `presented_digest`, `escalate`.
+
+  A set that is no longer open is answered `not_open` before any field of
+  the request is read, whatever else is wrong with the request.
+- A request for an open set that is at fault in one field is `-32602`
+  invalid params with a sentence, and names the field: see
+  [Correcting a field](#correcting-a-field). The set stays as it was held
+  and takes the corrected request.
 - A Console caller who is not a signed-in person is refused `-32057`
   `approver_unauthenticated`, and a person without `gating.decide` `-32030`
   `access_denied`, as for every decision. The Console checks both again
-  right before the decision is applied.
+  right before the decision is applied. Neither names a field.
 - A `pending_id` that names no set listed to the caller (an unknown id, or
   a set of an agent the caller may not view) is answered exactly as any id
   that is not pending.
+
+#### Correcting a field
+
+A decide of an open question set, or of an open
+[alert](#acknowledging-an-alert), whose request is at fault in one field
+is refused with the field named as typed data. Nothing is recorded on the
+decision for the attempt (the Console's audit log lists the refused
+request, as it lists every refused change), the question set or alert is
+exactly as it was held, and the same `pending_id` takes the corrected
+request: there is nothing to start again.
+
+```json
+{
+  "code": -32602,
+  "message": "the question `region` has no choice `mars`",
+  "data": {
+    "kind": "decision_field_invalid",
+    "field": { "name": "answer", "question_id": "region" },
+    "reason": "unknown_choice"
+  }
+}
+```
+
+`data.kind` is `"decision_field_invalid"`. `data.field` is an object tagged
+by `name`, and `data.reason` is the rule the field breaks. Both are closed
+vocabularies: a client that meets a field or a rule it does not list reads
+the refusal as the invalid params it was before fields were named, by its
+code and sentence, and never as another field or rule. The Console and both
+SDKs do, and they read a field under `-32602` alone. The message is the
+sentence the refusal had before it carried data (stdio prefixes it with
+`Invalid params: `), with two exceptions: a `presented_digest` that is no
+string, and on the HTTP console a `decision` that is no string, now say
+that the field must be a string, where they said it was required. Read the
+rule from `data.reason`, never from the sentence.
+
+| `field.name` | The field | `reason` |
+|--------------|-----------|----------|
+| `decision` | `decision` | `required` (absent), `malformed` (not a string; on stdio also an empty or blank one), `not_accepted` (a word the route does not take as a decision, `escalate`, or for an alert anything but `approve`) |
+| `presented_digest` | `presented_digest` | `required`, `malformed` (not a string, or not a digest) |
+| `answers` | `answers`, the list as a whole | `required` (an approval without it), `malformed` (not a list, or an entry that names no question), `not_accepted` (on a dismissal or an alert), `no_answers` (an empty list) |
+| `answer` | The entry of `answers` for one question; `field.question_id` is the question it answers, as the request names it | `malformed` (not a `{question_id, answer}` with an answer of a known kind), `unknown_question`, `repeated_question`, `unanswered_given` (a skipped question is left out), `unknown_choice`, `free_text_not_allowed`, `empty_free_text`, `free_text_too_long` |
+| `approver_id` | `approver_id` (stdio) | `required`, `malformed` (not a string, or blank) |
+| `reason` | `reason` (stdio) | `malformed` (not a string) |
+
+The refusal says the decision was open when the gateway read the request.
+What is not a field's fault names none: a decision that is no longer open
+or past its deadline (`decision_refused`), a caller who is no signed-in
+person or lacks `gating.decide`, a `pending_id` that is not pending for
+the caller, and a candidate launch, which refuses the method whole. A
+request at fault in a way the gateway cannot put to one field keeps its
+sentence and carries no data. A gateway that does not name fields yet
+answers the same code and sentence without `data`.
+
+The order is the same on both routes, and one refusal is given: the caller
+(sign-in and `gating.decide`, on the HTTP console), then a decision that is
+no longer open (`not_open`), then the fields of the request as it is read
+(`decision`, `presented_digest`, a list of `answers` that does not parse,
+and on stdio `approver_id` and `reason`), then another digest than the
+decision's (`subject_changed`), then the answers against the question set.
+So a request on another digest is told `subject_changed` and not which of
+its answers the set would not take, and on stdio a `reason` too long for
+the decision's evidence is refused last, with no data.
+
+The two routes share the field names, the rules and that order. They do
+not share how they read two fields, which is how they read them for every
+decision:
+
+- `decision`. The HTTP console takes `approve`, `reject`, `deny` (a
+  `reject`) and `escalate`, exactly as written. Stdio trims the word,
+  ignores its letter case, and takes `approve`, `reject` and `escalate`. So
+  `deny` dismisses a question set on the console and is `not_accepted` on
+  stdio; ` Approve ` is `not_accepted` on the console and an approval on
+  stdio; and an empty string is `not_accepted` on the console and
+  `malformed` on stdio.
+- `approver_id`. Stdio requires it. The HTTP console decides as the
+  signed-in person and refuses a request that carries it before it looks
+  at the decision the `pending_id` names: that refusal carries no data and
+  says nothing of any decision, so a request that carries `approver_id`
+  for a decision that is no longer open reads that refusal on the console
+  and `not_open` on stdio.
 
 #### Acknowledging an alert
 
@@ -5175,12 +5260,16 @@ key of the person, and on stdio nothing of the `approver_id` the host named,
 reaches the agent. A refused request decides nothing:
 
 - `reject`, `deny`, `escalate`, a request that carries `answers` and one
-  without `presented_digest` are `-32602` invalid params with a sentence
-  and no data.
+  without `presented_digest` are `-32602` invalid params with a sentence,
+  and each names its field as a question set's request does
+  ([Correcting a field](#correcting-a-field)): the alert stays as it was
+  held and takes the corrected request.
 - A decide the alert itself refuses is `-32602` with
   `data.kind` `"decision_refused"` and `data.decision_refusal.kind`:
   `not_open` (the alert was acknowledged, withdrawn or timed out already),
   `subject_changed`, `expired` or `not_eligible`, as for a question set.
+  An alert that is no longer open is answered `not_open` before any field
+  of the request is read.
 - A Console caller who is not a signed-in person is refused `-32057`
   `approver_unauthenticated`, and a person without `gating.decide` `-32030`
   `access_denied`. The Console checks both again right before the decision
@@ -5893,11 +5982,15 @@ Write an identity-scoped agent memory record for later per-turn and build-contex
 | `body` | `string` | yes | Memory body to inject later as a quoted observation, max 64 KiB |
 | `realm` | `string` | no | Memory realm. Without one: `"default"` for the launch mob; for any other mob the request names with `mob_id` on the stdio gateway, that mob's own memory realm. A realm the request names is used as given |
 | `tags` | `string[]` | no | Optional labels for provider-side retrieval, max 32 entries and 64 bytes each |
+| `review_by_ms` | `integer \| null` | no | The record's review-by time, in milliseconds since the Unix epoch: a number sets it, and a request without the member sets none (see [Review-by times](#review-by-times)) |
 </Accordion>
 
 The result is the record as written: `memory_id`, `title`, `body`, `tags`,
 `created_at_ms`, `updated_at_ms` and, with the bundled store, `record_id`
-(see [Record ids](#record-ids)).
+(see [Record ids](#record-ids)). The result of a request that names
+`review_by_ms` also carries `review_by_ms`, or `review_by_not_stored` with
+`review_by_not_stored_kind` (see
+[Review-by times](#review-by-times)).
 
 #### Record ids
 
@@ -5930,6 +6023,53 @@ or a message is a `record_id`.
 - A provider that keeps no record ids refuses a request by `record_id` as
   unsupported (`-32601`).
 
+#### Review-by times
+
+A record can hold a review-by time: the time after which it is due for a
+second look. A record past its time is still recalled and listed, after the
+records that are not past theirs; what a time changes and what it does not
+is under [Review-by times](/concepts/memory#review-by-times).
+
+- `remember` and `update` take an optional `review_by_ms`. A non-negative
+  integer, in milliseconds since the Unix epoch, sets the record's time or
+  moves it. `null` clears it. A request that leaves the member out keeps the
+  time as it is. Any other value is refused invalid params (`-32602`) before
+  anything is written. With the bundled store, a `remember` of a title and
+  body the identity's memory already holds answers that record and writes
+  none, and a `review_by_ms` it names is then applied to that record.
+- The record is written first and its time second. The result of a request
+  that names `review_by_ms` carries `review_by_ms`: the time the record
+  holds now, or `null` once it holds none. Where the time could not be
+  stored, the record write stands, and in place of `review_by_ms` the
+  result carries `review_by_not_stored`, a string that says why, and
+  `review_by_not_stored_kind`, the same reason as a token:
+
+  | `review_by_not_stored_kind` | The time was not stored because |
+  |---|---|
+  | `storage_of_a_later_version` | the realm's storage of the times is of a later version than this gateway knows (see below) |
+  | `not_supported` | the memory provider keeps no review-by times |
+  | `held` | the write gate holds what the request's author writes for review |
+  | `refused` | the store refused the time: the record takes none as it stands, or the time is one the store does not keep |
+  | `failed` | the store could not be read or written |
+
+  The result of a request that names no `review_by_ms` carries none of the
+  three members.
+- A row of `manifest` and a record of `recall` carry `review_by_ms` where
+  the record holds a time, and no such member where it holds none.
+- A host's request is not subject to the write gate that holds what a
+  model's session writes for review: it sets, moves and clears a time
+  whatever that gate holds.
+- A candidate launch refuses `remember` and `update` (`-32047`,
+  `candidate_launch`) whether or not they name `review_by_ms`, before
+  anything is read or written.
+- After a step back from a later release, a realm's storage of the times
+  can be of a later version than this gateway knows. Its memory goes on
+  working without times, as on a release before review-by times: `recall`
+  and `manifest` answer no `review_by_ms` and the order they had before
+  review-by times, and `remember` and `update` write their record and
+  answer `storage_of_a_later_version` for the time. The reason names both
+  versions. Nothing of that storage is read or written.
+
 ### `meta/agent_memory/recall`
 
 Read identity-scoped agent memory records from the configured agent memory provider. This exposes the same durable record set used for per-turn and build-context injection. Unlike automatic injection, explicit recall reports provider errors to the caller.
@@ -5953,8 +6093,10 @@ use [`meta/agent_memory/manifest`](#meta%2Fagent_memory%2Fmanifest).
 </Accordion>
 
 The result is `{ "records": [...] }`; a record has `memory_id`, `title`,
-`body`, `tags`, `created_at_ms`, `updated_at_ms` and, with the bundled
-store, `record_id`.
+`body`, `tags`, `created_at_ms`, `updated_at_ms`, with the bundled
+store `record_id`, and where the record holds a review-by time
+`review_by_ms` (see [Review-by times](#review-by-times)). The records past
+their review-by time come after the others.
 
 ### `meta/agent_memory/manifest`
 
@@ -5973,7 +6115,7 @@ bodies. The tier `full` returns every active record in one answer.
 <Accordion title="Result">
 | Field | Type | Description |
 |-------|------|-------------|
-| `records` | `object[]` | One entry per record: `id` (the active version's id, the `memory_id` of the other methods), `kind`, `title`, `description`, `age_days`, for a ranked record `rank`, and with the bundled store `record_id` |
+| `records` | `object[]` | One entry per record: `id` (the active version's id, the `memory_id` of the other methods), `kind`, `title`, `description`, `age_days`, for a ranked record `rank`, with the bundled store `record_id`, and for a record that holds a review-by time `review_by_ms` (see [Review-by times](#review-by-times)). The entries of records past their review-by time come after the others, and the working set fills its bound with the others first |
 </Accordion>
 
 ### `meta/agent_memory/update`
@@ -6004,6 +6146,7 @@ active version (see [Record ids](#record-ids)).
 | `body` | `string` | yes | Memory body, max 64 KiB |
 | `realm` | `string` | no | Memory realm, default `"default"` |
 | `tags` | `string[]` | no | Optional labels, max 32 entries and 64 bytes each |
+| `review_by_ms` | `integer \| null` | no | The record's review-by time, in milliseconds since the Unix epoch: a number sets or moves it, `null` clears it, and a request without the member keeps it (see [Review-by times](#review-by-times)) |
 </Accordion>
 
 <Accordion title="Result">
@@ -6012,6 +6155,9 @@ active version (see [Record ids](#record-ids)).
 | `memory_id` | `string` | Id of the new active record |
 | `supersedes` | `string` | Id of the record it replaced: the `memory_id` the request named, or for a request by `record_id` the version that was active |
 | `record_id` | `string` | With the bundled store, the record's id, which the update leaves as it was |
+| `review_by_ms` | `integer \| null` | For a request that names `review_by_ms`: the time the record holds now, or `null` once it holds none |
+| `review_by_not_stored` | `string` | For a request that names `review_by_ms` whose time could not be stored: why. The update stands, and the result carries no `review_by_ms` |
+| `review_by_not_stored_kind` | `string` | Beside `review_by_not_stored`: the same reason as a token (see [Review-by times](#review-by-times)) |
 </Accordion>
 
 ### `meta/agent_memory/forget`
@@ -6039,7 +6185,12 @@ wherever a rule grants, or denies, `agent.view`), and
 `memory.quarantine.review` as well for a record that was ever quarantined;
 otherwise to any Console caller. In both cases the memory of an agent
 private to a person is shown to no other person except an access admin named
-in `admins`. A purge is a call of its own, separate from `forget`:
+in `admins`. A forget settles the open usage-audit verdicts on the record
+(see [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts)), and the
+panel's open list (`meta/memory/panel/audit_verdicts`) leaves out a verdict
+on a forgotten record also where nothing settled it. The verdict's row, with
+the steward's rationale, stays in the realm's database until the record is
+purged. A purge is a call of its own, separate from `forget`:
 [`meta/agent_memory/purge`](#meta%2Fagent_memory%2Fpurge) blanks the content
 of a retired record on a gateway that advertises it in `meta/capabilities`,
 and a release before that call has none that erases one record. See
@@ -6086,7 +6237,7 @@ Retire one record of a shared memory scope: the mob's scope or the realm's. `met
 
 ### `meta/agent_memory/purge`
 
-Blank the content of one retired (tombstoned) record, for good. The record must be retired first, with `forget` or `forget_in_scope`; a record in any other state is refused with `-32602` and `data` `{"kind": "record_not_tombstoned", "memory_id", "status"}` (a malformed request has the same code and no `data`). The purge blanks the title, description, body, tags and the verification claim's text of the record and of every earlier version it replaced, sets their content digest column to a fixed value, and blanks the rationale text (the op's and a quarantine reviewer's) in those records' own audit rows and the reason of each `keep` that settled a usage-audit verdict on one of them. The rows stay, with their ids, scope, status and timestamps, and one audit row per record blanked records the purge. The record's id is kept, and an id made by the store was derived from the title and body the record was created with. Copies that are records of their own, proposals, session transcripts and the bytes left in the database file are not touched, and a person's operator-scoped record is not reached. From a host the call purges in the scope of an identity whether or not it is still registered; on the Console a caller is answered as for a name no agent holds when the request names an agent the caller may not know of. A record of a member private to a person, which lies under its owner and its name, is purged under the member's name: from a host by the application, on the Console by its owner or an access administrator whom the access rules allow `agent.memory.admin` on it; for any other caller the request answers `purged: false`. A note that was set aside from a plain member name is purged under that name, from a host by the application and on the Console by an access administrator alone; see [Removing and purging records](/concepts/memory#removing-and-purging-records). Advertised in `meta/capabilities` when the provider supports it.
+Blank the content of one retired (tombstoned) record, for good. The record must be retired first, with `forget` or `forget_in_scope`; a record in any other state is refused with `-32602` and `data` `{"kind": "record_not_tombstoned", "memory_id", "status"}` (a malformed request has the same code and no `data`). The purge blanks the title, description, body, tags and the verification claim's text of the record and of every earlier version it replaced, sets their content digest column to a fixed value, blanks the rationale text (the op's and a quarantine reviewer's) in those records' own audit rows and the reason of each `keep` that settled a usage-audit verdict on one of them, and blanks the rationale of the memory steward's usage-audit verdicts on those records. The rows stay, with their ids, scope, status and timestamps, and one audit row per record blanked records the purge. The record's id is kept, and an id made by the store was derived from the title and body the record was created with. Copies that are records of their own, proposals, session transcripts and the bytes left in the database file are not touched, and a person's operator-scoped record is not reached. From a host the call purges in the scope of an identity whether or not it is still registered; on the Console a caller is answered as for a name no agent holds when the request names an agent the caller may not know of. A record of a member private to a person, which lies under its owner and its name, is purged under the member's name: from a host by the application, on the Console by its owner or an access administrator whom the access rules allow `agent.memory.admin` on it; for any other caller the request answers `purged: false`. A note that was set aside from a plain member name is purged under that name, from a host by the application and on the Console by an access administrator alone; see [Removing and purging records](/concepts/memory#removing-and-purging-records). Advertised in `meta/capabilities` when the provider supports it.
 
 <Accordion title="Parameters">
 | Param | Type | Required | Description |
@@ -6413,7 +6564,7 @@ session no build matched a guidance to.
 |-------|---------|
 | `guidance` | The guidance: the name of its builtin skill (`work-orders`). |
 | `version`, `content_sha256` | The version and digest of the text the status speaks of: the one given, or the one that is due. |
-| `status` | `given` (with `road`: `birth`, in the session's first prompt, or `run_start`, as one block at the head of a fresh run), `deferred` (with `reason`: `awaiting_first_run` for a session created without the text in its first prompt, whose first fresh run gives it, on a governed runtime too; `awaiting_run_start`, or `folded` after a compaction folded the block away, for a session that existed before, whose next fresh run gives it), `unavailable` (with `reason`: `governed_host`, `skills_unavailable` or `unresolved`), or `not_applicable` (the session's latest build composed no tool the guidance is for, and the session was never given it). |
+| `status` | `given` (with `road`: `birth`, in the session's first prompt, or `run_start`, as one block at the head of a fresh run), `deferred` (with `reason`: `awaiting_first_run` for a session created without the text in its first prompt, whose first fresh run gives it, on a governed runtime too; `awaiting_run_start`, or `folded` after a compaction folded the block away, for a session that existed before, whose next fresh run gives it), `unavailable` (with `reason`: `governed_host`, `skills_unavailable` or `unresolved`), or `not_applicable` (the guidance did not match the session's latest build, and the session was never given it; for the work order text, [What an agent is told about work orders](https://docs.rkat.ai/reference/workgraph-reference#what-an-agent-is-told-about-work-orders) says what matches). |
 
 The vocabularies of `status`, `road` and `reason` may grow: keep a value
 you do not know.
@@ -10054,8 +10205,11 @@ meanwhile, and nothing of it is lost.
 Not every damaged row is named. A row is read as an agent's record only
 while it is still JSON and still states its schema version as a number, 2
 or later. A row that is no longer JSON, or that has lost its schema
-version, is not recognised as an agent's record: the list does not name it,
-and the start says nothing of it. One exception is named whatever it holds:
+version, is not recognised as an agent's record: the list does not name it.
+A start records one thing for such a row, readable by name only: the
+convergence status of the name the row is stored under reads
+`repair_blocked`, with `malformed identity intent row <digest>: <detail>`
+as its detail. One exception is named whatever it holds:
 a row stored in the wrong storage class, which is judged first.
 
 The list names every such agent to the process that launched the gateway,
@@ -10287,6 +10441,17 @@ A store with identity rows gets a finding of its own. The directory total
 gives both the number of rows with choices and how many stores hold them.
 An empty store counts toward the number of stores examined, not the number
 with choices. If a store could not be counted, the total is marked partial.
+
+A realm's memory database lists two schema domains in the inventory:
+`meta-memory`, and `meta-memory-review-by`, which holds the
+[review-by times](/concepts/memory#review-by-times) and has no version
+where no time was ever set in that realm. A database whose
+`meta-memory-review-by` is of a later version than this release knows, as a
+step back from a later release leaves it, gets the finding
+`memory-review-by-later-version` (Warning, the database as its `path`): its
+message names both versions and says that this release reads no time from
+that storage and writes none to it. It is not an error of the diagnosis,
+and the realm's memory works without times.
 
 Available on the module-only, unified, and console (`POST /console/rpc`,
 read method, `runtime.admin` grant) surfaces. Additive method — no

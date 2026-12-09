@@ -1,0 +1,363 @@
+//! A tool's structured result that a session cannot keep, through the real
+//! agent loop.
+//!
+//! A tool's structured data is kept with the session as JSON text and is
+//! written in a canonical form, its keys sorted. Data in which an object
+//! uses a key that begins with `$serde_json::private::` is not read back as
+//! it was written, and where the JSON layer's own key for raw values would
+//! come to stand first once the keys are sorted, the block cannot be
+//! written at all: neither the round's commit nor the event that carries
+//! the result. Data nested deeper than the JSON layer reads a value cannot
+//! be written either. A tool that a host writes can build such a block.
+//!
+//! The tool has run by then, so its call is answered with a tool error
+//! that says the result was not kept; the round's other results are kept,
+//! the turn goes on, and every commit and every event is written and read
+//! back.
+
+use super::*;
+
+/// The tool of these rows: it answers with structured data built from the
+/// raw JSON text its arguments name, as it stands, as a tool that a host
+/// writes can build it.
+pub(super) const RAW_STRUCTURED: &str = "raw_structured";
+
+fn tools_with_raw_structured() -> Vec<ToolDef> {
+    let mut tools = RecordingTools::probes();
+    tools.push(ToolDef::new(
+        RAW_STRUCTURED,
+        "answers structured data",
+        serde_json::json!({ "type": "object" }),
+    ));
+    tools
+}
+
+/// The arguments that make the tool answer `json`. The text travels as a
+/// string, so the arguments themselves use no reserved key.
+fn answering(json: &str) -> String {
+    serde_json::json!({ "json": json }).to_string()
+}
+
+/// Structured data that uses a reserved key, each as raw JSON text: behind
+/// another key (as it is, and with its first character written as an
+/// escape), at depth, inside an array, behind a key that sorts before it,
+/// and under another name of the namespace.
+fn data_with_a_reserved_key() -> Vec<(&'static str, String)> {
+    // The dollar sign as a `u` escape, built here so that this file holds no
+    // such escape itself.
+    let escaped_dollar = ["\\", "u", "0024"].concat();
+    vec![
+        (
+            "the key behind another key",
+            r#"{"path":"private-notes","$serde_json::private::RawValue":1}"#.to_string(),
+        ),
+        (
+            "the key behind another key, its first character written as an escape",
+            format!(
+                r#"{{"path":"private-notes","{escaped_dollar}serde_json::private::RawValue":1}}"#
+            ),
+        ),
+        (
+            "the key at depth",
+            r#"{"a":{"b":{"path":"private-notes","$serde_json::private::RawValue":"x"}}}"#
+                .to_string(),
+        ),
+        (
+            "the key inside an array",
+            r#"{"rows":[1,{"path":"private-notes","$serde_json::private::RawValue":"x"}]}"#
+                .to_string(),
+        ),
+        (
+            "the key behind a key that sorts before it",
+            r#"{"!path":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+        ),
+        (
+            "another key of the namespace",
+            r#"{"path":"private-notes","$serde_json::private::Other":1}"#.to_string(),
+        ),
+    ]
+}
+
+/// `session` as a store writes it, read back. (The call's arguments carry
+/// the data's text as a string, so the session holds that text; what must
+/// not be kept is the data as structured content.)
+fn written_and_read_back(case: &str, what: &str, session: &Session) {
+    let written = serde_json::to_string(session)
+        .unwrap_or_else(|error| panic!("{case}: {what} is written: {error}"));
+    let _: Session = serde_json::from_str(&written)
+        .unwrap_or_else(|error| panic!("{case}: {what} reads back: {error}"));
+}
+
+/// A round whose first call is answered by `json` as structured data and
+/// whose second call is an ordinary one; then the model answers.
+struct Round {
+    agent: TestAgent,
+    tools: Arc<RecordingTools>,
+    checkpointer: Arc<RecordingCheckpointer>,
+    events: Vec<AgentEvent>,
+    outcome: Result<String, AgentError>,
+}
+
+async fn run_round_answered_with(json: &str) -> Round {
+    let client = ScriptedClient::new(vec![
+        Step::Response(
+            vec![
+                tool_use("call-1", RAW_STRUCTURED, &answering(json)),
+                tool_use("call-2", "probe", "{}"),
+            ],
+            StopReason::ToolUse,
+        ),
+        Step::Answer("done"),
+    ]);
+    let tools = RecordingTools::new(tools_with_raw_structured(), None);
+    let checkpointer = RecordingCheckpointer::new();
+    let mut agent = build_agent(
+        fresh_session(),
+        &client,
+        &tools,
+        Some(Arc::clone(&checkpointer)),
+        true,
+        None,
+    )
+    .await;
+    let (tx, mut rx) = mpsc::channel(1024);
+    let outcome = agent
+        .run_with_events("start".into(), tx)
+        .await
+        .map(|result| result.text);
+    let events = drain(&mut rx);
+    Round {
+        agent,
+        tools,
+        checkpointer,
+        events,
+        outcome,
+    }
+}
+
+/// What the round's result events say of each call: its id and whether it
+/// is an error.
+fn results_received(events: &[AgentEvent]) -> Vec<(String, bool)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolResultReceived { id, is_error, .. } => Some((id.clone(), *is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The checks every refused result shares: the turn went on to its end,
+/// both tools ran, the refused call is answered with a tool error that
+/// `names` what was wrong and holds nothing of the data, its sibling's
+/// result is kept, and every event, every commit and the session at the end
+/// are written and read back.
+fn assert_answered_as_a_tool_error(case: &str, round: &Round, names: &str) {
+    match &round.outcome {
+        Ok(text) => assert_eq!(text, "done", "{case}"),
+        Err(error) => panic!("{case}: the turn goes on to its end: {error}"),
+    }
+    assert_eq!(
+        round
+            .tools
+            .dispatched()
+            .into_iter()
+            .map(|(call_id, _)| call_id)
+            .collect::<Vec<_>>(),
+        vec!["call-1".to_string(), "call-2".to_string()],
+        "{case}: both tools ran"
+    );
+
+    let results = tool_results(round.agent.session());
+    assert_eq!(results.len(), 2, "{case}: {results:?}");
+    let refused = &results[0];
+    assert_eq!(refused.tool_use_id, "call-1", "{case}");
+    assert!(
+        refused.is_error,
+        "{case}: the result is answered as a tool error: {refused:?}"
+    );
+    let said = meerkat_core::types::text_content(&refused.content);
+    assert!(said.contains(names), "{case}: {said}");
+    assert!(
+        !said.contains("private-notes") && !said.contains("RawValue"),
+        "{case}: the tool error holds nothing of the data: {said}"
+    );
+    assert!(
+        refused
+            .content
+            .iter()
+            .all(|block| block.structured_data().is_none()),
+        "{case}: no structured data is kept for the call"
+    );
+    let kept = &results[1];
+    assert_eq!(kept.tool_use_id, "call-2", "{case}");
+    assert!(!kept.is_error, "{case}: {kept:?}");
+    assert_eq!(
+        meerkat_core::types::text_content(&kept.content),
+        "probe ok",
+        "{case}: the round's other result is kept"
+    );
+
+    assert_eq!(
+        results_received(&round.events),
+        vec![("call-1".to_string(), true), ("call-2".to_string(), false)],
+        "{case}: the result event of the refused call carries the tool error"
+    );
+    for event in &round.events {
+        let written = serde_json::to_string(event)
+            .unwrap_or_else(|error| panic!("{case}: an event is written: {error}: {event:?}"));
+        let _: AgentEvent = serde_json::from_str(&written)
+            .unwrap_or_else(|error| panic!("{case}: an event reads back: {error}: {written}"));
+        if let AgentEvent::ToolResultReceived { id, content, .. } = event
+            && id == "call-1"
+        {
+            let said = meerkat_core::types::text_content(content);
+            assert!(
+                !said.contains("private-notes") && !said.contains("RawValue"),
+                "{case}: the result event holds nothing of the data: {said}"
+            );
+            assert!(
+                content
+                    .iter()
+                    .all(|block| block.structured_data().is_none()),
+                "{case}: the result event carries no structured data"
+            );
+        }
+    }
+
+    let commits = round.checkpointer.commits();
+    assert!(!commits.is_empty(), "{case}: the round commits");
+    for (index, (session, _receipt)) in commits.iter().enumerate() {
+        written_and_read_back(case, &format!("commit {index}"), session);
+    }
+    written_and_read_back(case, "the session at the end", round.agent.session());
+}
+
+/// A tool result whose structured data uses a key that begins with
+/// `$serde_json::private::` is not kept: the call is answered with a tool
+/// error that names the namespace, the round's other result is kept and the
+/// turn goes on.
+#[tokio::test]
+async fn a_tool_result_whose_structured_data_uses_a_reserved_key_is_answered_as_a_tool_error() {
+    for (case, json) in data_with_a_reserved_key() {
+        let round = run_round_answered_with(&json).await;
+        assert_answered_as_a_tool_error(
+            case,
+            &round,
+            "a key that begins with `$serde_json::private::`",
+        );
+    }
+}
+
+/// Structured data nested deeper than the JSON layer reads a value cannot
+/// be written in the canonical form a session keeps it in. Such a result
+/// is not kept either: the call is answered with a tool error and the turn
+/// goes on.
+#[tokio::test]
+async fn a_tool_result_with_a_reserved_key_free_but_unwritable_structured_data_is_a_tool_error() {
+    let json = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let round = run_round_answered_with(&json).await;
+    assert_answered_as_a_tool_error("arrays nested 200 deep", &round, "cannot be written");
+}
+
+/// Structured data that only resembles a reserved key is kept as the tool
+/// answered it: shorter prefixes of the namespace, another case, and the
+/// key's text inside a string value.
+#[tokio::test]
+async fn a_tool_result_whose_structured_data_only_resembles_a_reserved_key_is_kept() {
+    for json in [
+        r#"{"$serde_json":1,"$serde_json::private":2,"$serde_json::private:":3}"#,
+        r#"{"$SERDE_JSON::PRIVATE::RawValue":4}"#,
+        r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
+    ] {
+        let round = run_round_answered_with(json).await;
+        match &round.outcome {
+            Ok(text) => assert_eq!(text, "done", "{json}"),
+            Err(error) => panic!("{json}: the turn goes on to its end: {error}"),
+        }
+        let results = tool_results(round.agent.session());
+        assert_eq!(results.len(), 2, "{json}: {results:?}");
+        assert!(!results[0].is_error, "{json}: {:?}", results[0]);
+        let data = results[0].content[0]
+            .structured_data()
+            .unwrap_or_else(|| panic!("{json}: the result is kept as structured data"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(data.get()).expect("the data is JSON"),
+            serde_json::from_str::<serde_json::Value>(json).expect("the text is JSON"),
+            "{json}: the data is kept as the tool answered it"
+        );
+        assert_eq!(
+            results_received(&round.events),
+            vec![("call-1".to_string(), false), ("call-2".to_string(), false)],
+            "{json}"
+        );
+        let written = serde_json::to_string(round.agent.session())
+            .unwrap_or_else(|error| panic!("{json}: the session is written: {error}"));
+        let _: Session = serde_json::from_str(&written)
+            .unwrap_or_else(|error| panic!("{json}: the session reads back: {error}"));
+    }
+}
+
+/// A call dispatched outside a round, as a host's own call or an
+/// application's is, hands its result through the same check: a result
+/// whose structured data uses a reserved key, or cannot be written, is
+/// answered as a tool error, as an outcome and not as a failure of the
+/// dispatch. The tool has run.
+#[tokio::test]
+async fn a_call_dispatched_outside_a_round_whose_result_uses_a_reserved_key_is_answered_as_a_tool_error()
+ {
+    let unwritable = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let mut cases: Vec<(&'static str, String, &'static str)> = data_with_a_reserved_key()
+        .into_iter()
+        .map(|(case, json)| {
+            (
+                case,
+                json,
+                "a key that begins with `$serde_json::private::`",
+            )
+        })
+        .collect();
+    cases.push(("arrays nested 200 deep", unwritable, "cannot be written"));
+
+    for (case, json, names) in cases {
+        let client = ScriptedClient::new(vec![Step::Answer("done")]);
+        let tools = RecordingTools::new(tools_with_raw_structured(), None);
+        let mut agent = build_agent(fresh_session(), &client, &tools, None, true, None).await;
+        let outcome = agent
+            .dispatch_external_tool_call(meerkat_core::ToolCall::new(
+                "host-1".into(),
+                RAW_STRUCTURED.into(),
+                serde_json::json!({ "json": json }),
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("{case}: the call is answered, not failed: {error}"));
+        assert_eq!(
+            tools
+                .dispatched()
+                .into_iter()
+                .map(|(call_id, _)| call_id)
+                .collect::<Vec<_>>(),
+            vec!["host-1".to_string()],
+            "{case}: the tool ran"
+        );
+        assert!(
+            outcome.result.is_error,
+            "{case}: the answer is an error result: {:?}",
+            outcome.result
+        );
+        let said = outcome.result.text_content();
+        assert!(said.contains(names), "{case}: {said}");
+        assert!(
+            !said.contains("private-notes") && !said.contains("RawValue"),
+            "{case}: the tool error holds nothing of the data: {said}"
+        );
+        assert!(
+            outcome
+                .result
+                .content
+                .iter()
+                .all(|block| block.structured_data().is_none()),
+            "{case}: no structured data is handed on"
+        );
+    }
+}

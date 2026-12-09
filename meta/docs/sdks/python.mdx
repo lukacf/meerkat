@@ -197,6 +197,59 @@ Resolved credentials are attempt-local and never enter durable job state.
 [Who a tool call serves](#who-a-tool-call-serves)), recorded with the job, or
 `None` when that run had none.
 
+## Callback tools behind discovery
+
+The gateway sends the definition of every callback tool (its name,
+description and argument schema) to the model with every request. A host
+that registers many tools can let some of them wait behind the member's
+[deferred tool catalog](https://docs.rkat.ai/reference/builtin-tools#deferred-tool-catalog-control-plane)
+instead, one tool at a time:
+
+```python
+options.register_tool(
+    "weekly_report",
+    build_weekly_report,
+    description="Build the weekly report",
+    discovery="deferred",
+)
+```
+
+`draft.register_tool(..., discovery="deferred")` does the same in
+`customize_build`. The model finds such a tool with `tool_catalog_search`,
+asks for it with `tool_catalog_load`, and is sent its definition from its
+next request on. `discovery="inline"`, or no `discovery`, sends the
+definition with every request, as before, and a tool that says nothing
+crosses the build wire in the shape it always had. The choice crosses as
+the tool object's `discovery` key.
+
+- **Discovery grants no access.** A tool the member's tool policy denies is
+  not found by a search and not loaded, no request carries its definition,
+  and a call of it is refused, exactly as for a tool that is sent inline.
+- **A small set stays inline.** A session defers tools only when the ones
+  that may wait are two or more, or together hold 160 bytes of name,
+  description and schema. One short opted-in tool is sent with every
+  request.
+- **A member whose profile mounts the mob tools has no deferred catalog.**
+  With `mob = true` under the profile's `tools`, the member is sent every
+  tool with every request, opted in or not, and is offered no
+  `tool_catalog_search`.
+- **A build decides.** The catalog's two control tools are composed when a
+  member is built. A live member that was built while none of its tools
+  could wait is sent a tool that opts in later with every request, until
+  its next build.
+- **Realtime sessions are not covered.** A realtime session is offered the
+  tools the member's text turns have made visible: the tools that never
+  wait, the catalog's two control tools and what a text turn has already
+  loaded. A tool that waits behind the catalog is not among them, and
+  asking for it from the realtime session does not make it callable there:
+  the load waits for the member's next text turn, and the realtime session
+  is offered the tool when its channel is refreshed or opened again. Keep a
+  tool inline, which is the default, if a realtime session must call it.
+- **An earlier gateway ignores `discovery`** and sends the tool with every
+  request. A value other than `"inline"` or `"deferred"` raises `ValueError`
+  here, and a gateway that reads the key refuses a build whose answer
+  carries any other value.
+
 ## Who a tool call serves
 
 A tool handler that declares a `requester` parameter receives the original
@@ -1659,6 +1712,18 @@ newest = await handle.recall_agent_memory(
 )
 ```
 
+A record can hold a review-by time, after which it is due for a second look:
+it is still recalled and listed, after the records that are not past theirs
+(see [Review-by times](/concepts/memory#review-by-times)).
+`remember_agent_memory(..., review_by_ms=...)` sets it, in milliseconds
+since the Unix epoch. `update_agent_memory(..., review_by_ms=...)` sets or
+moves it, `clear_review_by=True` clears it, and an update that names neither
+keeps it. `review_by_ms` on a recalled record, a manifest row and the two
+results is the time the record holds. Where a time the call named could not
+be stored, the record write stands and the result's `review_by_not_stored`
+says why, with `review_by_not_stored_kind` as its token (the
+[RPC reference](/api/rpc#review-by-times) lists the tokens).
+
 **Storage durability declarations.** The gateway is fail-closed about
 durable storage: a store that cannot open is a startup error, never a
 silent in-memory fallback. The `config.runtime_store` and
@@ -2814,10 +2879,10 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 | `gating_alerts()` | `list[GatingAlert]` | List the open alerts agents raised with `alert_user` |
 | `gating_acknowledge(pending_id, *, approver_id, presented_digest)` | `GatingAlertResult` | Acknowledge an open alert: the agent is told that it was acknowledged and when, never by whom |
 | `memory_query(filters)` | `MemoryQueryResult` | Query the assertion ledger by `entity`, `topic`, and `store` filters |
-| `remember_agent_memory(identity, ...)` | `AgentMemoryRecord` | Persist durable memory for an identity |
+| `remember_agent_memory(identity, ...)` | `AgentMemoryRecord` | Persist durable memory for an identity; `review_by_ms` gives the record a [review-by time](/concepts/memory#review-by-times) |
 | `recall_agent_memory(identity, *, selection, query_text, query_terms, max_entries, realm)` | `list[AgentMemoryRecord]` | Select active records of the identity: `"contextual"` (default) returns the ones that match the query, `"always"` the most recently updated; at most `max_entries` (default 8, at most 64), no cursor. Not a listing: see [Reading agent memory](/concepts/memory#reading-agent-memory) |
 | `manifest_agent_memory(identity, *, tier, k, realm)` | `list[AgentMemoryRecordMeta]` | List the identity's active records as metadata, never bodies: `tier="full"` returns all of them, `"working_set"` (default) a bounded set |
-| `update_agent_memory(identity, memory_id, *, title, body, tags, realm)` | `AgentMemoryUpdateResult` | Replace an active record; the result names the new record (`memory_id`) and the one it replaced (`supersedes`) |
+| `update_agent_memory(identity, memory_id, *, title, body, tags, realm, review_by_ms, clear_review_by)` | `AgentMemoryUpdateResult` | Replace an active record; the result names the new record (`memory_id`) and the one it replaced (`supersedes`). `review_by_ms` sets or moves the record's review-by time and `clear_review_by=True` clears it |
 | `forget_agent_memory(identity, memory_id)` | `AgentMemoryForgetResult` | Withdraw a record from the agent: it is no longer recalled, injected or listed. Not an erasure: the bundled store keeps the record's text until it is purged with `purge_agent_memory`, a call of its own that a release before it does not have (see [`meta/agent_memory/forget`](/api/rpc#meta%2Fagent_memory%2Fforget)) |
 | `forget_agent_memory_in_scope(scope_kind, memory_id, scope_key=...)` | `AgentMemoryForgetResult` | Retire a record of a shared scope (`"mob"` with the mob id as `scope_key`, or `"realm"`) |
 | `purge_agent_memory(scope_kind, memory_id, scope_key=...)` | `AgentMemoryPurgeResult` | Blank the content of a retired record and of the earlier versions it replaced (`"identity"`, `"mob"` or `"realm"`) |
@@ -2863,7 +2928,8 @@ for alert in await handle.gating_alerts():
 kind and outcome. The agent that raised the alert is told that it was
 acknowledged and when; the `approver_id` the host names stays in the
 decision's evidence and is not told to the agent. A refused acknowledgement
-raises `RpcError` (`-32602`); see
+raises `RpcError` (`-32602`), and `DecisionFieldInvalidError` where the
+request for an open alert is at fault in one field; see
 [Acknowledging an alert](/api/rpc#acknowledging-an-alert).
 
 From 0.9.15. `gating_questions()` lists the open [question sets](/concepts/gating#question-sets)
@@ -2895,13 +2961,52 @@ for question_set in await handle.gating_questions():
 (`ValueError` otherwise, before anything is sent); a question left out reaches
 the agent as `unanswered`, and free text is allowed only where the question
 sets `allow_free_text`. `gating_dismiss()` returns the same
-`GatingQuestionSetResult` with `outcome` `dismissed`. The gateway refuses an
-invalid answer set as invalid params (`-32602`). A set that itself refuses
+`GatingQuestionSetResult` with `outcome` `dismissed`. A set that itself refuses
 the decide (it is no longer open, or `presented_digest` is not its digest) is
 refused `-32602` with the typed refusal in the error's data:
 `data.kind = "decision_refused"` and `data.decision_refusal.kind` (`not_open`,
 `subject_changed`, `expired` or `not_eligible`); see
 [Answering a question set](/api/rpc#answering-a-question-set).
+
+A request for an open set that is at fault in one field raises
+`DecisionFieldInvalidError` (an `RpcError`, `-32602`). Nothing was decided or
+recorded, the set is as it was held, and the same `pending_id` takes the
+corrected request, so a host corrects the one answer and sends again:
+
+```python
+from meerkat_meta import DecisionFieldInvalidError, GatingQuestionAnswer
+
+answers = [
+    GatingQuestionAnswer.choice("region", "mars"),
+    GatingQuestionAnswer.free_text("start", "After the 16:00 freeze"),
+]
+try:
+    await handle.gating_answer(
+        pending_id, approver_id="operator", presented_digest=digest, answers=answers
+    )
+except DecisionFieldInvalidError as refused:
+    # refused.field == "answer", refused.question_id == "region",
+    # refused.reason == "unknown_choice": ask the person again for that one
+    # question, keep the other answers, and answer the same request.
+    ...
+```
+
+`field` is the name of the field at fault, one of `DECISION_FIELD_NAMES`
+(`decision`, `presented_digest`, `answers`, `answer`, `approver_id`,
+`reason`); for `answer`, one entry of `answers`, `question_id` is the question
+it answers, and it is `None` for every other field. `reason` is the rule the
+field breaks, one of `DECISION_FIELD_REASONS` (`required`, `malformed`,
+`not_accepted`, `no_answers`, `unknown_question`, `repeated_question`,
+`unanswered_given`, `unknown_choice`, `free_text_not_allowed`,
+`empty_free_text`, `free_text_too_long`). Both are closed vocabularies, and
+the error is raised only for a field and a rule of them: an answer that names
+a field or a rule this SDK does not list, as a later gateway may, raises a
+plain `RpcError` with the same code and sentence and the gateway's `data`
+kept. `gating_dismiss()` and `gating_acknowledge()` raise the same error for
+their fields. A set or an alert that is no longer open, and a decide a
+candidate launch refuses, name no field and raise as before. A gateway that
+does not name fields yet raises a plain `RpcError` with the same code and
+sentence. See [Correcting a field](/api/rpc#correcting-a-field).
 
 Approval records a decision and does not execute the action. These methods expose
 [Meta gating](/concepts/gating); native retained-action consent and model-review

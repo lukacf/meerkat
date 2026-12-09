@@ -2006,8 +2006,8 @@ fn exclusivity_census_rejects_missing_duplicate_unknown_and_stale_evidence() {
 fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
     for schema in canonical_machine_schemas() {
         let ceiling = match schema.machine.as_str() {
-            "MeerkatMachine" => 114,
-            "MobMachine" => 63,
+            "MeerkatMachine" => 87,
+            "MobMachine" => 59,
             _ => 0,
         };
         let permitted = ExclusivityDomainCensus {
@@ -2397,9 +2397,10 @@ fn work_declared_release_tlc_controls() {
     eprintln!("declared-rows missing standing condition: NoAmbiguousTransition violated");
 }
 
-/// A completed TLC search with either payload sample removed must fail the
-/// domain ratchet. Kickoff uses identity alone, so only that mutation must also
-/// fail the named-action gate. This isolates the ordinary CI profile; the
+/// Removing the identity sample must fail the domain and named-action gates.
+/// After the retirement helper proofs, removing the runtime-id sample leaves
+/// the unresolved census unchanged: kickoff uses identity alone. Both mutations
+/// still complete real TLC searches. This isolates the ordinary CI profile; the
 /// complete Mob sweep applies its tighter aggregate ratchet after supplements.
 #[cfg(feature = "machine-authority")]
 #[test]
@@ -2455,36 +2456,32 @@ fn mob_kickoff_exclusivity_tlc_controls() {
         credit_machine_exclusivity_coverage(&schema, &mut coverage).expect("checked coverage");
         let census = exclusivity_action_census(&schema, &baseline, &coverage);
         eprintln!("Mob sample control missing={missing:?}: {domains:?}; {census:?}");
-        if missing.is_none() {
-            actions.expect("both kickoff actions generate successors");
-            assert_eq!(domains.empty, 63);
-            assert_eq!(census.both, 1);
-            check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
-                .expect("domain gate");
-            assert_eq!(
-                census.neither, 64,
-                "ordinary CI profile, without supplements"
-            );
-        } else {
+        assert_eq!(domains.total, 60);
+        if missing == Some("AgentIdentityValues") {
             assert!(
                 check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains).is_err(),
                 "missing {missing:?}: {domains:?}"
             );
-            if missing == Some("AgentIdentityValues") {
-                let error = actions.expect_err("green TLC alone is insufficient");
-                assert!(
-                    format!("{error:#}")
-                        .contains("Mob kickoff did not generate a checked successor")
-                );
-                assert_eq!(
-                    census.neither, 65,
-                    "missing identity loses the kickoff pair"
-                );
-            } else {
-                actions.expect("kickoff uses identity, not runtime identity");
-                assert_eq!(census.both, 1);
-                assert_eq!(census.neither, 64, "identity still reaches kickoff");
-            }
+            let error = actions.expect_err("green TLC alone is insufficient");
+            assert!(
+                format!("{error:#}").contains("Mob kickoff did not generate a checked successor")
+            );
+            assert_eq!(domains.empty, 60);
+            assert_eq!(census.both, 0);
+            assert_eq!(
+                census.neither, 60,
+                "missing identity loses the kickoff pair"
+            );
+        } else {
+            actions.expect("both kickoff actions generate successors");
+            assert_eq!(domains.empty, 59);
+            assert_eq!(census.both, 1);
+            check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
+                .expect("domain gate");
+            assert_eq!(
+                census.neither, 59,
+                "ordinary CI profile, without supplements"
+            );
         }
     }
 }
@@ -2657,7 +2654,10 @@ fn meerkat_rotation_witness_tlc_controls() {
     let census = exclusivity_action_census(&schema, &baseline, &coverage);
     // Pin this witness's coverage, not the unrelated baseline pairs that
     // shrink as other guards are proved exclusive. Report those below.
-    assert_eq!(census.both, 72);
+    // Twelve of the rotation's own pairs left the baseline (and this count)
+    // when the submission's Unavailable arm stopped overlapping the two
+    // terminal Existing arms.
+    assert_eq!(census.both, 60);
     eprintln!("Meerkat rotation positive: {census:?}");
 
     let (witness, witness_config) =
@@ -2769,7 +2769,7 @@ fn exclusivity_action_ratchet_checks_each_machine_boundary() {
     for schema in canonical_machine_schemas() {
         let ceiling = match schema.machine.as_str() {
             "MeerkatMachine" => 12,
-            "MobMachine" => 7,
+            "MobMachine" => 2,
             _ => 0,
         };
         let at_limit = ExclusivityActionCensus {

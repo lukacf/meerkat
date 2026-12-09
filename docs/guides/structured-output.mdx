@@ -267,7 +267,7 @@ The extraction turn logic:
    lowering may omit it when unsupported by the model. Output is not
    guaranteed to be deterministic.
 5. Response text is trimmed, then markdown code fences are stripped (handles `` ```json `` and `` ``` `` wrappers).
-6. Parsed as JSON via `serde_json::from_str`.
+6. Parsed as JSON via `serde_json::from_str`. A reply in which an object uses a key that begins with `$serde_json::private::`, a namespace the JSON layer keeps for itself, is not parsed: kept as a value it would not be read back as it was written, so it is an invalid output like any other, and the retry prompt names the reason.
 7. Validated against the compiled schema via `jsonschema::Validator`.
 
 If your application must inspect the original reply *before* deciding whether to spend a request on repair, leave `output_schema` unset for the first turn. Read `RunResult.text` and validate it against your application schema. For example, if the reply must identify a particular work item, check that identifier in the original reply. A later repair is a separate request with its own budget; it cannot establish what the first reply identified.

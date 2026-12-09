@@ -506,10 +506,10 @@ the account reads the source).
 and the same token works once GitHub answers again. Like
 `credential_store_unavailable` and `credential_access_pending`, it is a kind
 that clears on its own (`AuthErrorKind::clears_on_its_own`): a mob member
-whose session its first wake creates stays dormant through it, its waking
-caller gets the retryable `resume_gate_unavailable`, and a later delivery
-wakes it again. A provider authentication failure of any other kind breaks
-such a member.
+whose session a wake creates, or rebuilds from its stored session, stays
+dormant through it, its waking caller gets the retryable
+`resume_gate_unavailable`, and a later delivery wakes it again. A provider
+authentication failure of any other kind breaks such a member.
 
 Which token value was refused or logged out is remembered only in the
 process's memory, by the account's AuthMachine lease. A restart, or any other

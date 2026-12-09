@@ -25799,6 +25799,9 @@ pub(super) mod tests {
         for kept in Kept::both().await {
             let (item, first, second) = chain_to_the_limit(&kept, "the line of a held start").await;
             let lines = CapturedLines::default();
+            // Keep callsite interest tied to all registered dispatchers when
+            // another test first reaches the warning without a subscriber.
+            let _anchor = tracing::Dispatch::new(CapturedLines::default());
             let capturing = tracing::subscriber::set_default(lines.clone());
             let answer = decided(&kept, &second, &item).await;
             drop(capturing);
@@ -25958,6 +25961,9 @@ pub(super) mod tests {
             let held = kept.row(&second).await;
             let (binding, item_now, row, ledger_epoch) = read_now(&kept, &second).await;
             let lines = CapturedLines::default();
+            // Keep callsite registration interested even if another test thread
+            // without a subscriber reaches a callsite first.
+            let _callsite_anchor = tracing::Dispatch::new(CapturedLines::default());
             let capturing = tracing::subscriber::set_default(lines.clone());
             let shown = shown_of(&binding, &item_now, &row, ledger_epoch);
             drop(capturing);

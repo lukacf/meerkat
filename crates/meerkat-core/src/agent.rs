@@ -773,13 +773,30 @@ impl StickyModelFallbackActivationProof {
 /// name with an empty argument object, so nothing refused is stored, replayed
 /// or dispatched. A call found here is added to `refused` under its id, and
 /// one warning is logged for it: the fact and the size of its arguments.
+///
+/// Provider tool content of the same message that uses such a key cannot be
+/// refused: the provider has run its tool. It is kept as its JSON text
+/// ([`crate::ReservedJsonKey::keep_provider_tool_content_as_text`]), with one
+/// warning, so the message is stored and read back as it is.
 pub(crate) fn settle_refused_tool_use_blocks(
     blocks: &mut [AssistantBlock],
     refused: &mut std::collections::BTreeMap<String, crate::ToolArgumentsRefusal>,
 ) -> Result<(), serde_json::Error> {
     for block in blocks {
-        let AssistantBlock::ToolUse { id, args, .. } = block else {
-            continue;
+        let (id, args) = match block {
+            AssistantBlock::ToolUse { id, args, .. } => (id, args),
+            AssistantBlock::ServerToolContent { kind, content, .. } => {
+                if let Some(content_bytes) =
+                    crate::ReservedJsonKey::keep_provider_tool_content_as_text(content)?
+                {
+                    crate::ReservedJsonKey::warn_provider_tool_content_kept_as_text(
+                        kind,
+                        content_bytes,
+                    );
+                }
+                continue;
+            }
+            _ => continue,
         };
         if !refused.contains_key(id.as_str()) {
             let Some(found) = crate::RefusedToolArguments::of_raw_json(id.as_str(), args) else {
@@ -6112,10 +6129,10 @@ where
     /// Skill references to resolve and inject for the next turn.
     /// Set by surfaces before calling `run()`, consumed on run start.
     pub pending_skill_references: Option<Vec<crate::skills::SkillKey>>,
-    /// The product guidance this agent's build matched to its session by
-    /// its composed tools (`agent::guidance_run_start`): what a fresh run
-    /// start gives the session while the session's guidance state says it
-    /// is due. Empty for a build that matched none.
+    /// The product guidance this agent's build matched to its session
+    /// (`agent::guidance_run_start`): what a fresh run start gives the
+    /// session while the session's guidance state says it is due. Empty
+    /// for a build that matched none.
     pub(crate) product_guidance: Vec<crate::ProductGuidance>,
     /// What this agent's build says of the run-start road, stated to the
     /// session's document authority at every run start.

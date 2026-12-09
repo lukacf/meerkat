@@ -238743,7 +238743,7 @@
         "type": "array"
       },
       "next_after_seq": {
-        "description": "Pass back as `after_seq` for the next page: the `seq` of the last\nevent returned. Present exactly when `truncated` is true, except on a\n`limit: 0` page.",
+        "description": "Pass back as `after_seq` for the next page: the `seq` of the last\nevent returned, or, where a filtered feed ended at the bound of one\ncall, of the last event that call examined, which no event returned\nfollows. Present exactly when `truncated` is true, except on a full\n`limit: 0` page.",
         "format": "int64",
         "type": [
           "integer",
@@ -238751,7 +238751,7 @@
         ]
       },
       "truncated": {
-        "description": "Matching events exist after the last event returned. Absent only from\na server that predates the field, which does not mean the page is\ncomplete.",
+        "description": "More of the feed may follow this page: matching events exist after\nthe last event returned, or, for a feed that asks a label or leaves\nout the caller's own events, the read ended at the bound of one call\nbefore the ledger did. Absent only from a server that predates the\nfield, which does not mean the page is complete.",
         "type": [
           "boolean",
           "null"

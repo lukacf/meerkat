@@ -90,7 +90,7 @@ export { EmptyState, LoadingState, Notice } from "./states";
 export type { EmptyStateKind, LoadingVariant } from "./states";
 export { EmptyIllustration } from "./empty-illustration";
 export type { IllustrationName } from "./empty-illustration";
-export { DetailDrawer, DrawerLayout, DrawerSection } from "./drawer";
+export { DetailDrawer, DrawerLayout, DrawerSection, drawerLayoutCoversMain } from "./drawer";
 export { StatTile, TileGrid } from "./stat-tile";
 export { TECHNICAL_ID_TAIL, TechnicalId, sentenceFragment, splitTechnicalId } from "./technical-id";
 export { TechnicalDetails, technicalDetailsText } from "./technical-details";

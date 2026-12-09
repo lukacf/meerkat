@@ -2065,6 +2065,11 @@ Nested output lookups also depend on the producer step's `output_format`:
 | Format omitted, `expected_schema_ref` present | `json` |
 | Both omitted | `text` |
 
+A `json` output in which an object uses a key that begins with
+`$serde_json::private::`, a namespace the JSON layer keeps for itself, is the
+step's malformed-output fault, as output that is no JSON is: the step fails
+closed and the run record keeps nothing of that output as a value.
+
 An explicit format always wins over the schema-aware default. A profile's
 `output_schema` constrains the member's structured response; it does not
 override a flow step's `text` mode. Asking a text-mode producer to return JSON
@@ -4042,6 +4047,52 @@ rkat --realm team-alpha mob bind-host release-triage \
   --descriptor ./worker-west.host.json
 rkat --realm team-alpha mob hosts release-triage --json
 ```
+
+If `bind-host` cannot connect to the descriptor's address (nothing listens
+there, the host does not answer within the send's wait, or the address has no
+port), nothing was sent to the host. The command fails with `host_unavailable`,
+naming the host and the address, the mob keeps running, and `mob hosts` lists
+the host as `requested`. The send's wait is 30 seconds: a mob's bridge to its
+hosts always uses the default `ack_timeout_secs`. Repeat the bind once the host
+answers, or clear the entry with `rkat mob revoke-host`. A host that has no
+member of this mob placed on it can also be bound straight away with a
+descriptor that carries its right address. A host that was revoked while
+members were still placed on it is different: the bind after the revoke keeps
+its address until it commits or `revoke-host` is run for the host, so repeat
+the bind at that address, or run `revoke-host` before binding at another. The
+`requested` entry of a refused bind is not kept across a restart of the
+controlling process.
+
+`revoke-host` of a bound host that is down fails the same way: nothing was
+sent, the host stays bound and the mob keeps running. The revoke is not undone,
+though. It stays started, and until it has gone through the mob treats the host
+as being revoked: `bind-host` for that host is refused, a supervisor rotation
+and a destroy, reset or complete of the mob are refused as unfinished, and
+live-channel operations for the members placed on that host are refused. Run
+`revoke-host` again once the host answers at its address. If the controlling
+process restarts first, it takes the revoke up again by itself and retries it
+until it goes through, pausing longer between tries (up to one minute) while
+the host stays unreachable. No command gives a started revoke up.
+
+The same holds for every command a mob sends to a member host or to an
+external member: one whose send made no connection is reported as not sent. A
+spawn of an external member at such an address fails with the transport error
+and can be made again, and a destroy of a mob with a bound host that is down
+answers incomplete, naming the host's refused revoke, and goes through once the
+host answers.
+
+A first bind that the host refuses changes nothing either: the descriptor's
+token is not the host's current one, or the host is already bound for this
+mob's id by another supervisor. The command fails with the host's rejection,
+the mob keeps running and the host stays `requested`. Clear the entry with
+`rkat mob revoke-host` and bind again once the cause is gone.
+
+A bind or a revoke that the host's address took and that got no usable answer
+is different: the host may have applied it, so its outcome is uncertain. The
+mob's actor then stops and the mob's commands are refused until the process is
+restarted and the same command is sent again; the host answers it from what it
+recorded, and that settles it. The error's data says so: `kind` is
+`mob_host_command_outcome_uncertain` and `actor_stopped` is `true`.
 
 Mixed local/placed edges also need a reverse lane on the controlling process,
 so member hosts can deliver to members that remain local. Configure this in

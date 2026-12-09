@@ -916,12 +916,51 @@ pub(crate) fn validate_directed_flow_step_correlation(input: &Input) -> Result<(
 /// an input that reaches the runtime another way, from a host in process.
 /// It runs once for an admission, in the resolution: the accept and its
 /// preview take the resolution as their proof, as they take its input id.
+///
+/// An input that cannot be written as JSON at all is refused here too: a
+/// content block of structured data whose canonical form the JSON layer
+/// refuses is one, and no store could keep the input or the turn it starts.
 pub(crate) fn refuse_reserved_json_key(input: &Input) -> Result<(), crate::RuntimeDriverError> {
-    match meerkat_core::ReservedJsonKey::in_serialized(input) {
+    #[cfg(any(test, feature = "test-support"))]
+    reserved_json_key_walks::count(input.id());
+    let Ok(written) = serde_json::to_vec(input) else {
+        return Err(crate::RuntimeDriverError::ValidationFailed {
+            reason: "the input cannot be written as JSON; it was not admitted".to_string(),
+        });
+    };
+    match meerkat_core::ReservedJsonKey::in_request_bytes(&written) {
         Some(found) => Err(crate::RuntimeDriverError::ValidationFailed {
             reason: format!("the input holds {found}; it was not admitted"),
         }),
         None => Ok(()),
+    }
+}
+
+/// How often each input was walked by [`refuse_reserved_json_key`], for the
+/// rows that pin how many times an admission walks its input. Test support
+/// only: no shipped build counts.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod reserved_json_key_walks {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use meerkat_core::lifecycle::InputId;
+
+    static WALKS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn count(input: &InputId) {
+        if let Ok(mut walks) = WALKS.lock() {
+            *walks.entry(input.to_string()).or_default() += 1;
+        }
+    }
+
+    /// The walks counted for the input `input` so far.
+    pub(crate) fn of(input: &InputId) -> usize {
+        WALKS
+            .lock()
+            .ok()
+            .and_then(|walks| walks.get(&input.to_string()).copied())
+            .unwrap_or_default()
     }
 }
 

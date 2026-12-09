@@ -799,6 +799,15 @@ where
     materialize_nonpersistent_session_resume_verdict_inner(session_service, session_id).await
 }
 
+/// How many times one resume verdict of a service without a durable
+/// committed boundary observes the session's authority, loads its body and
+/// observes again, while the two observations differ. A write of the session
+/// that commits during one load is read by the next; a session written
+/// during every load is answered as changed authority
+/// ([`ResumeRejectionKind::AuthorityChangedDuringMaterialization`]), which a
+/// later verdict reads again.
+const NONPERSISTENT_RESUME_BRACKETS: usize = 4;
+
 async fn materialize_nonpersistent_session_resume_verdict_inner<S>(
     session_service: &S,
     session_id: &SessionId,
@@ -806,18 +815,29 @@ async fn materialize_nonpersistent_session_resume_verdict_inner<S>(
 where
     S: MobSessionService + ?Sized,
 {
-    let before = session_service
-        .observe_session_resume_authority(session_id)
-        .await?;
-    let load = session_service.load_session_for_resume(session_id).await?;
-    let authority = session_service
-        .observe_session_resume_authority(session_id)
-        .await?;
-    if before != authority {
-        return Ok(
-            SessionResumeVerdict::authority_changed_during_materialization(session_id, authority),
-        );
-    }
+    let mut brackets = 0;
+    let (load, authority) = loop {
+        brackets += 1;
+        let before = session_service
+            .observe_session_resume_authority(session_id)
+            .await?;
+        let load = session_service.load_session_for_resume(session_id).await?;
+        let authority = session_service
+            .observe_session_resume_authority(session_id)
+            .await?;
+        if before == authority {
+            break (load, authority);
+        }
+        // The body was loaded between two different authorities: it is
+        // never served. Observe and load again.
+        if brackets >= NONPERSISTENT_RESUME_BRACKETS {
+            return Ok(
+                SessionResumeVerdict::authority_changed_during_materialization(
+                    session_id, authority,
+                ),
+            );
+        }
+    };
     let preparation = SessionResumePreparationReceipt::issue(
         session_id,
         &authority,

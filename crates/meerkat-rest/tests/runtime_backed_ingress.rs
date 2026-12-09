@@ -783,10 +783,10 @@ async fn rest_takes_an_event_that_only_resembles_a_reserved_key() {
     }
 }
 
-/// The refusal is the door's, not one route's: a terminal peer response and
-/// a session create request with such a key are answered the same way, the
-/// create request before anything of it is read (its body is not one the
-/// route would take).
+/// The refusal is the door's, not one route's: a terminal peer response, a
+/// session create request and a turn with such a key are answered the same
+/// way, the create request before anything of it is read (its body is not
+/// one the route would take).
 #[tokio::test]
 async fn rest_refuses_a_reserved_key_at_every_route() {
     let (app, session_id, runtime_adapter, _temp) = keyed_rest_fixture().await;
@@ -825,6 +825,16 @@ async fn rest_refuses_a_reserved_key_at_every_route() {
         let (status, answer) = post_text(&app, "/sessions", body).await;
         assert_refused_for_a_reserved_key(case, status, &answer);
     }
+
+    // A turn with such a key in its output schema is refused the same way,
+    // before the session is asked for anything.
+    let (status, answer) = post_text(
+        &app,
+        &format!("/sessions/{session_id}/messages"),
+        r#"{"prompt":"hello","output_schema":{"type":"object","properties":{"private-notes":{"type":"string","$serde_json::private::RawValue":"{}"}}}}"#,
+    )
+    .await;
+    assert_refused_for_a_reserved_key("a turn with the key in its output schema", status, &answer);
 }
 
 /// A body longer than the handlers take is left to the handler, as before:
@@ -853,4 +863,183 @@ async fn rest_reserved_key_walk_leaves_a_body_over_the_limit_to_its_route() {
             "nothing is queued for a body over the limit"
         );
     }
+}
+
+/// POST a body in pieces of 64 KiB, as a connection hands a body over.
+async fn post_text_in_pieces(app: &axum::Router, uri: &str, body: &str) -> (StatusCode, Value) {
+    let pieces: Vec<Result<axum::body::Bytes, std::io::Error>> = body
+        .as_bytes()
+        .chunks(64 * 1024)
+        .map(|piece| Ok(axum::body::Bytes::copy_from_slice(piece)))
+        .collect();
+    let request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from_stream(stream::iter(pieces)))
+        .expect("build request");
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        app.clone().oneshot(request),
+    )
+    .await
+    .expect("request returns within 30s")
+    .expect("run request");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    let value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, value)
+}
+
+/// The sessions the server lists.
+async fn listed_sessions(app: &axum::Router) -> Value {
+    let request = Request::builder()
+        .method("GET")
+        .uri("/sessions")
+        .body(Body::empty())
+        .expect("build request");
+    let response = app.clone().oneshot(request).await.expect("run request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    serde_json::from_slice(&bytes).expect("the session list is JSON")
+}
+
+/// The start of an answer, for a failure's message.
+fn start_of(answer: &Value) -> String {
+    answer.to_string().chars().take(240).collect()
+}
+
+/// A limit a host sets over the router, above the walk's own.
+const RAISED_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
+/// A host can raise the body limit over the router. A body longer than the
+/// walk for a reserved key buffers is passed on whole: a clean event of
+/// about 3 MiB that arrives in pieces is queued there, as it was before the
+/// walk existed.
+#[tokio::test]
+async fn rest_reserved_key_walk_passes_a_longer_event_on_whole_where_a_host_raises_the_limit() {
+    let (app, session_id, runtime_adapter, _temp) = keyed_rest_fixture().await;
+    let app = app.layer(axum::extract::DefaultBodyLimit::max(RAISED_BODY_LIMIT));
+    let parsed = meerkat::SessionId::parse(&session_id).expect("session id");
+    let uri = format!("/sessions/{session_id}/external-events");
+    let filler = "x".repeat(3 * 1024 * 1024);
+    let body = format!(
+        r#"{{"kind":"generic_json","event_type":"inbox.item","payload":{{"text":"{filler}"}}}}"#
+    );
+    let (status, answer) = post_text_in_pieces(&app, &uri, &body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{}", start_of(&answer));
+    assert_eq!(answer, json!({ "queued": true }));
+    assert_eq!(
+        runtime_adapter
+            .list_active_inputs(&parsed)
+            .await
+            .expect("active inputs")
+            .len(),
+        1,
+        "the long event is queued"
+    );
+}
+
+/// Where a host raises the limit, a longer body is walked to its end as it
+/// passes to its handler: a reserved key is refused however much stands in
+/// front of it. A create and a turn whose build values hold the key behind
+/// padding, and an event with the key behind padding or behind a long text,
+/// are answered as bad requests that name the namespace; no handler is
+/// handed them, nothing is queued and no session comes to exist. A clean
+/// event is taken afterwards.
+#[tokio::test]
+async fn rest_reserved_key_walk_follows_a_longer_body_where_a_host_raises_the_limit() {
+    let (app, session_id, runtime_adapter, _temp) = keyed_rest_fixture().await;
+    let app = app.layer(axum::extract::DefaultBodyLimit::max(RAISED_BODY_LIMIT));
+    let parsed = meerkat::SessionId::parse(&session_id).expect("session id");
+    let events = format!("/sessions/{session_id}/external-events");
+    let messages = format!("/sessions/{session_id}/messages");
+    let sessions_before = listed_sessions(&app).await;
+    let padding = " ".repeat(3 * 1024 * 1024);
+    let filler = "x".repeat(3 * 1024 * 1024);
+    let schema = r#"{"type":"object","properties":{"private-notes":{"type":"string","$serde_json::private::RawValue":"{}"}}}"#;
+
+    for (case, uri, body) in [
+        (
+            "a create with the key in its app context, behind padding",
+            "/sessions",
+            format!(
+                r#"{padding}{{"prompt":"hello","app_context":{{"client":{{"view":"private-notes","$serde_json::private::RawValue":"{{}}"}}}}}}"#
+            ),
+        ),
+        (
+            "a create with the key in its output schema, behind padding",
+            "/sessions",
+            format!(r#"{padding}{{"prompt":"hello","output_schema":{schema}}}"#),
+        ),
+        (
+            "a turn with the key in its output schema, behind padding",
+            messages.as_str(),
+            format!(r#"{padding}{{"prompt":"hello","output_schema":{schema}}}"#),
+        ),
+        (
+            "an event with the key behind padding",
+            events.as_str(),
+            format!(
+                r#"{padding}{{"kind":"generic_json","event_type":"inbox.item","payload":{{"item":"private-notes","$serde_json::private::RawValue":"{{}}"}}}}"#
+            ),
+        ),
+        (
+            "an event with the key behind a long text",
+            events.as_str(),
+            format!(
+                r#"{{"kind":"generic_json","event_type":"inbox.item","payload":{{"text":"{filler}","item":"private-notes","$serde_json::private::RawValue":"{{}}"}}}}"#
+            ),
+        ),
+    ] {
+        let (status, answer) = post_text_in_pieces(&app, uri, &body).await;
+        let said = answer.to_string();
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{case}: {}",
+            start_of(&answer)
+        );
+        assert!(
+            said.contains("a key that begins with `$serde_json::private::`"),
+            "{case}: the answer names the reserved namespace: {}",
+            start_of(&answer)
+        );
+        assert!(
+            !said.contains("private-notes") && !said.contains("RawValue"),
+            "{case}: the answer holds nothing of the request"
+        );
+        assert!(
+            runtime_adapter
+                .list_active_inputs(&parsed)
+                .await
+                .expect("active inputs")
+                .is_empty(),
+            "{case}: nothing is queued"
+        );
+    }
+    assert_eq!(
+        listed_sessions(&app).await,
+        sessions_before,
+        "no session came to exist"
+    );
+
+    let (status, answer) = post_json(
+        &app,
+        &events,
+        keyed_event("rest:after-long-bodies", json!({ "item": "ok" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
 }

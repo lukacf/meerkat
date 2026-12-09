@@ -489,7 +489,23 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
         created_at: "2026-07-08T09:00:00Z", updated_at: "2026-07-08T09:00:00Z",
       });
       if (request.method === "meta/workgraph/snapshot") {
-        return answer({ captured_at: "2026-07-08T09:00:00Z", items: items.map(wireItem), edges: [], attention: named ? [] : options.launchAttention });
+        // As a door answers: the working set unless finished rows are asked
+        // for, a status filter, cut at the limit, with the count before it.
+        const finished = new Set(["completed", "cancelled", "failed"]);
+        const statuses = Array.isArray(params.statuses) ? params.statuses : null;
+        const matching = items.filter((item) => (
+          (params.include_terminal === true || !finished.has(item.status))
+          && (statuses === null || statuses.includes(item.status))
+        ));
+        const page = typeof params.limit === "number" ? matching.slice(0, params.limit) : matching;
+        return answer({
+          captured_at: "2026-07-08T09:00:00Z",
+          items: page.map(wireItem),
+          edges: [],
+          attention: named ? [] : options.launchAttention,
+          total_items: matching.length,
+          truncated: page.length < matching.length,
+        });
       }
       // The ledger's tail: this gateway keeps none.
       if (request.method === "meta/workgraph/events") return answer({ events: [] });

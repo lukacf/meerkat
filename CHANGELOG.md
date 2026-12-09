@@ -1040,6 +1040,31 @@ them.
   has changed nothing, where the other call used to wait behind the
   repoint.
 
+- A mob that holds a member on a member host can be stopped and resumed by
+  the process that placed the member. A long-running controlling process (a
+  gateway, an RPC server, an SDK host) that stopped and resumed a mob with a
+  member placed on a host since that process started got an error for the
+  resume ("restore: placed member '<id>' has incompatible machine state
+  marker None", a `SharedLifecycleFailure` in Rust), and for every later
+  stop and resume in that process. The mob ran all the same, but a caller
+  that reads the resume's answer took the resume as failed. Each `rkat`
+  command is a process of its own and did not meet it, nor did a controlling
+  process that had restarted since the spawn. `meerkat-mob`: the resume
+  restores each placed member's operation binding, and that restore took
+  only a member the controlling process had recovered at its start, or one
+  that was retiring. A member the running process placed is now taken as
+  the active member it is. By source the check is in every release that
+  has member hosts (read at the tags 0.9.0, 0.9.10, 0.9.19 and 0.9.21); it
+  was run on this tree only. A resume after the revoke of a host that still
+  held a member answered the same error for the same reason, and answers
+  `Ok` now. Such a member keeps its seat until it is retired: the revoke's
+  report names it under `released_members` and the revoke does not unseat
+  it, so it reads active after the resume, as it does after the revoke in a
+  mob that keeps running. Work sent to it is refused at once, today with an
+  internal error that names a machine rejection and not yet with a typed
+  refusal, and a retire of it goes through without its host. See
+  [Multi-Host Placement](docs/guides/mobs.mdx#multi-host-placement).
+
 - A failed hosted mob create now cleans up a written creation or, if that
   cleanup fails, quarantines the retained store for this process. Through the
   hosted mob set (the mob tools, `mob/create`, mobpack creates, a
@@ -1169,8 +1194,8 @@ them.
   not asked, and the mob and its binding stay as they were. Free its host
   by destroying the mob, or by resetting the mob and revoking the host
   then. A mob whose journal already holds a revoke after its completion,
-  written by 0.9.21, is still refused at its start, and nothing here frees
-  it: its host quarantines that mob (`mob_quarantined`, class
+  written by an earlier release, is still refused at its start, and nothing
+  here frees it: its host quarantines that mob (`mob_quarantined`, class
   `resume_refused`) and loads its other mobs, a Meta gateway whose own mob
   it is does not start, and every call that names the mob, a destroy
   included, is answered that refusal. Its host has carried the revoke out

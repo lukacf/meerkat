@@ -546,7 +546,8 @@ context:
 - The life of an agent: `meta/status_identity`, `meta/inspect_identity`,
   `meta/respawn`, `meta/retire`, `meta/reset`, `meta/delete_identity`,
   `meta/reconcile_identity`, `meta/identity/warm`,
-  `meta/status_identity_bootstrap` and `meta/wait_identity_bootstrap`.
+  `meta/identity/launch_preview`, `meta/status_identity_bootstrap` and
+  `meta/wait_identity_bootstrap`.
 - The operator instructions: `meta/set_instruction`,
   `meta/revoke_instruction`, `meta/instruction_status`,
   `meta/member_activate_instruction` and
@@ -2542,6 +2543,151 @@ Meta 0.9.3 deleted its session snapshot and the identity's continuity record
 instead, and left the identity dormant until the next reconcile; Core's
 runtime copy of the old session stayed on disk, unbound.
 
+### `meta/identity/launch_preview`
+
+`meta/identity/launch_preview` answers what the next start of the mob would
+do with each agent this launch registered, and it promises nothing about a
+later start: that start decides again on the state it finds. It names the
+listed agents only: a stored agent the launch's roster no longer lists is
+not in the answer.
+
+Identity-first runtimes only; a gateway that serves it lists it in
+`meta/capabilities`. It takes no parameter. The roster previewed is the one
+this launch was given, read over the mob as it is stored, so a request that
+carries any member is refused with `-32602` (`unsupported parameter:
+<name>`): a roster sent with the request is never taken for a previewed
+one. To preview another roster, start a launch with it.
+
+It is a read on every launch. A candidate launch
+(`runtime_options.mob_composition.authority = "candidate"`) answers it,
+which is how a host reads what an authoritative launch of the same roster
+would do before it starts one: over a stored mob that reads stopped, where
+the [bootstrap status](/reference/configuration) reports every listed
+identity deferred with `mob_stopped`, the preview says what the start would
+do with each. A mob that reads stopped is previewed as after its resume,
+and stays stopped. The read declares nothing to Core, seats, moves, builds
+and wakes nothing, runs no host callback, carries out and settles no
+first-boot row, and writes to no store. The one thing it may change is in
+the gateway's own process: a launch that has not read its first-boot
+manifest yet reads it here, as its roster pass would, and its bootstrap
+status then lists the manifest's pending rows.
+
+```json
+{
+  "identities": [
+    {
+      "name": "desk",
+      "change": {
+        "kind": "keep",
+        "reason": "kept",
+        "detail": "The stored mob seats the agent under the role worker: the start keeps it."
+      },
+      "role": {"stored": "worker", "requested": "worker"},
+      "session": {
+        "state": "resumable",
+        "reason": "durable_copy_held",
+        "detail": "The session store holds a durable copy of the agent's stored session."
+      }
+    }
+  ],
+  "revision": 3
+}
+```
+
+`identities` holds one entry for each agent the launch's roster lists and
+for each agent the launch serves from its own record in the mob's identity
+store, in name order. It is read after the launch's roster pass has
+registered them: a preview asked while the launch is still starting lists
+the agents registered so far. `revision` is the revision of the mob's stored
+definition; it is absent for a mob whose store holds no definition.
+
+`change` is what the start would do with the agent. The decision is Core's:
+each roster agent is declared to Core's preview of the declared apply, which
+decides it by the mob machine's own rule on a copy of the mob's state, and
+`reason` is that verdict. `kind` names the verdict in a word, and `detail`
+says it as a sentence. Where Core gave no verdict, `kind` is `unknown`: the
+preview never guesses one.
+
+| `kind` | Meaning |
+|--------|---------|
+| `create` | The stored mob holds no life of the agent to continue: the start makes it |
+| `keep` | The stored mob holds the agent under the role the roster names: the start keeps it |
+| `change_role` | The stored mob holds the agent under another role than the roster names |
+| `refused` | The start would refuse the agent |
+| `unknown` | It cannot be told before the start |
+
+| `reason` | `kind` | What it says |
+|----------|--------|--------------|
+| `kept` | `keep` | The agent's member keeps its seat: its role and runtime mode are the roster's |
+| `runtime_mode_restamp` | `keep` | The member is seated under the roster's role in another runtime mode: it is restamped with the roster's mode on its own session |
+| `seat_owed` | `create`, `keep` or `change_role` | No member holds the agent, and the start owes it its seat. `create` when the stored mob holds no session for it to continue on. `keep` when it holds one, which the agent comes back on. `change_role` when that session was last built under another role and the launch declares the migration from it |
+| `hosted_on_first_use` | `create` | No member holds the agent, which is placed on another host or bound to an external runtime: its host creates its member on its first use |
+| `await_held_creation` | `create` | The agent was never created and the host holds its creation |
+| `preparation_pending` | `create` | The agent was never seated and awaits its host's preparation |
+| `role_migrate` | `change_role` | The member is seated under another role and the launch declares the migration from it (`role_migrations`): it is moved to the roster's role on its own session |
+| `role_rotate` | `change_role` or `keep` | The member's session lives in memory only, so a change moves it to a fresh session: `change_role` for a role move, `keep` for a change of runtime mode alone (`unknown` when the member's stored role could not be read) |
+| `role_migration_held` | `change_role` | The roster names another role than the stored one and the launch declares no migration from it: the start holds the agent until a launch declares the migration or restores the role |
+| `lifecycle_in_flight` | `unknown` | A spawn, wake, retirement or removal of the agent's member is in flight: the start decides the agent once it has ended |
+| `name_held_by_worker` | `refused` | A member that is no long-term agent holds the name |
+| `host_adopted` | `refused` | A host adopted the agent into its own management: the roster does not drive it |
+| `record_only` | `unknown` | The verdict of a change that is its record alone. No roster agent is given it |
+| `duplicate_declaration` | `refused` | The roster lists the agent more than once |
+| `name_removed` | `refused` | The name is a removed agent's, and is never an agent again |
+| `name_unreadable` | `refused` | The mob's record of the name is one this build cannot read |
+| `owned_by_store` | `keep` | The agent is served from its own record in the mob's identity store, not from the roster: the start leaves it as that record has it |
+| `first_boot_row_refused` | `refused` | The launch's first-boot row of the agent contradicts the stored mob's record of it |
+| `reserved_name` | `refused` | The name is reserved for the runtime |
+| `undecided` | `unknown` | Core gave no verdict for the agent: an observation the verdict is decided by could not be read, or the agent's role does not resolve in the mob's definition |
+
+`role.requested` is the role the roster names. `role.stored` is the role of
+the agent's stored member or, with none seated, the role the session its
+seat would resume was last built under; it is absent where the stored mob
+records neither.
+
+`session` is where the agent's session stands, read from Core's records: the
+session Core holds the agent's member on, or the one its seat would resume;
+whether a build ever created it; and whether the session store holds a
+durable copy of it. No session is opened.
+
+| `state` | Meaning |
+|---------|---------|
+| `resumable` | The session store holds a durable copy of the session the agent would continue on |
+| `fresh` | The agent would start on a session with no history |
+| `unrestorable` | The session the agent was on cannot be continued |
+| `unknown_until_launch` | It cannot be told before the start |
+
+| `reason` | `state` | What it says |
+|----------|---------|--------------|
+| `durable_copy_held` | `resumable` | The session store holds a durable copy of the agent's stored session |
+| `session_never_built` | `fresh` | The agent's stored session was named by its seat and no build has created it yet: its first run creates it |
+| `no_stored_session` | `fresh` | The stored mob records no session for the agent to continue on |
+| `first_boot_fresh` | `fresh` | The launch's first-boot row starts the agent on a fresh session |
+| `rotation` | `fresh` | The start moves the agent's member to a fresh session |
+| `durable_copy_missing` | `unrestorable` | A build created the agent's stored session, and the session store holds no durable copy of it. An agent owed its seat is then seated on a fresh session, with the notice that its history is unavailable; what becomes of a seated member is decided at its wake |
+| `member_broken` | `unrestorable` | The stored mob holds the agent's member broken: it could not restore it |
+| `no_local_session` | `unknown_until_launch` | The agent's member is bound to no session of this host |
+| `session_not_read` | `unknown_until_launch` | The agent's stored session could not be read |
+| `not_decided` | `unknown_until_launch` | The change is refused or unknown, so nothing is said of the session |
+
+The words and the reasons are closed vocabularies: a new one is a breaking
+change. The sentences in `detail` are for a person to read and may change.
+
+On the Console (`POST /console/rpc`) the method needs `agent.view` and is
+served for the launch mob. A caller is answered the agents the caller may
+view, each decided as
+[`meta/identity/list`](#meta%2Fidentity%2Flist-and-meta%2Fidentity%2Fget)
+decides an agent it lists: by its name, and again as its registered record
+reads it (its profile as its role, and its labels). Nothing is read of an
+agent the caller may not view and Core is asked of none of them: the answer
+is the one a launch that registered only the shown agents would give, with
+no count and no trace of the others, whatever the mob's phase. `revision` is
+answered to an administrator of the Console's access configuration, and to
+no other Console caller; the stdio gateway answers it to its host.
+
+The read fails only where it cannot tell which agents the launch covers: an
+unreadable first-boot manifest answers `-32014`. A launch without an
+identity runtime answers `-32601`.
+
 ---
 
 ## Agent changes
@@ -2552,8 +2698,8 @@ A mob's long-term agents can be created, changed, archived, removed and
 released from configuration while the mob runs. One family of methods does
 it, `meta/identity/*`, on the stdio gateway and on `POST /console/rpc`
 (the methods of the table below; `meta/identity/warm`,
-`meta/identity/resolved_tools` and `meta/identity/routing_status` share the
-prefix and are not of the family).
+`meta/identity/launch_preview`, `meta/identity/resolved_tools` and
+`meta/identity/routing_status` share the prefix and are not of the family).
 Every launch whose mob has long-term agents serves the family and lists it
 in `meta/capabilities`. Each mob the host created has the family of its own
 long-term agents: a request names the mob with `mob_id`, on the stdio
@@ -5913,6 +6059,8 @@ Blank the content of one retired (tombstoned) record, for good. The record must 
 
 ### `meta/agent_memory/verdicts`
 
+`verdicts` and `keep` below are stdio gateway methods on main after Meta 0.9.21, not Console RPC methods.
+
 List the records of an identity's scope that an open usage-audit verdict stands against. The memory steward's usage audit queues a `dead_weight` verdict on a record that was put into turns while no reply depended on it; a verdict stays open until its record is updated or forgotten, or its keeper answers `keep` (see [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts)). The records come in pages, the one that has waited longest first, each whole with its usage figures and its open verdicts. The call marks no recall on a record it lists, and it names an identity's scope whether or not the identity is still registered. It is a host call: the stdio gateway serves it and the Console does not; a member reads its own records with the `verdicts` action of its `memory` tool. Advertised in `meta/capabilities` when the provider keeps such verdicts.
 
 A verdict's `rationale` is text the steward's model wrote over session transcripts, which can include untrusted content. A host that shows it to an agent must treat it as untrusted.
@@ -5939,7 +6087,7 @@ Answer that a record of an identity's scope is kept as it is, and say why. Every
 
 The reason is at most 400 bytes. A reason that is empty, longer, or matches a secret pattern is refused (`-32602`) and nothing is settled. A purge of the record blanks the reason.
 
-A keep recorded as the member's (`resolver: "member"`) follows the rule of that identity's own memory writes. Where they are held for review (its session read untrusted content, or `llm_writes` is `"quarantined"`), the keep is not applied: nothing is settled, the verdict stays open and the answer carries `not_applied`. The application's keep, the default, is always applied.
+A keep recorded as the member's (`resolver: "member"`) follows the rule of that identity's own memory writes. Where they are held for review (its session read untrusted content, or `llm_writes` is `"quarantined"`), the keep is not applied: nothing is settled, the verdict stays open and the answer carries `not_applied`. The default application resolver is not subject to this member-write hold. An invalid reason is still refused, and no record is kept when the identity has no matching active revision.
 
 <Accordion title="Parameters">
 | Param | Type | Required | Description |
@@ -9302,6 +9450,28 @@ Errors keep Meerkat's classes distinct in `data.class`:
 Nothing retries inside the gateway. An identity with no member session is
 refused as `admission` / `target_not_materialized`, with nothing appended.
 
+**An `activation_id` names one request for good.** In a member's
+conversation, and for one `namespace` and `key`, the first request that
+carries an `activation_id` binds it: its `revision`, its `supersedes` and
+its `body`. The gateway and the SDKs pass the request on as the host wrote
+it and derive none of these. The same id with any of them changed answers
+`activation_identity_conflict`. The identical request sent again answers
+`duplicate` while that activation is the effective one, and
+`recorded_but_not_effective` once a later one has replaced it: a replay
+never makes an earlier activation effective again.
+
+To put an earlier text back, activate it as a new activation. Read
+`key_state` with `meta/member_instruction_activations` for the `namespace`
+and `key`, then send an `activation_id` the conversation has not held for
+that key, the earlier text as `body` with its `content_sha256` (the
+`revision_id` it had may be named again as long as body and digest are the
+same), `expectation` as `key_state.next_expectation` and `supersedes` as
+`key_state.next_supersedes` (leave it out when the read gives none). The
+row is appended after the current one; nothing is erased or restored. So
+do not derive an `activation_id` from a counter or a version the host keeps
+apart from the conversation: after a step back to an earlier host version,
+such an id can be one the conversation already holds for other content.
+
 A fork of the member copies its activations only as history: the gateway's
 `runtime_options.fork_instruction_policy` decides whether the child gets its
 own activation of each key, or whether the fork is refused. See
@@ -9433,6 +9603,21 @@ and the `last_failure`, or `blocked` with a `reason`), per slot the
 the member's session could not be read, and the page still answers) and
 `live_channel_open` (operator instructions apply to the member's turns, not
 to a live channel); and `next_offset` when another page follows.
+
+An identity that was dropped from the roster and is named in it again is
+seated on the conversation it had, if it still has one. That conversation
+stays archived until the member's first wake. Where the mob holds an
+instruction record, the member reads `dormant` and `owed` until then, with
+a `last_failure` that says the record waits for the member's wake: an
+archived conversation takes no record, and the gateway does not wake a
+member to deliver one. The record is tried again at the member's wake, and
+the member reads `current` once the write has landed. The wake only tries
+the write: see "An agent seated again on its conversation" under
+[Changing an agent's instructions](/concepts/roster#changing-an-agent%E2%80%99s-instructions)
+for what it orders before a run and for its limits. The member stays owed
+until the write lands, and nothing is tried on a timer while it sleeps; the
+gateway's log has one INFO line for the wait and one when the record has
+landed.
 
 Dispositions, refusal codes and the state kinds are closed. The advisory
 values (a pending or blocked `reason`, `residency`) may grow: keep a value

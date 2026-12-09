@@ -1017,11 +1017,13 @@ congruence removes ten more, leaving 256. Image admission removes six real
 overlaps, leaving 250. Live-token known guards close twenty more, leaving 230.
 Known-key map congruence removes twelve Mob checker gaps, leaving 218.
 Bounded-successor reasoning removes three playback checker gaps, leaving 215.
-The measured action-firing ratchet now allows 21 unresolved pairs with neither
+Known-Some payload extraction removes fifteen supervisor epoch checker gaps,
+leaving 200. It adds structural proofs, not reachable-state coverage.
+The measured action-firing ratchet now allows 12 unresolved pairs with neither
 action firing for MeerkatMachine and 7 for MobMachine, and zero for every
-other machine: 28 of 215 in total. This differs from the 177 pairs blocked by
+other machine: 19 of 200 in total. This differs from the 162 pairs blocked by
 empty domains in the ordinary CI profiles. The nightly lane does not claim
-that all 215 pairs have been
+that all 200 pairs have been
 exercised, or that one representative owner covers every claim.
 
 The declared-rows proof extracts only scalar conditions independent of the
@@ -1224,9 +1226,9 @@ facts, the queued edge or the replay edge is removed. An independent finite
 optional-session table pins the both-absent case that would otherwise escape.
 This adds no arithmetic assumption about native `u64` overflow and no new
 invariant. All twelve pairs remain in the baseline, attributed to the named
-invariant. With the three playback pairs removed by the bounded-successor
-proof and the supersession attribution below, the baseline has 215 entries:
-95 invariant-attributed and 120 unproven, including the custody and
+invariant. With the playback and supervisor epoch checker gaps removed and the
+supersession attribution below, the baseline has 200 entries:
+95 invariant-attributed and 105 unproven, including the custody and
 retained-correlation attributions below.
 
 Three supersession pairs use the existing
@@ -1333,6 +1335,19 @@ Seven TLC runs plus the profile contract took 61.18 test seconds with four
 workers and a 10 GiB heap. The complete Mob sweep took 113.83 seconds: 58 of
 its 65 unresolved pairs had both actions firing, and seven had neither, down
 from 44. Its original 63 empty-domain pairs remain visible.
+
+A supervisor epoch matched as `Some(epoch)` cannot also be strictly older or
+newer than that same epoch. The checker now propagates a known `Some` payload
+through its `value` projection and applies strict-order irreflexivity after
+equality substitution. This removes fifteen supervisor authorization and
+rotation pairs without changing their guards, declared invariants or priority.
+The controls remove each original epoch-match premise, keep different owners
+and unevaluated branches separate, and allow absent numeric reads to remain
+zero without inferring presence. An independent finite oracle includes absent
+options, zero, one and `u64::MAX`; satisfiable pairs must remain unrefuted.
+Existing rotation TLC actions and negative controls remain required. Removing
+these structurally proved pairs from the action census is not new execution
+coverage.
 
 Playback advance and replay compare the same stored segment with the previous
 segment and its successor. Both guards bound the previous segment below

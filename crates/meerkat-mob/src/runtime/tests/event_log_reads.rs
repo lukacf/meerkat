@@ -158,11 +158,12 @@ impl private::MobEventStoreSealed for CountingEvents {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: meerkat_core::service::MobIncarnationId,
         provenance: &crate::MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
         self.inner
-            .append_creation(event, incarnation, provenance)
+            .append_creation(event, owner_binding, incarnation, provenance)
             .await
     }
 

@@ -668,6 +668,17 @@ state = await identities.operation(request_id="adopt-scout-1")
 | `directory(*, query=None, after=None)` | | `AgentDirectoryPage` |
 | `plan(change, request)` | `change` and a `CreateAgents`, `UpdateAgent` or `AgentRef` | `IdentityChangePlan` |
 | `tools(name=None, *, profile=None)` | the agent, a profile alone, or both | `AgentToolsPage`: the tool families (`AgentToolUnit`), each with its tools (`AgentToolEntry`). A read: the SDK sends no choice of tools |
+| `launch_preview()` | | `LaunchPreview`: what the next start of the mob would do with each agent the launch's roster lists (`LaunchPreviewAgent`: `name`, `change`, `role`, `session`), and `revision`. A read that starts nothing; it promises nothing about a later start |
+
+`launch_preview` previews the roster this launch was given over the mob as it
+is stored, so it takes no roster. Each agent's `change.kind` is `create`,
+`keep`, `change_role`, `refused` or `unknown`, and its `session.state` is
+`resumable`, `fresh`, `unrestorable` or `unknown_until_launch`; each comes
+with a `reason` from a closed vocabulary (`LAUNCH_CHANGE_REASONS`,
+`LAUNCH_SESSION_REASONS`) and a `detail` sentence. A candidate launch
+(`mob_composition`) answers it over a stopped mob, which stays stopped: that
+is how a host reads what an authoritative start of the same roster would do.
+See [`meta/identity/launch_preview`](/api/rpc#meta%2Fidentity%2Flaunch_preview).
 
 An `archive` or a `remove` of an agent that still owns mobs it created is
 refused `owns_mobs` (a mob a member release recorded as kept does not
@@ -2848,8 +2859,8 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 | `forget_agent_memory(identity, memory_id)` | `AgentMemoryForgetResult` | Withdraw a record from the agent: it is no longer recalled, injected or listed. Not an erasure: the bundled store keeps the record's text until it is purged with `purge_agent_memory`, a call of its own that a release before it does not have (see [`meta/agent_memory/forget`](/api/rpc#meta%2Fagent_memory%2Fforget)) |
 | `forget_agent_memory_in_scope(scope_kind, memory_id, scope_key=...)` | `AgentMemoryForgetResult` | Retire a record of a shared scope (`"mob"` with the mob id as `scope_key`, or `"realm"`) |
 | `purge_agent_memory(scope_kind, memory_id, scope_key=...)` | `AgentMemoryPurgeResult` | Blank the content of a retired record and of the earlier versions it replaced (`"identity"`, `"mob"` or `"realm"`) |
-| `list_agent_memory_verdicts(identity, *, cursor, limit, realm)` | `AgentMemoryVerdictsPage` | One page of the identity's records under an open usage-audit verdict, each whole with its usage figures and its open verdicts; pass `next_cursor` back as `cursor` to read on (see [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts)) |
-| `keep_agent_memory(identity, record_id, *, reason, resolver, realm)` | `AgentMemoryKeepResult` | Answer that a record is kept, with a reason: settles its open verdicts, recorded as the application's or, with `resolver="member"`, as the identity's. A keep recorded as the identity's is not applied while what that identity writes is held for review: `kept` is `False`, nothing is settled and `not_applied` (`AgentMemoryKeepNotApplied`: `kind`, `reason`) says why. `kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either |
+| `list_agent_memory_verdicts(identity, *, cursor, limit, realm)` | `AgentMemoryVerdictsPage` | On main after 0.9.21. One page of the identity's records under an open usage-audit verdict, each whole with its usage figures and its open verdicts; pass `next_cursor` back as `cursor` to read on (see [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts)) |
+| `keep_agent_memory(identity, record_id, *, reason, resolver, realm)` | `AgentMemoryKeepResult` | On main after 0.9.21. Answer that a record is kept, with a reason: settles its open verdicts, recorded as the application's or, with `resolver="member"`, as the identity's. A keep recorded as the identity's is not applied while what that identity writes is held for review: `kept` is `False`, nothing is settled and `not_applied` (`AgentMemoryKeepNotApplied`: `kind`, `reason`) says why. `kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either |
 | `memory_stores()` | `list[MemoryStoreInfo]` | List available memory stores |
 | `memory_index(...)` | `MemoryIndexResult` | Index an operational memory assertion |
 

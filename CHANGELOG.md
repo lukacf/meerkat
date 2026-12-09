@@ -63,29 +63,36 @@ them.
   and then blocked its worker thread. On a multi-thread runtime a lock that a
   call is waiting for is let go on a thread of the store's own
   (`meerkat-store-release`, one per process, started on first use), so the
-  waiting call runs on any free worker. With no call waiting, a release is
-  immediate as before.
+  waiting call runs on any free worker. A call that is dropped while it
+  waits for such a lock leaves the lock's queue the same way. With no call
+  waiting, a release is immediate as before.
 
-- A cross-scope read of a host store (a delivery backlog, a session listing)
-  no longer keeps every later call of the store waiting while one call that
-  is not committing stays inside. After the host's declared longest commit it
-  steps out of the store's queue, the waiting calls start, and it queues again
-  with a bound that doubles, up to four times that value. The read itself
-  still waits until the calls inside have returned.
-
-- A host store call that waits for a scope another call holds no longer
-  waits without a word. After two seconds, and then every five seconds while
-  it waits, it logs a warning that names the scope and how long it has
-  waited, and it logs one more when a wait that was reported ends. When the
-  scope is held by a call of the runtime store, the line also names that
-  call's method and how long it has held the scope. When the scope was let
-  go for a call that is queued for it and has not taken it yet, the line
-  says so, and since when. A call that waits at the runtime store's gate
-  logs the same way: it names the cross-scope read or the controller custody
-  that has the gate, or the read that is queued for it, and a cross-scope
-  read that waits for the gate names the call inside that has held a scope
-  longest. A call that a controller custody keeps out of the in-memory
-  runtime store says how long that custody has lasted.
+- A host store call that waits for a lock another call holds no longer
+  waits without a word. A wait that has lasted two seconds logs a warning,
+  and again every five seconds while it lasts; a wait that was reported logs
+  one more warning when it ends. At debug level every such wait also logs a
+  line when it starts and when it ends, with the same fields. A line carries
+  three fields. `step` is fixed words for the kind of wait: for a scope, for
+  a share of the runtime store's gate, for the gate whole, or for the end of
+  a controller custody of the in-memory runtime store. `elapsed_ms` is how
+  long the wait has lasted. `scope` is the lock and what the store knows of
+  it: the lock is a scope's id (its family's tag and its key), `the gate` or
+  `the in-memory image`. For a scope the line names the method of the
+  runtime store call that holds it and for how long, or says since when the
+  scope was let go for a call that is queued for it and has not taken it
+  yet, or says that its holder is not on record, which is what a wait behind
+  a call of a mob storage or of a Meta document reads: those calls give no
+  name. For the gate the line names the method that has it whole (a
+  cross-scope read or a controller custody) or the method of the read that
+  has waited longest to have it whole, each with its time, and a read that
+  waits for the gate whole is told which method inside has held a scope
+  longest. For the in-memory store it says how long the custody has lasted.
+  A line names other calls only, never the call whose wait it reports, and
+  the line that ends a wait names the lock alone. No stored value is in a
+  line. The key of a continuation key binding, which holds the binding's
+  owner and a key that the caller supplied, is left out of these lines: such
+  a scope is named by its family alone, `a ck scope`. The store's other log
+  lines are unchanged.
 
 - A read of a mob storage kept in a host store lets its scopes go the way a
   write does, and so does a runtime write made under the storage's identity

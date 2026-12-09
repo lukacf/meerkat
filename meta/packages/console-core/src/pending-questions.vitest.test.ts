@@ -1443,6 +1443,126 @@ describe("createQuestionSetResource", () => {
     resource.dispose();
   });
 
+  it.each([
+    ["an answer that was lost", () => new Error("network down"), "failed"],
+    ["a refusal that waits for its read", () => rpcError(-32602, undefined, "gating decision failed"), "refused"],
+  ] as const)("shows what a reply that ended while another was on its way left waiting (%s) once that one is over, also when the read after it fails", async (_label, fate, phase) => {
+    const other = `decision:${"c".repeat(64)}`;
+    const c = clock(); const sent: unknown[] = []; const taken = new Set<string>();
+    let reads = 0; let loseOther: (() => void) | undefined; let first = true; let otherFirst = true;
+    const resource = createQuestionSetResource({
+      scopeKey: "a", environment: c.environment,
+      // Read 1 lists both sets. Read 2 follows the first reply to end, while
+      // the other is still on its way, and is not applied. Read 3 follows
+      // the last reply and fails. Later reads succeed.
+      load: async () => {
+        reads++;
+        if (reads === 3) throw new Error("network down");
+        return { question_sets: [wire(), wire(other)].filter((row) => !taken.has(row.pending_id)) };
+      },
+      decide: async (params) => {
+        sent.push(params);
+        const id = params.pending_id;
+        if (id === other && otherFirst) {
+          otherFirst = false;
+          await new Promise<void>((resolve) => { loseOther = resolve; });
+          throw new Error("network down");
+        }
+        if (id === PENDING_ID && first) { first = false; throw fate(); }
+        taken.add(id);
+        return accepted("dismissed", id);
+      },
+    });
+    await tick();
+    // The other reply is on its way while this one is sent and ends.
+    const otherReply = resource.dismiss(other);
+    await tick();
+    await resource.dismiss(PENDING_ID);
+    // This reply is over, but another is on its way: no list is applied
+    // meanwhile, and what this one left waits.
+    expect(reads).toBe(2);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toEqual({ phase: "submitting", action: "dismiss" });
+    expect(resource.getSnapshot().decisions[other]).toEqual({ phase: "submitting", action: "dismiss" });
+    // The other answer is lost, and the read after it fails. No reply is on
+    // its way now, so each card says what became of its reply, on the last
+    // list: none is left reading as sending with nothing sent.
+    loseOther?.(); await otherReply;
+    const snapshot = resource.getSnapshot();
+    expect(reads).toBe(3);
+    expect(snapshot.status).toBe("stale");
+    expect(snapshot.sets.length).toBe(2);
+    expect(snapshot.decisions[PENDING_ID]).toMatchObject({ phase, action: "dismiss" });
+    expect(snapshot.decisions[other]).toMatchObject({ phase: "failed", action: "dismiss" });
+    // The next read succeeds and lists both: each is dismissed again.
+    await resource.refresh();
+    expect(resource.getSnapshot().status).toBe("ready");
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase, action: "dismiss" });
+    await resource.dismiss(PENDING_ID); await resource.dismiss(other);
+    expect(sent).toHaveLength(4);
+    expect(resource.getSnapshot().sets).toEqual([]);
+    expect(resource.getSnapshot().closed.map((entry) => entry.outcome)).toEqual(["dismissed", "dismissed"]);
+    resource.dispose();
+  });
+
+  it("leaves what a reply left waiting to that reply while it is not over, also when another reply ends first on the same read", async () => {
+    const other = `decision:${"c".repeat(64)}`;
+    const c = clock(); const sent: unknown[] = []; const taken = new Set<string>();
+    let reads = 0; let release: (() => void) | undefined; let loseOther: (() => void) | undefined;
+    let first = true; let otherFirst = true;
+    const resource = createQuestionSetResource({
+      scopeKey: "a", environment: c.environment,
+      // Read 2, after the first reply to end, is held: the other reply ends
+      // while it is on its way, and both wait for the same read.
+      load: async () => {
+        reads++;
+        if (reads === 2) await new Promise<void>((resolve) => { release = resolve; });
+        return { question_sets: [wire(), wire(other)].filter((row) => !taken.has(row.pending_id)) };
+      },
+      decide: async (params) => {
+        sent.push(params);
+        const id = params.pending_id;
+        if (id === other && otherFirst) {
+          otherFirst = false;
+          await new Promise<void>((resolve) => { loseOther = resolve; });
+          throw new Error("network down");
+        }
+        if (id === PENDING_ID && first) { first = false; throw new Error("network down"); }
+        taken.add(id);
+        return accepted("dismissed", id);
+      },
+    });
+    await tick();
+    // The person dismisses the other set again in the very moment its card
+    // shows "Not confirmed" on a list it has read.
+    let pressed: Promise<void> | undefined;
+    resource.subscribe(() => {
+      const snapshot = resource.getSnapshot();
+      if (pressed || snapshot.status !== "ready" || snapshot.readOnly || snapshot.decisions[other]?.phase !== "failed") return;
+      pressed = resource.dismiss(other);
+    });
+    const otherReply = resource.dismiss(other);
+    await tick();
+    const reply = resource.dismiss(PENDING_ID);
+    await tick();
+    expect(reads).toBe(2);
+    // The other answer is lost while the first reply's read is on its way.
+    loseOther?.();
+    await tick();
+    expect(resource.getSnapshot().decisions[other]).toEqual({ phase: "submitting", action: "dismiss" });
+    expect(pressed).toBeUndefined();
+    // The read ends. The first reply is over first and shows its own "Not
+    // confirmed"; the other reply shows its own when it is over, so the
+    // press in that moment is a reply of its own and goes out.
+    release?.(); await reply; await otherReply;
+    await tick(); await tick(); await tick();
+    expect(pressed).toBeDefined();
+    await pressed;
+    expect(sent).toHaveLength(3);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "failed", action: "dismiss" });
+    expect(resource.getSnapshot().decisions[other]).toMatchObject({ phase: "dismissed" });
+    resource.dispose();
+  });
+
   it("shows a reply a later gateway refused by a rule this console does not know as not accepted, as it did before fields were named", async () => {
     const c = clock(); const sent: unknown[] = [];
     const resource = createQuestionSetResource({

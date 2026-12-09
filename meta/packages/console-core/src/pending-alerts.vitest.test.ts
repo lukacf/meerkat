@@ -613,6 +613,119 @@ describe("createAlertResource", () => {
     resource.dispose();
   });
 
+  it.each([
+    ["an answer that was lost", () => new Error("network down"), "failed"],
+    ["a refusal that waits for its read", () => notPending(), "refused"],
+  ] as const)("shows what an acknowledgement that ended while another was on its way left waiting (%s) once that one is over, also when the read after it fails", async (_label, fate, phase) => {
+    const taken = new Set<string>();
+    let loseOther: (() => void) | undefined; let first = true; let otherFirst = true;
+    const both = resourceOver({
+      // Read 1 lists both alerts. Read 2 follows the first acknowledgement to
+      // end, while the other is still on its way, and is not applied. Read 3
+      // follows the last one and fails. Later reads succeed.
+      load: () => {
+        if (both.state.loads === 3) throw new Error("network down");
+        return { alerts: [wire(), wire(OTHER_ID)].filter((row) => !taken.has(row.pending_id)) };
+      },
+      decide: async (params) => {
+        const id = params.pending_id;
+        if (id === OTHER_ID && otherFirst) {
+          otherFirst = false;
+          await new Promise<void>((resolve) => { loseOther = resolve; });
+          throw new Error("network down");
+        }
+        if (id === PENDING_ID && first) { first = false; throw fate(); }
+        taken.add(id);
+        return acknowledged(id);
+      },
+    });
+    await tick();
+    // The other acknowledgement is on its way while this one is sent and ends.
+    const otherReply = both.resource.acknowledge(OTHER_ID);
+    await tick();
+    await both.resource.acknowledge(PENDING_ID);
+    // This one is over, but another is on its way: no list is applied
+    // meanwhile, and what this one left waits.
+    expect(both.state.loads).toBe(2);
+    expect(both.resource.getSnapshot().decisions[PENDING_ID]).toEqual({ phase: "submitting" });
+    expect(both.resource.getSnapshot().decisions[OTHER_ID]).toEqual({ phase: "submitting" });
+    // The other answer is lost, and the read after it fails. None is on its
+    // way now, so each card says what became of its acknowledgement, on the
+    // last list: none is left reading as sending with nothing sent.
+    loseOther?.(); await otherReply;
+    const snapshot = both.resource.getSnapshot();
+    expect(both.state.loads).toBe(3);
+    expect(snapshot.status).toBe("stale");
+    expect(snapshot.alerts.length).toBe(2);
+    expect(snapshot.decisions[PENDING_ID]).toMatchObject({ phase });
+    expect(snapshot.decisions[OTHER_ID]).toMatchObject({ phase: "failed" });
+    // The next read succeeds and lists both: each is acknowledged again.
+    await both.resource.refresh();
+    expect(both.resource.getSnapshot().status).toBe("ready");
+    expect(both.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase });
+    await both.resource.acknowledge(PENDING_ID); await both.resource.acknowledge(OTHER_ID);
+    expect(both.state.sent).toHaveLength(4);
+    expect(both.resource.getSnapshot().alerts).toEqual([]);
+    expect(both.resource.getSnapshot().closed.length).toBe(2);
+    both.resource.dispose();
+  });
+
+  it("leaves what an acknowledgement left waiting to it while it is not over, also when another ends first on the same read", async () => {
+    const taken = new Set<string>();
+    let release: (() => void) | undefined; let loseOther: (() => void) | undefined;
+    let first = true; let otherFirst = true;
+    const both = resourceOver({
+      // Read 2, after the first acknowledgement to end, is held: the other
+      // ends while it is on its way, and both wait for the same read.
+      load: async () => {
+        if (both.state.loads === 2) await new Promise<void>((resolve) => { release = resolve; });
+        return { alerts: [wire(), wire(OTHER_ID)].filter((row) => !taken.has(row.pending_id)) };
+      },
+      decide: async (params) => {
+        const id = params.pending_id;
+        if (id === OTHER_ID && otherFirst) {
+          otherFirst = false;
+          await new Promise<void>((resolve) => { loseOther = resolve; });
+          throw new Error("network down");
+        }
+        if (id === PENDING_ID && first) { first = false; throw new Error("network down"); }
+        taken.add(id);
+        return acknowledged(id);
+      },
+    });
+    await tick();
+    // The person acknowledges the other alert again in the very moment its
+    // card shows "Not confirmed" on a list it has read.
+    let pressed: Promise<void> | undefined;
+    both.resource.subscribe(() => {
+      const snapshot = both.resource.getSnapshot();
+      if (pressed || snapshot.status !== "ready" || snapshot.readOnly || snapshot.decisions[OTHER_ID]?.phase !== "failed") return;
+      pressed = both.resource.acknowledge(OTHER_ID);
+    });
+    const otherReply = both.resource.acknowledge(OTHER_ID);
+    await tick();
+    const reply = both.resource.acknowledge(PENDING_ID);
+    await tick();
+    expect(both.state.loads).toBe(2);
+    // The other answer is lost while the first acknowledgement's read is on
+    // its way.
+    loseOther?.();
+    await tick();
+    expect(both.resource.getSnapshot().decisions[OTHER_ID]).toEqual({ phase: "submitting" });
+    expect(pressed).toBeUndefined();
+    // The read ends. The first acknowledgement is over first and shows its
+    // own "Not confirmed"; the other shows its own when it is over, so the
+    // press in that moment is an acknowledgement of its own and goes out.
+    release?.(); await reply; await otherReply;
+    await tick(); await tick(); await tick();
+    expect(pressed).toBeDefined();
+    await pressed;
+    expect(both.state.sent).toHaveLength(3);
+    expect(both.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "failed" });
+    expect(both.resource.getSnapshot().decisions[OTHER_ID]).toMatchObject({ phase: "acknowledged" });
+    both.resource.dispose();
+  });
+
   it("shows nothing on a gateway without alerts, and reads no more", async () => {
     for (const failure of [
       rpcError(-32601),

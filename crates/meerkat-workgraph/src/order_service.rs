@@ -324,6 +324,16 @@ pub trait WorkOrderHostFacts: Send + Sync {
     /// back into the WorkGraph store here, and take no lock that a writer
     /// of the store may hold.
     ///
+    /// This is called on the thread the store runs its write on, which
+    /// need not be the caller's: the SQLite store runs the step, and with
+    /// it this call, on a blocking thread of the runtime, and `commit`
+    /// then runs there for as long as the write takes. It is called once,
+    /// synchronously, and the guard is the host's for exactly that call:
+    /// nothing here may lean on the calling task (a task-local value, a
+    /// guard the task already holds) or on being on a worker thread of the
+    /// runtime. The caller may be gone by then (a tool call past its
+    /// deadline): the step is still committed only inside this hold.
+    ///
     /// The write is the fact, whatever is answered after it: a step whose
     /// `commit` the host invoked is that step's own outcome, and a hold
     /// that did not invoke `commit` wrote nothing. Of the holds that
@@ -365,7 +375,7 @@ pub trait WorkOrderHostFacts: Send + Sync {
     /// the process ends between the commit and the call, and the stored
     /// orders of the exchange are what a host reads to find every move.
     /// It must not block and must not panic. It runs in the step's unit
-    /// ([`WorkGraphService::unit`]): on the caller's task while the caller
+    /// (`WorkGraphService::unit`): on the caller's task while the caller
     /// is there, where a panic in it fails a caller whose input was
     /// committed; and on a task of the unit's own where the caller was
     /// dropped while the step waited in the store, where a panic in it
@@ -771,8 +781,12 @@ pub enum WorkOrderHostAnswer {
 }
 
 /// The host's answers one order input stands on, held across its commit.
-struct HeldAnswers<'a> {
-    facts: &'a dyn WorkOrderHostFacts,
+///
+/// The service owns it: the store may take it to the thread it runs the
+/// commit on ([`WorkGraphStore::commit_order_step_held`]), where the host's
+/// hold is then asked.
+struct HeldAnswers {
+    facts: Arc<dyn WorkOrderHostFacts>,
     answers: Vec<WorkOrderHostAnswer>,
     /// The host answered that it could not hold the answers
     /// ([`WorkOrderHoldAnswer::CouldNotHold`]). The store tells only
@@ -784,7 +798,7 @@ struct HeldAnswers<'a> {
     could_not_hold: AtomicBool,
 }
 
-impl WorkOrderCommitHold for HeldAnswers<'_> {
+impl WorkOrderCommitHold for HeldAnswers {
     fn commit_if_current(&self, commit: &mut dyn FnMut()) -> bool {
         let answer = self.facts.commit_while_current(&self.answers, commit);
         self.could_not_hold.store(
@@ -3208,12 +3222,12 @@ impl WorkGraphService {
         let Some(facts) = self.order_host_facts() else {
             return Err(WorkOrderRefusal::AuthorityNotLive.into());
         };
-        let hold = HeldAnswers {
-            facts: facts.as_ref(),
+        let hold = Arc::new(HeldAnswers {
+            facts: Arc::clone(facts),
             answers: held,
             could_not_hold: AtomicBool::new(false),
-        };
-        match store.commit_order_step_while(step, &hold).await? {
+        });
+        match store.commit_order_step_held(step, hold.clone()).await? {
             WorkOrderHeldStepOutcome::Step(outcome) => {
                 self.answer_of_a_marked_step(&realm_id, &namespace, outcome)
                     .await

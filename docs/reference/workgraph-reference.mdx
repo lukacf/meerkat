@@ -590,26 +590,44 @@ WorkGraph tools are wrapped in when the session is built
 another session do not wait for it, and neither do the other tools of the
 response. The time recorded for a WorkGraph call, and its deadline, run from
 the response's dispatch, so they include the call's wait for the WorkGraph
-calls before it. A call that is cut by its deadline while a write of it is
-under way in the store keeps its place until that write has been made and
-told, so the session's next WorkGraph call is applied after it. A call cut
-at any other point lets the next one start at once. An agent that is handed
-the bare tool surface (`WorkGraphToolSurface`) without that adapter has the
-store work of a response's calls run at the same time.
+calls before it. A WorkGraph call that waits for its place keeps one of the
+places a round gives its calls at a time (`tools.max_concurrent`, ten by
+default): behind ten or more WorkGraph calls of one response, another tool
+of that response waits for a place too. A call that is cut by its deadline
+while a write of it is under way in the store keeps its place until that
+write has been made and told, so the session's next WorkGraph call is
+applied after it. A call cut at any other point lets the next one start at
+once. An agent that is handed the bare tool surface (`WorkGraphToolSurface`)
+without that adapter has the store work of a response's calls run at the
+same time.
 
 - A transaction is not interrupted. A caller that is dropped while its call
   runs (a tool call past its deadline, an aborted task) does not stop it:
   the transaction runs to its end on its blocking thread.
+- The notice a store gives its host's wait timer after a commit
+  (`WorkWaitTimer::wakes_may_be_owed`) is given on the blocking thread that
+  ran the write.
 - With no tokio runtime in its context, a call runs on the caller's thread.
+
+A work order input that stands on an answer of the host is committed inside
+the host's hold, and is handed over with it. On a host of mob members (the
+mob crate's work order host, a Meerkat Meta gateway) that is every offer,
+accept, decline, withdrawal, closure and sever between members or exchange
+counterparts. The store begins its write, and so waits for the file's write
+lock, before it asks the hold; the hold
+(`WorkOrderHostFacts::commit_while_current`) is asked once, on the blocking
+thread that runs the write. A hold must not lean on the calling task (a
+task-local value, a guard the task already holds) or on being on a worker
+thread of the runtime. A store
+is handed such a step through `WorkGraphStore::commit_order_step_held`,
+which takes a hold the caller owns. Its provided body calls
+`commit_order_step_while` on the caller's thread, so a store that wraps
+another and forwards the borrowed form answers as before.
 
 Some calls still run their store work on the caller's thread, the wait for
 the file's write lock included. Such a call can hold a runtime worker, and
 the other calls of its tool batch, for that long:
 
-- A work order input that stands on an answer of the host: its commit runs
-  inside the host's hold. On a host of mob members (the mob crate's work
-  order host, a Meerkat Meta gateway) that is every offer, accept, decline,
-  withdrawal, closure and sever between members or exchange counterparts.
 - A keyed create under an admission fence of the host.
 - The responsibility register's tools (`workgraph_register_*`): the
   register's store is not handed over.
@@ -3672,8 +3690,12 @@ pass back as `cursor`. Every page also reports `anchor_event_seq`, the event
 ledger's high-water mark when the walk began (read before the first page's
 rows; a snapshot uses its own `event_high_water_mark`), and
 `changed_since_anchor`, true when the ledger has moved past it. Events
-results carry `truncated`, `next_after_seq` (the last returned `seq`, present
-exactly when `truncated` is true) and the ledger's `event_high_water_mark`. A
+results carry `truncated`, `next_after_seq` (present exactly when `truncated`
+is true) and the ledger's `event_high_water_mark`. `next_after_seq` is the
+last returned `seq`, but for a `workgraph_events` call with `exclude_own` or
+`labels`: such a call examines a bounded stretch of the feed, and where it
+ends there with its page not full, `next_after_seq` is the last event it
+examined and the page may hold fewer events than `limit`, or none. A
 result without these fields comes from an older server and may still have
 been cut.
 

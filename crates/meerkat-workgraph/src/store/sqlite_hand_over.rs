@@ -36,12 +36,15 @@
 //! Calls that stay on the caller's thread, each for its own reason:
 //!
 //! - the trait's synchronous methods, which have no future to hand over;
-//! - a call that carries a callback of the host's, which runs inside the
-//!   operation and so on the thread the host called from: an insert under
-//!   an admission fence ([`WorkGraphStore::insert_item_admitted_with_fence`],
-//!   [`WorkGraphStore::insert_item_admitted_with_targets`] with a fence) and
-//!   an order step under a hold
-//!   ([`WorkGraphStore::commit_order_step_while`]), whose hold is borrowed;
+//! - an insert under an admission fence, a callback of the host's that runs
+//!   inside the operation and so on the thread the host called from
+//!   ([`WorkGraphStore::insert_item_admitted_with_fence`],
+//!   [`WorkGraphStore::insert_item_admitted_with_targets`] with a fence);
+//! - an order step under a hold the caller lends
+//!   ([`WorkGraphStore::commit_order_step_while`]): a borrowed hold cannot
+//!   be taken to another thread. A caller that owns its hold hands the step
+//!   over with it ([`WorkGraphStore::commit_order_step_held`]), and the
+//!   hold is then asked on the blocking thread, inside the transaction;
 //! - a host's own acts at its start and an operator's reconciliation
 //!   ([`WorkGraphStore::attention_ledger_host_start`],
 //!   [`WorkGraphStore::opt_into_named_audiences`],
@@ -1432,6 +1435,17 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         hold: &dyn crate::order_hold::WorkOrderCommitHold,
     ) -> Result<crate::order_hold::WorkOrderHeldStepOutcome, WorkGraphError> {
         OnThisThread(self).commit_order_step_while(step, hold).await
+    }
+
+    async fn commit_order_step_held(
+        &self,
+        step: WorkOrderStepCommit,
+        hold: Arc<dyn crate::order_hold::WorkOrderCommitHold>,
+    ) -> Result<crate::order_hold::WorkOrderHeldStepOutcome, WorkGraphError> {
+        hand_over(self, move |store| {
+            answered(store.commit_order_step_held(step, hold))
+        })
+        .await
     }
 
     async fn get_order(

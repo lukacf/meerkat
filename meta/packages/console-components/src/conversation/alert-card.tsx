@@ -182,8 +182,11 @@ export function AlertCard({ alert, resourceStatus, readFailed = false, decision,
   const open = state !== "acknowledged";
   // A person acknowledges while the alert waits, after an uncertain send,
   // and after a refusal the alert outlives, unless the cards are read-only
-  // or the alert is not shown whole.
-  const actionable = open && !readOnly && !partial && (state === "pending" || state === "failed" || state === "refused");
+  // or the alert is not shown whole. And only on a list that was read:
+  // nothing is sent on a list that is out of date, so a card that says "Not
+  // confirmed" on such a list (the read after the lost answer failed too)
+  // offers no button that would do nothing.
+  const actionable = open && !readOnly && !partial && resourceStatus === "ready" && (state === "pending" || state === "failed" || state === "refused");
   const title = `Alert from ${agentName}`;
   const waiting = open && alert.createdAtMs !== undefined ? formatDuration(Math.max(0, now - alert.createdAtMs)) : "";
   const openChat = navigation?.openAgent && agentOpenable(identity, directory) ? () => navigation.openAgent?.(identity, "chat") : null;

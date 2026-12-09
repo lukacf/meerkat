@@ -16193,6 +16193,121 @@ async fn model_routing_status_proves_finite_turn_and_operation_precedence() {
     assert!(consumed.active_turn_override.is_none());
 }
 
+/// A consumed finite switch turn leaves its request id in the machine's
+/// State: the restore effect names the request it restored, and an effect
+/// reads the State the arm's updates leave. The routing status shows nothing
+/// of it. It reads the turn's request id only under a present turn override
+/// id, so after the restore it is the status of a session that was never
+/// switched.
+#[tokio::test]
+async fn model_routing_status_shows_no_request_after_a_consumed_finite_switch_turn() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    adapter
+        .register_session(session_id.clone())
+        .await
+        .expect("register session");
+    <MeerkatMachine as SessionServiceRuntimeExt>::configure_model_routing_baseline(
+        &adapter,
+        &session_id,
+        model("baseline"),
+        true,
+    )
+    .await
+    .expect("baseline should be configured");
+    let never_switched =
+        <MeerkatMachine as SessionServiceRuntimeExt>::session_model_routing_status(
+            &adapter,
+            &session_id,
+        )
+        .await
+        .expect("status should project");
+
+    let switch = finite_switch_request(
+        111,
+        "turn-target",
+        meerkat_core::image_generation::FiniteScopedTurnDuration::OneTurn,
+    );
+    let request_id = switch.request_id;
+    <MeerkatMachine as SessionServiceRuntimeExt>::request_switch_turn(
+        &adapter,
+        &session_id,
+        switch,
+    )
+    .await
+    .expect("finite switch_turn should be admitted");
+    <MeerkatMachine as SessionServiceRuntimeExt>::admit_model_routing_assistant_turn(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("assistant-turn boundary should activate the finite override");
+    let active = <MeerkatMachine as SessionServiceRuntimeExt>::session_model_routing_status(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("status should project");
+    let shown = active
+        .active_turn_override
+        .as_ref()
+        .map(|summary| &summary.kind);
+    assert!(
+        matches!(
+            shown,
+            Some(meerkat_core::image_generation::ScopedModelOverrideKind::FiniteSwitchTurn {
+                request_id: id,
+                ..
+            }) if *id == request_id
+        ),
+        "an active finite override shows its request: {shown:?}"
+    );
+
+    <MeerkatMachine as SessionServiceRuntimeExt>::admit_model_routing_assistant_turn(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("the next assistant turn should consume the one-turn override");
+    {
+        let authority = adapter
+            .session_dsl_authority(&session_id)
+            .await
+            .expect("a registered session has an authority");
+        let authority = authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = authority.state();
+        assert_eq!(
+            state.model_routing_turn_override_id, None,
+            "the consumed override is gone from the State"
+        );
+        assert_eq!(
+            state
+                .model_routing_turn_request_id
+                .as_deref()
+                .and_then(|key| uuid::Uuid::parse_str(key).ok()),
+            Some(request_id.0),
+            "the State keeps the id of the request its restore effect named"
+        );
+    }
+    let consumed = <MeerkatMachine as SessionServiceRuntimeExt>::session_model_routing_status(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("status should project");
+    assert_eq!(
+        consumed, never_switched,
+        "after the restore the status is that of a session that was never switched"
+    );
+    let text = serde_json::to_string(&consumed).expect("the status serializes");
+    assert!(
+        !text.contains(&request_id.0.to_string()),
+        "no field of the status carries the consumed request id: {text}"
+    );
+}
+
 #[tokio::test]
 async fn model_routing_denials_cover_approval_and_scoped_nesting_guards() {
     let adapter = Arc::new(MeerkatMachine::ephemeral());
@@ -61083,6 +61198,48 @@ const RUNTIME_PARITY_CELL_GAPS: &[(RuntimeParityPhase, SchemaMeerkatMachineInput
     ),
 ];
 
+/// The size of the audit, as its description states it: the cells it runs,
+/// and the entries of [`RUNTIME_PARITY_PROBE_GAPS`] and of
+/// [`RUNTIME_PARITY_CELL_GAPS`]. Every other number of the audit can stay
+/// where it is while one of those lists grows: a cell gap written for a row
+/// that agrees takes that cell out of the run, a probe taken away with a
+/// probe gap written for its input takes its cells out, and the command
+/// inputs are counted with or without a probe. These three numbers move, and
+/// the audit fails until they and its description move with them.
+const RUNTIME_PARITY_CELLS_RUN: usize = 178;
+const RUNTIME_PARITY_PROBE_GAP_ENTRIES: usize = 4;
+const RUNTIME_PARITY_CELL_GAP_ENTRIES: usize = 2;
+
+/// One line per number of the audit's size that is not the pinned one.
+fn runtime_parity_size_failures(
+    cells_run: usize,
+    probe_gap_entries: usize,
+    cell_gap_entries: usize,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    if cells_run != RUNTIME_PARITY_CELLS_RUN {
+        failures.push(format!(
+            "the audit ran {cells_run} cells and pins {RUNTIME_PARITY_CELLS_RUN}: a cell that is \
+             no longer run, or a new one, moves the pin and the audit's description with it"
+        ));
+    }
+    if probe_gap_entries != RUNTIME_PARITY_PROBE_GAP_ENTRIES {
+        failures.push(format!(
+            "RUNTIME_PARITY_PROBE_GAPS holds {probe_gap_entries} entries and the audit pins \
+             {RUNTIME_PARITY_PROBE_GAP_ENTRIES}: a command input left without a probe moves the \
+             pin and the audit's description with it"
+        ));
+    }
+    if cell_gap_entries != RUNTIME_PARITY_CELL_GAP_ENTRIES {
+        failures.push(format!(
+            "RUNTIME_PARITY_CELL_GAPS holds {cell_gap_entries} entries and the audit pins \
+             {RUNTIME_PARITY_CELL_GAP_ENTRIES}: a cell left unprobed moves the pin and the audit's \
+             description with it"
+        ));
+    }
+    failures
+}
+
 const RUNTIME_PARITY_UNREGISTER_ARM_REASON: &str = "every unregister stages the executor's exit \
      before its final input, which is therefore applied from Stopped, or from Retired for a \
      retired session";
@@ -62191,6 +62348,85 @@ fn runtime_parity_probe_inventory_closes_required_executable_probes() {
         "the number of MeerkatMachine command inputs changed: give the new input a probe and \
          update RUNTIME_PARITY_COMMAND_INPUT_COUNT and the audit's description with it"
     );
+    // The two gap lists are held to their pinned lengths here as well. This
+    // test runs no cell, so the pinned number of cells stands in for a run.
+    assert_eq!(
+        runtime_parity_size_failures(
+            RUNTIME_PARITY_CELLS_RUN,
+            RUNTIME_PARITY_PROBE_GAPS.len(),
+            RUNTIME_PARITY_CELL_GAPS.len(),
+        ),
+        Vec::<String>::new(),
+        "a gap list of another length than its pin fails before any cell is run"
+    );
+}
+
+/// The audit's size pins fail on any other number, one line for each number
+/// that moved, in the two ways a list can grow while every other number of
+/// the audit stays where it was.
+#[test]
+fn runtime_parity_size_pins_fail_on_another_number() {
+    let cells = RUNTIME_PARITY_CELLS_RUN;
+    let probe_gaps = RUNTIME_PARITY_PROBE_GAP_ENTRIES;
+    let cell_gaps = RUNTIME_PARITY_CELL_GAP_ENTRIES;
+    assert_eq!(
+        runtime_parity_size_failures(cells, probe_gaps, cell_gaps),
+        Vec::<String>::new(),
+        "the pinned numbers pass"
+    );
+
+    // A cell gap written for a row that agrees: one entry more, one cell
+    // fewer.
+    let failures = runtime_parity_size_failures(cells - 1, probe_gaps, cell_gaps + 1);
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert!(
+        failures[0].starts_with(&format!(
+            "the audit ran {} cells and pins {cells}",
+            cells - 1
+        )),
+        "{failures:?}"
+    );
+    assert!(
+        failures[1].starts_with(&format!(
+            "RUNTIME_PARITY_CELL_GAPS holds {} entries and the audit pins {cell_gaps}",
+            cell_gaps + 1
+        )),
+        "{failures:?}"
+    );
+
+    // A probe taken away, with a probe gap written for its input: one entry
+    // more, and the input's cells are not run.
+    let phases = RUNTIME_PARITY_PHASES.len();
+    let failures = runtime_parity_size_failures(cells - phases, probe_gaps + 1, cell_gaps);
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert!(
+        failures[0].starts_with(&format!(
+            "the audit ran {} cells and pins {cells}",
+            cells - phases
+        )),
+        "{failures:?}"
+    );
+    assert!(
+        failures[1].starts_with(&format!(
+            "RUNTIME_PARITY_PROBE_GAPS holds {} entries and the audit pins {probe_gaps}",
+            probe_gaps + 1
+        )),
+        "{failures:?}"
+    );
+
+    // Each number alone.
+    for (cells_run, probe_gap_entries, cell_gap_entries) in [
+        (cells + 1, probe_gaps, cell_gaps),
+        (cells, probe_gaps + 1, cell_gaps),
+        (cells, probe_gaps, cell_gaps + 1),
+    ] {
+        let failures = runtime_parity_size_failures(cells_run, probe_gap_entries, cell_gap_entries);
+        assert_eq!(
+            failures.len(),
+            1,
+            "one number moved ({cells_run}, {probe_gap_entries}, {cell_gap_entries}): {failures:?}"
+        );
+    }
 }
 
 /// A row on which everything agrees, for [`runtime_parity_verdict_fails_each_kind_of_row`]:
@@ -62646,6 +62882,12 @@ fn runtime_parity_verdict_fails_each_kind_of_row() {
 /// `InterruptCurrentRun`, which has a probe through its public helper. A
 /// cell in `RUNTIME_PARITY_CELL_GAPS` is not probed.
 ///
+/// Its size. The audit runs 178 cells. Four command inputs have no probe of
+/// their own (`RUNTIME_PARITY_PROBE_GAPS`) and two cells are left out
+/// (`RUNTIME_PARITY_CELL_GAPS`). The three numbers are pinned
+/// (`runtime_parity_size_failures`): a list that grows, or a cell that is no
+/// longer run, fails the audit until the pin and this description move.
+///
 /// No row replays the admission of an accepted input. The twelve fields it
 /// writes are named and not compared on the rows of the three admission
 /// commands (`RUNTIME_PARITY_UNCOMPARED_CHANGES`: three entries, thirty-six
@@ -62722,6 +62964,12 @@ async fn runtime_parity_audit_writers_execute_required_probe_inventory() {
     // arm's outcome must be listed; every probed input must show its arm
     // taken somewhere; and no probed input may drop out of the rows.
     failures.extend(runtime_parity_audit_failures(schema, &observations));
+    // The size of the run itself: the cells that ran, and the two gap lists.
+    failures.extend(runtime_parity_size_failures(
+        observations.len(),
+        RUNTIME_PARITY_PROBE_GAPS.len(),
+        RUNTIME_PARITY_CELL_GAPS.len(),
+    ));
     assert!(
         failures.is_empty(),
         "MeerkatMachine kernel parity audit failed:\n{}\n\nkernel rows observed:\n{}\n\nrecorded \

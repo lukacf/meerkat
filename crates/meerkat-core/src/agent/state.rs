@@ -8154,14 +8154,26 @@ where
         resumed: ResumedToolRound,
     ) -> Result<CallingLlmStep, AgentError> {
         let tool_defs = self.apply_calling_llm_tool_scope(ctx).await?;
-        let assistant_msg = resumed.assistant_message.clone();
+        // The staged calls are settled as the calls of a fresh response are:
+        // a call whose arguments are refused where they enter the session
+        // keeps an empty argument object and is answered with a tool error
+        // in place of being dispatched again. A round this build stages
+        // holds no such call, since a round with a refused call takes no
+        // first commit; a round staged any other way meets the same check.
+        let mut assistant_msg = resumed.assistant_message.clone();
+        let mut refused_arguments = BTreeMap::new();
+        super::settle_refused_tool_use_blocks(&mut assistant_msg.blocks, &mut refused_arguments)
+            .map_err(|error| {
+                AgentError::InternalError(format!(
+                    "failed to settle refused tool-call arguments: {error}"
+                ))
+            })?;
         let assistant = CallingLlmAssistantTurn {
             assistant_text: assistant_msg.to_string(),
             stop_reason: assistant_msg.stop_reason.unwrap_or(StopReason::ToolUse),
             // Accounted when the model answered, before the restart.
             usage: None,
-            // A round with a refused call is never staged.
-            refused_arguments: BTreeMap::new(),
+            refused_arguments,
             assistant_msg,
         };
         self.run_calling_llm_tool_phase(ctx, false, &tool_defs, assistant, Some(resumed))

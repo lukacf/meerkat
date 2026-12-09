@@ -764,6 +764,36 @@ impl StickyModelFallbackActivationProof {
     }
 }
 
+/// Settle the tool-use blocks of an assistant message whose arguments are
+/// refused where they enter the session: the blocks of a fresh response, and
+/// the staged blocks of a round its run resumes.
+///
+/// A block whose call is already in `refused`, and every block whose
+/// arguments use a key the JSON layer reserves for itself, keeps its id and
+/// name with an empty argument object, so nothing refused is stored, replayed
+/// or dispatched. A call found here is added to `refused` under its id, and
+/// one warning is logged for it: the fact and the size of its arguments.
+pub(crate) fn settle_refused_tool_use_blocks(
+    blocks: &mut [AssistantBlock],
+    refused: &mut std::collections::BTreeMap<String, crate::ToolArgumentsRefusal>,
+) -> Result<(), serde_json::Error> {
+    for block in blocks {
+        let AssistantBlock::ToolUse { id, args, .. } = block else {
+            continue;
+        };
+        if !refused.contains_key(id.as_str()) {
+            let Some(found) = crate::RefusedToolArguments::of_raw_json(id.as_str(), args) else {
+                continue;
+            };
+            found.log();
+            let (tool_use_id, refusal) = found.into_parts();
+            refused.insert(tool_use_id, refusal);
+        }
+        *args = serde_json::value::RawValue::from_string("{}".to_string())?;
+    }
+    Ok(())
+}
+
 /// Result of streaming from the LLM
 pub struct LlmStreamResult {
     blocks: Vec<AssistantBlock>,
@@ -827,21 +857,7 @@ impl LlmStreamResult {
             let (tool_use_id, refusal) = reported.into_parts();
             refused.insert(tool_use_id, refusal);
         }
-        for block in &mut self.blocks {
-            let AssistantBlock::ToolUse { id, args, .. } = block else {
-                continue;
-            };
-            if !refused.contains_key(id.as_str()) {
-                let Some(found) = crate::RefusedToolArguments::of_raw_json(id.as_str(), args)
-                else {
-                    continue;
-                };
-                found.log();
-                let (tool_use_id, refusal) = found.into_parts();
-                refused.insert(tool_use_id, refusal);
-            }
-            *args = serde_json::value::RawValue::from_string("{}".to_string())?;
-        }
+        settle_refused_tool_use_blocks(&mut self.blocks, &mut refused)?;
         Ok(refused)
     }
 

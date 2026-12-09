@@ -172,8 +172,11 @@ them.
   host dispatches outside a round, which is how the tool calls of a live
   session arrive, is answered the same way, and a call an application makes
   through the tool application door is refused with that error before any
-  hook is handed it. A round with such a call takes only its second round
-  commit, so a crash during its tools asks the model again for that round
+  hook is handed it. A run resumed at a round's first commit checks the
+  round's staged calls the same way: a staged call with such a key is
+  answered with the tool error and is not dispatched again. A round with
+  such a call takes only its second round commit, so a crash during its
+  tools asks the model again for that round
   (`docs/guides/durable-runs.mdx`, What A Round Commits). Arguments in which
   the first key of an object is the layer's own key for raw values,
   `$serde_json::private::RawValue`, are not carried at all: the provider

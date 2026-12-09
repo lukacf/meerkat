@@ -776,15 +776,85 @@ async fn a_start_whose_members_previous_session_actor_never_ends_leaves_the_memb
         built_before,
         "the restore that ended at its bound built nothing"
     );
-
+    // The row ends with the start. This fixture's agents have no comms
+    // runtime, so a member that a start planned owes its endpoint, and no
+    // wake of it can close Live here; the member's wake after such a start is
+    // the next row's, on a service whose members have endpoints.
     hold.release();
-    tokio::time::timeout(STEP, resumed.ensure_member_live(&member))
-        .await
-        .expect("the member's next wake answers")
-        .expect("the member's next wake materializes it once the actor has ended");
+    let _ = tokio::time::timeout(STEP, resumed.shutdown()).await;
+}
+
+/// A member that a start left Dormant at the restore's bound is made ready
+/// by its next wake. The service is the mock whose members have endpoints,
+/// with the join of the member's removed session actor held: the start
+/// answers after at least the restore's bound with the member Dormant and no
+/// restore failure, and once the join is let go the member's next wake
+/// builds it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_a_start_left_dormant_at_the_restores_bound_is_woken_by_its_next_wake() {
+    let (service, storage, member, session) =
+        seat_member_with_provider_params_then_crash(false).await;
+    service.hold_removed_actor_exit(&session);
+    let creates_before = service.recorded_create_requests().await.len();
+
+    let started = std::time::Instant::now();
+    let resumed = tokio::time::timeout(
+        AT_THE_RESTORE_BOUND,
+        Box::pin(
+            MobBuilder::for_resume(storage)
+                .with_session_service(service.clone())
+                .with_member_restore_policy(MemberRestorePolicy::Eager)
+                .resume(),
+        ),
+    )
+    .await
+    .expect("the start answers at the restore's bound on its wait")
+    .expect("the start succeeds: the member is its own outcome");
+    let waited = started.elapsed();
+    assert_eq!(
+        resumed.status().await.expect("the started mob answers"),
+        MobState::Running
+    );
+    assert_not_broken(
+        &resumed,
+        &member,
+        "a start's restore that ended at its bound",
+    )
+    .await;
+    assert!(
+        waited >= MEMBER_RETIRE_TOTAL_TIMEOUT,
+        "the start's restore waited for the previous session actor up to its bound: {waited:?}"
+    );
+    assert_eq!(
+        service.recorded_create_requests().await.len(),
+        creates_before,
+        "the restore that ended at its bound built nothing"
+    );
+
+    // A retry the started mob owes the member may be waiting behind the held
+    // join by now; the wake asked here joins it or starts its own.
+    service.release_removed_actor_exit(&session);
+    tokio::time::timeout(LATER_WAKE, async {
+        loop {
+            match resumed.ensure_member_live(&member).await {
+                Ok(()) => break,
+                Err(MobError::MemberWakeRefused { refusal, .. }) if refusal.is_retryable() => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("the member's next wake makes it ready: {error:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the member's next wake makes it ready once the join is let go");
     assert_eq!(
         resumed.member_materialization_for_test(&member),
         Some(dsl::MemberMaterializationPhase::Live)
+    );
+    assert_eq!(
+        service.recorded_create_requests().await.len(),
+        creates_before + 1,
+        "the member's session is built once"
     );
     assert_not_broken(&resumed, &member, "a member woken after the start").await;
     let _ = tokio::time::timeout(STEP, resumed.shutdown()).await;

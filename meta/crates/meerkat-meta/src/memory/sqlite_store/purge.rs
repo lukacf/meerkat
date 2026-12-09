@@ -222,11 +222,7 @@ impl SqliteAgentMemoryStore {
             let mut stmt = conn
                 .prepare(&format!("SELECT * FROM \"{table}\""))
                 .map_err(sql_err)?;
-            let columns: Vec<String> = stmt
-                .column_names()
-                .into_iter()
-                .map(str::to_string)
-                .collect();
+            let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
             let mut rows = stmt.query([]).map_err(sql_err)?;
             while let Some(row) = rows.next().map_err(sql_err)? {
                 for (index, column) in columns.iter().enumerate() {

@@ -1054,6 +1054,16 @@ impl ToolCallBuffer {
     /// `Err(LlmError::StreamParseError)` only when non-empty accumulated args
     /// fail to parse as JSON — a malformed/truncated tool call must surface as a
     /// typed fault rather than silently vanishing.
+    ///
+    /// The value goes to the stream adapter, which refuses arguments in
+    /// which an object uses a key the JSON layer reserves for itself
+    /// (`meerkat_core::ToolArgumentsRefusal`): such a key stays a key of the
+    /// value. The layer's own token as the first key of an object never
+    /// reaches the value: read as a value, the layer would put the JSON
+    /// that key's string holds in the object's place, so the text is also
+    /// read as text to carry, which the layer refuses for such an object,
+    /// and those arguments are a `StreamParseError` like any that are not
+    /// JSON.
     pub fn try_complete(&self) -> Result<Option<meerkat_core::ToolCall>, LlmError> {
         let Some(name) = self.name.as_ref() else {
             return Ok(None);
@@ -1064,9 +1074,13 @@ impl ToolCallBuffer {
         let args: Value = if self.args_json.is_empty() {
             serde_json::json!({})
         } else {
-            serde_json::from_str(&self.args_json).map_err(|error| LlmError::StreamParseError {
+            let invalid = |error: serde_json::Error| LlmError::StreamParseError {
                 message: format!("invalid tool call arguments JSON for {}: {error}", self.id),
-            })?
+            };
+            let args = serde_json::from_str(&self.args_json).map_err(invalid)?;
+            serde_json::from_str::<&serde_json::value::RawValue>(&self.args_json)
+                .map_err(invalid)?;
+            args
         };
 
         Ok(Some(meerkat_core::ToolCall::new(
@@ -1282,6 +1296,36 @@ mod tests {
             buffer.try_complete(),
             Err(LlmError::StreamParseError { .. })
         ));
+    }
+
+    /// Where a buffered call's arguments go: the value this buffer reads of
+    /// them keeps a key the JSON layer reserves for itself, and the stream
+    /// adapter's check refuses that value. Arguments in which the layer's
+    /// own token is the first key of an object never reach the value: they
+    /// are a parse fault, like any that are not JSON.
+    #[test]
+    fn a_completed_buffer_hands_a_reserved_key_on_to_the_adapters_check()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut buffer = ToolCallBuffer::new("tc_1".to_string());
+        buffer.name = Some("probe".to_string());
+        buffer.args_json =
+            r#"{"path":"notes.txt","$serde_json::private::RawValue":"{}"}"#.to_string();
+        let completed = buffer.try_complete()?.ok_or("incomplete")?;
+        assert_eq!(
+            meerkat_core::ToolArgumentsRefusal::of_value(&completed.args),
+            Some(meerkat_core::ToolArgumentsRefusal::ReservedKey)
+        );
+
+        let mut buffer = ToolCallBuffer::new("tc_2".to_string());
+        buffer.name = Some("probe".to_string());
+        buffer.args_json =
+            r#"{"$serde_json::private::RawValue":"{\"path\":\"notes.txt\"}"}"#.to_string();
+        assert!(matches!(
+            buffer.try_complete(),
+            Err(LlmError::StreamParseError { message })
+                if message.contains("invalid tool call arguments JSON for tc_2")
+        ));
+        Ok(())
     }
 
     #[test]

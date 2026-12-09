@@ -2395,11 +2395,18 @@ impl GeminiClient {
                                                     })),
                                                     None => meta,
                                                 };
+                                                let args = match fc.args {
+                                                    Some(arguments) => serde_json::from_str::<Value>(arguments.get())
+                                                        .map_err(|error| LlmError::StreamParseError {
+                                                            message: format!("invalid Gemini function call arguments JSON: {error}"),
+                                                        })?,
+                                                    None => json!({}),
+                                                };
                                                 chunk_yielded.set(true);
                                                 yield LlmEvent::ToolCallComplete {
                                                     id,
                                                     name: fc.name,
-                                                    args: fc.args.unwrap_or(json!({})),
+                                                    args,
                                                     meta,
                                                 };
                                             }
@@ -2742,7 +2749,18 @@ struct GeminiFileResource {
 struct FunctionCall {
     id: Option<String>,
     name: String,
-    args: Option<Value>,
+    /// The call's arguments, kept as the JSON text the response holds.
+    ///
+    /// The text is read as a value where the call is handed on, and that
+    /// value goes to the stream adapter, which refuses arguments in which an
+    /// object uses a key the JSON layer reserves for itself
+    /// (`meerkat_core::ToolArgumentsRefusal`): such a key stays a key of the
+    /// value. The layer's own token as the first key of an object never
+    /// reaches the value: read as a value with the response, the layer
+    /// would put the JSON that key's string holds in the object's place;
+    /// kept as text, the layer refuses such an object, and the response
+    /// fails as one that is not JSON.
+    args: Option<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5358,7 +5376,10 @@ mod tests {
             .ok_or("missing parts")?;
         let fc = parts[0].function_call.as_ref().ok_or("missing fc")?;
         assert_eq!(fc.name, "get_weather");
-        assert_eq!(fc.args.as_ref().ok_or("missing args")?["city"], "Tokyo");
+        assert_eq!(
+            fc.args.as_ref().ok_or("missing args")?.get(),
+            r#"{"city":"Tokyo"}"#
+        );
         Ok(())
     }
 
@@ -5744,6 +5765,83 @@ mod tests {
             done_success(&events),
             Some((StopReason::EndTurn, None)),
             "a STOP with no function call stays an end of turn: {:?}",
+            events.last()
+        );
+    }
+
+    /// Where a function call's arguments go: the value read of them is
+    /// handed to the stream adapter, which refuses arguments that use a key
+    /// the JSON layer reserves for itself. The call is reported as refused,
+    /// with the size of its arguments, and its block holds neither the
+    /// arguments nor an empty object.
+    ///
+    /// Arguments in which the layer's own token is the first key of an
+    /// object never reach that value: the response fails as one that is
+    /// not JSON.
+    #[tokio::test]
+    async fn a_function_call_with_a_reserved_key_in_its_arguments_is_reported_refused() {
+        use meerkat_core::AgentLlmClient as _;
+
+        fn payload(arguments: &str) -> String {
+            format!(
+                "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"weather\",\"args\":{arguments}}}}}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":3,\"candidatesTokenCount\":4}}}}\n"
+            )
+        }
+
+        let refused = r#"{"city":"Oslo","$serde_json::private::RawValue":"{}"}"#;
+        let (base_url, handle) = spawn_gemini_stream_stub(
+            "gemini-3.5-flash",
+            payload(refused),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+        .await;
+        let client = GeminiClient::new_with_base_url("test-key".to_string(), base_url);
+        let result = meerkat_llm_core::LlmClientAdapter::new(
+            Arc::new(client),
+            "gemini-3.5-flash".to_string(),
+        )
+        .stream_response(
+            &[Message::User(UserMessage::text("hello".to_string()))],
+            &[],
+            1024,
+            None,
+            None,
+        )
+        .await
+        .expect("the response is assembled");
+        handle.abort();
+        let [reported] = result.refused_tool_arguments() else {
+            panic!("one refused call: {:?}", result.refused_tool_arguments());
+        };
+        assert_eq!(
+            reported.refusal(),
+            &meerkat_core::ToolArgumentsRefusal::ReservedKey
+        );
+        assert_eq!(reported.arguments_bytes(), refused.len());
+        let [AssistantBlock::ToolUse { id, args, .. }] = result.blocks() else {
+            panic!("one tool-use block: {:?}", result.blocks());
+        };
+        assert_eq!(reported.tool_use_id(), id.as_str());
+        assert_eq!(args.get(), "null");
+
+        let own_token = r#"{"$serde_json::private::RawValue":"{\"city\":\"Oslo\"}"}"#;
+        let events = gemini_stream_events(payload(own_token)).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, LlmEvent::ToolCallComplete { .. })),
+            "no call is handed on: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::Error {
+                        error: LlmError::StreamParseError { message },
+                    },
+                }) if message.contains("invalid Gemini SSE data event JSON")
+            ),
+            "the response fails as one that is not JSON: {:?}",
             events.last()
         );
     }

@@ -648,6 +648,16 @@ them.
   and serialized set/map entry order for oracle values containing options;
   the value encoding is unchanged. The feature remains off by default.
 
+- The `Meta row memory` warning of the CI rows that build `meerkat-meta` no
+  longer fires on a runner with 48 GiB of memory or more. The step after
+  such a row's tests or lint warns when more than 14 GiB were in use, a
+  figure for a hosted runner's 15 GiB, and advises adding a unit part. On a
+  larger runner the row builds with eight jobs and holds more by design
+  (19.51 GiB when the build of a part 1 unit row was measured), and it had
+  already fired there with one job, at 15.72 GiB of 125.78. The line "Most
+  memory in use" is printed on every runner as before, and on a runner with
+  less than 48 GiB the warning is unchanged. CI only.
+
 - A mob no longer asks a sleeping member's session on a timer for an
   operator instruction record that session cannot take before the member
   wakes. A member seated on a conversation that stays archived until its

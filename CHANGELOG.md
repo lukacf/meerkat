@@ -928,6 +928,24 @@ them.
   when that end is delivered or when its own wait ends, where before it gave
   up on that end a quarter of a second after the helper was gone.
 
+- A `delegate` that returns its helper's result with the helper's end still
+  under way (`helper: "end_pending"`) no longer waits for the record of the
+  call. That record is appended to the mob's log through the mob's own
+  queue, and a mob that is slow to retire a helper can be slow to take it:
+  the call waited for it after its own wait had ended, so a record that took
+  longer than the call's bound turned the finished result into a timeout of
+  the call. The result is now returned first and the record is written after
+  it; a record that cannot be written is one warning that names the helper
+  and the operation. The same result says whether the caller can reach the
+  helper with the member tools from what the host's member tool audience
+  said when the helper was seated, where it asked again about a helper that
+  could have left its roster. A deployment that configures nothing sees a
+  pending result sooner when its mob is slow, and nothing else. For Rust
+  callers, `DelegationExecutionOutcome::helper_hidden_from_caller()` carries
+  the audience's answer, and a retirement that returns in the instant the
+  caller's wait ends is part of the outcome (`helper_retirement()` answers
+  `Retired` or `Failed`) where it was neither in the outcome nor in the log.
+
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
   complete member state and topology epoch unchanged. The first recovery
   still marks the member retiring and advances the epoch once. This corrects

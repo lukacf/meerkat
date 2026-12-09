@@ -8914,8 +8914,12 @@ where
         result.tool_use_id.clone_from(&tool_use_id);
         // A result whose structured data the session cannot keep is not
         // kept, as in a round: the attempt has run, and its feedback is the
-        // tool error that says so.
-        if let Some(unkept) = crate::reserved_json_key::UnkeptToolResult::of(&result) {
+        // tool error that says so. The assistant blocks the attempt appends
+        // are held to the same check, and with a fault in one they are
+        // dropped.
+        if let Some(unkept) =
+            crate::reserved_json_key::UnkeptToolResult::of_outcome(&result, &mut effects)
+        {
             let settlement_failures = std::mem::take(&mut result.settlement_failures);
             result = crate::ops::terminal_tool_outcome_for_error(
                 tool_use_id.clone(),
@@ -11776,9 +11780,16 @@ where
             // written in the canonical form) is not kept: the tool has run,
             // so its call is answered with a tool error that says so. This
             // stands in front of the post-tool hooks and of every event, so
-            // none of them is handed the data. What the tool did, the work
-            // it started and its session effects stand.
-            if let Some(unkept) = crate::reserved_json_key::UnkeptToolResult::of(&tool_result) {
+            // none of them is handed the data. The assistant blocks the
+            // tool appends are held to the same check here, whatever its
+            // result holds, in front of the staging of a suspended turn:
+            // with a fault in one, the blocks this call appends are
+            // dropped. What the tool did, the work it started and its
+            // other session effects stand.
+            if let Some(unkept) = crate::reserved_json_key::UnkeptToolResult::of_outcome(
+                &tool_result,
+                &mut tool_session_effects,
+            ) {
                 let settlement_failures = std::mem::take(&mut tool_result.settlement_failures);
                 tool_result = crate::ops::terminal_tool_outcome_for_error(
                     tc.id.clone(),

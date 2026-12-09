@@ -133,6 +133,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   session listing, delivery authority listing and controller custody until
   it restarts. The steps are in "Going Back To A Release Without Segments"
   of Core's host store reference (`docs/reference/host-store-spi.mdx`).
+
+- A host callback tool can wait behind a member's deferred tool catalog.
+  `register_tool(..., discovery="deferred")` in Python and
+  `registerTool(..., { discovery: "deferred" })` in TypeScript mark one
+  tool, on a session builder's options and on an identity customizer's
+  draft alike. The gateway then leaves that tool's definition out of the
+  model's requests until the model has found it with `tool_catalog_search`
+  and loaded it with `tool_catalog_load`. Inline stays the default: a host
+  that sets nothing sends what it sent and its members get the requests
+  they got.
+  - Discovery grants no access. A tool the member's tool policy denies is
+    not found by a search, not loaded, not sent and not callable, opted in
+    or not.
+  - What it does not do. A member whose profile mounts the mob tools
+    (`mob = true`) has no deferred catalog and is sent every tool with
+    every request. A session defers only once its tools that may wait are
+    two or more, or hold 160 bytes of name, description and schema
+    together. A live member that was built while none of its tools could
+    wait is sent a tool that opts in later with every request, until its
+    next build. Realtime sessions are not covered: a realtime session is
+    offered the tools the member's text turns have made visible, a tool
+    that waits is not among them, and asking for it from the realtime
+    session does not make it callable there: the load waits for the
+    member's next text turn, and the realtime session is offered the tool
+    when its channel is refreshed or opened again. Keep a tool inline if a
+    realtime session must call it.
+  - On the wire the choice is the tool object's optional `discovery` key,
+    `"inline"` or `"deferred"`, in the answer to `callback/build_agent` and
+    in the `external_tools` of a `customize_build` draft. Any other value
+    refuses the build. An earlier gateway ignores the key and sends the
+    tool with every request. In Python `discovery` is the last field of
+    `ExternalToolDef`, with a default, so positional construction keeps its
+    meaning; the Rust `ExternalToolDef` is unchanged, and a Rust host's own
+    dispatcher declares its catalog entries itself, as before. See
+    [Callback tools behind discovery](docs/sdks/python.mdx#callback-tools-behind-discovery).
+
 - Python and TypeScript SDKs: token usage is typed on the two completion
   events. `usage` on `run_completed` is the session's total to date, not
   this run's share, and `usage` on `turn_completed` is one model call's

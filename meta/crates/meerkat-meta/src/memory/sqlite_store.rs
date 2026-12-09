@@ -1950,6 +1950,10 @@ impl SqliteAgentMemoryStore {
         self.owned_before(false)?;
         meerkat_sqlite::apply_domain_migrations(&mut conn, &META_MEMORY_DOMAIN)
             .map_err(sqlite_store_err)?;
+        // What every open of a realm file says once: a storage of review-by
+        // times of a later version than this build knows. One read of the
+        // ledger, and nothing written.
+        review_by::warn_of_a_later_storage(&conn, realm);
         let staged_past_their_day: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM stage WHERE created_at_ms < ?1 AND token NOT IN \

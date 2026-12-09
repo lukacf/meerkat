@@ -315,6 +315,158 @@ async fn a_store_told_that_it_serves_a_candidate_launch_changes_nothing_either()
     Ok(())
 }
 
+/// Review-by times under the store of a candidate launch. The times are a
+/// side table in the realm file, made by the first write of a time. A
+/// candidate's store reads them as every store does, so a record past its
+/// time comes last in its recall too. It sets, moves and clears none: each
+/// is a write, and is refused as every write through it is. And its open of
+/// a realm file whose side storage is of a later version than this build
+/// knows says so once in the log, as every open does.
+#[tokio::test]
+async fn a_candidate_launchs_store_reads_review_by_times_and_writes_none()
+-> Result<(), Box<dyn Error>> {
+    use crate::identity_first::agent_memory::{RecordReviewBy, ReviewByOutcome};
+
+    /// A time that has passed, and one that has not.
+    const PAST: u64 = 1_000;
+    const FUTURE: u64 = 4_102_444_800_000;
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let id = identity()?;
+    let scope = identity_scope("team")?;
+    let realm_file = root.join("team.sqlite3");
+    let ids = |records: Vec<AgentMemoryRecord>| -> Vec<MemoryId> {
+        records.into_iter().map(|record| record.memory_id).collect()
+    };
+
+    // The launch that speaks leaves two records, the newer one past its
+    // time: its own recall answers that one last.
+    let (older, newer) = {
+        let speaking = SqliteAgentMemoryStore::open(root)?;
+        let older = speaking
+            .remember(
+                "team",
+                &id,
+                new_memory("Desk hours", "The desk answers until six."),
+            )
+            .await?
+            .memory_id;
+        let newer = speaking
+            .remember(
+                "team",
+                &id,
+                new_memory("Desk phone", "The desk answers on 4411."),
+            )
+            .await?
+            .memory_id;
+        // The order of the two never rests on the clock.
+        speaking.with_realm_conn("team", |conn| {
+            for (at_ms, memory_id) in [(1_000_i64, &older), (2_000, &newer)] {
+                conn.execute(
+                    "UPDATE records SET created_at_ms = ?1, updated_at_ms = ?1 \
+                     WHERE memory_id = ?2",
+                    params![at_ms, memory_id],
+                )
+                .map_err(sql_err)?;
+            }
+            Ok(())
+        })?;
+        let set = speaking
+            .set_review_by(&scope, &newer, Some(PAST), MemoryAuthor::Application)
+            .await?;
+        assert!(matches!(set, ReviewByOutcome::Set { .. }), "{set:?}");
+        assert_eq!(
+            ids(speaking.recall(recall_all(id.clone(), "team")).await?),
+            [older.clone(), newer.clone()],
+            "for the launch that speaks, the record past its time comes last"
+        );
+        (older, newer)
+    };
+    let tables_before = crate::test_store_dump::every_table_of(&realm_file)?;
+    let files_before = files_under(root);
+
+    let candidate = SqliteAgentMemoryStore::open_for_candidate_launch(root)?;
+    assert_eq!(
+        ids(candidate.recall(recall_all(id.clone(), "team")).await?),
+        [older.clone(), newer.clone()],
+        "a candidate's recall reads the times: the same order"
+    );
+    assert_eq!(
+        candidate
+            .review_by_of(&scope)
+            .await?
+            .iter()
+            .map(|time| (time.record_id.as_str(), time.review_by_ms))
+            .collect::<Vec<_>>(),
+        [(newer.as_str(), PAST)],
+        "and its read of the times answers the one that is set"
+    );
+    for (memory_id, time, what) in [
+        (&older, Some(FUTURE), "a set"),
+        (&newer, Some(FUTURE), "a move"),
+        (&newer, None, "a clear"),
+    ] {
+        let written = candidate
+            .set_review_by(&scope, memory_id, time, MemoryAuthor::Application)
+            .await;
+        assert!(
+            written.is_err(),
+            "{what} of a time through the store of a candidate launch is refused: {written:?}"
+        );
+    }
+    drop(candidate);
+    assert_eq!(
+        tables_before,
+        crate::test_store_dump::every_table_of(&realm_file)?,
+        "every row of every table of the realm is as it was"
+    );
+    assert!(
+        files_before == files_under(root),
+        "and no file was made or changed: {:?}",
+        names_under(root)
+    );
+
+    // A later release's step on the side storage: a column this build does
+    // not know, and the ledger row at that release's version.
+    {
+        let speaking = SqliteAgentMemoryStore::open(root)?;
+        speaking.with_realm_conn("team", |conn| {
+            conn.execute_batch(
+                "ALTER TABLE memory_review_by ADD COLUMN reviewed_by TEXT; \
+                 UPDATE meerkat_schema SET version = 2 WHERE domain = 'meta-memory-review-by';",
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        })?;
+    }
+    // A candidate's store opens the realm file, and a second operation of
+    // the same store opens nothing.
+    let (opened, log) = crate::test_diagnostics::capture_warnings(async {
+        let candidate = SqliteAgentMemoryStore::open_for_candidate_launch(root)?;
+        candidate.with_realm_conn("team", |_| Ok(()))?;
+        candidate.with_realm_conn("team", |_| Ok(()))?;
+        Ok::<_, AgentMemoryError>(candidate)
+    })
+    .await;
+    let candidate = opened?;
+    assert_eq!(
+        candidate.review_by_of(&scope).await?,
+        Vec::<RecordReviewBy>::new(),
+        "no time is read from a storage of a later version"
+    );
+    let said: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("review-by"))
+        .collect();
+    assert_eq!(said.len(), 1, "one line for the open: {log}");
+    assert!(
+        said[0].contains("stored_version=2") && said[0].contains("known_version=1"),
+        "the line names both versions: {log}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_candidate_launchs_store_finishes_no_release_an_earlier_start_left()
 -> Result<(), Box<dyn Error>> {

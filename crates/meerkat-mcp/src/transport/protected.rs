@@ -144,16 +144,39 @@ impl ProtectedMetadataState {
         Ok(message)
     }
 
-    /// [`Self::parse`] for an answer. One this host does not decode, whose
-    /// request it can tell, is the fixed error for that request in the
-    /// answer's place; any other is refused as [`Self::parse`] refuses it.
+    /// [`Self::parse`] for an answer in an event. One this host does not
+    /// decode, whose request it can tell, is the fixed error for that request
+    /// in the answer's place; any other is refused as [`Self::parse`]
+    /// refuses it. Over an event stream the id an answer names is all that
+    /// says which request it answers.
     pub(crate) fn parse_answer(&self, bytes: &[u8]) -> io::Result<ServerJsonRpcMessage> {
         self.parse(bytes).or_else(|refused| {
             if bytes.len() > MAX_FRAME_BYTES {
                 return Err(refused);
             }
-            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
             answer_for_undecoded(bytes).ok_or(refused)
+        })
+    }
+
+    /// [`Self::parse`] for the JSON body that answers the posted request
+    /// `posted`. A body is the answer to the request that was posted: one
+    /// this host does not decode is the fixed error for that request when it
+    /// names it, and is refused as [`Self::parse`] refuses it when it names
+    /// another request or none. Such a body ends no other request, and the
+    /// posted one fails with the transport's own error.
+    pub(crate) fn parse_body(
+        &self,
+        bytes: &[u8],
+        posted: Option<&RequestId>,
+    ) -> io::Result<ServerJsonRpcMessage> {
+        self.parse(bytes).or_else(|refused| {
+            if bytes.len() > MAX_FRAME_BYTES {
+                return Err(refused);
+            }
+            match answered_request(bytes) {
+                Some(named) if Some(&named) == posted => Ok(undecoded_answer(named)),
+                _ => Err(refused),
+            }
         })
     }
 
@@ -462,8 +485,12 @@ pub(crate) fn answer_for_undecoded(message: &[u8]) -> Option<ServerJsonRpcMessag
 /// that is no JSON object, and an id that is anything else, name no
 /// request. No JSON value is built of any member: every member but the id
 /// is skipped unread, and the id is taken by a visitor of its own, because
-/// the protocol library's id type reads its id through a JSON value.
+/// the protocol library's id type reads its id through a JSON value. A byte
+/// order mark in front of the line is no part of it: this host strips one
+/// before it decodes a line or a body, so the id is read behind one on
+/// every road.
 fn answered_request(line: &[u8]) -> Option<RequestId> {
+    let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
     let head: AnswerHead = serde_json::from_slice(line).ok()?;
     if head.method {
         return None;

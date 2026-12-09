@@ -1915,15 +1915,20 @@ async fn an_answer_as_an_array_is_decoded_as_the_answer_it_holds_on_every_road()
 
 /// The decoder that a JSON body and a sanitized event go through. A message
 /// that uses a reserved key is refused undecoded, as is one that cannot be
-/// decoded for another reason. Read as an answer, such a message is the
-/// fixed error for its request when it names one, and is refused when it
-/// names none. A message that only mentions the namespace is decoded as it
-/// was written, and an answer written as an array in the protocol's order
-/// is decoded as the answer it holds, as before.
+/// decoded for another reason. Read as an answer in an event, such a message
+/// is the fixed error for the request it names, and is refused when it names
+/// none. Read as the JSON body that answers a posted request, it is the
+/// fixed error only when it names that request, and is refused when it names
+/// another or none, so that it makes no message at all. A message that only
+/// mentions the namespace is decoded as it was written, and an answer
+/// written as an array in the protocol's order is decoded as the answer it
+/// holds, as before.
 #[test]
 fn the_shared_decoder_refuses_what_it_does_not_decode_and_answers_for_an_answer() {
+    use rmcp::model::RequestId;
     let state = ProtectedMetadataState::default();
     let id = json!(7);
+    let (posted, another) = (RequestId::Number(7), RequestId::Number(8));
     let undecoded = Place::ALL
         .into_iter()
         .flat_map(|place| Member::ALL.map(|member| (place.tool(member), place.answer(member, &id))))
@@ -1931,29 +1936,51 @@ fn the_shared_decoder_refuses_what_it_does_not_decode_and_answers_for_an_answer(
             other_undecodable_answers(&id)
                 .into_iter()
                 .map(|(name, line)| (name.to_string(), line)),
-        );
+        )
+        .chain([(
+            RESERVED_KEY_BEHIND_A_MARK.to_string(),
+            answer_with_a_reserved_key_behind_a_mark(&id),
+        )]);
     for (name, line) in undecoded {
         assert!(state.parse(&line).is_err(), "{name}");
-        let in_its_place = state
-            .parse_answer(&line)
-            .unwrap_or_else(|_| panic!("{name}"));
-        let in_its_place = serde_json::to_value(in_its_place).unwrap();
-        assert_eq!(fixed_error(&in_its_place, &id), Ok(()), "{name}");
+        for in_its_place in [
+            state.parse_answer(&line),
+            state.parse_body(&line, Some(&posted)),
+        ] {
+            let in_its_place = in_its_place.unwrap_or_else(|_| panic!("{name}"));
+            let in_its_place = serde_json::to_value(in_its_place).unwrap();
+            assert_eq!(fixed_error(&in_its_place, &id), Ok(()), "{name}");
+        }
+        assert!(state.parse_body(&line, Some(&another)).is_err(), "{name}");
+        assert!(state.parse_body(&line, None).is_err(), "{name}");
     }
     for (name, line) in lines_that_end_no_request(&id) {
         assert!(state.parse(&line).is_err(), "{name}");
         assert!(state.parse_answer(&line).is_err(), "{name}");
+        assert!(state.parse_body(&line, Some(&posted)).is_err(), "{name}");
+    }
+    for (name, line) in undecodable_answers_to_another_request(&id) {
+        assert!(state.parse(&line).is_err(), "{name}");
+        assert!(state.parse_body(&line, Some(&posted)).is_err(), "{name}");
     }
     for (name, line) in answers_that_only_mention_the_namespace(&id) {
         let as_written: Value = serde_json::from_slice(&line).unwrap();
-        for decoded in [state.parse(&line), state.parse_answer(&line)] {
+        for decoded in [
+            state.parse(&line),
+            state.parse_answer(&line),
+            state.parse_body(&line, Some(&posted)),
+        ] {
             let decoded = decoded.unwrap_or_else(|_| panic!("{name}"));
             assert_eq!(serde_json::to_value(decoded).unwrap(), as_written, "{name}");
         }
     }
     let as_an_array = answer_as_an_array(&id);
     let as_an_object: Value = serde_json::from_slice(&plain_answer(&id, "kept")).unwrap();
-    for decoded in [state.parse(&as_an_array), state.parse_answer(&as_an_array)] {
+    for decoded in [
+        state.parse(&as_an_array),
+        state.parse_answer(&as_an_array),
+        state.parse_body(&as_an_array, Some(&posted)),
+    ] {
         let decoded = decoded.expect("an answer as an array is decoded");
         assert_eq!(serde_json::to_value(decoded).unwrap(), as_an_object);
     }

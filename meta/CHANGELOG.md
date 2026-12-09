@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- A member can read and answer the memory steward's usage-audit verdicts on its own records. Where the steward is enabled, the `memory` tool has two more actions: `verdicts` lists, in pages, the member's own records that an open `dead_weight` verdict stands against, each whole with its usage figures, and `keep` with a `reason` settles the open verdicts of one record with that reason and the member's name. Both act on the scope the host bound the tool to, so a member reads and settles nothing of another member, and the steward's own rationale is not shown to it. The usage audit does not judge a kept revision again until the record is rewritten, and a purge blanks the reason of a keep with the record it is about. A keep is the member's own judgment of its record and follows the rule of its memory writes: while they are held for review (its session read untrusted content, or `llm_writes` is `"quarantined"`), the keep is not applied, the member is told so and why, and the verdict stays open on the list a person reads. Where `llm_writes` is `"quarantined"`, that is every member's keep: no member's keep is applied there, and a verdict is answered by the application's keep or by a rewrite or a forget of the record. Without a steward the tool's name, description and input schema are unchanged. See [Usage-audit verdicts](docs/concepts/memory.mdx#usage-audit-verdicts).
+- A member can read and answer the memory steward's usage-audit verdicts on its own records. Where the steward is enabled, the `memory` tool has two more actions: `verdicts` lists, in pages, the member's own records that an open `dead_weight` verdict stands against, each whole with its usage figures, and `keep` with a `reason` settles the open verdicts of one record with that reason and the member's name. Both act on the scope the host bound the tool to, so a member reads and settles nothing of another member, and the steward's own rationale is not shown to it. The usage audit does not judge a kept revision again until the record is rewritten, and a purge blanks the reason of a keep with the record it is about. A keep is the member's own judgment of its record and follows the rule of its memory writes: while they are held for review (its session read untrusted content, or `llm_writes` is `"quarantined"`), the keep is not applied, the member is told so and why, and the verdict stays open on the list a person reads. Where `llm_writes` is `"quarantined"`, that is every member's keep: no member's keep is applied there, and a verdict is answered by the application's keep or by a rewrite or a forget of the record. Without a steward the tool's name, description and input schema are unchanged. Two kinds of member keep the tool without the two actions also where the steward is enabled, a member private to a person and a Console side chat: their verdicts are settled by an update or a forget of the record, like any other. A Rust host that composes `AgentMemoryCustomizer` itself is not offered the two actions either. See [Usage-audit verdicts](docs/concepts/memory.mdx#usage-audit-verdicts).
 - Agent memory: a record can hold a review-by time, the time after which it
   is due for a second look. A record whose time has passed is still stored,
   recalled, injected and listed. It is placed after the records whose time
@@ -254,7 +254,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     session. Take the latest value and never add two. The SDKs do not
     make a run's share for you, because the runtime publishes none: add
     `accounting.presented_tokens` and `output_tokens` over the run's turn
-    events. The SDK pages have a worked example.
+    events; that sum leaves out the model calls that publish no turn event.
+    The SDK pages have a worked example.
   - Missing is not zero. A turn whose provider reported no usage has no
     `usage` (`None` in Python, absent in TypeScript), and an optional
     counter that was not reported stays unreported; a reported `0` stays
@@ -1290,6 +1291,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   could record such an approval (see the next entry). Each promotion is
   settled once. A gateway that could not read its stored gating state
   settles nothing: the gates that state holds may still be alive.
+  A promotion that waits under a pre-epoch sequential pending id
+  (`gate-pending-NNNNNN`) is not settled at a start either: it waits for
+  the store's seven-day expiry.
 - The Rust door of gating decisions (`UnifiedRuntime::decide_gating_action`
   and the runtime handle's `decide_gating_action`) refuses a decision under
   an empty or blank approver id with `GatingDecideError::EmptyPrincipal`.

@@ -38,7 +38,7 @@ them.
 ### Breaking
 
 - **Custom callers of `MobMachineAuthority::recover_from_state` (behavior
-  change, not measured by the gate):** recovery now rejects an in-memory
+  change):** recovery now rejects an in-memory
   `MobMachineState` that marks the same identity as Starting and also Pending
   or Cancelled, with `RecoveredStateInvariantRejected`. Generated debug
   validation checks the same invariant. Such a caller must reconstruct a valid
@@ -46,7 +46,7 @@ them.
   journal events; the generated state has no Serde representation, and no
   durable-store migration is needed for this check.
 
-- **Readers of `tool_catalog_search` results (behavior change, not measured by the gate):** `tool_catalog_search` answers permitted tools only. A tool the session's tool filters do not allow, or that a closed tool grant gate holds back, has no row in a search and is not counted in `total_matches`. Such a tool used to be returned with its name, its description and the status `blocked_by_filter`; that status is no longer produced, and neither the name nor the description of such a tool is in a search result (for a gated tool, the description could be read there before a grant and no longer can). The deferred-catalog notice and its typed delta do not offer a tool the filters do not allow: it is not announced as available, a tool that was never offered is never named, and a tool that was announced, is still deferred and is later disallowed is reported once as no longer available, as a tool its source dropped is. A search whose tool scope cannot be read names no entry: it returns no result and `temporarily_unavailable` as its `empty_result_status`, the same for every query, where it returned one row per deferrable entry. Tool load and call behaviour is unchanged: a load of such a tool is refused (`not_filterable`) and a call of it is refused by the session's tool policy, as before. The filters are the session's standing ones (the tools its model can use, an inherited ceiling, the launch tool policy, a staged filter). A single turn's overlay is not one of them, and neither the search, the notice nor the load consults it: in a turn whose overlay blocks a deferred tool, a search still finds the tool, the notice still offers it and a load made in that turn is accepted, while no request of that turn carries the tool's definition and a call of it in that turn answers `access_denied`. A reader of search results that looked for a `blocked_by_filter` row to learn that a tool is denied finds no row now; read a denial from the host's own tool policy.
+- **Readers of `tool_catalog_search` results (behavior change):** `tool_catalog_search` answers permitted tools only. A tool the session's tool filters do not allow, or that a closed tool grant gate holds back, has no row in a search and is not counted in `total_matches`. Such a tool used to be returned with its name, its description and the status `blocked_by_filter`; that status is no longer produced, and neither the name nor the description of such a tool is in a search result (for a gated tool, the description could be read there before a grant and no longer can). The deferred-catalog notice and its typed delta do not offer a tool the filters do not allow: it is not announced as available, a tool that was never offered is never named, and a tool that was announced, is still deferred and is later disallowed is reported once as no longer available, as a tool its source dropped is. A search whose tool scope cannot be read names no entry: it returns no result and `temporarily_unavailable` as its `empty_result_status`, the same for every query, where it returned one row per deferrable entry. Tool load and call behaviour is unchanged: a load of such a tool is refused (`not_filterable`) and a call of it is refused by the session's tool policy, as before. The filters are the session's standing ones (the tools its model can use, an inherited ceiling, the launch tool policy, a staged filter). A single turn's overlay is not one of them, and neither the search, the notice nor the load consults it: in a turn whose overlay blocks a deferred tool, a search still finds the tool, the notice still offers it and a load made in that turn is accepted, while no request of that turn carries the tool's definition and a call of it in that turn answers `access_denied`. A reader of search results that looked for a `blocked_by_filter` row to learn that a tool is denied finds no row now; read a denial from the host's own tool policy.
 
 - **Rust hosts matching the MeerkatMachine kernel's `TransitionId` exhaustively:** `meerkat_machine_kernels::generated::meerkat::TransitionId` gains `DestroyUnbound`, after the last variant already published, `ResolveLiveContextAppendAmbiguousRevokedRunning`. No published variant moves. Add an arm for it, or a wildcard. It is the transition a destroy takes for a registration that holds no whole runtime binding (see Fixed).
 
@@ -57,7 +57,8 @@ them.
   with no runtime guard or invariant change; premise-removal controls and an
   independent finite oracle guard against assuming an absent option is present.
 - Machine verification exercises 88 placed-kickoff actions, including late
-  host outcomes after cancellation, with seven real TLC control runs. Native
+  host outcomes after cancellation, with seven real TLC runs, one positive
+  and six negative controls. Native
   checks attribute 25 replay pairs to existing custody and retained-binding
   invariants while keeping undeclared phase exclusions explicit as unproven.
 
@@ -91,6 +92,23 @@ them.
   reachable paths; the structural baseline remains 218 pairs. The measured
   Meerkat action-coverage limit tightens from 36 to 27 pairs with neither arm
   executed; the original CI profile's 117 empty-domain pairs stay visible.
+
+- Cargo feature `transition-exclusivity-checks`, off by default, on
+  `meerkat-runtime`, `meerkat-mob`, `meerkat-authorization`,
+  `meerkat-machine-kernels`, `meerkat-machine-schema` and
+  `meerkat-machine-dsl`, which forward it to the generator in
+  `meerkat-machine-dsl-core`. Generated machine dispatch takes the first
+  transition arm whose guard holds, also where several arms accept the same
+  state and input. With the feature on, a build with debug assertions
+  evaluates the guard of every arm of the trigger on the state as it was,
+  and where more than one arm is enabled a debug assertion fails before any
+  arm changes the state, naming the machine, the trigger, the phase and the
+  enabled arms. A build with the feature off, and any build without debug
+  assertions (a release build), dispatches as before. The switch holds for
+  a whole Cargo invocation: where one selected package enables it, every
+  machine the generator expands is checked. It checks the transitions a run
+  takes and says nothing of states and inputs that were not executed.
+
 - `MobHandle::preview_declared_roster(roster)` (`meerkat-mob`) answers what
   `apply_declared_roster` would decide for each identity a roster declares,
   without applying it. Each identity is answered a `DeclaredEntryPreview`:
@@ -268,7 +286,11 @@ them.
   segments, and a load checks every segment against its digest before the
   session is used. Core reads both forms whatever a store declares, an open
   or a read rewrites nothing, and each document takes the declared form at
-  its own next save. The reference host store of `meerkat-store-conformance`
+  its own next save. That first save of a document in the segmented form
+  writes all of it, and so does the save that re-bases the session's scope
+  (for a 16 MiB document, 17 to 19 MB in four batches); the one small batch
+  is what each round between them writes. The reference host store of
+  `meerkat-store-conformance`
   declares a layout with `InMemoryHostStore::with_session_document_layout`.
   **Store compatibility:** a release without this change cannot read a
   session saved in the segmented form. Its open of the realm fails when
@@ -392,6 +414,26 @@ them.
   crate's binaries. From 48 GiB of memory on such a row now runs eight
   build jobs; below, one, as before. The commands are unchanged, and so are
   their targets, features, lints and tests. CI only.
+
+- macOS confinement: a confined command with unrestricted IP access can
+  have a server certificate verified by the system's TLS. Its Seatbelt
+  profile now also permits the lookup of `com.apple.TrustEvaluationAgent`,
+  the service Apple's native certificate verification asks. The system
+  certificate authority files alone do not enable that verification, so a
+  system `curl` with its default verification failed there. The macOS
+  baseline widens by exactly that lookup, and only for unrestricted IP
+  access: denied and host-limited IP access still reach no Mach service,
+  and no other Mach service (`com.apple.SecurityServer` among them), no
+  further keychain path, no writable path and no Unix socket is added. The
+  service is closed source: what was measured is that trusted HTTPS passes
+  and that a certificate of an untrusted local authority is refused, which
+  does not establish every permission that service gives. Nothing changes
+  on Linux. A Node MCP server launched over stdio under required
+  confinement is exercised on macOS as well (initialize, list, call and
+  close, with the files of its grant readable and reads and writes outside
+  it refused); what a confined launch may do is not changed for it. The
+  confinement section of `docs/concepts/configuration.mdx` names the
+  service.
 
 - **The durable runs guide says what a restart repeats.** After a restart
   Meerkat repeats work only under the identity it had before: a tool call
@@ -631,7 +673,10 @@ them.
   has grown since it was first stored, whose rows were each fetched twice,
   and a session whose latest compaction re-based the lineage, where the
   rows that compaction left were fetched twice and the rows added since
-  three times. A session with a compaction made since then gains less: the
+  three times. A compacted session whose rows a store laid out from a whole
+  stored document, or whose lineage a release before 0.8.51 re-based, still
+  fetches the rows added since its latest compaction twice, until its next
+  compaction. A session with a compaction made since then gains less: the
   rows added after its latest compaction are fetched once less often, and
   the rest of its transcript is fetched as often as before. A resume with a
   run in flight checked the session's committed boundary twice and checks
@@ -697,6 +742,29 @@ them.
   sender mismatch. This removes twelve overlapping transition pairs across
   the six phases. `meerkat-machine-kernels` with the opt-in `test-oracle`
   feature refused such a replay as ambiguous and now gives the generated
+  authority's answer.
+
+- More transition arms that decided alike no longer overlap. In MobMachine,
+  the authorization of a member's removal from the mob's event router
+  (`AuthorizeMobEventRouterMemberRemoval`) matched both its `Unbound` arm
+  and its `RuntimeNotLive` arm for an identity that was still mapped and had
+  neither a session binding nor a live runtime; the later arm now requires a
+  session binding, in Running, Stopped, Completed and Destroyed. In
+  MeerkatMachine, a recovered operation record of a background tool
+  capacity slot that had not ended (`ClassifyRecoveredOperationRecord`, in
+  Idle) matched the capacity-slot discard and the general discard, and the
+  cancellation of a live recovery obligation
+  (`CancelLiveRecoveryObligation`) that a context recovery and a
+  delegation-result recovery both named matched the cancellation of each,
+  in Idle, Attached, Running, Retired and Stopped; the later arm of each
+  pair now excludes what the earlier one takes. In every pair both arms
+  decided alike and ordinary dispatch took the earlier one, so the generated
+  authority answers as before. This removes four overlapping transition
+  pairs of MobMachine and six of MeerkatMachine. Three more pairs of
+  MeerkatMachine, the replays of a model routing handoff claim in Idle,
+  Attached and Running, never held together; their guards now say so.
+  `meerkat-machine-kernels` with the opt-in `test-oracle` feature refused
+  the overlapping inputs as ambiguous and now gives the generated
   authority's answer.
 
 - A `delegate` whose helper finished its turn no longer loses the result
@@ -876,7 +944,7 @@ them.
 - `meerkat-mob`, `meerkat-comms`: binding a mob to a member host whose
   address takes no connection no longer stops the mob. When the descriptor
   given to `rkat mob bind-host` (`mob/bind_host`, `MobHandle::bind_host`)
-  named an address at which nothing listened, a host that did not answer, or
+  named an address at which nothing listened, one whose dial got no answer, or
   an address with no port, the mob's actor stopped: the bind answered
   "BindHost outcome ... is uncertain after request send", every later command
   of that mob was refused, and so were its members' sends, retirements and
@@ -1645,7 +1713,7 @@ them.
   `RawValue` is read from JSON text, so JSON that holds such an object
   inside a part read as `RawValue` is refused where 1.0.154 accepted it; in
   this workspace `RawValue` carries the `params` and `result` of JSON-RPC
-  messages and the arguments of tool calls. Two rows of `meerkat-comms` pin
+  messages and the arguments of tool calls. Two tests of `meerkat-comms` pin
   the nested form at the plain line classifier: such a line is text, not a
   structured payload, and it is classified without overflowing the stack at
   the depth the advisory uses.

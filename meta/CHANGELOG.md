@@ -652,10 +652,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`*.pre-<version>-<timestamp>`) or a quarantined file
   (`*.corrupt-<digits>`) now gives the file's size and age, the two numbers
   `meta_gateway storage-prune` prints for it, and names that verb with the
-  state directory to give it. For such a file in the directory of the
-  hosted mobs' stores (`mobs/`), which the verb does not list, the finding
-  says so. The findings' codes (`backup-artifact`, `quarantine-artifact`)
-  and severity are unchanged; only the message text is new.
+  state directory to give it. The findings' codes (`backup-artifact`,
+  `quarantine-artifact`) and severity are unchanged; only the message text
+  is new.
+- `meta_gateway storage-prune` now lists the registered backups and
+  quarantined files that lie beside the stores of the mobs a launch hosts
+  (`mobs/` in the state directory), and with `--apply` removes them by age,
+  as it does those at the state directory's root and in its agent memory
+  directories. Until now the storage doctor reported such a file and no
+  verb removed it. A scheduled `storage-prune --apply` removes them from
+  its next run on. Only files with a registered name directly in that
+  directory are listed: no store, no directory and no file of another name
+  there is touched.
 - A purge of a forgotten memory record (`meta/agent_memory/purge`) now also
   blanks the rationale of the memory steward's usage-audit verdicts on that
   record and on the earlier versions it replaced. The rationale is the

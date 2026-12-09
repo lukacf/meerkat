@@ -2509,9 +2509,10 @@ async fn store_granting_over_its_handles_own_unreturned_grant_passes_the_host_st
 }
 
 // Once the row has dropped an acquire it cannot tell that answer from a
-// grant that carries a lease no grant left, so it takes both: behind these
-// handles the first pass drops its acquire, and the second pass's acquire is
-// granted carrying a lease though no lease is live.
+// grant that carries a lease no grant left, so it takes both as long as the
+// lease carried is no longer than the declared one: behind these handles the
+// first pass drops its acquire, and the second pass's acquire is granted
+// carrying the declared lease though no lease is live.
 #[tokio::test]
 async fn an_early_grant_with_a_lease_is_taken_for_a_void_once_an_acquire_was_dropped() {
     let shape =

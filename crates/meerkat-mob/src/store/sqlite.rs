@@ -18803,6 +18803,133 @@ mod tests {
         assert_eq!(stored.flow_authority_inputs.len(), authority_input_count);
     }
 
+    /// A clean run of `mob_id`, as the store's own writer takes it.
+    fn clean_run_of(mob_id: &MobId) -> MobRun {
+        MobRun::authority_backed_for_steps(
+            RunId::new(),
+            mob_id.clone(),
+            FlowId::from("flow-a"),
+            [crate::ids::StepId::from("step-1")],
+            MobRunStatus::Running,
+            serde_json::json!({"a": 1}),
+        )
+        .expect("authority-backed run")
+    }
+
+    /// Put `document` into the run table under `run_id`, past the store's own
+    /// writer: the way a record this build cannot read gets there.
+    fn plant_run_record(path: &std::path::Path, run_id: &RunId, document: &[u8]) {
+        Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT INTO mob_runs (run_id, run_json) VALUES (?1, ?2)",
+                params![run_id.to_string(), document],
+            )
+            .unwrap();
+    }
+
+    /// The stored form of a run of `mob_id` whose status this build does not
+    /// know. The document is whole and says which mob the run belongs to; the
+    /// record as a whole cannot be read.
+    fn run_record_with_unknown_status(mob_id: &MobId) -> (RunId, Vec<u8>) {
+        let run = clean_run_of(mob_id);
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&encode_json(&run).unwrap()).unwrap();
+        document["status"] = serde_json::json!("a-status-this-build-does-not-know");
+        (run.run_id, serde_json::to_vec(&document).unwrap())
+    }
+
+    /// One run table holds the runs of two mobs, and one record of the first
+    /// mob cannot be read. The second mob's list answers its own run. The
+    /// first mob's list fails, as it did, and names the record.
+    #[tokio::test]
+    async fn a_run_record_that_cannot_be_read_fails_only_its_own_mobs_list() {
+        let (_dir, path) = temp_db_path();
+        let store = SqliteMobStores::open(&path).unwrap().run_store();
+        let orchard = MobId::from("orchard");
+        let harbor = MobId::from("harbor");
+
+        store.create_run(clean_run_of(&orchard)).await.unwrap();
+        let harbor_run = clean_run_of(&harbor);
+        let harbor_run_id = harbor_run.run_id.clone();
+        store.create_run(harbor_run).await.unwrap();
+        let (unreadable, document) = run_record_with_unknown_status(&orchard);
+        plant_run_record(&path, &unreadable, &document);
+
+        for flow in [None, Some(FlowId::from("flow-a"))] {
+            let listed = store
+                .list_runs(&harbor, flow.as_ref())
+                .await
+                .expect("a mob's list reads its own run records and no other mob's");
+            assert_eq!(
+                listed
+                    .iter()
+                    .map(|run| run.run_id.clone())
+                    .collect::<Vec<_>>(),
+                vec![harbor_run_id.clone()],
+                "the other mob's list answers its one run"
+            );
+        }
+
+        // Every list of the mob the record belongs to fails, whichever flow
+        // it asks for: the record may be a run of that flow.
+        for flow in [
+            None,
+            Some(FlowId::from("flow-a")),
+            Some(FlowId::from("flow-b")),
+        ] {
+            let error = store
+                .list_runs(&orchard, flow.as_ref())
+                .await
+                .expect_err("a mob's list fails on a run record of its own that cannot be read");
+            assert!(
+                matches!(error, MobStoreError::Serialization(_)),
+                "{error:?}"
+            );
+            let text = error.to_string();
+            assert!(
+                text.contains(&unreadable.to_string()) && text.contains("orchard"),
+                "the failure names the run record and its mob: {text}"
+            );
+        }
+    }
+
+    /// A run record that does not say which mob it belongs to may be a run of
+    /// the mob that asks, so no list leaves it out: every list fails, as it
+    /// did, and names the record.
+    #[tokio::test]
+    async fn a_run_record_whose_mob_cannot_be_read_fails_every_list_and_is_named() {
+        let orchard = MobId::from("orchard");
+        let harbor = MobId::from("harbor");
+        let whole = encode_json(&clean_run_of(&orchard)).unwrap();
+        let cut_off = whole[..whole.len() / 2].to_vec();
+        let without_a_mob = serde_json::to_vec(&serde_json::json!({"flow_id": "flow-a"})).unwrap();
+
+        for (case, document) in [("cut off", cut_off), ("without a mob", without_a_mob)] {
+            let (_dir, path) = temp_db_path();
+            let store = SqliteMobStores::open(&path).unwrap().run_store();
+            store.create_run(clean_run_of(&orchard)).await.unwrap();
+            store.create_run(clean_run_of(&harbor)).await.unwrap();
+            let unattributed = RunId::new();
+            plant_run_record(&path, &unattributed, &document);
+
+            for mob in [&orchard, &harbor] {
+                let error = store
+                    .list_runs(mob, None)
+                    .await
+                    .expect_err("no list leaves out a run record that names no mob");
+                assert!(
+                    matches!(error, MobStoreError::Serialization(_)),
+                    "{case}: {error:?}"
+                );
+                assert!(
+                    error.to_string().contains(&unattributed.to_string()),
+                    "{case}: the failure names the run record: {error}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_sqlite_terminal_snapshot_and_event_commit_atomically() {
         let (_dir, path) = temp_db_path();

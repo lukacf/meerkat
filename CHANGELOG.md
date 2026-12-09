@@ -737,10 +737,18 @@ them.
   `MobBuilder::with_member_wake_timeout`, ends first), a start goes on and
   answers, a warning names the member and the session, and the member
   stays Dormant with no restore failure recorded: its next wake asks again.
-  A session actor that never ends, or a holder that keeps the identity,
-  therefore shows as a member that stays Dormant, a retryable refusal to
-  every wake and one warning for each, and no longer as a Broken member
-  with a reason. In 0.9.21 and earlier.
+  Where the previous session actor never ends (a session task parks its
+  actor when its shutdown or its teardown authorization is refused), every
+  wake of that member now waits the bound, 30 seconds, and is then refused
+  for a retry (`MemberWakeRefused` with `ResumeGateUnavailable`); where
+  another holder keeps the identity the refusal comes at once. The member
+  reads Dormant with no error where it read Broken with a reason before.
+  Nothing in the member's status says so: the refusal and one warning for
+  each wake are the trace at the member, and the mob's idle observation
+  (`MobHandle::observe_idle`) counts a session actor that is still exiting:
+  its `standing()` does not answer idle while that actor has not exited.
+  That actor ends only with the process, so a restart of the host clears
+  it. In 0.9.21 and earlier.
 
 - A mob created for an owner session is stored with its owner or not at
   all. A create that binds its mob to an owner session (a session's own

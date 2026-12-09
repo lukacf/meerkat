@@ -2517,15 +2517,39 @@ fn parse_output_value(
         return Ok(Value::String(raw.to_string()));
     }
 
-    // Try parsing the raw output as-is first.
+    // The member's text is walked as the text it is. The JSON layer reads an
+    // object whose one key is its own key for raw values as the JSON that
+    // key's string holds, so a walk of the parsed value alone would not find
+    // the key; and a text the layer refuses for that key gets the fault that
+    // names the namespace.
+    let reserved_key_fault = |text: &str| {
+        meerkat_core::ReservedJsonKey::in_json_text(text).map(|found| {
+            StepOutputFault::MalformedJson {
+                step_id: step_id.clone(),
+                target: target.clone(),
+                error: format!("the output uses {found}"),
+                excerpt: output_excerpt(raw),
+            }
+        })
+    };
+
+    // Try parsing the raw output as-is first. Output that is JSON as it
+    // stands is walked as that JSON.
     if let Ok(value) = serde_json::from_str(raw) {
-        return Ok(value);
+        return match reserved_key_fault(raw) {
+            Some(fault) => Err(fault),
+            None => Ok(value),
+        };
     }
 
     // LLMs sometimes wrap JSON in markdown code fences (```json ... ```).
     // Strip them and retry before reporting a parse error. Code-fence stripping
     // is a parse normalization; its failure produces the typed fault below.
+    // What is left is the text the JSON layer reads next: it is walked first.
     let stripped = strip_code_fences(raw);
+    if let Some(fault) = reserved_key_fault(&stripped) {
+        return Err(fault);
+    }
     serde_json::from_str(&stripped).map_err(|error| StepOutputFault::MalformedJson {
         step_id: step_id.clone(),
         target: target.clone(),

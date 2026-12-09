@@ -2968,20 +2968,6 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/{id}/system_context", post(append_system_context))
         .route("/sessions/{id}/system_prompt", post(update_system_prompt))
         .route("/sessions/{id}/messages", post(continue_session))
-        .route(
-            "/sessions/{id}/external-events",
-            post(post_external_event).route_layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                webhook_secret_before_body,
-            )),
-        )
-        .route(
-            "/sessions/{id}/peer-response-terminal",
-            post(post_peer_response_terminal).route_layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                webhook_secret_before_body,
-            )),
-        )
         .route("/sessions/{id}/events", get(session_events))
         .route("/schedule/tools", get(schedule_tools))
         .route("/schedule/call", post(schedule_call))
@@ -3118,11 +3104,40 @@ pub fn router(state: AppState) -> Router {
     // know, pass the caller checks: they are layers over the finished router.
     // Inside them, one layer reads a request's body once and refuses a
     // request that uses a reserved JSON key before any handler parses it.
+    //
+    // The two webhook routes are added behind that layer, which wraps the
+    // routes it finds, and carry the same walk themselves, inside their
+    // secret check: where a secret is configured, a webhook `POST` without
+    // it is answered `401` with its body unread, whatever the body holds.
+    let r = r
+        .layer(axum::middleware::from_fn(
+            reserved_json_keys::refuse_reserved_json_keys,
+        ))
+        .route(
+            "/sessions/{id}/external-events",
+            post(post_external_event)
+                .route_layer(axum::middleware::from_fn(
+                    reserved_json_keys::refuse_reserved_json_keys,
+                ))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    webhook_secret_before_body,
+                )),
+        )
+        .route(
+            "/sessions/{id}/peer-response-terminal",
+            post(post_peer_response_terminal)
+                .route_layer(axum::middleware::from_fn(
+                    reserved_json_keys::refuse_reserved_json_keys,
+                ))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    webhook_secret_before_body,
+                )),
+        );
     let origins = state.rest_allowed_origins.clone();
     let hosts = state.rest_served_hosts.clone();
-    let r = r.with_state(state).layer(axum::middleware::from_fn(
-        reserved_json_keys::refuse_reserved_json_keys,
-    ));
+    let r = r.with_state(state);
     allowed_origins::answering_allowed_origins_only(r, origins).layer(
         axum::middleware::from_fn_with_state(hosts, served_hosts::refuse_host_not_served),
     )
@@ -4885,11 +4900,6 @@ async fn admit_runtime_input_via_webhook(
                 })),
             )
                 .into_response())
-        }
-        // The runtime refused the input before it changed any state: the
-        // caller's request is at fault, not the server.
-        Err(meerkat_runtime::RuntimeDriverError::ValidationFailed { reason }) => {
-            Err(ApiError::BadRequest(reason).into_response())
         }
         Err(err) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,

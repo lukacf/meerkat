@@ -10267,6 +10267,12 @@ where
     // would ask for a pass of this session). With the member not settled it
     // goes on as before, with the status it read.
     //
+    // A commit of the session can land between this pass's read of the
+    // boundary and its read of the status, and leave the member settled
+    // over a boundary this pass did not read. So the boundary is read
+    // again once the status says settled: the pass ends only over the
+    // boundary it began with, and reads the session otherwise.
+    //
     // Never ended here: a pass whose observation was built from the log
     // again (it is verified against nothing), a pass an earlier one left a
     // settled read owed, a pass while a status read that did not answer
@@ -10287,7 +10293,14 @@ where
     {
         let gate = observe_refresh(&entry, &record, &session_id, true).await;
         note_status_read(&inner, &assistant_retry_key, gate);
-        if gate == assistant_history_refresh::AssistantHistoryRefreshGate::Settled {
+        if gate == assistant_history_refresh::AssistantHistoryRefreshGate::Settled
+            && entry
+                .runtime
+                .session_boundary_authority(&session_id)
+                .await
+                .as_ref()
+                == Some(authority)
+        {
             inner
                 .assistant_history_retries
                 .lock()

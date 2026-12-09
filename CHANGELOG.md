@@ -870,6 +870,7 @@ them.
 
 ### Fixed
 
+- Reject lossy phase/data guard lowering and align the admission and archive models with existing Rust behavior.
 - A mob can resume after a host is revoked and bound again, or after any later
   bind attempt for that host. Previously, the next start could refuse recovery
   and quarantine the mob because its durable generation records disagreed.

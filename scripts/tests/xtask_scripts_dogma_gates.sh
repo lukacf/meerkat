@@ -633,9 +633,12 @@ printf '%s\n' \
   '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \
   '  printf "%s\n" "$JAVA_TOOL_OPTIONS" > "$TLC_JAVA_OPTIONS_CAPTURE"' \
   '  printf "%s\n" "$JDK_JAVA_OPTIONS" > "$TLC_JDK_JAVA_OPTIONS_CAPTURE"' \
+  '  case "$cfg" in */*-inputs/audit.cfg) cfg="${cfg%/audit.cfg}"; cfg="${cfg%-inputs}.cfg" ;; esac' \
   '  case "$cfg" in' \
   '    */safety.cfg) echo "Model checking completed. No error has been found."; exit 0 ;;' \
   '    */witness-*.cfg) echo "Error: Invariant NotAuditCoexistence is violated."; exit 12 ;;' \
+  '    */terminal-*.cfg) echo "Error: Action property NotAuditTerminalSettlement is violated."; exit 13 ;;' \
+  '    */mutant-terminal-*.cfg) echo "Error: Action property AuditTerminalContract is violated."; exit 13 ;;' \
   '    */mutant-*.cfg) echo "Error: Invariant finite_pending_switch_excludes_active_turn is violated."; exit 12 ;;' \
   '    *) echo "stand-in tlc: unknown finite admission config $cfg" >&2; exit 2 ;;' \
   '  esac ;;' \

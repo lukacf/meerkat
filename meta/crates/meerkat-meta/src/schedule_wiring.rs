@@ -2754,8 +2754,10 @@ impl EndedHolderFires {
     }
 
     /// Have the record read the journal of the mob `mob_id` up to the
-    /// member its roster holds under `member` now ([`Self::held_now`],
-    /// [`crate::private_owners::PrivateOwners::read_on_up_to`]): whether a
+    /// member the fire is read against (`against`): the member its roster
+    /// holds under `member` now ([`Self::held_now`]), or the member a
+    /// delivery holds in hand
+    /// ([`crate::private_owners::PrivateOwners::read_on_up_to`]). Whether a
     /// fire addressed to the name can be answered from the record then
     /// ([`ReadUpTo`]). The caller bounds the wait for it.
     async fn read_up_to_the_holder(
@@ -2763,36 +2765,72 @@ impl EndedHolderFires {
         owners: &crate::private_owners::PrivateOwners,
         mob_id: &str,
         member: &str,
+        against: &ReadAgainst<'_>,
     ) -> ReadUpTo {
-        // Before the roster is read: a mob created under the id from here
-        // on is not the mob whose member and journal this read holds, and
-        // the record then notes none of its rows.
-        let admitted_before = owners.creates_admitted();
-        match self.held_now(mob_id, member).await {
-            HeldNow::Member(generation, journal) => {
-                match owners
-                    .read_on_up_to(
-                        journal.as_ref(),
-                        mob_id,
-                        member,
-                        generation,
-                        &admitted_before,
-                    )
-                    .await
-                {
-                    Ok(crate::private_owners::ReadOn::Read) => ReadUpTo::Read,
-                    Ok(crate::private_owners::ReadOn::More) => ReadUpTo::More,
-                    Err(error) => {
-                        tracing::debug!(
-                            %error,
-                            "a mob's journal could not be read on for a fire addressed to a name"
-                        );
-                        ReadUpTo::JournalUnread
+        let roster_holds;
+        let (generation, journal, admitted_before) = match against {
+            ReadAgainst::InHand(in_hand) => (
+                in_hand.generation,
+                in_hand.journal,
+                in_hand
+                    .admitted_before
+                    .clone()
+                    .unwrap_or_else(|| owners.creates_admitted()),
+            ),
+            ReadAgainst::TheRoster => {
+                // Before the roster is read: a mob created under the id from
+                // here on is not the mob whose member and journal this read
+                // holds, and the record then notes none of its rows.
+                let admitted_before = owners.creates_admitted();
+                match self.held_now(mob_id, member).await {
+                    HeldNow::Member(generation, journal) => {
+                        roster_holds = journal;
+                        (generation, &*roster_holds, admitted_before)
                     }
+                    HeldNow::Unread => return ReadUpTo::HolderUnread,
+                    HeldNow::NoMember | HeldNow::NoRoster => return ReadUpTo::Read,
                 }
             }
-            HeldNow::Unread => ReadUpTo::HolderUnread,
-            HeldNow::NoMember | HeldNow::NoRoster => ReadUpTo::Read,
+        };
+        match owners
+            .read_on_up_to(journal, mob_id, member, generation, &admitted_before)
+            .await
+        {
+            Ok(crate::private_owners::ReadOn::Read) => ReadUpTo::Read,
+            Ok(crate::private_owners::ReadOn::More) => ReadUpTo::More,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "a mob's journal could not be read on for a fire addressed to a name"
+                );
+                ReadUpTo::JournalUnread
+            }
+        }
+    }
+
+    /// What a delivery takes before it reads the member it will deliver to
+    /// ([`InHand`]): what the record's admission had admitted by then. A
+    /// mob created under the member's mob id after this is not the mob the
+    /// delivery read its member from, and the record then notes none of
+    /// that mob's rows for the fire. `None` where the record is gone with
+    /// its runtime: the fire is then kept by its read.
+    fn before_a_member_is_read(&self) -> Option<crate::private_owners::CreatesAdmitted> {
+        self.owners
+            .upgrade()
+            .map(|owners| owners.creates_admitted())
+    }
+
+    /// Test builds only: a lane read the fire `fire` (the correlation id of
+    /// its delivery) against the member it holds in hand, the read let it
+    /// through, and the lane has not submitted it yet. A row can have one
+    /// such fire stand still here
+    /// ([`crate::private_owners::PrivateOwners::stand_the_next_fire_read_in_hand_still_in_tests`]).
+    #[cfg(test)]
+    async fn read_in_hand_in_tests(&self, fire: &str) {
+        if let Some(owners) = self.owners.upgrade() {
+            owners
+                .a_fire_is_read_in_hand_in_tests(fire.to_string())
+                .await;
         }
     }
 
@@ -2871,8 +2909,62 @@ impl EndedHolderFires {
     /// schedules it is shown for an ended private member
     /// ([`EndedPrivateMemberSchedules`]); a schedule no follower saw stays
     /// stored after this answer, expired, and fires nothing.
+    ///
+    /// The fire is read against the member the roster holds under the name
+    /// now, which this read asks the mob for. A delivery that holds its
+    /// member in hand reads against that member ([`Self::read_in_hand`]).
     async fn read(
         &self,
+        attempt: FireAttempt,
+        schedules: &ScheduleService,
+        schedule_id: &meerkat::ScheduleId,
+        occurrence_id: Option<&meerkat::OccurrenceId>,
+        mob_id: &str,
+        member: &str,
+    ) -> FireRead {
+        self.read_against(
+            &ReadAgainst::TheRoster,
+            attempt,
+            schedules,
+            schedule_id,
+            occurrence_id,
+            mob_id,
+            member,
+        )
+        .await
+    }
+
+    /// [`Self::read`] against the member a delivery holds in hand
+    /// ([`InHand`]): the member the delivery has read from the roster, or
+    /// been told by Core, and will deliver to under that member's own
+    /// runtime id and fence. So the member the fire is read against is the
+    /// member the fire reaches, or the delivery is refused by the member's
+    /// fence and the fire is read again.
+    async fn read_in_hand(
+        &self,
+        in_hand: InHand<'_>,
+        fire: &FireOfALane<'_>,
+        schedules: &ScheduleService,
+        mob_id: &str,
+        member: &str,
+    ) -> FireRead {
+        self.read_against(
+            &ReadAgainst::InHand(in_hand),
+            fire.attempt,
+            schedules,
+            fire.schedule_id,
+            fire.occurrence_id,
+            mob_id,
+            member,
+        )
+        .await
+    }
+
+    /// [`Self::read`], against `against`.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_against(
+        &self,
+        against: &ReadAgainst<'_>,
         attempt: FireAttempt,
         schedules: &ScheduleService,
         schedule_id: &meerkat::ScheduleId,
@@ -2950,7 +3042,7 @@ impl EndedHolderFires {
         // kept too.
         let read_up = tokio::time::timeout(
             self.holder_read_wait,
-            self.read_up_to_the_holder(&owners, mob_id, member),
+            self.read_up_to_the_holder(&owners, mob_id, member, against),
         )
         .await;
         match read_up {
@@ -3170,6 +3262,168 @@ enum HeldNow {
     NoRoster,
     /// The roster could not be read now.
     Unread,
+}
+
+/// The member a fire addressed to a name is read against
+/// ([`EndedHolderFires::read_against`]).
+enum ReadAgainst<'a> {
+    /// The member the mob's roster holds under the name now: the read asks
+    /// the mob for it ([`EndedHolderFires::held_now`]).
+    TheRoster,
+    /// The member a delivery holds in hand.
+    InHand(InHand<'a>),
+}
+
+/// The member a delivery holds in hand when it has a fire read
+/// ([`EndedHolderFires::read_in_hand`]): the member it will deliver to,
+/// under that member's own runtime id and fence.
+struct InHand<'a> {
+    /// The generation the member is seated at.
+    generation: meerkat_mob::Generation,
+    /// The handle of the member's mob, whose journal the record reads on.
+    journal: &'a meerkat_mob::MobHandle,
+    /// What the record's admission had admitted before the delivery read
+    /// the member ([`EndedHolderFires::before_a_member_is_read`]).
+    admitted_before: Option<crate::private_owners::CreatesAdmitted>,
+}
+
+/// The fire a lane's delivery is made for, as the lane has it read
+/// ([`EndedHolderFires::read_in_hand`]).
+struct FireOfALane<'a> {
+    /// The fire of an occurrence, or the wake outside one.
+    attempt: FireAttempt,
+    schedule_id: &'a meerkat::ScheduleId,
+    /// `None` for the wake outside an occurrence.
+    occurrence_id: Option<&'a meerkat::OccurrenceId>,
+}
+
+impl<'a> FireOfALane<'a> {
+    /// The fire of the occurrence `occurrence`.
+    fn of(occurrence: &'a meerkat::Occurrence) -> Self {
+        Self {
+            attempt: FireAttempt::Fire,
+            schedule_id: &occurrence.schedule_id,
+            occurrence_id: Some(&occurrence.occurrence_id),
+        }
+    }
+
+    /// The wake that tells of the expiry of the schedule `schedule_id`.
+    fn expiry_wake(schedule_id: &'a meerkat::ScheduleId) -> Self {
+        Self {
+            attempt: FireAttempt::ExpiryWake,
+            schedule_id,
+            occurrence_id: None,
+        }
+    }
+}
+
+/// What a lane has its fires read by before it delivers them to the member
+/// it holds in hand: the launch's guard of the fires addressed to a name,
+/// and the schedules it reads.
+#[derive(Clone)]
+pub(crate) struct LaneFires {
+    fires: EndedHolderFires,
+    schedules: ScheduleService,
+}
+
+impl LaneFires {
+    pub(crate) fn new(fires: EndedHolderFires, schedules: ScheduleService) -> Self {
+        Self { fires, schedules }
+    }
+}
+
+/// The reader a lane hands the identity runtime with a fire's dispatch
+/// ([`crate::identity_first::runtime::DeliveryReader`]). The dispatch tells
+/// it the member Core holds for the identity, under the identity's
+/// lifecycle lock; it reads the fire against that member and keeps what it
+/// read.
+struct InHandReader {
+    read: LaneFires,
+    attempt: FireAttempt,
+    schedule_id: meerkat::ScheduleId,
+    occurrence_id: Option<meerkat::OccurrenceId>,
+    mob_id: String,
+    member: String,
+    /// The handle of the member's mob, whose journal the record reads on.
+    journal: MobHandle,
+    admitted_before: Option<crate::private_owners::CreatesAdmitted>,
+    /// Test builds only: the correlation id of the fire's delivery, by
+    /// which a row tells the fire.
+    #[cfg(test)]
+    correlation_id: String,
+    /// What the fire was read as, once it was read.
+    read_as: std::sync::Mutex<Option<FireRead>>,
+}
+
+impl InHandReader {
+    /// What the fire was read as, taken; `None` where the reader was not
+    /// asked.
+    fn read_as(&self) -> Option<FireRead> {
+        self.read_as
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+#[async_trait]
+impl crate::identity_first::runtime::DeliveryReader for InHandReader {
+    async fn lets_through(&self, generation: Option<meerkat_mob::Generation>) -> bool {
+        let fire = FireOfALane {
+            attempt: self.attempt,
+            schedule_id: &self.schedule_id,
+            occurrence_id: self.occurrence_id.as_ref(),
+        };
+        let read = match generation {
+            Some(generation) => {
+                self.read
+                    .fires
+                    .read_in_hand(
+                        InHand {
+                            generation,
+                            journal: &self.journal,
+                            admitted_before: self.admitted_before.clone(),
+                        },
+                        &fire,
+                        &self.read.schedules,
+                        &self.mob_id,
+                        &self.member,
+                    )
+                    .await
+            }
+            // Core binds the member to no session scope and tells no
+            // generation: the fire is read against the member the roster
+            // holds under the name.
+            None => {
+                self.read
+                    .fires
+                    .read(
+                        self.attempt,
+                        &self.read.schedules,
+                        &self.schedule_id,
+                        self.occurrence_id.as_ref(),
+                        &self.mob_id,
+                        &self.member,
+                    )
+                    .await
+            }
+        };
+        let through = matches!(read, FireRead::Deliver);
+        #[cfg(test)]
+        {
+            if through {
+                self.read
+                    .fires
+                    .read_in_hand_in_tests(&self.correlation_id)
+                    .await;
+            }
+        }
+        *self
+            .read_as
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(read);
+        through
+    }
 }
 
 /// What becomes of a fire addressed to a member by its name
@@ -4792,6 +5046,10 @@ struct MobInternalLane {
     handle: MobHandle,
     /// The identity runtime attached to this mob, when it has one.
     identity_runtime: Option<Arc<crate::identity_first::IdentityRuntime>>,
+    /// What the lane has a fire read by before it delivers it to the member
+    /// it holds in hand ([`LaneFires`]); `None` on a host composed without
+    /// the guard of the fires addressed to a name, whose lane reads none.
+    fires: Option<LaneFires>,
 }
 
 /// A fire a mob's internal lane delivers itself: words for one member of a
@@ -4993,9 +5251,16 @@ impl InternalDeliveryScheduleMobHost {
         wake: Option<&meerkat::surface::ScheduledWake<'_>>,
     ) -> Option<Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError>> {
         let delivered = self
-            .deliver_on_internal_lane(delivery_identity, mob_id, member_id, content, wake)
+            .deliver_on_internal_lane(
+                &FireOfALane::of(occurrence),
+                delivery_identity,
+                mob_id,
+                member_id,
+                content,
+                wake,
+            )
             .await?;
-        Some(delivered.map(|delivery| delivery.into_dispatch(occurrence, delivery_identity)))
+        Some(delivered.and_then(|delivery| delivery.into_dispatch(occurrence, delivery_identity)))
     }
 
     /// The delivery the internal lane makes for a member of this mob, with
@@ -5005,8 +5270,18 @@ impl InternalDeliveryScheduleMobHost {
     /// ([`SurfaceScheduleMobHost::deliver_identity_wake`]). `None` when the
     /// delivery is not this host's to make here; `Err` only for a retryable
     /// refusal (`DeliveryRepairDeferred`).
+    ///
+    /// Where the lane has its fires read ([`LaneFires`]), `fire` is read
+    /// against the member the delivery is made to, once the lane holds that
+    /// member in hand and before anything is submitted for it
+    /// ([`EndedHolderFires::read_in_hand`]): the roster's entry for a plain
+    /// member, Core's member of the identity for an identity. The delivery
+    /// is then submitted under that member's own runtime id and fence, so a
+    /// member seated under the name since is never reached unread: Core
+    /// refuses the submit, and the fire is deferred and read again.
     async fn deliver_on_internal_lane(
         &self,
+        fire: &FireOfALane<'_>,
         delivery_identity: &meerkat::ScheduleDeliveryIdentity,
         mob_id: &str,
         member_id: &str,
@@ -5014,6 +5289,12 @@ impl InternalDeliveryScheduleMobHost {
         wake: Option<&meerkat::surface::ScheduledWake<'_>>,
     ) -> Option<Result<LaneDelivery, meerkat::ScheduleDomainError>> {
         let lane = self.lane_of(mob_id)?;
+        // Before any member is read for the delivery
+        // ([`EndedHolderFires::before_a_member_is_read`]).
+        let admitted_before = lane
+            .fires
+            .as_ref()
+            .and_then(|read| read.fires.before_a_member_is_read());
         // Binding member ids arrive in ROSTER space (the authoring rewrite
         // stores `entry.agent_identity`, and meerkat's delivery-time identity
         // recovery stamps the same roster id from the session's mob-member
@@ -5124,56 +5405,129 @@ impl InternalDeliveryScheduleMobHost {
                     delivery_identity.idempotency_key.clone(),
                 )),
             };
-            return Some(
-                match identity_runtime
-                    .dispatch_member_alias_with_session_tracked_and_wake(
-                        &identity,
-                        &member_alias,
-                        &input,
-                        wake_context,
-                    )
-                    .await
-                {
-                    Ok(Some(_)) => {
-                        #[cfg(test)]
-                        {
-                            note_a_lane_delivery_in_tests(&delivery_identity.correlation_id);
+            // Where the lane has its fires read, the fire is read against
+            // the member Core holds for the identity once the dispatch knows
+            // it, under the identity's lifecycle lock, and the dispatch is
+            // made to that member ([`InHandReader`]).
+            let reader = lane.fires.as_ref().map(|read| {
+                Arc::new(InHandReader {
+                    read: read.clone(),
+                    attempt: fire.attempt,
+                    schedule_id: fire.schedule_id.clone(),
+                    occurrence_id: fire.occurrence_id.cloned(),
+                    mob_id: mob_id.to_string(),
+                    member: member_id.to_string(),
+                    journal: lane.handle.observer(),
+                    admitted_before: admitted_before.clone(),
+                    #[cfg(test)]
+                    correlation_id: delivery_identity.correlation_id.clone(),
+                    read_as: std::sync::Mutex::new(None),
+                })
+            });
+            let dispatched = match reader.as_ref() {
+                Some(reader) => {
+                    use crate::identity_first::runtime::ReadDelivery;
+                    match identity_runtime
+                        .dispatch_member_alias_read_before_admission(
+                            &identity,
+                            &member_alias,
+                            &input,
+                            wake_context,
+                            Arc::clone(reader)
+                                as Arc<dyn crate::identity_first::runtime::DeliveryReader>,
+                        )
+                        .await
+                    {
+                        Ok(ReadDelivery::Made(session)) => Ok(session),
+                        Ok(ReadDelivery::Stopped) => {
+                            return Some(match reader.read_as() {
+                                Some(FireRead::Kept(detail)) => {
+                                    Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                                        detail,
+                                    })
+                                }
+                                Some(FireRead::Ended(detail)) => Ok(LaneDelivery::Ended { detail }),
+                                Some(FireRead::Refused(detail)) => {
+                                    Ok(LaneDelivery::Refused { detail })
+                                }
+                                // A reader that stopped the delivery keeps
+                                // why; one that does not is read as a fire
+                                // that is kept.
+                                Some(FireRead::Deliver) | None => {
+                                    Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                                        detail: format!(
+                                            "{} (member {member_id}): its read against the \
+                                             member the identity holds did not say why",
+                                            fire.attempt.kept()
+                                        ),
+                                    })
+                                }
+                            });
                         }
-                        Ok(LaneDelivery::delivered(None))
+                        Ok(ReadDelivery::MemberChanged) => {
+                            return Some(Err(
+                                meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                                    detail: format!(
+                                        "{} (member {member_id}): the member the identity \
+                                         holds changed while the fire was read, and it is read \
+                                         again against the member the identity holds then",
+                                        fire.attempt.kept()
+                                    ),
+                                },
+                            ));
+                        }
+                        Err(error) => Err(error),
                     }
-                    Ok(None) => Ok(LaneDelivery::failed(
-                        format!(
-                            "identity schedule delivery has no bound session bridge \
+                }
+                None => {
+                    identity_runtime
+                        .dispatch_member_alias_with_session_tracked_and_wake(
+                            &identity,
+                            &member_alias,
+                            &input,
+                            wake_context,
+                        )
+                        .await
+                }
+            };
+            return Some(match dispatched {
+                Ok(Some(_)) => {
+                    #[cfg(test)]
+                    {
+                        note_a_lane_delivery_in_tests(&delivery_identity.correlation_id);
+                    }
+                    Ok(LaneDelivery::delivered(None))
+                }
+                Ok(None) => Ok(LaneDelivery::failed(
+                    format!(
+                        "identity schedule delivery has no bound session bridge \
                              (member {member_id})"
-                        ),
-                        meerkat::DeliveryFailureReason::RuntimeRejected,
-                    )),
-                    // Refusals are mapped by type: a retryable one leaves the
-                    // occurrence reclaimable, a final one ends it typed.
-                    Err(error) => {
-                        let detail = format!(
-                            "identity schedule delivery refused (member {member_id}): {error}"
-                        );
-                        match classify_identity_fire_refusal(identity_runtime, &identity, &error)
-                            .await
-                        {
-                            IdentityFireRefusal::Retry => {
-                                Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
-                            }
-                            IdentityFireRefusal::Final(reason) => {
-                                Ok(LaneDelivery::failed(detail, reason))
-                            }
-                            IdentityFireRefusal::Rejected => Ok(LaneDelivery::failed(
-                                format!(
-                                    "identity schedule delivery failed (member {member_id}): \
-                                     {error}"
-                                ),
-                                meerkat::DeliveryFailureReason::RuntimeRejected,
-                            )),
+                    ),
+                    meerkat::DeliveryFailureReason::RuntimeRejected,
+                )),
+                // Refusals are mapped by type: a retryable one leaves the
+                // occurrence reclaimable, a final one ends it typed.
+                Err(error) => {
+                    let detail =
+                        format!("identity schedule delivery refused (member {member_id}): {error}");
+                    match classify_identity_fire_refusal(identity_runtime, &identity, &error).await
+                    {
+                        IdentityFireRefusal::Retry => {
+                            Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
                         }
+                        IdentityFireRefusal::Final(reason) => {
+                            Ok(LaneDelivery::failed(detail, reason))
+                        }
+                        IdentityFireRefusal::Rejected => Ok(LaneDelivery::failed(
+                            format!(
+                                "identity schedule delivery failed (member {member_id}): \
+                                     {error}"
+                            ),
+                            meerkat::DeliveryFailureReason::RuntimeRejected,
+                        )),
                     }
-                },
-            );
+                }
+            });
         }
         if crate::member_comms_id::is_reserved_generated_alias(&member_alias) {
             return Some(Ok(LaneDelivery::failed(
@@ -5194,6 +5548,36 @@ impl InternalDeliveryScheduleMobHost {
                 )));
             }
         };
+        // The fire is read against the member the lane holds in hand, the
+        // one it submits to below under that member's own runtime id and
+        // fence.
+        if let Some(read) = lane.fires.as_ref() {
+            let in_hand = InHand {
+                generation: entry.generation,
+                journal: &lane.handle,
+                admitted_before,
+            };
+            match read
+                .fires
+                .read_in_hand(in_hand, fire, &read.schedules, mob_id, member_id)
+                .await
+            {
+                FireRead::Deliver => {}
+                FireRead::Kept(detail) => {
+                    return Some(Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                        detail,
+                    }));
+                }
+                FireRead::Ended(detail) => return Some(Ok(LaneDelivery::Ended { detail })),
+                FireRead::Refused(detail) => return Some(Ok(LaneDelivery::Refused { detail })),
+            }
+            #[cfg(test)]
+            {
+                read.fires
+                    .read_in_hand_in_tests(&delivery_identity.correlation_id)
+                    .await;
+            }
+        }
         let spec = meerkat_mob::WorkSpec::new(content.clone(), meerkat_mob::WorkOrigin::Internal);
         // meerkat 0.8.15 deduplicating internal work door: the WorkRef
         // derives from mob + member identity + idempotency key, so replaying
@@ -5269,10 +5653,37 @@ impl InternalDeliveryScheduleMobHost {
                     receipt.work_ref
                 )))))
             }
-            Err(error) => Some(Ok(LaneDelivery::failed(
-                format!("internal schedule delivery failed (member {member_id}): {error}"),
-                meerkat::DeliveryFailureReason::RuntimeRejected,
-            ))),
+            Err(error) => {
+                // Core refused the submit. Where the fire was read against
+                // the member in hand and that member no longer holds the
+                // name (it ended, or another was seated under the name
+                // since), nothing was delivered and nothing final is said:
+                // the fire is deferred, and its next ask reads it against
+                // the member that holds the name then.
+                if lane.fires.is_some() {
+                    let holds_the_name_still = match lane.handle.get_member(&member).await {
+                        Ok(Some(now)) => now.generation == entry.generation,
+                        Ok(None) => false,
+                        // The roster could not be read: the refusal stands
+                        // as Core gave it.
+                        Err(_) => true,
+                    };
+                    if !holds_the_name_still {
+                        return Some(Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                            detail: format!(
+                                "{} (member {member_id}): the member it was read against no \
+                                 longer holds the name, and it is read again against the member \
+                                 that holds the name then",
+                                fire.attempt.kept()
+                            ),
+                        }));
+                    }
+                }
+                Some(Ok(LaneDelivery::failed(
+                    format!("internal schedule delivery failed (member {member_id}): {error}"),
+                    meerkat::DeliveryFailureReason::RuntimeRejected,
+                )))
+            }
         }
     }
 }
@@ -5288,6 +5699,13 @@ enum LaneDelivery {
         detail: String,
         reason: meerkat::DeliveryFailureReason,
     },
+    /// The fire was read against the member the lane held in hand, and the
+    /// read ended it: the member its schedule was made for, private to a
+    /// person, has ended ([`FireRead::Ended`]). Nothing was delivered.
+    Ended { detail: String },
+    /// A wake only: the read against the member in hand refused it for
+    /// good ([`FireRead::Refused`]). Nothing was delivered.
+    Refused { detail: String },
 }
 
 impl LaneDelivery {
@@ -5299,13 +5717,17 @@ impl LaneDelivery {
         Self::Failed { detail, reason }
     }
 
-    /// The dispatch of the fired occurrence this delivery was made for.
+    /// The dispatch of the fired occurrence this delivery was made for. A
+    /// fire the read against the member in hand ended is answered as the
+    /// guard's own read answers it: a delivery whose target is missing
+    /// ([`EndedHolderGuardedMobHost::not_delivered`]). That read answers no
+    /// fire as refused; were it to, the fire is deferred, as a kept one is.
     fn into_dispatch(
         self,
         occurrence: &meerkat::Occurrence,
         delivery_identity: &meerkat::ScheduleDeliveryIdentity,
-    ) -> meerkat::DeliveryDispatch {
-        match self {
+    ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+        Ok(match self {
             Self::Delivered { detail } => {
                 let mut dispatch = immediate_completed_dispatch(
                     occurrence,
@@ -5323,12 +5745,25 @@ impl LaneDelivery {
                 Some(delivery_identity.correlation_id.clone()),
                 None,
             ),
-        }
+            Self::Ended { detail } => immediate_delivery_failure(
+                occurrence,
+                detail,
+                meerkat::DeliveryFailureReason::TargetMissing,
+                Some(delivery_identity.correlation_id.clone()),
+                None,
+            ),
+            Self::Refused { detail } => {
+                return Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail });
+            }
+        })
     }
 
     /// A missing or unresumable target cannot take a wake here. Neither is
     /// a record that the member ended. Other lane failures leave delivery
     /// pending; only an authority with a terminal record may settle the wake.
+    /// A wake the read against the member in hand ended or refused is
+    /// answered as the guard's own read answers it
+    /// ([`EndedHolderGuardedMobHost::deliver_identity_wake`]).
     fn into_identity_wake(
         self,
     ) -> Result<meerkat::surface::IdentityWakeDelivery, meerkat::ScheduleDomainError> {
@@ -5345,6 +5780,8 @@ impl LaneDelivery {
             Self::Failed { detail, .. } => {
                 Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
             }
+            Self::Ended { detail } => Ok(IdentityWakeDelivery::ended(detail)),
+            Self::Refused { detail } => Ok(IdentityWakeDelivery::refused(detail)),
         }
     }
 }
@@ -5415,8 +5852,9 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
 
     /// A wake outside a fired occurrence for a member of this mob takes the
     /// internal lane, as a fire for the member does; every other wake goes
-    /// to the wrapped host. The lane judges no delivery by its schedule:
-    /// the schedule's id is handed on with the wake and not read here.
+    /// to the wrapped host. Where the lane has its fires read
+    /// ([`LaneFires`]), the wake is read by its schedule against the member
+    /// the lane holds in hand, as a fire is ([`FireAttempt::ExpiryWake`]).
     async fn deliver_identity_wake(
         &self,
         schedule_id: &meerkat::ScheduleId,
@@ -5426,6 +5864,7 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
         if let Some(fire) = lane_fire_of_identity_target(binding)
             && let Some(delivered) = self
                 .deliver_on_internal_lane(
+                    &FireOfALane::expiry_wake(schedule_id),
                     delivery_identity,
                     &fire.mob_id,
                     &fire.member_id,
@@ -5634,6 +6073,8 @@ struct HostMobsInternalDelivery {
     inner: Arc<dyn SurfaceScheduleMobHost>,
     /// Resolves the mobs the host serves.
     mobs: crate::unified_runtime::MobResolver,
+    /// What each mob's lane has its fires read by ([`LaneFires`]).
+    fires: Option<LaneFires>,
 }
 
 /// Whose the redelivery of a fire is, for the lanes of the host's other
@@ -5691,6 +6132,7 @@ impl HostMobsInternalDelivery {
             lane: MobInternalLane {
                 handle: resolved.mob_handle(),
                 identity_runtime: resolved.identity_runtime_ref(),
+                fires: self.fires.clone(),
             },
         }))
     }
@@ -6059,17 +6501,24 @@ pub fn spawn_schedule_host_with_identity_runtime<B: SessionAgentBuilder + 'stati
 /// The schedule mob host of a launch over `inner`, the host of its mob set:
 /// the launch mob's internal lane, and under it, with `host_mobs`, the lanes
 /// of the other mobs the host serves. What neither takes goes to `inner`.
+/// With `fires`, each lane has a fire read against the member it holds in
+/// hand before it delivers it ([`LaneFires`]).
 pub(crate) fn launch_mob_host_over(
     inner: Arc<dyn SurfaceScheduleMobHost>,
     mob_handle: MobHandle,
     identity_runtime: Option<Arc<crate::identity_first::IdentityRuntime>>,
     host_mobs: Option<crate::unified_runtime::MobResolver>,
+    fires: Option<LaneFires>,
 ) -> Arc<dyn SurfaceScheduleMobHost> {
     // A fire for a member of another mob the host serves takes that mob's
     // own internal lane; every other fire that is not the launch mob's
     // goes to the stock host as before.
     let inner: Arc<dyn SurfaceScheduleMobHost> = match host_mobs {
-        Some(mobs) => Arc::new(HostMobsInternalDelivery { inner, mobs }),
+        Some(mobs) => Arc::new(HostMobsInternalDelivery {
+            inner,
+            mobs,
+            fires: fires.clone(),
+        }),
         None => inner,
     };
     // Member-addressed deliveries take the INTERNAL work lane (schedule
@@ -6080,6 +6529,7 @@ pub(crate) fn launch_mob_host_over(
         lane: MobInternalLane {
             handle: mob_handle,
             identity_runtime,
+            fires,
         },
     })
 }
@@ -6113,7 +6563,18 @@ pub(crate) fn spawn_schedule_host_over_host_mobs<B: SessionAgentBuilder + 'stati
             "scheduled mob targets are not supported: no mob runtime",
         )),
     };
-    let mob_host = launch_mob_host_over(inner_mob_host, mob_handle, identity_runtime, host_mobs);
+    // A lane reads a fire again against the member it holds in hand, with
+    // the same guard, before it delivers it.
+    let lane_fires = ended_holders
+        .clone()
+        .map(|fires| LaneFires::new(fires, schedule_service.clone()));
+    let mob_host = launch_mob_host_over(
+        inner_mob_host,
+        mob_handle,
+        identity_runtime,
+        host_mobs,
+        lane_fires,
+    );
     // A fire addressed to a name is read against the record of who held
     // the name before any lane takes it.
     let mob_host: Arc<dyn SurfaceScheduleMobHost> = match ended_holders {
@@ -8054,6 +8515,7 @@ comms = true
             lane: MobInternalLane {
                 handle: handle.clone(),
                 identity_runtime: None,
+                fires: None,
             },
         };
         let first = first_host
@@ -8083,6 +8545,7 @@ comms = true
             lane: MobInternalLane {
                 handle,
                 identity_runtime: None,
+                fires: None,
             },
         };
         let second = replacement_host
@@ -8316,6 +8779,7 @@ comms = true
             lane: MobInternalLane {
                 handle: handle.clone(),
                 identity_runtime: Some(identity_runtime.clone()),
+                fires: None,
             },
         };
         let first = first_host
@@ -8350,6 +8814,7 @@ comms = true
             lane: MobInternalLane {
                 handle,
                 identity_runtime: Some(identity_runtime),
+                fires: None,
             },
         };
         let second = replacement_host
@@ -8519,6 +8984,7 @@ external_addressable = true
             lane: MobInternalLane {
                 handle: runtime.mob_handle(),
                 identity_runtime: Some(identity_runtime),
+                fires: None,
             },
         };
 
@@ -8704,6 +9170,7 @@ external_addressable = true
             lane: MobInternalLane {
                 handle: runtime.mob_handle(),
                 identity_runtime: Some(identity_runtime),
+                fires: None,
             },
         };
         let delivery = meerkat::ScheduleDeliveryIdentity::for_occurrence(&occurrence);
@@ -8928,6 +9395,7 @@ comms = true
             lane: MobInternalLane {
                 handle: runtime.mob_handle(),
                 identity_runtime: Some(identity_runtime),
+                fires: None,
             },
         };
         CreatedMemberHost {
@@ -9289,6 +9757,7 @@ comms = true
             lane: MobInternalLane {
                 handle: runtime.mob_handle(),
                 identity_runtime: Some(identity_runtime),
+                fires: None,
             },
         };
         let delivery = meerkat::ScheduleDeliveryIdentity::for_occurrence(&occurrence);
@@ -11948,6 +12417,7 @@ schedule = true
             lane: MobInternalLane {
                 handle: handle.clone(),
                 identity_runtime: None,
+                fires: None,
             },
         };
 
@@ -13039,6 +13509,7 @@ schedule = true
             lane: MobInternalLane {
                 handle: handle.clone(),
                 identity_runtime: runtime.identity_runtime_ref().cloned(),
+                fires: None,
             },
         };
         let (dispatch_result, terminal) = match host

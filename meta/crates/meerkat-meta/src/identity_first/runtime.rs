@@ -4415,6 +4415,36 @@ pub(crate) struct DispatchOutcome {
     turn: Option<TurnTracking>,
 }
 
+/// A reader of one delivery to an identity's member, asked before the
+/// delivery is prepared or admitted
+/// ([`IdentityRuntime::dispatch_member_alias_read_before_admission`]).
+///
+/// The reader is asked under the identity's lifecycle lock, once Core's
+/// member for the delivery is known: the member the delivery is then made
+/// to, by its runtime id. So what the reader says of that member holds for
+/// the member the delivery reaches, or Core refuses the delivery.
+#[async_trait::async_trait]
+pub(crate) trait DeliveryReader: Send + Sync {
+    /// Whether the delivery goes on to the member seated at `generation`.
+    /// `None`: Core binds the member to no session scope, so its
+    /// generation is not told here. A reader that answers `false` keeps
+    /// why itself: nothing is prepared or admitted for the delivery.
+    async fn lets_through(&self, generation: Option<meerkat_mob::Generation>) -> bool;
+}
+
+/// What became of a delivery a [`DeliveryReader`] was asked about.
+pub(crate) enum ReadDelivery<T> {
+    /// The reader let it through and it was made.
+    Made(T),
+    /// The reader stopped it: nothing was prepared or admitted.
+    Stopped,
+    /// Core's member for the delivery changed while it was read (the scope
+    /// Core answered is another member's than the member the delivery is
+    /// bound to): the reader was not asked, and nothing was prepared or
+    /// admitted.
+    MemberChanged,
+}
+
 /// Exact result of the one wake door shared by eager boot, lazy foreground
 /// wakes, and background warms.
 pub(crate) struct EmbodimentOutcome {
@@ -14672,19 +14702,39 @@ impl IdentityRuntime {
         track_turn: bool,
         wake_context: Option<&meerkat_core::lifecycle::TurnRequestContext>,
     ) -> Result<DispatchOutcome, IdentityRuntimeError> {
-        self.dispatch_core_admit(
-            identity,
-            expected_alias,
-            expected,
-            input,
-            track_turn,
-            wake_context,
-        )
-        .await
+        match self
+            .dispatch_core_admit(
+                identity,
+                expected_alias,
+                expected,
+                input,
+                track_turn,
+                wake_context,
+                None,
+            )
+            .await?
+        {
+            ReadDelivery::Made(outcome) => Ok(outcome),
+            // Only a reader stops a delivery before its admission, and this
+            // door hands none in.
+            ReadDelivery::Stopped | ReadDelivery::MemberChanged => {
+                Err(IdentityRuntimeError::Internal(
+                    "a dispatch with no reader was stopped before its admission".to_string(),
+                ))
+            }
+        }
     }
 
     /// Admission for [`Self::dispatch_core`]; the same admission-first
     /// contract as [`Self::send_core_admit`].
+    ///
+    /// With `reader`, the delivery is read before anything is prepared or
+    /// admitted for it ([`DeliveryReader`]): once Core's member for the
+    /// delivery is known, under the identity's lifecycle lock. The delivery
+    /// is made to that member by its runtime id, so a member seated under
+    /// the identity's name since is not reached by a delivery the reader
+    /// let through for another.
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_core_admit(
         &self,
         identity: &AgentIdentity,
@@ -14693,7 +14743,8 @@ impl IdentityRuntime {
         input: &DispatchInput,
         track_turn: bool,
         wake_context: Option<&meerkat_core::lifecycle::TurnRequestContext>,
-    ) -> Result<DispatchOutcome, IdentityRuntimeError> {
+        reader: Option<&dyn DeliveryReader>,
+    ) -> Result<ReadDelivery<DispatchOutcome>, IdentityRuntimeError> {
         // An identity created at runtime that this runtime has not registered
         // yet is registered from its row, and one it registered is read again
         // from its row; any other name it has not registered is answered with
@@ -14727,6 +14778,23 @@ impl IdentityRuntime {
                 .await?;
         }
         let (live, scope) = self.live_delivery_target(identity, "dispatch").await?;
+        // The delivery is bound to `live` from here on: it is made to that
+        // member by its runtime id. A reader of the delivery is asked about
+        // that member now, before anything is prepared or admitted for it.
+        if let Some(reader) = reader {
+            let generation = match scope.as_ref() {
+                Some(scope) if meta_runtime_id(scope.runtime_id())? == live.agent_runtime_id => {
+                    Some(scope.generation())
+                }
+                // The scope Core answered is another member's: Core's member
+                // changed between its two reads.
+                Some(_) => return Ok(ReadDelivery::MemberChanged),
+                None => None,
+            };
+            if !reader.lets_through(generation).await {
+                return Ok(ReadDelivery::Stopped);
+            }
+        }
         let mut token = Self::scope_fence(scope.as_ref());
         // Same pre-delivery baseline contract as the send path - see
         // `send_with_mode_and_interaction_with_expected_member_alias`.
@@ -14977,7 +15045,7 @@ impl IdentityRuntime {
                                 .unwrap_or("no session was resolved"),
                         )
                         .await;
-                        return Ok(DispatchOutcome {
+                        return Ok(ReadDelivery::Made(DispatchOutcome {
                             admission: DispatchAdmission {
                                 fencing_token: token,
                                 durable: is_durable,
@@ -14986,7 +15054,7 @@ impl IdentityRuntime {
                             session_id: None,
                             incarnation: self.capture_incarnation(identity).await?,
                             turn,
-                        });
+                        }));
                     }
                 }
             } else {
@@ -15070,7 +15138,7 @@ impl IdentityRuntime {
             }
         }
 
-        Ok(DispatchOutcome {
+        Ok(ReadDelivery::Made(DispatchOutcome {
             admission: DispatchAdmission {
                 fencing_token: token,
                 durable: is_durable,
@@ -15079,7 +15147,7 @@ impl IdentityRuntime {
             session_id: dispatched_session_id,
             incarnation: self.capture_incarnation(identity).await?,
             turn,
-        })
+        }))
     }
 
     /// Cancellation-safe dispatch for RPC/host request boundaries.
@@ -15206,6 +15274,46 @@ impl IdentityRuntime {
                 )
                 .await
                 .map(|outcome| outcome.session_id)
+        })
+        .await
+    }
+
+    /// [`Self::dispatch_member_alias_with_session_tracked_and_wake`] with a
+    /// reader of the delivery ([`DeliveryReader`]): the reader is asked
+    /// about the member the delivery is bound to, under the identity's
+    /// lifecycle lock, before anything is prepared or admitted for it.
+    /// `Made` carries the bridge session that accepted the work.
+    pub(crate) async fn dispatch_member_alias_read_before_admission(
+        self: &Arc<Self>,
+        identity: &AgentIdentity,
+        expected_alias: &str,
+        input: &DispatchInput,
+        wake_context: Option<meerkat_core::lifecycle::TurnRequestContext>,
+        reader: Arc<dyn DeliveryReader>,
+    ) -> Result<ReadDelivery<Option<SessionId>>, IdentityRuntimeError> {
+        let runtime = Arc::clone(self);
+        let identity = identity.clone();
+        let expected_alias = expected_alias.to_string();
+        let input = input.clone();
+        self.run_tracked_foreground(async move {
+            Ok(
+                match runtime
+                    .dispatch_core_admit(
+                        &identity,
+                        Some(&expected_alias),
+                        None,
+                        &input,
+                        false,
+                        wake_context.as_ref(),
+                        Some(reader.as_ref()),
+                    )
+                    .await?
+                {
+                    ReadDelivery::Made(outcome) => ReadDelivery::Made(outcome.session_id),
+                    ReadDelivery::Stopped => ReadDelivery::Stopped,
+                    ReadDelivery::MemberChanged => ReadDelivery::MemberChanged,
+                },
+            )
         })
         .await
     }

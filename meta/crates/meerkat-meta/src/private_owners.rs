@@ -1505,12 +1505,19 @@ struct Inner {
     /// it through.
     #[cfg(test)]
     let_through_standstill_in_tests: LetThroughStandstill,
+    /// Test builds only: where one fire stands still, once a test asked for
+    /// it, after a delivery lane read it against the member it holds in
+    /// hand and before the lane submits it.
+    #[cfg(test)]
+    read_in_hand_standstill_in_tests: LetThroughStandstill,
 }
 
-/// Test builds only: a standstill of one fire that the guard of the fires
-/// addressed to a name has read and let through, before the fire's delivery
-/// is asked for. A test arms it, waits until a fire stands there, changes
-/// who holds the name, and ends it.
+/// Test builds only: a standstill of one fire between a read of it that let
+/// it through and the step that follows: the guard's read of the fires
+/// addressed to a name and the delivery asked for after it, or a delivery
+/// lane's read against the member it holds in hand and its submit. A test
+/// arms it, waits until a fire stands there, changes who holds the name,
+/// and ends it.
 #[cfg(test)]
 #[derive(Default)]
 struct LetThroughStandstill {
@@ -3483,16 +3490,40 @@ impl PrivateOwners {
     /// ([`Self::the_fire_that_stood_still_is_answered_in_tests`]).
     #[cfg(test)]
     pub(crate) fn a_fire_let_through_is_answered_in_tests(&self, fire: &str) {
-        let standstill = &self.inner.let_through_standstill_in_tests;
-        let stood_here = standstill
-            .stood
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_deref()
-            == Some(fire);
-        if stood_here {
-            standstill.answered.notify_one();
+        for standstill in [
+            &self.inner.let_through_standstill_in_tests,
+            &self.inner.read_in_hand_standstill_in_tests,
+        ] {
+            let stood_here = standstill
+                .stood
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_deref()
+                == Some(fire);
+            if stood_here {
+                standstill.answered.notify_one();
+            }
         }
+    }
+
+    /// Test builds only: whether the delivery asked for the fire that stood
+    /// still before its lane's submit
+    /// ([`Self::stand_the_next_fire_read_in_hand_still_in_tests`]) is
+    /// answered within `wait`.
+    #[cfg(test)]
+    pub(crate) async fn the_fire_read_in_hand_is_answered_in_tests(
+        &self,
+        wait: std::time::Duration,
+    ) -> bool {
+        tokio::time::timeout(
+            wait,
+            self.inner
+                .read_in_hand_standstill_in_tests
+                .answered
+                .notified(),
+        )
+        .await
+        .is_ok()
     }
 
     /// Test builds only: whether the delivery asked for the fire that stood
@@ -3521,6 +3552,58 @@ impl PrivateOwners {
     #[cfg(test)]
     pub(crate) async fn a_fire_is_let_through_in_tests(&self, fire: String) {
         self.inner.let_through_standstill_in_tests.stand(fire).await;
+    }
+
+    /// Test builds only: the next fire that a delivery lane reads against
+    /// the member it holds in hand, and lets through, stands still before
+    /// the lane submits it ([`Self::a_fire_is_read_in_hand_in_tests`]).
+    #[cfg(test)]
+    pub(crate) fn stand_the_next_fire_read_in_hand_still_in_tests(&self) {
+        self.inner
+            .read_in_hand_standstill_in_tests
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test builds only: the fire that stands still
+    /// ([`Self::stand_the_next_fire_read_in_hand_still_in_tests`]), once
+    /// one does within `wait`: the correlation id of its delivery.
+    #[cfg(test)]
+    pub(crate) async fn a_fire_read_in_hand_stands_still_in_tests(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<String> {
+        let standstill = &self.inner.read_in_hand_standstill_in_tests;
+        tokio::time::timeout(wait, standstill.reached.notified())
+            .await
+            .ok()?;
+        standstill
+            .stood
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Test builds only: the fire that stands still before its lane's
+    /// submit goes on to it.
+    #[cfg(test)]
+    pub(crate) fn end_the_standstill_of_the_fire_read_in_hand_in_tests(&self) {
+        self.inner
+            .read_in_hand_standstill_in_tests
+            .ended
+            .notify_one();
+    }
+
+    /// Test builds only: a delivery lane read the fire `fire` against the
+    /// member it holds in hand and let it through. The fire stands here
+    /// while a test holds the next such fire
+    /// ([`Self::stand_the_next_fire_read_in_hand_still_in_tests`]).
+    #[cfg(test)]
+    pub(crate) async fn a_fire_is_read_in_hand_in_tests(&self, fire: String) {
+        self.inner
+            .read_in_hand_standstill_in_tests
+            .stand(fire)
+            .await;
     }
 
     /// Seed in the background until the seed lands, waiting longer after

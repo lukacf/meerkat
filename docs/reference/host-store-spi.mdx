@@ -626,7 +626,9 @@ commit outcome deadline (`RuntimeStore::commit_outcome_deadline` is `None`).
 
 Core also uses the longest commit to tell a slow commit: one that met an
 unknown or unavailable answer, or whose first call has run longer than the
-longest commit, until it settles. Any commit on the realm counts, including
+longest commit, until it settles. A commit that waits for a stopped holder
+before its first batch (Core's Writer Rules, Renewing) is slow in the same
+sense while it waits. Any commit on the realm counts, including
 the mob store's and those of other layers that share the realm. A read of
 the runtime store across sessions (a listing, the delivery total) waits
 until no commit it could see is in flight, so it never reads a batch that
@@ -644,7 +646,7 @@ gateway, `HostStoreMetaStorageProvider::open`):
 |---------|---------|--------------|
 | `acquire` | `AcquireMode::Exclusive` | How the open acquires the fence |
 | `renew_timeout` | 5 s | How long a renew may take before it counts as failed, held to at most the renew interval; the two acquires of a re-acquire use it as configured |
-| `commit_retry_budget` | 30 s | How long an unknown or unavailable commit is retried, never past its token's self-fence deadline ([How Core Settles A Commit](#how-core-settles-a-commit)) |
+| `commit_retry_budget` | 30 s | How long an unknown or unavailable commit is retried, never past its token's self-fence deadline ([How Core Settles A Commit](#how-core-settles-a-commit)), and how long a commit that has sent nothing waits for a stopped holder to resume (Core's Writer Rules, Renewing) |
 
 A renew that does not answer within the shorter of `renew_timeout` and the
 renew interval stops the writer: it acquires again by itself at the next
@@ -799,13 +801,22 @@ The store relies on Core keeping these rules:
   acquires and its renew, 35 s at the default timing), trying again once
   per renew interval while it fails, and goes on once it resumed the
   holder. A round commit refused while the holder is stopped waits the same
-  way and is written again, once, when the acquire succeeds. A commit whose
-  batch is not settled, or not yet sent, at its token's self-fence deadline
-  is not refused but stopped: its scopes are poisoned (see
+  way and is written again, once, when the acquire succeeds. A store call
+  is refused that way, with nothing changed, at the checks it makes before
+  it changes memory. Its commit checks once more before its first batch,
+  and a holder that stopped in between is waited for there: the commit
+  goes on, under the new token, as soon as a fresh acquire resumed the
+  holder, and checks again once per renew interval until then, for at most
+  `commit_retry_budget`. A holder still stopped when that time ends fails
+  the commit and poisons its scopes although nothing of its batch was
+  sent, since memory then holds a change your store never got. A commit
+  whose batch is not settled, or, having passed that check, not yet sent,
+  at its token's self-fence deadline is not refused but stopped: its scopes
+  are poisoned (see
   [How Core Settles A Commit](#how-core-settles-a-commit)), so writing them
   again is refused until the realm is opened again. When no
-  acquire succeeds in that time and no other process shows up (a fence
-  gap), the runtime suspends the run with its inputs bound to it and
+  acquire succeeds within a run's wait and no other process shows up (a
+  fence gap), the runtime suspends the run with its inputs bound to it and
   resumes it once the fence is back; the gap may last as long as the store
   does not answer. Only another process ends the run and the session's live
   state here: one an acquire finds, or one a renew or a commit answered

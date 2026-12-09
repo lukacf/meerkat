@@ -585,11 +585,19 @@ them.
     (`tools.max_concurrent`, 10 by default) and gets it with less than one
     second of its deadline left, or less than a tenth of a deadline shorter
     than ten seconds, is not started: it is answered with the tool `timeout`
-    of its deadline at that moment. It used to be started with what was left
-    and cut at its deadline. Under a per-tool timeout of two seconds the
-    floor is 200 milliseconds. A call whose deadline passes while it waits
-    is answered with that `timeout` at its deadline, as before; a call that
-    gets its slot at once, and a call with no deadline, are unaffected.
+    of its deadline at that moment, and the next call that waits gets the
+    slot. The answer names the deadline (`Tool '<tool>' timed out after
+    <N>ms`, and `timeout_ms` in `tool_execution_timed_out`) although up to
+    the floor less than that has passed; the `duration_ms` of the call's
+    `tool_execution_completed` event is the time that did pass, so it can be
+    below the deadline by up to the floor. Such a call used to be started
+    with what was left: it was cut at its deadline unless it finished
+    first, so a tool quick enough to finish in that remainder used to be
+    answered with its result and is now answered with the `timeout`. Under a
+    per-tool timeout of two seconds the floor is 200 milliseconds. A call
+    whose deadline passes while it waits is answered with that `timeout` at
+    its deadline, as before; a call that gets its slot at once, and a call
+    with no deadline, are unaffected.
 
   The defect this closes is under Fixed (a call queued behind a call that
   times out). A call that is not started is answered with the same

@@ -25999,6 +25999,127 @@ mod tests {
         assert_eq!(body_entries, 2, "both calls entered their tool body");
     }
 
+    /// A call that is not started at the floor gives its dispatch slot back
+    /// at once: the next queued call gets the slot in the same moment and is
+    /// started. There is one slot. The first call holds it for 2.75 seconds
+    /// and is answered. The second has a deadline of three seconds, so it
+    /// gets the slot with a quarter of a second left, under its floor of
+    /// three tenths, and is not started. The third has the loop's default
+    /// deadline: it is started when the first is answered, not a quarter of
+    /// a second later when the second call's deadline comes due.
+    #[tokio::test]
+    async fn a_call_that_is_not_started_at_the_floor_gives_its_slot_to_the_next_call() {
+        struct RecordsEntries {
+            tools: Arc<[Arc<ToolDef>]>,
+            released: Mutex<Option<crate::time_compat::Instant>>,
+            entered: Mutex<Vec<(String, crate::time_compat::Instant)>>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for RecordsEntries {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.entered
+                    .lock()
+                    .unwrap()
+                    .push((call.name.to_string(), crate::time_compat::Instant::now()));
+                if call.name == "occupies_slot" {
+                    tokio::time::sleep(std::time::Duration::from_millis(2_750)).await;
+                    *self.released.lock().unwrap() = Some(crate::time_compat::Instant::now());
+                }
+                Ok(ToolResult::new(call.id.to_string(), "done".to_string(), false).into())
+            }
+        }
+
+        let names = ["occupies_slot", "queued", "waits_behind"];
+        let dispatcher = Arc::new(RecordsEntries {
+            tools: names
+                .iter()
+                .map(|name| {
+                    Arc::new(ToolDef::new(
+                        *name,
+                        "a tool of the row",
+                        serde_json::json!({"type": "object"}),
+                    ))
+                })
+                .collect(),
+            released: Mutex::new(None),
+            entered: Mutex::new(Vec::new()),
+        });
+        let calls = names
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                (
+                    index,
+                    ToolCallOwned {
+                        id: format!("call-{index}"),
+                        name: name.to_string(),
+                        args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let results = dispatch_tool_calls_boxed(
+            Arc::clone(&dispatcher),
+            crate::ToolDispatchContext::default(),
+            std::time::Duration::from_mins(1),
+            std::collections::HashMap::from([(
+                "queued".to_string(),
+                std::time::Duration::from_secs(3),
+            )]),
+            1,
+            calls,
+        )
+        .await;
+
+        assert!(
+            results[0].2.is_ok(),
+            "the call that held the slot is answered: {:?}",
+            results[0].2
+        );
+        assert!(
+            matches!(
+                &results[1].2,
+                Err(ToolError::Timeout {
+                    name,
+                    timeout_ms: 3_000,
+                }) if name == "queued"
+            ),
+            "the second call is answered with the timeout of its own three seconds: {:?}",
+            results[1].2
+        );
+        assert!(
+            results[2].2.is_ok(),
+            "the third call is started and answered: {:?}",
+            results[2].2
+        );
+        let entered = dispatcher.entered.lock().unwrap().clone();
+        let entered_names: Vec<&str> = entered.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            entered_names,
+            ["occupies_slot", "waits_behind"],
+            "the first and the third call entered their tool body, the second did not"
+        );
+        let released = dispatcher
+            .released
+            .lock()
+            .unwrap()
+            .expect("the first call gave the slot up");
+        let waited = entered[1].1.saturating_duration_since(released);
+        assert!(
+            waited < std::time::Duration::from_millis(125),
+            "the third call was started {waited:?} after the slot was given up: the call that \
+             was not started held the slot until its own deadline"
+        );
+    }
+
     /// Two calls through the loop's dispatch with one dispatch slot: the
     /// first, `occupies_slot`, holds the slot for `held` and is answered;
     /// the second, `queued`, has the deadline `queued_deadline` and answers

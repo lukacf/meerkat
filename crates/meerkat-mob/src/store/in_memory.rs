@@ -484,21 +484,28 @@ impl private::MobEventStoreSealed for InMemoryMobEventStore {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: meerkat_core::service::MobIncarnationId,
         provenance: &crate::MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
         let mut aggregate = self.aggregate.write().await;
         let aggregate = &mut *aggregate;
-        let stored = append_creation_in_memory(
+        let record_head = aggregate.record_head();
+        let (stored, bound) = append_creation_in_memory(
             &mut aggregate.events,
             &mut aggregate.creation,
             event,
+            owner_binding,
+            record_head,
             incarnation,
             provenance,
         )?;
         // Broadcast under the write lock so live subscribers see appends in
         // cursor order; `send` never blocks.
         let _ = self.event_tx.send(stored.clone());
+        if let Some(bound) = bound {
+            let _ = self.event_tx.send(bound);
+        }
         Ok(stored)
     }
 

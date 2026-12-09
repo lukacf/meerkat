@@ -4803,6 +4803,105 @@ impl DeclaredRosterAnswer {
     }
 }
 
+/// Core's preview of one declared identity
+/// ([`SessionBridge::preview_declared_roster`],
+/// `meerkat_mob::DeclaredEntryPreview` in the bridge's vocabulary): what a
+/// declared apply of the same roster would decide for it. Nothing was
+/// decided for the mob by it.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DeclaredIdentityPreview {
+    /// The verdict Core's MobMachine gives the declaration, as the apply of
+    /// an authoritative composition gets it.
+    Verdict(meerkat_mob::DeclaredEntryVerdict),
+    /// The apply would refuse the identity for a cause no verdict names.
+    Refused(meerkat_mob::DeclaredEntryRefusal),
+    /// The apply would leave the identity as it is, for a typed note.
+    Noted(meerkat_mob::DeclaredEntryNote),
+    /// Core could not decide the declaration: an observation its verdict is
+    /// decided by could not be read, its role does not resolve in the mob's
+    /// definition, or this build does not know Core's answer.
+    Undecided { error: BridgeError },
+}
+
+/// Core's preview of a declared roster
+/// ([`SessionBridge::preview_declared_roster`]).
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct DeclaredRosterPreviewAnswer {
+    /// Each declared identity's preview.
+    pub identities: BTreeMap<AgentIdentity, DeclaredIdentityPreview>,
+    /// The session each declared identity no member holds would be seated on
+    /// by resuming it, as Core's preview observed it: the session an owed
+    /// seat resumes, and the one a held role move is held on. An identity
+    /// with none is seated on a fresh session when its seat is owed.
+    pub resumes: BTreeMap<AgentIdentity, DeclaredIdentityResume>,
+    /// Whether Core's mob read stopped: the previews are then what the
+    /// roster's apply would decide once the mob is resumed, and the mob
+    /// stayed stopped.
+    pub decided_as_resumed: bool,
+}
+
+/// The session Core's preview observed a declared identity no member holds
+/// would be seated on by resuming it
+/// ([`DeclaredRosterPreviewAnswer::resumes`], `meerkat_mob::DeclaredResume`
+/// in the bridge's vocabulary): the observation Core decided the identity's
+/// verdict over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeclaredIdentityResume {
+    /// The session: the identity's first-boot `Resume` request's, or the
+    /// archived session Core's MobMachine records for it.
+    pub session_id: meerkat_core::types::SessionId,
+    /// The role the session was last built under, as its owner records it.
+    /// `None` for a session no build created, and for one that records no
+    /// role.
+    pub last_built_under: Option<meerkat_mob::ProfileName>,
+}
+
+impl DeclaredIdentityResume {
+    /// The identity would resume `session_id`, last built under
+    /// `last_built_under`.
+    pub fn new(
+        session_id: meerkat_core::types::SessionId,
+        last_built_under: Option<meerkat_mob::ProfileName>,
+    ) -> Self {
+        Self {
+            session_id,
+            last_built_under,
+        }
+    }
+}
+
+/// Where a session Core's mob records for a member stands at rest
+/// ([`SessionBridge::stored_session_standing`]): whether a start of the mob
+/// would find it to resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StoredSessionStanding {
+    /// No build created the session yet: a seat named it, and the member's
+    /// first wake creates it. No store holds it and none lost it.
+    Unborn,
+    /// Core holds a durable copy of the session.
+    Held,
+    /// A build created the session and Core holds no durable copy of it.
+    Absent,
+}
+
+/// A declared roster as Core takes it (`MobSessionBridge`'s lowering of a
+/// [`DeclaredRosterRequest`]), with what the bridge needs to read Core's
+/// answer by identity.
+struct LoweredDeclaredRoster {
+    /// Core's roster: each identity's declaration, this activation's role
+    /// migrations and the first-boot requests, by member id.
+    core_roster: meerkat_mob::DeclaredRoster,
+    /// The member ids the roster names, with the identity each stands for.
+    named: BTreeMap<MobAgentIdentity, AgentIdentity>,
+    /// The composed builds that did not lower, by member id: each answers
+    /// its identity when Core needs the build.
+    lowering_failures: BTreeMap<MobAgentIdentity, BridgeError>,
+}
+
 /// Where Core's member lifecycle journal of the bridge's mob stands
 /// ([`SessionBridge::member_lifecycle_journal_head`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5872,6 +5971,55 @@ pub trait SessionBridge: Send + Sync {
         );
         Err(BridgeError::Unsupported {
             operation: "apply_declared_roster",
+        })
+    }
+
+    /// What [`Self::apply_declared_roster`] would decide for each identity
+    /// of `roster`, read without applying it
+    /// (`MobHandle::preview_declared_roster`): Core's MobMachine decides
+    /// each declaration on a copy of its state, with this activation's role
+    /// migrations declared as an apply declares them, and nothing is
+    /// declared, seated, moved, unlisted, journaled or woken. A mob that
+    /// reads stopped is previewed as after its resume and stays stopped
+    /// ([`DeclaredRosterPreviewAnswer::decided_as_resumed`]). The roster's
+    /// `complete` is not read: what a complete roster would unlist is not
+    /// answered. No build is lowered: a preview builds nothing.
+    ///
+    /// Each identity's preview is its own. `Err` only when Core answered no
+    /// identity: a mob that is completed or destroyed, a resume Core does
+    /// not admit now, or a store that cannot be read.
+    ///
+    /// A preview is no decision: no caller may act on it as on an apply's
+    /// answer, and it guarantees nothing of a later apply or start.
+    ///
+    /// The default answers [`BridgeError::Unsupported`]: a bridge that
+    /// cannot reach Core's preview previews nothing. A bridge that wraps
+    /// another forwards it.
+    async fn preview_declared_roster(
+        &self,
+        roster: DeclaredRosterRequest,
+    ) -> Result<DeclaredRosterPreviewAnswer, BridgeError> {
+        let _ = roster;
+        Err(BridgeError::Unsupported {
+            operation: "preview_declared_roster",
+        })
+    }
+
+    /// Where `session_id`, a session Core's mob records for a member, stands
+    /// at rest ([`StoredSessionStanding`]): unborn by Core's own record of
+    /// the seat that named it, held when Core holds a durable copy of it
+    /// (archived sessions included), absent otherwise. Read without the
+    /// session's actor: no member is woken and nothing is written.
+    ///
+    /// The default answers [`BridgeError::Unsupported`]. A bridge that wraps
+    /// another forwards it.
+    async fn stored_session_standing(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Result<StoredSessionStanding, BridgeError> {
+        let _ = session_id;
+        Err(BridgeError::Unsupported {
+            operation: "stored_session_standing",
         })
     }
 
@@ -8992,6 +9140,61 @@ impl MobSessionBridge {
         }
     }
 
+    /// `roster` as Core's declared apply and its preview take it: each
+    /// identity's declaration ([`Self::declared_entry`]), this activation's
+    /// role migrations for the identities the roster lists, and the
+    /// roster's first-boot requests, by member id. The apply and the preview
+    /// lower a roster here, so a preview asks Core what the apply would ask.
+    fn lowered_declared_roster(&self, roster: DeclaredRosterRequest) -> LoweredDeclaredRoster {
+        let DeclaredRosterRequest {
+            identities,
+            complete,
+            first_boot_requests,
+        } = roster;
+        // The member ids the roster names, with the identity each stands
+        // for: Core answers by member id.
+        let mut named = BTreeMap::new();
+        // A composed build that does not lower declares the identity's
+        // lifecycle facts only, so a complete roster still lists it; its
+        // lowering failure answers the identity when Core needs the build.
+        let mut lowering_failures = BTreeMap::new();
+        let mut entries = Vec::with_capacity(identities.len());
+        let mut migrations = Vec::new();
+        for declared in &identities {
+            let identity = declared.spec.identity.clone();
+            let member = member_id_for_identity(&identity);
+            let (entry, lowering_failure) = self.declared_entry(declared);
+            if let Some(error) = lowering_failure {
+                lowering_failures.insert(member.clone(), error);
+            }
+            if let Some(from) =
+                declared_role_migration_in(&self.role_migration_declarations, &identity)
+            {
+                migrations.push((member.clone(), from));
+            }
+            named.insert(member, identity);
+            entries.push(entry);
+        }
+        let mut core_roster = if complete {
+            meerkat_mob::DeclaredRoster::complete(entries)
+        } else {
+            meerkat_mob::DeclaredRoster::partial(entries)
+        };
+        for (member, from) in migrations {
+            core_roster = core_roster.with_role_migration(member, from);
+        }
+        for (identity, request) in first_boot_requests {
+            let member = member_id_for_identity(&identity);
+            named.entry(member.clone()).or_insert(identity);
+            core_roster = core_roster.with_first_boot_request(member, request);
+        }
+        LoweredDeclaredRoster {
+            core_roster,
+            named,
+            lowering_failures,
+        }
+    }
+
     /// The custody a seat of `member`'s name holds, as Core's API asks for
     /// it: `(entry custody, created custody)`. A seat takes an identity
     /// entry's name only with the custody of that entry
@@ -10119,48 +10322,11 @@ impl SessionBridge for MobSessionBridge {
         &self,
         roster: DeclaredRosterRequest,
     ) -> Result<DeclaredRosterAnswer, BridgeError> {
-        let DeclaredRosterRequest {
-            identities,
-            complete,
-            first_boot_requests,
-        } = roster;
-        // The member ids the roster names, with the identity each stands
-        // for: Core answers by member id.
-        let mut named = BTreeMap::new();
-        // A composed build that does not lower declares the identity's
-        // lifecycle facts only, so a complete roster still lists it; its
-        // lowering failure answers the identity when Core needs the build.
-        let mut lowering_failures = BTreeMap::new();
-        let mut entries = Vec::with_capacity(identities.len());
-        let mut migrations = Vec::new();
-        for declared in &identities {
-            let identity = declared.spec.identity.clone();
-            let member = member_id_for_identity(&identity);
-            let (entry, lowering_failure) = self.declared_entry(declared);
-            if let Some(error) = lowering_failure {
-                lowering_failures.insert(member.clone(), error);
-            }
-            if let Some(from) =
-                declared_role_migration_in(&self.role_migration_declarations, &identity)
-            {
-                migrations.push((member.clone(), from));
-            }
-            named.insert(member, identity);
-            entries.push(entry);
-        }
-        let mut core_roster = if complete {
-            meerkat_mob::DeclaredRoster::complete(entries)
-        } else {
-            meerkat_mob::DeclaredRoster::partial(entries)
-        };
-        for (member, from) in migrations {
-            core_roster = core_roster.with_role_migration(member, from);
-        }
-        for (identity, request) in first_boot_requests {
-            let member = member_id_for_identity(&identity);
-            named.entry(member.clone()).or_insert(identity);
-            core_roster = core_roster.with_first_boot_request(member, request);
-        }
+        let LoweredDeclaredRoster {
+            core_roster,
+            named,
+            mut lowering_failures,
+        } = self.lowered_declared_roster(roster);
         let outcome = Box::pin(self.handle.apply_declared_roster(core_roster))
             .await
             .map_err(|error| match error {
@@ -10233,6 +10399,90 @@ impl SessionBridge for MobSessionBridge {
             })
             .collect();
         Ok(answer)
+    }
+
+    async fn preview_declared_roster(
+        &self,
+        roster: DeclaredRosterRequest,
+    ) -> Result<DeclaredRosterPreviewAnswer, BridgeError> {
+        // A build that does not lower is no concern of a preview: no member
+        // is built from it.
+        let LoweredDeclaredRoster {
+            core_roster, named, ..
+        } = self.lowered_declared_roster(roster);
+        let preview = Box::pin(self.handle.preview_declared_roster(core_roster))
+            .await
+            .map_err(|error| spawn_bridge_error("preview_declared_roster", &error))?;
+        let mut answer = DeclaredRosterPreviewAnswer {
+            identities: BTreeMap::new(),
+            resumes: BTreeMap::new(),
+            decided_as_resumed: preview.decided_as_resumed,
+        };
+        let identity_named = |member: &MobAgentIdentity| {
+            named
+                .get(member)
+                .cloned()
+                .or_else(|| identity_of_member(member))
+        };
+        for (member, resume) in preview.resumes {
+            if let Some(identity) = identity_named(&member) {
+                answer.resumes.insert(
+                    identity,
+                    DeclaredIdentityResume::new(resume.session_id, resume.last_built_under),
+                );
+            }
+        }
+        for (member, entry) in preview.entries {
+            let Some(identity) = identity_named(&member) else {
+                tracing::warn!(
+                    %member,
+                    "Core previewed a declaration for a member id that names no identity; the \
+                     preview is dropped"
+                );
+                continue;
+            };
+            let previewed = match entry {
+                meerkat_mob::DeclaredEntryPreview::Verdict(verdict) => {
+                    DeclaredIdentityPreview::Verdict(verdict)
+                }
+                meerkat_mob::DeclaredEntryPreview::Refused(refusal) => {
+                    DeclaredIdentityPreview::Refused(refusal)
+                }
+                meerkat_mob::DeclaredEntryPreview::Noted(note) => {
+                    DeclaredIdentityPreview::Noted(note)
+                }
+                meerkat_mob::DeclaredEntryPreview::Undecided(error) => {
+                    DeclaredIdentityPreview::Undecided {
+                        error: spawn_bridge_error("preview_declared_roster", &error),
+                    }
+                }
+                // An answer a later Core gives: this build does not read it.
+                _ => DeclaredIdentityPreview::Undecided {
+                    error: BridgeError::Mob(format!(
+                        "Core previewed the declaration of {identity} with an answer this build \
+                         does not know"
+                    )),
+                },
+            };
+            answer.identities.insert(identity, previewed);
+        }
+        Ok(answer)
+    }
+
+    async fn stored_session_standing(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Result<StoredSessionStanding, BridgeError> {
+        // Core's own record of the seat first: a session no build created is
+        // never read as lost from its absence.
+        if self.handle.session_unborn(session_id) {
+            return Ok(StoredSessionStanding::Unborn);
+        }
+        Ok(if self.durable_session_held(session_id).await? {
+            StoredSessionStanding::Held
+        } else {
+            StoredSessionStanding::Absent
+        })
     }
 
     async fn rotate_member(
@@ -12675,6 +12925,20 @@ impl SessionBridge for super::PublicSessionBridge {
         roster: DeclaredRosterRequest,
     ) -> Result<DeclaredRosterAnswer, BridgeError> {
         self.bridge.apply_declared_roster(roster).await
+    }
+
+    async fn preview_declared_roster(
+        &self,
+        roster: DeclaredRosterRequest,
+    ) -> Result<DeclaredRosterPreviewAnswer, BridgeError> {
+        self.bridge.preview_declared_roster(roster).await
+    }
+
+    async fn stored_session_standing(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Result<StoredSessionStanding, BridgeError> {
+        self.bridge.stored_session_standing(session_id).await
     }
 
     async fn rotate_member(

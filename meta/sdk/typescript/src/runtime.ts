@@ -46,6 +46,7 @@ import {
   parseIdentityOperation,
   parseIdentityOutcome,
   parseIdentityWithdrawn,
+  parseLaunchPreview,
   planParams,
   settlePreparationParams,
   toolsReadParams,
@@ -70,6 +71,7 @@ import {
   type IdentityOperation,
   type IdentityWithdrawn,
   type InstructionOutcome,
+  type LaunchPreview,
   type ListAgentsOptions,
   type OperationRef,
   type UpdateAgent,
@@ -1278,6 +1280,29 @@ export class IdentitiesHandle {
   async tools(options: AgentToolsOptions): Promise<AgentToolsPage> {
     const params = toolsReadParams(options);
     return parseAgentToolsPage(await this.runtime._rpc("meta/identity/tools", params));
+  }
+
+  /**
+   * What the next start of the mob would do with each of its agents, read
+   * without starting anything ({@link LaunchPreview}).
+   *
+   * The preview promises nothing about a later start, which decides again
+   * on the state it finds. It previews the roster this launch was given (the
+   * call takes no roster) over the mob as it is stored, and names the agents
+   * that roster lists only: a stored agent the roster no longer lists is not
+   * in it. For each agent it says whether the start would `create` it,
+   * `keep` it or `change_role`, or that the start would refuse it or cannot
+   * tell yet, with the reason; and whether its session looks `resumable`,
+   * `fresh`, `unrestorable` or `unknown_until_launch`, with the reason.
+   *
+   * A mob that is stopped is previewed as after its resume and stays
+   * stopped. A candidate launch (`mob_composition.authority = "candidate"`)
+   * answers it too, which is how a host reads what an authoritative launch
+   * of the same roster would do before it starts one. It wakes no agent,
+   * builds nothing and writes nothing.
+   */
+  async launchPreview(): Promise<LaunchPreview> {
+    return parseLaunchPreview(await this.runtime._rpc("meta/identity/launch_preview", {}));
   }
 }
 

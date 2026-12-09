@@ -460,6 +460,46 @@ impl ClassifiedInboxQueue {
         }
     }
 
+    /// Resolve the receive of an external item from `sender` before the item
+    /// is decoded, for a sender this queue does not trust.
+    ///
+    /// `None`: this queue does not require peer auth, `sender` holds a trust
+    /// row, or the generated authority did not drop the receive. The item is
+    /// then decoded and admitted as any other. Otherwise the reason is the
+    /// generated authority's, resolved from the facts
+    /// [`Self::admit_peer_receive`] gives it for the same sender, read under
+    /// the same lock: a closed queue, a full queue, then the missing trust
+    /// row. The caller has ruled the auth exemption out. Nothing is enqueued.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refuse_untrusted_receive_before_decode(
+        &mut self,
+        sender: &crate::identity::PubKey,
+        kind: PeerIngressKind,
+    ) -> Option<DropReason> {
+        if !self.auth_required || self.trusted_peers.read().contains(&sender.to_peer_id()) {
+            return None;
+        }
+        let Some(authority) = self.resolve_receive_authority(PeerIngressReceiveFacts {
+            kind,
+            current_phase: self.phase.into(),
+            auth_required: self.auth_required,
+            auth_exempt: false,
+            trusted: false,
+            queued_work_present: !self.entries.is_empty(),
+            queue_closed: self.closed,
+            queue_capacity_available: self.entries.len() < self.capacity,
+        }) else {
+            return Some(DropReason::ClassificationRejected);
+        };
+        self.phase = authority.authority_phase.into();
+        match authority.outcome {
+            PeerIngressReceiveOutcome::Admitted => None,
+            PeerIngressReceiveOutcome::DroppedUntrustedSender => Some(DropReason::UntrustedSender),
+            PeerIngressReceiveOutcome::DroppedSessionClosed => Some(DropReason::SessionClosed),
+            PeerIngressReceiveOutcome::DroppedInboxFull => Some(DropReason::InboxFull),
+        }
+    }
+
     fn admit_and_push(
         &mut self,
         prepared: PreparedIngressItem,
@@ -1171,6 +1211,95 @@ impl InboxSender {
         *self.send_status_source.write() = Some(source);
     }
 
+    /// The receive judgement of an envelope, made from its verified header
+    /// before the envelope is decoded: `sender` signed it, `kind` is the
+    /// type of its kind and `request_intent` the intent a request names.
+    ///
+    /// `None`: the envelope is decoded and admitted as any other. That is
+    /// every envelope of an inbox that does not require peer auth, of a
+    /// sender this inbox trusts, and a request with the supervisor bridge
+    /// intent, which a supervisor sends before its trust edge exists.
+    ///
+    /// The bridge intent is the one door: a frame from a key this inbox does
+    /// not trust is not decoded, except a signed request that names exactly
+    /// that intent. The signature on such a request proves only that its
+    /// sender holds the key it names, a key anybody can make; what the
+    /// request may do is the bridge's own judgement, made on the decoded
+    /// request. Before the decode the frame is bounded like any other, in
+    /// size and in nesting (`transport::codec::ReceivedFrame`). The row
+    /// `the_supervisor_bridge_request_is_the_one_frame_an_untrusted_key_gets_decoded`
+    /// fails when a second kind or intent gets decoded.
+    ///
+    /// `Some(reason)`: the envelope is refused and never decoded. The
+    /// reason is the generated receive authority's own (a closed queue, a
+    /// full queue, then the missing trust row), and the drop is logged and
+    /// counted as admission logs and counts it on a connection. Nothing is
+    /// enqueued.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn refusal_before_decode(
+        &self,
+        sender: &crate::identity::PubKey,
+        kind: crate::transport::codec::KindType,
+        request_intent: Option<&str>,
+    ) -> Option<DropReason> {
+        use crate::transport::codec::KindType;
+
+        let (Some(ctx), Some(classified_queue)) =
+            (&self.classification_context, &self.classified_queue)
+        else {
+            return None;
+        };
+        if !ctx.require_peer_auth {
+            return None;
+        }
+        let bridge_intent = meerkat_core::comms::CommsPeerRequestIntent::SupervisorBridge.as_str();
+        if kind == KindType::Request && request_intent == Some(bridge_intent) {
+            return None;
+        }
+        // The kind the ingress classification gives each envelope type.
+        let ingress_kind = match kind {
+            KindType::Message | KindType::IncarnationFencedMessage => PeerIngressKind::Message,
+            KindType::Request | KindType::Lifecycle => PeerIngressKind::Request,
+            KindType::Response => PeerIngressKind::Response,
+            KindType::Ack => PeerIngressKind::Ack,
+        };
+        let reason = classified_queue
+            .lock()
+            .refuse_untrusted_receive_before_decode(sender, ingress_kind)?;
+        tracing::warn!(
+            peer_id = %sender.to_peer_id(),
+            kind = ?ingress_kind,
+            reason = ?reason,
+            "classified inbox refused external peer ingress from its header, before the envelope was decoded"
+        );
+        // The drop counter counts what admission counts on a connection: the
+        // drop of an acknowledgement or a response, and not the drop of a
+        // kind that waits for its delivery.
+        if matches!(kind, KindType::Response | KindType::Ack)
+            && let Some(counter) = &self.dropped_count
+        {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(reason)
+    }
+
+    /// Whether this inbox answers a send status read by `asker` at all:
+    /// where peer auth is required (by this inbox or by the caller's
+    /// transport), only a trusted peer is answered, the same rule peer
+    /// ingress applies. An inbox without a classification context refuses
+    /// nobody here.
+    pub(crate) fn answers_send_status_of(
+        &self,
+        asker: &crate::identity::PubKey,
+        require_peer_auth: bool,
+    ) -> bool {
+        let Some(ctx) = &self.classification_context else {
+            return true;
+        };
+        !(require_peer_auth || ctx.require_peer_auth)
+            || ctx.trusted_peers.read().contains(&asker.to_peer_id())
+    }
+
     /// Answer `asker`'s read of the input it sent this inbox's runtime as
     /// `envelope_id`.
     ///
@@ -1194,15 +1323,13 @@ impl InboxSender {
         if self.has_left() {
             return None;
         }
-        let Some(ctx) = &self.classification_context else {
+        if self.classification_context.is_none() {
             return Some(SendStatusAnswer::CannotAnswer);
-        };
-        let asker_id = asker.to_peer_id();
-        if (require_peer_auth || ctx.require_peer_auth)
-            && !ctx.trusted_peers.read().contains(&asker_id)
-        {
+        }
+        if !self.answers_send_status_of(asker, require_peer_auth) {
             return None;
         }
+        let asker_id = asker.to_peer_id();
         let source = self.send_status_source.read().clone();
         let Some(source) = source else {
             return Some(SendStatusAnswer::CannotAnswer);

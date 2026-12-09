@@ -762,6 +762,47 @@ them.
   cancelled floor fails the run whatever else passed. A push or a dispatch
   now gives the job 180 minutes, and a pull request keeps 60. CI only.
 
+- A mob that is stopped or completed keeps its actor when a bound member host
+  declares another capability record. Every status answer of a member host
+  declares the host's whole capability record, and a mob asks each of its
+  bound hosts for its status every five seconds, in every phase. A mob takes
+  a record that differs from the one it holds only while it runs. In a mob
+  that was stopped or completed, the refusal of the declared record ended the
+  mob's actor: its status and every later command answered a durability
+  fail-stop (`DurabilityFailStop`) whose cause reads "periodic host
+  capability refresh: authenticated host facts for '<host>' could not
+  converge durably ... rejected RefreshHostCapabilities ... guard rejected
+  transition from phase Stopped" (or `Completed`). A restart of the
+  controlling process brought the mob back for five seconds, at every start.
+  A bind of the already bound host (`rkat mob bind-host`, `mob/bind_host`,
+  `MobHandle::bind_host`) ended the actor the same way. Any change of the
+  record a host declares triggers it: its release version, which every
+  upgrade of the host changes, its protocol window, its provider set and its
+  feature flags.
+
+  Nothing had been written when the record was refused. A refresh of a bound
+  host's record now ends the actor only from its durable write on. In a mob
+  that does not run the refresh waits: the record the mob holds stays (it is
+  the one `rkat mob hosts` shows), the host stays reachable, the rest of the
+  status answer is handled as it is for a host that declares the recorded
+  record, and the first status poll after the mob runs again takes the
+  declared record. The log says so once at WARN for a declared record and at
+  DEBUG at the polls after it. Any other failure before the write, a failed
+  read of the stored record for one, is an ordinary error of that status
+  poll (the host's observation is marked failed and the next poll asks
+  again) or of that bind (the bind answers the error). A bind of an already
+  bound host that declares another record is refused while the mob does not
+  run ("host '<host>' is bound and declares another capability record than
+  the recorded one ...") and goes through once it runs; a bind that meets
+  the recorded record goes through in a stopped mob as before.
+
+  The defect is in 0.9.21 and, by its source, in every earlier release that
+  has member hosts (0.9.0 on). The controlling side takes the fix: upgrade
+  the gateway, the process that runs the mob, before or together with its
+  member hosts. A gateway on an earlier release whose stopped or completed
+  mob has a host that was upgraded first ends that mob's actor five seconds
+  after each start until the gateway is upgraded.
+
 - Image terminal classification guards now select exactly one outcome when
   provider HTTP status and error code imply different failures. Existing
   dispatch priority is preserved: timeout precedes HTTP cancellation, which

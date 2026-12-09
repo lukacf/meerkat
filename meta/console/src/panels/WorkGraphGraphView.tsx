@@ -619,6 +619,16 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
           </ul>
         </DrawerSection>
       ) : null}
+      {entry?.waitsUnseen ? (
+        // The runtime says the item waits, on nothing the panel holds.
+        <DrawerSection label="Waits on" testId="workgraph-drawer:waits-unseen">
+          <p className="workgraph-drawer__empty">
+            {model.finishedHeld
+              ? "An item that is not shown here."
+              : "An item that is not shown: one that failed or was cancelled still holds this item back, and is hidden with the finished items."}
+          </p>
+        </DrawerSection>
+      ) : null}
       {dependents.length > 0 ? (
         <DrawerSection label="Unblocks" count={dependents.length} testId="workgraph-drawer:unblocks">
           <ul className="workgraph-drawer__links">

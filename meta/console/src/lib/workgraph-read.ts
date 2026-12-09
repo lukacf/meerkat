@@ -169,12 +169,16 @@ export async function readWorkGraphFinishedCounts(read: WorkGraphSnapshotReader)
 }
 
 /// What one read of the panel remembers for the next: the counts of
-/// finished items and the working set they were read beside.
+/// finished items and the working set they were read beside, and the items
+/// asked for by id that the runtime did not give.
 export interface WorkGraphPanelReadMemory {
   /// The ids of the working set when the counts were read; null when no
   /// count is held.
   countedIds: ReadonlySet<string> | null;
   finishedCounts: WorkGraphFinishedCounts | null;
+  /// Items a person had open that the runtime did not give this reader by
+  /// id: while they are still asked for they are not read again.
+  unreadable?: ReadonlySet<string>;
 }
 
 export interface WorkGraphPanelRead {
@@ -184,7 +188,14 @@ export interface WorkGraphPanelRead {
   /// that does not count.
   finishedCounts: WorkGraphFinishedCounts | null;
   memory: WorkGraphPanelReadMemory;
+  /// The ids of the items read on their own (`keep`): the read of the items
+  /// did not hold them. They are in `ledger.items`, without their links.
+  kept: string[];
 }
+
+/// Reads one item by its id: the item, or null when the runtime says this
+/// reader has no such item. Rejects when the read itself failed.
+export type WorkGraphItemReader = (itemId: string) => Promise<WorkGraphWireItem | null>;
 
 export interface WorkGraphPanelReadOptions {
   limit: number;
@@ -195,6 +206,12 @@ export interface WorkGraphPanelReadOptions {
   /// joined or left the working set since they were counted.
   counts: "always" | "changed";
   previous: WorkGraphPanelReadMemory | null;
+  /// Items a person has open. They are held whatever their status: one that
+  /// the read of the items does not hold (it finished, or it was never
+  /// among them) is read by its id, so an open drawer stays open and a link
+  /// to a finished item opens it without the finished rows being read.
+  keep?: readonly string[];
+  readItem?: WorkGraphItemReader;
 }
 
 function sameIds(left: ReadonlySet<string> | null, right: ReadonlySet<string>): boolean {
@@ -203,31 +220,72 @@ function sameIds(left: ReadonlySet<string> | null, right: ReadonlySet<string>): 
   return true;
 }
 
+const idsOf = (items: readonly WorkGraphWireItem[]): Set<string> =>
+  new Set(items.map((item) => item.id).filter((id): id is string => typeof id === "string" && id !== ""));
+
+/// Adds the items of `keep` that `ledger` lacks, each read by its id. An
+/// item the runtime does not give is remembered for as long as it is asked
+/// for, and not read again; a read that failed is skipped this time.
+async function keepItems(
+  ledger: WorkGraphLedgerRead,
+  options: WorkGraphPanelReadOptions,
+): Promise<{ ledger: WorkGraphLedgerRead; kept: string[]; unreadable: ReadonlySet<string> }> {
+  const wanted = [...new Set(options.keep ?? [])].filter((id) => id !== "");
+  const unreadable = new Set([...(options.previous?.unreadable ?? [])].filter((id) => wanted.includes(id)));
+  if (!options.readItem || wanted.length === 0) return { ledger, kept: [], unreadable };
+  const held = idsOf(ledger.items);
+  const kept: string[] = [];
+  const extra: WorkGraphWireItem[] = [];
+  for (const id of wanted) {
+    if (held.has(id) || unreadable.has(id)) continue;
+    let item: WorkGraphWireItem | null;
+    try {
+      item = await options.readItem(id);
+    } catch {
+      continue;
+    }
+    if (item && item.id === id) {
+      extra.push(item);
+      kept.push(id);
+    } else {
+      unreadable.add(id);
+    }
+  }
+  return { ledger: extra.length ? { ...ledger, items: [...ledger.items, ...extra] } : ledger, kept, unreadable };
+}
+
 /// One read of the panel: the working set and, when they are due, the counts
 /// of finished items; or, once a person asked for finished items, their rows.
+/// An item a person has open is read by its id when the items lack it.
 export async function readWorkGraphPanel(
   read: WorkGraphSnapshotReader,
   options: WorkGraphPanelReadOptions,
 ): Promise<WorkGraphPanelRead> {
   if (options.finished) {
+    const held = await keepItems(await readWorkGraphLedger(read, options.limit), options);
     return {
-      ledger: await readWorkGraphLedger(read, options.limit),
+      ledger: held.ledger,
       finishedCounts: null,
-      memory: { countedIds: null, finishedCounts: null },
+      memory: { countedIds: null, finishedCounts: null, unreadable: held.unreadable },
+      kept: held.kept,
     };
   }
-  const ledger = await readWorkGraphWorkingSet(read, options.limit);
-  const ids = new Set(ledger.items.map((item) => item.id).filter((id): id is string => typeof id === "string" && id !== ""));
+  const workingSet = await readWorkGraphWorkingSet(read, options.limit);
+  const ids = idsOf(workingSet.items);
   const previous = options.previous;
   // An item that finished left the working set and one that was created
   // joined it: either changes the counts. A change inside an unfinished item
   // changes none.
   const due = options.counts === "always" || !previous?.finishedCounts || !sameIds(previous.countedIds, ids);
-  if (!due) {
-    return { ledger, finishedCounts: previous.finishedCounts, memory: previous };
-  }
-  const finishedCounts = await readWorkGraphFinishedCounts(read);
-  return { ledger, finishedCounts, memory: { countedIds: finishedCounts ? ids : null, finishedCounts } };
+  const finishedCounts = due ? await readWorkGraphFinishedCounts(read) : previous.finishedCounts;
+  const countedIds = due ? (finishedCounts ? ids : null) : previous.countedIds;
+  const held = await keepItems(workingSet, options);
+  return {
+    ledger: held.ledger,
+    finishedCounts,
+    memory: { countedIds, finishedCounts, unreadable: held.unreadable },
+    kept: held.kept,
+  };
 }
 
 /// What the panel says when the ledger did not fit its read; null when it
@@ -293,6 +351,11 @@ export interface WorkGraphActivityRead {
   /// newer than the ones here may exist, so an empty `events` is then not
   /// "no activity".
   cut: boolean;
+  /// The read began at the start of the ledger. Otherwise it began `limit`
+  /// sequence numbers behind the snapshot's mark, and that mark also counts
+  /// events this read does not return: an empty answer then says that the
+  /// recent window holds no event, not that the ledger holds none.
+  fromStart: boolean;
 }
 
 /// Reads the ledger's recent events for the panel's activity. A page the
@@ -306,6 +369,7 @@ export async function readWorkGraphActivity(
 ): Promise<WorkGraphActivityRead> {
   const maxPages = Math.max(1, options.maxPages ?? WORKGRAPH_ACTIVITY_PAGES);
   let params = workGraphEventsParams(options.highWaterMark, options.limit);
+  const fromStart = typeof params.after_seq !== "number" || params.after_seq <= 0;
   const events: WorkGraphWireEvent[] = [];
   let cut = false;
   for (let page = 0; page < maxPages; page += 1) {
@@ -330,5 +394,5 @@ export async function readWorkGraphActivity(
     if (next === null || (typeof params.after_seq === "number" && next <= params.after_seq)) break;
     params = { limit: params.limit, after_seq: next };
   }
-  return { events: [...events].reverse(), cut };
+  return { events: [...events].reverse(), cut, fromStart };
 }

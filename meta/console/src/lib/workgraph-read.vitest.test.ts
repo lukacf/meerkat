@@ -297,6 +297,104 @@ describe("readWorkGraphPanel", () => {
   });
 });
 
+describe("readWorkGraphPanel, the item a person has open", () => {
+  const ledgerOf = () => [item("a"), item("b", "in_progress"), item("done", "completed"), item("dropped", "cancelled")];
+  /// A read by id over the same ledger, with the ids it was asked for.
+  function byId(ledger: WorkGraphWireItem[], options: { fail?: boolean } = {}) {
+    const asked: string[] = [];
+    const readItem = async (id: string) => {
+      asked.push(id);
+      if (options.fail) throw new Error("the read failed");
+      return ledger.find((entry) => entry.id === id) ?? null;
+    };
+    return { readItem, asked };
+  }
+  const base = { limit: 1000, finished: false, counts: "changed" } as const;
+
+  it("reads a finished item by its id when the working set lacks it, and no finished row", async () => {
+    const ledger = ledgerOf();
+    const { read, calls } = door(ledger);
+    const { readItem, asked } = byId(ledger);
+    const result = await readWorkGraphPanel(read, { ...base, previous: null, keep: ["done"], readItem });
+    expect(asked).toEqual(["done"]);
+    expect(result.kept).toEqual(["done"]);
+    expect(result.ledger.items.map((entry) => entry.id)).toEqual(["a", "b", "done"]);
+    // The working set alone was read: the finished rows were not.
+    expect(result.ledger.finishedHeld).toBe(false);
+    expect(calls.filter((call) => call.limit > 0)).toEqual([{ limit: 1000 }]);
+    // The counts are the runtime's, the kept item among them.
+    expect(result.finishedCounts).toEqual({ completed: 1, cancelled: 1, failed: 0 });
+  });
+
+  it("reads nothing by id for an item the working set holds", async () => {
+    const ledger = ledgerOf();
+    const { read } = door(ledger);
+    const { readItem, asked } = byId(ledger);
+    const result = await readWorkGraphPanel(read, { ...base, previous: null, keep: ["b"], readItem });
+    expect(asked).toEqual([]);
+    expect(result.kept).toEqual([]);
+    expect(result.ledger.items.map((entry) => entry.id)).toEqual(["a", "b"]);
+  });
+
+  it("does not count the finished items again because a finished item is kept", async () => {
+    const ledger = ledgerOf();
+    const { read, calls } = door(ledger);
+    const { readItem } = byId(ledger);
+    const first = await readWorkGraphPanel(read, { ...base, previous: null });
+    expect(calls.length).toBe(4);
+    // The same working set, and now a person has a finished item open.
+    const second = await readWorkGraphPanel(read, { ...base, previous: first.memory, keep: ["done"], readItem });
+    expect(calls.length).toBe(5);
+    expect(second.kept).toEqual(["done"]);
+    // And at the next signal: one read of the items, one by id.
+    await readWorkGraphPanel(read, { ...base, previous: second.memory, keep: ["done"], readItem });
+    expect(calls.length).toBe(6);
+  });
+
+  it("asks once for an item the runtime does not give, for as long as it is asked for", async () => {
+    const ledger = ledgerOf();
+    const { read } = door(ledger);
+    const { readItem, asked } = byId(ledger);
+    const first = await readWorkGraphPanel(read, { ...base, previous: null, keep: ["gone"], readItem });
+    expect(asked).toEqual(["gone"]);
+    expect(first.kept).toEqual([]);
+    expect([...(first.memory.unreadable ?? [])]).toEqual(["gone"]);
+    // Still asked for: not read again.
+    const second = await readWorkGraphPanel(read, { ...base, previous: first.memory, keep: ["gone"], readItem });
+    expect(asked).toEqual(["gone"]);
+    expect([...(second.memory.unreadable ?? [])]).toEqual(["gone"]);
+    // No longer asked for: forgotten, so a later link to it is read anew.
+    const third = await readWorkGraphPanel(read, { ...base, previous: second.memory, keep: [], readItem });
+    expect([...(third.memory.unreadable ?? [])]).toEqual([]);
+    await readWorkGraphPanel(read, { ...base, previous: third.memory, keep: ["gone"], readItem });
+    expect(asked).toEqual(["gone", "gone"]);
+  });
+
+  it("skips an item whose read by id failed, and reads it again next time", async () => {
+    const ledger = ledgerOf();
+    const { read } = door(ledger);
+    const failing = byId(ledger, { fail: true });
+    const first = await readWorkGraphPanel(read, { ...base, previous: null, keep: ["done"], readItem: failing.readItem });
+    expect(first.kept).toEqual([]);
+    expect(first.ledger.items.map((entry) => entry.id)).toEqual(["a", "b"]);
+    expect([...(first.memory.unreadable ?? [])]).toEqual([]);
+    const working = byId(ledger);
+    const second = await readWorkGraphPanel(read, { ...base, previous: first.memory, keep: ["done"], readItem: working.readItem });
+    expect(second.kept).toEqual(["done"]);
+  });
+
+  it("keeps an item the page of every status lacks as well", async () => {
+    // Three finished items updated most recently, and a page of two.
+    const ledger = [item("new-1", "completed"), item("new-2", "completed"), item("old", "completed"), item("open")];
+    const { read } = door(ledger);
+    const { readItem, asked } = byId(ledger);
+    const result = await readWorkGraphPanel(read, { limit: 2, finished: true, counts: "changed", previous: null, keep: ["old"], readItem });
+    expect(asked).toEqual(["old"]);
+    expect(result.ledger.items.map((entry) => entry.id).sort()).toEqual(["new-1", "new-2", "old", "open"]);
+    expect(result.ledger.finishedHeld).toBe(true);
+  });
+});
+
 describe("workGraphLedgerNotice", () => {
   it("says nothing while the working set fits one read", () => {
     expect(workGraphLedgerNotice({ truncated: false, total: null, liveTotal: 20, liveComplete: true, finishedHeld: false }, 20, 0)).toBe(null);
@@ -334,6 +432,8 @@ describe("readWorkGraphActivity", () => {
     expect(calls).toEqual([{ limit: 200, after_seq: 103 }]);
     expect(seqs(activity.events)).toEqual([303, 302, 301]);
     expect(activity.cut).toBe(false);
+    // It began behind the newest event, not at the start of the ledger.
+    expect(activity.fromStart).toBe(false);
   });
 
   it("follows the cursor of a page that was cut", async () => {
@@ -387,6 +487,8 @@ describe("readWorkGraphActivity", () => {
     expect(calls).toEqual([{ limit: 3, after_seq: 0 }, { limit: 3, after_seq: 3 }]);
     expect(seqs(activity.events)).toEqual([3, 2, 1]);
     expect(activity.cut).toBe(false);
+    // The window reaches back to the first event: the read is of the whole ledger.
+    expect(activity.fromStart).toBe(true);
   });
 
   it("takes a short page from such a runtime as the whole window", async () => {
@@ -402,6 +504,7 @@ describe("readWorkGraphActivity", () => {
     expect(calls).toEqual([{ limit: 200 }]);
     expect(activity.events).toEqual([]);
     expect(activity.cut).toBe(false);
+    expect(activity.fromStart).toBe(true);
   });
 
   it("takes no answer as activity that was not read, never as none", async () => {

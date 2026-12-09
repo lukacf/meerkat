@@ -58454,6 +58454,7 @@ function workGraphBlockedByText(titles) {
   if (titles.length === 0) return "";
   return titles.length > 1 ? "Blocked by ".concat(titles[0], " and ").concat(plural(titles.length - 1, "other")) : "Blocked by ".concat(titles[0]);
 }
+var WORKGRAPH_WAITS_UNSEEN_TEXT = "Waits on an item that is not shown";
 function linkId(kind, from, to) {
   return "".concat(kind, ":").concat(from, ":").concat(to);
 }
@@ -58691,6 +58692,7 @@ function buildWorkGraphModel(input) {
     const ownFrame = frameId === id;
     const breadcrumb = !ownFrame && parentId && parentId !== frameId ? byId.get(parentId)?.title || "Untitled work item" : null;
     const ready = readySet ? readySet.has(id) && unresolvedBlockerIds.length === 0 && storedBlockerCount(item) === 0 : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), now3);
+    const waitsUnseen = readySet !== null && !isWorkGraphTerminal(status) && unresolvedBlockerIds.length === 0 && (storedBlockerCount(item) > 0 || status === "open" && !readySet.has(id) && clientReady(item, 0, childIds.map((child) => byId.get(child)), now3));
     items.set(id, {
       id,
       item,
@@ -58709,6 +58711,7 @@ function buildWorkGraphModel(input) {
       unresolvedBlockerIds,
       dependentIds: dependentsOf.get(id) ?? [],
       ready,
+      waitsUnseen,
       critical: criticalSet.has(id),
       bindings: bindingsOf.get(id) ?? []
     });
@@ -58853,7 +58856,7 @@ function workGraphBlockedFoot(model) {
 }
 function workGraphCardMeta(entry, model, options) {
   const priority = entry.item.priority === "high" || entry.item.priority === "low" ? humanizeEnum(entry.item.priority) : "";
-  const blockedBy = entry.unresolvedBlockerIds.length > 0 && !isWorkGraphTerminal(entry.status) ? workGraphBlockedByText(entry.unresolvedBlockerIds.map((id) => model.items.get(id)?.title ?? "an item outside this view")) : "";
+  const blockedBy = entry.unresolvedBlockerIds.length > 0 && !isWorkGraphTerminal(entry.status) ? workGraphBlockedByText(entry.unresolvedBlockerIds.map((id) => model.items.get(id)?.title ?? "an item outside this view")) : entry.waitsUnseen ? WORKGRAPH_WAITS_UNSEEN_TEXT : "";
   const owner = workGraphItemOwner(entry.item, options.directory);
   let who;
   if (entry.status === "completed") {
@@ -58877,8 +58880,14 @@ function hoverText(entry, ownerName) {
   if (entry.item.description) lines.push(entry.item.description);
   return lines.join("\n");
 }
+function workGraphProgressOpen(progress) {
+  return Math.max(0, progress.total - progress.completed - progress.failed);
+}
 function workGraphProgressText(progress, finishedHeld = true) {
-  if (!finishedHeld) return progress.total > 0 ? "".concat(progress.total, " open") : "No open items";
+  if (!finishedHeld) {
+    const open = workGraphProgressOpen(progress);
+    return open > 0 ? "".concat(open, " open") : "No open items";
+  }
   return progress.total > 0 ? "".concat(progress.completed, " of ").concat(progress.total, " done") : "No items yet";
 }
 function workGraphBindingTrailer(bindings, directory, now3) {
@@ -66330,23 +66339,54 @@ function sameIds(left, right) {
   for (const id of right) if (!left.has(id)) return false;
   return true;
 }
+var idsOf = (items) => new Set(items.map((item) => item.id).filter((id) => typeof id === "string" && id !== ""));
+async function keepItems(ledger, options) {
+  const wanted = [...new Set(options.keep ?? [])].filter((id) => id !== "");
+  const unreadable = new Set([...options.previous?.unreadable ?? []].filter((id) => wanted.includes(id)));
+  if (!options.readItem || wanted.length === 0) return { ledger, kept: [], unreadable };
+  const held = idsOf(ledger.items);
+  const kept = [];
+  const extra = [];
+  for (const id of wanted) {
+    if (held.has(id) || unreadable.has(id)) continue;
+    let item;
+    try {
+      item = await options.readItem(id);
+    } catch {
+      continue;
+    }
+    if (item && item.id === id) {
+      extra.push(item);
+      kept.push(id);
+    } else {
+      unreadable.add(id);
+    }
+  }
+  return { ledger: extra.length ? { ...ledger, items: [...ledger.items, ...extra] } : ledger, kept, unreadable };
+}
 async function readWorkGraphPanel(read, options) {
   if (options.finished) {
+    const held2 = await keepItems(await readWorkGraphLedger(read, options.limit), options);
     return {
-      ledger: await readWorkGraphLedger(read, options.limit),
+      ledger: held2.ledger,
       finishedCounts: null,
-      memory: { countedIds: null, finishedCounts: null }
+      memory: { countedIds: null, finishedCounts: null, unreadable: held2.unreadable },
+      kept: held2.kept
     };
   }
-  const ledger = await readWorkGraphWorkingSet(read, options.limit);
-  const ids = new Set(ledger.items.map((item) => item.id).filter((id) => typeof id === "string" && id !== ""));
+  const workingSet = await readWorkGraphWorkingSet(read, options.limit);
+  const ids = idsOf(workingSet.items);
   const previous3 = options.previous;
   const due = options.counts === "always" || !previous3?.finishedCounts || !sameIds(previous3.countedIds, ids);
-  if (!due) {
-    return { ledger, finishedCounts: previous3.finishedCounts, memory: previous3 };
-  }
-  const finishedCounts = await readWorkGraphFinishedCounts(read);
-  return { ledger, finishedCounts, memory: { countedIds: finishedCounts ? ids : null, finishedCounts } };
+  const finishedCounts = due ? await readWorkGraphFinishedCounts(read) : previous3.finishedCounts;
+  const countedIds = due ? finishedCounts ? ids : null : previous3.countedIds;
+  const held = await keepItems(workingSet, options);
+  return {
+    ledger: held.ledger,
+    finishedCounts,
+    memory: { countedIds, finishedCounts, unreadable: held.unreadable },
+    kept: held.kept
+  };
 }
 function workGraphLedgerNotice(ledger, held, finishedHeld) {
   if (!ledger.truncated) return null;
@@ -66370,6 +66410,7 @@ var WORKGRAPH_ACTIVITY_PAGES = 4;
 async function readWorkGraphActivity(read, options) {
   const maxPages = Math.max(1, options.maxPages ?? WORKGRAPH_ACTIVITY_PAGES);
   let params = workGraphEventsParams(options.highWaterMark, options.limit);
+  const fromStart = typeof params.after_seq !== "number" || params.after_seq <= 0;
   const events = [];
   let cut = false;
   for (let page = 0; page < maxPages; page += 1) {
@@ -66391,7 +66432,7 @@ async function readWorkGraphActivity(read, options) {
     if (next === null || typeof params.after_seq === "number" && next <= params.after_seq) break;
     params = { limit: params.limit, after_seq: next };
   }
-  return { events: [...events].reverse(), cut };
+  return { events: [...events].reverse(), cut, fromStart };
 }
 
 // src/lib/workgraph-refresh.ts
@@ -89574,15 +89615,18 @@ function applyWorkGraphFilter(model, filter, options = {}) {
   const statusCounts = new Map(offered.map((chip) => [chip, 0]));
   const holderCounts = /* @__PURE__ */ new Map();
   const labelCounts = /* @__PURE__ */ new Map();
+  const counted = options.unheld !== void 0;
   for (const id of model.order) {
     const entry = model.items.get(id);
     const terminal = isWorkGraphTerminal(entry.status);
-    if (terminal) finished += 1;
+    if (terminal && !counted) finished += 1;
     if (terminal && !filter.showFinished && !underOpenedGoal(entry)) {
-      hidden.total += 1;
-      if (entry.status === "completed") hidden.completed += 1;
-      else if (entry.status === "cancelled") hidden.cancelled += 1;
-      else hidden.failed += 1;
+      if (!counted) {
+        hidden.total += 1;
+        if (entry.status === "completed") hidden.completed += 1;
+        else if (entry.status === "cancelled") hidden.cancelled += 1;
+        else hidden.failed += 1;
+      }
       continue;
     }
     inScope += 1;
@@ -90077,6 +90121,10 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity, items, doneB
           const blocker = model.items.get(id);
           return blocker ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(ItemLinkRow, { entry: blocker, meta: linkMeta(blocker, directory), onSelect: select }, id) : /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("li", { className: "workgraph-drawer__link is-missing", children: "An item outside this view" }, id);
         }) }) }) : null,
+        entry?.waitsUnseen ? (
+          // The runtime says the item waits, on nothing the panel holds.
+          /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(DrawerSection, { label: "Waits on", testId: "workgraph-drawer:waits-unseen", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: model.finishedHeld ? "An item that is not shown here." : "An item that is not shown: one that failed or was cancelled still holds this item back, and is hidden with the finished items." }) })
+        ) : null,
         dependents.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(DrawerSection, { label: "Unblocks", count: dependents.length, testId: "workgraph-drawer:unblocks", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("ul", { className: "workgraph-drawer__links", children: dependents.map((dependent) => /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(ItemLinkRow, { entry: dependent, meta: linkMeta(dependent, directory), onSelect: select }, dependent.id)) }) }) : null,
         onFocus && entry && (blockers.some((id) => model.items.has(id)) || dependents.length > 0) ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("div", { className: "workgraph-drawer__focus", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
           Button,
@@ -90518,7 +90566,7 @@ var WORKGRAPH_CHIP_TONES = {
   cancelled: void 0,
   failed: "crit"
 };
-var HOST_READ_ACTIVITY = { state: "read", cut: false, readAt: null };
+var HOST_READ_ACTIVITY = { state: "read", cut: false, readAt: null, fromStart: true };
 var WORKGRAPH_ACTIVITY_FRESH_MS = 3e4;
 function createWorkGraphRefreshSequencer() {
   let latest = 0;
@@ -90586,6 +90634,7 @@ function ItemRow2({
   selected,
   onOpen,
   blockers,
+  waitsUnseen,
   bindings,
   canManage,
   handlers: handlers2,
@@ -90615,7 +90664,7 @@ function ItemRow2({
       lead: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(StatusSquare, { status, size: 12 }),
       title: item.title || "Untitled work item",
       titleAttr: item.description || item.title || void 0,
-      subtitle: blockers?.length && !isWorkGraphTerminal(status) ? workGraphBlockedByText(blockers) : void 0,
+      subtitle: isWorkGraphTerminal(status) ? void 0 : blockers?.length ? workGraphBlockedByText(blockers) : waitsUnseen ? WORKGRAPH_WAITS_UNSEEN_TEXT : void 0,
       meta: /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(import_jsx_runtime119.Fragment, { children: [
         /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-row__status", children: workGraphStatusWord(status) }),
         /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(PriorityChip, { priority: item.priority, className: "workgraph-row__priority" }),
@@ -90700,7 +90749,7 @@ function GoalCard({
                 size: 16
               }
             ) : null,
-            model.finishedHeld ? "".concat(progress.completed, " of ").concat(progress.total, " done") : "".concat(progress.total, " open")
+            model.finishedHeld ? "".concat(progress.completed, " of ").concat(progress.total, " done") : "".concat(workGraphProgressOpen(progress), " open")
           ] }) : null,
           /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("span", { className: "workgraph-goal__chips", children: [
             /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(PriorityChip, { priority: item.priority }),
@@ -90709,7 +90758,7 @@ function GoalCard({
           actions ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-goal__actions", children: actions }) : null,
           owner ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-goal__owner" }) : null
         ] }),
-        goalBlockers?.length && !isWorkGraphTerminal(status) ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("p", { className: "workgraph-goal__blocked", children: workGraphBlockedByText(goalBlockers) }) : null,
+        goalBlockers?.length && !isWorkGraphTerminal(status) ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("p", { className: "workgraph-goal__blocked", children: workGraphBlockedByText(goalBlockers) }) : model.items.get(itemId2)?.waitsUnseen ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("p", { className: "workgraph-goal__blocked", children: WORKGRAPH_WAITS_UNSEEN_TEXT }) : null,
         bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("div", { className: "workgraph-goal__bindings", children: bindings.map((binding, index3) => /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
           WorkGraphAttentionRow,
           {
@@ -90728,6 +90777,7 @@ function GoalCard({
             selected: selectedId === row.itemId,
             onOpen,
             blockers: blockers.get(row.itemId),
+            waitsUnseen: model.items.get(row.itemId)?.waitsUnseen,
             bindings: bindingsOf(row.itemId),
             canManage,
             handlers: handlers2,
@@ -90796,7 +90846,8 @@ function activityOffer(activity, onRead) {
   ] });
 }
 function noActivityText(activity) {
-  return activity.cut ? "Activity was not read in full." : "No activity yet";
+  if (activity.cut) return "Activity was not read in full.";
+  return activity.fromStart ? "No activity yet" : "No activity in the recent window.";
 }
 function ActivityStrip({
   events,
@@ -90888,6 +90939,7 @@ function WorkGraphPanel({
   canManage,
   onRefresh,
   onWantFinished,
+  onKeepItem,
   onReadActivity,
   onClaim,
   onClose,
@@ -90964,30 +91016,47 @@ function WorkGraphPanel({
     setSelectedId(itemId2);
     if (itemId2) setActivityOpen(false);
   };
-  const readSerial = import_react94.default.useRef({ items: data.items, serial: 0 });
-  if (readSerial.current.items !== data.items) {
-    readSerial.current = { items: data.items, serial: readSerial.current.serial + 1 };
-  }
   const [revealRequest, setRevealRequest] = import_react94.default.useState(null);
   const focusWorkItem = (itemId2) => {
     setViewMode("graph");
     setFocusChoice(null);
     select(itemId2);
-    setRevealRequest({ id: itemId2, since: readSerial.current.serial });
+    setRevealRequest({ id: itemId2 });
   };
   useNavigationFocus("work-item", focusWorkItem);
-  const revealMissing = revealRequest !== null && !model.items.has(revealRequest.id);
+  const pane = import_react94.default.useId();
+  const toldKeep = import_react94.default.useRef(void 0);
   import_react94.default.useEffect(() => {
-    if (revealMissing && finishedHeld && revealRequest && readSerial.current.serial !== revealRequest.since) setRevealRequest(null);
-  }, [revealMissing, finishedHeld, revealRequest, model]);
-  const selectedFinished = selected !== null && isWorkGraphTerminal(model.items.get(selected)?.status ?? "open");
-  const wantFinished = filter.showFinished || filter.openedGoals.length > 0 || revealMissing || selectedFinished;
+    if (toldKeep.current === selectedId) return;
+    toldKeep.current = selectedId;
+    onKeepItem?.(selectedId, pane);
+  }, [selectedId, onKeepItem, pane]);
+  const loadedOnce = Boolean(data.capturedAt);
+  const openedHeld = import_react94.default.useMemo(
+    () => filter.openedGoals.filter((id) => model.items.has(id)),
+    [filter.openedGoals, model]
+  );
+  import_react94.default.useEffect(() => {
+    if (!loadedOnce || openedHeld.length === filter.openedGoals.length) return;
+    setFilter({ ...filter, openedGoals: openedHeld });
+  }, [loadedOnce, openedHeld, filter]);
+  const wantFinished = filter.showFinished || openedHeld.length > 0;
   const toldWantFinished = import_react94.default.useRef(null);
   import_react94.default.useEffect(() => {
     if (toldWantFinished.current === wantFinished) return;
     toldWantFinished.current = wantFinished;
-    onWantFinished?.(wantFinished);
-  }, [wantFinished, onWantFinished]);
+    onWantFinished?.(wantFinished, pane);
+  }, [wantFinished, onWantFinished, pane]);
+  const hostCalls = import_react94.default.useRef({ onWantFinished, onKeepItem });
+  hostCalls.current = { onWantFinished, onKeepItem };
+  import_react94.default.useEffect(() => () => {
+    hostCalls.current.onWantFinished?.(false, pane);
+    hostCalls.current.onKeepItem?.(null, pane);
+  }, [pane]);
+  const unreadable = data.unreadableItemIds;
+  import_react94.default.useEffect(() => {
+    if (selectedId && unreadable?.includes(selectedId)) setSelectedId(null);
+  }, [selectedId, unreadable]);
   const activity = data.activity ?? HOST_READ_ACTIVITY;
   const readActivity = data.activity && onReadActivity ? onReadActivity : void 0;
   import_react94.default.useEffect(() => {
@@ -91037,7 +91106,8 @@ function WorkGraphPanel({
   const counts = model.counts;
   const finishedFigures = finishedHeld ? { completed: counts.completed, cancelled: counts.cancelled, failed: counts.failed, known: true } : data.finishedCounts ? { ...data.finishedCounts, known: true } : { completed: 0, cancelled: 0, failed: 0, known: false };
   const finishedTotal = finishedFigures.completed + finishedFigures.cancelled + finishedFigures.failed;
-  const ledgerTotal = finishedHeld ? counts.total : counts.total + finishedTotal;
+  const liveCount = counts.total - counts.completed - counts.cancelled - counts.failed;
+  const ledgerTotal = finishedHeld ? counts.total : liveCount + finishedTotal;
   const ledgerHasItems = model.items.size > 0 || finishedTotal > 0 || loaded2 && !finishedFigures.known;
   const finishedPending = wantFinished && !finishedHeld;
   const showFigures = !data.denied && !loading && ledgerHasItems;
@@ -91253,6 +91323,7 @@ function WorkGraphPanel({
           selected: selected === group.root.itemId,
           onOpen: openItem,
           blockers: blockers.get(group.root.itemId),
+          waitsUnseen: model.items.get(group.root.itemId)?.waitsUnseen,
           bindings: [],
           canManage,
           handlers: handlers2,
@@ -91319,7 +91390,7 @@ function WorkGraphPanel({
     );
   }
   const summary = data.denied ? [] : loading ? [{ key: "loading", text: "Loading work items", announce: false }] : [
-    { key: "items", text: finishedFigures.known ? plural(ledgerTotal, "item") : plural(counts.total, "open item") },
+    { key: "items", text: finishedFigures.known ? plural(ledgerTotal, "item") : plural(liveCount, "open item") },
     counts.inProgress ? { key: "in-progress", text: "".concat(counts.inProgress, " in progress"), tone: "live" } : null,
     counts.blocked ? { key: "blocked", text: "".concat(counts.blocked, " blocked"), tone: "warn" } : null,
     finishedFigures.failed ? { key: "failed", text: "".concat(finishedFigures.failed, " failed"), tone: "crit" } : null,
@@ -91515,7 +91586,7 @@ function WorkGraphPanel({
           {
             hero: true,
             label: "Open",
-            value: counts.total,
+            value: liveCount,
             foot: "finished items are not counted",
             testId: "workgraph-glance:done"
           }
@@ -101749,7 +101820,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "7d9f67c21645".trim() : "";
+  const named = true ? "f445f3e03861".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -104482,7 +104553,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   });
   const [memoryData, setMemoryData] = import_react111.default.useState(emptyMemoryPanelData);
   const [workGraphData, setWorkGraphData] = import_react111.default.useState(emptyWorkGraphPanelData);
-  const workGraphWantsFinishedRef = import_react111.default.useRef(false);
+  const workGraphFinishedWishesRef = import_react111.default.useRef(/* @__PURE__ */ new Map());
+  const workGraphKeptItemsRef = import_react111.default.useRef(/* @__PURE__ */ new Map());
+  const workGraphHeldIdsRef = import_react111.default.useRef(/* @__PURE__ */ new Set());
   const workGraphReadMemoryRef = import_react111.default.useRef(null);
   const workGraphEventMarkRef = import_react111.default.useRef(void 0);
   const workGraphActivityAskedRef = import_react111.default.useRef(false);
@@ -104492,6 +104565,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     memoryDetailRequestRef.current += 1;
     setMemoryData(emptyMemoryPanelData());
     setWorkGraphData(emptyWorkGraphPanelData());
+    workGraphHeldIdsRef.current = /* @__PURE__ */ new Set();
     workGraphReadMemoryRef.current = null;
     workGraphEventMarkRef.current = void 0;
     workGraphActivityAskedRef.current = false;
@@ -106828,7 +106902,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setWorkGraphData((current) => ({
         ...current,
         events: activity.events,
-        activity: { state: "read", cut: activity.cut, readAt: Date.now() }
+        activity: { state: "read", cut: activity.cut, readAt: Date.now(), fromStart: activity.fromStart }
       }));
     } catch {
       if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
@@ -106855,9 +106929,23 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           ),
           {
             limit: WORKGRAPH_SNAPSHOT_LIMIT,
-            finished: workGraphWantsFinishedRef.current,
+            finished: [...workGraphFinishedWishesRef.current.values()].some(Boolean),
             counts: by === "signal" ? "changed" : "always",
-            previous: workGraphReadMemoryRef.current
+            previous: workGraphReadMemoryRef.current,
+            keep: [...workGraphKeptItemsRef.current.values()],
+            readItem: async (id) => {
+              try {
+                const answer = await executeHeadlessCommand(
+                  CONSOLE_COMMAND_NAMES2.workgraphGet,
+                  workGraphTarget,
+                  { id }
+                );
+                return answer?.item ?? null;
+              } catch (err) {
+                if (jsonRpcErrorCode(err) === null) throw err;
+                return null;
+              }
+            }
           }
         );
       } catch (err) {
@@ -106867,6 +106955,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
       const ledger = read?.ledger ?? null;
       workGraphReadMemoryRef.current = read?.memory ?? null;
+      workGraphHeldIdsRef.current = new Set(
+        (ledger?.items ?? []).map((item) => item.id).filter((id) => typeof id === "string" && id !== "")
+      );
       workGraphEventMarkRef.current = ledger?.eventHighWaterMark;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
       setWorkGraphData((current) => ({
@@ -106891,6 +106982,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         // finished items the runtime counted.
         finishedHeld: ledger?.finishedHeld ?? false,
         finishedCounts: read?.finishedCounts ?? null,
+        // Items a pane has open that the runtime did not give by id: the
+        // pane closes them.
+        unreadableItemIds: [...read?.memory.unreadable ?? []],
         unavailable: false,
         denied,
         error: null
@@ -106914,10 +107008,20 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
   workGraphSignalRefreshRef.current = () => refreshWorkGraphData("signal");
-  const setWorkGraphWantsFinished = import_react111.default.useCallback((want) => {
-    if (workGraphWantsFinishedRef.current === want) return;
-    workGraphWantsFinishedRef.current = want;
+  const setWorkGraphWantsFinished = import_react111.default.useCallback((want, pane) => {
+    const wishes = workGraphFinishedWishesRef.current;
+    const before = [...wishes.values()].some(Boolean);
+    if (want) wishes.set(pane, true);
+    else wishes.delete(pane);
+    if (before === [...wishes.values()].some(Boolean)) return;
     void refreshWorkGraphData().catch(() => {
+    });
+  }, [refreshWorkGraphData]);
+  const setWorkGraphKeptItem = import_react111.default.useCallback((itemId2, pane) => {
+    const kept = workGraphKeptItemsRef.current;
+    if (itemId2) kept.set(pane, itemId2);
+    else kept.delete(pane);
+    if (itemId2 && !workGraphHeldIdsRef.current.has(itemId2)) void refreshWorkGraphData().catch(() => {
     });
   }, [refreshWorkGraphData]);
   const queryMemoryRecords = import_react111.default.useCallback(
@@ -109388,6 +109492,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             canManage: canManageWorkGraph,
             onRefresh: () => void refreshWorkGraphData(),
             onWantFinished: setWorkGraphWantsFinished,
+            onKeepItem: setWorkGraphKeptItem,
             onReadActivity: () => void readWorkGraphActivityData().catch(() => {
             }),
             onClaim: workGraphPanelHandlers.onClaim,

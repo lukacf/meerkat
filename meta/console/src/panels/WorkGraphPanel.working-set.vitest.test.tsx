@@ -58,18 +58,29 @@ function workingSet(overrides: Partial<WorkGraphPanelData> = {}): WorkGraphPanel
 
 function mount(snapshot: WorkGraphPanelData) {
   const onWantFinished = vi.fn();
+  const onKeepItem = vi.fn();
   const onReadActivity = vi.fn();
   const element = (next: WorkGraphPanelData) => (
-    <WorkGraphPanel data={next} canManage={false} onRefresh={() => {}} onWantFinished={onWantFinished} onReadActivity={onReadActivity} />
+    <WorkGraphPanel
+      data={next}
+      canManage={false}
+      onRefresh={() => {}}
+      onWantFinished={onWantFinished}
+      onKeepItem={onKeepItem}
+      onReadActivity={onReadActivity}
+    />
   );
   const view = render(element(snapshot));
   fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
-  return { view, onWantFinished, onReadActivity, update: (next: WorkGraphPanelData) => view.rerender(element(next)) };
+  return { view, onWantFinished, onKeepItem, onReadActivity, update: (next: WorkGraphPanelData) => view.rerender(element(next)) };
 }
 
 type View = ReturnType<typeof mount>["view"];
 const scope = (view: View) => view.getByTestId("workgraph-scope").textContent ?? "";
 const text = (view: View, id: string) => (view.getByTestId(id).textContent ?? "").replace(/\s+/g, " ");
+/// What a pane last told its host: the first argument of the last call
+/// (the second names the pane).
+const wants = (spy: ReturnType<typeof vi.fn>) => spy.mock.calls[spy.mock.calls.length - 1]?.[0];
 
 /// The panel keeps a person's choices for the page: put them back.
 function rest(view: View) {
@@ -102,20 +113,20 @@ describe("WorkGraph panel over the working set", () => {
     expect(goal).toContain("3 open");
     expect(goal).not.toContain("done");
     // No finished row was asked for.
-    expect(onWantFinished.mock.calls).toEqual([[false]]);
+    expect(onWantFinished.mock.calls.map((call) => call[0])).toEqual([false]);
   });
 
   it("asks its host for the finished rows when a person shows them, and says so until they arrive", () => {
     const { view, onWantFinished, update } = mount(workingSet());
     fireEvent.click(view.getByTestId("workgraph-show-finished"));
-    expect(onWantFinished).toHaveBeenLastCalledWith(true);
+    expect(wants(onWantFinished)).toBe(true);
     expect(scope(view)).toBe("5 open items · reading finished items…");
     // The rows arrived.
     update(workingSet({ items: [...LIVE, ...FINISHED], edges: [...LIVE_EDGES, parent("notes", "ship"), parent("old-fix", "ship")], finishedHeld: true, finishedCounts: null }));
     expect(scope(view)).toBe("7 items, finished ones included");
     expect(text(view, "workgraph-panel-item:ship")).toContain("1 of 4 done");
     rest(view);
-    expect(onWantFinished).toHaveBeenLastCalledWith(false);
+    expect(wants(onWantFinished)).toBe(false);
   });
 
   it("offers a goal's finished items without a count, and asks for the rows", () => {
@@ -123,9 +134,9 @@ describe("WorkGraph panel over the working set", () => {
     const offer = view.getByTestId("workgraph-goal-finished:ship");
     expect(offer.textContent).toBe("Show finished items");
     fireEvent.click(offer);
-    expect(onWantFinished).toHaveBeenLastCalledWith(true);
+    expect(wants(onWantFinished)).toBe(true);
     rest(view);
-    expect(onWantFinished).toHaveBeenLastCalledWith(false);
+    expect(wants(onWantFinished)).toBe(false);
   });
 
   it("counts what is shown as items, not as open items, once a goal's finished items are opened", () => {
@@ -158,7 +169,7 @@ describe("WorkGraph panel over the working set", () => {
     expect(state.textContent).toContain("3 finished items hidden");
     expect(view.queryByTestId("workgraph-empty")).toBeNull();
     fireEvent.click(view.getByRole("button", { name: "Show finished items" }));
-    expect(onWantFinished).toHaveBeenLastCalledWith(true);
+    expect(wants(onWantFinished)).toBe(true);
     rest(view);
   });
 
@@ -183,50 +194,161 @@ describe("WorkGraph panel over the working set", () => {
   });
 });
 
-describe("WorkGraph panel, a link to an item the working set does not hold", () => {
-  const withFinished = () => workingSet({
-    items: [...LIVE, ...FINISHED],
-    edges: [...LIVE_EDGES, parent("notes", "ship"), parent("old-fix", "ship")],
-    finishedHeld: true,
-    finishedCounts: null,
-  });
+describe("WorkGraph panel, the item a person has open", () => {
+  const NOTES = FINISHED[0];
   function follow(id: string) {
     const onWantFinished = vi.fn();
+    const onKeepItem = vi.fn();
     const element = (snapshot: WorkGraphPanelData) => (
       <NavigationFocusProvider value={{ request: { kind: "work-item", id, serial: 3 }, done: () => {} }}>
-        <WorkGraphPanel data={snapshot} canManage={false} onRefresh={() => {}} onWantFinished={onWantFinished} />
+        <WorkGraphPanel data={snapshot} canManage={false} onRefresh={() => {}} onWantFinished={onWantFinished} onKeepItem={onKeepItem} />
       </NavigationFocusProvider>
     );
     const view = render(element(workingSet()));
-    return { view, onWantFinished, update: (snapshot: WorkGraphPanelData) => view.rerender(element(snapshot)) };
+    return { view, onWantFinished, onKeepItem, update: (snapshot: WorkGraphPanelData) => view.rerender(element(snapshot)) };
   }
   const drawerTitle = (view: View) =>
     view.queryByTestId("workgraph-graph-detail")?.querySelector(".workgraph-graph__detail-title")?.textContent ?? null;
 
-  it("asks for the finished rows, opens the item when they arrive, and keeps them while it is open", () => {
-    const { view, onWantFinished, update } = follow("notes");
-    // The working set does not hold the item: nothing is open yet.
-    expect(onWantFinished).toHaveBeenLastCalledWith(true);
+  it("tells its host which item is open, and when none is", () => {
+    const { view, onKeepItem } = mount(workingSet());
+    expect(wants(onKeepItem)).toBe(null);
+    fireEvent.click(view.getByTestId("workgraph-panel-item:tag"));
+    expect(wants(onKeepItem)).toBe("tag");
+    fireEvent.click(view.getByTestId("workgraph-panel-item:tag"));
+    expect(wants(onKeepItem)).toBe(null);
+  });
+
+  it("asks its host to keep a finished item a link names, and for no finished rows", () => {
+    const { view, onWantFinished, onKeepItem, update } = follow("notes");
+    // The working set does not hold the item: nothing is open yet, the host
+    // is told which item is wanted, and no finished row is asked for.
     expect(drawerTitle(view)).toBe(null);
-    update(withFinished());
+    expect(wants(onKeepItem)).toBe("notes");
+    expect(onWantFinished.mock.calls.map((call) => call[0])).toEqual([false]);
+    // The host read it by its id and holds it beside the working set.
+    update(workingSet({ items: [...LIVE, NOTES] }));
     expect(drawerTitle(view)).toBe("Write the notes");
-    // Finished items stay hidden for the rest of the panel.
+    // It is among the runtime's counts: nothing is counted twice, and
+    // finished items stay hidden.
+    expect(scope(view)).toBe("5 open items · 7 finished items hidden (5 completed, 1 cancelled, 1 failed)");
+    expect(text(view, "workgraph-summary")).toContain("12 items");
     expect(view.getByTestId("workgraph-show-finished").getAttribute("aria-pressed")).toBe("false");
-    // The open item is finished: its row is still wanted, or the next read
-    // of the working set would close its drawer.
-    expect(onWantFinished).toHaveBeenLastCalledWith(true);
+    expect(onWantFinished.mock.calls.map((call) => call[0])).toEqual([false]);
+    // Closing it ends the keeping.
     fireEvent.click(view.getByRole("button", { name: /close/i }));
-    expect(onWantFinished).toHaveBeenLastCalledWith(false);
+    expect(wants(onKeepItem)).toBe(null);
     fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
   });
 
-  it("stops asking when a read that holds the finished rows does not hold the item", () => {
-    const { view, onWantFinished, update } = follow("gone");
-    expect(onWantFinished).toHaveBeenLastCalledWith(true);
-    update(withFinished());
-    expect(onWantFinished).toHaveBeenLastCalledWith(false);
+  it("keeps the drawer of an item that finished while it was open", () => {
+    const { view, onKeepItem, onWantFinished, update } = mount(workingSet());
+    fireEvent.click(view.getByTestId("workgraph-panel-item:tag"));
+    expect(view.getByTestId("workgraph-drawer").textContent).toContain("Tag the commit");
+    // The item was completed: the working set no longer lists it, and the
+    // host, which was told to keep it, read it by its id.
+    const done = { ...LIVE[3], status: "completed", revision: 2 };
+    update(workingSet({
+      items: [...LIVE.filter((entry) => entry.id !== "tag"), done],
+      edges: LIVE_EDGES.filter((edge) => edge.from_id !== "tag"),
+      readyItemIds: ["triage"],
+      finishedCounts: { completed: 6, cancelled: 1, failed: 1 },
+    }));
+    expect(view.getByTestId("workgraph-drawer").textContent).toContain("Tag the commit");
+    expect(view.getByTestId("workgraph-drawer").textContent).toContain("Completed");
+    // The list no longer shows it, and it is not counted twice.
+    expect(view.queryByTestId("workgraph-panel-item:tag")).toBeNull();
+    expect(scope(view)).toBe("4 open items · 8 finished items hidden (6 completed, 1 cancelled, 1 failed)");
+    expect(wants(onKeepItem)).toBe("tag");
+    expect(onWantFinished.mock.calls.map((call) => call[0])).toEqual([false]);
+    fireEvent.click(view.getByRole("button", { name: /close/i }));
+    expect(wants(onKeepItem)).toBe(null);
+  });
+
+  it("lets go of an item the runtime did not give its host", () => {
+    const { view, onKeepItem, update } = follow("gone");
+    expect(wants(onKeepItem)).toBe("gone");
+    update(workingSet({ unreadableItemIds: ["gone"] }));
+    expect(wants(onKeepItem)).toBe(null);
     expect(drawerTitle(view)).toBe(null);
     fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+
+  it("takes its wishes with it when it closes", () => {
+    const { view, onWantFinished, onKeepItem } = mount(workingSet());
+    fireEvent.click(view.getByTestId("workgraph-show-finished"));
+    fireEvent.click(view.getByTestId("workgraph-panel-item:tag"));
+    expect(wants(onWantFinished)).toBe(true);
+    expect(wants(onKeepItem)).toBe("tag");
+    // Put the page's choices back before the pane goes.
+    fireEvent.click(view.getByTestId("workgraph-show-finished"));
+    onWantFinished.mockClear();
+    onKeepItem.mockClear();
+    view.unmount();
+    expect(onWantFinished.mock.calls.map((call) => call[0])).toEqual([false]);
+    expect(onKeepItem.mock.calls.map((call) => call[0])).toEqual([null]);
+  });
+});
+
+describe("WorkGraph panel, a goal whose finished items were opened", () => {
+  it("forgets the goal when the ledger no longer holds it, and stops asking for finished rows", () => {
+    const { view, onWantFinished, update } = mount(workingSet());
+    fireEvent.click(view.getByTestId("workgraph-goal-finished:ship"));
+    expect(wants(onWantFinished)).toBe(true);
+    // Another ledger: the goal is not in it, and nothing on screen could
+    // close it.
+    const other = [item("alpha", 1, { title: "Draft the plan" })];
+    update(workingSet({ items: other, edges: [], readyItemIds: ["alpha"], finishedCounts: { completed: 0, cancelled: 0, failed: 0 } }));
+    expect(wants(onWantFinished)).toBe(false);
+    // The first ledger again: the goal's finished items are not open.
+    update(workingSet());
+    expect(view.getByTestId("workgraph-goal-finished:ship").getAttribute("aria-expanded")).toBe("false");
+    expect(wants(onWantFinished)).toBe(false);
+  });
+});
+
+describe("WorkGraph panel, an item that waits on an item the panel does not hold", () => {
+  const rowText = (view: View, id: string) => text(view, `workgraph-panel-item:${id}`);
+
+  it("says so for an open item the runtime does not call ready, and for no other", () => {
+    // The runtime calls "triage" ready and not "tag": nothing held here
+    // says why (no blocker among the items, no child, no time window).
+    const { view } = mount(workingSet({ readyItemIds: ["triage"] }));
+    expect(rowText(view, "tag")).toContain("Waits on an item that is not shown");
+    expect(rowText(view, "triage")).not.toContain("Waits on");
+    // In progress: it does not wait. Blocked by an item that is held: named.
+    expect(rowText(view, "build")).not.toContain("Waits on");
+    expect(rowText(view, "sign")).toContain("Blocked by Build the binaries");
+    expect(rowText(view, "sign")).not.toContain("Waits on");
+    // The drawer says what kind of item that can be while finished items
+    // are hidden.
+    fireEvent.click(view.getByTestId("workgraph-panel-item:tag"));
+    expect(text(view, "workgraph-drawer:waits-unseen")).toContain("one that failed or was cancelled still holds this item back");
+  });
+
+  it("says so for a blocked item whose blocker the runtime counts and the panel does not hold", () => {
+    const items = [
+      ...LIVE,
+      item("held-back", 30, { title: "Publish the report", status: "blocked", machine_state: { unresolved_blocker_count: 1 } }),
+      item("on-hold", 31, { title: "Order the hardware", status: "blocked" }),
+    ];
+    const { view } = mount(workingSet({ items }));
+    expect(rowText(view, "held-back")).toContain("Waits on an item that is not shown");
+    // Blocked for a reason of its own: the runtime counts no blocker.
+    expect(rowText(view, "on-hold")).not.toContain("Waits on");
+  });
+
+  it("names the blocker instead once finished items are held", () => {
+    const failed = item("broken", 5, { title: "Rebuild the index", status: "failed" });
+    const { view } = mount(workingSet({
+      items: [...LIVE, failed],
+      edges: [...LIVE_EDGES, { kind: "blocks", from_id: "broken", to_id: "tag" }],
+      readyItemIds: ["triage"],
+      finishedHeld: true,
+      finishedCounts: null,
+    }));
+    expect(rowText(view, "tag")).toContain("Blocked by Rebuild the index");
+    expect(rowText(view, "tag")).not.toContain("Waits on");
   });
 });
 
@@ -257,9 +379,17 @@ describe("WorkGraph panel activity", () => {
     expect(view.container.textContent).not.toContain("No activity yet");
   });
 
-  it("says no activity when a whole read gave none", () => {
-    const { view } = mount(workingSet({ activity: { state: "read", cut: false, readAt: Date.now() } }));
+  it("says no activity yet only for a whole read from the start of the ledger that gave none", () => {
+    const { view } = mount(workingSet({ activity: { state: "read", cut: false, readAt: Date.now(), fromStart: true } }));
     expect(view.container.textContent).toContain("No activity yet");
+  });
+
+  it("says that the recent window holds none for a read that began behind the newest event", () => {
+    // The ledger's mark also counts events that are not shown: an empty
+    // window is not an empty ledger.
+    const { view } = mount(workingSet({ activity: { state: "read", cut: false, readAt: Date.now(), fromStart: false } }));
+    expect(view.container.textContent).toContain("No activity in the recent window.");
+    expect(view.container.textContent).not.toContain("No activity yet");
   });
 
   it("asks for the activity when an item is opened, and not again while that read is fresh", () => {

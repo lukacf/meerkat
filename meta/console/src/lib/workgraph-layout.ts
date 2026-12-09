@@ -231,9 +231,16 @@ export interface WorkGraphModelItem {
   /// Known items this one blocks.
   dependentIds: string[];
   ready: boolean;
+  /// The runtime says the item waits, and it waits on nothing held here:
+  /// on an item that is not among the items (see `buildWorkGraphModel`).
+  waitsUnseen: boolean;
   critical: boolean;
   bindings: WorkGraphWireBinding[];
 }
+
+/// What a row, a card and the drawer say of an item that waits on an item
+/// the panel does not hold.
+export const WORKGRAPH_WAITS_UNSEEN_TEXT = "Waits on an item that is not shown";
 
 export interface WorkGraphModelFrame {
   id: string;
@@ -608,6 +615,19 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
     const ready = readySet
       ? readySet.has(id) && unresolvedBlockerIds.length === 0 && storedBlockerCount(item) === 0
       : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)!), now);
+    // The runtime says an unfinished item waits and nothing held here says
+    // on what: no unresolved blocker among the items, and either the
+    // runtime counts a blocker for it, or it is open, not in the ready set
+    // and would be ready by everything held (its children done, its time
+    // window open). It waits on an item that is not among the items here:
+    // over the working set that is one that failed or was cancelled (which
+    // still blocks), or one the read did not reach.
+    const waitsUnseen = readySet !== null
+      && !isWorkGraphTerminal(status)
+      && unresolvedBlockerIds.length === 0
+      && (storedBlockerCount(item) > 0
+        || (status === "open" && !readySet.has(id)
+          && clientReady(item, 0, childIds.map((child) => byId.get(child)!), now)));
     items.set(id, {
       id,
       item,
@@ -626,6 +646,7 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
       unresolvedBlockerIds,
       dependentIds: dependentsOf.get(id) ?? [],
       ready,
+      waitsUnseen,
       critical: criticalSet.has(id),
       bindings: bindingsOf.get(id) ?? [],
     });
@@ -874,7 +895,7 @@ export function workGraphCardMeta(
     : "";
   const blockedBy = entry.unresolvedBlockerIds.length > 0 && !isWorkGraphTerminal(entry.status)
     ? workGraphBlockedByText(entry.unresolvedBlockerIds.map((id) => model.items.get(id)?.title ?? "an item outside this view"))
-    : "";
+    : entry.waitsUnseen ? WORKGRAPH_WAITS_UNSEEN_TEXT : "";
   const owner = workGraphItemOwner(entry.item, options.directory);
   let who: string;
   if (entry.status === "completed") {
@@ -900,11 +921,20 @@ function hoverText(entry: WorkGraphModelItem, ownerName: string): string {
   return lines.join("\n");
 }
 
+/// The unfinished items a progress counts (cancelled ones are not part of
+/// its total).
+export function workGraphProgressOpen(progress: Pick<WorkGraphProgress, "total" | "completed" | "failed">): number {
+  return Math.max(0, progress.total - progress.completed - progress.failed);
+}
+
 /// "3 of 5 done"; a goal with no items reads its own status. While the
 /// finished items are not held (`finishedHeld` false) the items under a
 /// goal are its unfinished ones: "5 open".
 export function workGraphProgressText(progress: WorkGraphProgress, finishedHeld = true): string {
-  if (!finishedHeld) return progress.total > 0 ? `${progress.total} open` : "No open items";
+  if (!finishedHeld) {
+    const open = workGraphProgressOpen(progress);
+    return open > 0 ? `${open} open` : "No open items";
+  }
   return progress.total > 0 ? `${progress.completed} of ${progress.total} done` : "No items yet";
 }
 

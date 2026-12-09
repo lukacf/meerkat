@@ -68,6 +68,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     its items are open ("3 open") where it said how many were done; "done
     today" is shown with finished items. The menu entries "Show done goals"
     and "Show cancelled" are gone.
+  - What the default no longer shows, because the panel holds no finished
+    item then: an item that waits on a failed or cancelled item (which
+    still holds it back) no longer names it, and says "Waits on an item
+    that is not shown" in its row, card and drawer; an unfinished item
+    under a finished goal is listed without that goal; "To finish" counts
+    unfinished steps only, where a failed item on the way counted as a
+    step; and the Blocked figure's "waiting on N items" counts the blockers
+    held. "Show finished" brings these back. The item a person has open
+    stays in its drawer when it finishes, and a link from another panel to
+    a finished item opens it: the panel reads that one item by its ID.
   - Filters over both views: text (title, description, label, holder name,
     item ID), status chips with counts (In progress, Blocked and Ready, and
     the finished statuses once those are shown), holder by name with
@@ -96,7 +106,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     and opening an item reads them for its drawer unless they were read in
     the last 30 seconds. A page of events that the gateway cut is followed
     for up to four pages; a read that stayed cut says that newer activity
-    may exist and is never shown as "No activity yet".
+    may exist and is never shown as "No activity yet". A read that found no
+    event says "No activity in the recent window." unless it began at the
+    start of the ledger.
   - Reads: by default the panel reads the unfinished items (up to 1,000)
     and, in three reads that return no item, the number of completed,
     cancelled and failed ones; the counts are read again only when an item
@@ -105,8 +117,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     status, which left out open items updated longer ago on a ledger with
     a long history, and the newest 200 events with their payloads. With
     finished items shown the panel reads that page of every status, and the
-    unfinished items in a second read when the page is cut. When more than
-    1,000 items are open the panel says that it shows a part of them. Agent
+    unfinished items in a second read when the page is cut. An item a
+    person has open that the read does not hold is read by its ID
+    (`meta/workgraph/get`), one item at each refresh while it is open. When
+    more than 1,000 items are open the panel says that it shows a part of
+    them. Agent
     details and the Work orders panel read the same items: they now get
     every unfinished item, and a finished item's title only while finished
     items are shown. No gateway method and no wire type changes.

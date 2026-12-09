@@ -1495,6 +1495,17 @@ ledger, whatever is shown. While finished items are hidden, a goal's card
 and frame say how many of its items are open ("3 open"); with them shown
 they say how many are done ("1 of 4 done").
 
+While finished items are hidden the panel holds none of them, and three
+things read differently than with them shown. An item that waits on a failed
+or cancelled item, which still holds it back, cannot name that item: its
+row, card and drawer say "Waits on an item that is not shown". An unfinished
+item under a finished goal is listed without that goal, among the other
+work. And "To finish" counts unfinished steps only, where a failed item on
+the way counted as a step. **Show finished** brings all three back. The item
+a person has open is the exception: it stays in its drawer when it finishes,
+and a link from another panel to a finished item opens it, because the panel
+reads that one item by its ID.
+
 **Filters.** The filter row narrows both views: a search over title,
 description, label, holder name and item ID; status chips with counts (In
 progress, Blocked and Ready, and Completed, Cancelled and Failed once
@@ -1537,7 +1548,10 @@ does the panel's refresh button once activity was asked for. Opening an item
 reads them for its drawer, unless they were read in the last 30 seconds. When
 the gateway cuts a page of events, the panel follows it for up to four pages
 and otherwise says that newer activity may exist; a read that was cut is
-never shown as "No activity yet".
+never shown as "No activity yet". A read that found no event says "No
+activity in the recent window." unless it began at the start of the ledger:
+the window is the newest 200 sequence numbers, and those also count events
+the panel does not list.
 
 **What the panel reads, and when.** By default: the unfinished items
 (`meta/workgraph/snapshot`, up to 1,000), and the number of completed,
@@ -1546,7 +1560,9 @@ are read again when an item joined or left the unfinished ones, and for the
 refresh button. With finished items shown: the 1,000 most recently updated
 items of every status and, when the ledger holds more, the unfinished items
 in a second read, so that open work is never left out for a long history; a
-notice then says which finished items the panel holds. When more than 1,000
+notice then says which finished items the panel holds. An item a person has
+open that the read does not hold is read by its ID (`meta/workgraph/get`) at
+each refresh while it is open. When more than 1,000
 items are open the panel says that it shows a part of them. While the panel
 is docked, a change of the ledger (a WorkGraph frame, a completed WorkGraph
 tool call) reads the items again a quarter of a second later, with at most

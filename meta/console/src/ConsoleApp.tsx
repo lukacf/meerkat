@@ -1525,10 +1525,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   });
   const [memoryData, setMemoryData] = React.useState<MemoryPanelData>(emptyMemoryPanelData);
   const [workGraphData, setWorkGraphData] = React.useState<WorkGraphPanelData>(emptyWorkGraphPanelData);
-  // What the WorkGraph reads remember between two of them: whether a person
-  // asked for finished items, the counts of finished items with the working
-  // set they were read beside, and the ledger's event mark of the last read.
-  const workGraphWantsFinishedRef = React.useRef(false);
+  // What the WorkGraph reads remember between two of them: which panes asked
+  // for finished items, the item each pane has open, the ids the last read
+  // held, the counts of finished items with the working set they were read
+  // beside, and the ledger's event mark of the last read.
+  const workGraphFinishedWishesRef = React.useRef(new Map<string, boolean>());
+  const workGraphKeptItemsRef = React.useRef(new Map<string, string>());
+  const workGraphHeldIdsRef = React.useRef<ReadonlySet<string>>(new Set());
   const workGraphReadMemoryRef = React.useRef<WorkGraphPanelReadMemory | null>(null);
   const workGraphEventMarkRef = React.useRef<number | null | undefined>(undefined);
   const workGraphActivityAskedRef = React.useRef(false);
@@ -1540,6 +1543,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     memoryDetailRequestRef.current += 1;
     setMemoryData(emptyMemoryPanelData());
     setWorkGraphData(emptyWorkGraphPanelData());
+    workGraphHeldIdsRef.current = new Set();
     workGraphReadMemoryRef.current = null;
     workGraphEventMarkRef.current = undefined;
     workGraphActivityAskedRef.current = false;
@@ -4786,7 +4790,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setWorkGraphData((current) => ({
         ...current,
         events: activity.events,
-        activity: { state: "read", cut: activity.cut, readAt: Date.now() },
+        activity: { state: "read", cut: activity.cut, readAt: Date.now(), fromStart: activity.fromStart },
       }));
     } catch {
       if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
@@ -4819,7 +4823,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         // cuts a larger graph sooner) and the runtime counts the finished
         // ones. Once a person asks for finished items their rows are read:
         // one page of every status, and the working set on its own when
-        // that page was cut. The ledger's events are not read here.
+        // that page was cut. An item a person has open is kept among the
+        // items: when the read does not hold it (it finished, or a link
+        // named a finished item) it is read by its id, so no finished row
+        // is read for it. The ledger's events are not read here.
         read = await readWorkGraphPanel(
           async (params) => (await executeHeadlessCommand(
             CONSOLE_COMMAND_NAMES.workgraphSnapshot,
@@ -4828,9 +4835,25 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           )) as WorkGraphSnapshotResult | null,
           {
             limit: WORKGRAPH_SNAPSHOT_LIMIT,
-            finished: workGraphWantsFinishedRef.current,
+            finished: [...workGraphFinishedWishesRef.current.values()].some(Boolean),
             counts: by === "signal" ? "changed" : "always",
             previous: workGraphReadMemoryRef.current,
+            keep: [...workGraphKeptItemsRef.current.values()],
+            readItem: async (id) => {
+              try {
+                const answer = (await executeHeadlessCommand(
+                  CONSOLE_COMMAND_NAMES.workgraphGet,
+                  workGraphTarget,
+                  { id },
+                )) as { item?: WorkGraphWireItem } | null;
+                return answer?.item ?? null;
+              } catch (err) {
+                // An answered refusal (no such item for this caller) is the
+                // runtime's word; anything else is a read that failed.
+                if (jsonRpcErrorCode(err) === null) throw err;
+                return null;
+              }
+            },
           },
         );
       } catch (err) {
@@ -4841,6 +4864,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
       const ledger = read?.ledger ?? null;
       workGraphReadMemoryRef.current = read?.memory ?? null;
+      workGraphHeldIdsRef.current = new Set(
+        (ledger?.items ?? []).map((item) => item.id).filter((id): id is string => typeof id === "string" && id !== ""),
+      );
       workGraphEventMarkRef.current = ledger?.eventHighWaterMark;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
       setWorkGraphData((current) => ({
@@ -4865,6 +4891,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         // finished items the runtime counted.
         finishedHeld: ledger?.finishedHeld ?? false,
         finishedCounts: read?.finishedCounts ?? null,
+        // Items a pane has open that the runtime did not give by id: the
+        // pane closes them.
+        unreadableItemIds: [...(read?.memory.unreadable ?? [])],
         unavailable: false,
         denied,
         error: null,
@@ -4893,13 +4922,25 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
   workGraphSignalRefreshRef.current = () => refreshWorkGraphData("signal");
-  /// The panel says whether a person asked for finished items (all of them,
-  /// or a goal's): their rows are read from then on, and no longer once the
-  /// person hides them again.
-  const setWorkGraphWantsFinished = React.useCallback((want: boolean) => {
-    if (workGraphWantsFinishedRef.current === want) return;
-    workGraphWantsFinishedRef.current = want;
+  /// A pane says whether a person asked it for finished items (all of them,
+  /// or a goal's). Their rows are read while any pane asks, and no longer
+  /// once none does. A pane that closes says false.
+  const setWorkGraphWantsFinished = React.useCallback((want: boolean, pane: string) => {
+    const wishes = workGraphFinishedWishesRef.current;
+    const before = [...wishes.values()].some(Boolean);
+    if (want) wishes.set(pane, true);
+    else wishes.delete(pane);
+    if (before === [...wishes.values()].some(Boolean)) return;
     void refreshWorkGraphData().catch(() => {});
+  }, [refreshWorkGraphData]);
+  /// A pane says which item a person has open in it. The reads keep that
+  /// item among the items; one they do not hold yet (a link named it) is
+  /// read now, by its id.
+  const setWorkGraphKeptItem = React.useCallback((itemId: string | null, pane: string) => {
+    const kept = workGraphKeptItemsRef.current;
+    if (itemId) kept.set(pane, itemId);
+    else kept.delete(pane);
+    if (itemId && !workGraphHeldIdsRef.current.has(itemId)) void refreshWorkGraphData().catch(() => {});
   }, [refreshWorkGraphData]);
 
   /// Filtered/paged panel/records query for the Records filter bar, the
@@ -8123,6 +8164,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           canManage={canManageWorkGraph}
           onRefresh={() => void refreshWorkGraphData()}
           onWantFinished={setWorkGraphWantsFinished}
+          onKeepItem={setWorkGraphKeptItem}
           onReadActivity={() => void readWorkGraphActivityData().catch(() => {})}
           onClaim={workGraphPanelHandlers.onClaim}
           onClose={workGraphPanelHandlers.onClose}

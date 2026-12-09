@@ -365,7 +365,9 @@ test("card meta says priority, what holds the item, who has it, where it sits an
   assert.equal(meta("regression"), "High · Research analyst · 3h");
   assert.equal(meta("freeze"), "Done · 3h");
   assert.equal(meta("freeze", new Map([["freeze", "Release Manager"]])), "Done by Release Manager · 3h");
-  assert.equal(meta("docs-api-examples"), "Unassigned · Under docs-api · 3h");
+  // Open, not in the runtime's ready set, and nothing held here says why:
+  // the card says that it waits on an item that is not shown.
+  assert.equal(meta("docs-api-examples"), "Waits on an item that is not shown · Unassigned · Under docs-api · 3h");
   // A blocked-by item is never also "Ready", whatever the server says.
   assert.equal(meta("announce"), "Low · Blocked by publish · Unassigned · 3h");
 });

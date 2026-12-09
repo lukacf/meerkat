@@ -186,17 +186,23 @@ export function applyWorkGraphFilter(
   const holderCounts = new Map<string, { name: string; count: number }>();
   const labelCounts = new Map<string, number>();
 
+  // The runtime's counts say how many items finished while their rows are
+  // not held. A finished item the model holds all the same (one a person has
+  // open, read by its id) is among those counts: it is not counted again.
+  const counted = options.unheld !== undefined;
   for (const id of model.order) {
     const entry = model.items.get(id)!;
     const terminal = isWorkGraphTerminal(entry.status);
-    if (terminal) finished += 1;
+    if (terminal && !counted) finished += 1;
     // The default: unfinished work, and finished work once it is shown (all
     // of it, or one goal's).
     if (terminal && !filter.showFinished && !underOpenedGoal(entry)) {
-      hidden.total += 1;
-      if (entry.status === "completed") hidden.completed += 1;
-      else if (entry.status === "cancelled") hidden.cancelled += 1;
-      else hidden.failed += 1;
+      if (!counted) {
+        hidden.total += 1;
+        if (entry.status === "completed") hidden.completed += 1;
+        else if (entry.status === "cancelled") hidden.cancelled += 1;
+        else hidden.failed += 1;
+      }
       continue;
     }
     inScope += 1;

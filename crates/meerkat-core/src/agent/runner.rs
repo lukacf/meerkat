@@ -2999,7 +2999,10 @@ where
     ///   again: a call whose process `interrupted_calls` shows may have run, a
     ///   call to one of Core's comms tools that sends to another agent, and a
     ///   call whose plan is Detached under a runner that cannot resume or
-    ///   repeat it.
+    ///   repeat it. A staged call whose arguments use a reserved key (an
+    ///   object key that starts with `$serde_json::private::`) is answered
+    ///   the same way, whatever its kind, with the namespace named: it is
+    ///   not run again, and the run that staged it may have run it.
     /// - At `AwaitingModel` the run makes its next model call. Asynchronous
     ///   operations the run was to wait for ended with the restart; it does
     ///   not wait for them, and the model is told so.

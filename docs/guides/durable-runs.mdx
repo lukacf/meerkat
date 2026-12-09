@@ -551,7 +551,9 @@ the round's tool calls are dispatched again under the same call ids. Each one
 goes through authorization, approval review and pre- and post-tool hooks
 again; no approval given before the crash is reused. MCP tools and host callback tools
 are dispatched again the same way, and a callback request to a client is
-sent again.
+sent again. The calls that are not dispatched again, a staged call whose
+arguments use a reserved key among them, are listed under
+[Calls Answered As Interrupted](#calls-answered-as-interrupted).
 
 A run that a store fence gap suspends (see
 [One writer, fenced](#one-writer-fenced)) resumes the same way, in the same
@@ -637,7 +639,13 @@ This applies to:
 - a call to one of Core's comms tools that sends to another agent (every
   comms tool except the roster read);
 - a call that would run as a detached job under a runner that declares it
-  cannot resume or repeat work.
+  cannot resume or repeat work;
+- a call whose staged arguments use a reserved key (an object key that
+  starts with `$serde_json::private::`), whatever its tool. The error names
+  the namespace. A round with such a call takes no first commit (see
+  [What A Round Commits](#what-a-round-commits)), so only a run that a
+  release without that check staged holds one, and that run may have run
+  the call.
 
 Process custody still stops the earlier process before the agent is rebuilt.
 A foreground shell call answered this way, whether the run continues or is

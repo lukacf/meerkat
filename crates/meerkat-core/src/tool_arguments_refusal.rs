@@ -5,7 +5,10 @@
 //! is not read back as the object it is. Arguments that use such a key, at
 //! any depth, are refused where they enter: the call is not dispatched,
 //! nothing of the arguments is stored, and the call is answered with an
-//! invalid-arguments tool error.
+//! invalid-arguments tool error. A call staged before a restart whose staged
+//! arguments are refused when its run is resumed is answered as a call
+//! whose outcome is unknown instead: the run that staged it may have
+//! dispatched it.
 //!
 //! The check reads arguments as they are held, a JSON value or JSON text,
 //! and builds no JSON value of them. A refusal holds nothing of the
@@ -44,20 +47,42 @@ impl ToolArgumentsRefusal {
     pub fn of_raw_json(arguments: &RawValue) -> Option<Self> {
         json_text_uses_reserved_key(arguments.get()).then_some(Self::ReservedKey)
     }
+
+    /// The reason of the uncertain outcome that answers a staged call when
+    /// the run that staged it is resumed and its staged arguments are
+    /// refused. The run before the restart may have dispatched the call, so
+    /// the reason says what was found and that the call was not run again,
+    /// and nothing of whether it ran before.
+    pub(crate) fn interrupted_staged_call_reason(&self) -> String {
+        format!(
+            "a host restart interrupted this call, and when the run resumed it was refused ({}). \
+             It was not run again; whether it took effect before the restart is unknown",
+            Finding(self)
+        )
+    }
+}
+
+/// What a refusal found in the arguments, without what became of the call.
+struct Finding<'a>(&'a ToolArgumentsRefusal);
+
+impl fmt::Display for Finding<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            ToolArgumentsRefusal::ReservedKey => write!(
+                f,
+                "the arguments use an object key that starts with `{RESERVED_KEY_NAMESPACE}`, \
+                 which is reserved and cannot be passed to a tool"
+            ),
+            ToolArgumentsRefusal::NotJson => {
+                f.write_str("the arguments could not be written as JSON")
+            }
+        }
+    }
 }
 
 impl fmt::Display for ToolArgumentsRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ReservedKey => write!(
-                f,
-                "the arguments use an object key that starts with `{RESERVED_KEY_NAMESPACE}`, \
-                 which is reserved and cannot be passed to a tool; the call was not run"
-            ),
-            Self::NotJson => {
-                f.write_str("the arguments could not be written as JSON; the call was not run")
-            }
-        }
+        write!(f, "{}; the call was not run", Finding(self))
     }
 }
 

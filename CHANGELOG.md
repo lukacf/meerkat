@@ -170,12 +170,16 @@ them.
   transcript keeps the call with an empty argument object, and one warning
   is logged with the size of the arguments and nothing of them. A call the
   host dispatches outside a round, which is how the tool calls of a live
-  session arrive, is answered the same way, and a call an application makes
-  through the tool application door is refused with that error before any
-  hook is handed it. A run resumed at a round's first commit checks the
-  round's staged calls the same way: a staged call with such a key is
-  answered with the tool error and is not dispatched again. A round with
-  such a call takes only its second round commit, so a crash during its
+  session arrive, is answered the same way, and a call a tool application
+  makes is refused with that error before any hook is handed it. A run
+  resumed at a round's first commit checks the round's staged calls too. A
+  staged call with such a key is not dispatched again and is answered with
+  an `outcome_uncertain` tool error that names the namespace, whatever its
+  tool: only a release without this check stages such a call, and the run
+  that staged it may have run it, so the model is told that the call may
+  have taken effect and decides
+  (`docs/guides/durable-runs.mdx`, Calls Answered As Interrupted). A round
+  with such a call takes only its second round commit, so a crash during its
   tools asks the model again for that round
   (`docs/guides/durable-runs.mdx`, What A Round Commits). Arguments in which
   the first key of an object is the layer's own key for raw values,

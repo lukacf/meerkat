@@ -50,6 +50,10 @@ them.
 
 - **Rust hosts matching the MobMachine kernel's `TransitionId` exhaustively:** `meerkat_machine_kernels::generated::mob::TransitionId` gains `RevokeHostNotRunningStopped` and `RevokeHostNotRunningCompleted`, in that order, after the last variant already published, `ResolvePlacedMemberRetirementQuiesceStopped`. No published variant moves. Add arms for them, or a wildcard. They are the transitions a host's revoke takes in a stopped mob and, inside its destroy, in a completed mob (see Fixed).
 
+- **Rust hosts that write `SessionBuildOptions`, `AgentBuildConfig` or `MobToolsBuildArgs` in full:** `meerkat_core::service::SessionBuildOptions`, `meerkat::AgentBuildConfig` and `meerkat_core::service::MobToolsBuildArgs` each gain the public field `tool_discovery`, a `meerkat_core::ToolDiscovery`: what the host of a build says about tool discovery (whether the build's tools may wait behind the deferred tool catalog, and which of them are sent with every request all the same). A struct literal that names every field of one of the three no longer compiles until it names the new field (`tool_discovery: Default::default()` states nothing) or, for `SessionBuildOptions`, ends in `..Default::default()`; `AgentBuildConfig::new` sets the field and is unchanged for its callers. The value is set by host code only: it has no wire form, no tool sets it and nothing a model writes reaches it. Its default states nothing, and a build then does what it did.
+
+- **Rust hosts that write a mob profile's `ToolConfig` in full, or match it field by field:** `meerkat_mob::ToolConfig` gains the public field `discovery`, a `meerkat_mob::ToolDiscoveryConfig`: the profile's `[profiles.<name>.tools.discovery]` sub-table, with `mode` (`"deferred"` or `"inline"`, absent when the profile makes no choice) and `inline` (tool names). A struct literal that names every field no longer compiles until it names the new one (`discovery: Default::default()` states nothing) or ends in `..Default::default()`, and a pattern that names every field needs the new one or `..`. `ToolConfig::FIELD_NAMES` gains `"discovery"`. A profile without the sub-table serializes as it did, so a stored definition and a mobpack keep their bytes; a `mode` other than the two words refuses the definition. The mob's member build hands every build of a member, a resume included, the sub-table of the member's profile in the definition as it stands then, as the build's `tool_discovery`. What the sub-table does is under Added.
+
 - **Rust hosts matching the MeerkatMachine kernel's `TransitionId` exhaustively:** `meerkat_machine_kernels::generated::meerkat::TransitionId` gains `DestroyUnbound`, after the last variant already published, `ResolveLiveContextAppendAmbiguousRevokedRunning`. No published variant moves. Add an arm for it, or a wildcard. It is the transition a destroy takes for a registration that holds no whole runtime binding (see Fixed).
 
 ### Added
@@ -237,40 +241,56 @@ them.
   whose arguments are not an object and cannot be dispatched.
 
 - `meerkat-skills`: two skills of one plugin can read one shared Markdown
-  document under their own keys, with no copy of it in either skill. A host
-  that builds a `FilesystemSkillSource` in Rust declares it with
-  `FilesystemSkillSource::with_shared_document` and a
-  `SharedSkillDocument::new(plugin_root, document, skills)`: the plugin root
-  (an absolute path), one document by its path inside that root, and the
-  names of the skills that may read it. Each named skill the source loads
-  then lists the document through `skill_list_resources` as
-  `shared/<document>` and reads it through `skill_read_resource` by that
-  path. A skill's own resources are listed under `references/`, so the two
-  names cannot collide, and the declaration serves nothing of a skill's own
-  directory. The grant is exact. A skill the declaration does not name, of
-  the same source or of another, answers what it answered before. Only the
-  listed path reads the document: no other file of the plugin is served, and
-  the document's location relative to the skill (a path with `..`) stays
-  refused. The directory the source is built over must resolve inside the
-  declared plugin root, and the document is opened from that root one part
-  of its path after the other without following a link, so what is read is
-  always a regular file inside the plugin root; a document that is a link,
-  or that lies behind a directory that is a link, is not served, wherever
-  the link leads. A declared path with `..`, `.` or an empty part, one that
-  does not end in a `.md` file name, and a plugin root that is not absolute
-  are refused when the declaration is built. A declared document that is
-  missing or is no regular file is left out of the listing, and its read
-  answers an error that names the cause; the skill's other resources are
-  served as before. The bounds of a skill's own resources hold: a read
-  returns at most `MAX_SKILL_RESOURCE_BYTES` (256 KiB) of UTF-8, and a skill
-  serves at most `MAX_SKILL_RESOURCES` (64) resources, its own and its
-  declared shared documents together. A source that judges links by
-  untrusted paths serves no shared document at a path those name. Nothing is
+  document under their own keys, with no copy of it in either skill. The
+  declaration is made in Rust on a `FilesystemSkillSource`, by
+  `declare_shared_document` or, in a builder chain, `with_shared_document`.
+  It takes a `SharedSkillDocument::new(plugin_root, document, skills)`,
+  which states the plugin root (an absolute path), one document by its path
+  inside that root, and the names of the skills that may read it. Each
+  named skill the source loads then lists the document through
+  `skill_list_resources` as `shared/<document>` and reads it through
+  `skill_read_resource` by that path. A skill's own resources are listed
+  under `references/`, so the two names cannot collide; the declaration
+  serves nothing of a skill's own directory and takes nothing from it. The
+  grant is exact. A skill the declaration does not name, of the same source
+  or of another, answers what it answered before. Only the listed path
+  reads the document, compared as it is written: no other file of the
+  plugin is served, and the document's location relative to the skill (a
+  path with `..`) stays refused. Each named skill is judged by where its
+  own directory lies: it must be the declared plugin root or lie below it,
+  read from the directories themselves (device and inode) and not from the
+  text of the two paths, so the source may be built over a directory inside
+  the plugin root, over the root itself or over one above it. The plugin
+  root is opened by the declared path, so a link in that path is followed;
+  below the root none is, so what is read is always a regular file inside
+  the plugin root, and a document that is a link, or that lies behind a
+  directory that is a link, is not served, wherever the link leads. The
+  declaration names a path, not a content: whoever can write under the
+  plugin root decides what is read, and a hard link to a file elsewhere
+  cannot be told from a file. A source that judges links by untrusted paths
+  (`with_untrusted_targets`) serves no shared document when those name the
+  plugin root with what is under it, or the document. A declared path with
+  `..`, `.`, an empty part or a backslash, one that does not end in a `.md`
+  file name, and a plugin root that is not absolute are refused when the
+  declaration is built. Several declarations may be made on one source; the
+  same root and document declared again add their skills, and a declaration
+  that would give a skill one listed name for two files, or more than
+  `MAX_SKILL_RESOURCES` (64) shared documents, is refused with an error.
+  `declare_shared_document` leaves the source as it was when it refuses a
+  declaration; `with_shared_document` drops the source with the refusal. A
+  plugin root is compared as it is written when declarations are put
+  together, so declare a plugin root by one spelling. A declared document
+  that is not served (missing, no regular file, behind a link, the skill
+  outside the plugin root) is left out of the listing with a warning in the
+  log, and its read answers an error that names the cause; the skill's own
+  resources, its other shared documents, the other skills and the other
+  sources answer as before, and a skill named only in declarations whose
+  documents are all left out answers an empty listing. A read keeps the
+  bounds of a read of a skill's own resource: `MAX_SKILL_RESOURCE_BYTES`
+  (256 KiB) of UTF-8. Nothing is remembered between calls and nothing is
   stored with a session: a resumed, rebuilt or forked session is served what
-  its host's source declares. The declaration is off by default and nothing
-  else switches it on: no configuration field, no marker in `SKILL.md`, and
-  no CLI, REST, JSON-RPC, MCP server or Web surface calls it. A source built
-  without it answers every call as before. On a target that is neither Unix
+  the source it is built over declares. A source on which no document is
+  declared answers every call as before. On a target that is neither Unix
   nor wasm32 nothing is served. See "Filesystem skill resources" in
   `docs/guides/skills.mdx`.
 
@@ -291,6 +311,7 @@ them.
   forwards it.
 
 - `tool_catalog_search` reads a query of several words. The query is split at whitespace and read without regard to case, and a deferred tool that holds at least one of the words in its name or description is found. A tool that holds the whole query as one phrase is listed first, then the tools that hold more of its words; tools that match alike keep catalog order. The limit is applied after that order, and `total_matches` counts every match. Until now the whole query was matched as one substring, so a query such as `calendar event` found a tool only where those two words stood next to each other. A query of one word answers what it answered before, in the same order. A query of several words separated by single spaces still lists first, in catalog order, the tools that hold it as one phrase, which are the rows it answered before; the tools that hold only some of its words follow. A query of whitespace alone lists every deferred tool, as an empty or absent query does; it used to match nothing. The search tool's description and the description of its `query` argument tell the model so. A session that mounts the mob tools (a mob member whose profile sets `mob = true`) has no deferred catalog and so nothing to search: it is sent every tool definition in every request, as before. For a Rust host, `ToolScope::staged_session_filters` (`meerkat-core`) is new: it returns the session's staged tool filters composed, for a caller that asks about several names, and `staged_session_filters_allow_name` asks it for one.
+- **A mob profile states how its members' tools are offered.** The sub-table `[profiles.<name>.tools.discovery]` holds `mode` and `inline`. `mode = "inline"` sends every tool a member may use with every request and mounts no catalog control tool, whatever its tool sources report; while an MCP server is still connecting the member is told so in the same words as before, and the server's tools are in the request that follows its connection. `inline = [...]` names tools that are sent with every request although their source lets them wait behind the deferred tool catalog (an MCP server's tools, a host's own tools that it declares as deferrable); the rest of the member's tools that may wait still wait by the catalog's own rule (a single very small tool left over is sent with every request too), and a profile that pins every such tool leaves nothing behind the catalog. `mode = "deferred"` is the profile's request for the deferred catalog and changes nothing by itself: a member whose tool sources all report an exact catalog defers already, and a member that mounts the mob tools (`mob = true`) is sent every tool with every request, as before. The sub-table decides how a tool is offered and nothing about who may use it: `deny`, the grant gate and a spawn's tool policy apply as without it, and a tool they keep from the member is in no request, in no search answer and refused at load, while `read_only` leaves the member's tools listed and refuses a call of a tool that is not read-only, as without it. In a member whose build has a tool policy (a deny list, `read_only`, a spawn's tool policy or an application's tool policy), a dispatch admission or a grant gate, how a tool is offered is part of what the tool declares: a pin of it, or `mode = "inline"`, changes that tool's declaration digest there, and an approval held for a call of it while the member is built again under the changed sub-table is withdrawn and asked again. A name that no tool of the member carries pins nothing and is no error; a `mode` other than the two words refuses the definition, so a definition stored with a word that a later release adds cannot be read by 0.9.22 until the word is taken out; an unknown key of the sub-table is reported as an ignored key in a TOML definition and ignored without a report in JSON. The choice is the profile's as the mob definition holds it: every build of a member, a resume included, reads it from the member's profile in the definition as it stands then, whatever profile the member itself was built from (a spawn with a profile of its own, a profile recorded for the member, the portable form an adopted identity is sealed in), as for the deny list; only a member whose profile is not in the definition keeps what the profile it was built from says. A profile that states nothing is stored without the key. It is a host's declaration. These carry it: a TOML definition handed to a Meta gateway; a mobpack's `definition.json`, which carries what its author wrote, and whoever installs the pack reads it; a profile stored with `mob/profile/create` or `mob/profile/update`, and a tooling source that names a realm profile carries what the host stored; a definition a Rust host builds; the definition JSON handed to the browser runtime's `mob_create` (a host's call, not a model's). No agent can write it: the profile an agent hands to the mob tools refuses the key as an unknown field, as do the MCP mob tools, a definition sent as an object to `mob/create` and a profile handed to `mob/spawn`, and an adaptive layer decision whose inline profile carries the sub-table is refused (`AdaptiveError::InvalidAdaptiveIdentity`, field `inline profile tools.discovery`), while a profile template of the host keeps its sub-table. The wire view of a profile does not show it (a limit of this release), so a client that reads a realm profile with `mob/profile/get` and writes back what it read stores the profile without the choice, and an agent's `mob_profile_update` replaces the stored profile with the one the agent wrote, so it removes a choice the host stored, as it removes the host's servers and bundles. The Console's pack editor shows no control for it and carries it unshown, so a pack that states it keeps it through an export or a deploy, while a draft made from a running mob's flow or profile does not carry it. In 0.9.22 a member placed on another host is built without the choice, because that host's definition is made from the portable form of the profile, which does not carry the key. Another limit of 0.9.22: a member that had loaded a tool from the catalog and is built again in the same process, on a runtime registration that outlived its session's task, under `mode = "inline"` or a pin of that tool is refused that build, with the catalog's refusal, until the process is restarted; a cold start builds it. Only recovery paths leave such a registration (a session task that ended by a fault, a failed hot-swap rollback, a restore over a registration without an owner). A role bound to a realm profile that is rewritten while one of its members is being built can give that one build a tool composition made under the old sub-table and a session built under the new one, or the reverse; the member's next build reads once more. A Rust host that builds sessions itself states the same choice with `SessionBuildOptions::tool_discovery` or `AgentBuildConfig::tool_discovery` (see Breaking); the value is not stored with the session, so a build that a session service recovers from storage states none until its host sets it on that build, while a mob states it at every build of a member; the facade exports `ToolDiscovery` and `ToolDiscoveryMode`, and `meerkat_mob` exports `ToolDiscoveryMode` beside its `ToolDiscoveryConfig`. See [Tool discovery per profile](docs/guides/mobs.mdx#tool-discovery-per-profile).
 - `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
   the mob it created when it fails after it wrote the mob's creation. The
   mob is resumed only to be torn down, with its destroy admitted before
@@ -450,6 +471,8 @@ them.
     dropped-acquire row of `meerkat-store-conformance` takes that answer
     once it has dropped an acquire). Core waits it out at an open.
 
+- `tool_catalog_load` composes the session's tool filters at most once for a load, when the first name needs them, and holds every name of that load against the one read. It composed them once for each name. Each name is answered as before.
+
 - The address of a starting member host refuses connections until the host
   is ready; its descriptor is written before that. An immediate bind after
   descriptor creation can return `HostUnreachable`: nothing was sent, so retry
@@ -604,7 +627,15 @@ them.
   loses its condition host, a WorkGraph store that a host starts serving.
   The image generation tool's definition is still built at every listing:
   its description states what the host's planner documents at that moment.
-  No public API, wire form or stored form changes (`meerkat-tools`,
+  One thing a host that implements its own tool source can see: where that
+  source is wrapped in `CurrentSessionScheduleToolDispatcher` or
+  `CurrentSessionWorkGraphToolDispatcher`, the wrapper holds definition
+  objects of the source's latest listing (every one of a schedule source,
+  the wait and its status read of a WorkGraph source) until the next listing
+  replaces them, so between listings the source is no longer their only
+  holder (`Arc::get_mut` on one returns `None`). A definition the source
+  replaces with another object is shown built from the new one at the next
+  listing. No public API, wire form or stored form changes (`meerkat-tools`,
   `meerkat-schedule`, `meerkat-workgraph`).
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
@@ -782,6 +813,13 @@ them.
   Stores left in this state by earlier releases open again after the upgrade,
   without rewriting those records.
 
+- New durable session forks retain the source's committed inherited tool
+  ceiling. The ceiling and validated tool identities are written into the
+  child's visibility record in the fork commit and restored when the child is
+  built. An unprovable source restriction refuses the fork as an unsupported
+  request before a child session is written. Historical children and
+  already-committed planned children keep their existing records.
+
 - WebRTC and WebSocket token-admission guards now require a known token before
   selecting the consumed-token arm. This removes twenty guard overlaps while
   preserving the released 0.9.21 error priority, including for recovered states
@@ -801,6 +839,14 @@ them.
   on such a run and was cancelled; the `CI gate` requires the lane, so a
   cancelled floor fails the run whatever else passed. A push or a dispatch
   now gives the job 180 minutes, and a pull request keeps 60. CI only.
+
+- A push's `Rustdoc` job is no longer cancelled while a product's row is
+  still documenting. Such a row compiles the product's whole dependency
+  graph, which grows with the products: `Rustdoc (connect 1/2, 5 crates,
+  all features)` ended in 56 minutes on one push and was cancelled at the
+  job's 60 on the next with no finding printed, so the row gave no verdict.
+  The job, which runs on a push or a dispatch only, now has 90 minutes. CI
+  only.
 
 - A mob that is stopped or completed keeps its actor when a bound member host
   declares another capability record. Every status answer of a member host
@@ -1619,9 +1665,19 @@ them.
   before and ends no call. The first such line of a connection is now
   logged as a warning with the server's name and the line's size, and
   nothing of the line; later ones are logged at debug, as all of them were.
-  Servers reached over streamable HTTP or SSE are not changed. For a Rust
+  Over streamable HTTP and SSE the same holds. An answer with such a key
+  ends its call at once with the same text. So does any other answer this
+  host cannot decode where it decodes the answer itself: a streamable HTTP
+  JSON body, which until now failed its call with the transport's own
+  text, and an SSE message event, which was dropped while its call waited.
+  On a streamable HTTP event stream, an event without such a key that
+  cannot be decoded for another reason is still dropped, and its call ends
+  at its time limit. An event that names no request ends no call and is
+  logged as such a line is; a JSON body that names no request, or another
+  request than the one it answers, fails its call as before. For a Rust
   host, `ReservedJsonKey::in_request_bytes` (`meerkat-core`) is new: the
-  check for such a key in the bytes of JSON text, before the text is parsed.
+  check for such a key in the bytes of JSON text, before the text is
+  parsed.
 
 - Destroying a session whose runtime registration holds no runtime binding
   no longer announces a destroyed runtime. `MeerkatMachine` answered

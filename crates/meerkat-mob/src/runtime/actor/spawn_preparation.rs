@@ -121,8 +121,14 @@ pub(super) enum LocalToolMounts {
 }
 
 impl LocalToolMounts {
-    pub(super) fn prepare(
+    /// The mounts of a member of `role` built on `profile`. A profile that
+    /// is known is composed here, under the tool discovery choice the
+    /// member's build carries (the role's; see
+    /// [`crate::build::member_tool_discovery`]); a failure to resolve that
+    /// choice is reported where a failed composition is.
+    pub(super) async fn prepare(
         actor: &MobActor,
+        role: &ProfileName,
         profile: &crate::profile::Profile,
         needs_session: bool,
         overlay: Option<Arc<dyn AgentToolDispatcher>>,
@@ -135,27 +141,57 @@ impl LocalToolMounts {
                 overlay,
             }))
         } else {
+            let external_tools = match actor.member_tool_discovery(role, profile).await {
+                Ok(tool_discovery) => {
+                    actor.external_tools_for_profile(profile, &tool_discovery, overlay)
+                }
+                Err(error) => Err(error),
+            };
             Self::Ready((
-                actor.external_tools_for_profile(profile, overlay),
+                external_tools,
                 super::super::tools::resolve_profile_bundle_tools(profile, &actor.tool_bundles),
             ))
         }
     }
 
-    pub(super) fn resolve(self, profile: &crate::profile::Profile) -> MountedTools {
+    /// The mounts for the profile the member is built on. A profile its
+    /// session decided is composed here, under the tool discovery choice the
+    /// build of a member of `role` carries on it, resolved from the
+    /// definition and realm profile store that build reads.
+    pub(super) async fn resolve(
+        self,
+        definition: &MobDefinition,
+        realm_profile_store: Option<&Arc<dyn crate::store::RealmProfileStore>>,
+        role: &ProfileName,
+        profile: &crate::profile::Profile,
+    ) -> MountedTools {
         match self {
             Self::Ready(mounts) => mounts,
-            Self::FromSession(sources) => (
-                compose_external_tools_for_profile(
+            Self::FromSession(sources) => {
+                let external_tools = match crate::build::member_tool_discovery(
+                    definition,
+                    role,
                     profile,
-                    &sources.bundles,
-                    sources.handle,
-                    sources.default_provider.and_then(|provider| provider()),
-                    sources.overlay,
-                    None,
-                ),
-                super::super::tools::resolve_profile_bundle_tools(profile, &sources.bundles),
-            ),
+                    realm_profile_store,
+                )
+                .await
+                {
+                    Ok(tool_discovery) => compose_external_tools_for_profile(
+                        profile,
+                        &tool_discovery,
+                        &sources.bundles,
+                        sources.handle,
+                        sources.default_provider.and_then(|provider| provider()),
+                        sources.overlay,
+                        None,
+                    ),
+                    Err(error) => Err(error),
+                };
+                (
+                    external_tools,
+                    super::super::tools::resolve_profile_bundle_tools(profile, &sources.bundles),
+                )
+            }
         }
     }
 }

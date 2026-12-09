@@ -119,12 +119,14 @@ cannot make an uncomposed tool callable.
 
 What the two resource tools serve depends on the source. The embedded source
 serves the artifacts registered with a skill. A filesystem source serves
-only what its Rust host declared on it: a named skill's own
-`references/*.md` (`FilesystemSkillSource::with_skill_resources`), and one
-shared document of its plugin for the skills a declaration names, listed
-under each of their keys as `shared/<path inside the plugin root>`
-(`FilesystemSkillSource::with_shared_document`). Both are off until
-declared, and a skill no declaration names answers as before. See
+what was declared on it when it was built, and nothing without a
+declaration: a named skill's own `references/*.md`
+(`FilesystemSkillSource::with_skill_resources`), and shared documents of
+its plugin for the skills a declaration names, each listed under their keys
+as `shared/<path inside the plugin root>`
+(`FilesystemSkillSource::declare_shared_document`, or
+`with_shared_document` in a builder chain). A skill no declaration names
+answers as before. See
 [Filesystem skill resources](/guides/skills#filesystem-skill-resources).
 
 ## Rendering

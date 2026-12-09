@@ -813,6 +813,283 @@ async fn a_filter_blocked_deferred_tool_is_refused_at_load_and_at_call() {
     );
 }
 
+const OVERLAY_TOOL: &str = "ledger_export";
+const OVERLAY_OTHER_TOOL: &str = "ledger_import";
+const OVERLAY_THIRD_TOOL: &str = "mail_send";
+
+/// One scripted answer: the tool calls the model makes, as (id, name,
+/// arguments).
+type ScriptedCalls = Vec<(&'static str, &'static str, serde_json::Value)>;
+
+/// A scripted model that answers each request with the next list of tool
+/// calls, or with a final text once none is left, and keeps the tool names
+/// each request offered.
+struct ScriptedCallsClient {
+    steps: Mutex<std::collections::VecDeque<ScriptedCalls>>,
+    seen_tools: Mutex<Vec<Vec<String>>>,
+}
+
+impl ScriptedCallsClient {
+    fn new() -> Self {
+        Self {
+            steps: Mutex::new(std::collections::VecDeque::new()),
+            seen_tools: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn push(&self, calls: ScriptedCalls) {
+        self.steps.lock().unwrap().push_back(calls);
+    }
+
+    /// The tool names of every request since the last take.
+    fn take_seen(&self) -> Vec<Vec<String>> {
+        std::mem::take(&mut *self.seen_tools.lock().unwrap())
+    }
+}
+
+#[async_trait]
+impl AgentLlmClient for ScriptedCallsClient {
+    async fn stream_response(
+        &self,
+        _messages: &[meerkat_core::Message],
+        tools: &[Arc<ToolDef>],
+        _max_tokens: u32,
+        _temperature: Option<f32>,
+        _provider_params: Option<&meerkat_core::lifecycle::run_primitive::ProviderParamsOverride>,
+    ) -> Result<LlmStreamResult, AgentError> {
+        self.seen_tools.lock().unwrap().push(
+            tools
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>(),
+        );
+        let calls = self.steps.lock().unwrap().pop_front().unwrap_or_default();
+        if calls.is_empty() {
+            return Ok(LlmStreamResult::new(
+                vec![AssistantBlock::Text {
+                    text: "done".to_string(),
+                    meta: None,
+                }],
+                StopReason::EndTurn,
+                normalized_catalog_usage(),
+            ));
+        }
+        Ok(LlmStreamResult::new(
+            calls
+                .into_iter()
+                .map(|(id, name, args)| AssistantBlock::ToolUse {
+                    id: id.to_string(),
+                    name: name.into(),
+                    args: RawValue::from_string(args.to_string()).unwrap(),
+                    meta: None,
+                })
+                .collect(),
+            StopReason::ToolUse,
+            normalized_catalog_usage(),
+        ))
+    }
+
+    fn provider(&self) -> meerkat::Provider {
+        meerkat::Provider::Other
+    }
+
+    fn model(&self) -> &str {
+        "mock-model"
+    }
+}
+
+/// Whether the tool result for `id` is an error, and its text.
+fn tool_result_of(session: &Session, id: &str) -> (bool, String) {
+    session
+        .messages()
+        .iter()
+        .find_map(|message| match message {
+            meerkat_core::Message::ToolResults { results, .. } => {
+                results.iter().find(|result| result.tool_use_id == id)
+            }
+            _ => None,
+        })
+        .map(|result| (result.is_error, result.text_content()))
+        .unwrap_or_else(|| panic!("a tool result for {id}"))
+}
+
+/// A stated limit, pinned: a single turn's overlay is not one of the
+/// session's standing filters, and neither the search, the notice nor the
+/// load consults it. In a turn whose overlay blocks a deferred tool (by a
+/// deny list, or by an allow list that leaves it out) a search still finds
+/// the tool, the notice still offers it and a load of it is accepted, while
+/// no request of that turn carries its definition and a call of it in that
+/// turn is refused by the tool policy. The turn after it, without the
+/// overlay, sends the loaded tool and runs its call.
+#[tokio::test]
+async fn a_turn_overlay_that_blocks_a_deferred_tool_is_not_consulted_by_search_notice_or_load() {
+    for allow_list in [false, true] {
+        let tools = [
+            session_tool(OVERLAY_TOOL, "Export the ledger of an account"),
+            session_tool(OVERLAY_OTHER_TOOL, "Import a ledger file"),
+            session_tool(OVERLAY_THIRD_TOOL, "Send a mail message"),
+        ];
+        let session_dispatcher: Arc<dyn AgentToolDispatcher> = Arc::new(ExactCatalogDispatcher {
+            tools: tools.to_vec().into(),
+            catalog: tools
+                .iter()
+                .map(|tool| {
+                    ToolCatalogEntry::session_deferred(
+                        Arc::clone(tool),
+                        true,
+                        ToolProvenance {
+                            kind: ToolSourceKind::Callback,
+                            source_id: "test".into(),
+                            artifact: None,
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+                .into(),
+        });
+        let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+        let control_dispatcher: Arc<dyn AgentToolDispatcher> =
+            Arc::new(CatalogControlDispatcher::new(
+                Arc::clone(&session_dispatcher),
+                Arc::clone(&visibility_provider),
+            ));
+        let composed: Arc<dyn AgentToolDispatcher> = Arc::new(DynamicToolComposite::new(vec![
+            session_dispatcher,
+            control_dispatcher,
+        ]));
+        let client = Arc::new(ScriptedCallsClient::new());
+        let build_client: Arc<dyn AgentLlmClient> = client.clone();
+        let store: Arc<dyn AgentSessionStore> = Arc::new(NoopAgentStore);
+        let mut agent = FacadeAgentBuilder::new()
+            .model("mock-model")
+            .provider(Provider::Other)
+            .build(build_client, composed, store)
+            .await
+            .expect("facade builder should route through AgentFactory");
+        visibility_provider.set_scope(agent.tool_scope().clone());
+
+        // The overlay of one turn: a deny list that names the tool, or an
+        // allow list that leaves it out.
+        let overlay = if allow_list {
+            meerkat_core::service::TurnToolOverlay {
+                allowed_tools: Some(vec![OVERLAY_OTHER_TOOL.into()]),
+                ..Default::default()
+            }
+        } else {
+            meerkat_core::service::TurnToolOverlay {
+                blocked_tools: Some(vec![OVERLAY_TOOL.into()]),
+                ..Default::default()
+            }
+        };
+        agent
+            .set_turn_tool_overlay(Some(overlay))
+            .expect("set the overlay of the turn");
+        client.push(vec![
+            ("search-all", SEARCH_TOOL_NAME, serde_json::json!({})),
+            (
+                "load-overlaid",
+                LOAD_TOOL_NAME,
+                serde_json::json!({ "names": [OVERLAY_TOOL] }),
+            ),
+            ("call-first", OVERLAY_TOOL, serde_json::json!({})),
+        ]);
+        client.push(vec![("call-second", OVERLAY_TOOL, serde_json::json!({}))]);
+        let result = agent.run("overlay turn".to_string().into()).await.unwrap();
+        assert_eq!(result.text, "done");
+
+        let overlay_turn = client.take_seen();
+        assert_eq!(
+            overlay_turn.len(),
+            3,
+            "allow list {allow_list}: two tool rounds, then the end"
+        );
+        assert!(
+            overlay_turn
+                .iter()
+                .all(|request| !request.iter().any(|name| name == OVERLAY_TOOL)),
+            "allow list {allow_list}: no request of the overlay turn carries the tool: \
+             {overlay_turn:?}"
+        );
+
+        let (search_failed, search_text) = tool_result_of(agent.session(), "search-all");
+        assert!(!search_failed, "{search_text}");
+        let found: serde_json::Value = serde_json::from_str(&search_text).unwrap();
+        assert_eq!(
+            found["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![OVERLAY_TOOL, OVERLAY_OTHER_TOOL, OVERLAY_THIRD_TOOL],
+            "allow list {allow_list}: the search still finds the tool: {search_text}"
+        );
+        assert_eq!(found["total_matches"], 3, "{search_text}");
+
+        let (load_failed, load_text) = tool_result_of(agent.session(), "load-overlaid");
+        assert!(!load_failed, "{load_text}");
+        assert_eq!(
+            load_text,
+            format!(
+                r#"{{"catalog_exact":true,"accepted_names":["{OVERLAY_TOOL}"],"noop_names":[],"resolutions":[{{"name":"{OVERLAY_TOOL}","accepted":true}}]}}"#
+            ),
+            "allow list {allow_list}: a load made in the overlay turn is accepted"
+        );
+
+        for id in ["call-first", "call-second"] {
+            let (failed, text) = tool_result_of(agent.session(), id);
+            assert!(
+                failed
+                    && text.contains("access_denied")
+                    && text.contains(&format!("Tool '{OVERLAY_TOOL}' is not allowed by policy")),
+                "allow list {allow_list}: {id} is refused by the tool policy: {text}"
+            );
+        }
+
+        let notices = agent
+            .session()
+            .messages()
+            .iter()
+            .filter_map(|message| match message {
+                meerkat_core::Message::SystemNotice(notice) => notice.body.clone(),
+                _ => None,
+            })
+            .filter(|body| body.starts_with("Deferred catalog changed at turn boundary:"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            notices,
+            vec![format!(
+                "Deferred catalog changed at turn boundary: new deferred tools available: \
+                 {OVERLAY_TOOL}, {OVERLAY_OTHER_TOOL}, {OVERLAY_THIRD_TOOL}"
+            )],
+            "allow list {allow_list}: the notice still offers the tool"
+        );
+
+        // The turn after it, without the overlay: the loaded tool is sent
+        // and its call runs.
+        agent
+            .set_turn_tool_overlay(None)
+            .expect("clear the overlay");
+        client.push(vec![("call-after", OVERLAY_TOOL, serde_json::json!({}))]);
+        let result = agent.run("next turn".to_string().into()).await.unwrap();
+        assert_eq!(result.text, "done");
+        let next_turn = client.take_seen();
+        assert!(
+            !next_turn.is_empty()
+                && next_turn
+                    .iter()
+                    .all(|request| request.iter().any(|name| name == OVERLAY_TOOL)),
+            "allow list {allow_list}: the turn after the overlay sends the loaded tool: \
+             {next_turn:?}"
+        );
+        let (failed, text) = tool_result_of(agent.session(), "call-after");
+        assert!(
+            !failed,
+            "allow list {allow_list}: the call after the overlay turn runs: {text}"
+        );
+    }
+}
+
 const FOUND_TOOL: &str = "calendar_create_event";
 const FOUND_DESCRIPTION: &str = "Create an event on a calendar";
 const DENIED_TOOL: &str = "calendar_delete_event";

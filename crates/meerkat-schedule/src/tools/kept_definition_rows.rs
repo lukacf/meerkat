@@ -310,3 +310,118 @@ fn nothing_is_kept_of_a_wrapped_definition_that_is_listed_no_more() {
         RebuildingTools::IN_ONE_LISTING
     );
 }
+
+/// Wrapped tools whose list a row changes: a definition they list stays the
+/// object it is until the row replaces it.
+#[derive(Default)]
+struct ListedTools {
+    listed: Mutex<Vec<Arc<ToolDef>>>,
+}
+
+impl ListedTools {
+    /// A definition of `name` that says `text`.
+    fn definition(name: &str, text: &str) -> Arc<ToolDef> {
+        Arc::new(ToolDef::new(
+            name,
+            text,
+            json!({"type": "object", "properties": {}, "required": []}),
+        ))
+    }
+
+    /// Change the list these tools hand out from now on.
+    fn change(&self, change: impl FnOnce(&mut Vec<Arc<ToolDef>>)) {
+        change(&mut self.listed.lock().unwrap());
+    }
+}
+
+#[async_trait]
+impl AgentToolDispatcher for ListedTools {
+    fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+        self.listed.lock().unwrap().clone().into()
+    }
+
+    async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+        Err(ToolError::not_found(call.name))
+    }
+}
+
+/// A wrapped list that changes in part is shown as the list of now. A tool
+/// added at the end, while the definitions before it stay the objects they
+/// were, is listed with them; so is a list that loses its last tool, a list
+/// one of whose definitions is replaced, and a list in another order. A
+/// definition the wrapped tools go on listing keeps the definition built for
+/// it; a replaced one is built again.
+#[test]
+fn a_wrapped_list_that_changes_in_part_is_shown_as_the_list_of_now() {
+    let wrapped = Arc::new(ListedTools::default());
+    wrapped.change(|listed| {
+        listed.extend([
+            ListedTools::definition(CREATE, "create, as first listed"),
+            ListedTools::definition(UPDATE, "update, as first listed"),
+            ListedTools::definition("meerkat_schedule_list", "list, as first listed"),
+        ]);
+    });
+    let scoped = CurrentSessionScheduleToolDispatcher::new(
+        Arc::clone(&wrapped) as Arc<dyn AgentToolDispatcher>,
+        SessionId::new(),
+    );
+    let shown = |when: &str| {
+        for listing in 1..=3 {
+            assert_listed_as_built(
+                wrapped.as_ref(),
+                &scoped,
+                &format!("{when}, listing {listing}"),
+            );
+        }
+        scoped.tools()
+    };
+    let same_object = |earlier: &[Arc<ToolDef>], later: &[Arc<ToolDef>], place: usize| {
+        earlier
+            .get(place)
+            .zip(later.get(place))
+            .is_some_and(|(earlier, later)| Arc::ptr_eq(earlier, later))
+    };
+    let first = shown("as first listed");
+    assert_eq!(first.len(), 3);
+
+    wrapped.change(|listed| {
+        listed.push(ListedTools::definition(
+            "meerkat_schedule_get",
+            "get, added at the end",
+        ));
+    });
+    let grown = shown("a tool added at the end");
+    assert_eq!(grown.len(), 4, "the added tool is listed");
+    for place in 0..first.len() {
+        assert!(
+            same_object(&first, &grown, place),
+            "place {place} is the wrapped definition it was and keeps the definition built for it"
+        );
+    }
+
+    wrapped.change(|listed| {
+        listed.pop();
+    });
+    let shrunk = shown("the last tool listed no more");
+    assert_eq!(shrunk.len(), 3, "the dropped tool is listed no more");
+
+    wrapped.change(|listed| {
+        if let Some(create) = listed.first_mut() {
+            *create = ListedTools::definition(CREATE, "create, replaced");
+        }
+    });
+    let replaced = shown("one definition replaced");
+    assert!(
+        !same_object(&first, &replaced, 0),
+        "the replaced definition is built again"
+    );
+    for place in 1..first.len() {
+        assert!(
+            same_object(&first, &replaced, place),
+            "place {place} was not replaced and keeps the definition built for it"
+        );
+    }
+
+    wrapped.change(|listed| listed.reverse());
+    shown("listed in another order");
+}

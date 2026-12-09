@@ -135,6 +135,16 @@ pub struct ToolConfig {
     // deny entry instead of running the mob without the restriction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny: Vec<String>,
+    /// What this profile says about tool discovery for its members: the
+    /// `[profiles.<name>.tools.discovery]` sub-table (see
+    /// [`ToolDiscoveryConfig`]). It is the role's: the mob's member build
+    /// reads it at every build, a resume included, from the member's role
+    /// as the definition holds it then, whatever profile the build runs on,
+    /// and hands it to the build as its `tool_discovery`. Omitted when it
+    /// states nothing, so a profile without the sub-table keeps its
+    /// serialized bytes.
+    #[serde(default, skip_serializing_if = "ToolDiscoveryConfig::is_unset")]
+    pub discovery: ToolDiscoveryConfig,
     /// MCP server names this profile connects to.
     #[serde(default)]
     pub mcp: Vec<String>,
@@ -221,12 +231,88 @@ impl ToolConfig {
         "web_search",
         "read_only",
         "deny",
+        "discovery",
         "mcp",
         "mcp_servers",
         "rust_bundles",
         "bundles",
         "grant_gated",
     ];
+}
+
+/// A profile's `tools.discovery` sub-table: what the profile says about
+/// tool discovery for its members.
+///
+/// A member's tools reach its model in one of two ways: with every
+/// request, or behind the deferred tool catalog, where the model finds a
+/// tool with `tool_catalog_search` and loads it with `tool_catalog_load`
+/// before it can call it. The sub-table is the profile's word on that:
+///
+/// - `mode = "inline"`: nothing waits. Every tool a member may use is sent
+///   with every request and no catalog control tool is mounted, whatever
+///   the member's tool sources report.
+/// - `inline = [...]`: the named tools are sent with every request. The
+///   rest of the tools that may wait are left to the catalog's own rule,
+///   which defers them when two or more could wait or what could wait
+///   is large enough.
+/// - `mode = "deferred"`: the profile asks for the deferred catalog. A
+///   member whose tool sources all report an exact catalog has one
+///   without it.
+///
+/// It decides how a tool is offered and nothing about who may use it: a
+/// tool that [`ToolConfig::deny`], [`ToolConfig::read_only`], the grant
+/// gate or a spawn's policy hides or refuses stays hidden and refused.
+///
+/// The table is the role's. The mob's member build reads it at every
+/// build, a resume included, from the member's role as the definition
+/// holds it then, whatever profile the build runs on (a member's recorded
+/// profile, the portable form an adopted identity is sealed in), and hands
+/// it to the build as [`meerkat_core::ToolDiscovery`]. Only a build whose
+/// role no longer resolves reads the profile it runs on.
+///
+/// It is a host's declaration, and nothing an agent writes sets it: the
+/// public profile input refuses the key, an inline profile of an adaptive
+/// layer decision that carries it is refused, and the wire view of a
+/// profile does not show it. A profile that leaves its definition for
+/// another host does not carry it either, so a member placed on another
+/// host is built there without it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct ToolDiscoveryConfig {
+    /// The mode the profile chose; absent when it makes no choice. A word
+    /// this release does not know refuses the definition: it is never read
+    /// as no choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<meerkat_core::ToolDiscoveryMode>,
+    /// Names of the tools the profile pins inline. A name that no tool of
+    /// a member carries pins nothing and is no error, since an MCP server's
+    /// tools appear only once the server has connected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline: Vec<String>,
+}
+
+impl ToolDiscoveryConfig {
+    /// Every key a `[profiles.<name>.tools.discovery]` table may declare,
+    /// in declaration order, exactly as the serde derive reads them.
+    /// `MobDefinition::from_toml` reports any other key of the table, as it
+    /// does under `tools`, so a typo such as `modes = "deferred"` is said
+    /// instead of silently leaving the profile without its choice.
+    pub const FIELD_NAMES: &'static [&'static str] = &["mode", "inline"];
+
+    /// Whether the table states nothing: no mode and no pinned name.
+    #[must_use]
+    pub fn is_unset(&self) -> bool {
+        self.mode.is_none() && self.inline.is_empty()
+    }
+
+    /// The table as the value a member's build carries.
+    #[must_use]
+    pub fn to_build(&self) -> meerkat_core::ToolDiscovery {
+        let mut discovery = meerkat_core::ToolDiscovery::with_mode(self.mode);
+        discovery.inline = self.inline.iter().cloned().collect();
+        discovery
+    }
 }
 
 /// Binding for a profile in a mob definition.
@@ -721,6 +807,57 @@ mod tests {
     }
 
     #[test]
+    fn tool_discovery_config_field_names_match_serde_derive() {
+        assert_eq!(
+            derive_field_names::<ToolDiscoveryConfig>(),
+            Some(ToolDiscoveryConfig::FIELD_NAMES),
+            "ToolDiscoveryConfig::FIELD_NAMES drifted from the serde derive's field list \
+             (None means the derive never entered deserialize_struct)"
+        );
+    }
+
+    /// The sub-table as the value a member's build carries: the mode as
+    /// written, the pinned names as a set, and the default, which states
+    /// nothing, for a profile without the sub-table.
+    #[test]
+    fn a_discovery_sub_table_is_the_tool_discovery_a_build_carries() {
+        let unset = ToolDiscoveryConfig::default();
+        assert!(unset.is_unset());
+        assert_eq!(unset.to_build(), meerkat_core::ToolDiscovery::default());
+        assert!(unset.to_build().is_unset());
+
+        let deferred = ToolDiscoveryConfig {
+            mode: Some(meerkat_core::ToolDiscoveryMode::Deferred),
+            inline: vec!["orders_lookup".to_string(), "orders_lookup".to_string()],
+        };
+        assert!(!deferred.is_unset());
+        let build = deferred.to_build();
+        assert!(build.asks_for_deferral());
+        assert!(!build.keeps_every_tool_inline());
+        assert!(build.inline.contains("orders_lookup"));
+        assert_eq!(build.inline.0.len(), 1, "a name written twice is one pin");
+
+        let inline = ToolDiscoveryConfig {
+            mode: Some(meerkat_core::ToolDiscoveryMode::Inline),
+            inline: Vec::new(),
+        };
+        assert!(!inline.is_unset());
+        assert!(inline.to_build().keeps_every_tool_inline());
+        assert!(!inline.to_build().asks_for_deferral());
+
+        // A pin alone is a statement, and it is no mode.
+        let pinned = ToolDiscoveryConfig {
+            mode: None,
+            inline: vec!["stock_count".to_string()],
+        };
+        assert!(!pinned.is_unset());
+        let build = pinned.to_build();
+        assert!(!build.asks_for_deferral());
+        assert!(!build.keeps_every_tool_inline());
+        assert!(build.inline.contains("stock_count"));
+    }
+
+    #[test]
     fn realm_ref_field_names_match_the_serialized_binding() {
         // The untagged enum never enters `deserialize_struct` for the variant,
         // so the drift check runs serializer-side: the keys a `RealmRef`
@@ -804,6 +941,7 @@ mod tests {
             web_search: None,
             read_only: false,
             deny: Vec::new(),
+            discovery: Default::default(),
             mcp: vec!["server-a".to_string(), "server-b".to_string()],
             mcp_servers: vec![],
             rust_bundles: vec!["custom-tools".to_string()],
@@ -829,6 +967,7 @@ mod tests {
             web_search: None,
             read_only: false,
             deny: Vec::new(),
+            discovery: Default::default(),
             mcp: vec!["mcp-server".to_string()],
             mcp_servers: vec![],
             rust_bundles: Vec::new(),
@@ -864,6 +1003,7 @@ mod tests {
                 web_search: None,
                 read_only: false,
                 deny: Vec::new(),
+                discovery: Default::default(),
                 mcp: vec![],
                 mcp_servers: vec![],
                 rust_bundles: vec![],
@@ -908,6 +1048,7 @@ mod tests {
                 web_search: None,
                 read_only: false,
                 deny: Vec::new(),
+                discovery: Default::default(),
                 mcp: vec!["code-server".to_string()],
                 mcp_servers: vec![],
                 rust_bundles: vec!["custom".to_string()],

@@ -23,8 +23,8 @@ use crate::parser::parse_skill_md;
 const RESOURCE_DIRECTORY: &str = "references";
 
 /// The directory name a shared document of a plugin is listed and read
-/// under. A skill's own resources are listed under [`RESOURCE_DIRECTORY`],
-/// so the name of a shared document is never the name of one of them.
+/// under. A skill's own resources are listed under `references`, so the
+/// name of a shared document is never the name of one of them.
 const SHARED_DOCUMENT_DIRECTORY: &str = "shared";
 
 /// The extension of a resource file.
@@ -33,9 +33,10 @@ const RESOURCE_EXTENSION: &str = ".md";
 /// Media type of the resources a filesystem skill serves.
 const RESOURCE_MIME_TYPE: &str = "text/markdown";
 
-/// The most resources one filesystem skill serves, its own and the shared
-/// documents declared for it together; a skill with more answers an error
-/// for the listing and for every read.
+/// The most resources of its own one filesystem skill serves; a skill with
+/// more answers an error for the listing and for every read. The same
+/// number bounds the shared documents a host declares for one skill: the
+/// declaration that would pass it is refused.
 pub const MAX_SKILL_RESOURCES: usize = 64;
 
 /// The largest resource, in bytes, a read of a filesystem skill returns; a
@@ -59,13 +60,13 @@ impl SkillResource {
 /// A host's declaration that the skills it names may read one Markdown
 /// document of the plugin they belong to, each under its own key.
 ///
-/// A plugin is a directory tree that holds the directory a filesystem skill
-/// source is built over (that directory itself, or one above it) and the
-/// documents its skills share. The declaration states three things and
-/// grants exactly them: the plugin root, one document by its path inside
-/// that root, and the skills that may read it. What is then served, and
-/// what is refused, is described at
-/// [`FilesystemSkillSource::with_shared_document`].
+/// A plugin is a directory tree that holds skills and the documents they
+/// share. The declaration states three things and grants exactly them: the
+/// plugin root, one document by its path inside that root, and the skills
+/// that may read it. It is made on the source the skills are loaded from,
+/// with [`FilesystemSkillSource::declare_shared_document`] or, in a builder
+/// chain, [`FilesystemSkillSource::with_shared_document`]; what is then
+/// served, and what is refused, is described there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedSkillDocument {
     plugin_root: PathBuf,
@@ -78,11 +79,11 @@ impl SharedSkillDocument {
     ///
     /// `plugin_root` is an absolute path. `document` is the document's path
     /// relative to it, its parts joined by `/`: every part a plain name (no
-    /// empty part, no `.`, no `..`), the last one a file name that ends in
-    /// `.md` and does not start with a dot. Anything else answers
-    /// [`SkillError::Load`], so no declared path leaves the root by its
-    /// spelling. Nothing is read here: what the path leads to is judged at
-    /// every listing and every read.
+    /// empty part, no `.`, no `..`, no backslash), the last one a file name
+    /// that ends in `.md` and does not start with a dot. Anything else
+    /// answers [`SkillError::Load`], so no declared path leaves the root by
+    /// its spelling. Nothing is read here: what the path leads to is judged
+    /// at every listing and every read.
     pub fn new(
         plugin_root: impl Into<PathBuf>,
         document: &str,
@@ -103,8 +104,8 @@ impl SharedSkillDocument {
             return Err(SkillError::Load(
                 format!(
                     "shared document path '{document}' is refused: it must be a relative path \
-                     whose parts are plain names (no empty part, no '.', no '..') and whose \
-                     last part ends in '.md' and does not start with a dot"
+                     whose parts are plain names (no empty part, no '.', no '..', no backslash) \
+                     and whose last part ends in '.md' and does not start with a dot"
                 )
                 .into(),
             ));
@@ -131,16 +132,17 @@ fn shared_resource_path(document: &str) -> String {
 
 /// Whether `document` is a relative path of plain names to a Markdown file.
 fn is_document_path(document: &str) -> bool {
-    let plain =
-        |part: &str| !part.is_empty() && part != "." && part != ".." && !part.contains('\0');
+    let plain = |part: &str| {
+        !part.is_empty() && part != "." && part != ".." && !part.contains(['\0', '\\'])
+    };
     let mut parts = document.split('/');
     parts.next_back().is_some_and(|file_name| {
         plain(file_name) && !file_name.starts_with('.') && file_name.ends_with(RESOURCE_EXTENSION)
     }) && parts.all(plain)
 }
 
-/// What the host declared for one shared document. The source keeps it by
-/// the document's path inside the plugin root.
+/// What the host declared for one shared document under one plugin root.
+/// The source keeps the grants by the document's path inside the root.
 struct SharedDocumentGrant {
     plugin_root: PathBuf,
     skills: BTreeSet<SkillName>,
@@ -173,9 +175,13 @@ struct SkillResources {
 /// link anywhere on the way is refused, wherever it leads.
 ///
 /// A shared document is read the same way from the plugin root the host
-/// declared: the root is opened, then every part of the declared path
-/// relative to the handle before it, none through a link. So a shared
-/// document is always a regular file inside the declared plugin root.
+/// declared. The root is opened by the declared path, as a source's root
+/// is; then every part of the document's declared path is opened relative
+/// to the handle before it, none through a link. So a shared document is
+/// always a regular file inside the declared plugin root. Whether a skill
+/// belongs to that plugin is read from the directories themselves: the
+/// skill's directory, held open, is asked for its parents until one of
+/// them is the opened root, by device and inode and never by path text.
 #[cfg(unix)]
 mod confined {
     use std::io::Read;
@@ -183,7 +189,7 @@ mod confined {
     use std::path::Path;
 
     use meerkat_core::skills::{SkillError, SkillKey};
-    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
     use rustix::io::Errno;
 
     use super::{
@@ -221,15 +227,17 @@ mod confined {
         }
     }
 
+    /// The flags a root is opened with, a source's and a plugin's alike: the
+    /// path is the host's own declaration, so a link in it is followed.
+    fn root_flags() -> OFlags {
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC
+    }
+
     /// Open the directory of the skill `key` under the source root `root`:
     /// a directory of the source itself, never a link to one.
     fn open_skill_directory(key: &SkillKey, root: &Path) -> Result<OwnedFd, SkillError> {
-        let root = rustix::fs::open(
-            root,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|err| load_error(format!("open the source of skill {key}: {err}")))?;
+        let root = rustix::fs::open(root, root_flags(), Mode::empty())
+            .map_err(|err| load_error(format!("open the source of skill {key}: {err}")))?;
         let slug = key.skill_name.as_str();
         rustix::fs::openat(&root, slug, directory_flags(), Mode::empty()).map_err(|err| {
             match entry_type(&root, slug) {
@@ -239,14 +247,6 @@ mod confined {
                 _ => load_error(format!("open the directory of skill {key}: {err}")),
             }
         })
-    }
-
-    /// Refuse a skill whose directory under the source root `root` is not a
-    /// directory of the source itself. Resources are served, a skill's own
-    /// and the shared documents declared for it alike, only for a skill
-    /// that has one.
-    pub(super) fn require_skill_directory(key: &SkillKey, root: &Path) -> Result<(), SkillError> {
-        open_skill_directory(key, root).map(drop)
     }
 
     /// Read the opened regular file `file` whole, as the resource `path` of
@@ -265,7 +265,7 @@ mod confined {
                  {MAX_SKILL_RESOURCE_BYTES} bytes"
             ))
         };
-        if !byte_length.is_some_and(|length| length <= MAX_SKILL_RESOURCE_BYTES) {
+        if byte_length.is_none_or(|length| length > MAX_SKILL_RESOURCE_BYTES) {
             return Err(too_long());
         }
         let mut bytes = Vec::new();
@@ -424,15 +424,18 @@ mod confined {
 
     /// Why a shared document the host declared for a skill is not served.
     pub(super) enum Refusal {
-        /// The plugin root does not resolve to a directory that opens.
-        PluginRoot(std::io::Error),
-        /// The directory of the skill's source does not resolve.
-        SourceRoot(std::io::Error),
-        /// The directory of the skill's source is not inside the plugin
-        /// root, so the skill is no skill of that plugin.
-        SourceOutsidePluginRoot,
+        /// The host does not trust the plugin root: a confined process
+        /// could change what is read there or below it.
+        UntrustedPluginRoot,
         /// The host does not trust the document's path.
-        Untrusted,
+        UntrustedDocument,
+        /// The plugin root does not open as a directory.
+        PluginRoot(Errno),
+        /// Where the skill's directory lies could not be read.
+        SkillPlace(Errno),
+        /// The skill's directory is neither the plugin root nor below it,
+        /// so the skill is no skill of that plugin.
+        SkillOutsidePluginRoot,
         /// A part of the declared path before the last is no directory of
         /// the plugin.
         Directory { name: String, entry: Entry },
@@ -443,17 +446,17 @@ mod confined {
     impl std::fmt::Display for Refusal {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
+                Self::UntrustedPluginRoot => {
+                    f.write_str("a confined process can change files under the plugin root")
+                }
+                Self::UntrustedDocument => f.write_str("a confined process can change it"),
                 Self::PluginRoot(err) => write!(f, "the plugin root cannot be opened: {err}"),
-                Self::SourceRoot(err) => {
-                    write!(
-                        f,
-                        "the directory of the skill's source cannot be resolved: {err}"
-                    )
+                Self::SkillPlace(err) => {
+                    write!(f, "where the skill's directory lies cannot be read: {err}")
                 }
-                Self::SourceOutsidePluginRoot => {
-                    f.write_str("the skill's source is not inside the plugin root")
+                Self::SkillOutsidePluginRoot => {
+                    f.write_str("the skill's directory is not inside the plugin root")
                 }
-                Self::Untrusted => f.write_str("a confined process can change it"),
                 Self::Directory { name, entry } => match entry {
                     Entry::Missing => write!(f, "'{name}' on its path does not exist"),
                     Entry::Link => write!(f, "'{name}' on its path is a link"),
@@ -472,44 +475,92 @@ mod confined {
         }
     }
 
-    /// One shared document of a plugin, held open.
-    pub(super) struct SharedDocument {
-        file: OwnedFd,
-        /// The length by the opened file's own account.
-        byte_length: Option<u64>,
+    /// Whether two stats are of one directory: one inode on one device.
+    fn same_directory(a: &Stat, b: &Stat) -> bool {
+        a.st_dev == b.st_dev && a.st_ino == b.st_ino
     }
 
-    impl SharedDocument {
+    /// The most parents asked for on the way up from a skill's directory.
+    const MAX_PARENTS: usize = 256;
+
+    /// Whether the directory `inner` is the directory `outer` or lies below
+    /// it. It is read from the directories themselves and never from the
+    /// text of a path, which a volume may fold: `inner` is asked for itself,
+    /// then for its parent, that one's parent and so on, until one of them
+    /// is `outer` (the same inode on the same device) or the top, which is
+    /// its own parent, is reached. A parent is never a link.
+    fn lies_inside(inner: &OwnedFd, outer: &Stat) -> Result<bool, Errno> {
+        let mut path = String::from(".");
+        let mut below: Option<Stat> = None;
+        for _ in 0..=MAX_PARENTS {
+            let stat = rustix::fs::statat(inner, path.as_str(), AtFlags::empty())?;
+            if same_directory(&stat, outer) {
+                return Ok(true);
+            }
+            if below
+                .as_ref()
+                .is_some_and(|below| same_directory(below, &stat))
+            {
+                return Ok(false);
+            }
+            below = Some(stat);
+            path.push_str("/..");
+        }
+        Ok(false)
+    }
+
+    /// The directory of one skill, held open: a directory of the source
+    /// itself, never a link to one.
+    pub(super) struct SkillDirectory {
+        directory: OwnedFd,
+    }
+
+    impl SkillDirectory {
+        /// Open the directory of the skill `key` under the source root
+        /// `root`. A skill whose directory is a link is refused, for a
+        /// shared document as for its own resources.
+        pub(super) fn open(key: &SkillKey, root: &Path) -> Result<Self, SkillError> {
+            open_skill_directory(key, root).map(|directory| Self { directory })
+        }
+
         /// Open the document declared as `document` inside `plugin_root`
-        /// for a skill of the source at `source_root`.
+        /// for this skill.
         ///
-        /// The source's directory must resolve inside the plugin root: a
-        /// skill of a source anywhere else is no skill of that plugin. The
-        /// document is then opened from the plugin root's handle, one part
-        /// of the declared path after the other, none through a link, and
-        /// what it is and how long it is are read from the opened file. A
-        /// document `untrusted` names is not opened.
-        pub(super) fn open(
-            source_root: &Path,
+        /// The plugin root is opened by the path the host declared, as a
+        /// source's root is: a link in that path is followed. The skill's
+        /// directory must be that directory or lie below it (`lies_inside`):
+        /// a skill anywhere else is no skill of that plugin. The document is
+        /// then opened from the root's handle, one
+        /// part of the declared path after the other, none through a link,
+        /// and what it is and how long it is are read from the opened file.
+        /// Where `untrusted` names the plugin root with everything under
+        /// it, or the document, nothing is opened.
+        pub(super) fn shared_document(
+            &self,
             plugin_root: &Path,
             document: &str,
             untrusted: Option<&crate::UntrustedPaths>,
-        ) -> Result<Self, Refusal> {
-            let plugin_root = plugin_root.canonicalize().map_err(Refusal::PluginRoot)?;
-            let source_root = source_root.canonicalize().map_err(Refusal::SourceRoot)?;
-            if !source_root.starts_with(&plugin_root) {
-                return Err(Refusal::SourceOutsidePluginRoot);
+        ) -> Result<SharedDocument, Refusal> {
+            if let Some(untrusted) = untrusted {
+                if untrusted(plugin_root, true) {
+                    return Err(Refusal::UntrustedPluginRoot);
+                }
+                if untrusted(&plugin_root.join(document), false) {
+                    return Err(Refusal::UntrustedDocument);
+                }
             }
-            if untrusted.is_some_and(|untrusted| untrusted(&plugin_root.join(document), false)) {
-                return Err(Refusal::Untrusted);
+            let root = rustix::fs::open(plugin_root, root_flags(), Mode::empty())
+                .map_err(Refusal::PluginRoot)?;
+            let root_stat = rustix::fs::fstat(&root).map_err(Refusal::PluginRoot)?;
+            if !lies_inside(&self.directory, &root_stat).map_err(Refusal::SkillPlace)? {
+                return Err(Refusal::SkillOutsidePluginRoot);
             }
-            let mut directory = rustix::fs::open(&plugin_root, directory_flags(), Mode::empty())
-                .map_err(|err| Refusal::PluginRoot(err.into()))?;
             let (directories, file_name) = document
                 .rsplit_once('/')
                 .map_or((None, document), |(directories, file_name)| {
                     (Some(directories), file_name)
                 });
+            let mut directory = root;
             for part in directories
                 .into_iter()
                 .flat_map(|directories| directories.split('/'))
@@ -529,12 +580,21 @@ mod confined {
             if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
                 return Err(Refusal::Document(Entry::OtherKind));
             }
-            Ok(Self {
+            Ok(SharedDocument {
                 file,
                 byte_length: u64::try_from(stat.st_size).ok(),
             })
         }
+    }
 
+    /// One shared document of a plugin, held open.
+    pub(super) struct SharedDocument {
+        file: OwnedFd,
+        /// The length by the opened file's own account.
+        byte_length: Option<u64>,
+    }
+
+    impl SharedDocument {
         /// The document's length, as listed.
         pub(super) fn byte_length(&self) -> u64 {
             self.byte_length.unwrap_or(0)
@@ -567,11 +627,6 @@ mod confined {
         )
     }
 
-    /// Refuses every skill, as [`ResourceDirectory::open`] does.
-    pub(super) fn require_skill_directory(key: &SkillKey, _root: &Path) -> Result<(), SkillError> {
-        Err(unsupported(key))
-    }
-
     impl ResourceDirectory {
         pub(super) fn open(key: &SkillKey, _root: &Path) -> Result<Self, SkillError> {
             Err(unsupported(key))
@@ -590,12 +645,33 @@ mod confined {
         }
     }
 
-    /// Why a shared document is not served: on this platform, always.
-    pub(super) struct Refusal;
+    /// The directory of one skill, held open. None is opened on this
+    /// platform: every skill is refused, as `ResourceDirectory::open`
+    /// refuses it.
+    pub(super) enum SkillDirectory {}
+
+    impl SkillDirectory {
+        pub(super) fn open(key: &SkillKey, _root: &Path) -> Result<Self, SkillError> {
+            Err(unsupported(key))
+        }
+
+        pub(super) fn shared_document(
+            &self,
+            _plugin_root: &Path,
+            _document: &str,
+            _untrusted: Option<&crate::UntrustedPaths>,
+        ) -> Result<SharedDocument, Refusal> {
+            match *self {}
+        }
+    }
+
+    /// Why a shared document is not served. No skill's directory is opened
+    /// on this platform, so none is ever given.
+    pub(super) enum Refusal {}
 
     impl std::fmt::Display for Refusal {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("shared documents are not served on this platform")
+        fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match *self {}
         }
     }
 
@@ -603,15 +679,6 @@ mod confined {
     pub(super) enum SharedDocument {}
 
     impl SharedDocument {
-        pub(super) fn open(
-            _source_root: &Path,
-            _plugin_root: &Path,
-            _document: &str,
-            _untrusted: Option<&crate::UntrustedPaths>,
-        ) -> Result<Self, Refusal> {
-            Err(Refusal)
-        }
-
         pub(super) fn byte_length(&self) -> u64 {
             match *self {}
         }
@@ -636,8 +703,10 @@ pub struct FilesystemSkillSource {
     // serve. Empty unless the host names one.
     resource_skills: BTreeSet<SkillName>,
     // The shared documents the host declared for skills of this source, by
-    // their path inside the plugin root. Empty unless the host declares one.
-    shared_documents: BTreeMap<String, SharedDocumentGrant>,
+    // their path inside a plugin root: for each path one grant for every
+    // plugin root it was declared under, and no skill in two of them. Empty
+    // unless the host declares one.
+    shared_documents: BTreeMap<String, Vec<SharedDocumentGrant>>,
 }
 
 impl FilesystemSkillSource {
@@ -707,65 +776,169 @@ impl FilesystemSkillSource {
     }
 
     /// Let the skills a declaration names read one Markdown document of the
-    /// plugin this source belongs to, each under its own key. A host
-    /// declares per document; a source built without this call serves no
-    /// shared document, as before. A later declaration of the same document
-    /// path replaces the earlier one.
+    /// plugin they belong to, each under its own key. A source on which no
+    /// document is declared serves no shared document, as before.
+    ///
+    /// The declaration is judged here and changes the source only when it
+    /// is taken. A refused one leaves the source exactly as it was, with
+    /// the documents declared before it, the skills named for their own
+    /// resources and every skill the source loads, so whoever builds the
+    /// source can declare in a loop and go on after a refusal.
+    /// [`FilesystemSkillSource::with_shared_document`] is the same call for
+    /// a builder chain.
+    ///
+    /// Several declarations may be made on one source: for several
+    /// documents, for several plugins, and for one skill more than once. A
+    /// declaration of a plugin root and a document that are already declared
+    /// adds its skills to those named before. Two kinds of declaration are
+    /// refused, with [`SkillError::Load`]: one that would give a skill one
+    /// listed name for two files (the same document path under another
+    /// plugin root), and one that would give a skill more than
+    /// [`MAX_SKILL_RESOURCES`] shared documents. A plugin root is compared
+    /// as it is written when declarations are put together, so declare a
+    /// plugin root by one spelling: the same directory by another spelling
+    /// is another root here, served to another skill and refused for a
+    /// skill that already has the document's name.
     ///
     /// For a skill the declaration names and this source loads, the
     /// resource listing shows the document as `shared/<document>`,
     /// `<document>` being the declared path inside the plugin root
     /// ([`SharedSkillDocument::resource_path`]), after the skill's own
-    /// resources if the host also named it with
+    /// resources if it is also named with
     /// [`FilesystemSkillSource::with_skill_resources`]; a read of that path
     /// returns the document's content. A skill's own resources are listed
     /// under `references/`, so the two names cannot collide. The
-    /// declaration alone serves nothing of the skill's own directory.
+    /// declaration serves nothing of the skill's own directory and takes
+    /// nothing from it: the skill's own resources are listed and read as
+    /// without the declaration.
     ///
     /// The grant is exact. A skill the declaration does not name neither
     /// lists nor reads the document, also when it is a skill of the same
     /// source: it answers what it answered without the declaration. Only
-    /// the listed path reads the document; no other file of the plugin is
-    /// served, and the document's location relative to the skill (a path
-    /// with `..`) is refused as before. The skill must have a directory of
-    /// its own in this source, and the directory this source is built over
-    /// must resolve inside the declared plugin root: a skill of a source
-    /// anywhere else is no skill of that plugin and is served nothing. The
-    /// document is opened from the plugin root one part of the declared
-    /// path after the other without following a link, so it is always a
-    /// regular file inside the plugin root: a document that is a link, or
-    /// that lies behind a directory that is a link, is not served, wherever
-    /// the link leads. A source that judges links by untrusted paths
-    /// ([`FilesystemSkillSource::with_untrusted_targets`]) serves no
-    /// document at a path those name.
+    /// the listed path reads the document, compared as it is written; no
+    /// other file of the plugin is served, and the document's location
+    /// relative to the skill (a path with `..`) is refused as before.
+    ///
+    /// Each named skill is judged by where its own directory lies. The
+    /// skill must have a directory of its own in this source, not a link to
+    /// one, and that directory must be the declared plugin root or lie
+    /// below it; the source's directory may lie inside the plugin root or
+    /// above it. This is read from the directories themselves (device and
+    /// inode), not from the text of the two paths. A named skill anywhere
+    /// else is no skill of that plugin and is served nothing by the
+    /// declaration.
+    ///
+    /// The plugin root is opened by the path that was declared, as the
+    /// source's own directory is, so a link in that path is followed. Below
+    /// the root no link is: the document is opened from the root one part
+    /// of the declared path after the other, so it is always a regular file
+    /// inside the plugin root, and a document that is a link, or that lies
+    /// behind a directory that is a link, is not served, wherever the link
+    /// leads. The declaration names a path, not a content: whoever can
+    /// write under the plugin root decides what is read, and a hard link to
+    /// a file elsewhere cannot be told from a file. A source that judges
+    /// links by untrusted paths
+    /// ([`FilesystemSkillSource::with_untrusted_targets`]) asks them here
+    /// too, and serves no document when they name the plugin root with what
+    /// is under it, or the document.
     ///
     /// A declared document that is not served (it does not exist, it is no
-    /// regular file, a link is on its path, the source is outside the
-    /// plugin root) is left out of the listing, and a read of its path
-    /// answers [`SkillError::Load`] with the cause; the skill's other
-    /// resources are served as before. Nothing is remembered between
-    /// calls. The bounds of a skill's own resources hold: a document longer
-    /// than [`MAX_SKILL_RESOURCE_BYTES`] is listed with its length and its
-    /// read answers an error, as does one that is not UTF-8, and a skill
-    /// with more than [`MAX_SKILL_RESOURCES`] resources, its own and its
-    /// declared shared documents together, answers an error for its listing
-    /// and every read. On a target that is neither Unix nor wasm32 nothing
-    /// is served.
-    #[must_use]
-    pub fn with_shared_document(mut self, document: SharedSkillDocument) -> Self {
+    /// regular file, a link is on its path, the skill is not inside the
+    /// plugin root) is left out of the listing with a warning in the log,
+    /// and a read of its path answers [`SkillError::Load`] with the cause.
+    /// Nothing else is lost: the skill's other resources, the other skills
+    /// and the other sources answer as before. A skill named only in
+    /// declarations whose documents are all left out answers an empty
+    /// listing. Nothing is remembered between calls: every listing and
+    /// every read opens the document anew. The bounds of a read of a
+    /// skill's own resource hold: a document longer than
+    /// [`MAX_SKILL_RESOURCE_BYTES`] is listed with its length and its read
+    /// answers an error, as does one that is not UTF-8. On a target that is
+    /// neither Unix nor wasm32 nothing is served.
+    pub fn declare_shared_document(
+        &mut self,
+        document: SharedSkillDocument,
+    ) -> Result<(), SkillError> {
         let SharedSkillDocument {
             plugin_root,
             document,
             skills,
         } = document;
-        self.shared_documents.insert(
-            document,
-            SharedDocumentGrant {
+        let refused = |cause: String| {
+            SkillError::Load(
+                format!(
+                    "shared document '{}' is refused: {cause}",
+                    shared_resource_path(&document)
+                )
+                .into(),
+            )
+        };
+        // Both refusals are decided before anything of the source changes.
+        let declared = self
+            .shared_documents
+            .get(&document)
+            .map_or(&[][..], Vec::as_slice);
+        // One listed name of one skill cannot stand for two files.
+        for grant in declared
+            .iter()
+            .filter(|grant| grant.plugin_root != plugin_root)
+        {
+            if let Some(skill) = grant.skills.intersection(&skills).next() {
+                return Err(refused(format!(
+                    "skill '{}' already reads a document of that name under the plugin root \
+                     '{}', and one name cannot stand for a second file under '{}'",
+                    skill.as_str(),
+                    grant.plugin_root.display(),
+                    plugin_root.display()
+                )));
+            }
+        }
+        let same_root = declared
+            .iter()
+            .find(|grant| grant.plugin_root == plugin_root);
+        for skill in &skills {
+            if same_root.is_some_and(|grant| grant.skills.contains(skill)) {
+                continue;
+            }
+            let held = self
+                .shared_documents
+                .values()
+                .flatten()
+                .filter(|grant| grant.skills.contains(skill))
+                .count();
+            if held >= MAX_SKILL_RESOURCES {
+                return Err(refused(format!(
+                    "skill '{}' already has {MAX_SKILL_RESOURCES} shared documents, the most \
+                     one skill is served",
+                    skill.as_str()
+                )));
+            }
+        }
+        let grants = self.shared_documents.entry(document).or_default();
+        match grants
+            .iter_mut()
+            .find(|grant| grant.plugin_root == plugin_root)
+        {
+            Some(grant) => grant.skills.extend(skills),
+            None => grants.push(SharedDocumentGrant {
                 plugin_root,
                 skills,
-            },
-        );
-        self
+            }),
+        }
+        Ok(())
+    }
+
+    /// [`FilesystemSkillSource::declare_shared_document`] for a builder
+    /// chain: the source with the declaration taken. A refused declaration
+    /// answers the same error, and the source is dropped with it; to keep a
+    /// source after a refusal, as in a loop over several declarations, use
+    /// the declaring form.
+    pub fn with_shared_document(
+        mut self,
+        document: SharedSkillDocument,
+    ) -> Result<Self, SkillError> {
+        self.declare_shared_document(document)?;
+        Ok(self)
     }
 
     /// Judge each skill a link leads out of this source's directory where
@@ -859,10 +1032,17 @@ impl FilesystemSkillSource {
             return Err(SkillError::NotFound { key: key.clone() });
         }
         let named_for_own = self.resource_skills.contains(&key.skill_name);
+        // For each declared document path, the one grant that names the
+        // skill: no skill is named under two plugin roots for one path.
         let declared: Vec<(&String, &SharedDocumentGrant)> = self
             .shared_documents
             .iter()
-            .filter(|(_, grant)| grant.skills.contains(&key.skill_name))
+            .filter_map(|(document, grants)| {
+                grants
+                    .iter()
+                    .find(|grant| grant.skills.contains(&key.skill_name))
+                    .map(|grant| (document, grant))
+            })
             .collect();
         if !named_for_own && declared.is_empty() {
             return Err(SkillError::NotFound { key: key.clone() });
@@ -876,35 +1056,24 @@ impl FilesystemSkillSource {
             let resources = directory.list(key)?;
             Some((directory, resources))
         } else {
-            confined::require_skill_directory(key, &self.root)?;
             None
         };
-        let count = own.as_ref().map_or(0, |(_, resources)| resources.len()) + declared.len();
-        if count > MAX_SKILL_RESOURCES {
-            return Err(SkillError::Load(
-                format!(
-                    "skill {key} has {count} resources, more than the limit of \
-                     {MAX_SKILL_RESOURCES}"
-                )
-                .into(),
-            ));
-        }
-        let untrusted = self
-            .untrusted_targets
-            .as_ref()
-            .map(|untrusted| &untrusted.0);
-        let shared = declared
-            .into_iter()
-            .map(|(document, grant)| SharedResource {
-                path: shared_resource_path(document),
-                document: confined::SharedDocument::open(
-                    &self.root,
-                    &grant.plugin_root,
-                    document,
-                    untrusted,
-                ),
-            })
-            .collect();
+        let shared = if declared.is_empty() {
+            Vec::new()
+        } else {
+            let skill = confined::SkillDirectory::open(key, &self.root)?;
+            let untrusted = self
+                .untrusted_targets
+                .as_ref()
+                .map(|untrusted| &untrusted.0);
+            declared
+                .into_iter()
+                .map(|(document, grant)| SharedResource {
+                    path: shared_resource_path(document),
+                    document: skill.shared_document(&grant.plugin_root, document, untrusted),
+                })
+                .collect()
+        };
         Ok(SkillResources { own, shared })
     }
 }

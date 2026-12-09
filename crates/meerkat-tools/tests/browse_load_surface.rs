@@ -1590,7 +1590,6 @@ async fn resource_tools_refuse_a_named_skill_the_session_may_not_load() {
         FILESYSTEM_GUIDE
     );
 }
-
 // ---------------------------------------------------------------------------
 // A shared document of a plugin, through the resource tools.
 // ---------------------------------------------------------------------------
@@ -1600,6 +1599,9 @@ const SHARED_DOCUMENT: &str = "# Conventions\n\nread by two skills of one plugin
 
 /// The name the shared document is listed and read under.
 const SHARED_DOCUMENT_PATH: &str = "shared/docs/conventions.md";
+
+/// The source id of a second filesystem source in one composite.
+const OTHER_FILESYSTEM_SOURCE: &str = "9b2d1e7f-6c3a-4d5b-8e9f-2a3b4c5d6e7f";
 
 /// Writes a plugin under `tmp`: `<plugin>/skills/<skill>/SKILL.md` for each
 /// skill, and the shared document at `<plugin>/docs/conventions.md`. Returns
@@ -1615,16 +1617,71 @@ fn write_plugin(tmp: &std::path::Path, skills: &[&str]) -> std::path::PathBuf {
     plugin
 }
 
+/// The host's declaration of `document` of the plugin at `root` for
+/// `skills`.
+fn shared_document(
+    root: &std::path::Path,
+    document: &str,
+    skills: &[&str],
+) -> meerkat_skills::SharedSkillDocument {
+    let names = skills.iter().map(|skill| SkillName::parse(skill).unwrap());
+    meerkat_skills::SharedSkillDocument::new(root, document, names).unwrap()
+}
+
 /// The plugin's skill source as a host builds it with the shared document
 /// declared for `skills`.
 fn plugin_source(
     plugin: &std::path::Path,
     skills: &[&str],
 ) -> meerkat_skills::FilesystemSkillSource {
-    let names = skills.iter().map(|skill| SkillName::parse(skill).unwrap());
-    filesystem_source(&plugin.join("skills")).with_shared_document(
-        meerkat_skills::SharedSkillDocument::new(plugin, "docs/conventions.md", names).unwrap(),
-    )
+    filesystem_source(&plugin.join("skills"))
+        .with_shared_document(shared_document(plugin, "docs/conventions.md", skills))
+        .unwrap()
+}
+
+/// A runtime over the embedded source and then each filesystem source,
+/// under its source id, in the order given.
+fn embedded_then_filesystem_sources_runtime(
+    filesystems: Vec<(&str, meerkat_skills::FilesystemSkillSource)>,
+) -> Arc<SkillRuntime> {
+    let record = |source_uuid: SourceUuid, name: &str, transport_kind: SourceTransportKind| {
+        SourceIdentityRecord {
+            source_uuid,
+            display_name: name.to_string(),
+            transport_kind,
+            fingerprint: format!("fixture:{name}"),
+            status: SourceIdentityStatus::Active,
+        }
+    };
+    let embedded = record(
+        SourceUuid::builtin(),
+        "embedded",
+        SourceTransportKind::Embedded,
+    );
+    let mut records = vec![embedded.clone()];
+    let mut sources = vec![NamedSource::new(
+        embedded,
+        SourceNode::Embedded(meerkat_skills::EmbeddedSkillSource::new()),
+    )];
+    for (source_uuid, filesystem) in filesystems {
+        let installed = record(
+            SourceUuid::parse(source_uuid).unwrap(),
+            source_uuid,
+            SourceTransportKind::Filesystem,
+        );
+        records.push(installed.clone());
+        sources.push(NamedSource::new(
+            installed,
+            SourceNode::Filesystem(filesystem),
+        ));
+    }
+    let registry = Arc::new(
+        SourceIdentityRegistry::build(records, Vec::new(), Vec::new(), Vec::new()).unwrap(),
+    );
+    let composite = CompositeSkillSource::from_named_with_registry(sources, Arc::clone(&registry));
+    let engine =
+        DefaultSkillEngine::new(composite, Vec::new()).with_source_identity_registry(registry);
+    Arc::new(SkillRuntime::new(Arc::new(engine)))
 }
 
 /// What both resource tools answer for the shared document under `key`: the
@@ -1774,6 +1831,135 @@ async fn resource_tools_refuse_a_shared_document_for_a_named_skill_the_session_m
         shared_document_answers(&runtime, &key).await,
         shared_document_served("omega")
     );
+}
+
+/// A declared document that is not served costs nothing else. Beside one
+/// missing document and one whose plugin root does not open, the skill's
+/// own resources and its other shared document are served, the other named
+/// skill is served, a skill of the same name in another source of the host
+/// is still listed and gets nothing of this source's declaration, and the
+/// embedded skills answer as they register.
+#[tokio::test]
+async fn resource_tools_lose_nothing_else_to_a_shared_document_that_is_not_served() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plugin = write_plugin(tmp.path(), &["alpha", "beta"]);
+    write_filesystem_reference(
+        &plugin.join("skills"),
+        "alpha",
+        "guide.md",
+        FILESYSTEM_GUIDE,
+    );
+    let nowhere = tmp.path().canonicalize().unwrap().join("nowhere");
+    let declaring = plugin_source(&plugin, &["alpha", "beta"])
+        .with_skill_resources([SkillName::parse("alpha").unwrap()])
+        .with_shared_document(shared_document(&plugin, "docs/missing.md", &["alpha"]))
+        .unwrap()
+        .with_shared_document(shared_document(
+            &nowhere,
+            "docs/gone.md",
+            &["alpha", "beta"],
+        ))
+        .unwrap();
+    // Another repository of the host, with a skill of the same name.
+    let other = tempfile::tempdir().unwrap();
+    let other_plugin = write_plugin(other.path(), &["alpha"]);
+    let undeclared = meerkat_skills::FilesystemSkillSource::new_with_identity(
+        other_plugin.join("skills"),
+        SkillScope::Project,
+        SourceUuid::parse(OTHER_FILESYSTEM_SOURCE).unwrap(),
+        Default::default(),
+    );
+    let runtime = embedded_then_filesystem_sources_runtime(vec![
+        (FILESYSTEM_SOURCE, declaring),
+        (OTHER_FILESYSTEM_SOURCE, undeclared),
+    ]);
+    let artifact = |path: &str, content: &str| {
+        serde_json::json!({
+            "path": path,
+            "mime_type": "text/markdown",
+            "byte_length": content.len(),
+        })
+    };
+
+    // The skill with two documents that are not served: the rest is.
+    let alpha = filesystem_key("alpha");
+    let listing = SkillListResourcesTool::new(Arc::clone(&runtime))
+        .call(key_args(&alpha))
+        .await
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(
+        listing["artifacts"],
+        serde_json::json!([
+            artifact("references/guide.md", FILESYSTEM_GUIDE),
+            artifact(SHARED_DOCUMENT_PATH, SHARED_DOCUMENT),
+        ])
+    );
+    for (path, content) in [
+        ("references/guide.md", FILESYSTEM_GUIDE),
+        (SHARED_DOCUMENT_PATH, SHARED_DOCUMENT),
+    ] {
+        let read = SkillReadResourceTool::new(Arc::clone(&runtime))
+            .call(read_args(&alpha, path))
+            .await
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(read["artifact"]["content"].as_str().unwrap(), content);
+    }
+    let missing = SkillReadResourceTool::new(Arc::clone(&runtime))
+        .call(read_args(&alpha, "shared/docs/missing.md"))
+        .await;
+    assert_eq!(
+        execution_failure(missing),
+        SkillError::Load(
+            format!(
+                "shared document 'shared/docs/missing.md' of skill {alpha} is not served: it \
+                 does not exist"
+            )
+            .into()
+        )
+        .to_string()
+    );
+    let gone = execution_failure(
+        SkillReadResourceTool::new(Arc::clone(&runtime))
+            .call(read_args(&alpha, "shared/docs/gone.md"))
+            .await,
+    );
+    assert!(
+        gone.starts_with(&format!(
+            "skill loading failed: shared document 'shared/docs/gone.md' of skill {alpha} is \
+             not served: the plugin root cannot be opened: "
+        )),
+        "{gone}"
+    );
+
+    // The other named skill of the plugin.
+    assert_eq!(
+        shared_document_answers(&runtime, &filesystem_key("beta")).await,
+        shared_document_served("beta")
+    );
+
+    // The skill of the same name in the other repository: listed, and
+    // served nothing of this source's declaration.
+    let same_name = SkillKey {
+        source_uuid: SourceUuid::parse(OTHER_FILESYSTEM_SOURCE).unwrap(),
+        skill_name: SkillName::parse("alpha").unwrap(),
+    };
+    assert!(browse_shows(&runtime, &same_name).await);
+    assert_eq!(
+        shared_document_answers(&runtime, &same_name).await,
+        [
+            Err(listed_without_listing(&same_name)),
+            Err(SkillError::NotFound {
+                key: same_name.clone()
+            }
+            .to_string()),
+        ]
+    );
+
+    assert_embedded_skills_answer_as_registered(&runtime).await;
 }
 
 /// Nothing about the grant is kept with a session. Every agent build makes

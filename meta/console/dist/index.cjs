@@ -59135,7 +59135,7 @@ function buildWorkGraphGraph(model, options = {}) {
   const collapsedFrames = /* @__PURE__ */ new Set();
   for (const frame2 of model.frames) {
     if (frame2.state !== "done" || holdsSelection.has(frame2.id)) continue;
-    const open = filtered ? options.openedGoals?.has(frame2.id) === true : !lod && options.showDone === true;
+    const open = filtered ? frame2.id === WORKGRAPH_OTHER_FRAME_ID || options.openedGoals?.has(frame2.id) === true : !lod && options.showDone === true;
     if (!open) collapsedFrames.add(frame2.id);
   }
   const folded = (frameId) => {
@@ -102406,7 +102406,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "bd33f38a9256".trim() : "";
+  const named = true ? "54095bf4cda4".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

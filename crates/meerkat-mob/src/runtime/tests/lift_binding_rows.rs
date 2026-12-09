@@ -957,8 +957,27 @@ impl BoundAtLift {
     /// mob's owed wake retry does not fire within a row, so the recipient is
     /// seen as the bound left it.
     async fn new(label: &str, point: crate::runtime::actor::BoundedReadinessHoldPoint) -> Self {
+        Self::with_restore_policy(label, point, None).await
+    }
+
+    /// [`Self::new`], with the mob's member restore policy named. It does
+    /// not change the lift this builds, whose members were live before the
+    /// stop. It decides what a LATER lift does with the recipient the bound
+    /// left dormant: under `Eager` that lift's plan selects every dormant
+    /// member, and under the default it leaves a dormant member that has no
+    /// work to its first delivery.
+    async fn with_restore_policy(
+        label: &str,
+        point: crate::runtime::actor::BoundedReadinessHoldPoint,
+        policy: Option<crate::runtime::MemberRestorePolicy>,
+    ) -> Self {
         let fixture = LiftFixture::with_builder(label, |builder| {
-            builder.with_member_wake_retry_backoff(Duration::from_mins(10), Duration::from_mins(10))
+            let builder = builder
+                .with_member_wake_retry_backoff(Duration::from_mins(10), Duration::from_mins(10));
+            match policy {
+                Some(policy) => builder.with_member_restore_policy(policy),
+                None => builder,
+            }
         })
         .await;
         let sender = fixture.spawn(&format!("{label}-sender")).await;
@@ -1223,11 +1242,14 @@ async fn a_peer_message_to_a_member_whose_finished_readiness_was_cut_at_its_boun
 }
 
 /// If no wake comes first: the mob is stopped and lifted again with the
-/// member still dormant and its session kept. The lift makes the member
-/// live, and a peer's message then reaches it: delivered once, not refused.
-/// Whichever end made the member live opened its route again.
+/// member still dormant and its session kept. Under the default restore
+/// policy the lift's plan selects no dormant member that has no work, so
+/// the member is dormant after the lift as it was before the stop. Neither
+/// the stop nor the lift touched its closed route: both walk live members
+/// only. A peer's message then wakes it and is delivered once, not refused,
+/// and the wake opens the route again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_peer_message_after_a_stop_and_lift_reaches_a_member_the_readiness_bound_left_dormant() {
+async fn a_peer_message_after_a_stop_and_lift_wakes_a_member_the_readiness_bound_left_dormant() {
     let label = "lift-peer-bound-then-stop";
     let left = BoundAtLift::new(
         label,
@@ -1239,6 +1261,103 @@ async fn a_peer_message_after_a_stop_and_lift_reaches_a_member_the_readiness_bou
         Some(mob_dsl::MemberMaterializationPhase::Dormant),
         "the bound left the recipient dormant"
     );
+    assert!(
+        !left
+            .fixture
+            .handle
+            .machine_state_watch_rx
+            .borrow()
+            .member_boot_obligation_owed
+            .contains_key(&mob_dsl::AgentIdentity::from_domain(&left.recipient)),
+        "a member that was live before the stop and that the lift rebuilt owes no boot work: \
+         nothing retries its wake, and its next delivery wakes it"
+    );
+    let built = left.comms(&left.recipient).await;
+    // The slow step would finish now, and no later step is held.
+    let _ = left.hold.send(true);
+    tokio::time::timeout(WAIT, left.fixture.handle.stop())
+        .await
+        .expect("the stop answers")
+        .expect("stop the mob");
+    left.fixture.lift().await;
+    left.fixture.wait_live(&left.sender).await;
+
+    let status = left
+        .fixture
+        .handle
+        .member_status(&left.recipient)
+        .await
+        .expect("the recipient's status");
+    assert_ne!(
+        status.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "the stop and the lift did not break the dormant member: {status:?}"
+    );
+    assert_eq!(
+        left.residency(&left.recipient),
+        Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        "the lift's plan left the dormant member, which has no work, to its first delivery: \
+         {status:?}"
+    );
+    assert!(
+        inproc_route_closed(&built),
+        "neither the stop nor the lift opened the dormant member's route"
+    );
+
+    let asked_before = left.fixture.client.requests().len();
+    let body = format!("{label}-token-{}", Uuid::new_v4().simple());
+    let receipt = left
+        .peer_send(&body)
+        .await
+        .expect("the peer's send wakes the dormant member and is handed off, not refused");
+    assert!(
+        matches!(receipt, SendReceipt::PeerMessageSent { .. }),
+        "the sender is answered that its message was sent: {receipt:?}"
+    );
+    assert_eq!(
+        left.delivered_count(&body).await,
+        1,
+        "the peer's message is delivered once"
+    );
+    left.fixture.wait_live(&left.recipient).await;
+    let bound = left.comms(&left.recipient).await;
+    assert!(
+        Arc::ptr_eq(&built, &bound),
+        "the wake bound the session the first lift built: its comms runtime is the same one"
+    );
+    assert!(
+        inproc_route_open(&bound),
+        "the route is open again once the wake has made the member live"
+    );
+    left.fixture.wait_requests(asked_before + 1).await;
+    left.fixture.finish().await;
+}
+
+/// The same under the eager restore policy: the lift's plan selects the
+/// dormant member, the lift holds it for its readiness as it holds every
+/// member it materializes, and that readiness makes the member live on the
+/// session it kept. That end opens the route again too: a peer's message
+/// reaches the live member and is delivered once, not refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_message_reaches_a_member_the_readiness_bound_left_dormant_once_a_lift_made_it_live()
+{
+    let label = "lift-peer-bound-then-eager-lift";
+    let left = BoundAtLift::with_restore_policy(
+        label,
+        crate::runtime::actor::BoundedReadinessHoldPoint::BeforeWork,
+        Some(crate::runtime::MemberRestorePolicy::Eager),
+    )
+    .await;
+    assert_eq!(
+        left.residency(&left.recipient),
+        Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        "the bound left the recipient dormant"
+    );
+    let built = left.comms(&left.recipient).await;
+    assert!(
+        inproc_route_closed(&built),
+        "the recipient's inproc route is closed while the machine holds it dormant"
+    );
     // The slow step would finish now, and no later step is held.
     let _ = left.hold.send(true);
     tokio::time::timeout(WAIT, left.fixture.handle.stop())
@@ -1248,6 +1367,15 @@ async fn a_peer_message_after_a_stop_and_lift_reaches_a_member_the_readiness_bou
     left.fixture.lift().await;
     left.fixture.wait_live(&left.recipient).await;
     left.fixture.wait_live(&left.sender).await;
+    let bound = left.comms(&left.recipient).await;
+    assert!(
+        Arc::ptr_eq(&built, &bound),
+        "the lift bound the session the first lift built: its comms runtime is the same one"
+    );
+    assert!(
+        inproc_route_open(&bound),
+        "the end that made the held member live opened its route again"
+    );
 
     let asked_before = left.fixture.client.requests().len();
     let body = format!("{label}-token-{}", Uuid::new_v4().simple());

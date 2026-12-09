@@ -216,6 +216,24 @@ them.
   `LlmStreamResult` that ignores the report gets, for such a call, a block
   whose arguments are not an object and cannot be dispatched.
 
+- `meerkat-core`: `ReservedJsonKey` and `RESERVED_JSON_KEY_NAMESPACE`, the one
+  check for an object key that begins with `$serde_json::private::`, a
+  namespace the JSON layer keeps for itself. It reads request bytes
+  (`in_request_bytes`), JSON text (`in_json_text`), a JSON value
+  (`in_json_value`) or a typed value as it would be written
+  (`in_serialized`), and its text is a phrase a refusal can end with; it
+  holds nothing of what it read. `ReservedJsonKeyWalk` is the same check
+  for JSON text that arrives in pieces, as a request body read as a stream
+  does. `keep_provider_tool_content_as_text`
+  replaces provider tool content that uses such a key by its JSON text, and
+  `warn_provider_tool_content_kept_as_text` is the warning for it. A host
+  with a transport of its own can call the check where its requests enter.
+  `meerkat`: `surface::RefusedJsonRpcLine` and
+  `surface::RefusedJsonRpcLineKind`, for a surface that reads JSON-RPC
+  lines: the refusal of a line that uses such a key, with the line's id and
+  kind read without building a value of the rest of it, and the JSON-RPC
+  error that answers it.
+
 - `tool_catalog_search` reads a query of several words. The query is split at whitespace and read without regard to case, and a deferred tool that holds at least one of the words in its name or description is found. A tool that holds the whole query as one phrase is listed first, then the tools that hold more of its words; tools that match alike keep catalog order. The limit is applied after that order, and `total_matches` counts every match. Until now the whole query was matched as one substring, so a query such as `calendar event` found a tool only where those two words stood next to each other. A query of one word answers what it answered before, in the same order. A query of several words separated by single spaces still lists first, in catalog order, the tools that hold it as one phrase, which are the rows it answered before; the tools that hold only some of its words follow. A query of whitespace alone lists every deferred tool, as an empty or absent query does; it used to match nothing. The search tool's description and the description of its `query` argument tell the model so. A session that mounts the mob tools (a mob member whose profile sets `mob = true`) has no deferred catalog and so nothing to search: it is sent every tool definition in every request, as before. For a Rust host, `ToolScope::staged_session_filters` (`meerkat-core`) is new: it returns the session's staged tool filters composed, for a caller that asks about several names, and `staged_session_filters_allow_name` asks it for one.
 - `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
   the mob it created when it fails after it wrote the mob's creation. The
@@ -1105,6 +1123,49 @@ them.
   `$serde_json::private::RawValue`, are not carried at all: the provider
   response that holds them fails with a stream parse error, as arguments
   that are not JSON do, at every provider.
+- JSON from outside: a value in which an object uses a key that begins with
+  `$serde_json::private::`, a namespace the JSON layer keeps for itself, was
+  taken and kept, and a store could then not read it back as it was
+  written. Such a value is now refused where it enters, before it is parsed
+  or kept, wherever the key stands in its object and at any depth. The RPC
+  server answers a message that uses such a key with `-32600`, under the
+  message's own id (a null id when none can be read; a notification gets no
+  answer; a refused response fails the callback it answers). The REST
+  server refuses the request with `400` before any handler is handed its
+  body, whatever the body's length; on its two webhook routes the secret
+  is asked for first, as before. The MCP
+  server and the mob's public MCP surface refuse the arguments of a tool
+  call with `-32602`, and their stdio loops refuse a message as the RPC
+  server does. The runtime's admission refuses an input that holds such a
+  key, in a free value or as the key of a typed map: nothing is stored for
+  it, its idempotency key is not recorded, and the session takes its next
+  input. This is the check for an input that reaches the runtime without
+  one of these surfaces, from a host in process. A structured output reply
+  with such a key is an invalid output, and the model is asked again
+  (`docs/guides/structured-output.mdx`). A flow step's JSON output with one
+  is the step's malformed-output fault (`docs/guides/mobs.mdx`). The host
+  data of an MCP app result with one is a tool error. A key that only
+  resembles the namespace (a shorter prefix, another case, the text inside a
+  string value) is taken as before.
+- Provider tool content (the content of a tool a provider runs itself, and
+  the input a model writes for one) in which an object uses such a key
+  cannot be refused, since the provider has run its tool. It is now kept as
+  the JSON text it is written as, in a string, in the transcript and in the
+  event published for it, so the session is stored and read back; one
+  warning is logged for the block, with the kind of tool and the size of
+  the text and nothing that the provider wrote. The Anthropic client keeps
+  a server tool's input with such a key as its text and leaves a provider
+  pair out of the next request when either of its blocks was kept as text.
+- Tool results: a tool's structured data that uses such a key, or that
+  cannot be written in the canonical form a session keeps it in (data
+  nested deeper than the JSON layer reads a value is one case), was taken,
+  and the round's commit and the event that carries the result could then
+  not be written. Such a result is no longer kept. The tool has run, so
+  its call is answered with a tool error that says the result was not
+  kept and that nothing is undone; the round's other results are kept and
+  the turn goes on. A tool that a host writes can hand over such data. The
+  runtime's admission refuses an input that cannot be written as JSON,
+  which a content block with such data makes it.
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.
   Callers keep the existing answers: `MemberNotFound` for retirement and

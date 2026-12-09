@@ -198,9 +198,7 @@ async fn bind(
 
 /// `meta/mob_hosts/revoke`
 ///
-/// `host_id` is the host's id as a bind and the listing answer it. The
-/// members released are named as every other method names a member: by the
-/// public name, never by the mob's own encoding of it.
+/// `host_id` is the host's id as a bind and the listing answer it.
 async fn revoke(
     handle: &meerkat_mob::MobHandle,
     response_id: Value,
@@ -216,17 +214,20 @@ async fn revoke(
             MOB_HOSTS_REVOKE,
             &MobRevokeHostResult {
                 host_id: WireHostRef(report.host_id.clone()),
-                released_members: report
-                    .released_members
-                    .iter()
-                    .map(|member| {
-                        crate::member_comms_id::runtime_alias_str(&member.to_string()).into_owned()
-                    })
-                    .collect(),
+                released_members: released_member_names(&report.released_members),
             },
         ),
         Err(error) => super::mob_methods::mob_declaration_error(response_id, &error),
     }
+}
+
+/// The members a revoke released, named as every other method names a
+/// member: by the public name, never by the mob's own encoding of it.
+fn released_member_names(members: &[meerkat_mob::ids::AgentIdentity]) -> Vec<String> {
+    members
+        .iter()
+        .map(|member| crate::member_comms_id::runtime_alias_str(member.as_str()).into_owned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -397,6 +398,25 @@ mod tests {
             };
             assert_eq!(error.code, -32602, "{params}");
         }
+    }
+
+    /// The members a revoke released are answered by their public names: a
+    /// member whose roster id is the mob's encoding of its name is named as
+    /// the caller knows it, and a plain id as it is.
+    #[test]
+    fn the_members_a_revoke_released_are_named_by_their_public_names() {
+        let encoded = crate::member_comms_id::mob_member_id("review:singleton");
+        assert_ne!(
+            encoded.as_str(),
+            "review:singleton",
+            "the mob encodes this name"
+        );
+        let plain = meerkat_mob::ids::AgentIdentity::from("clerk");
+        assert_eq!(
+            released_member_names(&[encoded, plain]),
+            vec!["review:singleton".to_string(), "clerk".to_string()],
+        );
+        assert!(released_member_names(&[]).is_empty());
     }
 
     /// A refusal Meerkat gives a host verb is answered with the code and

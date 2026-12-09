@@ -3173,8 +3173,8 @@ where
         // Product guidance that is due at this fresh run start travels the
         // same way, at the head of the input: one typed `SkillContext` block
         // per guidance. It is the product's own (the build matched it to
-        // the session by its composed tools), so a text that does not
-        // resolve never fails the run; it is recorded as unavailable below.
+        // the session), so a text that does not resolve never fails the
+        // run; it is recorded as unavailable below.
         let (guidance_blocks, run_start_guidance) = self.resolve_due_guidance(&skill_blocks).await;
         let skill_blocks = if guidance_blocks.is_empty() {
             skill_blocks

@@ -98,11 +98,14 @@ binding, it refuses to build a request when two things hold together:
 
 Neither earlier release writes that combination itself: on such a binding
 both keep a change waiting while the session holds conversation. 0.9.21
-writes it, because it applies the change at the next fresh run and moves
-the entry ahead of the conversation only in the model request. A session
-that applied a change on a binding that takes a System row anywhere, and is
-then moved to one that does not, has it too: a switch to such a binding can
-matter even if nobody edited the instructions under 0.9.21. The
+writes it on a binding that carries additional System rows only before the
+conversation: there it applies the change at the next fresh run and moves
+the entry ahead of the conversation only in the model request. On a binding
+that carries none it keeps the change waiting, as the earlier releases do.
+A session that applied a change on a binding that takes a System row
+anywhere, and is then moved to one that does not, has it too: a switch to
+such a binding can matter even if nobody edited the instructions under
+0.9.21. The
 [System-message projection](/reference/capability-matrix#system-message-projection)
 table says which provider wires take a System row anywhere; a model's
 `supports_mid_conversation_system_messages` capability, as its binding
@@ -192,7 +195,11 @@ runtime, an existing session receives it at its next fresh run; if compaction
 later removes that block, a subsequent fresh run can supply it again.
 A governed runtime does not add the block to an existing session, including
 after compaction. If the skill cannot be resolved, the run proceeds without
-it. Mounting the tools and receiving their guidance are separate. See
+it. On main after 0.9.21, a session that is shown none of the nine receives
+no text on any runtime: its build's own tool policy leaves it none (a
+profile that denies them all, for one), or the tool filter it inherited
+from the agent that spawned it does. Mounting the tools and receiving their
+guidance are separate. See
 [What an agent is told about work orders](/reference/workgraph-reference#what-an-agent-is-told-about-work-orders).
 
 **Keeping them from a profile's members.** To keep the other WorkGraph tools
@@ -230,14 +237,36 @@ definition and is declared as one (see
 - A profile without the WorkGraph tools (`workgraph = false`, the default)
   has none of the nine and none of the item tools, and its members are not
   given the text.
-- The deny list hides the tools, not the `work-orders` text: that text
-  follows the tools a build mounts, so a member whose profile denies the
-  nine can still be given it once.
+- In 0.9.21 the deny list hides the tools, not the `work-orders` text: that
+  text follows the tools a build mounts, so a member whose profile denies
+  the nine can still receive it, as described above. On main after 0.9.21,
+  a member that is shown none of the nine receives no text. Two things are
+  read for that: the build's own tool policy (this deny list, a launch's
+  deny list, an allow list that names none of the nine), and the tool
+  filter a spawned member inherits (a helper an agent creates with
+  `delegate`, and a member it creates with `mob_spawn_member` and a
+  `tooling`, is shown at most the tools its spawner was shown, so the
+  helpers of a member that is denied the nine are shown none of them
+  either). A member whose profile denies only some of the nine still
+  receives the text: the deny list hides tools and unmounts none, and the
+  text is for a build that mounts the eight tools it names (seven of the
+  nine and `workgraph_add_evidence`) and shows the model at least one of
+  the nine.
+- On main after 0.9.21, taking the names out of the deny list later shows
+  the member the tools from its next build on, and a session that was told
+  nothing while the deny was in force is then owed the text. On an ordinary
+  runtime it receives the text at its next fresh run. On a governed runtime
+  it does not: a session that was created while the deny was in force
+  existed before the text was due, so it is shown the tools and reads
+  `unavailable` with `governed_host` until the session is created anew or
+  the host gives it the text itself.
 - A member without the tools cannot read, accept, decline or close an order.
   Keep them for every member that is offered work.
 - An earlier release does not know the nine names. It refuses to build a
   member whose deny list names one, as it refuses any tool name it does not
-  know (unless a declared MCP server without a tool list defers that check).
+  know, unless the member's build leaves unknown names to call time (the
+  three cases are in
+  [Denying individual tools](/guides/mobs#denying-individual-tools)).
   Add the names once every host that builds the profile's members runs this
   release, and take them out again before you step back.
 
@@ -331,10 +360,11 @@ The ten register tools (`workgraph_register_open`, `_delegate`, `_name`,
 binary offers them, and nothing writes one of these names unless you do: in
 a profile's or a member's tool restriction (a `tools.deny` list, for one).
 An earlier release does not know them: it refuses to build an agent whose
-deny list names one, as it refuses any tool name it does not know (unless a
-declared MCP server without a tool list defers that check). Before you step
-back, take these names out of the restrictions you added them to; the
-refusal goes away with them.
+deny list names one, as it refuses any tool name it does not know, unless
+the agent's build leaves unknown names to call time (the three cases are in
+[Denying individual tools](/guides/mobs#denying-individual-tools)). Before
+you step back, take these names out of the restrictions you added them to;
+the refusal goes away with them.
 
 ## Upgrading to 0.9.20
 

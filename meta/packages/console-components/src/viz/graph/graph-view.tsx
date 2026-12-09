@@ -288,6 +288,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     layout: layoutKind,
     lanes,
     frames,
+    wrapLoose = false,
+    clearSkippedRows = false,
     center,
     density = "comfortable",
     hoverHighlight = "neighbours",
@@ -400,6 +402,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       // Lanes share the height the fit leaves them (clear of the chrome).
       height: kind === "lanes" && size.height > 0 ? Math.max(120, size.height - ZOOM.pad - fitBottom) : layoutHeight,
       measure: measures.label,
+      wrapLoose,
+      clearSkippedRows,
     };
     const first = computeGraphLayout(input);
     // Lanes spread across the width at the scale the fit will use: a tall
@@ -415,7 +419,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       if (fitScale < 0.98) return computeGraphLayout({ ...input, width: layoutWidth / fitScale });
     }
     return first;
-  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, settled, size.height, fitPad, fitBottom]);
+  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, settled, size.height, fitPad, fitBottom, wrapLoose, clearSkippedRows]);
   const layoutRef = React.useRef(layout);
   layoutRef.current = layout;
 
@@ -573,6 +577,19 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     userMovedRef.current = false;
     setViewport(fitRef.current, false);
   }, [setViewport]);
+  // The whole picture, below the scale a layered picture's own fit stops
+  // at. The person asked for it, so a refresh leaves it alone. A picture
+  // the ordinary fit already shows whole is fitted the ordinary way.
+  const fitBoundsRef = React.useRef(fitBounds);
+  fitBoundsRef.current = fitBounds;
+  const fitMinScale = limits.minScale;
+  const fitAll = React.useCallback(() => {
+    if (size.width <= 0) return;
+    const pad = { top: fitPad, right: fitPad, bottom: fitBottom, left: fitPad };
+    const whole = fitViewport(fitBoundsRef.current, size.width, size.height, { minScale: ZOOM.min, maxScale: 1 }, pad);
+    if (whole.scale >= fitMinScale) doFit();
+    else setViewport(whole, true);
+  }, [setViewport, doFit, size.width, size.height, fitPad, fitBottom, fitMinScale]);
 
   // The scale labels and edge labels are placed for: it settles 120 ms after zooming stops.
   const [labelScale, setLabelScale] = React.useState(viewport.scale);
@@ -931,12 +948,13 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
 
   React.useImperativeHandle(ref, () => ({
     fit: doFit,
+    fitAll,
     fitTo,
     zoomBy,
     reveal,
     focusNode,
     viewport: () => viewportRef.current,
-  }), [doFit, fitTo, zoomBy, reveal, focusNode]);
+  }), [doFit, fitAll, fitTo, zoomBy, reveal, focusNode]);
 
   const onZoom = (action: VizZoomAction) => {
     if (action === "in") zoomBy(ZOOM.buttonStep);
@@ -1079,7 +1097,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   }, [focusedId]);
 
   // Wheel: zoom at the pointer; Shift pans sideways. A native, non-passive
-  // listener; `wheelZoom` leaves plain scrolling (or all of it) to the page.
+  // listener; `wheelZoom` leaves plain scrolling (or all of it) to the page,
+  // or (`scroll`) moves the picture with it and zooms on Ctrl/Cmd or a pinch.
   const wheelZoomRef = React.useRef(wheelZoom);
   wheelZoomRef.current = wheelZoom;
   React.useEffect(() => {
@@ -1091,6 +1110,15 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       if (mode === "off" || (mode === "pinch" && !event.ctrlKey && !event.metaKey)) return;
       event.preventDefault();
       const rect = element.getBoundingClientRect();
+      if (mode === "scroll" && !event.ctrlKey && !event.metaKey) {
+        const { dx, dy } = wheelPixels(event);
+        // Shift turns an up-and-down wheel sideways, as it does in a page.
+        const sideways = event.shiftKey && Math.abs(dx) < Math.abs(dy);
+        const moveX = sideways ? dy : dx;
+        const moveY = sideways ? 0 : dy;
+        setViewport((current) => ({ ...current, tx: current.tx - moveX, ty: current.ty - moveY }), true);
+        return;
+      }
       if (event.shiftKey && mode === "always") {
         const { dx, dy } = wheelPixels(event);
         const delta = Math.abs(dx) > Math.abs(dy) ? dx : dy;

@@ -1389,6 +1389,25 @@ fn rpc_init_in(
     runtime_options: Value,
     timeout: Duration,
 ) -> Value {
+    rpc_init_child(
+        workspace,
+        mob_config,
+        top_level,
+        runtime_options,
+        timeout,
+        ProviderKeys::SuiteDummies,
+    )
+}
+
+/// [`rpc_init_in`] with the provider key variables the gateway sees given.
+fn rpc_init_child(
+    workspace: &Path,
+    mob_config: &str,
+    top_level: Value,
+    runtime_options: Value,
+    timeout: Duration,
+    keys: ProviderKeys,
+) -> Value {
     let bin = env!("CARGO_BIN_EXE_rpc_gateway");
     let mut params = match top_level {
         Value::Object(map) => map,
@@ -1403,17 +1422,27 @@ fn rpc_init_in(
         "params": Value::Object(params),
     });
 
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    command
         .arg("--persistent")
         .current_dir(workspace)
-        .env("ANTHROPIC_API_KEY", "sk-ant-regression-test")
-        .env("OPENAI_API_KEY", "sk-regression-test")
         .env("XDG_STATE_HOME", workspace.join("xdg-state"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn rpc_gateway");
+        .stderr(Stdio::null());
+    match keys {
+        ProviderKeys::SuiteDummies => {
+            command
+                .env("ANTHROPIC_API_KEY", "sk-ant-regression-test")
+                .env("OPENAI_API_KEY", "sk-regression-test");
+        }
+        ProviderKeys::Removed => {
+            for name in PROVIDER_KEY_VARIABLES {
+                command.env_remove(name);
+            }
+        }
+    }
+    let mut child = command.spawn().expect("spawn rpc_gateway");
 
     let mut stdin = child.stdin.take().expect("stdin");
     writeln!(stdin, "{}", serde_json::to_string(&init).unwrap()).expect("write init");
@@ -1937,6 +1966,354 @@ fn meta_gateway_default_mob_takes_the_id_its_state_directory_records() {
 #[test]
 fn meta_gateway_default_mob_takes_the_id_its_state_directory_records_keyless() {
     default_mob_takes_the_recorded_id(ProviderKeys::Removed);
+}
+
+/// The file of the runtime hosts a gateway has paired, beside its signing
+/// key.
+const TRUST_PAIRINGS_FILE: &str = "runtime-host-pairings.json";
+
+/// A gateway's signing key file.
+const TRUST_KEY_FILE: &str = "peer_key.ed25519";
+
+/// The start of the stored key of every document that records a link to
+/// another gateway, in a gateway's metadata store.
+const TRUST_LINK_ROW_PREFIX: &str = "realm_document/cross_gateway_link/";
+
+/// The local member and the two remote members of the links the row plants.
+const TRUST_LINK_MEMBER: &str = "lead";
+const TRUST_LINK_PEER_OF_A_LATER_FORM: &str = "another-mob/worker/later";
+const TRUST_LINK_PEER_NOT_TEXT: &str = "another-mob/worker/not-text";
+
+/// One of the two gateways, for the row that takes both over the same
+/// state: how it is started, and where it keeps what the row plants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrustGateway {
+    /// `rpc_gateway --persistent`: the key and the pairing file are in its
+    /// state directory.
+    Stdio,
+    /// `meta_gateway` with persistent sessions: the key and the pairing
+    /// file are in its gateway home.
+    Http,
+}
+
+impl TrustGateway {
+    /// The state directory under `root`: where the metadata store is.
+    fn state_dir(self, root: &Path) -> std::path::PathBuf {
+        root.join("state")
+    }
+
+    /// Where this gateway keeps its signing key and its file of paired
+    /// runtime hosts, under `root`.
+    fn trust_dir(self, root: &Path) -> std::path::PathBuf {
+        match self {
+            Self::Stdio => self.state_dir(root),
+            Self::Http => root.join("xdg-state").join("meerkat-meta"),
+        }
+    }
+
+    /// One persistent start over `root` with no provider key in the
+    /// environment, on the keyless mob; the init answer. The gateway is
+    /// killed once it has answered.
+    fn start(self, root: &Path) -> Value {
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let host_config = write_keyless_host_config(&workspace);
+        let mob = keyless_mob_toml("", "trust");
+        match self {
+            Self::Stdio => rpc_init_child(
+                &workspace,
+                &mob,
+                json!({ "persistent_state": self.state_dir(root).to_string_lossy() }),
+                json!({ "meerkat_config_path": host_config }),
+                Duration::from_secs(90),
+                ProviderKeys::Removed,
+            ),
+            Self::Http => {
+                write_mob_toml(&workspace, &mob);
+                init_child_at_home(
+                    &workspace,
+                    &self.state_dir(root),
+                    &root.join("xdg-state"),
+                    json!({ "persistent_sessions": true, "meerkat_config_path": host_config }),
+                    Duration::from_secs(90),
+                    ProviderKeys::Removed,
+                )
+            }
+        }
+    }
+}
+
+/// The bytes of a file of paired runtime hosts that holds one record this
+/// build reads and one of a later form, whose health status is a word this
+/// build does not know; with the later record's host key.
+fn paired_hosts_with_a_record_of_a_later_form() -> (Vec<u8>, String) {
+    let readable = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let later = meerkat_meta::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let mut hosts = serde_json::Map::new();
+    hosts.insert(
+        readable,
+        json!({
+            "endpoint": "tcp://127.0.0.1:1",
+            "host_label": "a host this build reads",
+            "paired_at_unix_secs": 1,
+            "pairing_generation": 1,
+        }),
+    );
+    hosts.insert(
+        later.clone(),
+        json!({
+            "endpoint": "tcp://127.0.0.1:2",
+            "host_label": "a host a later build paired",
+            "paired_at_unix_secs": 2,
+            "pairing_generation": 1,
+            "last_health_status": "a_status_this_build_does_not_know",
+        }),
+    );
+    (
+        serde_json::to_vec_pretty(&json!({ "hosts": hosts })).expect("encode the pairing file"),
+        later,
+    )
+}
+
+/// The key of the document that records the link of [`TRUST_LINK_MEMBER`] of
+/// the keyless mob to the member `peer_name` of another gateway, as a
+/// gateway writes it.
+fn trust_link_key(peer_name: &str) -> String {
+    format!(
+        "cross_gateway_link/{}:{KEYLESS_MOB_ID}/{}:{TRUST_LINK_MEMBER}/{peer_name}",
+        KEYLESS_MOB_ID.len(),
+        TRUST_LINK_MEMBER.len()
+    )
+}
+
+/// Write two link documents into the metadata store under `state`, from
+/// outside the gateway: one of a later form, which this build does not
+/// decode, and one whose value is not text, which the store refuses to
+/// read. The store must be one a launch left.
+fn write_trust_link_documents(state: &Path) {
+    let store = rusqlite::Connection::open(state.join("meta_metadata.sqlite3"))
+        .expect("the metadata store the first start left");
+    store
+        .busy_timeout(Duration::from_secs(10))
+        .expect("set a busy timeout");
+    for (peer_name, value) in [
+        (
+            TRUST_LINK_PEER_OF_A_LATER_FORM,
+            rusqlite::types::Value::Text(
+                json!({ "v": 2, "a_member_this_build_does_not_know": true }).to_string(),
+            ),
+        ),
+        (
+            TRUST_LINK_PEER_NOT_TEXT,
+            rusqlite::types::Value::Blob(vec![0xff, 0xfe]),
+        ),
+    ] {
+        let written = store
+            .execute(
+                "INSERT INTO meta_metadata (mob_id, key, value) VALUES ('', ?1, ?2)",
+                rusqlite::params![
+                    format!("realm_document/{}", trust_link_key(peer_name)),
+                    value
+                ],
+            )
+            .expect("write the link document");
+        assert_eq!(written, 1, "one document written");
+    }
+}
+
+/// Every row under the link documents' prefix in the metadata store under
+/// `state`, as SQLite stores it: the key's bytes and the value, in key
+/// order.
+fn trust_link_rows(state: &Path) -> Vec<(Vec<u8>, rusqlite::types::Value)> {
+    let store =
+        rusqlite::Connection::open(state.join("meta_metadata.sqlite3")).expect("metadata store");
+    store
+        .busy_timeout(Duration::from_secs(10))
+        .expect("set a busy timeout");
+    let mut read = store
+        .prepare(
+            "SELECT CAST(key AS BLOB), value FROM meta_metadata
+             WHERE mob_id = '' AND substr(CAST(key AS BLOB), 1, ?1) = ?2
+             ORDER BY 1",
+        )
+        .expect("prepare the read of the link documents");
+    read.query_map(
+        rusqlite::params![
+            TRUST_LINK_ROW_PREFIX.len(),
+            TRUST_LINK_ROW_PREFIX.as_bytes()
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .expect("read the link documents")
+    .collect::<Result<Vec<_>, _>>()
+    .expect("every row of a link document")
+}
+
+/// The kinds of the entries of an init answer's `missing_trust`, in the
+/// answer's order; none when the answer carries no such member.
+fn missing_trust_kinds(answer: &Value) -> Vec<String> {
+    answer["result"]["missing_trust"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| entry["kind"].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What an init answer says of the trust its start is missing, as text,
+/// with the gateway's own trust directory written as a placeholder: what
+/// the two gateways must answer alike.
+fn missing_trust_report(answer: &Value, trust_dir: &Path) -> String {
+    json!({
+        "missing_trust": answer["result"].get("missing_trust"),
+        "missing_trust_error": answer["result"].get("missing_trust_error"),
+    })
+    .to_string()
+    .replace(&trust_dir.display().to_string(), "<trust directory>")
+}
+
+/// Both gateways say the same of the trust a start is missing. The stdio
+/// gateway and `meta_gateway` are each taken over state prepared the same
+/// way, and their init answers are compared with each gateway's own
+/// directory written as a placeholder.
+///
+/// First start: the state is created, and nothing is reported. Then the
+/// signing key is removed and two link documents are planted, one of a later
+/// form and one the store refuses to read: the start mints a key and says
+/// so, names the link it cannot read, and says that one link was not read.
+/// Then a file of paired runtime hosts with a record of a later form is
+/// written: the start names the file and that record, and the link as
+/// before. The pairing file and the link documents are left byte for byte.
+#[test]
+fn both_gateways_say_the_same_of_the_trust_a_start_is_missing() {
+    let (pairings, later_host) = paired_hosts_with_a_record_of_a_later_form();
+    let mut reports = Vec::new();
+    for gateway in [TrustGateway::Stdio, TrustGateway::Http] {
+        let root = TempDir::new().expect("root tempdir");
+        let trust_dir = gateway.trust_dir(root.path());
+        let state_dir = gateway.state_dir(root.path());
+
+        let created = gateway.start(root.path());
+        assert!(
+            created.get("error").is_none() && created["result"]["http_base_url"].is_string(),
+            "{gateway:?}: the first start creates: {created}"
+        );
+        assert!(
+            created["result"].get("missing_trust").is_none()
+                && created["result"].get("missing_trust_error").is_none(),
+            "{gateway:?}: a first start over empty directories is missing nothing: {created}"
+        );
+
+        let key = trust_dir.join(TRUST_KEY_FILE);
+        let first_key = std::fs::read(&key).unwrap_or_else(|error| {
+            panic!(
+                "{gateway:?}: the first start left its signing key at {}: {error}",
+                key.display()
+            )
+        });
+        std::fs::remove_file(&key).expect("remove the signing key");
+        write_trust_link_documents(&state_dir);
+        let links = trust_link_rows(&state_dir);
+        assert_eq!(links.len(), 2, "{gateway:?}: the two documents: {links:?}");
+
+        let minted = gateway.start(root.path());
+        assert_eq!(
+            missing_trust_kinds(&minted),
+            [
+                "gateway_key_minted_over_existing_state",
+                "cross_gateway_link_unreadable"
+            ],
+            "{gateway:?}: the start says that it minted its key over a directory in use and \
+             names the link it cannot read: {minted}"
+        );
+        let entries = &minted["result"]["missing_trust"];
+        assert_eq!(
+            entries[0]["path"],
+            json!(key.display().to_string()),
+            "{gateway:?}: {minted}"
+        );
+        assert_eq!(
+            entries[1]["key"],
+            json!(trust_link_key(TRUST_LINK_PEER_OF_A_LATER_FORM)),
+            "{gateway:?}: {minted}"
+        );
+        assert_eq!(
+            entries[1]["mob_id"],
+            json!(KEYLESS_MOB_ID),
+            "{gateway:?}: {minted}"
+        );
+        assert_eq!(
+            entries[1]["member"],
+            json!(TRUST_LINK_MEMBER),
+            "{gateway:?}: {minted}"
+        );
+        assert_eq!(
+            entries[1]["peer_name"],
+            json!(TRUST_LINK_PEER_OF_A_LATER_FORM),
+            "{gateway:?}: {minted}"
+        );
+        assert!(
+            minted["result"]["missing_trust_error"]
+                .as_str()
+                .is_some_and(|text| text.contains("could not be read: 1")),
+            "{gateway:?}: the start says that one link document was not read: {minted}"
+        );
+        assert_ne!(
+            std::fs::read(&key).expect("the start minted a key"),
+            first_key,
+            "{gateway:?}: the key is a new one"
+        );
+
+        let file = trust_dir.join(TRUST_PAIRINGS_FILE);
+        std::fs::write(&file, &pairings).expect("write the pairing file");
+        let unpaired = gateway.start(root.path());
+        assert_eq!(
+            missing_trust_kinds(&unpaired),
+            [
+                "runtime_host_pairings_unreadable",
+                "runtime_host_pairing_unreadable",
+                "cross_gateway_link_unreadable"
+            ],
+            "{gateway:?}: the start names the pairing file, its one record and the link, and no \
+             key, which the start before it minted: {unpaired}"
+        );
+        let entries = &unpaired["result"]["missing_trust"];
+        assert_eq!(
+            entries[0]["path"],
+            json!(file.display().to_string()),
+            "{gateway:?}: {unpaired}"
+        );
+        assert_eq!(
+            entries[1]["host_key"],
+            json!(later_host),
+            "{gateway:?}: {unpaired}"
+        );
+        assert_eq!(
+            std::fs::read(&file).expect("the pairing file"),
+            pairings,
+            "{gateway:?}: the start left the pairing file byte for byte"
+        );
+        assert_eq!(
+            trust_link_rows(&state_dir),
+            links,
+            "{gateway:?}: the starts left the link documents byte for byte"
+        );
+        reports.push((
+            missing_trust_report(&minted, &trust_dir),
+            missing_trust_report(&unpaired, &trust_dir),
+        ));
+    }
+    assert_eq!(
+        reports[0].0, reports[1].0,
+        "after a minted key the two gateways answer alike (the stdio gateway's first)"
+    );
+    assert_eq!(
+        reports[0].1, reports[1].1,
+        "over a pairing file with a record of a later form the two gateways answer alike"
+    );
 }
 
 /// The keys of a composition manifest as the released gateways write it

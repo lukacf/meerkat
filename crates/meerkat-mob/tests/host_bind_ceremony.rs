@@ -3292,3 +3292,103 @@ async fn a_stopped_mob_is_resumed_after_the_revoke_of_a_host_that_holds_a_member
         "the mob whose host was revoked while it was stopped is resumed"
     );
 }
+
+/// A MEMBER PLACED ON A REVOKED HOST KEEPS ITS SEAT UNTIL IT IS RETIRED. A
+/// running mob places a member on a bound host and revokes the host. The
+/// member reads active with no error, and work sent to it is refused at
+/// once. The controlling process restarts: the mob runs and the member reads
+/// the same. A retire of the member goes through without its host, and the
+/// roster lists it no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_placed_on_a_revoked_host_keeps_its_seat_until_it_is_retired() {
+    async fn member_read(controlling: &support::ControllingMob) -> String {
+        match controlling
+            .handle
+            .member_status(&meerkat_mob::AgentIdentity::from("b2"))
+            .await
+        {
+            Ok(snapshot) => format!(
+                "{:?} final={} error={}",
+                snapshot.status,
+                snapshot.is_final,
+                snapshot.error.is_some()
+            ),
+            Err(error) => error_variant(&error),
+        }
+    }
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(
+        HostFixtureOptions::named("placed-revoke-seat-host").with_member_build(),
+    )
+    .await
+    .expect("member-build fixture");
+    let controlling = create_controlling_mob("placed-revoke-seat").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("placed spawn commits");
+    let placed = meerkat_mob::AgentIdentity::from("b2");
+
+    let revoked = controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect("the host that holds a member is revoked");
+    assert_eq!(
+        revoked
+            .released_members
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["b2"],
+        "the revoke names the placed member as released"
+    );
+    assert_eq!(
+        member_read(&controlling).await,
+        "Active final=false error=false",
+        "the member keeps its seat after the revoke"
+    );
+
+    // Work sent to the member is refused, and at once: nothing waits for a
+    // host the mob no longer holds.
+    let member = controlling
+        .handle
+        .member(&placed)
+        .await
+        .expect("the seated member's handle");
+    let sent = tokio::time::timeout(
+        Duration::from_secs(10),
+        member.send("work after the revoke", HandlingMode::Queue),
+    )
+    .await
+    .expect("work for a member on a revoked host is answered at once")
+    .map(|_| ());
+    assert!(
+        sent.is_err(),
+        "work for a member on a revoked host is refused; got {sent:?}"
+    );
+
+    // A restart of the controlling process leaves the same.
+    let controlling = controlling.restart().await;
+    assert_mob_running(&controlling, "a restart after the revoke").await;
+    assert_eq!(
+        member_read(&controlling).await,
+        "Active final=false error=false",
+        "the member keeps its seat across a restart"
+    );
+
+    // The seat is cleared by a retire, which needs no host.
+    controlling
+        .handle
+        .retire(placed.clone())
+        .await
+        .expect("a member on a revoked host is retired without its host");
+    let roster = controlling.handle.list_members().await;
+    assert!(
+        roster.iter().all(|entry| entry.agent_identity != "b2"),
+        "the retired member is off the roster: {roster:?}"
+    );
+
+    fixture.shutdown().await;
+}

@@ -37043,18 +37043,36 @@ impl MobActor {
                 entry.role.as_str(),
                 entry.agent_identity.as_str(),
             )?;
-            let recovery_expectation = match self.dsl_authority.state().member_state_markers.get(
-                &mob_dsl::AgentRuntimeId::from_domain(&entry.agent_runtime_id),
-            ) {
+            // MobMachine marks a placed member `Retiring` when its retirement
+            // starts and `Active` when a start replays its committed spawn.
+            // The spawn itself marks nothing, so a member placed since this
+            // process started carries no mark until it retires. Where
+            // MobMachine holds this incarnation as its identity's live
+            // runtime, no mark is an active member, which is how every other
+            // reader of the marks takes it. No mark on anything else stays
+            // refused.
+            let runtime_id = mob_dsl::AgentRuntimeId::from_domain(&entry.agent_runtime_id);
+            let machine = self.machine_projection_for_identity(&entry.agent_identity);
+            let live_incarnation =
+                machine.live_runtime && machine.runtime_id.as_ref() == Some(&runtime_id);
+            let recovery_expectation = match self
+                .dsl_authority
+                .state()
+                .member_state_markers
+                .get(&runtime_id)
+            {
                 Some(mob_dsl::MobMemberState::Active) => {
                     super::provisioner::PlacedOperationRecoveryExpectation::Active
                 }
                 Some(mob_dsl::MobMemberState::Retiring) => {
                     super::provisioner::PlacedOperationRecoveryExpectation::Retiring
                 }
-                marker => {
+                None if live_incarnation => {
+                    super::provisioner::PlacedOperationRecoveryExpectation::Active
+                }
+                None => {
                     return Err(MobError::Internal(format!(
-                        "restore: placed member '{}' has incompatible machine state marker {marker:?}",
+                        "restore: placed member '{}' has incompatible machine state marker None",
                         entry.agent_identity
                     )));
                 }

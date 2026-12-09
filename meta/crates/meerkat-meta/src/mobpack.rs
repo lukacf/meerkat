@@ -20280,6 +20280,7 @@ fn validate_document(document: &MobpackDocument) -> MobpackValidationResult {
     validate_member_profile_bindings(document, &mut diagnostics);
     validate_skill_realms(document, &mut diagnostics);
     validate_member_catalog_references(document, &mut diagnostics);
+    validate_stated_provider_lists_model(document, &mut diagnostics);
     validate_editor_flow_step_tool_references(document, &mut diagnostics);
     validate_selected_skill_sources(document, &mut diagnostics);
     validate_selected_path_skill_files(document, &mut diagnostics);
@@ -25096,6 +25097,59 @@ fn editor_other_profile_keys(member: &Value) -> Option<&serde_json::Map<String, 
         .get(OTHER_PROFILE_KEYS)
         .and_then(Value::as_object)
         .filter(|keys| !keys.is_empty())
+}
+
+/// A member keeps the provider its profile states, a key the editor shows no
+/// control for, when its model is changed in the editor, and meerkat accepts
+/// any model under a stated provider. Where the model catalog lists the
+/// member's model under other providers only, say so: the member is built
+/// on the stated provider, and a model that provider does not serve fails at
+/// the member's first delivery. A model the catalog does not list is not
+/// judged, and a provider that does not read is refused where the carried
+/// keys are checked.
+fn validate_stated_provider_lists_model(
+    document: &MobpackDocument,
+    diagnostics: &mut MobpackDiagnostics,
+) {
+    let Some(members) = document.members.as_array() else {
+        return;
+    };
+    for (member_index, member) in members.iter().enumerate() {
+        let Some(model) = member
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        else {
+            continue;
+        };
+        let Some(stated) = editor_other_profile_keys(member)
+            .and_then(|keys| keys.get("provider"))
+            .and_then(|provider| {
+                serde_json::from_value::<meerkat_core::Provider>(provider.clone()).ok()
+            })
+        else {
+            continue;
+        };
+        let listed = meerkat_models::catalog()
+            .iter()
+            .filter(|entry| entry.id == model)
+            .map(|entry| entry.provider)
+            .collect::<BTreeSet<_>>();
+        if listed.is_empty() || listed.contains(stated.as_str()) {
+            continue;
+        }
+        diagnostics.push(MobpackDiagnostic {
+            severity: "warning".to_string(),
+            code: "profile_provider_differs_from_model_catalog".to_string(),
+            message: format!(
+                "member runs model '{model}', which the model catalog lists under {}, but its profile states provider '{}', a key the editor shows no control for. The member is built on the stated provider: choose a model that provider serves, or change the provider in the pack's mob.toml and import it again",
+                listed.into_iter().collect::<Vec<_>>().join(" and "),
+                stated.as_str()
+            ),
+            path: Some(format!("members[{member_index}].model")),
+        });
+    }
 }
 
 /// A member's carried profile keys as meerkat reads them: read as keys of a

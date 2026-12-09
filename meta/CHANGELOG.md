@@ -963,9 +963,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     deploying it.
   - A change of a member's model in the editor leaves the carried keys as
     they are: a profile that states a provider, a self-hosted server or a
-    credential binding keeps it under the new model, and validation does
-    not compare the two. Before, the provider was dropped at the first edit
-    and the new model resolved through the catalog.
+    credential binding keeps it under the new model, and the member is
+    built on the stated provider. Validation warns where the model catalog
+    lists the member's model under another provider than the profile
+    states (`profile_provider_differs_from_model_catalog`, at the member's
+    model, naming the model and the providers). It says nothing for a model
+    the catalog does not list, and nothing about a credential binding.
+    Before, the provider was dropped at the first edit and the new model
+    resolved through the catalog.
   - Not carried yet: a pack's own model entries (`[models.<id>]`), its
     `[runtime]` table and the definition's `image_generation_provider`. See
     [Authoring model](docs/guides/flow-editor.mdx#authoring-model).

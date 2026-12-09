@@ -609,6 +609,24 @@ launches for a member: do not rely on `[confinement]` for the members of a
 Meta gateway (see "Confinement under a Meta gateway" under Known limitations
 of Meta 0.9.16 in the Meta changelog).
 
+A `[skills.resources]` section of the host config reaches the members of a
+mob through both gateways. A shared document declared there
+(`[[skills.resources.shared_documents]]`) is listed and read, with
+`skill_list_resources` and `skill_read_resource`, by each skill the
+declaration names, and a skill of another plugin is served nothing of it. The
+file is named to each gateway as above: `runtime_options.meerkat_config_path`
+for `rpc_gateway --persistent`, the `meerkat_config_path` init param for
+`meta_gateway`. The member's profile needs the builtin tools on
+(`[profiles.<name>.tools] builtins = true`, see
+[Mob profile tools](#mob-profile-tools)), since the two tools are builtin
+tools. A declaration that is taken out of the file stops being served after a
+relaunch. A declaration the skill source refuses (a document path with a
+parent step, for one) is logged by the gateway under its configuration key,
+such as `skills.resources.shared_documents[0]`, and serves nothing, while the
+skills still load and the declarations beside it are served. The section's
+keys and rules are Meerkat's: see
+[Declaring resources in configuration](https://docs.rkat.ai/guides/skills#declaring-resources-in-configuration).
+
 ### The init model check
 
 `rpc_gateway` checks every inline profile's `model` before the mob exists, by

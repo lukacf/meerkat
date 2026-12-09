@@ -5281,16 +5281,21 @@ const STORED_MEMBER_RESUME_STACK_CHILD_TEST: &str =
 /// builder's resume and its reconciliation run beneath the member's restore.
 /// At opt-level 0 every temporary of a body has its own stack slot, and a
 /// future awaited in place is held by value in the frame of the body that
-/// awaits it, whether or not that await is on the path. In a debug build of
-/// this package alone (`cargo test -p meerkat-mob-mcp --test fork_relink`)
-/// the scenario needs 1,306,624 bytes (1,302,528 overflows, in the recovery
-/// of the session's durable tail that the member's resume verdict runs),
-/// 237,568 under this target and 266,240 under the budget. It needed
-/// 2,650,112, more than the 2 MiB an embedding host gives its tokio runtime,
-/// before the restore's steps and the builder's resume were built in frames
-/// of their own.
+/// awaits it, whether or not that await is on the path. Measured on
+/// 9 December 2026, the scenario needs 1,306,624 bytes (1,302,528 overflows,
+/// in the recovery of the session's durable tail that the member's resume
+/// verdict runs), 237,568 under this target and 266,240 under the budget, in
+/// both debug builds that run this row: of this package alone (`cargo test
+/// -p meerkat-mob-mcp --test fork_relink`, at commit 7e34af9b21) and of the
+/// workspace's test selection, the form a candidate round builds (`cargo
+/// test $(node scripts/core-workspace-args.mjs --tests) --test fork_relink`,
+/// at commit 8cd519fb90, the same change one merge of main earlier). The two
+/// builds can differ by a page. It needed 2,650,112, more than the 2 MiB an
+/// embedding host gives its tokio runtime, before the restore's steps and
+/// the builder's resume were built in frames of their own.
 ///
-/// At main's commit 0cb67f42ca it needed 1,552,384, 8,192 past this target,
+/// At main's commit 0cb67f42ca it needed 1,552,384 in the first of those
+/// builds and 1,556,480 in the second, 8,192 and 12,288 past this target,
 /// and overflowed in the member's provision. Four frames beneath that point
 /// held eight futures by value, all but one of them of work that is not on
 /// this path: the three arms of the resume preparation's advance, the

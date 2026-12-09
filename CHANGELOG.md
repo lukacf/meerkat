@@ -1099,6 +1099,28 @@ them.
   member whose deny list holds these names. The tools and their behaviour
   are unchanged.
 
+- An agent that is shown none of the work order tools is no longer given the
+  `work-orders` text. The text was matched to a build by the tools the build
+  mounts, so a mob member whose profile denies all nine order tools
+  (`tools.deny`), a session whose launch policy denies them or admits other
+  tools only, and a spawned member whose inherited tool filter leaves them
+  out were still told how to use tools they do not have: in the first
+  prompt, or as a skill-context block at the next fresh run. The match now
+  also reads what the model is shown: the build's own tool policy, and the
+  tool filter a spawned member inherits from the agent that spawned it
+  (`delegate`, or `mob_spawn_member` with a `tooling`). Where these leave
+  the model none of the nine, the session is not given the text and holds no
+  record of it, and a session that was owed the text and not yet given it
+  reads `not_applicable`. A build that mounts the eight tools the text names
+  (seven of the nine and `workgraph_add_evidence`) and shows the model at
+  least one of the nine is given the text as before. A session that already
+  holds the text keeps it: nothing is taken out of a transcript. A session
+  that was told nothing and is shown the tools by a later build is given the
+  text at its next fresh run; on a governed runtime, where it existed before
+  the text was due, it reads `unavailable` with `governed_host`. A tool
+  grant gate, a filter staged for the session and a read-only declaration do
+  not change the match.
+
 - The WorkGraph reference and the stock `workgraph-workflow` skill say how a
   `blocked` item ends. It holds no claim and cannot take one, so it is closed
   directly with `workgraph_close`, with no claim first, by any caller that has

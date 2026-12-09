@@ -1097,3 +1097,42 @@ async fn a_member_that_owes_boot_work_is_recorded_broken_at_the_session_limit_wh
         "the member's reason names the limit: {status:?}"
     );
 }
+
+/// The rule the rows above show, for every cause a wake can have and both
+/// states of the member's boot work: the session limit ends a wake retryable
+/// only when the wake answers a caller and the mob owes the member no boot
+/// work.
+#[test]
+fn the_session_limit_ends_retryable_only_a_wake_that_answers_a_caller() {
+    use crate::runtime::actor::member_wake_turn::wake_retries_at_the_session_limit;
+    use dsl::MemberWakeCause as Cause;
+
+    let answers: Vec<(Cause, bool, bool)> = [
+        Cause::HostDelivery,
+        Cause::PeerDelivery,
+        Cause::Operator,
+        Cause::Boot,
+        Cause::PlacedPeerWired,
+    ]
+    .into_iter()
+    .flat_map(|cause| {
+        [false, true].map(|owed| (cause, owed, wake_retries_at_the_session_limit(cause, owed)))
+    })
+    .collect();
+    assert_eq!(
+        answers,
+        vec![
+            (Cause::HostDelivery, false, true),
+            (Cause::HostDelivery, true, false),
+            (Cause::PeerDelivery, false, true),
+            (Cause::PeerDelivery, true, false),
+            (Cause::Operator, false, true),
+            (Cause::Operator, true, false),
+            (Cause::Boot, false, false),
+            (Cause::Boot, true, false),
+            (Cause::PlacedPeerWired, false, false),
+            (Cause::PlacedPeerWired, true, false),
+        ],
+        "(the wake's cause, boot work owed, retryable at the session limit)"
+    );
+}

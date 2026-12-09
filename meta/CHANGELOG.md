@@ -567,12 +567,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   steward runs under that ceiling, and a value the gateway refuses
   (anything but a positive integer) fails `meta/init`. The hygienist is
   parked, so its ceiling travels on its disabled form and nothing reads it.
-
-- A member whose wake finds every place under the session limit taken is no
-  longer broken. On a gateway whose mob has more members than
-  `runtime_options.max_sessions` admits at once (16 by default on the stdio
-  gateway), a delivery that woke a member while every place was held left
-  that member broken up to 0.9.21: `meta/status` named it in
+- A delivery that wakes a member while every place under the session limit
+  is taken no longer breaks the member. On a gateway whose mob has more
+  members than `runtime_options.max_sessions` admits at once (16 by default
+  on the stdio gateway), a delivery that woke a member while every place
+  was held left that member broken up to 0.9.21: `meta/status` named it in
   `broken_members`, and every later delivery to it was refused. Now the
   delivery is answered `-32052` (`identity_wake_retryable`, `retryable:
   true`), nothing of it is delivered, the member is not broken, and the
@@ -584,7 +583,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     for each refused wake, with the member and `Max sessions reached`.
   - A start that builds more members than the limit admits
     (`member_restore: "eager"`) still leaves the members past the limit
-    broken, and names them in the ready report and in `meta/status`.
+    broken, and names them in the ready report and in `meta/status`. So
+    does a member whose boot work a start left owed, whether the gateway's
+    own retry of that work or a delivery wakes it first: it is recorded
+    broken as before.
   - A turn of a member that is already live is as before: the delivery is
     accepted, the turn finds no place three times and fails.
     `meta/wait_for_turn` on its ticket answers `failed` with the limit's

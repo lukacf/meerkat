@@ -534,31 +534,34 @@ them.
   text beside it; a session on a governed runtime, or one built without a
   skill engine, is not given it and keeps the earlier text. The tools answer
   as before.
-
-- A wake that finds every place under the session limit taken no longer
-  breaks its member, and the limit's refusal is typed. For hosts of mobs,
-  and for Rust embedders that matched the refusal.
+- A wake that answers a caller and finds every place under the session
+  limit taken no longer breaks its member, and the limit's refusal is typed.
+  For hosts of mobs, and for Rust embedders that matched the refusal.
   - A session service admits `max_sessions` sessions with live work at a
     time: a session being created, a first turn that waits to start, a turn
     that runs or has been admitted. Up to 0.9.21 a seated member whose wake
     met that limit was recorded broken, as after a failed restore, and
     stayed broken although the limit clears as soon as such work ends. Now
-    such a wake ends retryable. The delivery that needed the member is
-    refused (`MobError::MemberWakeRefused` with `resume_gate_unavailable`; a
-    peer sender is told `peer_wake_refused` with that kind and
-    `retryable: true`), nothing of it is accepted or queued, and the member
-    stays dormant and not broken. The sender sends again: a later delivery
-    wakes the member once a place is free. A member whose boot work is
-    still owed is also woken again by the mob's own retry of that work.
-    This holds wherever the wake gets the member's session: created at the
-    wake (a seat's first wake, a member recreated on a new session) or
-    resumed from the session the member already has. Each refused wake
-    writes one WARN line to the host's log with the member, the cause and
-    `Max sessions reached`.
-  - A start is unchanged. A member that a start's restore pass cannot build
-    for the limit is recorded broken, with `Max sessions reached` in its
-    reason: every member a start builds keeps its place until its first
-    run, so the limit does not clear while the start goes on.
+    a wake that answers a caller ends retryable there, for a member the mob
+    owes no boot work: a host's or a peer's delivery, or a host's request
+    for the member (`MobHandle::ensure_member_live`). The caller is refused
+    (`MobError::MemberWakeRefused` with `resume_gate_unavailable`; a peer
+    sender is told `peer_wake_refused` with that kind and
+    `retryable: true`), nothing of a delivery is accepted or queued, and
+    the member stays dormant and not broken. The caller asks again: a later
+    wake builds the member once a place is free. This holds wherever the
+    wake gets the member's session: created at the wake (a seat's first
+    wake, a member recreated on a new session) or resumed from the session
+    the member already has. Each refused wake writes one WARN line to the
+    host's log with the member, the cause and `Max sessions reached`.
+  - A start is unchanged, and so is every wake the mob opens or owes
+    itself. A member that a start's restore pass, the lift of a stopped
+    mob, the retry of owed boot work or the wiring of a placed peer cannot
+    build for the limit is recorded broken, with `Max sessions reached` in
+    its reason, and so is a member that owes boot work when a caller wakes
+    it first. Such work answers no caller, so the mob itself would repeat
+    it for as long as the limit held, and every member a start builds
+    keeps its place until its first run.
   - A turn of a member that is already live is unchanged. It is accepted,
     offered three times, and when no place is free it ends failed; a caller
     that holds the turn is told `turn abandoned: Max sessions reached

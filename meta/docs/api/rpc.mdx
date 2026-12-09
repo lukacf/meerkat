@@ -10167,8 +10167,8 @@ A common cause is the session limit: a start that builds more members than
 `runtime_options.max_sessions` admits (16 unless set, so an eager restore
 of a larger mob) leaves the members past the limit broken, with
 `Max sessions reached` in `error`. That cause has no `code` (a field from
-0.9.15); read it from `error`. A wake after ready that finds no capacity
-breaks no member from 0.9.22: the delivery that woke the member is answered
+0.9.15); read it from `error`. A delivery that wakes a member after ready
+while no capacity is free breaks no member from 0.9.22: it is answered
 `-32052` (`identity_wake_retryable`), nothing of it was delivered, and the
 same delivery, sent again once a turn has ended, wakes the member. Up to
 0.9.21 such a wake left the member broken, and its later sends in that

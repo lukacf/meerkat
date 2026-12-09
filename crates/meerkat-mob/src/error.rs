@@ -453,9 +453,10 @@ pub enum MemberWakeRefusal {
     /// on its own, a busy session, unavailable runtime authority, a hosting
     /// claim another owner holds, an external write authority that could not
     /// be checked without waiting, a provider credential whose source or
-    /// store cannot answer now or whose lookup is in flight, or, at a wake,
-    /// its limit on sessions with live work, every place of which was
-    /// taken), or the mob's identity store could not serve the row of a
+    /// store cannot answer now or whose lookup is in flight, or, at a wake
+    /// that answers a caller for a member that owes no boot work, its limit
+    /// on sessions with live work, every place of which was taken), or the
+    /// mob's identity store could not serve the row of a
     /// store-owned member for its build, or holds a row of it this build
     /// cannot read, or the member's stored session was written again under
     /// every resume verdict its restore took (a write that commits once is

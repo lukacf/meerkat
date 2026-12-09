@@ -593,18 +593,8 @@ async fn a_call_dropped_in_the_wait_for_a_later_scope_leaves_no_holder_behind() 
 #[tokio::test(start_paused = true)]
 async fn calls_that_wait_at_the_gate_name_the_read_queued_for_it_and_the_call_inside() {
     let (lines, _capturing) = capture();
-    // A host whose declared longest commit is well past the point at which
-    // a watched await is reported: a cross-scope read stays in the gate's
-    // queue for that long before it steps out.
-    let timing = FenceTiming::try_new(Duration::from_secs(10), Duration::from_secs(30))
-        .and_then(|timing| timing.try_with_max_commit_latency(Duration::from_secs(10)))
-        .unwrap();
-    let host = Arc::new(TestHost::with_timing(timing));
-    let (realm, store) = open(&host).await;
-    assert!(
-        realm.timing().max_commit_latency() > meerkat_core::slow_await::SLOW_AWAIT_WARN_AFTER * 2,
-        "the row needs a read that stays queued past the point of the first line"
-    );
+    let host = Arc::new(TestHost::new());
+    let (_realm, store) = open(&host).await;
     let store = Arc::new(store);
     let healthy = LogicalRuntimeId::new("healthy");
     store
@@ -683,12 +673,7 @@ async fn calls_that_wait_at_the_gate_name_the_read_queued_for_it_and_the_call_in
 #[tokio::test(start_paused = true)]
 async fn the_line_that_ends_a_wait_for_a_share_names_no_read_queued_behind_it() {
     let (lines, _capturing) = capture();
-    // A cross-scope read stays in the gate's queue past the point at which
-    // a watched await is reported, as in the row above.
-    let timing = FenceTiming::try_new(Duration::from_secs(10), Duration::from_secs(30))
-        .and_then(|timing| timing.try_with_max_commit_latency(Duration::from_secs(10)))
-        .unwrap();
-    let host = Arc::new(TestHost::with_timing(timing));
+    let host = Arc::new(TestHost::new());
     let (_realm, store) = open(&host).await;
     let store = Arc::new(store);
 
@@ -878,8 +863,8 @@ async fn the_gate_names_who_has_it_whole_and_who_waits_to() {
     );
 }
 
-// A read that leaves the gate's queue, because its bound passed or because
-// it was dropped, is named as waiting no more.
+// A read that leaves the gate's queue, because a commit inside settles
+// slowly or because it was dropped, is named as waiting no more.
 #[tokio::test(start_paused = true)]
 async fn a_read_that_leaves_the_gates_queue_is_named_as_waiting_no_more() {
     let host = Arc::new(TestHost::new());
@@ -887,7 +872,61 @@ async fn a_read_that_leaves_the_gates_queue_is_named_as_waiting_no_more() {
     let store = Arc::new(store);
     let waiting = Some("list_runtime_delivery_authorities");
 
-    // A call that stays inside: the read queues behind it.
+    // A commit that the host holds open: its call stays inside the gate,
+    // and the read queues behind it.
+    let held_open = Arc::new(tokio::sync::Notify::new());
+    *host.commit_gate.lock().unwrap() = Some(Arc::clone(&held_open));
+    let started = host.commits_started.load(Ordering::Acquire);
+    let held = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            store
+                .persist_input_state(
+                    &LogicalRuntimeId::new("held"),
+                    &persistable(StoredInputState::new_accepted(InputId::new())),
+                )
+                .await
+        })
+    };
+    while host.commits_started.load(Ordering::Acquire) == started {
+        tokio::task::yield_now().await;
+    }
+    let listing = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { store.list_runtime_delivery_authorities().await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(store.whole_gate_calls_for_test(), (None, waiting));
+
+    // The commit outlasts the host's declared longest commit and counts as
+    // slow: the read leaves the queue and waits outside it.
+    let declared = realm.timing().max_commit_latency();
+    tokio::time::sleep(declared + Duration::from_millis(25)).await;
+    assert_eq!(
+        *realm.slow_settles().borrow(),
+        1,
+        "the held commit counts as slow"
+    );
+    assert_eq!(
+        store.whole_gate_calls_for_test(),
+        (None, None),
+        "a read that left the queue for a slow settle is still named as waiting"
+    );
+
+    // The commit lands, and the read answers.
+    *host.commit_gate.lock().unwrap() = None;
+    held_open.notify_one();
+    held.await.unwrap().expect("the held batch lands");
+    listing
+        .await
+        .unwrap()
+        .expect("the listing answers after the held commit");
+    assert_eq!(store.whole_gate_calls_for_test(), (None, None));
+
+    // A read that is dropped while it is queued, behind a call that stays
+    // inside.
     let inside = store
         .locked_for_test(&[ScopeId::new(RUNTIME_FAMILY, "stays-inside")])
         .await
@@ -900,19 +939,6 @@ async fn a_read_that_leaves_the_gates_queue_is_named_as_waiting_no_more() {
         tokio::task::yield_now().await;
     }
     assert_eq!(store.whole_gate_calls_for_test(), (None, waiting));
-
-    // Its first bound passes: it is out of the queue for a moment, then in
-    // it again.
-    let bound = realm.timing().max_commit_latency();
-    tokio::time::sleep(bound + Duration::from_millis(25)).await;
-    assert_eq!(
-        store.whole_gate_calls_for_test(),
-        (None, None),
-        "a read that stepped out of the queue is still named as waiting"
-    );
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(store.whole_gate_calls_for_test(), (None, waiting));
-
     listing.abort();
     assert!(
         listing.await.is_err_and(|ended| ended.is_cancelled()),

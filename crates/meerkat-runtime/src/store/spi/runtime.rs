@@ -107,36 +107,8 @@ use crate::store::{
 };
 
 /// How often a cross-scope read waiting outside the gate's queue for a slow
-/// settle tries the gate again, and how long it stays out of the queue
-/// after its own bound passed, so that the calls queued behind it start
-/// ([`SpiRuntimeStore::exclusive_gate`]).
+/// settle tries the gate again ([`SpiRuntimeStore::exclusive_gate`]).
 const SLOW_SETTLE_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// A cross-scope read's first bound on its time in the gate's queue, in the
-/// host's declared longest commits
-/// ([`meerkat_core::host_store::FenceTiming::max_commit_latency`]).
-/// While the read is queued no other call of the store starts. Its cost: a
-/// call inside that does not return holds every other call back for this
-/// long in the first round. Below one, the read would leave the queue while
-/// a healthy commit inside can still end, and need more rounds for nothing.
-const GATE_QUEUE_FIRST_BOUND_COMMITS: u32 = 1;
-
-/// The factor by which that bound grows from one round to the next. A round
-/// that did not get the gate is followed by a longer one, so that calls
-/// inside that take longer than a commit (queued for one scope behind
-/// another call's commit, or loading a scope) are outlasted within a few
-/// rounds, and the read answers. Its cost: round by round it lengthens the
-/// time one call inside that does not return holds the other calls back.
-const GATE_QUEUE_BOUND_GROWTH: u32 = 2;
-
-/// The longest round, in first bounds. Its cost is the worst case: with a
-/// call inside that never returns, every other call of the store waits at
-/// most this long before it starts (eight seconds with the default declared
-/// commit of two), in every round, and the read itself waits until that
-/// call returns. Higher, the read outlasts longer chains of calls inside;
-/// lower, the others wait less and the read gives way sooner under steady
-/// overlap.
-const GATE_QUEUE_BOUND_CAP_ROUNDS: u32 = 4;
 
 /// The step a call's wait for a share of the gate is reported as when it
 /// lasts ([`meerkat_core::slow_await::warn_if_slow`]).
@@ -1017,26 +989,15 @@ impl SpiRuntimeStore {
     /// the gate exclusive: no call is between its change of memory and its
     /// settle, so it never reads a batch whose outcome is unknown.
     ///
-    /// A call inside the gate that is in no commit is not a slow settle,
-    /// however long it stays: it may be queued for its scope behind another
-    /// call, or loading a scope, or it may not return at all. So the read
-    /// also bounds its own time in the queue. At the bound it leaves the
-    /// queue, the calls queued behind it start, and after
-    /// [`SLOW_SETTLE_RETRY`] it queues again with a longer bound
-    /// ([`GATE_QUEUE_FIRST_BOUND_COMMITS`], [`GATE_QUEUE_BOUND_GROWTH`],
-    /// [`GATE_QUEUE_BOUND_CAP_ROUNDS`]). Nothing is refused: the read waits
-    /// until the calls inside have returned, and other calls wait at most
-    /// one round.
-    ///
     /// While it is in the gate's queue the read is counted in the realm's
     /// hand-over record ([`super::handoff`]); leaving the queue drops that
     /// wait, on the release thread when calls are queued behind it.
     ///
     /// `name` is the calling method's: the record keeps it as the call that
     /// has the gate whole, or waits to have it, and a call that waits for a
-    /// share is told it. The read's own wait, over all its rounds, is
-    /// reported when it lasts, with the call inside the gate that has held
-    /// a scope longest.
+    /// share is told it. The read's own wait, in the queue and outside it,
+    /// is reported when it lasts, with the call inside the gate that has
+    /// held a scope longest.
     async fn exclusive_gate(&self, name: &'static str) -> WholeGate {
         let taken = self.realm.handoff().try_whole(&self.gate, name, || {
             Arc::clone(&self.gate).try_write_owned().ok()
@@ -1044,15 +1005,11 @@ impl SpiRuntimeStore {
         if let Some(gate) = taken {
             return self.whole(gate);
         }
-        let rounds = async {
+        let waited = async {
             let mut slow = self.realm.slow_settles();
-            // Once the settle count can change no more, only the read's own
-            // bound takes it out of the queue.
+            // Once the settle count can change no more, the gate is waited
+            // for in its queue.
             let mut settles_gone = false;
-            let first_bound =
-                self.realm.timing().max_commit_latency() * GATE_QUEUE_FIRST_BOUND_COMMITS;
-            let longest_bound = first_bound * GATE_QUEUE_BOUND_CAP_ROUNDS;
-            let mut bound = first_bound;
             loop {
                 let taken = self.realm.handoff().try_whole(&self.gate, name, || {
                     Arc::clone(&self.gate).try_write_owned().ok()
@@ -1072,22 +1029,18 @@ impl SpiRuntimeStore {
                             Err(queued) => queued,
                         };
                     let mut wait = queued.wait(Box::pin(Arc::clone(&self.gate).write_owned()));
-                    let left = tokio::select! {
+                    if settles_gone {
+                        return self.whole(wait.await);
+                    }
+                    tokio::select! {
                         biased;
                         gate = &mut wait => return self.whole(gate),
-                        // A settle turned slow. The watch's guard stays inside
-                        // this future (it is not `Send`).
-                        gone = async { slow.wait_for(|count| *count > 0).await.is_err() },
-                            if !settles_gone => LeftQueue::SlowSettle { gone },
-                        () = tokio::time::sleep(bound) => LeftQueue::BoundPassed,
-                    };
-                    // Out of the queue: the calls queued behind this read start.
-                    drop(wait);
-                    match left {
-                        LeftQueue::SlowSettle { gone } => settles_gone = gone,
-                        LeftQueue::BoundPassed => {
-                            tokio::time::sleep(SLOW_SETTLE_RETRY).await;
-                            bound = (bound * GATE_QUEUE_BOUND_GROWTH).min(longest_bound);
+                        // A settle turned slow: leave the queue. The watch's
+                        // guard stays inside this future (it is not `Send`).
+                        gone = async { slow.wait_for(|count| *count > 0).await.is_err() } => {
+                            if gone {
+                                return self.whole(wait.await);
+                            }
                         }
                     }
                 } else {
@@ -1103,7 +1056,7 @@ impl SpiRuntimeStore {
             &wait,
             GATE_WHOLE_WAIT_STEP,
             Box::pin(async {
-                let whole = rounds.await;
+                let whole = waited.await;
                 wait.finish();
                 whole
             }),
@@ -1543,14 +1496,6 @@ impl SpiRuntimeStore {
     pub(crate) fn whole_gate_calls_for_test(&self) -> (Option<&'static str>, Option<&'static str>) {
         self.realm.handoff().whole_of_gate(&self.gate)
     }
-}
-
-/// Why a cross-scope read left the gate's queue without the gate.
-enum LeftQueue {
-    /// A commit settles slowly; `gone` when the count can change no more.
-    SlowSettle { gone: bool },
-    /// The read's own bound on its time in the queue passed.
-    BoundPassed,
 }
 
 /// The store's gate held whole. It is let go through the realm's hand-over

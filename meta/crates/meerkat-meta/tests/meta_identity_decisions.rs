@@ -2794,6 +2794,15 @@ fn the_rendering_shows_a_profiles_tool_discovery_choice_only_when_it_states_one(
             && !pins_only.contains("Tool discovery"),
         "pinned tools without a mode:\n{pins_only}"
     );
+
+    // Requests that differ only in the choice do not render alike: a person
+    // who is shown two of them can tell them apart, as the digests do.
+    let texts = [&unstated_text, &stated_text, &mode_only, &pins_only];
+    for (index, left) in texts.iter().enumerate() {
+        for right in &texts[index + 1..] {
+            assert_ne!(left, right, "two different choices render alike");
+        }
+    }
 }
 
 /// The rendering shows a profile's web search choice only when the profile

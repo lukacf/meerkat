@@ -1659,6 +1659,70 @@ mode = "inline"
         );
     }
 
+    /// A `discovery` that is not a table is refused, in TOML and in the JSON
+    /// form a pack or a stored definition holds: a word in the sub-table's
+    /// place is never read as a choice or as none.
+    #[test]
+    fn a_tool_discovery_that_is_not_a_table_refuses_the_definition() {
+        let table = r#"
+[mob]
+id = "discovering"
+
+[profiles.worker]
+model = "claude-sonnet-4-5"
+
+[profiles.worker.tools]
+comms = true
+discovery = { mode = "deferred" }
+"#;
+        MobDefinition::from_toml(table).expect("the sub-table is read written inline too");
+        let word = table.replace(
+            "discovery = { mode = \"deferred\" }",
+            "discovery = \"deferred\"",
+        );
+        assert_ne!(word, table);
+        assert!(
+            MobDefinition::from_toml(&word).is_err(),
+            "a word in the sub-table's place refuses the definition"
+        );
+
+        let as_json = |discovery: serde_json::Value| {
+            serde_json::from_value::<crate::profile::Profile>(serde_json::json!({
+                "model": "claude-sonnet-4-5",
+                "tools": { "comms": true, "discovery": discovery },
+            }))
+        };
+        as_json(serde_json::json!({ "mode": "deferred" })).expect("the sub-table is read");
+        assert!(
+            as_json(serde_json::json!("deferred")).is_err(),
+            "a word in the sub-table's place refuses a JSON profile"
+        );
+    }
+
+    /// An unknown key of the sub-table in a JSON carrier (a pack's
+    /// `definition.json`, a stored definition, a realm profile) is ignored
+    /// without a word, like every unknown key of a JSON profile, and the
+    /// choice beside it is read. Only a TOML definition reports it.
+    #[test]
+    fn a_json_profile_ignores_an_unknown_tool_discovery_sub_key() {
+        let profile: crate::profile::Profile = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "tools": {
+                "comms": true,
+                "discovery": { "mode": "deferred", "inlined": ["orders_lookup"] },
+            },
+        }))
+        .expect("the unknown sub-key does not refuse the profile");
+        assert_eq!(
+            profile.tools.discovery.mode,
+            Some(meerkat_core::ToolDiscoveryMode::Deferred)
+        );
+        assert!(
+            profile.tools.discovery.inline.is_empty(),
+            "the misspelt key pins nothing"
+        );
+    }
+
     #[test]
     fn parse_toml_warns_on_unknown_tools_keys_with_the_sub_table_location() {
         // `comm = true` is the exact typo that yields the comms=false wiring

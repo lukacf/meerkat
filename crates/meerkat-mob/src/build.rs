@@ -1982,16 +1982,13 @@ pub(crate) mod tests {
     /// category override) is built on that record at every later build, and
     /// an adopted identity's member is built on the portable form of its
     /// profile, which carries no choice: both follow their role's current
-    /// table.
+    /// table. This row: a profile without the sub-table under a role that
+    /// states a choice (a record taken before the role stated it, or the
+    /// rehydrated portable form of the role's profile).
     #[tokio::test]
-    async fn a_build_on_another_profile_than_its_roles_carries_the_roles_current_discovery_choice()
-    {
-        let (stating, with_choice) = definition_with_lead_discovery(deferred_with_a_pin());
-        let (unstating, without_choice) = definition_with_lead_discovery(no_choice());
-
-        // A profile without the sub-table under a role that states a choice:
-        // a record taken before the role stated it, or the rehydrated portable
-        // form of the role's profile.
+    async fn a_build_on_a_profile_that_holds_no_discovery_choice_carries_the_one_its_role_states() {
+        let (stating, _) = definition_with_lead_discovery(deferred_with_a_pin());
+        let (_, without_choice) = definition_with_lead_discovery(no_choice());
         assert_eq!(
             lead_build_on(&stating, &without_choice)
                 .await
@@ -1999,8 +1996,15 @@ pub(crate) mod tests {
             deferred_with_a_pin().to_build(),
             "a choice the role states reaches a member built on a profile that holds none"
         );
+    }
 
-        // A record that holds a choice the role has since dropped.
+    /// The other direction: a record that holds a choice the role has since
+    /// dropped. The member is built with none, which is what makes the key
+    /// safe to switch off for a role.
+    #[tokio::test]
+    async fn a_build_on_a_profile_that_holds_a_discovery_choice_its_role_dropped_carries_none() {
+        let (_, with_choice) = definition_with_lead_discovery(deferred_with_a_pin());
+        let (unstating, _) = definition_with_lead_discovery(no_choice());
         assert!(
             lead_build_on(&unstating, &with_choice)
                 .await

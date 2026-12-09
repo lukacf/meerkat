@@ -180,76 +180,94 @@ async fn a_members_first_build_and_its_rebuild_carry_the_profiles_discovery_choi
 /// the role's table stands when the build runs: a choice the role gains while
 /// the mob is down reaches the member at its rebuild, and a choice the role
 /// drops leaves it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_member_with_a_recorded_profile_follows_its_roles_table_across_a_change() {
-    let stated = format!("mode = \"deferred\"\ninline = [\"{PINNED}\"]");
-    for (label, before, after) in [
-        ("discovery-role-gains", "", stated.as_str()),
-        ("discovery-role-drops", stated.as_str(), ""),
-    ] {
-        let definition = declared(label, before);
-        let mut changed = declared(label, after);
-        changed.id = definition.id.clone();
-        let member = AgentIdentity::from(MEMBER);
-        let service = Arc::new(MockSessionService::new());
-        let _ = service.enable_runtime_adapter();
-        let storage = MobStorage::in_memory();
-        let restart_storage = MobStorage::with_events_and_runtime_metadata(
-            storage.events.clone(),
-            storage.runtime_metadata.clone(),
-        );
-        let handle = MobBuilder::new(definition.clone(), storage)
-            .with_session_service(service.clone())
-            .create()
-            .await
-            .expect("create the mob");
-        // The spawn carries the role's profile as its own, so the member's
-        // record holds a profile: the role's table as it stands now.
-        let mut spec = worker_spec(&member);
-        spec.override_profile = Some(
-            definition.profiles[&ProfileName::from("worker")]
-                .as_inline()
-                .expect("an inline profile")
-                .clone(),
-        );
-        handle.spawn_spec(spec).await.expect("the member spawns");
-        let first = last_member_build(&service, &member).await;
-        assert_eq!(
-            first.tool_discovery,
-            worker_discovery(&definition).to_build(),
-            "{label}: the first build"
-        );
+async fn a_recorded_profile_follows_its_roles_table(label: &str, before: &str, after: &str) {
+    let definition = declared(label, before);
+    let mut changed = declared(label, after);
+    changed.id = definition.id.clone();
+    let member = AgentIdentity::from(MEMBER);
+    let service = Arc::new(MockSessionService::new());
+    let _ = service.enable_runtime_adapter();
+    let storage = MobStorage::in_memory();
+    let restart_storage = MobStorage::with_events_and_runtime_metadata(
+        storage.events.clone(),
+        storage.runtime_metadata.clone(),
+    );
+    let handle = MobBuilder::new(definition.clone(), storage)
+        .with_session_service(service.clone())
+        .create()
+        .await
+        .expect("create the mob");
+    // The spawn carries the role's profile as its own, so the member's
+    // record holds a profile: the role's table as it stands now.
+    let mut spec = worker_spec(&member);
+    spec.override_profile = Some(
+        definition.profiles[&ProfileName::from("worker")]
+            .as_inline()
+            .expect("an inline profile")
+            .clone(),
+    );
+    handle.spawn_spec(spec).await.expect("the member spawns");
+    let first = last_member_build(&service, &member).await;
+    assert_eq!(
+        first.tool_discovery,
+        worker_discovery(&definition).to_build(),
+        "{label}: the first build"
+    );
 
-        let session = handle
-            .resolve_bridge_session_id(&member)
-            .await
-            .expect("the member's session");
-        MobSessionService::discard_live_session(service.as_ref(), &session)
-            .await
-            .expect("discard the live session");
-        crash_stop_and_release_routes(handle).await;
-        restart_storage
-            .update_definition(1, changed.clone())
-            .await
-            .expect("the role's table changes while the mob is down");
-        let resumed = MobBuilder::for_resume(restart_storage)
-            .with_session_service(service.clone())
-            .with_member_restore_policy(MemberRestorePolicy::Eager)
-            .resume()
-            .await
-            .expect("resume the mob");
-        let rebuilt = last_member_build(&service, &member).await;
-        assert!(
-            rebuilt.resume_session_id.is_some(),
-            "{label}: the member is rebuilt on its session"
-        );
-        assert_eq!(
-            rebuilt.tool_discovery,
-            worker_discovery(&changed).to_build(),
-            "{label}: the rebuild follows the role's table as it stands"
-        );
-        crash_stop_and_release_routes(resumed).await;
-    }
+    let session = handle
+        .resolve_bridge_session_id(&member)
+        .await
+        .expect("the member's session");
+    MobSessionService::discard_live_session(service.as_ref(), &session)
+        .await
+        .expect("discard the live session");
+    crash_stop_and_release_routes(handle).await;
+    restart_storage
+        .update_definition(1, changed.clone())
+        .await
+        .expect("the role's table changes while the mob is down");
+    let resumed = MobBuilder::for_resume(restart_storage)
+        .with_session_service(service.clone())
+        .with_member_restore_policy(MemberRestorePolicy::Eager)
+        .resume()
+        .await
+        .expect("resume the mob");
+    let rebuilt = last_member_build(&service, &member).await;
+    assert!(
+        rebuilt.resume_session_id.is_some(),
+        "{label}: the member is rebuilt on its session"
+    );
+    assert_eq!(
+        rebuilt.tool_discovery,
+        worker_discovery(&changed).to_build(),
+        "{label}: the rebuild follows the role's table as it stands"
+    );
+    crash_stop_and_release_routes(resumed).await;
+}
+
+/// The role gains a choice while the mob is down: the member, built on a
+/// record that holds none, is rebuilt with the role's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_with_a_recorded_profile_gains_the_discovery_choice_its_role_gains() {
+    a_recorded_profile_follows_its_roles_table(
+        "discovery-role-gains",
+        "",
+        &format!("mode = \"deferred\"\ninline = [\"{PINNED}\"]"),
+    )
+    .await;
+}
+
+/// The role drops its choice while the mob is down: the member, built on a
+/// record that holds the choice, is rebuilt with none. This is what makes
+/// the key safe to switch off for a role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_with_a_recorded_profile_loses_the_discovery_choice_its_role_drops() {
+    a_recorded_profile_follows_its_roles_table(
+        "discovery-role-drops",
+        &format!("mode = \"deferred\"\ninline = [\"{PINNED}\"]"),
+        "",
+    )
+    .await;
 }
 
 /// An identity adopted with its role's named profile. Its sealed material

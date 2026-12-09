@@ -246,7 +246,9 @@ async fn get_config(state: &AppState) -> Value {
     .await
 }
 
-/// A session created with `prompt` and the builtin tools on: its id.
+/// A session created with `prompt` and the builtin tools on, which this
+/// server leaves off unless the realm key `tools.builtins_enabled` or the
+/// create request turns them on: its id.
 async fn create_session(state: &AppState, prompt: String) -> String {
     ok(
         state,
@@ -373,6 +375,26 @@ async fn patch_config_declares_skill_resources_for_the_sessions_built_after_it()
     continue_session(&state, &earlier, list_prompt("alpha")).await;
     assert_eq!(llm.last_offered(), undeclared);
     assert!(llm.last_result().0);
+
+    // This server builds its sessions from the realm key
+    // `tools.builtins_enabled`, which is off here: a session created with
+    // no option of its own has no builtin tool and neither resource tool,
+    // though the realm declares.
+    ok(
+        &state,
+        json_request(
+            "POST",
+            "/sessions",
+            &json!({ "prompt": list_prompt("alpha") }),
+        ),
+    )
+    .await;
+    let by_default = llm.last_offered();
+    assert!(
+        !by_default.iter().any(|tool| tool == "datetime"),
+        "the server's default has no builtin tools: {by_default:?}"
+    );
+    assert_eq!(offered_resource_tools(&by_default), 0, "{by_default:?}");
 }
 
 /// A declaration that is wrong without a look at the file system is

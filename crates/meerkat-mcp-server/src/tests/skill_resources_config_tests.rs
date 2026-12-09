@@ -100,24 +100,38 @@ async fn host_patch(state: &MeerkatMcpState, patch: Value) {
 /// One session run through `meerkat_run` whose model calls `tool` with
 /// `arguments`: the tool names the model was offered, and the result it
 /// was sent (whether the text is JSON of a call that succeeded is the
-/// caller's to judge).
+/// caller's to judge). The run states no `enable_builtins`: the server
+/// builds its sessions with the builtin tools on.
 async fn run_calling(
     state: &MeerkatMcpState,
     llm: &ToolCallScriptLlmClient,
     tool: &str,
     arguments: Value,
 ) -> (std::collections::BTreeSet<String>, String) {
+    run_calling_with(state, llm, tool, arguments, None).await
+}
+
+/// [`run_calling`], with the run's own `enable_builtins` when one is given.
+async fn run_calling_with(
+    state: &MeerkatMcpState,
+    llm: &ToolCallScriptLlmClient,
+    tool: &str,
+    arguments: Value,
+    enable_builtins: Option<bool>,
+) -> (std::collections::BTreeSet<String>, String) {
     let requests_before = llm.requests().len();
     let results_before = llm.returned_tool_results().len();
     llm.arm_call(tool, arguments);
-    let run_input: MeerkatRunInput = serde_json::from_value(json!({
+    let mut run = json!({
         "prompt": "use the skill",
         "model": "claude-sonnet-4-5",
         "provider": "anthropic",
-        "enable_builtins": true,
         "enable_workgraph": false,
-    }))
-    .expect("run input");
+    });
+    if let Some(enable_builtins) = enable_builtins {
+        run["enable_builtins"] = json!(enable_builtins);
+    }
+    let run_input: MeerkatRunInput = serde_json::from_value(run).expect("run input");
     Box::pin(handle_meerkat_run(state, run_input, None, None))
         .await
         .expect("meerkat_run succeeds");
@@ -172,6 +186,10 @@ async fn a_realm_declaration_of_skill_resources_is_served_to_a_session_run_after
         list_arguments("alpha"),
     )
     .await;
+    assert!(
+        undeclared.contains("datetime"),
+        "a run that states nothing has the builtin tools: {undeclared:?}"
+    );
     assert_eq!(offered_resource_tools(&undeclared), 0, "{undeclared:?}");
 
     host_patch(
@@ -237,6 +255,19 @@ async fn a_realm_declaration_of_skill_resources_is_served_to_a_session_run_after
         !refused.contains("the skill's own reference"),
         "an undeclared resource is not read: {refused}"
     );
+
+    // The server builds its sessions with the builtin tools on. A run that
+    // turns them off has neither tool, though the realm declares.
+    let (bare, _) = run_calling_with(
+        &state,
+        &llm,
+        "skill_list_resources",
+        list_arguments("alpha"),
+        Some(false),
+    )
+    .await;
+    assert!(!bare.contains("datetime"), "{bare:?}");
+    assert_eq!(offered_resource_tools(&bare), 0, "{bare:?}");
 }
 
 /// The config tool adds nothing to `skills.resources` and widens nothing in
@@ -734,4 +765,214 @@ async fn a_full_replace_through_the_config_tool_may_state_an_empty_skill_resourc
     .await
     .expect("a full replace that leaves the member out goes through");
     assert_eq!(config_tool_get(&state).await["config"]["max_tokens"], 2048);
+}
+
+/// A source id no skill resource declaration of these rows names.
+const OTHER_SOURCE: &str = "a93d587d-8f44-438f-8189-6e8cf549f6e7";
+
+/// A `skills.repositories` entry with a filesystem transport.
+fn filesystem_repository(name: &str, source: &str, path: &std::path::Path) -> Value {
+    json!({ "name": name, "source_uuid": source, "type": "filesystem", "path": path })
+}
+
+/// The refusal of a write that would move the repository of a source id a
+/// declaration names: invalid params with the typed refusal of a section
+/// the host administers, naming the repositories.
+fn assert_repository_refusal(what: &str, result: Result<Value, ToolCallError>) {
+    let refusal = result.expect_err(what);
+    assert_eq!(refusal.code, -32602, "{what}: {}", refusal.message);
+    assert_eq!(
+        refusal.data,
+        Some(json!({"type": "confinement_administration_required"})),
+        "{what}: {}",
+        refusal.message
+    );
+    assert!(
+        refusal.message.contains("skills.repositories")
+            && refusal.message.contains("nothing was written"),
+        "{what}: {}",
+        refusal.message
+    );
+}
+
+/// A declaration follows its source id, so the directory that id's skills
+/// are read from is the host's to choose as well. The config tool does not
+/// add, change or repoint the filesystem repository of a source id that a
+/// declaration in force names. It may take that repository away, after
+/// which the declaration serves nothing, and it may add and change a
+/// repository no declaration names.
+#[tokio::test]
+async fn the_config_tool_does_not_move_the_repository_a_declaration_names() {
+    let plugin = Plugin::new();
+    let llm = Arc::new(ToolCallScriptLlmClient::default());
+    let state = server(&llm).await;
+    let declared_repository = || filesystem_repository("team", SOURCE, &plugin.root.join("skills"));
+    let patch_repositories = |repositories: Value| json!({ "action": "patch", "patch": { "skills": { "repositories": repositories } } });
+
+    // The host configures the repository and declares resources for two of
+    // its skills.
+    host_patch(
+        &state,
+        json!({ "skills": plugin.skills_section(plugin.resources()) }),
+    )
+    .await;
+    let declared = config_tool_get(&state).await;
+    assert_eq!(
+        declared["config"]["skills"]["repositories"],
+        json!([declared_repository()]),
+        "the repository is stored as the host wrote it"
+    );
+
+    // Pointing the repository at another directory, by a patch and by a
+    // full replace, and renaming it.
+    assert_repository_refusal(
+        "a patch that points the repository at another directory",
+        Box::pin(handle_tools_call(
+            &state,
+            "meerkat_config",
+            &patch_repositories(json!([filesystem_repository(
+                "team",
+                SOURCE,
+                &plugin.root.join("docs")
+            )])),
+        ))
+        .await,
+    );
+    let mut replaced = declared["config"].clone();
+    replaced["skills"]["repositories"][0]["path"] = json!(plugin.root.join("docs"));
+    assert_repository_refusal(
+        "a full replace that points the repository at another directory",
+        Box::pin(handle_tools_call(
+            &state,
+            "meerkat_config",
+            &json!({ "action": "set", "config": replaced }),
+        ))
+        .await,
+    );
+    assert_repository_refusal(
+        "a patch that changes the repository's entry",
+        Box::pin(handle_tools_call(
+            &state,
+            "meerkat_config",
+            &patch_repositories(json!([filesystem_repository(
+                "renamed",
+                SOURCE,
+                &plugin.root.join("skills")
+            )])),
+        ))
+        .await,
+    );
+    assert_eq!(
+        config_tool_get(&state).await,
+        declared,
+        "a refused write commits nothing"
+    );
+
+    // A repository no declaration names is the tool's to add and to change.
+    Box::pin(handle_tools_call(
+        &state,
+        "meerkat_config",
+        &patch_repositories(json!([
+            declared_repository(),
+            filesystem_repository("other", OTHER_SOURCE, &plugin.root.join("docs")),
+        ])),
+    ))
+    .await
+    .expect("a repository no declaration names is added");
+    Box::pin(handle_tools_call(
+        &state,
+        "meerkat_config",
+        &patch_repositories(json!([
+            declared_repository(),
+            filesystem_repository("other", OTHER_SOURCE, &plugin.root),
+        ])),
+    ))
+    .await
+    .expect("a repository no declaration names is pointed elsewhere");
+
+    // Taking the declared repository away serves less, and goes through.
+    let other_only = json!([filesystem_repository("other", OTHER_SOURCE, &plugin.root)]);
+    Box::pin(handle_tools_call(
+        &state,
+        "meerkat_config",
+        &patch_repositories(other_only.clone()),
+    ))
+    .await
+    .expect("the repository a declaration names is taken away");
+    let without = config_tool_get(&state).await;
+    assert_eq!(without["config"]["skills"]["repositories"], other_only);
+    assert_eq!(
+        without["config"]["skills"]["resources"],
+        plugin.resources(),
+        "the declaration is as the host wrote it"
+    );
+
+    // A repository of the declared source id added again is the tool
+    // choosing where the declared skills are read from.
+    assert_repository_refusal(
+        "a patch that adds a repository of the declared source id",
+        Box::pin(handle_tools_call(
+            &state,
+            "meerkat_config",
+            &patch_repositories(json!([
+                filesystem_repository("other", OTHER_SOURCE, &plugin.root),
+                filesystem_repository("team", SOURCE, &plugin.root.join("docs")),
+            ])),
+        ))
+        .await,
+    );
+    assert_eq!(config_tool_get(&state).await, without);
+}
+
+/// The same through the chain: a realm that composes a parent's declaration
+/// is not given, through the tool, a repository of the source id the
+/// declaration names, and the realm document keeps its bytes. A repository
+/// of a source id no declaration names commits.
+#[tokio::test]
+async fn the_config_tool_does_not_add_the_repository_a_composed_declaration_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let team_text = "[realm.team]\nparent = \"library\"\n";
+    let library_text = format!(
+        "[realm.library]\n\n[skills.resources]\nskills = [{{ source_uuid = \"{SOURCE}\", \
+         skill_name = \"alpha\" }}]\n"
+    );
+    let (state, team_document) = config_state_over_realm_documents(
+        &temp,
+        &[("library", library_text.as_str()), ("team", team_text)],
+        "team",
+    )
+    .await;
+    let before = config_tool_get(&state).await;
+    let skills = temp.path().join("skills");
+    let patch_repositories = |repositories: Value| json!({ "action": "patch", "patch": { "skills": { "repositories": repositories } } });
+
+    assert_repository_refusal(
+        "a repository of the source id a composed declaration names",
+        Box::pin(handle_tools_call(
+            &state,
+            "meerkat_config",
+            &patch_repositories(json!([filesystem_repository("team", SOURCE, &skills)])),
+        ))
+        .await,
+    );
+    assert_eq!(
+        std::fs::read_to_string(&team_document).unwrap(),
+        team_text,
+        "the realm document keeps its bytes"
+    );
+    assert_eq!(config_tool_get(&state).await, before);
+
+    Box::pin(handle_tools_call(
+        &state,
+        "meerkat_config",
+        &patch_repositories(json!([filesystem_repository(
+            "other",
+            OTHER_SOURCE,
+            &skills
+        )])),
+    ))
+    .await
+    .expect("a repository of a source id no declaration names commits");
+    let committed = std::fs::read_to_string(&team_document).unwrap();
+    assert!(committed.contains(OTHER_SOURCE), "{committed}");
 }

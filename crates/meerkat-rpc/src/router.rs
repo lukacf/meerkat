@@ -15521,7 +15521,10 @@ mod tests {
         tempfile::TempDir,
     ) {
         let temp = tempfile::tempdir().unwrap();
-        let factory = AgentFactory::new(temp.path().join("sessions"));
+        // The builtin tools on, as the `rkat-rpc` binary builds its
+        // factory: a session has them unless it is created with
+        // `enable_builtins: false`.
+        let factory = AgentFactory::new(temp.path().join("sessions")).builtins(true);
         let config = anthropic_test_config();
         let store: Arc<dyn meerkat::SessionStore> = Arc::new(meerkat::MemoryStore::new());
         let config_store: Arc<dyn ConfigStore> = Arc::new(MemoryConfigStore::new(
@@ -15582,9 +15585,11 @@ mod tests {
     }
 
     /// `config/patch` declares skill resources, and a session created after
-    /// it with the builtin tools on has the two skill resource tools and
-    /// reads what is declared under each named key. A session built before
-    /// the write keeps the tools it was built with.
+    /// it has the two skill resource tools and reads what is declared under
+    /// each named key. A session built before the write keeps the tools it
+    /// was built with. The server builds its sessions with the builtin
+    /// tools on; a session created with `enable_builtins: false` has
+    /// neither tool, declared or not.
     #[tokio::test]
     async fn config_patch_declares_skill_resources_for_the_sessions_built_after_it() {
         let plugin = SkillResourcePlugin::new();
@@ -15597,9 +15602,8 @@ mod tests {
                 .filter(|tool| offered.iter().any(|name| name == *tool))
                 .count()
         };
-        // A session with the builtin tools on.
-        let create =
-            |prompt: String| serde_json::json!({ "prompt": prompt, "enable_builtins": true });
+        // A session with no option of its own: the server's default.
+        let create = |prompt: String| serde_json::json!({ "prompt": prompt });
 
         // Before any declaration: no session has either tool.
         let earlier = skill_resource_call(
@@ -15708,6 +15712,24 @@ mod tests {
         .await;
         assert_eq!(llm.last_offered(), undeclared);
         assert!(llm.last_result().0);
+
+        // A session created without the builtin tools has neither tool,
+        // though the realm declares.
+        skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": skill_list_prompt("alpha"),
+                "enable_builtins": false,
+            }),
+        )
+        .await;
+        let bare = llm.last_offered();
+        assert!(
+            !bare.iter().any(|tool| tool == "datetime"),
+            "the session has no builtin tools: {bare:?}"
+        );
+        assert_eq!(offers(&bare), 0, "{bare:?}");
     }
 
     /// A declaration that is wrong without a look at the file system is

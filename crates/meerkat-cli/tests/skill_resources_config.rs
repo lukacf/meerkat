@@ -427,13 +427,20 @@ fn assert_ok(finished: &Finished, what: &str) {
     );
 }
 
-/// `rkat run` with `prompt`: the provider requests of that run.
+/// `rkat run` with `prompt` and its default tool preset: the provider
+/// requests of that run.
 fn run(roots: &Roots, loopback: &Loopback, prompt: &str) -> Vec<Value> {
+    run_with(roots, loopback, &[], prompt)
+}
+
+/// `rkat run` with `options` and `prompt`: the provider requests of that
+/// run.
+fn run_with(roots: &Roots, loopback: &Loopback, options: &[&str], prompt: &str) -> Vec<Value> {
     let before = loopback.request_count();
-    let finished = rkat(
-        roots,
-        &["run", "-m", MODEL, "--provider", "self-hosted", prompt],
-    );
+    let mut args = vec!["run", "-m", MODEL, "--provider", "self-hosted"];
+    args.extend_from_slice(options);
+    args.push(prompt);
+    let finished = rkat(roots, &args);
     assert_ok(&finished, "rkat run");
     let requests = loopback.requests_since(before);
     assert_eq!(
@@ -471,13 +478,19 @@ fn read_prompt(skill: &str, path: &str) -> String {
 
 /// `rkat config patch` declares skill resources, and a run after it offers
 /// the model the two skill resource tools and serves what is declared
-/// under each named key. A run before it offers neither.
+/// under each named key. A run before it offers neither. `rkat run` has the
+/// builtin tools on in its default preset; a run with the preset `none`
+/// has neither tool, declared or not.
 #[test]
 fn config_patch_declares_skill_resources_for_the_runs_after_it() {
     let loopback = Loopback::start();
     let roots = roots(loopback.port);
 
     let undeclared = offered(&run(&roots, &loopback, &list_prompt("alpha"))[0]);
+    assert!(
+        undeclared.iter().any(|tool| tool == "datetime"),
+        "the default preset has the builtin tools: {undeclared:?}"
+    );
     assert!(
         !undeclared
             .iter()
@@ -537,6 +550,27 @@ fn config_patch_declares_skill_resources_for_the_runs_after_it() {
     assert!(
         !tool_result(&refused[1]).contains("the skill's own reference"),
         "an undeclared resource is not read"
+    );
+
+    // A run without the builtin tools has neither tool, though the realm
+    // declares.
+    let bare = offered(
+        &run_with(
+            &roots,
+            &loopback,
+            &["--tools", "none"],
+            &list_prompt("alpha"),
+        )[0],
+    );
+    assert!(
+        !bare.iter().any(|tool| tool == "datetime"),
+        "the preset none has no builtin tools: {bare:?}"
+    );
+    assert!(
+        !bare
+            .iter()
+            .any(|tool| RESOURCE_TOOLS.contains(&tool.as_str())),
+        "{bare:?}"
     );
 }
 

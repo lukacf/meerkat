@@ -403,6 +403,133 @@ async fn a_continued_session_reads_deferred_until_its_first_fresh_run_and_given_
     );
 }
 
+/// A session that the release before gave the text holds that release's
+/// version of it. A build of this release owes it the text this release
+/// holds: the session's record moves to this build's version and digest,
+/// its next fresh run carries the text once, as one guidance block at the
+/// head of its input, and the run after carries none.
+///
+/// The record planted here is the one a build of the release before wrote:
+/// the version before this one, with that version's own digest from the
+/// version table, given at birth.
+#[tokio::test]
+async fn a_session_that_holds_the_version_before_is_given_this_version_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let config = Config::default();
+    let mut born = factory
+        .build_agent(build(None, true), &config)
+        .await
+        .expect("a build with the order tools");
+    born.run("a turn before the upgrade".to_string().into())
+        .await
+        .unwrap();
+    let born_session = born.session().clone();
+    assert_eq!(guidance_status(&born_session), Some(GIVEN_AT_BIRTH));
+
+    let (before, this) = match meerkat::WORK_ORDER_GUIDANCE_VERSIONS {
+        [.., before, this] => (before, this),
+        other => panic!("the guidance has a version before this one: {other:?}"),
+    };
+    // The session as a store holds it, with its record rewritten there: the
+    // session's own setter refuses this key to a raw write.
+    let mut stored = serde_json::to_value(&born_session).expect("the session serializes");
+    let record = stored["metadata"][meerkat_core::SESSION_GUIDANCE_STATE_KEY]["guidance"]
+        .as_array_mut()
+        .and_then(|records| {
+            records
+                .iter_mut()
+                .find(|record| record["guidance"] == meerkat::WORK_ORDER_GUIDANCE_SKILL)
+        })
+        .expect("the record of the work order guidance");
+    assert_eq!(record["version"], this.version);
+    record["version"] = before.version.into();
+    record["content_sha256"] = before.content_sha256.into();
+    let session: Session = serde_json::from_value(stored).expect("the stored session reads");
+    let planted = guidance_record(&session).expect("the planted record reads");
+    assert_eq!(
+        (
+            planted.version,
+            planted.content_sha256.as_str(),
+            planted.status
+        ),
+        (
+            u64::from(before.version),
+            before.content_sha256,
+            GIVEN_AT_BIRTH
+        ),
+        "the record as the release before wrote it"
+    );
+
+    let mut upgraded = factory
+        .build_agent(build(Some(session), true), &config)
+        .await
+        .expect("a build of this release continues the session");
+    let owed = guidance_record(upgraded.session()).expect("the record");
+    assert_eq!(
+        (owed.version, owed.content_sha256.as_str(), owed.status),
+        (
+            u64::from(this.version),
+            this.content_sha256,
+            AWAITING_RUN_START
+        ),
+        "the build owes the session this release's text"
+    );
+    assert_eq!(
+        guidance_blocks_per_user_message(upgraded.session()),
+        vec![0],
+        "a build gives nothing: only a fresh run start does"
+    );
+
+    upgraded
+        .run("the first run after the upgrade".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(upgraded.session()),
+        vec![0, 1],
+        "the first fresh run carries the text once"
+    );
+    let given = upgraded
+        .session()
+        .messages()
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::User(user) => Some(user),
+            _ => None,
+        })
+        .expect("the run's user message");
+    let states_this_version = format!("Work order guidance, version {}.", this.version);
+    assert!(
+        matches!(
+            given.content.first(),
+            Some(ContentBlock::SkillContext { skill_key, text })
+                if *skill_key == guidance_key()
+                    && text
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .contains(&states_this_version)
+        ),
+        "the block is the head of the run's input and holds this release's text"
+    );
+    assert_eq!(
+        guidance_status(upgraded.session()),
+        Some(GIVEN_AT_RUN_START)
+    );
+
+    upgraded
+        .run("the second run after the upgrade".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(upgraded.session()),
+        vec![0, 1, 0],
+        "the run after carries none: the text is given once"
+    );
+}
+
 /// A session that was owed the text and never given it is no longer owed it
 /// once a build composes no order tool; nothing reaches its runs.
 #[tokio::test]

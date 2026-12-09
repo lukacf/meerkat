@@ -3409,6 +3409,19 @@ impl IdentityFamily for IdentityGate {
                 ),
             );
         }
+        // A requester that is not the host's operator withdraws its own
+        // change, and is told nothing of another requester's: named by an
+        // operation id that is not its own, a change answers what an
+        // operation no decision holds answers. This is asked here, before
+        // the holder looks the decision up, so that nothing of it is read:
+        // the decision itself tells a withdrawer that is not its requester
+        // apart only while it is open, and one that has ended would say how
+        // it ended. Whatever surface the call came through asks no less.
+        if !matches!(requester, ChangeRequester::Host { operator: true, .. })
+            && !request.operation_id.is_of(&requester.recorded())
+        {
+            return Err(IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound));
+        }
         match &self.decisions {
             Some(decisions) => decisions.withdraw(mob, requester, &request),
             None => Err(IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound)),

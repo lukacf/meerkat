@@ -197,7 +197,13 @@ fn value_uses_reserved_key(value: &Value) -> bool {
 /// object, or a `,` directly inside an object. Text that is not JSON is
 /// walked the same way; the reader that takes the text next refuses it.
 fn json_text_uses_reserved_key(text: &str) -> bool {
-    let bytes = text.as_bytes();
+    json_bytes_use_reserved_key(text.as_bytes())
+}
+
+/// [`json_text_uses_reserved_key`] for the bytes of JSON text as it arrived.
+/// The walk reads bytes only, so bytes that are not UTF-8 are walked like
+/// any others.
+pub(crate) fn json_bytes_use_reserved_key(bytes: &[u8]) -> bool {
     // One entry per open array or object: whether it is an object.
     let mut open: Vec<bool> = Vec::new();
     let mut key_expected = false;

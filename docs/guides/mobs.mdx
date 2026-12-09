@@ -4081,10 +4081,10 @@ with the host still bound and takes the revoke up again. That start finishes
 the revoke by itself once a host process answers at the address again.
 
 A revoke does not unseat the members placed on the host. Its report lists them
-as released, and each keeps its seat and reads active until it is retired,
-whether the mob keeps running, is stopped and resumed, or its controlling
-process restarts. Work sent to such a member is refused at once, and a retire
-of it (`mob/retire`) goes through without its host.
+under `released_members`, and each keeps its seat and reads active until it is
+retired, whether the mob keeps running, is stopped and resumed, or its
+controlling process restarts. Work sent to such a member is refused at once,
+and a retire of it (`mob/retire`) goes through without its host.
 
 A mob that is stopped or completed keeps its bound hosts. `revoke-host` works
 on a stopped mob as on a running one: the host is revoked and the mob stays

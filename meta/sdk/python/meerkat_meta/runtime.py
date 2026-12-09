@@ -89,6 +89,7 @@ from .errors import (
     SystemRowPruneRefusedError,
     TranscriptRevisionConflictError,
     ToolGrantRequestRefusedError,
+    DecisionFieldInvalidError,
     RealmMcpOutcomeUnknownError,
     RealmMcpRefusedError,
     RealmMcpUnavailableError,
@@ -139,6 +140,7 @@ from .identities import (
     IdentityOperationUnknown,
     IdentityRefused,
     IdentityWithdrawn,
+    LaunchPreview,
     SourceEvidence,
     UpdateAgent,
     _operation_ref,
@@ -240,6 +242,8 @@ from .types import (
     MobpackValidationResult,
     MobStructuralEvent,
     ModelsCatalogResult,
+    PendingMemoryPromotion,
+    PendingMemoryPromotionsResult,
     ReconcileEdgesReport,
     ReconcileResult,
     RediscoverReport,
@@ -704,6 +708,10 @@ def _rpc_error_from_payload(
         method=method,
         data=data,
     )
+    # A field or a rule this SDK does not list stays the plain error.
+    field_invalid = DecisionFieldInvalidError.from_rpc_error(base)
+    if field_invalid is not None:
+        return field_invalid
     if code == MOB_EVENTS_STALE_CURSOR_CODE:
         return MobEventsStaleError.from_rpc_error(base)
     return base
@@ -1459,6 +1467,32 @@ class IdentitiesHandle:
         params = _tools_read_params(name, profile)
         return AgentToolsPage.from_dict(
             await self._runtime._rpc("meta/identity/tools", params)
+        )
+
+    async def launch_preview(self) -> LaunchPreview:
+        """What the next start of the mob would do with each of its agents,
+        read without starting anything
+        (:class:`~meerkat_meta.identities.LaunchPreview`).
+
+        The preview promises nothing about a later start, which decides
+        again on the state it finds. It previews the roster this launch was
+        given (the call takes no roster) over the mob as it is stored, and
+        names the agents that roster lists only: a stored agent the roster
+        no longer lists is not in it. For each agent it says whether the
+        start would ``create`` it, ``keep`` it or ``change_role``, or that
+        the start would refuse it or cannot tell yet, with the reason; and
+        whether its session looks ``resumable``, ``fresh``, ``unrestorable``
+        or ``unknown_until_launch``, with the reason.
+
+        A mob that is stopped is previewed as after its resume and stays
+        stopped. A candidate launch
+        (``mob_composition.authority = "candidate"``) answers it too, which
+        is how a host reads what an authoritative launch of the same roster
+        would do before it starts one. It wakes no agent, builds nothing and
+        writes nothing.
+        """
+        return LaunchPreview.from_dict(
+            await self._runtime._rpc("meta/identity/launch_preview", {})
         )
 
 
@@ -4988,6 +5022,30 @@ class MobHandle:
         raw = await self._runtime._rpc("meta/agent_memory/manifest", params)
         return list(AgentMemoryManifestResult.from_dict(raw).records)
 
+    async def pending_agent_memory_promotions(
+        self,
+        *,
+        realm: str | None = None,
+    ) -> list[PendingMemoryPromotion]:
+        """List the promotions into shared memory that wait on a gate.
+
+        A steward dream that judges a note fit for a mob's shared memory
+        raises a gate; the promotion is committed only when the gate is
+        approved (:meth:`gating_decide`, as the approver the gate names
+        where it names one). Each entry carries the gate's id, the approver
+        it names and its deadline, the steward's rationale and the source
+        whole, oldest first. A timeout approves nothing.
+
+        The sources and rationales are content agents wrote, possibly from
+        sessions that read untrusted material: show them as data, and do
+        not paste them into an agent's ordinary input.
+        """
+        params: dict[str, Any] = {}
+        if realm is not None:
+            params["realm"] = realm
+        raw = await self._runtime._rpc("meta/agent_memory/pending_promotions", params)
+        return list(PendingMemoryPromotionsResult.from_dict(raw).promotions)
+
     async def call_tool(
         self, module_id: str, tool: str, arguments: dict[str, Any] | None = None
     ) -> CallToolResult:
@@ -5836,7 +5894,13 @@ class MobHandle:
         approver_id: str,
         **kwargs: Any,
     ) -> GatingDecisionResult:
-        """Approve or reject a pending gating action."""
+        """Approve or reject a pending gating action.
+
+        A request that names an approver takes that approver's decision
+        only. A decision made as another id is refused with an
+        :class:`RpcError` whose ``data`` is ``{"kind": "approver_mismatch"}``:
+        tell the refusal apart by that kind, not by the message.
+        """
         params: dict[str, Any] = {
             "pending_id": pending_id,
             "decision": decision,
@@ -5897,8 +5961,12 @@ class MobHandle:
         holds one entry per answered question, a :class:`GatingQuestionAnswer`
         or its wire form ``{"question_id", "answer"}``; at least one is
         needed, and a question left out reaches the agent as ``unanswered``.
-        The gateway refuses an invalid answer set and a set that is no longer
-        open as invalid params.
+        The gateway refuses a set that is no longer open as invalid params.
+        A request for an open set that is at fault in one field raises
+        :class:`DecisionFieldInvalidError`, which names the field (for one
+        answer, the question it answers) and the rule it breaks: nothing
+        was decided, and the same ``pending_id`` takes the corrected
+        request.
         """
         wire_answers = [
             answer.to_wire() if isinstance(answer, GatingQuestionAnswer) else dict(answer)
@@ -5968,7 +6036,9 @@ class MobHandle:
 
         ``presented_digest`` is the alert's ``subject_digest``. An alert
         takes no other decision: there is no call that rejects one. The
-        gateway refuses an alert that is no longer open as invalid params.
+        gateway refuses an alert that is no longer open as invalid params,
+        and a request for an open alert that is at fault in one field with
+        :class:`DecisionFieldInvalidError`.
         """
         raw = await self._runtime._rpc(
             "meta/gating/decide",

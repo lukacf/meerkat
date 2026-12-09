@@ -5,7 +5,9 @@ import {
   questionSetAnswersOffered,
   questionSetAnswersSendable,
   questionSetEntries,
+  questionSetRefusedAnswer,
   questionSetShownWhole,
+  sameQuestionAnswer,
   utf8ByteLength,
 } from "../../../console-core/src/pending-questions";
 import type {
@@ -161,25 +163,41 @@ const ACTED_FOCUS_MS = 5_000;
 /** One question: its prompt as the group's legend, one native radio per
  * choice (arrow keys and Tab work as in any radio group), the recommended
  * choice marked and never preselected, and, where the agent allowed it, a
- * last choice that reveals a text field. Every word is a React text node. */
-function QuestionGroup({ setId, question, answer, disabled, onChange }: {
+ * last choice that reveals a text field. `refused` is what the gateway said
+ * of this question's answer in the reply it did not take, while the answer
+ * is still the one that was sent: it is shown under the prompt and
+ * describes the group. Every word is a React text node. */
+function QuestionGroup({ setId, question, answer, disabled, refused, onChange }: {
   setId: string;
   question: Question;
   answer: QuestionAnswer | undefined;
   disabled: boolean;
+  refused?: string;
   onChange(answer: QuestionAnswer | undefined): void;
 }) {
   const name = React.useId();
   const counterId = React.useId();
+  const refusedId = React.useId();
   const group = React.useRef<HTMLFieldSetElement>(null);
   const freeText = answer?.kind === "free_text" ? answer.text : null;
   const bytes = freeText === null ? 0 : utf8ByteLength(freeText.trim());
   const tooLong = bytes > FREE_TEXT_MAX_BYTES;
   const counted = bytes >= FREE_TEXT_COUNTER_FROM;
   const more = question.omittedChoices ?? 0;
+  const described = [refused ? refusedId : "", counted ? counterId : ""].filter(Boolean).join(" ");
   return (
-    <fieldset ref={group} className="cc-question" disabled={disabled} data-testid={`question:${setId}:${question.id}`}>
+    <fieldset
+      ref={group}
+      className="cc-question"
+      disabled={disabled}
+      aria-describedby={refused ? refusedId : undefined}
+      data-refused={refused ? "true" : undefined}
+      data-testid={`question:${setId}:${question.id}`}
+    >
       <legend className="cc-question__prompt">{question.prompt}</legend>
+      {refused ? (
+        <p id={refusedId} className="cc-question__refused" data-testid={`question-refused:${setId}:${question.id}`}>{refused}</p>
+      ) : null}
       <div className="cc-question__choices">
         {question.choices.map((choice) => (
           <label key={choice.id} className="cc-question__choice">
@@ -219,8 +237,8 @@ function QuestionGroup({ setId, question, answer, disabled, onChange }: {
             value={freeText}
             disabled={disabled}
             aria-label={`Your answer to: ${question.prompt}`}
-            aria-describedby={counted ? counterId : undefined}
-            aria-invalid={tooLong || undefined}
+            aria-describedby={described || undefined}
+            aria-invalid={tooLong || Boolean(refused) || undefined}
             onChange={(event) => onChange({ kind: "free_text", text: event.target.value })}
           />
           {counted ? (
@@ -276,6 +294,12 @@ function AnswerSummary({ set, answers, testId }: { set: QuestionSet; answers: Qu
       })}
     </dl>
   );
+}
+
+/** The answer a table of answers has for the question itself, never one it
+ * inherits: a snapshot a host built may be a plain object. */
+function ownAnswer(answers: QuestionSetAnswers, questionId: string): QuestionAnswer | undefined {
+  return Object.prototype.hasOwnProperty.call(answers, questionId) ? answers[questionId] : undefined;
 }
 
 /** The set's deadline, which is the gateway's. Before it on this clock, a
@@ -334,6 +358,12 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
   // or a choice the draft still holds.
   const answers = questionSetAnswersOffered(set, draft);
   const sendable = editable && questionSetAnswersSendable(set, answers);
+  // The question whose answer the gateway named in the reply it refused,
+  // marked while this card's answer to it is still the one that was sent:
+  // a person who changes the answer has corrected it, and the mark goes.
+  const named = state === "refused" ? questionSetRefusedAnswer(set, refusal) : null;
+  const marked = named && decision?.answers
+    && sameQuestionAnswer(ownAnswer(answers, named.questionId), ownAnswer(decision.answers, named.questionId)) ? named : null;
   const title = set.title || `Questions from ${agentName}`;
   const waiting = open && set.createdAtMs !== undefined ? formatDuration(Math.max(0, now - set.createdAtMs)) : "";
   const openChat = navigation?.openAgent && agentOpenable(identity, directory) ? () => navigation.openAgent?.(identity, "chat") : null;
@@ -355,6 +385,20 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
   // left. (The
   // cleanup of a layout effect runs before the card's nodes are removed.)
   const cardRef = React.useRef<HTMLElement | null>(null);
+  // When the gateway refuses the reply this card sent and names one
+  // question's answer, the focus goes to that answer: the written reply,
+  // or the choice that was picked. Only on the card the reply was sent
+  // from, and once.
+  const sentHere = React.useRef(false);
+  const markedQuestion = marked?.questionId;
+  React.useEffect(() => {
+    if (state === "submitting") return;
+    const sent = sentHere.current;
+    sentHere.current = false;
+    if (state !== "refused" || !sent || markedQuestion === undefined) return;
+    const group = cardRef.current?.querySelector<HTMLElement>("[data-refused='true']");
+    (group?.querySelector<HTMLElement>("textarea") ?? group?.querySelector<HTMLElement>("input:checked") ?? group?.querySelector<HTMLElement>("input"))?.focus();
+  }, [state, markedQuestion]);
   const leave = React.useRef({ slot, onLeaveFocused });
   leave.current = { slot, onLeaveFocused };
   React.useLayoutEffect(() => () => {
@@ -421,6 +465,7 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
               question={question}
               answer={answers[question.id]}
               disabled={!editable}
+              refused={marked?.questionId === question.id ? marked.words : undefined}
               onChange={(answer) => change(question.id, answer)}
             />
           ))}
@@ -434,7 +479,7 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
               variant="primary"
               disabled={!sendable}
               data-testid={`question-set-send:${set.pendingId}`}
-              onClick={() => { actedAtMs.current = Date.now(); void onAnswer(set.pendingId, answers); }}
+              onClick={() => { actedAtMs.current = Date.now(); sentHere.current = true; void onAnswer(set.pendingId, answers); }}
             >
               Send answers
             </Button>

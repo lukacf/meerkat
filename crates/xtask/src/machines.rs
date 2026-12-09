@@ -43,6 +43,8 @@ mod image_admission;
 mod image_terminal;
 mod live_context_deferral;
 mod live_token;
+#[cfg(test)]
+mod mob_generation_recovery;
 mod mob_member_removal;
 mod mob_placed_completion_custody;
 mod mob_placed_kickoff_custody;
@@ -1426,6 +1428,8 @@ fn run_workgraph_claim_witness(
 
 // These named successor requirements are independent of the static baseline.
 // Every phase is entered through original actions from the original Init.
+// The witness binds no runtime, so the arms that take it to Retired and to
+// Destroyed are the unbound ones.
 fn meerkat_rotation_witness_actions() -> BTreeSet<String> {
     let mut actions = [
         "Initialize",
@@ -1434,7 +1438,7 @@ fn meerkat_rotation_witness_actions() -> BTreeSet<String> {
         "PrepareIdle",
         "RuntimeExecutorExitedFromIdle",
         "RetireRequestedFromIdleUnbound",
-        "Destroy",
+        "DestroyUnbound",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -5788,7 +5792,7 @@ fn check_exclusivity_action_ratchet(
     // Initial measured CI allowance. Lower this after improving coverage.
     // Deep runs use the same ceiling: they must not lose checked pairs.
     let ceiling = match schema.machine.as_str() {
-        "MeerkatMachine" => 21,
+        "MeerkatMachine" => 12,
         "MobMachine" => 7,
         _ => 0,
     };

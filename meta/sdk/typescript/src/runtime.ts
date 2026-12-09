@@ -46,6 +46,7 @@ import {
   parseIdentityOperation,
   parseIdentityOutcome,
   parseIdentityWithdrawn,
+  parseLaunchPreview,
   planParams,
   settlePreparationParams,
   toolsReadParams,
@@ -70,6 +71,7 @@ import {
   type IdentityOperation,
   type IdentityWithdrawn,
   type InstructionOutcome,
+  type LaunchPreview,
   type ListAgentsOptions,
   type OperationRef,
   type UpdateAgent,
@@ -117,6 +119,8 @@ import {
   SystemRowPruneRefusedError,
   TranscriptRevisionConflictError,
   ToolGrantRequestRefusedError,
+  DecisionFieldInvalidError,
+  parseDecisionFieldRefusal,
   RealmMcpOutcomeUnknownError,
   RealmMcpRefusedError,
   RealmMcpUnavailableError,
@@ -248,6 +252,7 @@ import {
   parseAgentMemoryKeepResult,
   parseAgentMemoryUpdateResult,
   parseAgentMemoryManifestResult,
+  parsePendingMemoryPromotionsResult,
   parseMemoryStoreInfo,
   parseMemoryIndexResult,
   parseCallToolResult,
@@ -355,6 +360,7 @@ import {
   type MemoryQueryResult,
   type AgentMemoryRecord,
   type AgentMemoryRecordMeta,
+  type PendingMemoryPromotion,
   type AgentMemoryForgetResult,
   type AgentMemoryPurgeResult,
   type AgentMemoryVerdictsPage,
@@ -1279,6 +1285,29 @@ export class IdentitiesHandle {
     const params = toolsReadParams(options);
     return parseAgentToolsPage(await this.runtime._rpc("meta/identity/tools", params));
   }
+
+  /**
+   * What the next start of the mob would do with each of its agents, read
+   * without starting anything ({@link LaunchPreview}).
+   *
+   * The preview promises nothing about a later start, which decides again
+   * on the state it finds. It previews the roster this launch was given (the
+   * call takes no roster) over the mob as it is stored, and names the agents
+   * that roster lists only: a stored agent the roster no longer lists is not
+   * in it. For each agent it says whether the start would `create` it,
+   * `keep` it or `change_role`, or that the start would refuse it or cannot
+   * tell yet, with the reason; and whether its session looks `resumable`,
+   * `fresh`, `unrestorable` or `unknown_until_launch`, with the reason.
+   *
+   * A mob that is stopped is previewed as after its resume and stays
+   * stopped. A candidate launch (`mob_composition.authority = "candidate"`)
+   * answers it too, which is how a host reads what an authoritative launch
+   * of the same roster would do before it starts one. It wakes no agent,
+   * builds nothing and writes nothing.
+   */
+  async launchPreview(): Promise<LaunchPreview> {
+    return parseLaunchPreview(await this.runtime._rpc("meta/identity/launch_preview", {}));
+  }
 }
 
 /** Safe application-facing durable-job surface. */
@@ -1787,6 +1816,13 @@ function rpcErrorFromPayload(
     (err.data as Record<string, unknown>).kind === TOOL_GRANT_REQUEST_REFUSED_KIND
   ) {
     return new ToolGrantRequestRefusedError(message, rid, method, err.data);
+  }
+  if (code === -32602) {
+    // A field or a rule this SDK does not list stays the plain error below.
+    const refusal = parseDecisionFieldRefusal(err.data);
+    if (refusal !== null) {
+      return new DecisionFieldInvalidError(message, refusal, rid, method, err.data);
+    }
   }
   if (code === WORKGRAPH_UNAVAILABLE_CODE) {
     return new WorkGraphUnavailableError(message, rid, method, err.data);
@@ -5730,6 +5766,30 @@ export class MobHandle {
     return [...result.records];
   }
 
+  /**
+   * List the promotions into shared memory that wait on a gate. A steward
+   * dream that judges a note fit for a mob's shared memory raises a gate;
+   * the promotion is committed only when the gate is approved
+   * (`gatingDecide`, as the approver the gate names where it names one).
+   * Each entry carries the gate's id, the approver it names and its
+   * deadline, the steward's rationale and the source whole, oldest first.
+   * A timeout approves nothing.
+   *
+   * The sources and rationales are content agents wrote, possibly from
+   * sessions that read untrusted material: show them as data, and do not
+   * paste them into an agent's ordinary input.
+   */
+  async pendingAgentMemoryPromotions(
+    options: { realm?: string } = {},
+  ): Promise<PendingMemoryPromotion[]> {
+    const params: Record<string, unknown> = {};
+    if (options.realm !== undefined) params.realm = options.realm;
+    const result = parsePendingMemoryPromotionsResult(
+      await this._runtime._rpc("meta/agent_memory/pending_promotions", params),
+    );
+    return [...result.promotions];
+  }
+
   // -- Tools --------------------------------------------------------------
 
   async callTool(
@@ -5779,6 +5839,13 @@ export class MobHandle {
     return (entries as unknown[]).map(parseGatingPendingEntry);
   }
 
+  /**
+   * Approve, reject or escalate a pending gating action. A request that
+   * names an approver takes that approver's decision only: a decision made
+   * as another id is refused with an `RpcError` whose `data` is
+   * `{ kind: "approver_mismatch" }`. Tell the refusal apart by that kind,
+   * not by the message.
+   */
   async gatingDecide(
     pendingId: string,
     decision: string,
@@ -5849,8 +5916,12 @@ export class MobHandle {
    * asking agent then receives the typed answers. `presentedDigest` is the
    * set's `subjectDigest`. `answers` holds one entry per answered question;
    * at least one is needed, and a question left out reaches the agent as
-   * `unanswered`. The gateway refuses an invalid answer set and a set that
-   * is no longer open as invalid params.
+   * `unanswered`. The gateway refuses a set that is no longer open as
+   * invalid params. A request for an open set that is at fault in one field
+   * rejects with {@link DecisionFieldInvalidError}, which names the field
+   * (for one answer, the question it answers) and the rule it breaks:
+   * nothing was decided, and the same `pendingId` takes the corrected
+   * request.
    */
   async gatingAnswer(
     pendingId: string,
@@ -5915,7 +5986,8 @@ export class MobHandle {
    * alert was acknowledged and when, never by whom. `presentedDigest` is the
    * alert's `subjectDigest`. An alert takes no other decision: there is no
    * call that rejects one. The gateway refuses an alert that is no longer
-   * open as invalid params.
+   * open as invalid params, and a request for an open alert that is at
+   * fault in one field with {@link DecisionFieldInvalidError}.
    */
   async gatingAcknowledge(
     pendingId: string,

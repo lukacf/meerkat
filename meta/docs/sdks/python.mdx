@@ -602,6 +602,17 @@ state = await identities.operation(request_id="adopt-scout-1")
 | `directory(*, query=None, after=None)` | | `AgentDirectoryPage` |
 | `plan(change, request)` | `change` and a `CreateAgents`, `UpdateAgent` or `AgentRef` | `IdentityChangePlan` |
 | `tools(name=None, *, profile=None)` | the agent, a profile alone, or both | `AgentToolsPage`: the tool families (`AgentToolUnit`), each with its tools (`AgentToolEntry`). A read: the SDK sends no choice of tools |
+| `launch_preview()` | | `LaunchPreview`: what the next start of the mob would do with each agent the launch's roster lists (`LaunchPreviewAgent`: `name`, `change`, `role`, `session`), and `revision`. A read that starts nothing; it promises nothing about a later start |
+
+`launch_preview` previews the roster this launch was given over the mob as it
+is stored, so it takes no roster. Each agent's `change.kind` is `create`,
+`keep`, `change_role`, `refused` or `unknown`, and its `session.state` is
+`resumable`, `fresh`, `unrestorable` or `unknown_until_launch`; each comes
+with a `reason` from a closed vocabulary (`LAUNCH_CHANGE_REASONS`,
+`LAUNCH_SESSION_REASONS`) and a `detail` sentence. A candidate launch
+(`mob_composition`) answers it over a stopped mob, which stays stopped: that
+is how a host reads what an authoritative start of the same roster would do.
+See [`meta/identity/launch_preview`](/api/rpc#meta%2Fidentity%2Flaunch_preview).
 
 An `archive` or a `remove` of an agent that still owns mobs it created is
 refused `owns_mobs` (a mob a member release recorded as kept does not
@@ -1525,7 +1536,7 @@ rt = await (
 | `.on_error(callback)` | Error hook. Receives every runtime `ErrorEvent` (`category`, `message`, `context`) the gateway forwards as the `meta/on_error` notification; sync or async, fire-and-forget. Without a callback the events reach only the gateway's normal log sink: ERROR for failures, INFO for `actor_loop_recovered` and `mob_announcement_escalation_resolved`, subject to configured tracing filters and stderr handling (see [Error hook and logging](/guides/unified-runtime#error-hook-and-logging)). `ErrorEvent.is_resolution` is true for those two, a failure ending rather than starting |
 | `.identity_bootstrap_mode(mode)` | The roster pass's mode: every mode seats each roster identity without materializing it, and `lazy_with_background_warm` also materializes them in a bounded background task; requires `.roster(...)` |
 | `.member_restore(restore)` | How the mob materializes its seated members at start: `"on_demand"` (default; only the members that must be live, such as those that hold work: the full set is under `member_restore` in [Configuration](/reference/configuration#sdk-and-gateway-runtime-options)), `"on_demand_verified"` (plus a read-only check of the others before ready) or `"eager"` (all); sent as `runtime_options.member_restore` |
-| `.max_sessions(n)` | The gateway's session limit, sent as `runtime_options.max_sessions`: a positive integer, 16 by default when unset. Zero, a negative number, a `bool` or a non-integer raises `ValueError`. Keep it at or above the number of agent sessions (members, helpers and scheduled runs included) that can be awake on the host at once; see `max_sessions` in [Configuration](/reference/configuration#sdk-and-gateway-runtime-options). New in 0.9.16. TypeScript twin `maxSessions(n)` |
+| `.max_sessions(n)` | The gateway's session limit, sent as `runtime_options.max_sessions`: a positive integer, 16 by default when unset. Zero, a negative number, a `bool` or a non-integer raises `ValueError`. Set it well above the number of agent sessions (members, helpers and scheduled runs included) that can be in a turn, or built and waiting for their first turn, at one moment: past it a member's first wake leaves the member broken, and a live member's turn is dropped; see [Session limit](/reference/configuration#session-limit). New in 0.9.16. TypeScript twin `maxSessions(n)` |
 | `.role_migrations(declarations)` | Authorize durable member role migrations for THIS boot. Takes an iterable of `RoleMigrationDeclaration` dataclasses or equivalent `identity` / `from_role` dicts, validating either form; a conflicting pair for one identity raises `ValueError`, an identical repeat is accepted, and leaving the setter unused emits no `role_migrations` init-params key at all |
 | `.session_service(builder)` | Session agent builder |
 | `.gating(path)` | Gating config path (`config/gating.toml` is discovered when present). An empty path raises `ValueError`: it no longer switches gating off. To keep gating off, do not call it and keep nothing at `config/gating.toml` under the working directory |
@@ -1622,6 +1633,15 @@ serializes them to the gateway wire contract. Automatic injection defaults to a
 write limit is `.agent_memory(steward={"enabled": True, "write_scopes": "identity"})`
 (`"all"`, `"identity"` or `"own_identity"`); see
 [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes).
+On main after 0.9.21, a deployment's guidance to a memory stage is
+`.agent_memory(distiller={"enabled": True, "guidance": "..."})`, and the same
+key in `steward`; see
+[Deployment guidance for the distiller and the steward](/concepts/memory#deployment-guidance-for-the-distiller-and-the-steward).
+On main after 0.9.21, who decides the steward's promotion gates and how long
+one stays open is
+`.agent_memory(steward={"promotion_gate": {"requested_approver": "archivist", "approval_timeout_ms": 1_800_000}})`;
+`handle.pending_agent_memory_promotions()` lists the promotions that wait with
+their sources. See [Promotion gates](/concepts/memory#promotion-gates).
 
 `recall_agent_memory` selects records and does not list them (see
 [Reading agent memory](/concepts/memory#reading-agent-memory)). To see
@@ -1997,18 +2017,37 @@ from a hang.
 
 ## Session agent builder and per-profile tools
 
-`build_agent` runs once per member build on the worker plane (fresh spawn or
-resume). The gateway pre-fills `SessionBuildOptions` before it calls you:
+`build_agent` runs once per member build (fresh spawn or resume). Once a
+session agent builder is registered the gateway asks it for every member it
+builds, an identity member included. It is asked when the member is built:
+under the default `member_restore` that is the member's first delivery after
+a start for every member that need not be live at the start, and such a
+member reads `active` before its builder has been asked (see `member_restore`
+in [Configuration](/reference/configuration#sdk-and-gateway-runtime-options)).
+The gateway pre-fills `SessionBuildOptions` before it calls you:
 
 | Field | Pre-filled with |
 |-------|-----------------|
 | `profile_name` | The spawn's role, taken from the member's `profile_name` (else `role`) label that meerkat stamps from the mob-member binding |
 | `labels` | The member's peer labels merged with the request labels |
 | `app_context` | The host context attached to the spawn, if any |
-| `session_id` | The spawn's `session_id` label when it carries one, else the resumed session's id |
+| `session_id` | The spawn's `session_id` label when it carries one, else the id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it |
 | `resume_session_id` | The resumed session's id on a resume; `None` on a mint |
 | `fork_source` | On a fork child's builds (meerkat 0.8.45+), a `ForkBuildSource`: the source member (`source_member.mob_id`, `.role`, and `.member`, Meta's encoded roster id) and the source session it was forked from (`source_session_id`); `None` otherwise |
 | `fork_source_identity` | On a fork child's builds, the source's durable identity (for example `domain:calendar`), the key to resolve the source's grants by; `None` otherwise |
+
+To tell a resume from a new session, read `resume_session_id`: it is set on a
+resume only. A spawn that assigned its session's id beforehand is still a
+mint: `resume_session_id` is `None`, and the id arrives as `session_id`. The
+gateway also reads `resume_session_id` from what you return. On a mint, a
+value seats the build on that stored session, and the build is refused when
+the launch holds no session with that id (a launch without persistent state
+holds only the sessions of its own run). On a resume the build is refused
+when you return another id, and clearing the field changes nothing: the
+build stays on the session it was given. Leave it as it arrived unless the
+build is to resume a session. A builder can leave `additional_instructions`
+empty when `resume_session_id` is set: a resumed build ignores them, and the
+gateway logs a warning each time they are returned.
 
 meerkat sets the fork lineage on the build that seats a durable fork
 (`fork_off` children, `fork_member` children, local council participants) and
@@ -2785,6 +2824,7 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 | `purge_agent_memory(scope_kind, memory_id, scope_key=...)` | `AgentMemoryPurgeResult` | Blank the content of a retired record and of the earlier versions it replaced (`"identity"`, `"mob"` or `"realm"`) |
 | `list_agent_memory_verdicts(identity, *, cursor, limit, realm)` | `AgentMemoryVerdictsPage` | On main after 0.9.21. One page of the identity's records under an open usage-audit verdict, each whole with its usage figures and its open verdicts; pass `next_cursor` back as `cursor` to read on (see [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts)) |
 | `keep_agent_memory(identity, record_id, *, reason, resolver, realm)` | `AgentMemoryKeepResult` | On main after 0.9.21. Answer that a record is kept, with a reason: settles its open verdicts, recorded as the application's or, with `resolver="member"`, as the identity's. A keep recorded as the identity's is not applied while what that identity writes is held for review: `kept` is `False`, nothing is settled and `not_applied` (`AgentMemoryKeepNotApplied`: `kind`, `reason`) says why. `kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either |
+| `pending_agent_memory_promotions(*, realm)` | `list[PendingMemoryPromotion]` | On main after 0.9.21. List the promotions into shared memory that wait on a gate, each with the gate (`requested_approver`, `deadline_at_ms`), the steward's rationale and the source whole. The texts are untrusted content: show them as data (see [Promotion gates](/concepts/memory#promotion-gates)) |
 | `memory_stores()` | `list[MemoryStoreInfo]` | List available memory stores |
 | `memory_index(...)` | `MemoryIndexResult` | Index an operational memory assertion |
 
@@ -2792,7 +2832,10 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 `decided_at_ms`, `reason`, and `next_pending_id`. Older responses that omit these
 fields leave them as `None`; an absent or unrecognized outcome must not be treated
 as permission. Escalation returns `pending_approval` with a successor
-`next_pending_id`. The SDK makes no automatic follow-up request.
+`next_pending_id`. The SDK makes no automatic follow-up request. A decision
+made as another approver than the one the request names raises `RpcError` with
+`data == {"kind": "approver_mismatch"}`: tell it apart by that kind, not by
+the message.
 `gating_decide()` reads the result of a gated action. From 0.9.15
 `meta/gating/decide` answers a question set's `pending_id` with another
 result, which carries `kind: "question_set"` and no `action_id`: decide a
@@ -2821,7 +2864,8 @@ for alert in await handle.gating_alerts():
 kind and outcome. The agent that raised the alert is told that it was
 acknowledged and when; the `approver_id` the host names stays in the
 decision's evidence and is not told to the agent. A refused acknowledgement
-raises `RpcError` (`-32602`); see
+raises `RpcError` (`-32602`), and `DecisionFieldInvalidError` where the
+request for an open alert is at fault in one field; see
 [Acknowledging an alert](/api/rpc#acknowledging-an-alert).
 
 From 0.9.15. `gating_questions()` lists the open [question sets](/concepts/gating#question-sets)
@@ -2853,13 +2897,52 @@ for question_set in await handle.gating_questions():
 (`ValueError` otherwise, before anything is sent); a question left out reaches
 the agent as `unanswered`, and free text is allowed only where the question
 sets `allow_free_text`. `gating_dismiss()` returns the same
-`GatingQuestionSetResult` with `outcome` `dismissed`. The gateway refuses an
-invalid answer set as invalid params (`-32602`). A set that itself refuses
+`GatingQuestionSetResult` with `outcome` `dismissed`. A set that itself refuses
 the decide (it is no longer open, or `presented_digest` is not its digest) is
 refused `-32602` with the typed refusal in the error's data:
 `data.kind = "decision_refused"` and `data.decision_refusal.kind` (`not_open`,
 `subject_changed`, `expired` or `not_eligible`); see
 [Answering a question set](/api/rpc#answering-a-question-set).
+
+A request for an open set that is at fault in one field raises
+`DecisionFieldInvalidError` (an `RpcError`, `-32602`). Nothing was decided or
+recorded, the set is as it was held, and the same `pending_id` takes the
+corrected request, so a host corrects the one answer and sends again:
+
+```python
+from meerkat_meta import DecisionFieldInvalidError, GatingQuestionAnswer
+
+answers = [
+    GatingQuestionAnswer.choice("region", "mars"),
+    GatingQuestionAnswer.free_text("start", "After the 16:00 freeze"),
+]
+try:
+    await handle.gating_answer(
+        pending_id, approver_id="operator", presented_digest=digest, answers=answers
+    )
+except DecisionFieldInvalidError as refused:
+    # refused.field == "answer", refused.question_id == "region",
+    # refused.reason == "unknown_choice": ask the person again for that one
+    # question, keep the other answers, and answer the same request.
+    ...
+```
+
+`field` is the name of the field at fault, one of `DECISION_FIELD_NAMES`
+(`decision`, `presented_digest`, `answers`, `answer`, `approver_id`,
+`reason`); for `answer`, one entry of `answers`, `question_id` is the question
+it answers, and it is `None` for every other field. `reason` is the rule the
+field breaks, one of `DECISION_FIELD_REASONS` (`required`, `malformed`,
+`not_accepted`, `no_answers`, `unknown_question`, `repeated_question`,
+`unanswered_given`, `unknown_choice`, `free_text_not_allowed`,
+`empty_free_text`, `free_text_too_long`). Both are closed vocabularies, and
+the error is raised only for a field and a rule of them: an answer that names
+a field or a rule this SDK does not list, as a later gateway may, raises a
+plain `RpcError` with the same code and sentence and the gateway's `data`
+kept. `gating_dismiss()` and `gating_acknowledge()` raise the same error for
+their fields. A set or an alert that is no longer open, and a decide a
+candidate launch refuses, name no field and raise as before. A gateway that
+does not name fields yet raises a plain `RpcError` with the same code and
+sentence. See [Correcting a field](/api/rpc#correcting-a-field).
 
 Approval records a decision and does not execute the action. These methods expose
 [Meta gating](/concepts/gating); native retained-action consent and model-review

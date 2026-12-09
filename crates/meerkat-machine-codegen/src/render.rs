@@ -1141,6 +1141,10 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "ResolveLiveContextAppendAmbiguousRevokedIdle",
     "ResolveLiveContextAppendAmbiguousRevokedAttached",
     "ResolveLiveContextAppendAmbiguousRevokedRunning",
+    // The destroy of a registration that holds no whole runtime binding: a
+    // new arm of the published Destroy input, after every variant listed
+    // above.
+    "DestroyUnbound",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

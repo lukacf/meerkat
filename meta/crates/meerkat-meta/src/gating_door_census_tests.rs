@@ -20,6 +20,7 @@ const READERS: &[&str] = &[
     "gating_audit_entries",
     "gating_audit_after",
     "gating_state_snapshot",
+    "gating_request_standing",
     "decide_gating_action_attested",
     "subscribe_gating_changes",
     "open_question_sets",
@@ -108,13 +109,23 @@ const DOORS: &[Door] = &[
         reads: &[("held_question_set", 1), ("open_question_sets", 1)],
         decided_by: DecidedBy::TheHost,
     },
+    // The gateway's start reads how the owner stands on the gates its
+    // steward's promotions wait on, and settles the promotions whose gate
+    // ended unheard (a candidate launch counts them and settles none):
+    // nothing of a gate leaves it.
+    Door {
+        file: "rpc_gateway.rs",
+        reads: &[("gating_request_standing", 1)],
+        decided_by: DecidedBy::NoCaller,
+    },
     Door {
         file: "unified_runtime/module_ops.rs",
         reads: &[
             ("gating_audit_after", 1),
             ("gating_audit_entries", 1),
+            ("gating_request_standing", 1),
             ("gating_state_snapshot", 2),
-            ("list_gating_pending", 1),
+            ("list_gating_pending", 2),
             ("question_set_askers", 1),
             ("subscribe_gating_changes", 1),
         ],

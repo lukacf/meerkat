@@ -41,6 +41,7 @@ pub const IDENTITY_RUNTIME_METHODS: &[&str] = &[
     "meta/delete_identity",
     "meta/reconcile_identity",
     "meta/identity/warm",
+    "meta/identity/launch_preview",
     "meta/status_identity_bootstrap",
     "meta/wait_identity_bootstrap",
     "meta/set_instruction",

@@ -968,9 +968,12 @@ To tell a resume from a new session, read `resumeSessionId`: it is set on a
 resume only. A spawn that assigned its session's id beforehand is still a
 mint: `resumeSessionId` is `null`, and the id arrives as `sessionId`. The
 gateway also reads `resumeSessionId` from what you return. On a mint, a value
-seats the build on that stored session (persistent state only); on a resume
-it must stay the id you were given, or the build is refused. Leave it as it
-arrived unless the build is to resume a session.
+seats the build on that stored session (persistent state only). On a resume
+the build is refused when you return another id, and clearing the field
+changes nothing: the build stays on the session it was given. Leave it as it
+arrived unless the build is to resume a session. A builder can leave
+`additionalInstructions` empty when `resumeSessionId` is set: a resumed build
+ignores them, and the gateway logs a warning each time they are returned.
 
 ## Durable detached tools
 

@@ -154,7 +154,7 @@ async fn rebind_then_resume(case: GenerationRecoveryCase) {
             .append(meerkat_mob::event::NewMobEvent::for_test(
                 mob_id.clone(),
                 meerkat_mob::event::MobEventKind::RemoteHostBindStarted {
-                    operation_id: "interrupted-generation-two-bind".into(),
+                    operation_id: uuid::Uuid::new_v4().to_string(),
                     request,
                 },
             ))

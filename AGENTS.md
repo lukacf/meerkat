@@ -149,9 +149,11 @@ with no build step. It is where an operation is actually run from.
   make it. Whether a process may have run is known from process custody
   records, which Core keeps on Linux and macOS on a host whose agent factory
   has a runtime root (the CLI, the RPC, REST and MCP servers, and Meerkat
-  Meta's HTTP and stdio gateways); a host without them makes an interrupted
-  foreground shell command again. A deploy suspends a running turn and
-  continues it.
+  Meta's HTTP and stdio gateways); a host without them (Windows, a Rust
+  embedding that sets no runtime root, of which Meerkat Meta's library
+  runtime is one, and a stdio gateway launched without a state directory)
+  makes an interrupted foreground shell command again. A deploy suspends a
+  running turn and continues it.
   `docs/guides/durable-runs.mdx`
 - **Standing members and teams.** An `AgentIdentity` survives restarts,
   redeploys and moves between hosts. Teams have role profiles, a wiring graph,

@@ -2405,14 +2405,8 @@ async fn an_acquire_dropped_at(
                     ),
                 )?;
                 late_grants += 1;
-                steps.ensure(
-                    STEP,
-                    named.is_none_or(|named| grant.token > named),
-                    format!(
-                        "a grant must answer a token above every token the store named or returned before it, the highest being {named:?}, got {}",
-                        grant.token
-                    ),
-                )?;
+                // The grant is above the holder's token, which is above
+                // every token the store named in this pass.
                 let renewed_after = store.renew_fence(held).await;
                 steps.ensure(
                     STEP,

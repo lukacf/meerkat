@@ -1751,6 +1751,28 @@ async fn assert_a_start_restores_its_born_member_before_its_unborn_seat(
         matches!(answered, Ok(Ok(_))),
         "{label}: the started mob answers its status: {answered:?}"
     );
+    // That pass settles a member Live once its readiness succeeded. A member
+    // whose bounded readiness step outlasted its bound, on a slow host, is
+    // Dormant after it and is woken again by the mob's own retry. So the row
+    // waits, bounded, until the published state holds both members Live with
+    // no wake attempt open, and reads each phase after that: a member that
+    // stays Waking fails its line below once the bound has passed.
+    let members = [
+        crate::machines::mob_machine::AgentIdentity::from_domain(&seat),
+        crate::machines::mob_machine::AgentIdentity::from_domain(&born),
+    ];
+    let mut published = resumed.machine_state_watch_rx.clone();
+    let _ = tokio::time::timeout(
+        STEP,
+        published.wait_for(|state| {
+            members.iter().all(|member| {
+                state.member_materialization.get(member)
+                    == Some(&crate::machines::mob_machine::MemberMaterializationPhase::Live)
+                    && !state.member_wake_attempts.contains_key(member)
+            })
+        }),
+    )
+    .await;
     let position = |event: RestorePassEvent| {
         events
             .iter()

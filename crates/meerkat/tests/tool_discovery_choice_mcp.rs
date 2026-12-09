@@ -16,6 +16,10 @@
 //!   the notices a member without the choice is given;
 //! - a pinned name: that tool is in every request while the server's other
 //!   tools wait behind the catalog.
+//!
+//! A tool the choice keeps inline is called with no load before it. A
+//! session that loaded a tool, or that ran under mode `inline`, and is then
+//! built again under another choice is offered its tools by the new choice.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -571,4 +575,284 @@ async fn pins_that_leave_one_small_tool_of_an_mcp_server_send_that_tool_too() {
         );
     }
     assert_eq!(announced(&agent), Vec::<String>::new());
+}
+
+/// The text and the error flag of the result the scripted call `id` was
+/// given.
+fn outcome_of(agent: &DynAgent, id: &str) -> (String, bool) {
+    agent
+        .session()
+        .messages()
+        .iter()
+        .find_map(|message| match message {
+            Message::ToolResults { results, .. } => {
+                results.iter().find(|result| result.tool_use_id == id)
+            }
+            _ => None,
+        })
+        .map(|result| (result.text_content(), result.is_error))
+        .expect("a tool result for the scripted call")
+}
+
+/// A tool the choice keeps inline is called with no load before it, and its
+/// server answers the call: a pinned tool, and a tool under mode `inline`.
+#[tokio::test]
+async fn a_tool_the_choice_keeps_inline_is_called_without_a_load() {
+    for (label, discovery, tool) in [
+        ("a pinned tool", choice(None, &[LOOKUP]), LOOKUP),
+        (
+            "a tool under mode inline",
+            choice(Some(ToolDiscoveryMode::Inline), &[]),
+            REFUND,
+        ),
+    ] {
+        let client = ScriptedModel::new(vec![vec![("call-1", tool, json!({}))]]);
+        let mut agent = agent_with(client.clone(), discovery, desk_server(None), true).await;
+        turn(&mut agent).await;
+        let (answer, is_error) = outcome_of(&agent, "call-1");
+        assert!(
+            !is_error && answer.contains("ok"),
+            "{label}: the call of {tool} is answered by its server, not refused: {answer}"
+        );
+    }
+}
+
+/// A build of the real factory over `server` on `runtime`, which owns the
+/// session, with `store` as its session store. With `wait_for_mcp` the
+/// build ends once the server has connected.
+#[allow(clippy::too_many_arguments)]
+async fn owned_build(
+    runtime: &Arc<meerkat_runtime::MeerkatMachine>,
+    store: &Arc<meerkat_store::MemoryStore>,
+    session: meerkat_core::Session,
+    intent: meerkat_core::SessionBuildIntent,
+    client: Arc<ScriptedModel>,
+    discovery: ToolDiscovery,
+    server: meerkat_core::McpServerConfig,
+    wait_for_mcp: bool,
+) -> DynAgent {
+    let bindings = runtime
+        .prepare_bindings(session.id().clone())
+        .await
+        .expect("session runtime bindings");
+    let mut build = AgentBuildConfig::new("claude-sonnet-4-5");
+    build.llm_client_override = Some(client);
+    build.wait_for_mcp = wait_for_mcp;
+    build.mcp_servers = vec![server];
+    build.tool_discovery = discovery;
+    build.resume_session = Some(session);
+    build.resume_session_intent = intent;
+    build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(bindings);
+    let factory = AgentFactory::minimal()
+        .session_store(store.clone())
+        .with_mcp_stdio_launch_profile(McpStdioLaunchProfile::trusted_host());
+    tokio::time::timeout(
+        Duration::from_mins(1),
+        factory.build_agent(build, &Config::default()),
+    )
+    .await
+    .expect("the build ends")
+    .expect("the build succeeds")
+}
+
+/// The session of a first build under `first`, in which the model plays
+/// `script` over two turns, and the store it was built on. The agent is
+/// dropped: a later build of the session is another process's.
+async fn session_after(
+    first: ToolDiscovery,
+    script: Vec<Vec<Call>>,
+) -> (
+    Arc<meerkat_store::MemoryStore>,
+    meerkat_core::Session,
+    Vec<Vec<String>>,
+) {
+    let store = Arc::new(meerkat_store::MemoryStore::new());
+    let runtime = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
+    let client = ScriptedModel::new(script);
+    let mut agent = owned_build(
+        &runtime,
+        &store,
+        meerkat_core::Session::new(),
+        meerkat_core::SessionBuildIntent::Mint,
+        client.clone(),
+        first,
+        desk_server(None),
+        true,
+    )
+    .await;
+    runtime_owned_turn(&mut agent).await;
+    runtime_owned_turn(&mut agent).await;
+    let session = agent.session().clone();
+    (store, session, client.requests())
+}
+
+/// The desk tools and the control tools of the first request of `session`
+/// built again under `second`, on a runtime that does not hold the
+/// session's earlier registration.
+async fn offered_after_a_rebuild(
+    store: &Arc<meerkat_store::MemoryStore>,
+    session: meerkat_core::Session,
+    second: ToolDiscovery,
+) -> (Vec<&'static str>, Vec<&'static str>) {
+    let runtime = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
+    let client = ScriptedModel::new(Vec::new());
+    let mut agent = owned_build(
+        &runtime,
+        store,
+        session,
+        meerkat_core::SessionBuildIntent::Resume,
+        client.clone(),
+        second,
+        desk_server(None),
+        true,
+    )
+    .await;
+    runtime_owned_turn(&mut agent).await;
+    let requests = client.requests();
+    let last = requests.last().expect("a request of the rebuilt session");
+    (sent(last, &DESK), sent(last, &CONTROL))
+}
+
+/// A session that has loaded a tool from the deferred catalog and is then
+/// built again under another choice, on a runtime that does not hold its
+/// earlier registration (a member whose process starts again after its
+/// role's table changed). Every rebuild succeeds, and the session is
+/// offered its tools by the new choice: the loaded tool stays offered, and
+/// what the new choice keeps inline is offered beside it.
+#[tokio::test]
+async fn a_session_that_loaded_a_tool_is_built_again_under_another_choice() {
+    for (label, second, desk, control) in [
+        (
+            "no choice",
+            ToolDiscovery::default(),
+            vec![REFUND],
+            CONTROL.to_vec(),
+        ),
+        (
+            "mode inline",
+            choice(Some(ToolDiscoveryMode::Inline), &[]),
+            DESK.to_vec(),
+            Vec::new(),
+        ),
+        (
+            "a pin of the loaded tool",
+            choice(None, &[REFUND]),
+            vec![REFUND],
+            CONTROL.to_vec(),
+        ),
+        (
+            "a pin of another tool",
+            choice(None, &[LOOKUP]),
+            vec![LOOKUP, REFUND],
+            CONTROL.to_vec(),
+        ),
+        (
+            "a pin of every tool",
+            choice(None, &DESK),
+            DESK.to_vec(),
+            CONTROL.to_vec(),
+        ),
+    ] {
+        let (store, session, requests) = session_after(
+            ToolDiscovery::default(),
+            vec![vec![(
+                "load-1",
+                "tool_catalog_load",
+                json!({ "names": [REFUND] }),
+            )]],
+        )
+        .await;
+        assert_eq!(
+            sent(requests.last().expect("a request"), &DESK),
+            vec![REFUND],
+            "{label}: after its load the session is offered the loaded tool and no other \
+             tool of the server: {requests:?}"
+        );
+        assert_eq!(
+            offered_after_a_rebuild(&store, session, second).await,
+            (desk, control),
+            "{label}: the rebuilt session's desk tools and control tools"
+        );
+    }
+}
+
+/// The other direction: a session that ran under mode `inline`, where it
+/// called a tool with no load, and is then built again without that choice
+/// on a runtime that does not hold its earlier registration. It is offered
+/// its tools by the new choice: under none the server's tools wait behind
+/// the catalog again, and under a pinned name that tool is sent.
+#[tokio::test]
+async fn a_session_that_ran_under_mode_inline_is_built_again_without_it() {
+    for (label, second, desk) in [
+        ("no choice", ToolDiscovery::default(), Vec::new()),
+        ("a pinned name", choice(None, &[LOOKUP]), vec![LOOKUP]),
+    ] {
+        let (store, session, requests) = session_after(
+            choice(Some(ToolDiscoveryMode::Inline), &[]),
+            vec![vec![("call-1", REFUND, json!({}))]],
+        )
+        .await;
+        assert!(
+            requests.iter().all(|request| {
+                sent(request, &DESK) == DESK.to_vec() && sent(request, &CONTROL).is_empty()
+            }),
+            "{label}: under mode inline every request carries the server's tools and no \
+             control tool: {requests:?}"
+        );
+        assert_eq!(
+            offered_after_a_rebuild(&store, session, second).await,
+            (desk, CONTROL.to_vec()),
+            "{label}: the rebuilt session's desk tools and control tools"
+        );
+    }
+}
+
+/// A pinned tool of a server that connects after the build. While the
+/// server connects none of its tools is known: the request carries the
+/// control tools and no tool of the server. Once it has connected, the
+/// pinned tool is sent with every request and the server's other tools wait
+/// behind the catalog.
+#[tokio::test]
+async fn a_pinned_tool_of_a_server_that_connects_after_the_build_is_sent_once_it_has() {
+    let directory = tempfile::tempdir().expect("a directory for the gate");
+    let gate = directory.path().join("pinned.gate");
+    let client = ScriptedModel::new(Vec::new());
+    let (_runtime, mut agent) = runtime_owned_agent_with(
+        client.clone(),
+        choice(None, &[LOOKUP]),
+        desk_server(Some(&gate)),
+    )
+    .await;
+    runtime_owned_turn(&mut agent).await;
+    let first = &client.requests()[0];
+    assert_eq!(
+        (sent(first, &DESK), sent(first, &CONTROL)),
+        (Vec::new(), CONTROL.to_vec()),
+        "the server has not connected: {first:?}"
+    );
+    std::fs::write(&gate, b"open").expect("open the gate");
+    assert!(
+        turns_until(&mut agent, |_| {
+            client
+                .requests()
+                .last()
+                .is_some_and(|request| sent(request, &DESK) == vec![LOOKUP])
+        })
+        .await,
+        "the pinned tool comes to be in a request: {:?}",
+        client.requests().last()
+    );
+    assert!(
+        client.requests().iter().all(|request| {
+            sent(request, &[REFUND, COUNT]).is_empty()
+                && sent(request, &CONTROL) == CONTROL.to_vec()
+        }),
+        "no request carries a tool that waits, and every request carries the control tools: {:?}",
+        client.requests()
+    );
+    assert_eq!(
+        announced(&agent),
+        vec![COUNT.to_string(), REFUND.to_string()],
+        "the server's other tools are announced as waiting"
+    );
 }

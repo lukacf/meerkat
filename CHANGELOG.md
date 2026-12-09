@@ -831,8 +831,9 @@ them.
   it is does not start, and every call that names the mob, a destroy
   included, is answered that refusal. Its host has carried the revoke out
   already. What is left today is to remove that mob's store while no
-  process serves the realm. A bind is not part of this: a bind in a mob
-  that is not running is refused before anything is sent, as before.
+  process serves the realm. A first bind is not part of this: the bind of
+  a host the mob does not hold yet is refused in a mob that is not running
+  before anything is sent, as before.
 
 - `meerkat-mob`, `meerkat-comms`: binding a mob to a member host whose
   address takes no connection no longer stops the mob. When the descriptor

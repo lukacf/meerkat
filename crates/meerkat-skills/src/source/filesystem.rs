@@ -74,40 +74,96 @@ pub struct SharedSkillDocument {
     skills: BTreeSet<SkillName>,
 }
 
+/// The rule that refused a declaration of a shared document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SharedSkillDocumentRefusal {
+    /// The plugin root is not an absolute path.
+    PluginRootNotAbsolute,
+    /// The document path is not a relative path of plain names that ends in
+    /// a Markdown file name.
+    DocumentPath,
+    /// The declaration would give one skill one listed name for two files:
+    /// the document path is already declared for that skill under another
+    /// plugin root.
+    NameForTwoFiles,
+    /// The declaration would give one skill more shared documents than
+    /// [`MAX_SKILL_RESOURCES`].
+    TooManyDocuments,
+}
+
+/// A declaration of a shared document that was refused: the rule that
+/// refused it ([`SharedSkillDocumentError::kind`]) and, as its `Display`,
+/// what was declared and why it is refused.
+///
+/// It converts into [`SkillError::Load`] with the same text, so a caller
+/// that returns [`SkillError`] can use `?` on a declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedSkillDocumentError {
+    kind: SharedSkillDocumentRefusal,
+    message: String,
+}
+
+impl SharedSkillDocumentError {
+    fn new(kind: SharedSkillDocumentRefusal, message: String) -> Self {
+        Self { kind, message }
+    }
+
+    /// The rule that refused the declaration.
+    pub fn kind(&self) -> SharedSkillDocumentRefusal {
+        self.kind
+    }
+}
+
+impl std::fmt::Display for SharedSkillDocumentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SharedSkillDocumentError {}
+
+impl From<SharedSkillDocumentError> for SkillError {
+    fn from(error: SharedSkillDocumentError) -> Self {
+        Self::Load(error.message.into())
+    }
+}
+
 impl SharedSkillDocument {
     /// Declare the document at `document` inside `plugin_root` for `skills`.
     ///
     /// `plugin_root` is an absolute path. `document` is the document's path
     /// relative to it, its parts joined by `/`: every part a plain name (no
     /// empty part, no `.`, no `..`, no backslash), the last one a file name
-    /// that ends in `.md` and does not start with a dot. Anything else
-    /// answers [`SkillError::Load`], so no declared path leaves the root by
-    /// its spelling. Nothing is read here: what the path leads to is judged
-    /// at every listing and every read.
+    /// that ends in `.md` and does not start with a dot. Anything else is
+    /// refused ([`SharedSkillDocumentRefusal::PluginRootNotAbsolute`],
+    /// [`SharedSkillDocumentRefusal::DocumentPath`]), so no declared path
+    /// leaves the root by its spelling. Nothing is read here: what the path
+    /// leads to is judged at every listing and every read.
     pub fn new(
         plugin_root: impl Into<PathBuf>,
         document: &str,
         skills: impl IntoIterator<Item = SkillName>,
-    ) -> Result<Self, SkillError> {
+    ) -> Result<Self, SharedSkillDocumentError> {
         let plugin_root = plugin_root.into();
         if !plugin_root.is_absolute() {
-            return Err(SkillError::Load(
+            return Err(SharedSkillDocumentError::new(
+                SharedSkillDocumentRefusal::DocumentPath,
                 format!(
                     "plugin root '{}' of a shared document is refused: it must be an absolute \
                      path",
                     plugin_root.display()
-                )
-                .into(),
+                ),
             ));
         }
         if !is_document_path(document) {
-            return Err(SkillError::Load(
+            return Err(SharedSkillDocumentError::new(
+                SharedSkillDocumentRefusal::DocumentPath,
                 format!(
                     "shared document path '{document}' is refused: it must be a relative path \
                      whose parts are plain names (no empty part, no '.', no '..', no backslash) \
                      and whose last part ends in '.md' and does not start with a dot"
-                )
-                .into(),
+                ),
             ));
         }
         Ok(Self {
@@ -791,14 +847,15 @@ impl FilesystemSkillSource {
     /// documents, for several plugins, and for one skill more than once. A
     /// declaration of a plugin root and a document that are already declared
     /// adds its skills to those named before. Two kinds of declaration are
-    /// refused, with [`SkillError::Load`]: one that would give a skill one
-    /// listed name for two files (the same document path under another
-    /// plugin root), and one that would give a skill more than
-    /// [`MAX_SKILL_RESOURCES`] shared documents. A plugin root is compared
-    /// as it is written when declarations are put together, so declare a
-    /// plugin root by one spelling: the same directory by another spelling
-    /// is another root here, served to another skill and refused for a
-    /// skill that already has the document's name.
+    /// refused: one that would give a skill one listed name for two files,
+    /// the same document path under another plugin root
+    /// ([`SharedSkillDocumentRefusal::NameForTwoFiles`]), and one that would
+    /// give a skill more than [`MAX_SKILL_RESOURCES`] shared documents
+    /// ([`SharedSkillDocumentRefusal::TooManyDocuments`]). A plugin root is
+    /// compared as it is written when declarations are put together, so
+    /// declare a plugin root by one spelling: the same directory by another
+    /// spelling is another root here, served to another skill and refused
+    /// for a skill that already has the document's name.
     ///
     /// For a skill the declaration names and this source loads, the
     /// resource listing shows the document as `shared/<document>`,
@@ -858,19 +915,19 @@ impl FilesystemSkillSource {
     pub fn declare_shared_document(
         &mut self,
         document: SharedSkillDocument,
-    ) -> Result<(), SkillError> {
+    ) -> Result<(), SharedSkillDocumentError> {
         let SharedSkillDocument {
             plugin_root,
             document,
             skills,
         } = document;
-        let refused = |cause: String| {
-            SkillError::Load(
+        let refused = |kind: SharedSkillDocumentRefusal, cause: String| {
+            SharedSkillDocumentError::new(
+                kind,
                 format!(
                     "shared document '{}' is refused: {cause}",
                     shared_resource_path(&document)
-                )
-                .into(),
+                ),
             )
         };
         // Both refusals are decided before anything of the source changes.
@@ -884,13 +941,16 @@ impl FilesystemSkillSource {
             .filter(|grant| grant.plugin_root != plugin_root)
         {
             if let Some(skill) = grant.skills.intersection(&skills).next() {
-                return Err(refused(format!(
-                    "skill '{}' already reads a document of that name under the plugin root \
-                     '{}', and one name cannot stand for a second file under '{}'",
-                    skill.as_str(),
-                    grant.plugin_root.display(),
-                    plugin_root.display()
-                )));
+                return Err(refused(
+                    SharedSkillDocumentRefusal::DocumentPath,
+                    format!(
+                        "skill '{}' already reads a document of that name under the plugin \
+                         root '{}', and one name cannot stand for a second file under '{}'",
+                        skill.as_str(),
+                        grant.plugin_root.display(),
+                        plugin_root.display()
+                    ),
+                ));
             }
         }
         let same_root = declared
@@ -907,11 +967,14 @@ impl FilesystemSkillSource {
                 .filter(|grant| grant.skills.contains(skill))
                 .count();
             if held >= MAX_SKILL_RESOURCES {
-                return Err(refused(format!(
-                    "skill '{}' already has {MAX_SKILL_RESOURCES} shared documents, the most \
-                     one skill is served",
-                    skill.as_str()
-                )));
+                return Err(refused(
+                    SharedSkillDocumentRefusal::DocumentPath,
+                    format!(
+                        "skill '{}' already has {MAX_SKILL_RESOURCES} shared documents, the \
+                         most one skill is served",
+                        skill.as_str()
+                    ),
+                ));
             }
         }
         let grants = self.shared_documents.entry(document).or_default();
@@ -936,7 +999,7 @@ impl FilesystemSkillSource {
     pub fn with_shared_document(
         mut self,
         document: SharedSkillDocument,
-    ) -> Result<Self, SkillError> {
+    ) -> Result<Self, SharedSkillDocumentError> {
         self.declare_shared_document(document)?;
         Ok(self)
     }

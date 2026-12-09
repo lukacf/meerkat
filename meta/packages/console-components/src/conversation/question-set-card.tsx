@@ -352,8 +352,11 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
   const open = !closed && state !== "answered" && state !== "dismissed";
   // A person changes the draft while the set waits, after an uncertain send,
   // and after a refusal the set outlives (they may correct and send again),
-  // unless the cards are read-only or the set is not shown whole.
-  const editable = open && !readOnly && !partial && (state === "pending" || state === "failed" || state === "refused");
+  // unless the cards are read-only or the set is not shown whole. And only
+  // on a list that was read: nothing is sent on a list that is out of date,
+  // so a card that says "Not confirmed" on such a list (the read after the
+  // lost answer failed too) offers no button that would do nothing.
+  const editable = open && !readOnly && !partial && resourceStatus === "ready" && (state === "pending" || state === "failed" || state === "refused");
   // What the set offers now: a set that changed may have dropped a question
   // or a choice the draft still holds.
   const answers = questionSetAnswersOffered(set, draft);

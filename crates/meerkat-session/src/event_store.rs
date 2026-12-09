@@ -8611,4 +8611,231 @@ mod tests {
         );
         drop(copy);
     }
+
+    /// An object key the JSON layer reads as a value of its own when it is
+    /// the first key of its object.
+    const RESERVED_KEY: &str = "$serde_json::private::RawValue";
+
+    /// A number no reason for a declined row may quote.
+    const UNQUOTED_VALUE: &str = "4815162342";
+
+    /// Tool-call arguments from `text`, built by the argument type's own
+    /// constructor, which takes any JSON object.
+    fn tool_call_arguments(text: String) -> meerkat_core::event::ToolCallArguments {
+        let raw = serde_json::value::RawValue::from_string(text).expect("the text is JSON");
+        meerkat_core::event::ToolCallArguments::from_raw_json(&raw)
+            .expect("the argument type takes any JSON object")
+    }
+
+    fn tool_call(args: meerkat_core::event::ToolCallArguments) -> AgentEvent {
+        AgentEvent::ToolCallRequested {
+            id: "call-1".to_string(),
+            name: "read_file".to_string(),
+            args,
+        }
+    }
+
+    /// A tool call whose arguments hold `RESERVED_KEY` after an ordinary key;
+    /// written, the key is the first of its object. A session refuses such
+    /// arguments where they enter, so these rows build the event themselves:
+    /// the store's rule is about a row, however an event came to hold it.
+    fn tool_call_no_reader_reads_back() -> AgentEvent {
+        tool_call(tool_call_arguments(format!(
+            r#"{{"path":"notes.txt","{RESERVED_KEY}":{UNQUOTED_VALUE}}}"#
+        )))
+    }
+
+    fn text_complete(content: &str) -> AgentEvent {
+        AgentEvent::TextComplete {
+            content: content.to_string(),
+            assistant_message_id: None,
+        }
+    }
+
+    /// The bytes of a session's log and of its head; a file that is not
+    /// there is `None`.
+    fn log_and_head(
+        store: &FileEventStore,
+        session_id: &SessionId,
+    ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        (
+            std::fs::read(store.log_path(session_id)).ok(),
+            std::fs::read(store.event_log_head_path(session_id)).ok(),
+        )
+    }
+
+    /// A row that the store's own readers could not read back is declined
+    /// before anything is written: the append fails, the log and its head
+    /// are what they were, and the log goes on.
+    #[tokio::test]
+    async fn the_file_store_declines_a_row_its_readers_cannot_read_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = FileEventStore::new(temp.path().join("events"));
+        let session_id = SessionId::new();
+        store
+            .append(&session_id, &[text_complete("before")])
+            .await?;
+        let before = log_and_head(&store, &session_id);
+
+        let declined = store
+            .append(&session_id, &[tool_call_no_reader_reads_back()])
+            .await;
+
+        assert!(
+            matches!(declined, Err(EventStoreError::Serialization(_))),
+            "the store declines a row its readers cannot read back: {declined:?}"
+        );
+        let reason = declined.expect_err("the row is declined").to_string();
+        assert!(
+            !reason.contains(UNQUOTED_VALUE) && !reason.contains("notes.txt"),
+            "the reason quotes nothing of the row: {reason}"
+        );
+        assert_eq!(
+            log_and_head(&store, &session_id),
+            before,
+            "a declined row leaves the log and its head as they were"
+        );
+
+        assert_eq!(
+            store.append(&session_id, &[text_complete("after")]).await?,
+            2,
+            "the log goes on at the next sequence"
+        );
+        assert_eq!(store.read_from(&session_id, 1).await?.len(), 2);
+        assert_eq!(
+            store
+                .read_raw_from(&session_id, 1)
+                .await?
+                .map(|rows| rows.len()),
+            Some(2)
+        );
+        let started_on_this_log = FileEventStore::new(temp.path().join("events"));
+        assert_eq!(
+            started_on_this_log.read_from(&session_id, 1).await?.len(),
+            2,
+            "a store that starts on this log reads it whole"
+        );
+        Ok(())
+    }
+
+    /// One row the readers could not read back declines its whole batch:
+    /// none of the batch is written.
+    #[tokio::test]
+    async fn one_row_no_reader_reads_back_declines_its_whole_batch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = FileEventStore::new(temp.path().join("events"));
+        let session_id = SessionId::new();
+
+        let declined = store
+            .append(
+                &session_id,
+                &[
+                    text_complete("first"),
+                    tool_call_no_reader_reads_back(),
+                    text_complete("third"),
+                ],
+            )
+            .await;
+
+        assert!(
+            matches!(declined, Err(EventStoreError::Serialization(_))),
+            "the store declines the batch: {declined:?}"
+        );
+        assert_eq!(
+            log_and_head(&store, &session_id),
+            (None, None),
+            "nothing of a declined batch is written"
+        );
+        assert_eq!(store.last_seq(&session_id).await?, 0);
+        Ok(())
+    }
+
+    /// What decides is the read-back, not the key's presence: a row that
+    /// quotes the key in a text, holds it as a string value, or holds it
+    /// behind a key that is written before it, reads back and is recorded.
+    #[tokio::test]
+    async fn the_file_store_records_a_row_that_holds_the_key_where_it_reads_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = FileEventStore::new(temp.path().join("events"));
+        let session_id = SessionId::new();
+        let rows = [
+            text_complete(&format!("the key {RESERVED_KEY} in a sentence")),
+            tool_call(tool_call_arguments(format!(
+                r#"{{"note":"{RESERVED_KEY}"}}"#
+            ))),
+            tool_call(tool_call_arguments(format!(
+                r#"{{"!written-first":0,"{RESERVED_KEY}":5}}"#
+            ))),
+        ];
+
+        assert_eq!(store.append(&session_id, &rows).await?, 3);
+
+        assert_eq!(store.read_from(&session_id, 1).await?.len(), 3);
+        assert_eq!(
+            store
+                .read_raw_from(&session_id, 1)
+                .await?
+                .map(|rows| rows.len()),
+            Some(3)
+        );
+        let started_on_this_log = FileEventStore::new(temp.path().join("events"));
+        assert_eq!(
+            started_on_this_log.read_from(&session_id, 1).await?.len(),
+            3
+        );
+        Ok(())
+    }
+
+    /// A rewrite receipt holds texts and no object whose keys a writer
+    /// chose. One whose texts quote the key is recorded, read back and
+    /// replayed as any other.
+    #[tokio::test]
+    async fn the_file_store_records_a_rewrite_receipt_whose_texts_quote_the_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = FileEventStore::new(temp.path().join("events"));
+        let session_id = SessionId::new();
+        let record = transcript_rewrite_record(1, "A", "B", None, RESERVED_KEY);
+        let receipt = transcript_rewrite_receipt(
+            TranscriptRewritePrefixAccumulator::empty(),
+            std::slice::from_ref(&record.commit),
+        );
+        let terminal_text = format!("the key {RESERVED_KEY} in a sentence");
+
+        let appended = store
+            .append_transcript_rewrite_receipt_exact(&session_id, &receipt, Some(&terminal_text))
+            .await?;
+        assert!(matches!(
+            appended,
+            ExactTranscriptRewriteReceiptAppend::Inserted(_)
+        ));
+
+        assert_eq!(store.read_from(&session_id, 1).await?.len(), 1);
+        assert_eq!(
+            store
+                .read_raw_from(&session_id, 1)
+                .await?
+                .map(|rows| rows.len()),
+            Some(1)
+        );
+        let started_on_this_log = FileEventStore::new(temp.path().join("events"));
+        assert_eq!(
+            started_on_this_log.read_from(&session_id, 1).await?.len(),
+            1
+        );
+        assert!(matches!(
+            started_on_this_log
+                .append_transcript_rewrite_receipt_exact(
+                    &session_id,
+                    &receipt,
+                    Some(&terminal_text)
+                )
+                .await?,
+            ExactTranscriptRewriteReceiptAppend::Replayed(_)
+        ));
+        Ok(())
+    }
 }

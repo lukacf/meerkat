@@ -27071,6 +27071,158 @@ mod tests {
         Ok(())
     }
 
+    /// Drain `events` as the session's event stream, stamped 1, 2, 3 and so
+    /// on, through the projection a live session runs.
+    async fn project_events_of_a_session(
+        event_store: &Arc<dyn EventStore>,
+        projector: &Arc<SessionProjector>,
+        session_id: &SessionId,
+        events: Vec<AgentEvent>,
+        faults: &EventProjectionFaultRegistry,
+        gates: &EventProjectionGateRegistry,
+    ) {
+        let queued: Vec<QueuedLosslessEvent> = events
+            .into_iter()
+            .zip(1_u64..)
+            .map(|(event, stream_seq)| {
+                queued_lossless_event(meerkat_core::event::EventEnvelope::new_session(
+                    session_id.clone(),
+                    stream_seq,
+                    None,
+                    event,
+                ))
+            })
+            .collect();
+        let stream: crate::ephemeral::LosslessEventProjectionStream =
+            Box::pin(futures::stream::iter(queued));
+        project_session_event_stream(
+            Arc::clone(event_store),
+            Arc::clone(projector),
+            session_id.clone(),
+            stream,
+            Arc::clone(faults),
+            Arc::clone(gates),
+        )
+        .await;
+    }
+
+    /// One event of a session's stream is a row the event store's readers
+    /// could not read back. The projection leaves that event out and goes
+    /// on: the later events are recorded, every reader reads the log, no
+    /// halt is recorded, the derived view holds the recorded rows, and
+    /// another session through the same store is untouched.
+    #[tokio::test]
+    async fn the_projection_leaves_out_an_event_no_reader_reads_back_and_goes_on()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let dir = tempfile::tempdir()?;
+        let session_id = SessionId::new();
+        let other_session = SessionId::new();
+        let concrete_store = Arc::new(crate::event_store::FileEventStore::new(
+            dir.path().join("events"),
+        ));
+        let event_store: Arc<dyn EventStore> = concrete_store.clone();
+        let projector = Arc::new(SessionProjector::new(dir.path().join(".rkat")));
+        let faults: EventProjectionFaultRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let gates: EventProjectionGateRegistry = Arc::new(Mutex::new(HashMap::new()));
+
+        // A session refuses such arguments where they enter, so the row
+        // builds the event itself, by the argument type's own constructor.
+        // Written, the object's second key is the first, where the JSON
+        // layer reads it as a value of its own.
+        let arguments = serde_json::value::RawValue::from_string(
+            r#"{"path":"notes.txt","$serde_json::private::RawValue":4815162342}"#.to_string(),
+        )?;
+        let no_reader_reads_back = AgentEvent::ToolCallRequested {
+            id: "call-1".to_string(),
+            name: "read_file".to_string(),
+            args: meerkat_core::event::ToolCallArguments::from_raw_json(&arguments)?,
+        };
+        let text = |content: &str| AgentEvent::TextComplete {
+            content: content.to_string(),
+            assistant_message_id: None,
+        };
+
+        project_events_of_a_session(
+            &event_store,
+            &projector,
+            &session_id,
+            vec![
+                text("first"),
+                no_reader_reads_back,
+                text("third"),
+                text("fourth"),
+            ],
+            &faults,
+            &gates,
+        )
+        .await;
+        project_events_of_a_session(
+            &event_store,
+            &projector,
+            &other_session,
+            vec![text("first"), text("second")],
+            &faults,
+            &gates,
+        )
+        .await;
+
+        assert!(
+            concrete_store.projection_halt(&session_id).await?.is_none(),
+            "an event left out is no halt"
+        );
+        assert!(
+            faults.lock().await.is_empty(),
+            "an event left out latches no fault"
+        );
+
+        let recorded = concrete_store
+            .read_from(&session_id, 1)
+            .await
+            .expect("every row the projection recorded reads back");
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|row| (row.seq, row.stream_seq))
+                .collect::<Vec<_>>(),
+            vec![(1, 1), (2, 3), (3, 4)],
+            "the log is contiguous, and its stream sequences show the one event left out"
+        );
+        assert_eq!(
+            concrete_store
+                .read_raw_from(&session_id, 1)
+                .await?
+                .map(|rows| rows.len()),
+            Some(3)
+        );
+        let started_on_this_log =
+            crate::event_store::FileEventStore::new(dir.path().join("events"));
+        assert_eq!(
+            started_on_this_log.read_from(&session_id, 1).await?.len(),
+            3,
+            "a store that starts on this log reads it whole"
+        );
+        let derived = tokio::fs::read_to_string(
+            dir.path()
+                .join(".rkat")
+                .join("sessions")
+                .join(session_id.to_string())
+                .join("events.jsonl"),
+        )
+        .await?;
+        assert_eq!(
+            derived.lines().count(),
+            3,
+            "the derived view holds every recorded row"
+        );
+
+        assert_eq!(
+            concrete_store.read_from(&other_session, 1).await?.len(),
+            2,
+            "another session through the same store is untouched"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn persistent_projection_queues_instead_of_dropping_dense_event_bursts()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

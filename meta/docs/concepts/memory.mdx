@@ -445,6 +445,11 @@ A gateway that could not read its stored gating state settles nothing either: it
 
 ## Deployment guidance for the distiller and the steward
 
+On main after Meta 0.9.21, a deployment can give the distiller and the
+memory steward guidance on what belongs in agent memory. The `guidance`
+key of the two stage blocks and the builder options that set it are not
+available in 0.9.21.
+
 The distiller and the memory steward decide what agent memory keeps with prompts that ship with Meta. A deployment that keeps some kinds of content in another system (delivery dates in an order system, product facts in a wiki, open tasks in a ticket tracker) can tell each stage so: `agent_memory.distiller.guidance` and `agent_memory.steward.guidance` each take a short text that says what belongs in agent memory in this deployment and what belongs elsewhere.
 
 ```typescript

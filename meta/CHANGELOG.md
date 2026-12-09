@@ -780,6 +780,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   schedule created after the retirement began as it is while the record has
   not read up to the member that holds the name, and its fire is read anew.
 
+- **A scheduled fire addressed to a member by name reaches the member it
+  was read against, or no member.** A launch reads such a fire against its
+  record of who held the name before anything delivers it, and the
+  delivery then looked the member up by name once more. Where the member
+  ended and another was seated under the name between the two, the fire
+  reached the later member although it had been read against the earlier
+  one: a schedule made for a member private to a person could be delivered
+  once to the next holder of its name. It took the end of the one member
+  and the seating of the other to fall between the read and the delivery
+  of one fire. Each delivery now has the fire read again against the
+  member it is about to deliver to, and is bound to that member:
+  - A fire, and the wake that tells of a schedule's expiry, for a member
+    of a mob the gateway serves: the fire is read against the roster entry
+    the delivery holds and submitted under that entry's runtime id and
+    fence, which Core refuses once the member has ended. An identity's fire
+    is read against the member Core holds for the identity, under the
+    identity's lifecycle lock, and dispatched to that member.
+  - A Console caller's scheduled send: the Console's send path has the
+    fire read against the member it found for the send, before it records
+    anything for it, and then sends bound to that member's runtime id.
+
+  A fire that read ends is not delivered and its schedule is deleted, as
+  by the read before the delivery; one it cannot decide yet is kept and
+  asked again (a Console send that comes due then is not sent for that
+  occurrence, as before). Where Core refuses a submit because its member
+  has ended, the fire is deferred and read again against the member that
+  holds the name then; until now that refusal ended the occurrence as
+  failed. Read before the delivery only, as until now: a fire the gateway
+  hands to Meerkat's own mob host (a flow, a helper, a prompt that brings a
+  system prompt, skills or instructions of its own, a member of a mob the
+  gateway does not serve); a Console send whose name the Console resolves
+  to a member of another roster name, or to a member of a mob inside the
+  mob; a Console send to an identity Core holds no member for at that
+  moment, which the send itself seats; a Console send whose member's name
+  passes to an identity between the read and the send's dispatch (for a
+  member of the mob the dispatch follows the recorded send, and it then
+  takes the identity's door by name); a Console send to a member of the
+  mob that holds no runtime id and fence when the send finds it (it is not
+  read, and the send's own submit refuses a member without them, so
+  nothing is delivered, unless the name is an identity's by then, whose
+  door the dispatch takes); and a fire for an identity whose member Core
+  binds to no session, which is read against the member the roster holds
+  and carries no fence. On the identity runtime's dispatch an identity
+  Core holds no member for is seated before its fire is read, as for any
+  delivery: a fire the read then ends or keeps has seated that identity's
+  own member, which runs its kickoff turn where it owes one, and nothing
+  of the fire reaches it.
+
 - Console: a gateway's processor use, and with it the time its members'
   tool rounds take, grew with every message or notice delivered to a member
   while it was running: a peer message, request or response sent with

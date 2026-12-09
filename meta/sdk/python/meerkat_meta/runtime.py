@@ -3568,6 +3568,20 @@ class MetaRuntime:
         """
         return getattr(self._transport, "advertised_shutdown_horizon_ms", None)
 
+    @property
+    def host_tool_call_time_limit_ms(self) -> int | None:
+        """How long this runtime's gateway waits for the answer to one host
+        tool call, as it advertised it.
+
+        Milliseconds: 120000 with the stock gateway. A tool handler that
+        outlasts it is cut: the agent is given a tool timeout and the
+        handler's task is cancelled (see :class:`HostToolCall`). One call
+        can have less, for one under a shorter ``tools.tool_timeouts`` entry;
+        :attr:`HostToolCall.time_limit_ms` is what that call has. ``None``
+        without a running gateway or when the gateway advertised none.
+        """
+        return getattr(self._transport, "advertised_host_tool_call_time_limit_ms", None)
+
     async def wait_gateway_ended(
         self, timeout: float | None = None
     ) -> GatewayChildEndedError | None:

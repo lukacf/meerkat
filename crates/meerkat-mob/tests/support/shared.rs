@@ -709,6 +709,9 @@ pub struct FailingOnceSessionService {
     fail_create_call: Option<u64>,
     create_calls: AtomicU64,
     failed_once: AtomicBool,
+    /// The error the next create answers instead of reaching the inner
+    /// service, once ([`Self::fail_next_create_with`]).
+    next_create_error: std::sync::Mutex<Option<fn() -> meerkat_core::service::SessionError>>,
     corrupt_create_result_call: Option<u64>,
     corrupted_create_result_once: AtomicBool,
     actual_session_id: std::sync::Mutex<Option<meerkat_core::SessionId>>,
@@ -829,6 +832,7 @@ impl FailingOnceSessionService {
             fail_create_call,
             create_calls: AtomicU64::new(0),
             failed_once: AtomicBool::new(false),
+            next_create_error: std::sync::Mutex::new(None),
             corrupt_create_result_call,
             corrupted_create_result_once: AtomicBool::new(false),
             actual_session_id: std::sync::Mutex::new(None),
@@ -852,6 +856,17 @@ impl FailingOnceSessionService {
             runtime_turn_refusals_remaining: AtomicU64::new(0),
             runtime_turns_refused: AtomicU64::new(0),
         })
+    }
+
+    /// Answer the next create with `make`'s error instead of reaching the
+    /// inner service, once: a create the session service cannot serve now.
+    /// The inner service sees nothing of that create, so what the stores
+    /// hold of it afterwards is what its caller prepared before it asked.
+    pub fn fail_next_create_with(&self, make: fn() -> meerkat_core::service::SessionError) {
+        *self
+            .next_create_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(make);
     }
 
     /// Answer the next `count` runtime turns with a refused reasoning effort
@@ -1086,6 +1101,14 @@ impl FailingOnceSessionService {
 
     fn begin_create_call(&self) -> Result<u64, meerkat_core::service::SessionError> {
         let call = self.create_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(make) = self
+            .next_create_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return Err(make());
+        }
         if self.fail_create_call == Some(call) && !self.failed_once.swap(true, Ordering::SeqCst) {
             return Err(meerkat_core::service::SessionError::FailedWithData {
                 message: format!("injected test create_session call {call} failure"),

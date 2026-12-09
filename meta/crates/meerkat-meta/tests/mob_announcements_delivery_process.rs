@@ -4444,10 +4444,7 @@ fn copy_tree(from: &Path, to: &Path, under: &str, files: &mut BTreeMap<String, S
         } else if kind.is_file() {
             let bytes =
                 std::fs::read(entry.path()).unwrap_or_else(|error| panic!("read {path}: {error}"));
-            let digest: String = Sha256::digest(&bytes)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
+            let digest = hex_of(Sha256::digest(&bytes).as_slice());
             std::fs::write(to.join(&name), &bytes).expect("write a file of the copy");
             files.insert(path, format!("{} bytes, sha256 {digest}", bytes.len()));
         } else {
@@ -4495,12 +4492,18 @@ fn cell_text(value: rusqlite::types::ValueRef<'_>) -> String {
         ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         ValueRef::Blob(bytes) => match std::str::from_utf8(bytes) {
             Ok(text) => format!("blob {text}"),
-            Err(_) => {
-                let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-                format!("blob x{hex}")
-            }
+            Err(_) => format!("blob x{}", hex_of(bytes)),
         },
     }
+}
+
+/// Bytes as lowercase hex.
+fn hex_of(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
 }
 
 /// A write of a candidate launch to its state directory that is stated and

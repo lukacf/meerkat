@@ -203,6 +203,13 @@ export { textBlock, imageBlock, imageBlobBlock, toolContent, ToolResultContent }
 export type { ContentBlock } from "./tool-content.js";
 export { parseToolCallRequester } from "./tool-requester.js";
 export type { RequesterPrincipal, ToolCallRequester } from "./tool-requester.js";
+// One call of a host tool: its time limit, and its cut.
+export {
+  HOST_TOOL_CALL_CUT_REASONS,
+  HostToolCallCutError,
+  parseHostToolCallCut,
+} from "./host-tool-call.js";
+export type { HostToolCall, HostToolCallCut } from "./host-tool-call.js";
 
 export {
   parseForkBuildSource,

@@ -978,12 +978,13 @@ export function workGraphBindingTrailer(
   return text ? { text, ...(target?.name ? { avatar: agentInitial(target.name) } : {}) } : null;
 }
 
-/// Which items the Graph draws first when it cannot draw them all: the
-/// selected one, frame headers (they hold the picture together), work in
-/// progress, blocked work, the critical path, what can start, the rest of
-/// the open work, and finished work last.
-function drawPriority(entry: WorkGraphModelItem, selectedId: string | null): number {
-  if (entry.id === selectedId) return 0;
+/// Which items the Graph draws first when it cannot draw them all: frame
+/// headers (they hold the picture together), work in progress, blocked
+/// work, the critical path, what can start, the rest of the open work, and
+/// finished work last. The selected item is not named here: the cap keeps
+/// it whatever it cuts, and the order lays the picture out, so an item that
+/// led it when selected would move its row, and other cards with it.
+function drawPriority(entry: WorkGraphModelItem): number {
   if (entry.frameId === entry.id) return 1;
   if (entry.status === "in_progress") return 2;
   if (entry.status === "blocked") return 3;
@@ -1177,9 +1178,10 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
   const frameOrder = (entry: WorkGraphModelItem) => frameRank.get(entry.frameId ?? "") ?? Number.MAX_SAFE_INTEGER;
   if (filtered) {
     // The most pressing first; the cap cuts what is left. Each frame then
-    // reads in the same order: its work in progress before the rest.
+    // reads in the same order: its work in progress before the rest. The
+    // selected item keeps its place in that order (the cap below keeps it).
     candidates.sort((a, b) =>
-      drawPriority(a, selectedId) - drawPriority(b, selectedId) || (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0));
+      drawPriority(a) - drawPriority(b) || (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0));
   } else {
     // Frame headers first (they hold the picture together), then items in
     // frame order; the cap cuts from the end.

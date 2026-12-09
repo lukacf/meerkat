@@ -14,6 +14,13 @@ import type { ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import type { ProviderCallbackContext } from "./types.js";
 import {
+  HOST_TOOL_CALL_CUT_REASONS,
+  HostToolCallCutError,
+  parseHostToolCallCut,
+  parseMilliseconds,
+  type HostToolCallCut,
+} from "./host-tool-call.js";
+import {
   GatewayChildEndedError,
   GatewayRestartRefusedError,
   TransportReaderFailedError,
@@ -99,6 +106,13 @@ export type FetchLike = (
  */
 export const PERSISTENT_TRANSPORT_SHUTDOWN_GRACE_MS = 337_000;
 export const PROVIDER_CALLBACK_COMPLETION_MS = 125_000;
+
+// A host tool call (`callback/call_tool`) has a limit of its own, which the
+// gateway owns: it stops waiting there and says so with this notification,
+// naming the call's id, the reason and the bound. The wait above is then
+// the backstop under a gateway that sends none.
+const HOST_TOOL_CALL_METHOD = "callback/call_tool";
+const HOST_TOOL_CALL_CUT_METHOD = "callback/call_tool/cut";
 
 const PERSISTENT_TRANSPORT_SIGTERM_GRACE_MS = 5_000;
 const PERSISTENT_TRANSPORT_SIGKILL_GRACE_MS = 5_000;
@@ -522,6 +536,11 @@ export class PersistentTransport {
   private _supportsShutdownHandshake = false;
   private _shutdownHorizonMs = PERSISTENT_TRANSPORT_SHUTDOWN_GRACE_MS;
   private _advertisedShutdownHorizonMs: number | null = null;
+  // The host tool call time limit the current gateway advertised.
+  private _advertisedHostToolCallTimeLimitMs: number | null = null;
+  // The host tool calls whose handlers are at work, by callback id: what a
+  // cut by the gateway calls with the cut.
+  private readonly _hostToolCalls = new Map<string, (cut: HostToolCallCut) => void>();
   private readonly _pending = new Map<
     string,
     { resolve: (value: unknown) => void; reject: (error: Error) => void }
@@ -633,6 +652,7 @@ export class PersistentTransport {
     this._supportsShutdownHandshake = false;
     this._shutdownHorizonMs = PERSISTENT_TRANSPORT_SHUTDOWN_GRACE_MS;
     this._advertisedShutdownHorizonMs = null;
+    this._advertisedHostToolCallTimeLimitMs = null;
     // A new process gets a new reader.
     this._readerFailure = null;
     // A new process has no termination yet; a previous child's never stands
@@ -798,6 +818,12 @@ export class PersistentTransport {
     const respond = (response: Record<string, unknown>): void => this._writeLine(response, child);
     const handler = this._callbackHandler;
     const method = String(msg.method ?? "");
+    if (method === HOST_TOOL_CALL_CUT_METHOD && msg.id === undefined) {
+      // The gateway stopped waiting for one host tool call. This is the
+      // transport's to act on, whatever handler is registered.
+      if (child === this._process) this._cutHostToolCall(msg.params);
+      return;
+    }
     if (!handler) {
       // Answer now: the gateway would otherwise wait out its full callback
       // deadline for a response that never comes.
@@ -822,14 +848,43 @@ export class PersistentTransport {
     ) as Record<string, unknown>;
     const callbackId = msg.id !== undefined ? String(msg.id) : null;
     const controller = new AbortController();
-    const deadlineMs = Date.now() + this._providerCallbackCompletionMs;
+    const completionMs = this._providerCallbackCompletionMs;
+    const deadlineMs = Date.now() + completionMs;
+    // A host tool call: a cut by the gateway names it by this request's id,
+    // and the bound that ends it is told to its handler, typed.
+    const hostTool =
+      method === HOST_TOOL_CALL_METHOD && callbackId !== null ? String(params.tool ?? "") : null;
     let completed = false;
+    const cutByGateway = (cut: HostToolCallCut): void => {
+      if (completed) return;
+      completed = true;
+      clearTimeout(timer);
+      forget();
+      // The agent has already been told that the call timed out, so nothing
+      // is answered: the signal tells the handler, and a late result of a
+      // handler that ignores it is dropped.
+      controller.abort(new HostToolCallCutError(hostTool ?? "", cut));
+    };
+    // Callback ids start again with every gateway process, so the entry is
+    // this call's own only while it still holds this call's function.
+    const forget = (): void => {
+      if (callbackId !== null && this._hostToolCalls.get(callbackId) === cutByGateway) {
+        this._hostToolCalls.delete(callbackId);
+      }
+    };
     const timer = setTimeout(() => {
       if (completed) return;
       completed = true;
-      const error = new Error(
-        "provider callback exceeded its 125s host completion deadline",
-      );
+      forget();
+      const message = "provider callback exceeded its 125s host completion deadline";
+      const error =
+        hostTool === null
+          ? new Error(message)
+          : new HostToolCallCutError(
+              hostTool,
+              { reason: HOST_TOOL_CALL_CUT_REASONS.hostCompletionDeadline, limitMs: completionMs },
+              message,
+            );
       controller.abort(error);
       if (callbackId !== null) {
         respond({
@@ -838,8 +893,11 @@ export class PersistentTransport {
           error: { code: -32000, message: error.message },
         });
       }
-    }, this._providerCallbackCompletionMs);
+    }, completionMs);
     timer.unref?.();
+    if (hostTool !== null && callbackId !== null) {
+      this._hostToolCalls.set(callbackId, cutByGateway);
+    }
 
     Promise.resolve()
       .then(() => {
@@ -853,6 +911,7 @@ export class PersistentTransport {
         if (completed) return;
         completed = true;
         clearTimeout(timer);
+        forget();
         if (callbackId === null) return; // Notification — no response
         const sanitized = sanitizeForJson(result);
         if (containsNonFinite(sanitized)) {
@@ -879,6 +938,7 @@ export class PersistentTransport {
         if (completed) return;
         completed = true;
         clearTimeout(timer);
+        forget();
         if (callbackId === null) return;
         respond({
           jsonrpc: "2.0",
@@ -886,6 +946,21 @@ export class PersistentTransport {
           error: { code: -32000, message: String(err instanceof Error ? err.message : err) },
         });
       });
+  }
+
+  /**
+   * The gateway stopped waiting for one host tool call: abort the call's
+   * signal with the typed cut. A cut that names no call in flight (it
+   * answered meanwhile) changes nothing.
+   */
+  private _cutHostToolCall(params: unknown): void {
+    const cut = parseHostToolCallCut(params);
+    const callbackId =
+      typeof params === "object" && params !== null
+        ? (params as Record<string, unknown>).callback_id
+        : undefined;
+    if (cut === undefined || typeof callbackId !== "string") return;
+    this._hostToolCalls.get(callbackId)?.(cut);
   }
 
   private _writeLine(obj: Record<string, unknown>, child = this._process): void {
@@ -930,6 +1005,12 @@ export class PersistentTransport {
           this._advertisedShutdownHorizonMs = horizonMs;
         }
       }
+      // What the gateway says it waits for the answer to one host tool
+      // call; a gateway that does not say leaves it unknown.
+      this._advertisedHostToolCallTimeLimitMs =
+        typeof result === "object" && result !== null
+          ? parseMilliseconds((result as Record<string, unknown>).host_tool_call_time_limit_ms)
+          : null;
     }
     return response;
   }
@@ -1084,6 +1165,18 @@ export class PersistentTransport {
    */
   advertisedShutdownHorizonMs(): number | null {
     return this._advertisedShutdownHorizonMs;
+  }
+
+  /**
+   * The host tool call time limit, in milliseconds, that the current gateway
+   * process advertised as `host_tool_call_time_limit_ms` in its `meta/init`
+   * answer: how long it waits for the answer to one `callback/call_tool`
+   * before it cuts the call. `null` before that `meta/init` and for a
+   * gateway that advertises none; a new process never inherits an earlier
+   * one's value.
+   */
+  advertisedHostToolCallTimeLimitMs(): number | null {
+    return this._advertisedHostToolCallTimeLimitMs;
   }
 
   isRunning(): boolean {

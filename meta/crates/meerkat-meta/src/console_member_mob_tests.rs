@@ -5144,7 +5144,10 @@ mod member_inbox_rows {
         let params = json!({ "identity": MEMBER });
         assert_eq!(
             console_rpc_access_requirements(INBOX, &params),
-            Some(vec![(ACTION_AGENT_VIEW, Some(MEMBER.to_string()))])
+            Some(vec![(
+                ACTION_AGENT_VIEW,
+                ConsoleRequirementTarget::from(MEMBER)
+            )])
         );
         assert_eq!(
             console_rpc_access_requirements(INBOX, &params),

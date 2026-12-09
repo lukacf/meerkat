@@ -2100,6 +2100,19 @@ export class MetaRuntime {
   }
 
   /**
+   * How long this runtime's gateway waits for the answer to one host tool
+   * call, in milliseconds, as it advertised it: 120000 with the stock
+   * gateway. A tool handler that outlasts it is cut: the agent is given a
+   * tool timeout and the call's signal aborts (see {@link HostToolCall}).
+   * One call can have less, for one under a shorter `tools.tool_timeouts`
+   * entry; `HostToolCall.timeLimitMs` is what that call has. `null` without
+   * a running gateway or when the gateway advertised none.
+   */
+  get hostToolCallTimeLimitMs(): number | null {
+    return this._transport?.advertisedHostToolCallTimeLimitMs() ?? null;
+  }
+
+  /**
    * Compose the gateway transport for one connect, before any init request:
    * the configured `gatewayTransport()` factory, else the transport given to
    * the constructor, else a default `PersistentTransport`. Subclasses may

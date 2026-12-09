@@ -68,6 +68,19 @@ All notable changes to the Python SDK are documented here.
     not know is kept as it came, and its keep was not applied either.
   - An answer that says both `kept` and `not_applied` is refused.
   - The six types are exported.
+- The time limit of a host tool call is readable and its cut is typed.
+  `MetaRuntime.host_tool_call_time_limit_ms` is the limit the gateway
+  advertised (120000 with the stock gateway; `None` from a gateway that
+  advertises none). A tool handler that declares a `call` parameter receives
+  a `HostToolCall`: `tool`, `time_limit_ms` (what the call had left when the
+  gateway sent it) and `cut`. When the gateway tells the host that it
+  stopped waiting for a call (`callback/call_tool/cut`), the SDK sets
+  `call.cut` (a `HostToolCallCut`: `reason`, `limit_ms`), cancels the
+  handler's task, logs one warning and sends no answer; a handler without a
+  `call` parameter is cancelled the same way. The SDK's own 125-second wait
+  for a handler stays as the backstop under a gateway that tells of no cut,
+  and sets `call.cut` with the reason `host_completion_deadline`.
+  `HostToolCall` and `HostToolCallCut` are exported.
 
 - `identities.launch_preview()` reads what the next start of the mob would
   do with each agent of the launch's roster, without starting anything

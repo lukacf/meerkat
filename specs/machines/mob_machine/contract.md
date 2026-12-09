@@ -9799,6 +9799,27 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `HostRevoked`
 - To: `Running`
 
+### `RevokeHostNotRunningStopped`
+- From: `Stopped`
+- On: `RevokeHost`(host_id, binding_generation)
+- Guards:
+  - `host_tracked`
+  - `binding_generation_exact`
+  - `placed_kickoff_custody_drained_for_host`
+- Emits: `HostRevoked`
+- To: `Stopped`
+
+### `RevokeHostNotRunningCompleted`
+- From: `Completed`
+- On: `RevokeHost`(host_id, binding_generation)
+- Guards:
+  - `completed_only_under_destroy`
+  - `host_tracked`
+  - `binding_generation_exact`
+  - `placed_kickoff_custody_drained_for_host`
+- Emits: `HostRevoked`
+- To: `Completed`
+
 ### `RecoverOrdinaryHostBindRequestRunning`
 - From: `Running`
 - On: `RecoverHostBindRequest`(host_id, expected_endpoint, binding_generation, replacement)

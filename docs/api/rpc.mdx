@@ -5415,10 +5415,14 @@ written. The error's `data.type` names the section:
 A refusal for changed realm sections names the change and the realm in its
 message, for example `removing [realm.global] would change the [governance] section a realm whose own document states no parent and no [realm.global] composes`.
 
-A config write that states a skill resource declaration (`skills.resources`)
-which is wrong without a look at the file system is refused with `-32602`
-too, and nothing is written. Its `data` names the declaration and the
-reason:
+A config write after which the document would hold a skill resource
+declaration (`skills.resources`) which is wrong without a look at the file
+system is refused with `-32602` too, and nothing is written. The check reads
+the whole document the write would store, so the write need not state the
+declaration: while a document holds one (written by hand, for example),
+every `config/set` and `config/patch` is refused, whatever it changes, until
+a write takes the declaration out or it is taken out of the document by
+hand. The error's `data` names the declaration and the reason:
 
 ```json
 {

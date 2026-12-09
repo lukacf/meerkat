@@ -1,0 +1,14 @@
+# Workflow lint fixture: a job calls a reusable workflow through the release
+# tooling checkout (`./.release-tooling/<path>`). GitHub reads a local call
+# from the repository's own tree at the commit, where no such path is, so
+# the call is broken; the lint removes that prefix for steps only, and leaves
+# a call of a workflow file to the linter, which does not find it.
+# Expected finding: could not read reusable workflow file.
+name: Tooling checkout, reusable workflow
+on:
+  workflow_dispatch: {}
+jobs:
+  call:
+    uses: ./.release-tooling/scripts/tests/fixtures/workflow-lint/support/reusable-workflow.yml
+    with:
+      mode: cold

@@ -25,6 +25,9 @@ mod every_mob_tests;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod host_lists_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod memory_dream_run_guidance_tests;
+#[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod mobs_selector_tests;
 
@@ -7975,6 +7978,11 @@ mod console_side_chat_tests;
 mod console_private_side_chat_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[path = "console_member_making_tests.rs"]
+mod console_member_making_tests;
+
+#[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_member_mob_tests.rs"]
 mod console_member_mob_tests;
@@ -11707,6 +11715,36 @@ fn console_requests_naming_an_agent(method: &str) -> Vec<Value> {
     }
 }
 
+/// Whether `method` makes the member its request names: the first field of
+/// its entry in the member field table is one the method records under
+/// ([`ConsoleMemberFieldKind::Recorded`]), and the door asks `agent.spawn`
+/// on the member a request names there. That member does not exist when
+/// the door judges the request, so the rules judge it by its name alone.
+fn console_method_makes_the_member_it_names(method: &str) -> bool {
+    console_method_member_fields(method)
+        .and_then(|fields| fields.first())
+        .is_some_and(|field| field.kind == ConsoleMemberFieldKind::Recorded)
+        && console_requests_naming_an_agent(method)
+            .iter()
+            .any(|request| {
+                console_rpc_access_requirements(method, request).is_some_and(|requirements| {
+                    requirements
+                        .iter()
+                        .any(|(action, target)| *action == ACTION_AGENT_SPAWN && target.is_some())
+                })
+            })
+}
+
+/// Whether `method`, which makes the member it names, also answers a
+/// member that already holds the name. `meta/ensure_member` does: it
+/// answers that member and makes nothing, and the door judges such a
+/// request on that member's record, so a rule for the member's role or for
+/// a label it carries passes it. The list therefore asks it what it asks a
+/// method that acts on an agent that exists.
+fn console_method_also_answers_a_member_that_exists(method: &str) -> bool {
+    method == "meta/ensure_member"
+}
+
 /// Whether `meta/capabilities` lists `method` to the caller of `view`, whose
 /// rules are enforced. Two questions, and the method is listed when either
 /// passes; a method with no access requirements is always listed.
@@ -11725,6 +11763,18 @@ fn console_requests_naming_an_agent(method: &str) -> Vec<Value> {
 /// ([`console_requests_naming_an_agent`]): a requirement judged on no agent
 /// still needs [`AccessView::allows`], and one judged on the agent needs the
 /// action on some agent ([`AccessView::may_perform_on_some_agent`]).
+///
+/// A method that makes the member it names
+/// ([`console_method_makes_the_member_it_names`]) is asked the second
+/// question alone, and its spawn is asked of the names a member could be
+/// made under ([`AccessView::may_spawn_under_some_name`]): the first
+/// question reads no deny with a selector, so it kept the method for a
+/// caller a deny keeps from every name, and the action on some agent is
+/// given by a role or a label, which no new member has. The one such
+/// method that also answers a member that exists
+/// ([`console_method_also_answers_a_member_that_exists`]) is asked the two
+/// questions like any other: a rule for a role or a label passes its call
+/// for such a member.
 fn console_method_listed_to(view: &AccessView, method: &str) -> bool {
     let met = |request: &Value, on_an_agent: &dyn Fn(&str) -> bool| {
         console_rpc_access_requirements(method, request).is_none_or(|requirements| {
@@ -11734,8 +11784,22 @@ fn console_method_listed_to(view: &AccessView, method: &str) -> bool {
             })
         })
     };
+    let named = console_requests_naming_an_agent(method);
+    if console_method_makes_the_member_it_names(method)
+        && !console_method_also_answers_a_member_that_exists(method)
+    {
+        return named.iter().any(|request| {
+            met(request, &|action| {
+                if action == ACTION_AGENT_SPAWN {
+                    view.may_spawn_under_some_name()
+                } else {
+                    view.may_perform_on_some_agent(action)
+                }
+            })
+        });
+    }
     met(&json!({ "identity": CAPABILITY_PROBE_NAME }), &|_| true)
-        || console_requests_naming_an_agent(method)
+        || named
             .iter()
             .any(|request| met(request, &|action| view.may_perform_on_some_agent(action)))
 }
@@ -20337,9 +20401,12 @@ async fn handle_console_runtime_rpc_with_visibility(
             // who holds the action by a rule with no selector. A method
             // judged on the agent its request names under `identity` stays
             // listed to every caller, and one that reads its agent from
-            // another field (a change of one agent, a spawn) is listed to a
-            // caller who holds its action on some agent; both are enforced
-            // per call ([`console_method_listed_to`]).
+            // another field (a change of one agent) is listed to a caller
+            // who holds its action on some agent; both are enforced per
+            // call. A method that makes the member it names is listed to a
+            // caller the door would make one for under some name; the one
+            // that also answers a member that exists is listed like a
+            // change of one agent ([`console_method_listed_to`]).
             if let Some(view) = access_view.filter(|view| view.enforced()) {
                 methods.retain(|method| console_method_listed_to(view, method));
                 // The purge is irreversible: it is offered only to a caller
@@ -20357,6 +20424,15 @@ async fn handle_console_runtime_rpc_with_visibility(
                         .filter(|view| view.enforced())
                         .is_none_or(|view| view.may_perform_anywhere(action))
             };
+            // Whether the caller may make members under names of its own
+            // choosing (a side chat's): the door's own decision for a spawn
+            // under a name no rule lists, which the experience's flag of the
+            // same name reads too, so the two agree with what a fork is
+            // answered.
+            let can_spawn_members = can_mutate
+                && access_view
+                    .filter(|view| view.enforced())
+                    .is_none_or(AccessView::may_spawn_under_a_new_name);
             let announcement_capabilities =
                 crate::mob_announcements::rpc::capabilities_projection(mob_announcements).await;
             let mut feature_capabilities = if mob_announcements.is_some() {
@@ -20429,7 +20505,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                     "runtime_capabilities": {
                         "can_send_messages": cap(ACTION_AGENT_SEND),
                         "can_retire_members": cap(ACTION_AGENT_RETIRE),
-                        "can_spawn_members": cap(ACTION_AGENT_SPAWN),
+                        "can_spawn_members": can_spawn_members,
                     },
                     "topology_control": topology_capabilities,
                 })),
@@ -47933,6 +48009,10 @@ mod identity_family_console_access_tests {
     /// by a rule with a selector, by one with none, or as an administrator;
     /// not to a caller no rule gives the action, and not to one a deny with
     /// no selector takes it from, while a deny with a selector is not read.
+    /// (A method that makes the member it names is asked of the names a
+    /// member could be made under: here the rule that names the scout gives
+    /// the spawn of that name, and the deny for a role reaches no bare name.
+    /// The rows of `console_member_making_tests` ask the other shapes.)
     /// A plan is listed where one of the changes it can plan would be. A
     /// method judged on no agent still needs its action by a rule with no
     /// selector, and a method judged on the agent a request names under

@@ -11349,10 +11349,66 @@ fn status_read_not_before(
 /// The one pass a session's event passes owe after the pass in flight
 /// ([`run_targeted_session_history_backfill`]).
 struct OwedSessionPass {
-    /// The target of the newest request the pass answers.
-    target: SessionBackfillTarget,
+    /// The newest request the pass answers, without its registration's
+    /// entry.
+    pass: WaitingSessionPass,
     /// Whether a request the pass answers was forced.
     force_refresh: bool,
+}
+
+/// A session history pass kept in its session's slot until the slot runs
+/// it ([`run_targeted_session_history_backfill`]): what was asked, without
+/// the registration's entry. An entry holds its runtime's handles, so a
+/// slot that kept one through its wait would keep a runtime that was shut
+/// down alive for that long, and a host could not open that runtime again
+/// in the same process until the wait ended. The pass gets the entry of its
+/// registration back when the slot runs it
+/// ([`Self::with_its_registration`]), if that registration still stands.
+struct WaitingSessionPass {
+    assistant_refresh: AssistantHistoryRefreshReason,
+    provenance: Option<ConsoleFrameMemberProvenance>,
+    record: ConsoleIdentityRecord,
+    session_id: String,
+    runtime_key: String,
+    registration_id: uuid::Uuid,
+    /// Whether the registration is of the console events of a mob beside
+    /// the default mob: such a registration is current among its own kind
+    /// ([`runtime_entry_is_current`]).
+    of_a_mob: bool,
+}
+
+impl WaitingSessionPass {
+    fn of(target: &SessionBackfillTarget) -> Self {
+        Self {
+            assistant_refresh: target.assistant_refresh.clone(),
+            provenance: target.provenance.clone(),
+            record: target.record.clone(),
+            session_id: target.session_id.clone(),
+            runtime_key: target.entry.runtime_key.clone(),
+            registration_id: target.entry.registration_id,
+            of_a_mob: target.entry.mob.is_some(),
+        }
+    }
+
+    /// The pass with the entry of its registration, read from the registry
+    /// now: none once that registration ended or its key holds another.
+    fn with_its_registration(self, inner: &AggregatorInner) -> Option<SessionBackfillTarget> {
+        let registry = if self.of_a_mob {
+            inner.projection_owner.as_deref().unwrap_or(inner)
+        } else {
+            inner
+        };
+        let entry = registered_entry(registry, &self.runtime_key).filter(|entry| {
+            entry.registration_id == self.registration_id && entry.mob.is_some() == self.of_a_mob
+        })?;
+        Some(SessionBackfillTarget {
+            assistant_refresh: self.assistant_refresh,
+            provenance: self.provenance,
+            entry,
+            record: self.record,
+            session_id: self.session_id,
+        })
+    }
 }
 
 /// How many times its own duration a pass an event asked for keeps the
@@ -11460,8 +11516,13 @@ fn session_pass_wait(session_id: &str, pass_took: Duration, again_in_a_row: u32)
 /// flight: the pass in flight reads for it, and what changes after that
 /// pass has read is asked again by the next discovery sweep.
 /// A pass the console log changed under ([`HistoryPassRunAgain`]) is run
-/// again by the slot after its wait, and said in the log each time. Only a
-/// refresh of every session that a host calls
+/// again by the slot after its wait, and said in the log each time. While
+/// the slot waits it holds nothing of a registration: what it owes and
+/// what it runs again are kept without the registration's entry
+/// ([`WaitingSessionPass`]) and get it back after the wait, so a runtime
+/// that is shut down while a slot of its sessions waits is not kept alive
+/// by the slot, and a registration that ended meanwhile runs nothing more.
+/// Only a refresh of every session that a host calls
 /// ([`MetaConsoleAggregator::refresh_session_history`]) reads outside the
 /// slots, each session once.
 async fn run_targeted_session_history_backfill(
@@ -11497,21 +11558,21 @@ async fn run_targeted_session_history_backfill(
                     let owed = entry.get_mut();
                     if !target.assistant_refresh.permits_session(&target.session_id)
                         && let Some(previous) = owed.as_ref()
-                        && previous.target.entry.registration_id == target.entry.registration_id
-                        && previous.target.record.identity == target.record.identity
+                        && previous.pass.registration_id == target.entry.registration_id
+                        && previous.pass.record.identity == target.record.identity
                         && previous
-                            .target
+                            .pass
                             .assistant_refresh
                             .permits_session(&target.session_id)
                     {
-                        target.assistant_refresh = previous.target.assistant_refresh.clone();
+                        target.assistant_refresh = previous.pass.assistant_refresh.clone();
                     }
                     // The pass that answers a forced request is forced,
                     // whatever is asked after it.
                     let force_refresh =
                         force_refresh || owed.as_ref().is_some_and(|pass| pass.force_refresh);
                     *owed = Some(OwedSessionPass {
-                        target,
+                        pass: WaitingSessionPass::of(&target),
                         force_refresh,
                     });
                 }
@@ -11527,8 +11588,9 @@ async fn run_targeted_session_history_backfill(
     let mut again_in_a_row: u32 = 0;
     loop {
         let started = tokio::time::Instant::now();
-        // Kept to run the pass again if the console log changes under it.
-        let again = session_keeps_pass_floor(&session_id).then(|| target.clone());
+        // Kept to run the pass again if the console log changes under it:
+        // what was asked, without the registration's entry.
+        let again = session_keeps_pass_floor(&session_id).then(|| WaitingSessionPass::of(&target));
         let run_again =
             match backfill_one_session_history(inner.clone(), target, force_refresh).await {
                 Ok(()) => None,
@@ -11560,29 +11622,41 @@ async fn run_targeted_session_history_backfill(
         };
         // The slot is held through the wait: what is asked meanwhile is
         // owed, and the pass that answers it starts when the wait ends.
+        // Nothing of the registration is held through it.
         let wait = session_pass_wait(&session_id, started.elapsed(), again_in_a_row);
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
         let mut active = inner.targeted_session_backfills.lock().await;
-        if let Some(owed) = active.get_mut(&active_key).and_then(Option::take) {
-            target = owed.target;
-            // A pass that is run again is asked as it was, whatever else is
-            // owed.
-            force_refresh = owed.force_refresh || (run_again.is_some() && force_refresh);
-            // A burst during this pass requests one trailing read. New
-            // triggers during that read can request another, without polling
-            // or retaining one job per trigger.
-            drop(active);
-            continue;
-        }
-        if let Some(again) = run_again {
-            target = again;
-            drop(active);
-            continue;
-        }
-        active.remove(&active_key);
-        return first_error.map_or(Ok(()), Err);
+        // What is owed, and a pass that is run again, get the entry of
+        // their registration back here, after the wait: a registration
+        // that ended meanwhile runs nothing more. A pass that is run again
+        // is asked as it was, whatever else is owed.
+        let run_again_forced = run_again.is_some() && force_refresh;
+        let owed = active
+            .get_mut(&active_key)
+            .and_then(Option::take)
+            .and_then(|owed| {
+                let forced = owed.force_refresh || run_again_forced;
+                owed.pass
+                    .with_its_registration(&inner)
+                    .map(|target| (target, forced))
+            });
+        // A burst during a pass requests one trailing read. New triggers
+        // during that read can request another, without polling or
+        // retaining one job per trigger.
+        let next = owed.or_else(|| {
+            run_again
+                .and_then(|again| again.with_its_registration(&inner))
+                .map(|target| (target, force_refresh))
+        });
+        let Some((next_target, next_forced)) = next else {
+            active.remove(&active_key);
+            return first_error.map_or(Ok(()), Err);
+        };
+        target = next_target;
+        force_refresh = next_forced;
+        drop(active);
     }
 }
 
@@ -24218,7 +24292,7 @@ comms = true
                 .get(&key)
                 .and_then(Option::as_ref)
                 .is_some_and(|pending| pending
-                    .target
+                    .pass
                     .assistant_refresh
                     .permits_session(&session.to_string())),
             "a later positive-only trigger must preserve the queued negative reconciliation request"

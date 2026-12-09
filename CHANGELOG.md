@@ -1389,11 +1389,11 @@ them.
   answer; a refused response fails the callback it answers). The REST
   server refuses the request with `400` before any handler is handed its
   body. A body longer than its route takes is answered by the route as
-  too large, as before, and is read no further; where a host's own route
-  takes a longer body, such a key anywhere in it ends the reading of the
-  body with an error, and the request is answered `400` with its handler
-  not run. On the two webhook routes the secret is asked for first, as
-  before. The MCP
+  too large, as before, and is read no further; where a host raises the
+  body limit over the router, such a key or such nesting anywhere in a
+  longer body ends the reading of the body with an error, and the request
+  is answered `400` in plain text, its handler not run. On the two webhook
+  routes the secret is asked for first, as before. The MCP
   server and the mob's public MCP surface refuse the arguments of a tool
   call with `-32602`, and their stdio loops refuse a message as the RPC
   server does. The runtime's admission refuses an input that holds such a
@@ -1427,10 +1427,35 @@ them.
   the result and never shown to a model) is held to the same check. So is
   a callback tool's result handed to a suspended turn, where it is staged
   and where it is applied: one the session cannot keep is replaced by that
-  tool error, and the stored session never holds it. A tool that a host
-  writes can hand over such data. The runtime's admission refuses an
-  input that cannot be written as JSON, which a content block with such
-  data makes it.
+  tool error, and the stored session never holds it. So are the assistant
+  blocks a tool appends beside its result, as a session effect of its
+  outcome: a block of provider tool content, or a tool use block's
+  arguments, with such a key or such nesting was appended to the
+  transcript as it was handed over, and a turn suspended for a callback
+  kept it in the session document. The blocks are now checked where the
+  tool's outcome enters; with such a fault the blocks that call appends
+  are dropped and the call is answered with that tool error. A tool that
+  a host writes can hand over such data and such blocks; no tool of this
+  workspace appends a block that holds a free value. The runtime's
+  admission refuses an input that cannot be written as JSON, which a
+  content block with such data makes it.
+- Hooks: the payload a hook hands over with a denial was carried as it
+  was, into the `hook_denied` event and, for a denial in front of a tool
+  call, into the feedback the model is given for the call. A payload in
+  which an object uses a key that begins with `$serde_json::private::`,
+  or whose arrays and objects nest more than 96 deep
+  (`meerkat_core::MAX_JSON_NESTING`), counted alone, made an event that a
+  store could not read back as it was written, or not at all. Such a
+  payload is no longer carried: the event, and the error of a run that
+  the denial ends, hold no payload, and the model's feedback holds one
+  fixed sentence in the payload's place that names the fault. The payload
+  is dropped and not kept as text, so a consumer that reads a payload as
+  an object does not get a string in its place. The denial stands with
+  its hook, its reason code and its message, and one warning is logged
+  with the hook's id, the point and the kind of fault. A payload within
+  the bound is carried as before. Hooks are the host's configuration: a
+  payload comes from its in-process hook, from the command it names or
+  from the HTTP endpoint it names.
 - JSON from outside: a value whose arrays and objects nest near the depth
   the JSON layer reads (127) was taken and then kept inside a document
   that nests it deeper, a row, a message or an event, and that document
@@ -1439,7 +1464,8 @@ them.
   (`meerkat_core::MAX_JSON_NESTING`), counted from the root of the
   document that is checked: a request body or a line at a surface, an
   input as the runtime's admission writes it, the arguments of a tool
-  call, a tool result's structured data, its host data. The count is of
+  call, a tool result's structured data, its host data, the free value
+  of a block a tool appends, the payload of a hook's denial. The count is of
   that whole document, so the deepest value a door takes is the bound
   less the levels its document puts around the value: a parameter of a
   JSON-RPC request may nest 94 deep, the arguments of a tool call 96.

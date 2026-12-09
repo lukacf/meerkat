@@ -2958,6 +2958,92 @@ describe("MobHandle.manifestAgentMemory()", () => {
   });
 });
 
+describe("MobHandle.pendingAgentMemoryPromotions()", () => {
+  it("sends meta/agent_memory/pending_promotions and parses the promotions that wait", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({
+      realm: "example",
+      promotions: [
+        {
+          pending_id: "gate-pending-v2-abc-000001",
+          record_id: "mem-7",
+          scope_kind: "mob",
+          scope_key: "front-desk",
+          rationale: "every agent hands requests to that desk",
+          created_at_ms: 1_700_000_000_000,
+          gate: {
+            requested_approver: "archivist",
+            deadline_at_ms: 1_700_000_060_000,
+            added_later: 1,
+          },
+          source: {
+            form: "record",
+            scope_kind: "identity",
+            scope_key: "clerk",
+            owner: "clerk",
+            kind: "fact",
+            title: "The archive desk closes at noon on Fridays",
+            description: "",
+            body: "Requests handed in later wait until Monday.",
+            quarantine_reason: "llm_writes=quarantined policy",
+          },
+          added_later: true,
+        },
+        // A promotion whose gate has ended and whose source is gone.
+        {
+          pending_id: "gate-pending-v2-abc-000004",
+          record_id: "prop-2",
+          scope_kind: "mob",
+          scope_key: "front-desk",
+          rationale: null,
+          created_at_ms: 1_700_000_000_500,
+          gate: null,
+          source: null,
+        },
+      ],
+    }));
+
+    const waiting = await handle.pendingAgentMemoryPromotions({ realm: "example" });
+    await handle.pendingAgentMemoryPromotions();
+
+    assert.equal(calls[0].method, "meta/agent_memory/pending_promotions");
+    assert.deepEqual(calls[0].params, { realm: "example" });
+    assert.deepEqual(calls[1].params, {});
+    assert.deepEqual(waiting, [
+      {
+        pendingId: "gate-pending-v2-abc-000001",
+        recordId: "mem-7",
+        scopeKind: "mob",
+        scopeKey: "front-desk",
+        rationale: "every agent hands requests to that desk",
+        createdAtMs: 1_700_000_000_000,
+        gate: { requestedApprover: "archivist", deadlineAtMs: 1_700_000_060_000 },
+        source: {
+          form: "record",
+          scopeKind: "identity",
+          scopeKey: "clerk",
+          owner: "clerk",
+          kind: "fact",
+          title: "The archive desk closes at noon on Fridays",
+          description: "",
+          body: "Requests handed in later wait until Monday.",
+          quarantineReason: "llm_writes=quarantined policy",
+        },
+      },
+      {
+        pendingId: "gate-pending-v2-abc-000004",
+        recordId: "prop-2",
+        scopeKind: "mob",
+        scopeKey: "front-desk",
+        rationale: null,
+        createdAtMs: 1_700_000_000_500,
+        gate: null,
+        source: null,
+      },
+    ]);
+  });
+});
+
 describe("MobHandle.callTool()", () => {
   it("sends meta/call_tool with args", async () => {
     const { handle, calls, setResponse } = createMockRuntime();

@@ -1065,6 +1065,130 @@ export function parseAgentMemoryManifestResult(raw: unknown): AgentMemoryManifes
   };
 }
 
+/** The open gate a promotion into shared memory waits on. */
+export interface PendingPromotionGate {
+  /**
+   * The approver the gate names: the one id whose decision it takes.
+   * `null` names none.
+   */
+  readonly requestedApprover: string | null;
+  /** When the gate ends undecided. A timeout approves nothing. */
+  readonly deadlineAtMs: number;
+}
+
+/**
+ * What a promotion would publish, whole. `form` is `"record"` (a note that
+ * waits for a review in its own scope) or `"proposal"` (a proposal an agent
+ * filed for a shared scope). `owner` is the agent the source belongs to,
+ * where one is named. The title, description and body are content an agent
+ * wrote, possibly from a session that read untrusted material: show them as
+ * data and do not paste them into an agent's ordinary input.
+ */
+export interface PendingPromotionSource {
+  readonly form: string;
+  readonly scopeKind: string;
+  readonly scopeKey: string;
+  readonly owner: string | null;
+  readonly kind: string;
+  readonly title: string;
+  readonly description: string;
+  readonly body: string;
+  /** Why the source was set aside, where a reason is kept. */
+  readonly quarantineReason: string | null;
+}
+
+/**
+ * One promotion into shared memory that waits on a gating decision.
+ * `pendingId` is the gate's id: what a decision names. `recordId` is the id
+ * of the source, and `scopeKind`/`scopeKey` name the scope the promotion
+ * would publish into. `gate` is `null` once the gate has ended and the
+ * promotion is not settled: nothing decides it then. `source` is `null`
+ * when the store no longer holds the source. The rationale is the steward
+ * model's text: data, like the source.
+ */
+export interface PendingMemoryPromotion {
+  readonly pendingId: string;
+  readonly recordId: string;
+  readonly scopeKind: string;
+  readonly scopeKey: string;
+  readonly rationale: string | null;
+  readonly createdAtMs: number;
+  readonly gate: PendingPromotionGate | null;
+  readonly source: PendingPromotionSource | null;
+}
+
+/** Envelope returned by meta/agent_memory/pending_promotions. */
+export interface PendingMemoryPromotionsResult {
+  readonly realm: string;
+  readonly promotions: readonly PendingMemoryPromotion[];
+}
+
+function stringOrNullField(
+  d: Record<string, unknown>,
+  field: string,
+  label: string,
+): string | null {
+  const value = d[field] ?? null;
+  if (value !== null && typeof value !== "string") {
+    throw new Error(`${label}.${field} must be a string or null`);
+  }
+  return value;
+}
+
+export function parsePendingPromotionGate(raw: unknown): PendingPromotionGate {
+  const d = asRecord(raw);
+  return {
+    requestedApprover: stringOrNullField(d, "requested_approver", "pending_promotion_gate"),
+    deadlineAtMs: requiredNumberField(d, "deadline_at_ms", "pending_promotion_gate"),
+  };
+}
+
+export function parsePendingPromotionSource(raw: unknown): PendingPromotionSource {
+  const d = asRecord(raw);
+  const label = "pending_promotion_source";
+  return {
+    form: requiredStringField(d, "form", label),
+    scopeKind: requiredStringField(d, "scope_kind", label),
+    scopeKey: stringField(d, "scope_key", label),
+    owner: stringOrNullField(d, "owner", label),
+    kind: requiredStringField(d, "kind", label),
+    title: stringField(d, "title", label),
+    description: stringField(d, "description", label),
+    body: stringField(d, "body", label),
+    quarantineReason: stringOrNullField(d, "quarantine_reason", label),
+  };
+}
+
+export function parsePendingMemoryPromotion(raw: unknown): PendingMemoryPromotion {
+  const d = asRecord(raw);
+  const label = "pending_memory_promotion";
+  const gate = d.gate ?? null;
+  const source = d.source ?? null;
+  return {
+    pendingId: requiredStringField(d, "pending_id", label),
+    recordId: requiredStringField(d, "record_id", label),
+    scopeKind: requiredStringField(d, "scope_kind", label),
+    scopeKey: stringField(d, "scope_key", label),
+    rationale: stringOrNullField(d, "rationale", label),
+    createdAtMs: requiredNumberField(d, "created_at_ms", label),
+    gate: gate === null ? null : parsePendingPromotionGate(gate),
+    source: source === null ? null : parsePendingPromotionSource(source),
+  };
+}
+
+export function parsePendingMemoryPromotionsResult(
+  raw: unknown,
+): PendingMemoryPromotionsResult {
+  const d = asRecord(raw);
+  if (!Array.isArray(d.promotions)) {
+    throw new Error("pending_memory_promotions_result.promotions must be an array");
+  }
+  return {
+    realm: requiredStringField(d, "realm", "pending_memory_promotions_result"),
+    promotions: d.promotions.map(parsePendingMemoryPromotion),
+  };
+}
+
 // -- MemoryStoreInfo ------------------------------------------------------
 
 export interface MemoryStoreInfo {

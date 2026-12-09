@@ -144,7 +144,7 @@ Escalation goes to a configured successor approver. Withdrawing the original pen
 }
 ```
 
-Approval by the original `actor_id` is rejected. When `requested_approver` is set, every decision must come from that approver. Escalation creates a successor pending entry and returns its ID in `next_pending_id`; routing is described above.
+Approval by the original `actor_id` is rejected. When `requested_approver` is set, every decision must come from that approver: a decision made as another id is refused and changes nothing, over stdio with `-32602` (on main after Meta 0.9.21 with `data.kind` `approver_mismatch`). Escalation creates a successor pending entry and returns its ID in `next_pending_id`; routing is described above.
 
 ## Withdrawal
 
@@ -182,7 +182,7 @@ The current runtime writes these event types:
 - `timeout_fallback`
 - `request_withdrawn`
 
-The audit log and pending queue are bounded runtime collections. They are not the unified event stream. They survive a restart where the runtime keeps the gating state (see [Pending approval](#pending-approval)).
+The audit log and pending queue are bounded runtime collections: each keeps its newest 512 entries. A pending request raised while 512 already wait drops the oldest one without a decision, an audit row or a notice, so that request can no longer be decided (a decision of it answers an unknown id). They are not the unified event stream. They survive a restart where the runtime keeps the gating state (see [Pending approval](#pending-approval)).
 
 
 ### Reading audit changes

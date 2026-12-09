@@ -41,7 +41,8 @@ pub use bridge::{
     BridgeDelivery, BridgeError, BridgeMemberReload, BridgeTurnError, BridgeTurnReceipt,
     CommittedBoundaryRecoverer, CommittedBoundaryRepair, CompactionFloorRegistry,
     ControllerPinSource, CoreBrokenMember, CoreIdentityEntry, CoreMember, CoreNameKind,
-    DeclaredIdentity, DeclaredIdentityAnswer, DeclaredIdentityBuild, DeclaredRosterAnswer,
+    DeclaredIdentity, DeclaredIdentityAnswer, DeclaredIdentityBuild, DeclaredIdentityPreview,
+    DeclaredIdentityResume, DeclaredRosterAnswer, DeclaredRosterPreviewAnswer,
     DeclaredRosterRequest, GOVERNED_SUBMISSION_RECEIPT_VERSION, GovernedAdmission,
     GovernedAdmissionRecord, GovernedBindContext, GovernedBindError, GovernedBindRefusal,
     GovernedBindRefusalKind, GovernedDelivery, GovernedDeliveryCustody, GovernedEntryFence,
@@ -51,7 +52,7 @@ pub use bridge::{
     MemberLifecycleFactRecord, MemberLifecycleJournalHead, MemberLifecycleJournalPage,
     MemberRuntimeBinding, MemberStanding, MobSessionBridge, NativeInputAdmissionSettlement,
     QueuedMemberInputs, ResumeRejectionKind, ResumeSessionOutcome, SessionBridge,
-    UnlistedIdentityAnswer,
+    StoredSessionStanding, UnlistedIdentityAnswer,
 };
 pub use build_preparer::IdentityBuildPreparer;
 pub use contracts::*;
@@ -88,7 +89,9 @@ pub(crate) use runtime::NotServedHere;
 pub use runtime::live_binding_runtime_id;
 pub use runtime::{
     GovernedSendOutcome, IdentityFirstRuntimeContext, IdentityRuntime, IdentityRuntimeConfig,
-    IdentityRuntimeError, UnresumableReason, WakeHold, wire_cross_mob_by_identity,
+    IdentityRuntimeError, LaunchChange, LaunchChangeKind, LaunchChangeReason, LaunchPreview,
+    LaunchPreviewEntry, LaunchRole, LaunchSession, LaunchSessionReason, LaunchSessionState,
+    UnresumableReason, WakeHold, wire_cross_mob_by_identity,
 };
 pub use types::*;
 

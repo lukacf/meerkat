@@ -437,6 +437,7 @@ ci-lanes-selftest-evidence:
 	@scripts/test-setup-sccache-ci.sh
 	@scripts/test-ci-release-downloads.sh
 	@scripts/test-install-ripgrep.sh
+	@scripts/test-install-actionlint.sh
 
 ci-lanes-selftest-readers:
 	@echo "$(GREEN)Checking the non-Rust reader inventory against the Rust sources...$(NC)"
@@ -616,12 +617,12 @@ buildbuddy-ci-full-warm: buildbuddy-doctor
 	@scripts/buildbuddy-ci-full --warm
 
 # Full CI pipeline - runs the required deterministic lanes plus build policy checks
-ci: docs-check fmt-check verify-lock-consistency verify-bazel-locks legacy-surface-gate session-control-gate turbo-s-oracle-gate deprecated-backend-gate bridge-no-responsestatus-gate sync-meerkat-dogma-skill-docs verify-version-parity verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment verify-sdk-wrapper-freshness verify-machine-poster-coverage verify-fixture-mint-generator check-rust-release-packaging-contract check-rust-release-packaging machine-check-drift machine-authority-docs-gate runtime-authority-bypass storage-ambient-gate wrapper-forwarding-gate lint lint-feature-matrix test-unit test-int e2e-fast e2e-system test-minimal test-feature-matrix test-surface-modularity seam-inventory rmat-audit audit-generated-headers audit protocol-check-drift semver-breaks-selftest path-classifier-selftest tlc-lane-selftest release-test-code-guards-selftest
+ci: docs-check fmt-check workflow-lint verify-lock-consistency verify-bazel-locks legacy-surface-gate session-control-gate turbo-s-oracle-gate deprecated-backend-gate bridge-no-responsestatus-gate sync-meerkat-dogma-skill-docs verify-version-parity verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment verify-sdk-wrapper-freshness verify-machine-poster-coverage verify-fixture-mint-generator check-rust-release-packaging-contract check-rust-release-packaging machine-check-drift machine-authority-docs-gate runtime-authority-bypass storage-ambient-gate wrapper-forwarding-gate lint lint-feature-matrix test-unit test-int e2e-fast e2e-system test-minimal test-feature-matrix test-surface-modularity seam-inventory rmat-audit audit-generated-headers audit protocol-check-drift semver-breaks-selftest path-classifier-selftest tlc-lane-selftest release-test-code-guards-selftest
 	@echo "$(GREEN)CI pipeline complete!$(NC)"
 
 # Developer smoke CI pipeline for faster pre-release iteration.
 # Keeps core validation, skips full feature matrix clippy/test expansion.
-ci-smoke: docs-check fmt-check verify-lock-consistency verify-bazel-locks legacy-surface-gate session-control-gate turbo-s-oracle-gate deprecated-backend-gate bridge-no-responsestatus-gate sync-meerkat-dogma-skill-docs verify-version-parity verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment verify-sdk-wrapper-freshness verify-machine-poster-coverage verify-fixture-mint-generator check-rust-release-packaging-contract check-rust-release-packaging machine-check-drift machine-authority-docs-gate runtime-authority-bypass storage-ambient-gate wrapper-forwarding-gate lint test-unit test-int e2e-fast e2e-system test-minimal seam-inventory rmat-audit audit-generated-headers audit protocol-check-drift semver-breaks-selftest path-classifier-selftest tlc-lane-selftest release-test-code-guards-selftest
+ci-smoke: docs-check fmt-check workflow-lint verify-lock-consistency verify-bazel-locks legacy-surface-gate session-control-gate turbo-s-oracle-gate deprecated-backend-gate bridge-no-responsestatus-gate sync-meerkat-dogma-skill-docs verify-version-parity verify-schema-freshness verify-sdk-codegen-freshness verify-sdk-event-inventory verify-rpc-surface-alignment verify-rest-surface-alignment verify-sdk-wrapper-freshness verify-machine-poster-coverage verify-fixture-mint-generator check-rust-release-packaging-contract check-rust-release-packaging machine-check-drift machine-authority-docs-gate runtime-authority-bypass storage-ambient-gate wrapper-forwarding-gate lint test-unit test-int e2e-fast e2e-system test-minimal seam-inventory rmat-audit audit-generated-headers audit protocol-check-drift semver-breaks-selftest path-classifier-selftest tlc-lane-selftest release-test-code-guards-selftest
 	@echo "$(GREEN)CI smoke pipeline complete!$(NC)"
 
 # Milestone 0 gate: ensure legacy public surface names are either removed
@@ -646,6 +647,36 @@ turbo-s-oracle-gate:
 deprecated-backend-gate:
 	@echo "$(GREEN)Checking for deprecated backend references...$(NC)"
 	@scripts/deprecated_backend_scan.sh
+
+# Lint every workflow under .github/workflows, and through them the local
+# actions they use (a step that takes one through the release tooling
+# checkout included), with the pinned actionlint release: an expression that
+# names a context its key does not have, an unknown key, a `needs` on a job
+# that does not exist, an input a local action or a reusable workflow does not
+# declare, a configuration variable .github/actionlint.yaml does not list.
+# The lint's own checks fail what the linter passes over: a step whose local
+# action the linter looked up and did not find (read from its debug output,
+# however the step is written), a `uses` that holds an expression (read from
+# the file's lines; scripts/workflow-lint.sh names the forms it reads), a
+# local action the linter read for no workflow, an ignore in the lint's
+# configuration, a workflow started by `pull_request_target`, an event of
+# `on:` that is no plain name, a configuration line that is no plain key or
+# item, and a step through the release tooling checkout that is not
+# `uses: ./.release-tooling/<path>` on one line. Not read: the steps inside
+# a composite action, the `run:` scripts, the inputs of another repository's
+# action, and whether a `secrets.` name exists.
+# The target is a step of the required `Builder check` and of ci.yml's
+# Format + governance job.
+# The fixture test runs first: the same command must still fail on each
+# defect under scripts/tests/fixtures/workflow-lint. Without the pinned
+# binary the target fails and says so, it never passes unrun:
+# scripts/install-actionlint.sh installs it (sha256-checked), and ACTIONLINT
+# names another binary of that version.
+.PHONY: workflow-lint
+workflow-lint:
+	@echo "$(GREEN)Linting the GitHub Actions workflow files...$(NC)"
+	@scripts/test-workflow-lint.sh
+	@scripts/workflow-lint.sh
 
 # W2-F bridge-classifier gate: supervisor_bridge / local_bridge / bridge
 # wire types must not re-interpret `ResponseStatus`. Every terminal-vs-progress
@@ -1375,6 +1406,7 @@ help:
 	@echo "  $(GREEN)lint-feature-matrix$(NC)- Run clippy across key feature combinations"
 	@echo "  $(GREEN)fmt$(NC)           - Fix code formatting"
 	@echo "  $(GREEN)fmt-check$(NC)     - Check code formatting"
+	@echo "  $(GREEN)workflow-lint$(NC) - Lint the GitHub Actions workflow files with the pinned actionlint"
 	@echo "  $(GREEN)audit$(NC)         - Run security audit (cargo-deny)"
 	@echo "  $(GREEN)rust-lane-doctor$(NC)- Check Rust lane isolation and filtered test lanes"
 	@echo "  $(GREEN)buildbuddy-install$(NC)- Install pinned optional BuildBuddy CLI"

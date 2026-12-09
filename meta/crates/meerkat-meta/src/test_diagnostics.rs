@@ -157,12 +157,20 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
 }
 
 pub(crate) async fn capture_warnings<T>(future: impl Future<Output = T>) -> (T, String) {
+    capture_at(tracing::Level::WARN, future).await
+}
+
+/// What `future` logs at `level` and above, beside its output.
+pub(crate) async fn capture_at<T>(
+    level: tracing::Level,
+    future: impl Future<Output = T>,
+) -> (T, String) {
     use tracing::instrument::WithSubscriber;
 
     let writer = CaptureWriter::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(writer.clone())
-        .with_max_level(tracing::Level::WARN)
+        .with_max_level(level)
         .with_ansi(false)
         .without_time()
         .finish();

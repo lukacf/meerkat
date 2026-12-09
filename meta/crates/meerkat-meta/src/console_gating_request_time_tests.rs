@@ -58,3 +58,20 @@ fn a_requests_time_is_the_time_of_the_row_that_opens_its_action() {
     assert_eq!(times.made_at("action-decided"), None);
     assert_eq!(times.made_at("action-the-audit-never-held"), None);
 }
+
+/// A request the gating owner refused at its bound of requests that wait
+/// opens with the row of that refusal, as one a conflict blocked opens with
+/// the row of the block: the request's time is that row's. Without it the
+/// time is not known, and a row whose time is not known is shown to the
+/// administrator only under a name that was ever private.
+#[test]
+fn a_refused_requests_time_is_the_time_of_its_refusal() {
+    let audit = [row(
+        "pending_limit_blocked",
+        "action-refused",
+        90,
+        json!({}),
+    )];
+    let times = GatingRequestTimes::of(&audit, crate::unified_runtime::OtherMobsServed::NotKnown);
+    assert_eq!(times.made_at("action-refused"), Some(90));
+}

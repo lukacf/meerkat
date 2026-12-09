@@ -1323,8 +1323,9 @@ pub(crate) enum GatingRequestStanding {
         approval: Option<GatingRecordedApproval>,
     },
     /// The owner holds no request under the id and keeps no audit row of
-    /// its end: a request it was never told of, one dropped at the bound on
-    /// pending requests, or one whose end has left the bounded audit.
+    /// its end: a request it was never told of, one the owner of a release
+    /// up to 0.9.21 dropped at its bound on pending requests, or one whose
+    /// end has left the bounded audit.
     NotKnown,
 }
 
@@ -1988,6 +1989,10 @@ const GATING_ID_FORMAT: &str = "v2";
 const GATING_IDS_PER_EVALUATION: u64 = 4;
 /// Identities one decision can mint: an escalation successor and two audit records.
 const GATING_IDS_PER_DECISION: u64 = 3;
+/// How many requests that wait for a decision the gating owner keeps. At
+/// this bound an evaluation that would raise another is refused with a safe
+/// draft (`pending_limit_reached`); a request that waits is never ended to
+/// make room for another.
 const GATING_PENDING_MAX_RETAINED: usize = 512;
 const MEMORY_ASSERTIONS_MAX_RETAINED: usize = 4_096;
 const MEMORY_SUPPORTED_STORES: [&str; 5] = [

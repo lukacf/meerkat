@@ -988,8 +988,8 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
         tlc_audits
             .get("timeout-minutes")
             .and_then(serde_json::Value::as_u64),
-        Some(30),
-        "a TLC shard times out at 30 minutes, as in ci.yml"
+        Some(60),
+        "a TLC shard times out at 60 minutes, as in ci.yml"
     );
     let tlc_audits_text = job_step_text(tlc_audits);
     for required in [
@@ -1847,8 +1847,8 @@ fn ci_runs_the_bounded_tlc_audits_on_machine_authority_changes() {
     assert_eq!(
         job.get("timeout-minutes")
             .and_then(serde_json::Value::as_u64),
-        Some(30),
-        "a TLC shard times out at 30 minutes: a shard (audits-r) has run past 20 hosted"
+        Some(60),
+        "a TLC shard times out at 60 minutes: a shard (audits-az) needs about 35 hosted"
     );
     let job_text = job_step_text(job);
     for required in [

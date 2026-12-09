@@ -1246,8 +1246,15 @@ jobs:
     # restore's last_refresh and refresh_attempt, which nothing reads (797 s
     # of it locally). The auth CI profile samples them now: audits-s takes
     # 396 s locally (that audit 87 s), about 1100 s at that push's 2.77x.
-    # 30 leaves headroom.
-    timeout-minutes: 30
+    # 30 left headroom for those. On main push 48390316746 the limit then
+    # cancelled audits-az without a verdict: its one audit, the peer message
+    # supersede audit, passed in 8m46s one push earlier (48358054084) and
+    # generated four to eight times the states in every profile after the
+    # machine models began to keep the meaning of their phase guards
+    # (6,659,279 states where it had 806,951 in its largest configuration,
+    # 11m42s where it had 73 s), so the whole audit needs about 35 minutes.
+    # 60 holds that with room; the other 52 shards ended inside 15 minutes.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

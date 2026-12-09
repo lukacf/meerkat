@@ -943,6 +943,14 @@ them.
   110 minutes in the second its tests had passed and the two Connect
   closure-test rows reached 107 to 115 minutes of 120. CI only.
 
+- A shard of the `Bounded TLC audits` job gets 60 minutes (was 30). The peer
+  message supersede audit generates four to eight times the states in every
+  configuration since the machine models keep the meaning of their phase
+  guards, and needs about 35 minutes where it took under nine. The shard
+  that holds it, `audits-az`, was cancelled at 30 on one push with no
+  verdict and no finding printed: the limit had no room for it. The same
+  limit in the reusable Cargo workflow moves with it. CI only.
+
 - A mob that is stopped or completed keeps its actor when a bound member host
   declares another capability record. Every status answer of a member host
   declares the host's whole capability record, and a mob asks each of its

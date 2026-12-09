@@ -959,7 +959,7 @@ jobs:
 
   # The lane's hand-written audits, one shard per job, as ci.yml's
   # tlc-audits job runs them: a shard needs only a JDK and the TLC jar (the
-  # audit parts never run xtask) and runs under that job's 30-minute limit.
+  # audit parts never run xtask) and runs under that job's 60-minute limit.
   # The matrix is the lane's own shard list, which the changes job reads
   # from the lane script: this workflow names no shard, and a new shard
   # needs no edit here. A run over a machine-authority change starts one
@@ -970,7 +970,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.machine_authority_changed == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

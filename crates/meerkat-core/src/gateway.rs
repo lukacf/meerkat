@@ -2454,6 +2454,120 @@ mod tests {
         }
     }
 
+    /// A source that is not exact and counts how often it is listed; it can
+    /// be told to panic on its next listing.
+    struct CountedInexactSource {
+        inner: MutableMockDispatcher,
+        listings: std::sync::atomic::AtomicUsize,
+        panic_next: AtomicBool,
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl AgentToolDispatcher for CountedInexactSource {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            self.listings.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                !self.panic_next.swap(false, Ordering::SeqCst),
+                "the source fails in the middle of a listing"
+            );
+            self.inner.tools()
+        }
+
+        async fn dispatch(
+            &self,
+            call: ToolCallView<'_>,
+        ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+            self.inner.dispatch(call).await
+        }
+    }
+
+    fn two_levels_over(source: &Arc<CountedInexactSource>) -> DynamicToolComposite {
+        let inner = DynamicToolComposite::new(vec![
+            Arc::clone(source) as Arc<dyn AgentToolDispatcher>,
+            Arc::new(MockDispatcher::new("inner", &["inner_tool"])),
+        ]);
+        DynamicToolComposite::new(vec![
+            Arc::new(inner) as Arc<dyn AgentToolDispatcher>,
+            Arc::new(MockDispatcher::new("outer", &["outer_tool"])),
+        ])
+    }
+
+    fn listed_names(catalog: &[ToolCatalogEntry]) -> Vec<String> {
+        let mut names: Vec<String> = catalog
+            .iter()
+            .map(|entry| entry.tool.name.to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// One listing lists a source once, however many composed levels ask for
+    /// it, and what it recorded ends with it: the next listing asks the
+    /// source again and lists a tool the source gained in between.
+    #[test]
+    fn a_listing_lists_each_source_once_and_keeps_nothing_after_it() {
+        let source = Arc::new(CountedInexactSource {
+            inner: MutableMockDispatcher::new("source", &["first"]),
+            listings: std::sync::atomic::AtomicUsize::new(0),
+            panic_next: AtomicBool::new(false),
+        });
+        let outer = two_levels_over(&source);
+
+        let catalog = outer.tool_catalog();
+        assert_eq!(
+            listed_names(&catalog),
+            ["first", "inner_tool", "outer_tool"]
+        );
+        let per_listing = source.listings.swap(0, Ordering::SeqCst);
+        assert!(
+            per_listing <= 2,
+            "one listing listed the source {per_listing} times"
+        );
+
+        source.inner.add_tool("second");
+        let catalog = outer.tool_catalog();
+        assert_eq!(
+            listed_names(&catalog),
+            ["first", "inner_tool", "outer_tool", "second"]
+        );
+        assert_eq!(
+            source.listings.load(Ordering::SeqCst),
+            per_listing,
+            "the next listing asks the source again"
+        );
+    }
+
+    /// A listing that unwinds in the middle leaves nothing behind: the next
+    /// listing asks every source again and lists what each holds now.
+    #[test]
+    fn a_listing_that_fails_midway_keeps_nothing() {
+        let source = Arc::new(CountedInexactSource {
+            inner: MutableMockDispatcher::new("source", &["first"]),
+            listings: std::sync::atomic::AtomicUsize::new(0),
+            panic_next: AtomicBool::new(false),
+        });
+        let outer = two_levels_over(&source);
+        let per_listing = {
+            let _ = outer.tool_catalog();
+            source.listings.swap(0, Ordering::SeqCst)
+        };
+
+        source.panic_next.store(true, Ordering::SeqCst);
+        let failed =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| outer.tool_catalog()));
+        assert!(failed.is_err(), "the failing source ends the listing");
+        source.listings.store(0, Ordering::SeqCst);
+
+        source.inner.add_tool("second");
+        let catalog = outer.tool_catalog();
+        assert_eq!(
+            listed_names(&catalog),
+            ["first", "inner_tool", "outer_tool", "second"]
+        );
+        assert_eq!(source.listings.load(Ordering::SeqCst), per_listing);
+    }
+
     #[test]
     fn test_gateway_merges_tools() {
         let base = Arc::new(MockDispatcher::new("base", &["task_create", "task_list"]));

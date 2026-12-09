@@ -163,6 +163,22 @@ describe("alertRefusal", () => {
     expect(alertRefusal(notPending())).toEqual({ kind: "not_accepted", words: ALERT_REFUSAL_WORDS.not_accepted, detail: "gating decision failed" });
   });
 
+  it("reads a field the gateway named in an acknowledgement as a refusal of its own, in the alert's own words", () => {
+    // An acknowledgement holds nothing a person fills in: the field is kept
+    // out of the words, and the gateway's sentence is the detail.
+    expect(alertRefusal(rpcError(
+      -32602, { kind: "decision_field_invalid", field: { name: "presented_digest" }, reason: "malformed" }, "invalid presented_digest: not a digest",
+    ))).toEqual({ kind: "field_invalid", words: ALERT_REFUSAL_WORDS.field_invalid, detail: "invalid presented_digest: not a digest" });
+    // A rule or a field a later gateway writes is the plain refusal it was before fields were named.
+    for (const data of [
+      { kind: "decision_field_invalid", field: { name: "presented_digest" }, reason: "shown_too_long_ago" },
+      { kind: "decision_field_invalid", field: { name: "seen_at" }, reason: "malformed" },
+    ]) {
+      expect(alertRefusal(rpcError(-32602, data, "the alert was shown too long ago")))
+        .toEqual({ kind: "not_accepted", words: ALERT_REFUSAL_WORDS.not_accepted, detail: "the alert was shown too long ago" });
+    }
+  });
+
   it("keeps only the kind of a refusal it does not know, and reads no refusal into a failure", () => {
     expect(alertRefusal(refusedError("held_elsewhere"))).toEqual({
       kind: "not_taken", words: ALERT_REFUSAL_WORDS.not_taken, detail: "The gateway's refusal: held_elsewhere",
@@ -296,6 +312,36 @@ describe("createAlertResource", () => {
     expect(listed.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind: "not_accepted" } });
     expect(listed.resource.getSnapshot().alerts.length).toBe(1);
     listed.resource.dispose();
+  });
+
+  it("settles a field the gateway named in an acknowledgement by the next read too, and offers no acknowledge that would send nothing meanwhile", async () => {
+    // An acknowledgement holds nothing a person corrects, so its card waits
+    // for the read as it does after a refusal that names no reason: it
+    // reads as sending until then, and a second press sends nothing.
+    let release: (() => void) | undefined;
+    const held = resourceOver({
+      decide: () => { throw rpcError(-32602, { kind: "decision_field_invalid", field: { name: "presented_digest" }, reason: "malformed" }, "invalid presented_digest: not a digest"); },
+      load: async () => {
+        if (held.state.loads === 2) await new Promise<void>((resolve) => { release = resolve; });
+        return { alerts: held.state.list };
+      },
+    });
+    await tick();
+    const refused = held.resource.acknowledge(PENDING_ID);
+    await tick();
+    expect(held.state.loads).toBe(2);
+    expect(held.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "submitting" });
+    const pressedAgain = held.resource.acknowledge(PENDING_ID);
+    await tick();
+    expect(held.state.sent).toHaveLength(1);
+    release?.(); await refused; await pressedAgain;
+    expect(held.state.sent).toHaveLength(1);
+    expect(held.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind: "field_invalid", detail: "invalid presented_digest: not a digest" } });
+    expect(held.resource.getSnapshot().alerts.length).toBe(1);
+    // After the read the card offers the acknowledgement again, and it is sent.
+    await held.resource.acknowledge(PENDING_ID);
+    expect(held.state.sent).toHaveLength(2);
+    held.resource.dispose();
   });
 
   it("holds every card read-only once the gateway says the person may not decide", async () => {

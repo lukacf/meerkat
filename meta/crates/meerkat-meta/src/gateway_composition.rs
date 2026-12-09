@@ -3043,17 +3043,20 @@ mod tests {
     /// applied as it restored its gating state, although it registers after
     /// the restore. A launch restores that state before any observer
     /// exists, so the notices of the restore are held for the first one.
+    /// The launch keeps its gating state across restarts, so the observer is
+    /// told as it is told of every end there: by a task of the runtime, once
+    /// the state that records the timeout is written. The row waits for
+    /// that telling.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_first_gating_observer_is_told_of_the_timeouts_applied_at_restore()
     -> Result<(), Box<dyn std::error::Error>> {
-        #[derive(Default)]
-        struct Told(std::sync::Mutex<Vec<(String, String)>>);
+        /// Hands each notice it is told to the row.
+        struct Told(tokio::sync::mpsc::UnboundedSender<(String, String)>);
         impl crate::runtime::GatingResolutionObserver for Told {
             fn on_gating_resolution(&self, notice: &crate::runtime::GatingResolutionNotice) {
-                self.0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((notice.pending_id.clone(), notice.cause.clone()));
+                let _ = self
+                    .0
+                    .send((notice.pending_id.clone(), notice.cause.clone()));
             }
         }
 
@@ -3067,17 +3070,17 @@ mod tests {
             Arc::clone(&state.metadata),
         )
         .await?;
-        let told = Arc::new(Told::default());
+        let (told, mut notices) = tokio::sync::mpsc::unbounded_channel();
         launch
             .runtime()
-            .register_gating_resolution_observer(told.clone())
+            .register_gating_resolution_observer(Arc::new(Told(told)))
             .await;
-        let heard = told
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let first = tokio::time::timeout(Duration::from_secs(60), notices.recv()).await;
         let _ = launch.runtime().shutdown().await;
+        let mut heard: Vec<(String, String)> = first.ok().flatten().into_iter().collect();
+        while let Ok(more) = notices.try_recv() {
+            heard.push(more);
+        }
         assert_eq!(
             heard,
             vec![(state.overdue.clone(), "timeout_fallback".to_string())],

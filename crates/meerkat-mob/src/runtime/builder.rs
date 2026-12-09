@@ -9198,7 +9198,9 @@ impl MobBuilder {
     }
 
     /// Bind create-time owner bridge-session lifecycle through generated
-    /// `MobMachine` authority.
+    /// `MobMachine` authority. The create writes the binding with the mob's
+    /// creation, in one step of the storage: it leaves the creation with
+    /// its owner binding, or neither.
     #[doc(hidden)]
     pub fn with_owner_bridge_session_create_authority(
         mut self,
@@ -9893,8 +9895,9 @@ impl MobBuilder {
     /// is asked first: the definition, the host's services, and the
     /// supervisor's participant name, which a live mob under the same id
     /// holds. A create refused there has written nothing. Once the mob's
-    /// creation is written (its first event and its creation record, in one
-    /// step), the mob exists in the storage. A create that fails after that
+    /// creation is written (its first event, its creation record and, for a
+    /// mob bound to an owner session, that binding, all in one step), the
+    /// mob exists in the storage. A create that fails after that
     /// step (the host's activation hook refuses, a store write fails) is
     /// answered its error and leaves the mob created and not started: a
     /// retry of `create` over the same storage is refused because the
@@ -10203,8 +10206,10 @@ impl MobBuilder {
                     }
                     wrote_claim_verifier.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
-                // The mob's first event, MobCreated, and its creation record
-                // commit together.
+                // The mob's first event, MobCreated, its creation record and,
+                // for a mob bound to an owner session, that binding commit
+                // together: the storage holds the creation with its owner
+                // binding or neither.
                 let definition_for_event = (*definition).clone();
                 storage
                     .events
@@ -10216,6 +10221,11 @@ impl MobBuilder {
                                 definition: Box::new(definition_for_event),
                             },
                         },
+                        owner_bridge_event.map(|kind| NewMobEvent {
+                            mob_id: definition.id.clone(),
+                            timestamp: None,
+                            kind,
+                        }),
                         incarnation,
                         &provenance,
                     )
@@ -10232,16 +10242,6 @@ impl MobBuilder {
                     allow_ephemeral_sessions,
                     controlling_acceptor: controlling_acceptor.clone(),
                 });
-                if let Some(owner_bridge_event) = owner_bridge_event {
-                    storage
-                        .events
-                        .append(NewMobEvent {
-                            mob_id: definition.id.clone(),
-                            timestamp: None,
-                            kind: owner_bridge_event,
-                        })
-                        .await?;
-                }
                 Self::sync_definition_with_spec_store(&storage, definition.as_ref(), 1).await?;
                 Self::commit_supervisor_authority_for_create(
                     &storage.runtime_metadata,

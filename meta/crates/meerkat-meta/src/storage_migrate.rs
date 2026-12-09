@@ -2586,6 +2586,13 @@ fn age_days(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// The size in bytes (recursive for a directory) and the age in whole days
+/// (from the modification time) of the registered artifact at `path`: the
+/// two numbers `storage-prune` reports for it.
+pub(crate) fn artifact_size_and_age_days(path: &Path) -> (u64, u64) {
+    (recursive_size(path), age_days(path))
+}
+
 fn artifact_kind(name: &str) -> Option<PruneArtifactKind> {
     if is_registered_backup_artifact_name(name) {
         Some(PruneArtifactKind::BackupArtifact)

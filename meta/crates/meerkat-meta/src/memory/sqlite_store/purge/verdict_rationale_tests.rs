@@ -21,12 +21,14 @@ type RowResult = Result<(), Box<dyn Error>>;
 const REALM: &str = "team";
 const PORTER: &str = "porter";
 
-/// What only the door note and the steward's words about it hold.
-const DOOR_CODE: &str = "4711";
+/// What only the door note and the steward's words about it hold. It is a
+/// word and no number: a record's id holds a time in digits, and a number
+/// could turn up inside one.
+const DOOR_CODE: &str = "kestrel";
 
 /// The steward's words about the door note.
 const WORDS_ABOUT_THE_DOOR: &str =
-    "No reply leaned on the note that the side door opens with 4711.";
+    "No reply leaned on the note that the side door opens with the word kestrel.";
 
 fn porter() -> MemoryScope {
     MemoryScope::Identity {
@@ -144,13 +146,21 @@ async fn a_purge_blanks_the_rationale_of_the_verdicts_on_the_record_and_on_the_v
 -> RowResult {
     let dir = tempfile::tempdir()?;
     let store = SqliteAgentMemoryStore::open(dir.path())?;
-    let first = remembered(&store, "Side door", "The side door opens with 4711.").await?;
+    let first = remembered(
+        &store,
+        "Side door",
+        "The side door opens with the word kestrel.",
+    )
+    .await?;
     judged_dead_weight(&store, "dream-1", &first, WORDS_ABOUT_THE_DOOR).await?;
     let second = store
         .supersede_authored(
             &porter(),
             &first,
-            note("Side door", "Since March the side door opens with 4711."),
+            note(
+                "Side door",
+                "Since March the side door opens with the word kestrel.",
+            ),
             by_the_porter(),
         )
         .await?
@@ -159,7 +169,7 @@ async fn a_purge_blanks_the_rationale_of_the_verdicts_on_the_record_and_on_the_v
         &store,
         "dream-2",
         &second,
-        "Still unused: the side door and its 4711.",
+        "Still unused: the side door and its word kestrel.",
     )
     .await?;
     let kept = remembered(&store, "Bin day", "The bins go out on Thursday.").await?;
@@ -206,7 +216,12 @@ async fn a_purge_blanks_the_rationale_of_the_verdicts_on_the_record_and_on_the_v
 async fn a_purge_blanks_the_rationale_an_earlier_purge_left_in_its_realm() -> RowResult {
     let dir = tempfile::tempdir()?;
     let store = SqliteAgentMemoryStore::open(dir.path())?;
-    let door = remembered(&store, "Side door", "The side door opens with 4711.").await?;
+    let door = remembered(
+        &store,
+        "Side door",
+        "The side door opens with the word kestrel.",
+    )
+    .await?;
     judged_dead_weight(&store, "dream-1", &door, WORDS_ABOUT_THE_DOOR).await?;
     assert!(
         store
@@ -265,13 +280,18 @@ async fn a_purge_blanks_the_rationale_an_earlier_purge_left_in_its_realm() -> Ro
 async fn a_purge_blanks_the_rationale_and_the_reason_of_a_kept_verdict() -> RowResult {
     let dir = tempfile::tempdir()?;
     let store = SqliteAgentMemoryStore::open(dir.path())?;
-    let door = remembered(&store, "Side door", "The side door opens with 4711.").await?;
+    let door = remembered(
+        &store,
+        "Side door",
+        "The side door opens with the word kestrel.",
+    )
+    .await?;
     judged_dead_weight(&store, "dream-1", &door, WORDS_ABOUT_THE_DOOR).await?;
     let keep = store
         .keep_record(
             &porter(),
             &door,
-            "The night shift still opens the side door with 4711.",
+            "The night shift still opens the side door with the word kestrel.",
             by_the_porter(),
         )
         .await?

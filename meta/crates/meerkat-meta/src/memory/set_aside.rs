@@ -2325,9 +2325,12 @@ mod tests {
     }
 
     /// The steward's words about the note [`purged_with_its_rationale_left`]
-    /// purges, and what only they hold of it once it is purged.
-    const WORDS_LEFT: &str = "No reply leaned on the note that the side door opens with 4711.";
-    const DOOR_CODE: &str = "4711";
+    /// purges, and what only they hold of it once it is purged: a word and no
+    /// number, since a record's id holds a time in digits and a number could
+    /// turn up inside one.
+    const WORDS_LEFT: &str =
+        "No reply leaned on the note that the side door opens with the word kestrel.";
+    const DOOR_CODE: &str = "kestrel";
 
     /// The memory store under `dir` as a release whose purge blanked no
     /// usage-audit rationale leaves it: a note the usage audit judged dead
@@ -2339,7 +2342,7 @@ mod tests {
             &store,
             "porter",
             "Side door",
-            "The side door opens with 4711.",
+            "The side door opens with the word kestrel.",
         )
         .await?;
         store

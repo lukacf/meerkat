@@ -34,12 +34,14 @@ type RowResult<T = ()> = Result<T, Box<dyn Error>>;
 const REALM: &str = "team";
 const PORTER: &str = "porter";
 
-/// What only the door note and the steward's words about it hold.
-const DOOR_CODE: &str = "4711";
+/// What only the door note and the steward's words about it hold. It is a
+/// word and no number: a record's id holds a time in digits, and a number
+/// could turn up inside one.
+const DOOR_CODE: &str = "kestrel";
 
 /// The steward's words about the door note.
 const WORDS_ABOUT_THE_DOOR: &str =
-    "No reply leaned on the note that the side door opens with 4711.";
+    "No reply leaned on the note that the side door opens with the word kestrel.";
 
 fn porter() -> MemoryScope {
     MemoryScope::Identity {
@@ -172,7 +174,12 @@ async fn the_open_verdict_list_leaves_out_a_forgotten_record_and_its_row_keeps_t
         "No reply leaned on the key rack.",
     )
     .await?;
-    let gone = remembered(&store, "Side door", "The side door opens with 4711.").await?;
+    let gone = remembered(
+        &store,
+        "Side door",
+        "The side door opens with the word kestrel.",
+    )
+    .await?;
     judged_dead_weight(&store, "dream-1", &gone, WORDS_ABOUT_THE_DOOR).await?;
     assert_eq!(
         records_listed(&store).await?,
@@ -225,7 +232,12 @@ async fn the_open_verdict_list_leaves_out_a_forgotten_record_and_its_row_keeps_t
 async fn a_purged_records_verdict_is_not_listed_and_no_column_holds_its_words() -> RowResult {
     let dir = tempfile::tempdir()?;
     let store = SqliteAgentMemoryStore::open(dir.path())?;
-    let gone = remembered(&store, "Side door", "The side door opens with 4711.").await?;
+    let gone = remembered(
+        &store,
+        "Side door",
+        "The side door opens with the word kestrel.",
+    )
+    .await?;
     judged_dead_weight(&store, "dream-1", &gone, WORDS_ABOUT_THE_DOOR).await?;
     assert!(
         store
@@ -274,7 +286,7 @@ async fn verdicts_on_forgotten_records_take_no_place_in_the_open_verdict_list() 
         current.push(record);
     }
     for (title, body) in [
-        ("Side door", "The side door opens with 4711."),
+        ("Side door", "The side door opens with the word kestrel."),
         ("Back gate", "The back gate sticks in winter."),
         ("Cellar", "The cellar light is on the left."),
     ] {
@@ -315,13 +327,21 @@ async fn an_unsettled_verdict_on_an_earlier_version_is_listed_until_a_purge_blan
 -> RowResult {
     let dir = tempfile::tempdir()?;
     let store = SqliteAgentMemoryStore::open(dir.path())?;
-    let earlier = remembered(&store, "Side door", "The side door opens with 4711.").await?;
+    let earlier = remembered(
+        &store,
+        "Side door",
+        "The side door opens with the word kestrel.",
+    )
+    .await?;
     judged_dead_weight(&store, "dream-1", &earlier, WORDS_ABOUT_THE_DOOR).await?;
     let current = store
         .supersede_authored(
             &porter(),
             &earlier,
-            note("Side door", "Since March the side door opens with 4711."),
+            note(
+                "Side door",
+                "Since March the side door opens with the word kestrel.",
+            ),
             by_the_porter(),
         )
         .await?
@@ -330,7 +350,7 @@ async fn an_unsettled_verdict_on_an_earlier_version_is_listed_until_a_purge_blan
         &store,
         "dream-2",
         &current,
-        "Still unused: the side door and its 4711.",
+        "Still unused: the side door and its word kestrel.",
     )
     .await?;
     assert_eq!(
@@ -384,7 +404,12 @@ async fn an_unsettled_verdict_on_an_earlier_version_is_listed_until_a_purge_blan
 async fn a_verdict_a_dream_saves_on_a_purged_record_is_stored_without_its_words() -> RowResult {
     let dir = tempfile::tempdir()?;
     let store = SqliteAgentMemoryStore::open(dir.path())?;
-    let purged = remembered(&store, "Side door", "The side door opens with 4711.").await?;
+    let purged = remembered(
+        &store,
+        "Side door",
+        "The side door opens with the word kestrel.",
+    )
+    .await?;
     let forgotten = remembered(&store, "Back gate", "The back gate sticks in winter.").await?;
     let current = remembered(&store, "Bin day", "The bins go out on Thursday.").await?;
     for record in [&purged, &forgotten] {

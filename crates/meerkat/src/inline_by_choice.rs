@@ -7,11 +7,13 @@
 //! role):
 //!
 //! - **mode `inline`**: nothing waits. Every tool is offered as one that
-//!   never waits and the construction reports no exact catalog, which is how
-//!   a construction says that all of its tools are sent with every request
-//!   and that no catalog control tool is mounted. It is the path a
-//!   construction with a tool source that has no exact catalog already
-//!   takes.
+//!   never waits, which is what a pin of every tool gives, and the catalog
+//!   stays as exact as the dispatcher under the layer reports it. What
+//!   reads an exact catalog beside the deferred catalog (the live bridge's
+//!   policy check, the refusal of a call of a catalogued tool, a host's
+//!   catalog view) therefore answers as it does without the choice. No
+//!   catalog control tool is composed for such a build, also while a source
+//!   is still connecting ([`composes_catalog_control_plane`]).
 //! - **pinned names**: a pinned tool's catalog entry is one that never
 //!   waits. The rest of the tools that may wait are left to the catalog's
 //!   own rule, which reads a pinned tool as one that never waits: it defers
@@ -31,6 +33,15 @@
 //! binding, the resolution of a call's plan and its validation are the
 //! dispatcher's under it, unread and unchanged.
 //!
+//! A gate above the layer reads the catalog entry the layer offers. The
+//! execution gate, which the factory mounts outermost for a build with a
+//! tool policy, a dispatch admission or a grant gate, answers a tool's
+//! binding from that entry. In such a build a tool the choice keeps inline
+//! therefore has another binding, and another declaration digest, than
+//! without the choice, and an approval held for a call of it across a
+//! change of the choice is withdrawn and asked again. In a build without
+//! such a gate the tool's binding is the same with and without the choice.
+//!
 //! A build whose host states neither is not wrapped: [`offered_by`] hands
 //! back the dispatcher it was given.
 
@@ -47,6 +58,7 @@ use meerkat_core::{
     AgentToolDispatcher, ToolCatalogCapabilities, ToolCatalogDeferredEligibility, ToolCatalogEntry,
     ToolDiscovery, ToolNameSet, ToolPlaneClass,
 };
+use meerkat_tools::CatalogControlDispatcher;
 
 /// The tools a host's choice keeps inline.
 #[derive(Clone)]
@@ -78,6 +90,20 @@ pub(crate) fn offered_by(
         inner: tools,
         inline,
     })
+}
+
+/// Whether the catalog's control tools, and the guidance for them, are
+/// composed over `tools` for a build whose host states `discovery`. Under
+/// mode `inline` they never are: nothing waits, so there is nothing for them
+/// to find or load, and the tools of a source that is still connecting are
+/// sent once it has connected. The catalog's own rule would compose them for
+/// an exact catalog with such a source, so the build asks here. Every other
+/// choice leaves the answer to that rule.
+pub(crate) fn composes_catalog_control_plane(
+    discovery: &ToolDiscovery,
+    tools: &dyn AgentToolDispatcher,
+) -> bool {
+    !discovery.keeps_every_tool_inline() && CatalogControlDispatcher::should_compose_for(tools)
 }
 
 /// `inner` with the tools the host's choice keeps inline offered as tools
@@ -128,18 +154,19 @@ impl AgentToolDispatcher for InlineByChoice {
             .await
     }
 
-    /// Pinning adds no name and removes none, so with pinned names the
-    /// catalog is exact exactly when `inner`'s is. Mode `inline` reports no
-    /// exact catalog and no need of the catalog's control tools: nothing
-    /// waits, so there is nothing for them to find or load, and a source
-    /// that is still connecting does not bring them in either.
+    /// The layer adds no name and removes none, so the catalog is exact
+    /// exactly when `inner`'s is, under either choice. With pinned names
+    /// the rest of the report is `inner`'s too. Mode `inline` reports that
+    /// the catalog's control tools will never be needed: nothing waits, so
+    /// there is nothing for them to find or load.
     fn tool_catalog_capabilities(&self) -> ToolCatalogCapabilities {
+        let inner = self.inner.tool_catalog_capabilities();
         match &self.inline {
             Inline::Everything => ToolCatalogCapabilities {
-                exact_catalog: false,
+                exact_catalog: inner.exact_catalog,
                 may_require_catalog_control_plane: false,
             },
-            Inline::Named(_) => self.inner.tool_catalog_capabilities(),
+            Inline::Named(_) => inner,
         }
     }
 
@@ -172,12 +199,13 @@ impl AgentToolDispatcher for InlineByChoice {
         self.inner.execution_binding_epoch(tool_name)
     }
 
-    /// `inner`'s, as it is. How a tool is offered is no part of what runs
-    /// when it is called, so the binding of a tool is the same with and
-    /// without the host's choice, and a change of the choice between two
-    /// builds of a session does not read as a change of the tool. The
-    /// trait's default would list this construction's catalog to answer;
-    /// this opens no listing.
+    /// `inner`'s, as it is: the layer answers a tool's binding with the
+    /// binding of the dispatcher under it, and opens no listing for it (the
+    /// trait's default would list this construction's catalog). A gate
+    /// above the layer that answers a binding from the catalog entry it is
+    /// offered, as the factory's execution gate does, reads the entry this
+    /// layer offers: there a tool the choice keeps inline has another
+    /// binding than without the choice.
     fn execution_binding_fingerprint(
         &self,
         tool_name: &str,
@@ -512,9 +540,49 @@ mod tests {
         );
     }
 
+    /// A source that reports no exact catalog: the trait's defaults.
+    struct Loose;
+
+    #[async_trait]
+    impl AgentToolDispatcher for Loose {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            vec![tool("loose")].into()
+        }
+
+        async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+            Ok(ToolDispatchOutcome::sync_result(
+                meerkat_core::types::ToolResult::new(
+                    call.id.to_string(),
+                    format!("ran {}", call.name),
+                    false,
+                ),
+            ))
+        }
+    }
+
+    /// Mode `inline` does not make a catalog exact either: a build with a
+    /// source that reports none stays in that form.
+    #[test]
+    fn mode_inline_leaves_a_catalog_that_is_not_exact_as_it_is() {
+        let discovery = choice(Some(ToolDiscoveryMode::Inline), &[]);
+        let dispatcher = offered_by(Arc::new(Loose), &discovery);
+        assert_eq!(
+            dispatcher.tool_catalog_capabilities(),
+            ToolCatalogCapabilities {
+                exact_catalog: false,
+                may_require_catalog_control_plane: false,
+            }
+        );
+        assert!(!composes_catalog_control_plane(
+            &discovery,
+            dispatcher.as_ref()
+        ));
+    }
+
     /// Mode `inline`: every session tool is offered as one that never waits,
-    /// the construction asks for no control tools although a source is still
-    /// connecting, and that source is still reported as connecting.
+    /// the catalog stays exact, no control tool is composed for the build
+    /// although a source is still connecting, and that source is still
+    /// reported as connecting.
     #[test]
     fn mode_inline_offers_every_tool_as_one_that_never_waits_and_asks_for_no_control_tools() {
         let source = Source::default();
@@ -534,17 +602,20 @@ mod tests {
             assert_eq!(
                 dispatcher.tool_catalog_capabilities(),
                 ToolCatalogCapabilities {
-                    exact_catalog: false,
+                    exact_catalog: true,
                     may_require_catalog_control_plane: false,
-                }
+                },
+                "{pinned:?}: the catalog stays exact and never needs the control tools"
+            );
+            let discovery = choice(Some(ToolDiscoveryMode::Inline), pinned);
+            assert!(
+                !composes_catalog_control_plane(&discovery, dispatcher.as_ref()),
+                "{pinned:?}: no control tool is composed for a build where nothing waits"
             );
             assert!(
-                !meerkat_core::should_compose_tool_catalog_control_plane(dispatcher.as_ref()),
-                "{pinned:?}: no control tool is mounted for a construction where nothing waits"
-            );
-            assert_eq!(
-                meerkat_core::select_tool_catalog_mode(dispatcher.as_ref()),
-                meerkat_core::ToolCatalogMode::Inline
+                meerkat_core::should_compose_tool_catalog_control_plane(dispatcher.as_ref()),
+                "{pinned:?}: the catalog's own rule would compose them while a source \
+                 connects, which is why the build asks through its host's choice"
             );
             assert_eq!(
                 dispatcher.pending_catalog_sources(),
@@ -552,11 +623,13 @@ mod tests {
                 "{pinned:?}: the connecting source is still reported"
             );
         }
-        // The source itself, and the same source with a pin, do ask for them.
-        assert!(meerkat_core::should_compose_tool_catalog_control_plane(
+        // The source itself, and the same source with a pin, are given them.
+        assert!(composes_catalog_control_plane(
+            &ToolDiscovery::default(),
             &source
         ));
-        assert!(meerkat_core::should_compose_tool_catalog_control_plane(
+        assert!(composes_catalog_control_plane(
+            &choice(None, &["waits_a"]),
             offered(None, &["waits_a"]).as_ref()
         ));
     }
@@ -640,6 +713,54 @@ mod tests {
                 dispatcher.execution_binding_fingerprint("no_such_tool"),
                 Err(meerkat_core::ToolExecutionResolutionError::NotFound { .. })
             ));
+        }
+    }
+
+    /// A tool's binding at the root of a build, with and without a choice
+    /// that keeps the tool inline. With nothing above the layer the binding
+    /// is the source's own. Under the execution gate, which the factory
+    /// mounts outermost for a build with a tool policy, a dispatch admission
+    /// or a grant gate, a binding is answered from the catalog entry the
+    /// gate is offered: a tool the choice keeps inline is another binding
+    /// there than without the choice, and a tool the choice leaves as it is
+    /// is the same binding.
+    #[test]
+    fn under_the_execution_gate_a_tool_kept_inline_is_another_binding_than_without_the_choice() {
+        fn gated(tools: Arc<dyn AgentToolDispatcher>) -> Arc<dyn AgentToolDispatcher> {
+            Arc::new(meerkat_core::ExecutionPolicyGatedDispatcher::new(
+                tools,
+                meerkat_core::ToolExecutionPolicy::unrestricted(),
+            ))
+        }
+        fn binding(
+            dispatcher: &Arc<dyn AgentToolDispatcher>,
+            name: &str,
+        ) -> meerkat_core::EphemeralToolBindingFingerprint {
+            dispatcher.execution_binding_fingerprint(name).unwrap()
+        }
+        let plain: Arc<dyn AgentToolDispatcher> = Arc::new(Source::default());
+        let plain_gated = gated(Arc::new(Source::default()));
+        for discovery in [
+            choice(None, &["waits_a"]),
+            choice(Some(ToolDiscoveryMode::Inline), &[]),
+        ] {
+            let chosen = offered_by(Arc::new(Source::default()), &discovery);
+            assert_eq!(
+                binding(&chosen, "waits_a"),
+                binding(&plain, "waits_a"),
+                "{discovery:?}: with no gate above, the binding is the source's"
+            );
+            let chosen_gated = gated(offered_by(Arc::new(Source::default()), &discovery));
+            assert_ne!(
+                binding(&chosen_gated, "waits_a"),
+                binding(&plain_gated, "waits_a"),
+                "{discovery:?}: under the gate, a tool the choice keeps inline is another binding"
+            );
+            assert_eq!(
+                binding(&chosen_gated, "never_waits"),
+                binding(&plain_gated, "never_waits"),
+                "{discovery:?}: a tool that never waited is the same binding"
+            );
         }
     }
 }

@@ -11574,7 +11574,10 @@ impl AgentFactory {
         let (compose_catalog_guidance, prompt_tool_defs) = {
             let kept = crate::kept_native_tools::as_kept_by(&tools, kept_native_tools.as_ref());
             (
-                CatalogControlDispatcher::should_compose_for(kept.as_ref()),
+                crate::inline_by_choice::composes_catalog_control_plane(
+                    &build_config.tool_discovery,
+                    kept.as_ref(),
+                ),
                 kept.tools(),
             )
         };
@@ -12679,7 +12682,10 @@ impl AgentFactory {
 
         let mut hoisted_control_visibility_provider: Option<Arc<CatalogControlVisibilityProvider>> =
             None;
-        if CatalogControlDispatcher::should_compose_for(tools.as_ref()) {
+        if crate::inline_by_choice::composes_catalog_control_plane(
+            &build_config.tool_discovery,
+            tools.as_ref(),
+        ) {
             let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
             let control_dispatcher = Arc::new(CatalogControlDispatcher::new(
                 Arc::clone(&tools),

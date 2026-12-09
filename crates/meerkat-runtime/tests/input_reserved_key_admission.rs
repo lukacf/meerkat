@@ -460,3 +460,77 @@ async fn a_peer_request_whose_params_use_a_reserved_key_is_refused_and_nothing_i
         }
     }
 }
+
+/// How often an admission walks its input for a reserved key: once, in the
+/// resolution. The accept and its preview take the resolution as their
+/// proof and do not walk again. A caller that first asks whether the
+/// runtime must be started for an input resolves once for that question, so
+/// an input that is asked about and then admitted is walked twice.
+#[tokio::test]
+async fn an_admission_walks_its_input_once_and_once_more_when_the_runtime_is_asked_first() {
+    for backend in backends() {
+        let store = (backend.open)();
+        let (machine, session_id, _runtime_id) = machine_with_a_session(&store).await;
+
+        let admitted = external_event(json!({ "query": "x" }), None);
+        let admitted_id = admitted.id().clone();
+        assert_eq!(
+            meerkat_runtime::test_reserved_json_key_walks(&admitted_id),
+            0
+        );
+        let outcome = machine
+            .accept_input_without_wake(&session_id, admitted)
+            .await
+            .unwrap_or_else(|error| panic!("{}: the event is admitted: {error}", backend.name));
+        assert!(outcome.is_accepted(), "{}: {outcome:?}", backend.name);
+        assert_eq!(
+            meerkat_runtime::test_reserved_json_key_walks(&admitted_id),
+            1,
+            "{}: one walk for an admission",
+            backend.name
+        );
+
+        let asked = external_event(json!({ "query": "y" }), None);
+        let asked_id = asked.id().clone();
+        machine
+            .input_requires_active_pre_admission_without_wake(&session_id, &asked)
+            .await
+            .unwrap_or_else(|error| panic!("{}: the question is answered: {error}", backend.name));
+        assert_eq!(
+            meerkat_runtime::test_reserved_json_key_walks(&asked_id),
+            1,
+            "{}: the question resolves once",
+            backend.name
+        );
+        let outcome = machine
+            .accept_input_without_wake(&session_id, asked)
+            .await
+            .unwrap_or_else(|error| panic!("{}: the event is admitted: {error}", backend.name));
+        assert!(outcome.is_accepted(), "{}: {outcome:?}", backend.name);
+        assert_eq!(
+            meerkat_runtime::test_reserved_json_key_walks(&asked_id),
+            2,
+            "{}: asked about and then admitted: two walks",
+            backend.name
+        );
+
+        // A refused input is walked once too: the walk is what refuses it.
+        let refused = external_event(
+            json!({ "query": "private-notes", "$serde_json::private::RawValue": "{}" }),
+            None,
+        );
+        let refused_id = refused.id().clone();
+        assert_refused_for_a_reserved_key(
+            machine
+                .accept_input_without_wake(&session_id, refused)
+                .await,
+            backend.name,
+        );
+        assert_eq!(
+            meerkat_runtime::test_reserved_json_key_walks(&refused_id),
+            1,
+            "{}: one walk for a refused input",
+            backend.name
+        );
+    }
+}

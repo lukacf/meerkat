@@ -272,6 +272,20 @@ sets are read with [`meta/gating/questions`](/api/rpc#meta%2Fgating%2Fquestions)
   deadline passed as the decision was applied) or `not_eligible`. Nothing
   is decided, and the Console says each in words: on the set's card, or,
   for `not_open` and `expired`, in the one line that replaces the card.
+- **Correcting one field.** An answer that is at fault in one field does
+  not end the request and does not have to be started again. The decide
+  is refused `-32602` with `data.kind = "decision_field_invalid"`, the
+  field in `data.field` (for one question's answer,
+  `{"name": "answer", "question_id": "..."}`) and the rule it breaks in
+  `data.reason` (`unknown_choice`, `free_text_too_long`, ...). Nothing is
+  recorded on the decision for the attempt, the set stays open as it was
+  held, and the same `pending_id` takes the corrected answer; the agent is
+  told once, with the answers that were taken. The Console marks the
+  question to correct on the set's card, keeps what the person picked and
+  wrote, and sends the corrected reply from the same card. A set that is no
+  longer open, a person who may not decide and a candidate launch are
+  refused in their own ways and name no field. See
+  [Correcting a field](/api/rpc#correcting-a-field).
 - **How a set ends.** The agent receives one of `answered`, `dismissed`,
   `timed_out` (nobody answered before the deadline) or `withdrawn` (the host
   or an administrator ended it). A free-text answer is the person's own
@@ -379,8 +393,12 @@ the open alerts are read with
 - **Acknowledging.** `meta/gating/decide` with the alert's `pending_id`,
   `decision` `approve` and the `presented_digest` the alert was shown with,
   and nothing else. `reject` and `escalate` are refused and decide nothing:
-  an alert cannot be dismissed. See
-  [Acknowledging an alert](/api/rpc#acknowledging-an-alert).
+  an alert cannot be dismissed. A request at fault in one field (another
+  decision, a missing or malformed digest, `answers`) names that field as
+  a question set's does, the alert stays open as it was held, and the same
+  `pending_id` takes the corrected request. See
+  [Acknowledging an alert](/api/rpc#acknowledging-an-alert) and
+  [Correcting a field](/api/rpc#correcting-a-field).
 - **When there is no person to alert.** The call answers `no_human_surface`
   at once, and holds nothing, in every case in which `ask_user` does (see
   [Question sets](#question-sets)): no Console, a Console that can identify

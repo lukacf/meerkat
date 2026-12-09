@@ -1376,11 +1376,23 @@ impl Store {
     /// manual clock: a killed incarnation's lease stays live until a
     /// takeover waits it out.
     pub fn fresh_host(root: PathBuf) -> Self {
+        Self::fresh_host_declaring(root, meerkat_core::host_store::SessionDocumentLayout::Whole)
+    }
+
+    /// [`Self::fresh_host`], with the store declaring `layout` for Core's
+    /// session documents.
+    pub fn fresh_host_declaring(
+        root: PathBuf,
+        layout: meerkat_core::host_store::SessionDocumentLayout,
+    ) -> Self {
         let timing = meerkat_core::host_store::FenceTiming::try_new(HOST_RENEW, HOST_LEASE)
             .expect("fence timing");
         Self::Host {
             root,
-            host: Arc::new(meerkat_store_conformance::InMemoryHostStore::with_fence_timing(timing)),
+            host: Arc::new(
+                meerkat_store_conformance::InMemoryHostStore::with_fence_timing(timing)
+                    .with_session_document_layout(layout),
+            ),
             supplied: Arc::new(SuppliedStores {
                 schedule: Arc::new(meerkat::MemoryScheduleStore::new()),
                 workgraph: Arc::new(meerkat::MemoryWorkGraphStore::new()),
@@ -3050,32 +3062,52 @@ pub async fn restart_workers(
     let mut restarted = Vec::with_capacity(workers.len());
     for (member, killed) in workers {
         let tag = worker_tag(member);
+        let terminal = incarnation
+            .input_terminal(&killed.session, &killed.input)
+            .await;
+        // A run settled instead of resumed owes its RunFailed.
+        let settled = matches!(
+            terminal,
+            Some(meerkat_runtime::InputTerminalOutcome::Abandoned {
+                reason: meerkat_runtime::InputAbandonReason::RequeueExpired
+                    | meerkat_runtime::InputAbandonReason::ResumeRefused,
+            })
+        );
+        // A settled run's settlement is not over when its input reads
+        // terminal. The settlement abandons the input first, repairs the
+        // session's tail next, and publishes the run's RunFailed once that
+        // repair has committed; between the first and the second a read of
+        // the session's authoritative body is refused. So a settled run's
+        // RunFailed is taken from the stream before the session is read:
+        // that read waits for it, and the session's reads below come after
+        // the repair. A run that resumed has no such window, and its stream
+        // is read last, as before.
+        let settled_run_failures = if settled {
+            Some(
+                incarnation
+                    .run_failures(&killed.session, &killed.run.run_id, true)
+                    .await?,
+            )
+        } else {
+            None
+        };
         restarted.push(DeployRestart {
             member,
             report: report_for(&incarnation, tag, &killed.session, killed, fence_leases).await?,
-            terminal: incarnation
-                .input_terminal(&killed.session, &killed.input)
-                .await,
+            terminal,
             prompts: incarnation
                 .prompts_in_transcript(&killed.session, tag)
                 .await?,
             notices: incarnation.interrupted_notices(&killed.session).await?,
             summaries: incarnation.compaction_summaries(&killed.session).await?,
             follow_up_consumed: false,
-            killed_run_failures: {
-                // A run settled instead of resumed owes its RunFailed.
-                let settled = matches!(
+            killed_run_failures: match settled_run_failures {
+                Some(failures) => failures,
+                None => {
                     incarnation
-                        .input_terminal(&killed.session, &killed.input)
-                        .await,
-                    Some(meerkat_runtime::InputTerminalOutcome::Abandoned {
-                        reason: meerkat_runtime::InputAbandonReason::RequeueExpired
-                            | meerkat_runtime::InputAbandonReason::ResumeRefused,
-                    })
-                );
-                incarnation
-                    .run_failures(&killed.session, &killed.run.run_id, settled)
-                    .await?
+                        .run_failures(&killed.session, &killed.run.run_id, false)
+                        .await?
+                }
             },
         });
     }

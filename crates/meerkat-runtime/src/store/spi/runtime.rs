@@ -49,6 +49,14 @@
 //! cannot name it, so they refuse typed, naming its scope, until a call
 //! names it.
 //!
+//! **Calls over every session.**
+//! [`SpiRuntimeStore::sessions_holding_segments`] and
+//! [`SpiRuntimeStore::save_session_documents_whole`] visit the runtime
+//! scopes one by one, up to 16 at once, each under its own lock with the
+//! gate shared, as a single-scope call does. They answer per session: a
+//! poisoned or quarantined runtime is named in the answer with its refusal,
+//! never left out.
+//!
 //! **One call, one batch.** Every change one in-memory call makes to a
 //! runtime lands in the same host batch. In particular a run boundary commit
 //! removes the run's provisional tail and consumes its inputs in ONE batch,
@@ -76,8 +84,10 @@ use tokio::sync::RwLock;
 
 use super::SpiError;
 use super::realm::{
-    ArmedScopes, ScopeCell, ScopeDelta, ScopeFamily, ScopeGuard, ScopeId, ScopeState, SpiRealm,
+    ArmedScopes, FoldedRows, ScopeCell, ScopeDelta, ScopeFamily, ScopeGuard, ScopeId, ScopeState,
+    SpiRealm,
 };
+use super::segments::{self, SegmentedDocuments};
 use super::writer_fence::ScopePoisonCause;
 use crate::identifiers::{IdempotencyKey, LogicalRuntimeId};
 use crate::input_state::{InputStatePersistenceRecord, StoredInputState};
@@ -370,6 +380,86 @@ fn lock_tool_grants(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// One session of a host store realm whose session documents a call could
+/// not answer for ([`SpiRuntimeStore::sessions_holding_segments`],
+/// [`SpiRuntimeStore::save_session_documents_whole`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SessionDocumentsRefusal {
+    /// The session's runtime.
+    pub runtime_id: LogicalRuntimeId,
+    /// Why: the refusal of the session's scope, or the failure of its read
+    /// or of its save.
+    pub cause: String,
+}
+
+/// The sessions of a host store realm that hold a session document as
+/// segments ([`SpiRuntimeStore::sessions_holding_segments`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SegmentedSessions {
+    /// How many sessions hold no segment.
+    pub whole: usize,
+    /// The sessions that hold a document as segments, in id order.
+    pub segmented: Vec<LogicalRuntimeId>,
+    /// The sessions the store could not examine, in id order, each with the
+    /// cause. Each may hold segments.
+    pub unexamined: Vec<SessionDocumentsRefusal>,
+    /// The quarantined sessions the store cannot name by their id (the
+    /// store name of such a session hashes the id, and no call named it
+    /// yet), each by its scope's name. Each may hold segments.
+    pub unnamed: Vec<RefusedScope>,
+}
+
+impl SegmentedSessions {
+    /// Whether no session of the realm holds a document as segments: none
+    /// was found, and none was left unexamined.
+    #[must_use]
+    pub fn is_clear(&self) -> bool {
+        self.segmented.is_empty() && self.unexamined.is_empty() && self.unnamed.is_empty()
+    }
+}
+
+/// What [`SpiRuntimeStore::save_session_documents_whole`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WholeDocumentsReport {
+    /// How many sessions held no segment when the call examined them.
+    pub whole: usize,
+    /// The sessions whose documents the call saved whole, in id order.
+    pub saved: Vec<LogicalRuntimeId>,
+    /// The sessions the call could not examine or could not save, in id
+    /// order, each with the cause. Each may still hold segments.
+    pub not_saved: Vec<SessionDocumentsRefusal>,
+    /// The quarantined sessions the store cannot name by their id, each by
+    /// its scope's name. Each may hold segments.
+    pub unnamed: Vec<RefusedScope>,
+}
+
+impl WholeDocumentsReport {
+    /// Whether no session of the realm holds a document as segments after
+    /// the call: it saved every one that did, and left none unexamined.
+    #[must_use]
+    pub fn is_clear(&self) -> bool {
+        self.not_saved.is_empty() && self.unnamed.is_empty()
+    }
+}
+
+/// What a call over every session found for one of them
+/// ([`SpiRuntimeStore::sessions_holding_segments`],
+/// [`SpiRuntimeStore::save_session_documents_whole`]).
+enum SessionDocuments {
+    /// The realm registered the scope and the host holds nothing for it.
+    Absent,
+    /// It holds no entry of the segmented layout.
+    Whole,
+    /// It held a manifest or a segment: the listing found it so, and the
+    /// call that saves documents whole saved it.
+    Segmented,
+    /// It could not be examined or saved, with the cause.
+    Refused(String),
+}
+
 /// The [`RuntimeStore`] over a host store. See the module documentation.
 pub struct SpiRuntimeStore {
     realm: Arc<SpiRealm>,
@@ -389,6 +479,11 @@ pub struct SpiRuntimeStore {
     /// obligation scan lists them as holding work until their body loads or
     /// their next commit pins the folded form.
     unfolded_heads: Arc<StdMutex<HashSet<String>>>,
+    /// How the host asked for session documents to be kept, and the
+    /// documents the resident runtimes hold as segments
+    /// ([`SegmentedDocuments`]). A runtime's part is read and written under
+    /// that runtime's scope lock.
+    documents: Arc<SegmentedDocuments>,
     /// Test support: the scopes of the mutating calls whose caller waits for
     /// the call's task ([`Self::armed_callers_for_test`]).
     #[cfg(any(test, feature = "test-support"))]
@@ -554,6 +649,25 @@ impl SpiRuntimeStore {
     /// # Errors
     /// Host failures and data that does not decode.
     pub async fn open(realm: Arc<SpiRealm>) -> Result<Self, SpiError> {
+        let documents = SegmentedDocuments::new(realm.session_document_layout());
+        Self::open_with(realm, documents).await
+    }
+
+    /// Test support: [`Self::open`] without the layer that keeps session
+    /// documents as segments, as a release that has none opens a realm. A
+    /// body reaches the importer as the host holds it, and a save writes
+    /// what the call exported.
+    #[cfg(test)]
+    pub(super) async fn open_as_release_without_segments(
+        realm: Arc<SpiRealm>,
+    ) -> Result<Self, SpiError> {
+        Self::open_with(realm, SegmentedDocuments::absent_for_test()).await
+    }
+
+    async fn open_with(
+        realm: Arc<SpiRealm>,
+        documents: SegmentedDocuments,
+    ) -> Result<Self, SpiError> {
         realm.check_realm()?;
         let memory = InMemoryRuntimeStore::new_journaled();
         for cell in realm.claim(KEY_BINDING_FAMILY)? {
@@ -660,6 +774,9 @@ impl SpiRuntimeStore {
                 .await
                 .map_err(memory_error)?;
             if let Some(body) = body {
+                // A document the host holds as segments is whole again
+                // before the importer sees it.
+                let body = documents.import_body(&state.id().key, body)?;
                 memory
                     .journal_import(&scope, &body)
                     .await
@@ -676,6 +793,7 @@ impl SpiRuntimeStore {
             mob_host: Arc::new(StdMutex::new(records)),
             tool_grants: Arc::new(StdMutex::new(tool_grants)),
             unfolded_heads: Arc::new(StdMutex::new(unfolded_heads)),
+            documents: Arc::new(documents),
             #[cfg(any(test, feature = "test-support"))]
             armed_callers: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -726,6 +844,323 @@ impl SpiRuntimeStore {
         &self.realm
     }
 
+    /// The sessions of this realm that hold a session document as segments
+    /// (`SessionDocumentLayout::Segmented`): what a release without the
+    /// segmented layout cannot read. Nothing is written.
+    ///
+    /// Every session the realm lists is examined, archived, retired and
+    /// destroyed ones included, up to 16 at once. A session whose body is in
+    /// memory answers from memory. For any other the store reads the
+    /// session's journal rows, with the chunks its rows spilled to, and the
+    /// chunk of no entry: a whole document above the inline limit is such an
+    /// entry and is not read (a smaller one is in the rows). So the first
+    /// call after a restart reads the rows of every session at rest. The
+    /// rows of a session that holds segments carry the segments, so
+    /// examining it reads about what a load of it reads, and every call
+    /// reads them again while the session is at rest and holds segments. A
+    /// session found without segments is remembered until its body loads, so
+    /// a later call does not read it again.
+    ///
+    /// A session the store refuses (poisoned or quarantined), or whose rows
+    /// do not read, is answered in [`SegmentedSessions::unexamined`] with
+    /// the cause, never left out: it may hold segments.
+    ///
+    /// # Errors
+    /// A realm that refuses every call.
+    pub async fn sessions_holding_segments(&self) -> Result<SegmentedSessions, RuntimeStoreError> {
+        self.realm.check_realm().map_err(SpiError::into_read)?;
+        let (ids, unnamed) = self.session_scopes();
+        let mut answers: Vec<(String, SessionDocuments)> =
+            futures::stream::iter(ids.into_iter().map(|id| self.examine_session(id)))
+                .buffer_unordered(BOOT_LOAD_CONCURRENCY)
+                .try_collect()
+                .await?;
+        answers.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut found = SegmentedSessions {
+            unnamed,
+            ..SegmentedSessions::default()
+        };
+        for (runtime_id, held) in answers {
+            match held {
+                SessionDocuments::Absent => {}
+                SessionDocuments::Whole => found.whole += 1,
+                SessionDocuments::Segmented => {
+                    found.segmented.push(LogicalRuntimeId::new(runtime_id));
+                }
+                SessionDocuments::Refused(cause) => {
+                    found.unexamined.push(SessionDocumentsRefusal {
+                        runtime_id: LogicalRuntimeId::new(runtime_id),
+                        cause,
+                    });
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Save whole every session document this realm holds as segments, so
+    /// that a release without the segmented layout reads the realm again.
+    ///
+    /// Call it on a store whose host no longer declares
+    /// `SessionDocumentLayout::Segmented`. While the host declares it the
+    /// call is refused and writes nothing: the next save would cut the
+    /// documents again. Nothing calls it at an open; the host does, before
+    /// it goes back to such a release.
+    ///
+    /// Every session the realm lists is examined as
+    /// [`Self::sessions_holding_segments`] examines it, archived, retired and
+    /// destroyed ones included. For each that holds segments the store loads
+    /// the session's body once and commits its documents whole in one batch
+    /// (after the chunk batches of a document above the inline limit). The
+    /// batch is a checkpoint of the session's journal: it starts the
+    /// session's rows over, so the manifests, the segments and every row
+    /// that carried one leave the host with it, and the host holds the
+    /// session in one form or the other, never between. A session in the
+    /// middle of a run is saved like any other: the call waits for the
+    /// session's lock as a save does and changes no document's bytes.
+    ///
+    /// After the call, memory holds the documents of every session it saved
+    /// that is not archived, as after any call on them; an archived
+    /// session's body leaves memory again once its batch landed, and a
+    /// session found without segments is not loaded at all. A process ended
+    /// for lack of memory during the call loses nothing: each session is
+    /// saved in one batch, and the next call saves what is left.
+    ///
+    /// The answer names the sessions the call saved and the ones it could
+    /// not save, each with the cause. A session whose document does not hold
+    /// together is named and left as it is, and its scope is not poisoned.
+    /// A session whose batch did not land refuses every call until the realm
+    /// is reopened, as after any batch that did not land, and while it
+    /// refuses so do the reads that answer for every session (the session
+    /// listing, the delivery authority listing, the controller custody): the
+    /// host makes this call when the process can be restarted. The call can
+    /// be made again at any time, in this process or after a restart: it
+    /// examines every session again and saves what still holds segments.
+    ///
+    /// # Errors
+    /// A host that still declares the segmented layout, a realm that
+    /// refuses every call, and a writer that cannot write now.
+    pub async fn save_session_documents_whole(
+        &self,
+    ) -> Result<WholeDocumentsReport, RuntimeStoreError> {
+        self.realm.check_realm().map_err(SpiError::into_write)?;
+        if self.documents.segmented() {
+            return Err(SpiError::Misuse(
+                "the host declares segmented session documents: withdraw the declaration and \
+                 reopen the realm before its documents are saved whole"
+                    .into(),
+            )
+            .into_write());
+        }
+        let (ids, unnamed) = self.session_scopes();
+        let mut answers: Vec<(String, SessionDocuments)> =
+            futures::stream::iter(ids.into_iter().map(|id| self.save_session_whole(id)))
+                .buffer_unordered(BOOT_LOAD_CONCURRENCY)
+                .try_collect()
+                .await?;
+        answers.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut report = WholeDocumentsReport {
+            unnamed,
+            ..WholeDocumentsReport::default()
+        };
+        for (runtime_id, held) in answers {
+            match held {
+                SessionDocuments::Absent => {}
+                SessionDocuments::Whole => report.whole += 1,
+                SessionDocuments::Segmented => {
+                    report.saved.push(LogicalRuntimeId::new(runtime_id));
+                }
+                SessionDocuments::Refused(cause) => {
+                    report.not_saved.push(SessionDocumentsRefusal {
+                        runtime_id: LogicalRuntimeId::new(runtime_id),
+                        cause,
+                    });
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// The runtime scopes a call over every session visits, in id order:
+    /// every scope the realm registered, and every one it refuses and can
+    /// name (a scope quarantined at the open has no cell until a call names
+    /// it). With them, the quarantined ones the realm cannot name.
+    fn session_scopes(&self) -> (Vec<ScopeId>, Vec<RefusedScope>) {
+        let (refused, unnamed) = self.realm.refused_scopes_of(RUNTIME_FAMILY);
+        let ids: std::collections::BTreeSet<ScopeId> = self
+            .realm
+            .ids_of(RUNTIME_FAMILY)
+            .into_iter()
+            .chain(refused.into_iter().map(|(id, _)| id))
+            .collect();
+        (ids.into_iter().collect(), unnamed)
+    }
+
+    /// Lock one session's scope for a call over every session, without
+    /// loading its body. The inner `Err` is the cause the call names the
+    /// session with: its scope refuses. The outer one fails the whole call:
+    /// the realm refuses, or the writer cannot write now.
+    async fn lock_session(
+        &self,
+        id: &ScopeId,
+        mutate: bool,
+    ) -> Result<Result<ArmedScopes, String>, RuntimeStoreError> {
+        match self.locked(std::slice::from_ref(id), mutate, false).await {
+            Ok(scopes) => Ok(Ok(scopes)),
+            Err(error @ RuntimeStoreError::ScopeRefused { .. }) => Ok(Err(error.to_string())),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// What a call over every session answers for a session after a failure
+    /// met under the session's lock: the failure as the cause. A realm that
+    /// refuses every call fails the whole call instead.
+    fn session_refusal(
+        &self,
+        error: &SpiError,
+        mutate: bool,
+    ) -> Result<SessionDocuments, RuntimeStoreError> {
+        match self.realm.check_realm() {
+            Ok(()) => Ok(SessionDocuments::Refused(error.to_string())),
+            Err(realm) if mutate => Err(realm.into_write()),
+            Err(realm) => Err(realm.into_read()),
+        }
+    }
+
+    /// Whether the locked scope of a runtime holds an entry of the segmented
+    /// layout, reading no more than its rows. A body in memory answers from
+    /// the scope's state. A scope found without such an entry since its body
+    /// last left memory is not read again. Any other has its rows folded,
+    /// and the fold comes back when it found such an entry, for a caller
+    /// that goes on to load the body.
+    async fn segments_held(
+        &self,
+        state: &mut ScopeState,
+    ) -> Result<(bool, Option<FoldedRows>), SpiError> {
+        if state.is_loaded() {
+            return Ok((SegmentedDocuments::held_in(state), None));
+        }
+        if self.documents.found_whole(&state.id().key) {
+            return Ok((false, None));
+        }
+        let rows = self.realm.fold_rows_of(state).await?;
+        if rows.entry_keys().any(segments::is_segment_entry) {
+            return Ok((true, Some(rows)));
+        }
+        self.documents.note_whole(&state.id().key);
+        Ok((false, None))
+    }
+
+    /// One session of [`Self::sessions_holding_segments`]: what its scope
+    /// holds, with its runtime id.
+    async fn examine_session(
+        &self,
+        id: ScopeId,
+    ) -> Result<(String, SessionDocuments), RuntimeStoreError> {
+        let mut scopes = match self.lock_session(&id, false).await? {
+            Ok(scopes) => scopes,
+            Err(cause) => return Ok((id.key, SessionDocuments::Refused(cause))),
+        };
+        let state = find(scopes.guards_mut(), &id).map_err(SpiError::into_read)?;
+        let held = if state.exists() {
+            match self.segments_held(state).await {
+                Ok((true, _)) => SessionDocuments::Segmented,
+                Ok((false, _)) => SessionDocuments::Whole,
+                Err(error) => self.session_refusal(&error, false)?,
+            }
+        } else {
+            SessionDocuments::Absent
+        };
+        Ok((id.key, held))
+    }
+
+    /// One session of [`Self::save_session_documents_whole`]: its documents
+    /// saved whole when its scope holds an entry of the segmented layout,
+    /// with its runtime id.
+    async fn save_session_whole(
+        &self,
+        id: ScopeId,
+    ) -> Result<(String, SessionDocuments), RuntimeStoreError> {
+        let mut scopes = match self.lock_session(&id, true).await? {
+            Ok(scopes) => scopes,
+            Err(cause) => return Ok((id.key, SessionDocuments::Refused(cause))),
+        };
+        let state = find(scopes.guards_mut(), &id).map_err(SpiError::into_write)?;
+        if !state.exists() {
+            return Ok((id.key, SessionDocuments::Absent));
+        }
+        let rows = match self.segments_held(state).await {
+            Ok((true, rows)) => rows,
+            Ok((false, _)) => return Ok((id.key, SessionDocuments::Whole)),
+            Err(error) => {
+                let refusal = self.session_refusal(&error, true)?;
+                return Ok((id.key, refusal));
+            }
+        };
+        let held = match self.save_whole(scopes, &id, rows).await {
+            Ok(()) => SessionDocuments::Segmented,
+            Err(error) => self.session_refusal(&error, true)?,
+        };
+        Ok((id.key, held))
+    }
+
+    /// Save whole the documents of the runtime whose scope `scopes` holds
+    /// locked: load its body when it is not in memory (`rows` is the fold
+    /// that found its segments), then commit the scope's complete image,
+    /// which names both documents whole, as a checkpoint of its journal. The
+    /// batch starts the scope's rows over with that image and drops every
+    /// earlier row, so no manifest, no segment and no row that carried one
+    /// is left. An archived runtime's body leaves memory again once the
+    /// batch landed.
+    async fn save_whole(
+        &self,
+        mut scopes: ArmedScopes,
+        id: &ScopeId,
+        rows: Option<FoldedRows>,
+    ) -> Result<(), SpiError> {
+        let scope = TouchScope::Runtime(id.key.clone());
+        if let Some(rows) = rows {
+            let state = find(scopes.guards_mut(), id)?;
+            let body = self.realm.load_folded(state, rows).await?;
+            self.install_body(state, &scope, body).await?;
+        }
+        let image = self
+            .memory
+            .journal_export_full(&scope)
+            .await
+            .map_err(memory_error)?;
+        // From the export on, this adapter's record names no manifest for
+        // the runtime while the host still holds them. The scopes are armed,
+        // so a call dropped before its batch settled poisons the scope, and
+        // the commit runs on a task that owns them.
+        scopes.arm();
+        let image = match self.documents.export_image(&id.key, image) {
+            Ok(image) => image,
+            Err(error) => {
+                scopes.disarm();
+                return Err(error);
+            }
+        };
+        find(scopes.guards_mut(), id)?.checkpoint_at_next_commit();
+        let mut scopes = scopes
+            .commit_detached(vec![(0, ScopeDelta::Full(image))])
+            .await?;
+        let state = find(scopes.guards_mut(), id)?;
+        self.evict_if_archived_idle(state, &id.key).await;
+        Ok(())
+    }
+
+    /// An archived runtime with nothing left for recovery leaves memory
+    /// once its last batch is durable: its body is dropped and its scope is
+    /// unloaded.
+    async fn evict_if_archived_idle(&self, state: &mut ScopeState, runtime_id: &str) {
+        if state.is_loaded() && self.memory.journal_archived_idle(runtime_id).await {
+            self.memory.journal_evict_body(runtime_id).await;
+            self.documents.forget(runtime_id);
+            state.unload();
+        }
+    }
+
     /// This store's handles for a task of its own: the same realm, memory,
     /// gate and records.
     fn handles(&self) -> Self {
@@ -736,6 +1171,7 @@ impl SpiRuntimeStore {
             mob_host: Arc::clone(&self.mob_host),
             tool_grants: Arc::clone(&self.tool_grants),
             unfolded_heads: Arc::clone(&self.unfolded_heads),
+            documents: Arc::clone(&self.documents),
             #[cfg(any(test, feature = "test-support"))]
             armed_callers: Arc::clone(&self.armed_callers),
             #[cfg(any(test, feature = "test-support"))]
@@ -901,12 +1337,8 @@ impl SpiRuntimeStore {
         // memory once its archive is durable.
         for runtime_id in runtimes {
             let id = ScopeId::new(RUNTIME_FAMILY, runtime_id.clone());
-            if let Ok(state) = find(scopes.guards_mut(), &id)
-                && state.is_loaded()
-                && self.memory.journal_archived_idle(&runtime_id).await
-            {
-                self.memory.journal_evict_body(&runtime_id).await;
-                state.unload();
+            if let Ok(state) = find(scopes.guards_mut(), &id) {
+                self.evict_if_archived_idle(state, &runtime_id).await;
             }
         }
         result
@@ -1029,9 +1461,34 @@ impl SpiRuntimeStore {
             return Ok(());
         };
         let body = self.realm.load_body(state).await?;
+        self.install_body(state, &scope, body).await
+    }
+
+    /// Install in memory the `body` the realm loaded for `state`'s scope,
+    /// and mark the scope loaded. A body that does not import poisons the
+    /// scope: memory may hold part of it. A segmented session document that
+    /// does not hold together answers as corrupt before the importer sees
+    /// anything, and does not poison: nothing of it reached memory.
+    async fn install_body(
+        &self,
+        state: &mut ScopeState,
+        scope: &TouchScope,
+        body: BTreeMap<String, Arc<Vec<u8>>>,
+    ) -> Result<(), SpiError> {
+        // A document the host holds as segments is whole again before the
+        // importer sees it. One that does not hold together (a segment
+        // missing or altered, a manifest this build does not read) answers
+        // as corrupt, as an entry's damaged chunk does. Nothing has reached
+        // memory by then, and this adapter's record of the scope's manifests
+        // is written only by a load that held together: the scope stays
+        // unloaded, and the next call reads it again.
+        let body = match scope {
+            TouchScope::Runtime(runtime_id) => self.documents.import_body(runtime_id, body)?,
+            TouchScope::KeyBinding { .. } | TouchScope::MemberHighWater(_) => body,
+        };
         // The import holds the in-memory lock without awaiting: it lands
         // whole or not at all, so a dropped call leaves the scope unloaded.
-        if let Err(error) = self.memory.journal_import(&scope, &body).await {
+        if let Err(error) = self.memory.journal_import(scope, &body).await {
             let cause = format!("its body did not import: {error}");
             self.realm
                 .poison_scope(state, ScopePoisonCause::ImportFailed, &cause);
@@ -1041,7 +1498,7 @@ impl SpiRuntimeStore {
         // Memory now holds the runtime's full facts, its ops lifecycle
         // snapshot among them: the scan reads them there instead of failing
         // closed on its head.
-        if let TouchScope::Runtime(runtime_id) = &scope {
+        if let TouchScope::Runtime(runtime_id) = scope {
             self.unfolded_heads
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1101,15 +1558,29 @@ impl SpiRuntimeStore {
             let Some(export) = exports.get(&scope) else {
                 continue;
             };
+            // A runtime's session documents go to the host in the form the
+            // host declared ([`SegmentedDocuments`]); every other entry, and
+            // every other scope, as the call exported it.
             let delta = if guard.wants_full_image() {
-                ScopeDelta::Full(
-                    self.memory
-                        .journal_export_full(&scope)
-                        .await
-                        .map_err(memory_error)?,
-                )
+                let image = self
+                    .memory
+                    .journal_export_full(&scope)
+                    .await
+                    .map_err(memory_error)?;
+                ScopeDelta::Full(match &scope {
+                    TouchScope::Runtime(runtime_id) => {
+                        self.documents.export_image(runtime_id, image)?
+                    }
+                    TouchScope::KeyBinding { .. } | TouchScope::MemberHighWater(_) => image,
+                })
             } else {
-                ScopeDelta::Changes(changes_of(guard, export))
+                let changes = changes_of(guard, export);
+                ScopeDelta::Changes(match &scope {
+                    TouchScope::Runtime(runtime_id) => self
+                        .documents
+                        .export_changes(runtime_id, guard, export, changes)?,
+                    TouchScope::KeyBinding { .. } | TouchScope::MemberHighWater(_) => changes,
+                })
             };
             if let TouchScope::Runtime(runtime_id) = &scope {
                 runtimes.push(runtime_id.clone());
@@ -1321,6 +1792,12 @@ impl SpiRuntimeStore {
             .lock()
             .await
             .is_loaded()
+    }
+
+    /// Whether the adapter holds a record of the manifests a runtime's
+    /// scope keeps.
+    pub(crate) fn manifests_recorded_for_test(&self, runtime_id: &str) -> bool {
+        self.documents.recorded_for_test(runtime_id)
     }
 }
 

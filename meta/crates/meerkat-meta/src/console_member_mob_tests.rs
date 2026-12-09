@@ -5144,7 +5144,10 @@ mod member_inbox_rows {
         let params = json!({ "identity": MEMBER });
         assert_eq!(
             console_rpc_access_requirements(INBOX, &params),
-            Some(vec![(ACTION_AGENT_VIEW, Some(MEMBER.to_string()))])
+            Some(vec![(
+                ACTION_AGENT_VIEW,
+                ConsoleRequirementTarget::from(MEMBER)
+            )])
         );
         assert_eq!(
             console_rpc_access_requirements(INBOX, &params),
@@ -5768,6 +5771,7 @@ mod member_inbox_rows {
         Row: std::future::Future<Output = TestResult>,
     {
         let captured = Captured::default();
+        let _anchor = crate::test_diagnostics::capture_anchor();
         let dispatch = tracing::Dispatch::new(
             tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::TRACE)

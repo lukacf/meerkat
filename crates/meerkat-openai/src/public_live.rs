@@ -2745,8 +2745,9 @@ struct SessionState {
     /// delegation arrives without any new user transcript in its window.
     last_request: Option<String>,
     /// Provider id of the client delegation created while a user turn was
-    /// open (mid-utterance): the next user turn to finish before another
-    /// client delegation continues that utterance.
+    /// open (mid-utterance): the next user turn with words to finish before
+    /// another client delegation continues that utterance. A user turn
+    /// without words in between is no part of it and leaves the mark.
     continuation_of: Option<String>,
     window: DelegationWindow,
     seen_delegation_ids: HashSet<String>,
@@ -4212,9 +4213,10 @@ impl SessionState {
         self.window.push(open.role, open.window_transcript());
         if open.role == GptLiveTurnRole::User {
             let wordless = transcript.trim().is_empty();
-            if let Some(delegation) = self.continuation_of.take()
-                && !wordless
-            {
+            // A user turn without words is no part of an utterance: it
+            // continues no delegation and leaves the mark for the next user
+            // turn that carries words.
+            if !wordless && let Some(delegation) = self.continuation_of.take() {
                 self.queued_observations.push_back(
                     GptLiveBrokerObservation::UserTurnContinuesDelegation {
                         turn: GptLiveTurnRef(open.provider_ref.clone()),
@@ -10051,6 +10053,69 @@ mod tests {
                 if turn.0 == markers[0].0 && transcript == " into notes dot md"
         ));
         // A later user turn is ordinary speech.
+        state.apply_frame(frame(input_delta("and thanks"))).unwrap();
+        state.apply_frame(frame(output_delta(" Sure."))).unwrap();
+        assert!(continuation_markers(&drain(&mut state)).is_empty());
+    }
+
+    /// A user turn without words is no part of an utterance (the
+    /// transcriber's lone space after the model began answering opens one),
+    /// so it is not the rest of a sentence either: the mark a delegation
+    /// created mid-sentence left stays for the next user turn that carries
+    /// words. Taken by the turn without words, the mark was gone, and the
+    /// rest of the sentence finished as an ordinary turn that nothing passed
+    /// on to the delegation's worker.
+    #[test]
+    fn a_user_turn_without_words_leaves_a_delegations_continuation_in_place() {
+        let mut state = SessionState::default();
+        state
+            .apply_frame(frame(input_delta("write a note of two hundred words")))
+            .unwrap();
+        state
+            .apply_frame(frame(delegation_created("dlg_split", "client")))
+            .unwrap();
+        drain(&mut state);
+        // The model begins answering, a delta without words opens a user
+        // turn, and the model's next words finish it.
+        state.apply_frame(frame(output_delta("On it,"))).unwrap();
+        state.apply_frame(frame(input_delta(" "))).unwrap();
+        state
+            .apply_frame(frame(output_delta(" one moment.")))
+            .unwrap();
+        let without_words = drain(&mut state);
+        assert!(
+            continuation_markers(&without_words).is_empty(),
+            "a turn without words continues nothing: {without_words:?}"
+        );
+        // The rest of the sentence arrives, and the model's next words finish
+        // it.
+        state
+            .apply_frame(frame(input_delta(" into notes dot md")))
+            .unwrap();
+        state.apply_frame(frame(output_delta(" Noted."))).unwrap();
+        let observations = drain(&mut state);
+        let markers = continuation_markers(&observations);
+        assert_eq!(
+            markers.len(),
+            1,
+            "the words after the turn without words continue the delegation: {observations:?}"
+        );
+        assert_eq!(markers[0].1, "dlg_split");
+        let marker_at = observations
+            .iter()
+            .position(|o| {
+                matches!(
+                    o,
+                    GptLiveBrokerObservation::UserTurnContinuesDelegation { .. }
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            &observations[marker_at + 1],
+            GptLiveBrokerObservation::TurnFinished { turn, role: GptLiveTurnRole::User, transcript }
+                if turn.0 == markers[0].0 && transcript == " into notes dot md"
+        ));
+        // The continuation is used once: a later user turn is ordinary speech.
         state.apply_frame(frame(input_delta("and thanks"))).unwrap();
         state.apply_frame(frame(output_delta(" Sure."))).unwrap();
         assert!(continuation_markers(&drain(&mut state)).is_empty());

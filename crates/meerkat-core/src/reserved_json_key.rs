@@ -88,6 +88,14 @@ impl JsonEntryFault {
         crate::tool_arguments_refusal::value_entry_fault(value)
     }
 
+    /// In a JSON value that is kept `enclosing` arrays or objects deep, so
+    /// that it is counted as it is kept: a value that is one entry of a
+    /// map stands one level down. The depth that is compared is the
+    /// value's own nesting and those levels.
+    pub fn in_json_value_kept_under(value: &Value, enclosing: usize) -> Option<Self> {
+        crate::tool_arguments_refusal::value_entry_fault_under(value, enclosing)
+    }
+
     /// In a typed value as it would be written as JSON text, so that every
     /// free value it holds is walked without a list of its members, and the
     /// depth is that of the whole written document. A value that cannot be
@@ -530,6 +538,51 @@ mod tests {
                 free: at,
             }),
             Some(JsonEntryFault::NestedTooDeep)
+        );
+    }
+
+    /// A value that is kept some levels down is counted with those levels:
+    /// kept as one entry of a map, a value one level under the bound is the
+    /// deepest that is taken, and it is the same answer the map as written
+    /// gets. With no levels around it the answer is the value's own. A
+    /// reserved key is found whatever the levels.
+    #[test]
+    fn a_value_kept_under_other_levels_is_counted_with_them() {
+        let under: Value =
+            serde_json::from_str(&arrays(MAX_JSON_NESTING - 1)).expect("the text parses");
+        let at: Value = serde_json::from_str(&arrays(MAX_JSON_NESTING)).expect("the text parses");
+
+        assert_eq!(JsonEntryFault::in_json_value_kept_under(&at, 0), None);
+        assert_eq!(JsonEntryFault::in_json_value_kept_under(&under, 1), None);
+        assert_eq!(
+            JsonEntryFault::in_json_value_kept_under(&at, 1),
+            Some(JsonEntryFault::NestedTooDeep)
+        );
+        assert_eq!(
+            JsonEntryFault::in_json_value_kept_under(&under, 2),
+            Some(JsonEntryFault::NestedTooDeep)
+        );
+        // A value with no array or object adds no level of its own.
+        assert_eq!(
+            JsonEntryFault::in_json_value_kept_under(
+                &serde_json::json!("text"),
+                MAX_JSON_NESTING + 5
+            ),
+            None
+        );
+
+        // The same answers as for the map as it is written.
+        for (value, fault) in [(under, None), (at, Some(JsonEntryFault::NestedTooDeep))] {
+            let mut kept = serde_json::Map::new();
+            kept.insert("entry".to_string(), value.clone());
+            assert_eq!(JsonEntryFault::in_serialized(&kept), fault);
+            assert_eq!(JsonEntryFault::in_json_value_kept_under(&value, 1), fault);
+        }
+
+        let keyed = serde_json::json!({ "a": [{ "$serde_json::private::RawValue": 1 }] });
+        assert_eq!(
+            JsonEntryFault::in_json_value_kept_under(&keyed, 3),
+            Some(JsonEntryFault::ReservedKey)
         );
     }
 

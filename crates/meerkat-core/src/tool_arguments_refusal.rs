@@ -200,7 +200,14 @@ impl RefusedToolArguments {
 /// value itself and not the length of that list. Where a value has both
 /// faults, the one the walk meets first is named.
 pub(crate) fn value_entry_fault(value: &Value) -> Option<JsonEntryFault> {
-    let mut pending = vec![(value, 0_usize)];
+    value_entry_fault_under(value, 0)
+}
+
+/// [`value_entry_fault`] for a value that is kept `enclosing` arrays or
+/// objects deep: the depth that is compared is the value's own nesting and
+/// those levels.
+pub(crate) fn value_entry_fault_under(value: &Value, enclosing: usize) -> Option<JsonEntryFault> {
+    let mut pending = vec![(value, enclosing)];
     while let Some((value, enclosing)) = pending.pop() {
         match value {
             Value::Object(entries) => {

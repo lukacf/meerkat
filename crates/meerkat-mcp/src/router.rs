@@ -5614,11 +5614,13 @@ impl AgentToolDispatcher for McpRouter {
                 // written once it is kept with the tool result, and host
                 // data nested deeper than a value is kept could be written
                 // into a message that cannot be read back, so the call is
-                // answered with a tool error and nothing of it is kept.
-                if let Some(found) = host_invocation
-                    .as_ref()
-                    .and_then(meerkat_core::JsonEntryFault::in_json_value)
-                {
+                // answered with a tool error and nothing of it is kept. It
+                // is counted as it is kept: as one entry of the result's
+                // host data, whose map is one level, which is how the
+                // result is counted where it enters a session.
+                if let Some(found) = host_invocation.as_ref().and_then(|invocation| {
+                    meerkat_core::JsonEntryFault::in_json_value_kept_under(invocation, 1)
+                }) {
                     return Err(McpError::ProtocolError {
                         message: format!(
                             "the result of MCP tool '{}' carries host data that uses {found}; \

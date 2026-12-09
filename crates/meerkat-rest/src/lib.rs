@@ -14078,6 +14078,32 @@ mod tests {
         // runtime_adapter is always present (non-optional)
     }
 
+    /// The session a scheduled fire creates stands in the schedule's own
+    /// realm. On this host that is the realm the state was loaded for: the
+    /// schedule service states it, and it is the realm this host's schedule
+    /// session host builds a session in when a create spec names none
+    /// (`scheduled_session_build_names_the_hosts_realm_for_a_spec_that_names_none`).
+    /// The service is the one the host's persistence gives. It commissions
+    /// its schedules for no agent: this host starts on no governed realm
+    /// (`rest_startup_refuses_a_governed_realm`), and every other realm's
+    /// service records none.
+    #[tokio::test]
+    async fn the_schedule_service_stands_in_the_realm_this_host_was_loaded_for() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.schedule_service.realm(),
+            Some(state.realm.clone()),
+            "the schedule service states the realm the state was loaded for"
+        );
+        assert!(
+            state.schedule_service.commissioning_agent().is_none(),
+            "the schedule service commissions its schedules for no agent"
+        );
+    }
+
     /// A pre-0.8.37 `[model_fallback] enabled = true` document (no chain)
     /// loads with fallback disabled instead of refusing startup, and loading
     /// never rewrites it. Writes stay strict

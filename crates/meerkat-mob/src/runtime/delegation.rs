@@ -2272,10 +2272,10 @@ impl DelegationExecutionService {
             // The run reached its limit and ended its helper, and the turn's
             // terminal has not reached the run. The caller goes on waiting
             // for it until the same deadline.
-            Ok(RunReport::Ended { limit, settled }) => {
+            Ok(RunReport::Ended { limit, mut settled }) => {
                 tokio::select! {
                     biased;
-                    result = settled => match result {
+                    result = &mut settled => match result {
                         // The turn had completed before the cancel landed.
                         Ok(outcome) => Ok(*outcome),
                         // The terminal reached the run and is no result, or
@@ -2284,14 +2284,24 @@ impl DelegationExecutionService {
                         Err(_) => Err(*limit),
                     },
                     // The terminal has not reached the run in the time the
-                    // caller waits: the same answer.
-                    () = &mut deadline => Err(*limit),
+                    // caller waits: the same answer, unless the run told a
+                    // completed turn's result by now.
+                    () = &mut deadline => match Self::told_by_now(&mut settled) {
+                        Some(outcome) => Ok(*outcome),
+                        None => Err(*limit),
+                    },
                 }
             }
             // The run's task ended without answering: it unwound, or its
             // runtime is shutting down.
             Err(_) => Err(unseated(DelegationExecutionError::RunLost)),
         }
+    }
+
+    /// What a caller whose own wait has ended reads on a channel its run
+    /// tells one thing on.
+    fn told_by_now<T>(_told: &mut tokio::sync::oneshot::Receiver<T>) -> Option<T> {
+        None
     }
 
     /// What the caller of a completed delegation knows of its helper's
@@ -3231,6 +3241,36 @@ mod helper_end_tests {
             retired_tx.send(None).is_err(),
             "an outcome told after the caller stopped listening comes back to the run, which \
              logs it"
+        );
+    }
+
+    /// The caller of a run that ended at its limit, whose own wait has ended
+    /// too, and a completed turn's result that reached the run in that
+    /// instant: the run told it before the caller stopped listening, so it
+    /// is the caller's answer. A result told after that instant comes back
+    /// to the run, which logs it: no result is in neither.
+    #[test]
+    fn a_result_told_as_the_callers_wait_ends_is_the_answer_or_refused_to_the_run() {
+        // Told before the caller stopped listening: the caller's answer.
+        let (settled_tx, mut settled_rx) = tokio::sync::oneshot::channel();
+        assert!(settled_tx.send(Box::new("the turn's result")).is_ok());
+        assert_eq!(
+            DelegationExecutionService::told_by_now(&mut settled_rx),
+            Some(Box::new("the turn's result")),
+            "a result the run told before the caller stopped listening is the caller's answer"
+        );
+
+        // Not told yet: the caller answers the limit, and a later result
+        // comes back to the run.
+        let (settled_tx, mut settled_rx) = tokio::sync::oneshot::channel::<Box<&str>>();
+        assert_eq!(
+            DelegationExecutionService::told_by_now(&mut settled_rx),
+            None
+        );
+        assert!(
+            settled_tx.send(Box::new("the turn's result")).is_err(),
+            "a result told after the caller stopped listening comes back to the run, which logs \
+             it"
         );
     }
     use crate::MobState;

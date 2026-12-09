@@ -9970,6 +9970,7 @@ RecoverSupervisorRotationOperationInitializing(operation_id, arg_phase, rejectio
     /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
+    /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
     /\ phase' = "Initializing"
     /\ model_step_count' = model_step_count + 1
     /\ supervisor_binding_kind' = IF (arg_phase = "Rejected") THEN "Bound" ELSE IF (arg_phase = "Completed") THEN "Bound" ELSE supervisor_binding_kind
@@ -10022,6 +10023,7 @@ RecoverSupervisorRotationOperationIdle(operation_id, arg_phase, rejection, previ
     /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
+    /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ supervisor_binding_kind' = IF (arg_phase = "Rejected") THEN "Bound" ELSE IF (arg_phase = "Completed") THEN "Bound" ELSE supervisor_binding_kind
@@ -10074,6 +10076,7 @@ RecoverSupervisorRotationOperationAttached(operation_id, arg_phase, rejection, p
     /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
+    /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
     /\ supervisor_binding_kind' = IF (arg_phase = "Rejected") THEN "Bound" ELSE IF (arg_phase = "Completed") THEN "Bound" ELSE supervisor_binding_kind
@@ -10126,6 +10129,7 @@ RecoverSupervisorRotationOperationRunning(operation_id, arg_phase, rejection, pr
     /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
+    /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ supervisor_binding_kind' = IF (arg_phase = "Rejected") THEN "Bound" ELSE IF (arg_phase = "Completed") THEN "Bound" ELSE supervisor_binding_kind
@@ -10178,6 +10182,7 @@ RecoverSupervisorRotationOperationRetired(operation_id, arg_phase, rejection, pr
     /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
+    /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
     /\ phase' = "Retired"
     /\ model_step_count' = model_step_count + 1
     /\ supervisor_binding_kind' = IF (arg_phase = "Rejected") THEN "Bound" ELSE IF (arg_phase = "Completed") THEN "Bound" ELSE supervisor_binding_kind
@@ -10230,6 +10235,7 @@ RecoverSupervisorRotationOperationStopped(operation_id, arg_phase, rejection, pr
     /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
+    /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
     /\ supervisor_binding_kind' = IF (arg_phase = "Rejected") THEN "Bound" ELSE IF (arg_phase = "Completed") THEN "Bound" ELSE supervisor_binding_kind
@@ -10282,6 +10288,7 @@ RecoverSupervisorRotationOperationDestroyed(operation_id, arg_phase, rejection, 
     /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
+    /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
     /\ phase' = "Destroyed"
     /\ model_step_count' = model_step_count + 1
     /\ supervisor_binding_kind' = IF (arg_phase = "Rejected") THEN "Bound" ELSE IF (arg_phase = "Completed") THEN "Bound" ELSE supervisor_binding_kind
@@ -10333,6 +10340,7 @@ RecoverSupervisorRotationTerminalReceiptInitializing(operation_id, arg_phase, re
     /\ (IF (arg_phase = "Completed") THEN TRUE ELSE (arg_phase = "Rejected"))
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase = "Completed") /\ (rejection = None)))
     /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases))
+    /\ (IF (supervisor_rotation_operation_id # Some(operation_id)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))))
     /\ phase' = "Initializing"
     /\ model_step_count' = model_step_count + 1
     /\ supervisor_rotation_terminal_phases' = MapSet(supervisor_rotation_terminal_phases, operation_id, arg_phase)
@@ -10355,6 +10363,7 @@ RecoverSupervisorRotationTerminalReceiptIdle(operation_id, arg_phase, rejection,
     /\ (IF (arg_phase = "Completed") THEN TRUE ELSE (arg_phase = "Rejected"))
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase = "Completed") /\ (rejection = None)))
     /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases))
+    /\ (IF (supervisor_rotation_operation_id # Some(operation_id)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ supervisor_rotation_terminal_phases' = MapSet(supervisor_rotation_terminal_phases, operation_id, arg_phase)
@@ -10377,6 +10386,7 @@ RecoverSupervisorRotationTerminalReceiptAttached(operation_id, arg_phase, reject
     /\ (IF (arg_phase = "Completed") THEN TRUE ELSE (arg_phase = "Rejected"))
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase = "Completed") /\ (rejection = None)))
     /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases))
+    /\ (IF (supervisor_rotation_operation_id # Some(operation_id)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
     /\ supervisor_rotation_terminal_phases' = MapSet(supervisor_rotation_terminal_phases, operation_id, arg_phase)
@@ -10399,6 +10409,7 @@ RecoverSupervisorRotationTerminalReceiptRunning(operation_id, arg_phase, rejecti
     /\ (IF (arg_phase = "Completed") THEN TRUE ELSE (arg_phase = "Rejected"))
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase = "Completed") /\ (rejection = None)))
     /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases))
+    /\ (IF (supervisor_rotation_operation_id # Some(operation_id)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ supervisor_rotation_terminal_phases' = MapSet(supervisor_rotation_terminal_phases, operation_id, arg_phase)
@@ -10421,6 +10432,7 @@ RecoverSupervisorRotationTerminalReceiptRetired(operation_id, arg_phase, rejecti
     /\ (IF (arg_phase = "Completed") THEN TRUE ELSE (arg_phase = "Rejected"))
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase = "Completed") /\ (rejection = None)))
     /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases))
+    /\ (IF (supervisor_rotation_operation_id # Some(operation_id)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))))
     /\ phase' = "Retired"
     /\ model_step_count' = model_step_count + 1
     /\ supervisor_rotation_terminal_phases' = MapSet(supervisor_rotation_terminal_phases, operation_id, arg_phase)
@@ -10443,6 +10455,7 @@ RecoverSupervisorRotationTerminalReceiptStopped(operation_id, arg_phase, rejecti
     /\ (IF (arg_phase = "Completed") THEN TRUE ELSE (arg_phase = "Rejected"))
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase = "Completed") /\ (rejection = None)))
     /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases))
+    /\ (IF (supervisor_rotation_operation_id # Some(operation_id)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))))
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
     /\ supervisor_rotation_terminal_phases' = MapSet(supervisor_rotation_terminal_phases, operation_id, arg_phase)
@@ -10465,6 +10478,7 @@ RecoverSupervisorRotationTerminalReceiptDestroyed(operation_id, arg_phase, rejec
     /\ (IF (arg_phase = "Completed") THEN TRUE ELSE (arg_phase = "Rejected"))
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase = "Completed") /\ (rejection = None)))
     /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases))
+    /\ (IF (supervisor_rotation_operation_id # Some(operation_id)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))))
     /\ phase' = "Destroyed"
     /\ model_step_count' = model_step_count + 1
     /\ supervisor_rotation_terminal_phases' = MapSet(supervisor_rotation_terminal_phases, operation_id, arg_phase)
@@ -48200,6 +48214,7 @@ supervisor_authority_is_closed == (IF ((supervisor_binding_kind = "Bound") /\ (s
 supervisor_publish_pending_consistency == (IF ((supervisor_publish_pending_name = None) /\ (supervisor_publish_pending_peer_id = None) /\ (supervisor_publish_pending_address = None) /\ (supervisor_publish_pending_signing_public_key = None) /\ (supervisor_publish_pending_epoch = None)) THEN TRUE ELSE ((supervisor_publish_pending_name # None) /\ (supervisor_publish_pending_peer_id # None) /\ (supervisor_publish_pending_address # None) /\ (supervisor_publish_pending_signing_public_key # None) /\ (supervisor_publish_pending_epoch # None)))
 supervisor_rotation_receipt_consistency == (IF ((supervisor_rotation_operation_id = None) /\ (supervisor_rotation_phase = None) /\ (supervisor_rotation_rejection = None) /\ (supervisor_rotation_previous_name = None) /\ (supervisor_rotation_previous_peer_id = None) /\ (supervisor_rotation_previous_address = None) /\ (supervisor_rotation_previous_signing_public_key = None) /\ (supervisor_rotation_previous_epoch = None) /\ (supervisor_rotation_next_name = None) /\ (supervisor_rotation_next_peer_id = None) /\ (supervisor_rotation_next_address = None) /\ (supervisor_rotation_next_signing_public_key = None) /\ (supervisor_rotation_next_epoch = None)) THEN TRUE ELSE ((supervisor_rotation_operation_id # None) /\ (supervisor_rotation_phase # None) /\ (supervisor_rotation_previous_name # None) /\ (supervisor_rotation_previous_peer_id # None) /\ (supervisor_rotation_previous_address # None) /\ (supervisor_rotation_previous_signing_public_key # None) /\ (supervisor_rotation_previous_epoch # None) /\ (supervisor_rotation_next_name # None) /\ (supervisor_rotation_next_peer_id # None) /\ (supervisor_rotation_next_address # None) /\ (supervisor_rotation_next_signing_public_key # None) /\ (supervisor_rotation_next_epoch # None) /\ (IF ((supervisor_rotation_phase = Some("Rejected")) /\ (supervisor_rotation_rejection # None)) THEN TRUE ELSE ((supervisor_rotation_phase # Some("Rejected")) /\ (supervisor_rotation_rejection = None)))))
 supervisor_rotation_terminal_receipts_closed_shape == ((DOMAIN supervisor_rotation_terminal_phases = DOMAIN supervisor_rotation_terminal_previous_names) /\ (DOMAIN supervisor_rotation_terminal_phases = DOMAIN supervisor_rotation_terminal_previous_peer_ids) /\ (DOMAIN supervisor_rotation_terminal_phases = DOMAIN supervisor_rotation_terminal_previous_addresses) /\ (DOMAIN supervisor_rotation_terminal_phases = DOMAIN supervisor_rotation_terminal_previous_signing_public_keys) /\ (DOMAIN supervisor_rotation_terminal_phases = DOMAIN supervisor_rotation_terminal_previous_epochs) /\ (DOMAIN supervisor_rotation_terminal_phases = DOMAIN supervisor_rotation_terminal_next_names) /\ (DOMAIN supervisor_rotation_terminal_phases = DOMAIN supervisor_rotation_terminal_next_peer_ids) /\ (DOMAIN supervisor_rotation_terminal_phases = DOMAIN supervisor_rotation_terminal_next_addresses) /\ (DOMAIN supervisor_rotation_terminal_phases = DOMAIN supervisor_rotation_terminal_next_signing_public_keys) /\ (DOMAIN supervisor_rotation_terminal_phases = DOMAIN supervisor_rotation_terminal_next_epochs) /\ (\A operation_id \in DOMAIN supervisor_rotation_terminal_phases : (IF (((IF (operation_id \in DOMAIN supervisor_rotation_terminal_phases) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_phases THEN supervisor_rotation_terminal_phases[operation_id] ELSE "None")) ELSE None) = Some("Completed")) /\ ~((operation_id \in DOMAIN supervisor_rotation_terminal_rejections))) THEN TRUE ELSE (((IF (operation_id \in DOMAIN supervisor_rotation_terminal_phases) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_phases THEN supervisor_rotation_terminal_phases[operation_id] ELSE "None")) ELSE None) = Some("Rejected")) /\ (operation_id \in DOMAIN supervisor_rotation_terminal_rejections)))) /\ (\A operation_id \in DOMAIN supervisor_rotation_terminal_rejections : ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_phases) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_phases THEN supervisor_rotation_terminal_phases[operation_id] ELSE "None")) ELSE None) = Some("Rejected"))))
+supervisor_rotation_pending_excludes_terminal_receipt == (IF ((supervisor_rotation_phase # Some("PreviousRevokePending")) /\ (supervisor_rotation_phase # Some("NextPublishPending"))) THEN TRUE ELSE (IF (supervisor_rotation_operation_id = None) THEN TRUE ELSE ~(((IF "value" \in DOMAIN supervisor_rotation_operation_id THEN supervisor_rotation_operation_id["value"] ELSE None) \in DOMAIN supervisor_rotation_terminal_phases))))
 supervisor_rotation_phase_shape == (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF ((supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (supervisor_binding_kind = "Unbound") /\ (supervisor_revoke_pending_name = supervisor_rotation_previous_name) /\ (supervisor_revoke_pending_peer_id = supervisor_rotation_previous_peer_id) /\ (supervisor_revoke_pending_address = supervisor_rotation_previous_address) /\ (supervisor_revoke_pending_signing_public_key = supervisor_rotation_previous_signing_public_key) /\ (supervisor_revoke_pending_epoch = supervisor_rotation_previous_epoch)) THEN TRUE ELSE (IF ((supervisor_rotation_phase = Some("NextPublishPending")) /\ (supervisor_binding_kind = "Unbound") /\ (supervisor_publish_pending_name = supervisor_rotation_next_name) /\ (supervisor_publish_pending_peer_id = supervisor_rotation_next_peer_id) /\ (supervisor_publish_pending_address = supervisor_rotation_next_address) /\ (supervisor_publish_pending_signing_public_key = supervisor_rotation_next_signing_public_key) /\ (supervisor_publish_pending_epoch = supervisor_rotation_next_epoch)) THEN TRUE ELSE (IF ((supervisor_rotation_phase = Some("Completed")) /\ (supervisor_binding_kind = "Bound") /\ (supervisor_bound_name = supervisor_rotation_next_name) /\ (supervisor_bound_peer_id = supervisor_rotation_next_peer_id) /\ (supervisor_bound_address = supervisor_rotation_next_address) /\ (supervisor_bound_signing_public_key = supervisor_rotation_next_signing_public_key) /\ (supervisor_bound_epoch = supervisor_rotation_next_epoch)) THEN TRUE ELSE ((supervisor_rotation_phase = Some("Rejected")) /\ (supervisor_binding_kind = "Bound") /\ (supervisor_bound_name = supervisor_rotation_previous_name) /\ (supervisor_bound_peer_id = supervisor_rotation_previous_peer_id) /\ (supervisor_bound_address = supervisor_rotation_previous_address) /\ (supervisor_bound_signing_public_key = supervisor_rotation_previous_signing_public_key) /\ (supervisor_bound_epoch = supervisor_rotation_previous_epoch))))))
 tool_grant_open_names_are_gated == (\A name \in tool_grant_open_names : (name \in tool_grant_gated_names))
 tool_grant_not_mounted_are_not_gated == (\A name \in tool_grant_not_mounted_names : ~((name \in tool_grant_gated_names)))
@@ -48294,6 +48309,7 @@ THEOREM Spec => []supervisor_authority_is_closed
 THEOREM Spec => []supervisor_publish_pending_consistency
 THEOREM Spec => []supervisor_rotation_receipt_consistency
 THEOREM Spec => []supervisor_rotation_terminal_receipts_closed_shape
+THEOREM Spec => []supervisor_rotation_pending_excludes_terminal_receipt
 THEOREM Spec => []supervisor_rotation_phase_shape
 THEOREM Spec => []tool_grant_open_names_are_gated
 THEOREM Spec => []tool_grant_not_mounted_are_not_gated

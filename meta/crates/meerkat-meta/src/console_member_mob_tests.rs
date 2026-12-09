@@ -849,6 +849,137 @@ async fn member_mob_id_on_a_method_that_does_not_take_it_is_refused() -> TestRes
     Ok(())
 }
 
+/// A side chat is the door that seats a member private to a person beside
+/// shared members, and it forks only in a mob the host composes: no request
+/// reaches a member of a mob that a member created. The launch mob's shared
+/// member creates a mob and seats a shared member in it. A signed-in person
+/// then asks for a side chat of that member in each form a request can name
+/// it: by its name with its mob in `member_mob_id`, which the method does
+/// not take; by the one string the launch mob's door knows it by; and by
+/// its name alone. Each is refused, and afterwards the created mob holds
+/// the member it had, private to no one, and neither mob holds a member
+/// under the side chat's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_side_chat_of_a_member_of_a_mob_a_member_created_is_refused_in_every_form() -> TestResult
+{
+    const SIDE_CHAT: &str = "sub-helper-side";
+    let nested = Nested::start_without_the_nested_mob("member-mob-no-side-chat").await?;
+    let creator = AgentIdentity::from(LAUNCH_MEMBER);
+    nested.runtime.handle().ensure_member_live(&creator).await?;
+    let creators_session = nested
+        .runtime
+        .handle()
+        .get_member(&creator)
+        .await?
+        .and_then(|entry| entry.bridge_session_id().cloned())
+        .ok_or("the launch mob's member has a session")?;
+    let mobs = nested
+        .runtime
+        .agent_mob_mcp_state()
+        .ok_or("the runtime carries agent mob tools")?;
+    let definition: MobDefinition = serde_json::from_value(json!({
+        "id": nested.team,
+        "profiles": {
+            "worker": {
+                "model": "gpt-5.5",
+                "runtime_mode": "turn_driven",
+                "tools": { "comms": true }
+            }
+        }
+    }))?;
+    let created = Box::pin(mobs.mob_create_definition_with_owner_bridge_session(
+        definition,
+        creators_session.clone(),
+        true,
+        false,
+    ))
+    .await
+    .map_err(|error| error.to_string())?;
+    let team = Box::pin(mobs.handle_for(&created))
+        .await
+        .map_err(|error| error.to_string())?;
+    let helper = AgentIdentity::from(NESTED_MEMBER);
+    Box::pin(
+        team.spawn_spec_with_generated_owner_context(
+            SpawnMemberSpec::new("worker", helper.clone())
+                .with_runtime_mode(MobRuntimeMode::TurnDriven),
+            creators_session,
+        ),
+    )
+    .await?;
+    let shared_before = team
+        .get_member(&helper)
+        .await?
+        .is_some_and(|entry| crate::access::private_owner(&entry.labels).is_none());
+
+    let by_two_values = nested
+        .ask(
+            "meta/fork_member",
+            json!({
+                "source_member_id": NESTED_MEMBER,
+                "agent_identity": SIDE_CHAT,
+                "member_mob_id": nested.team,
+            }),
+        )
+        .await;
+    let by_the_one_string = nested
+        .ask(
+            "meta/fork_member",
+            json!({
+                "source_member_id": nested.nested_by_one_string(),
+                "agent_identity": SIDE_CHAT,
+            }),
+        )
+        .await;
+    let by_its_name_alone = nested
+        .ask(
+            "meta/fork_member",
+            json!({ "source_member_id": NESTED_MEMBER, "agent_identity": SIDE_CHAT }),
+        )
+        .await;
+
+    let refused = |answer: &Value| answer["result"].is_null() && answer["error"].is_object();
+    let mut wrong = Vec::new();
+    if !is_the_not_accepted_refusal(&by_two_values, "meta/fork_member") {
+        wrong.push(format!("by its name and its mob: {by_two_values}"));
+    }
+    if !refused(&by_the_one_string) {
+        wrong.push(format!("by the one string: {by_the_one_string}"));
+    }
+    if !refused(&by_its_name_alone) {
+        wrong.push(format!("by its name alone: {by_its_name_alone}"));
+    }
+    let side_chat = AgentIdentity::from(SIDE_CHAT);
+    let shared_after = team
+        .get_member(&helper)
+        .await?
+        .is_some_and(|entry| crate::access::private_owner(&entry.labels).is_none());
+    let seated_in_the_created_mob = team.get_member(&side_chat).await?.is_some();
+    let seated_in_the_launch_mob = nested
+        .runtime
+        .handle()
+        .get_member(&side_chat)
+        .await?
+        .is_some();
+    assert!(
+        wrong.is_empty(),
+        "a side chat of a member of a mob a member created is not refused:\n{}",
+        wrong.join("\n")
+    );
+    assert_eq!(
+        (
+            shared_before,
+            shared_after,
+            seated_in_the_created_mob,
+            seated_in_the_launch_mob
+        ),
+        (true, true, false, false),
+        "the created mob holds its member as private to no one before and after the requests, \
+         and neither mob holds a member under the side chat's name"
+    );
+    Ok(())
+}
+
 /// An inspect names the member it resolved by the three values of its row:
 /// the mob whose door answered (`mob_id`), the mob the member sits in
 /// (`member_mob_id`) and its name there (`member_name`), whichever form

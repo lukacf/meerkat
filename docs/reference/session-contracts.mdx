@@ -357,6 +357,34 @@ already-committed turn. Clients that see live
 `stream_truncated` reconcile from `events/list_since`, a current snapshot, or
 ATIF export.
 
+The built-in file event store declines a row that none of its readers reads
+back because it holds an object key the JSON layer reserves (a key that begins
+with `$serde_json::private::`), and the session goes on. The projector leaves
+that one event out of the durable audit log and appends the events that
+follow: no fault is latched and no halt marker is recorded. Each event left
+out logs one warning with the session, the event type and its stream
+sequence, is counted by
+`PersistentSessionService::event_projection_skipped_events`, and, once the
+same process stores a later event of that session, shows as a gap in the
+`stream_seq` of the stored rows. An event whose row cannot be written at all
+is no declined row: its append fails and ends the projection as before.
+
+The event left out can be the last of its run. A failed run whose error detail
+holds such a key leaves no `run_failed` row in the durable log: live
+subscribers still receive the event, and a later reader of the log sees the
+run's start and no end. A process started before the session's next event
+numbers that event from the stored tail, so no gap shows. The warning and the
+count are the only record that the event was left out.
+
+An interaction terminal is the exception. The store's exact append, which the
+terminal's publisher calls, declines no row: such a terminal is refused where
+its value enters, not at the store. The projector's own copy of a terminal is
+declined like any other row, but it is not left out: a terminal that was
+published is then a stored row no reader reads back, so the projector halts
+as it does for any failed append, and its fault and halt marker carry the
+store's reason and nothing of the row. The error text of a read of a log that
+already holds such a row is as before.
+
 Every committed close of one of the session's live channels publishes
 `live_channel_closed` on the session event stream, after the close commits:
 `session_id`, `channel_id`, a typed `reason` (`LiveChannelCloseReason`:

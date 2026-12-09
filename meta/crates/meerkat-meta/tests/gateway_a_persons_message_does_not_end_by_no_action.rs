@@ -143,6 +143,7 @@ fn row(label: &str, console: Console) -> Row {
         mob_config: mob_config(),
         roster: vec![roster_spec(MEMBER, "worker")],
         auth_config,
+        candidate: false,
     });
     Row {
         gateway,

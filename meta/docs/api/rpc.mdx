@@ -9921,10 +9921,17 @@ it can name a member that the member list (`meta/list_members`) leaves out,
 an earlier incarnation of an identity that list shows under its current one.
 
 A common cause is the session limit: a start that builds more members than
-`runtime_options.max_sessions` admits (16 by default, so an eager restore
+`runtime_options.max_sessions` admits (16 unless set, so an eager restore
 of a larger mob) leaves the members past the limit broken, with
-`Max sessions reached` in `error`. That cause has no `code` (a field from
-0.9.15); read it from `error`.
+`Max sessions reached` in `error`. A first wake after ready that finds no
+capacity does the same: a host that sends to more members at one moment than
+the limit admits can leave some of them broken, and their later sends in
+that process are refused too, also once capacity is free. That cause has no
+`code` (a field from 0.9.15); read it from `error`. A turn of a member that
+is already live and finds no capacity does not break the member: its input
+is abandoned after three tries, with one warning in the gateway's log and no
+completion for its sender. See
+[Session limit](/reference/configuration#session-limit).
 
 <Accordion title="broken_members entries">
 | Field | Type | Description |

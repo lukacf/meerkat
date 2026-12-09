@@ -487,6 +487,16 @@ and `rt.mobHandle().identityWarm(identity)` builds a member without a turn
 and records its tools. A tool record's `recordRevision` counts its writes
 and is not the identity's generation.
 
+## Session limit
+
+`maxSessions(n)` sets the gateway's session limit; it is sent as
+`runtime_options.max_sessions`. It takes a positive integer and throws for
+any other value; unset, the gateway's 16 applies. Set it well above the
+number of agent sessions (members, helpers and scheduled runs included) that
+can be awake or woken at one moment: past it a member's first wake leaves
+the member broken, and a live member's turn is dropped. See
+[Session limit](/reference/configuration#session-limit).
+
 ## Waiting for a turn
 
 The recommended completion barrier is a tracked delivery plus its ticket:

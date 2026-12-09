@@ -225,6 +225,18 @@ repos:
         always_run: true
         stages: [pre-push]
 
+      # The retention contract above runs on every push: in whatever shell
+      # pushes, and beside whatever else the host is doing. This one runs it
+      # in a shell that holds the pruner's two settings and twice at once
+      # (about 20 s), when a push changes the test or the pruner.
+      - id: pre-push-lane-retention-shared-host-contract
+        name: pre-push lane retention contract holds under a caller's settings and beside another run
+        entry: scripts/test-pre-push-lane-retention-shared-host.sh
+        language: script
+        pass_filenames: false
+        files: '^scripts/(test-pre-push-lane-retention(-shared-host)?|pre-push-prune-lanes)\.sh$'
+        stages: [pre-push]
+
       - id: pre-push-machine-status-contract
         name: pre-push machine gate preserves classifier and codegen failures
         entry: scripts/test-pre-push-machines.sh

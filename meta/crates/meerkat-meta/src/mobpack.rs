@@ -44334,3 +44334,627 @@ depends_on = ["plan"]
         assert_eq!(found.len(), 1, "{}", pack["validation"]);
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod other_definition_key_tests {
+    //! What a definition itself holds beside what the editor shows (its own
+    //! model entries, its runtime table, its image generation provider)
+    //! through the editor document: the projection, an edit of a member and
+    //! of the settings, the export, the drift check, the settings operation,
+    //! an earlier draft, the runtime projections and the information row.
+
+    use super::*;
+
+    /// A pack with two profiles and one flow. `top_level` is written before
+    /// the first table, `tables` after the flow, and the planner runs
+    /// `planner_model`.
+    fn pack_with(top_level: &str, planner_model: &str, tables: &str) -> String {
+        format!(
+            r#"{top_level}
+[mob]
+id = "definition-keys-pack"
+
+[profiles.planner]
+model = "{planner_model}"
+skills = []
+peer_description = "Planner"
+runtime_mode = "turn_driven"
+
+[profiles.planner.tools]
+comms = true
+
+[profiles.reviewer]
+model = "gpt-5.5"
+skills = []
+peer_description = "Reviewer"
+runtime_mode = "turn_driven"
+
+[profiles.reviewer.tools]
+comms = true
+
+[flows.review]
+description = "Review flow"
+
+[flows.review.steps.plan]
+role = "planner"
+message = "Plan the work"
+
+[flows.review.steps.review]
+role = "reviewer"
+message = "Review the plan"
+depends_on = ["plan"]
+{tables}
+"#
+        )
+    }
+
+    /// A model the pack defines itself.
+    const MODEL_ENTRY: &str = "\n[models.lab-model]\nprovider = \"openai\"\ndisplay_name = \"Lab model one\"\ncontext_window = 64000\nmax_output_tokens = 4096\nvision = true\ncall_timeout_secs = 300\n";
+
+    /// Fallback models for every member of the mob.
+    const RUNTIME_FALLBACK: &str =
+        "\n[runtime.model_fallback]\nenabled = true\nchain = [{ model = \"gpt-5.4\" }]\n";
+
+    /// The definition's image generation provider: a key of the file's root,
+    /// so it stands before the first table.
+    const IMAGE_PROVIDER: &str = "image_generation_provider = \"gemini\"\n";
+
+    /// A pack that holds all three, with the planner on the pack's own model.
+    fn pack_with_all_three() -> String {
+        pack_with(
+            IMAGE_PROVIDER,
+            "lab-model",
+            &format!("{MODEL_ENTRY}{RUNTIME_FALLBACK}"),
+        )
+    }
+
+    /// A pack that holds the runtime table and nothing else of the three.
+    fn pack_with_runtime() -> String {
+        pack_with("", "gpt-5.5", RUNTIME_FALLBACK)
+    }
+
+    fn imported(mob_toml: &str) -> MobpackDocument {
+        let result = import_mobpack(&json!({ "mob_toml": mob_toml })).expect("import");
+        assert!(
+            result["validation"]["ok"].as_bool().unwrap_or(false),
+            "{}",
+            result["validation"]
+        );
+        serde_json::from_value(result["document"].clone()).expect("document")
+    }
+
+    fn definition_of(mob_toml: &str) -> MobDefinition {
+        MobDefinition::from_toml(mob_toml).expect("mob.toml parses")
+    }
+
+    fn planner_id(document: &MobpackDocument) -> String {
+        document
+            .members
+            .as_array()
+            .expect("members")
+            .iter()
+            .find(|member| member["role"] == "planner")
+            .expect("the planner")["id"]
+            .as_str()
+            .expect("member id")
+            .to_string()
+    }
+
+    /// The pack is imported into the editor's document, the planner's peer
+    /// description is edited there, and the document is rendered again.
+    fn rendered_after_an_edit(mob_toml: &str) -> String {
+        let mut document = imported(mob_toml);
+        // The editor document is the source from here on.
+        document.mob_toml = None;
+        let member_id = planner_id(&document);
+        let edited = apply_mobpack_authoring_operation(&json!({
+            "document": document,
+            "operation": {
+                "type": "update_member",
+                "member_id": member_id,
+                "patch": { "systemPrompt": "Planner, edited" },
+            }
+        }))
+        .expect("edit");
+        assert!(
+            edited["validation"]["ok"].as_bool().unwrap_or(false),
+            "{edited}"
+        );
+        let document: MobpackDocument =
+            serde_json::from_value(edited["document"].clone()).expect("document");
+        render_editor_document_mob_toml(&document).expect("rendered mob.toml")
+    }
+
+    /// The definition as the pack wrote it, and as the pack holds it after
+    /// an edit in the editor. The edit itself is in the second.
+    fn definition_around_an_edit(mob_toml: &str) -> (MobDefinition, MobDefinition) {
+        let rendered = rendered_after_an_edit(mob_toml);
+        let before = definition_of(mob_toml);
+        let after = definition_of(&rendered);
+        let planner = after
+            .profiles
+            .get(&meerkat_mob::ProfileName::from("planner"))
+            .and_then(ProfileBinding::as_inline)
+            .expect("the planner profile");
+        assert_eq!(planner.peer_description, "Planner, edited", "the edit");
+        (before, after)
+    }
+
+    #[test]
+    fn a_model_the_pack_defines_is_in_the_pack_after_an_edit() {
+        // The planner runs a model that only the pack's own entry defines.
+        let (before, after) = definition_around_an_edit(&pack_with("", "lab-model", MODEL_ENTRY));
+        assert_eq!(before.models.len(), 1, "{:?}", before.models);
+        assert_eq!(after.models, before.models, "the pack's own model entries");
+    }
+
+    #[test]
+    fn a_model_entry_no_profile_runs_is_in_the_pack_after_an_edit() {
+        let (before, after) = definition_around_an_edit(&pack_with("", "gpt-5.5", MODEL_ENTRY));
+        assert_eq!(before.models.len(), 1, "{:?}", before.models);
+        assert_eq!(after.models, before.models, "the pack's own model entries");
+    }
+
+    #[test]
+    fn a_runtime_table_is_in_the_pack_after_an_edit() {
+        let (before, after) = definition_around_an_edit(&pack_with_runtime());
+        assert!(
+            before
+                .runtime
+                .model_fallback
+                .as_ref()
+                .is_some_and(meerkat_core::config::ModelFallbackConfig::is_enabled),
+            "{:?}",
+            before.runtime
+        );
+        assert_eq!(
+            after.runtime, before.runtime,
+            "the definition's runtime table"
+        );
+    }
+
+    #[test]
+    fn a_definition_image_generation_provider_is_in_the_pack_after_an_edit() {
+        let (before, after) = definition_around_an_edit(&pack_with(IMAGE_PROVIDER, "gpt-5.5", ""));
+        assert_eq!(
+            before.image_generation_provider,
+            Some(meerkat_core::Provider::Gemini)
+        );
+        assert_eq!(
+            after.image_generation_provider, before.image_generation_provider,
+            "the definition's image generation provider"
+        );
+    }
+
+    #[test]
+    fn the_document_carries_the_definition_keys_only_where_a_definition_holds_them() {
+        let mob_toml = pack_with_all_three();
+        let definition = definition_of(&mob_toml);
+        let document = imported(&mob_toml);
+        assert_eq!(
+            document.mob_settings["otherDefinitionKeys"],
+            json!({
+                "image_generation_provider": "gemini",
+                "models": serde_json::to_value(&definition.models).expect("models"),
+                "runtime": serde_json::to_value(&definition.runtime).expect("runtime"),
+            })
+        );
+        let plain = imported(&pack_with("", "gpt-5.5", ""));
+        assert!(
+            plain.mob_settings.get("otherDefinitionKeys").is_none(),
+            "a pack without such keys keeps its document shape: {}",
+            plain.mob_settings
+        );
+    }
+
+    #[test]
+    fn a_pack_without_such_keys_has_the_document_and_the_rendered_text_it_had() {
+        let mut document = imported(&pack_with("", "gpt-5.5", ""));
+        assert!(
+            document.mob_settings.get("otherDefinitionKeys").is_none(),
+            "{}",
+            document.mob_settings
+        );
+        document.mob_toml = None;
+        let rendered = render_editor_document_mob_toml(&document).expect("rendered mob.toml");
+        let first = rendered
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'));
+        assert_eq!(
+            first,
+            Some("[mob]"),
+            "nothing is written before the first table: {rendered}"
+        );
+        for header in ["[models", "[runtime"] {
+            assert!(
+                !rendered.lines().any(|line| line.starts_with(header)),
+                "{header}: {rendered}"
+            );
+        }
+        assert!(
+            !rendered.contains("image_generation_provider"),
+            "{rendered}"
+        );
+    }
+
+    /// The runtime table of [`pack_with_runtime`] as the settings carry it.
+    fn carried_runtime() -> Value {
+        let definition = definition_of(&pack_with_runtime());
+        json!({ "runtime": serde_json::to_value(&definition.runtime).expect("runtime") })
+    }
+
+    /// The mob settings the editor projects for [`pack_with_runtime`] without
+    /// the carried keys: what a draft of an earlier release holds.
+    fn earlier_settings() -> Value {
+        mob_settings_from_definition(&definition_of(&pack_with_runtime()))
+    }
+
+    /// Those settings with `keys` as the definition keys they carry.
+    fn settings_carrying(keys: Value) -> Value {
+        let mut settings = earlier_settings();
+        settings["otherDefinitionKeys"] = keys;
+        settings
+    }
+
+    /// A document whose stored mob.toml is its source: members and no flow
+    /// projection, so validation holds the settings to that text.
+    fn mob_toml_sourced(mob_settings: Value) -> MobpackDocument {
+        MobpackDocument {
+            schema_version: MOBPACK_SCHEMA_VERSION.to_string(),
+            mob_id: "definition-keys-pack".to_string(),
+            name: "Definition Keys Pack".to_string(),
+            mob_settings,
+            members: json!([
+                {
+                    "id": "m_planner",
+                    "name": "planner",
+                    "role": "planner",
+                    "model": "gpt-5.5",
+                    "tools": ["comms"],
+                    "skills": [],
+                    "systemPrompt": "Planner",
+                    "profileBinding": "inline",
+                    "runtimeMode": "turn_driven"
+                },
+                {
+                    "id": "m_reviewer",
+                    "name": "reviewer",
+                    "role": "reviewer",
+                    "model": "gpt-5.5",
+                    "tools": ["comms"],
+                    "skills": [],
+                    "systemPrompt": "Reviewer",
+                    "profileBinding": "inline",
+                    "runtimeMode": "turn_driven"
+                }
+            ]),
+            instances: Value::Null,
+            edges: Value::Null,
+            frames: Value::Null,
+            schemas: Value::Null,
+            skill_realms: Value::Null,
+            flow: Value::Null,
+            launch_modes: Value::Null,
+            deploy: Value::Null,
+            mob_toml: Some(pack_with_runtime()),
+        }
+    }
+
+    fn other_definition_key_diagnostics(
+        document: &MobpackDocument,
+    ) -> Vec<(String, Option<String>)> {
+        validate_document(document)
+            .diagnostics
+            .into_iter()
+            .filter(|diagnostic| {
+                matches!(
+                    diagnostic.code.as_str(),
+                    "editor_mob_other_definition_keys_mismatch" | "invalid_other_definition_keys"
+                )
+            })
+            .map(|diagnostic| (diagnostic.code, diagnostic.path))
+            .collect()
+    }
+
+    #[test]
+    fn mob_settings_that_lost_or_garbled_the_definition_keys_are_refused() {
+        let at_the_settings = Some("mob_settings.otherDefinitionKeys".to_string());
+        let mismatch = vec![(
+            "editor_mob_other_definition_keys_mismatch".to_string(),
+            at_the_settings.clone(),
+        )];
+        let invalid = ("invalid_other_definition_keys".to_string(), at_the_settings);
+        let mut document = mob_toml_sourced(settings_carrying(carried_runtime()));
+        let validation = validate_document(&document);
+        assert!(validation.ok, "{:?}", validation.diagnostics);
+        assert_eq!(
+            other_definition_key_diagnostics(&document),
+            Vec::new(),
+            "settings that agree with the stored mob.toml pass"
+        );
+
+        // Lost: the next export that renders from the document would write
+        // the pack without its runtime table.
+        document.mob_settings = earlier_settings();
+        let validation = validate_document(&document);
+        assert!(!validation.ok, "{:?}", validation.diagnostics);
+        assert_eq!(other_definition_key_diagnostics(&document), mismatch);
+
+        // Changed: another fallback model than the pack's.
+        let mut changed = carried_runtime();
+        changed["runtime"]["model_fallback"]["chain"][0]["model"] = json!("gpt-5.5");
+        document.mob_settings = settings_carrying(changed);
+        assert_eq!(other_definition_key_diagnostics(&document), mismatch);
+
+        // No table of keys at all, a key that does not read, and a key no
+        // definition declares.
+        for garbled in [
+            json!("runtime"),
+            json!({ "runtime": { "no_such_key": true } }),
+            json!({ "no_such_key": true }),
+        ] {
+            document.mob_settings = settings_carrying(garbled);
+            assert!(
+                other_definition_key_diagnostics(&document).contains(&invalid),
+                "{:?}",
+                validate_document(&document).diagnostics
+            );
+        }
+
+        // A key the editor writes from the document itself would be written
+        // twice.
+        for shown in [
+            "id",
+            "orchestrator",
+            "profiles",
+            "wiring",
+            "skills",
+            "backend",
+            "flows",
+        ] {
+            let mut keys = carried_runtime();
+            keys[shown] = json!({});
+            document.mob_settings = settings_carrying(keys);
+            assert!(
+                other_definition_key_diagnostics(&document).contains(&invalid),
+                "{shown}: {:?}",
+                validate_document(&document).diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn update_mob_settings_takes_no_patch_of_the_definition_keys() {
+        let mut document = imported(&pack_with_runtime());
+        document.mob_toml = None;
+        let refused = apply_mobpack_authoring_operation(&json!({
+            "document": document,
+            "operation": {
+                "type": "update_mob_settings",
+                "field": "otherDefinitionKeys",
+                "value": {},
+            }
+        }))
+        .expect_err("the keys are carried as the pack wrote them, not patched");
+        assert!(refused.contains("otherDefinitionKeys"), "{refused}");
+    }
+
+    #[test]
+    fn a_settings_edit_keeps_the_definition_keys() {
+        let mob_toml = pack_with_runtime();
+        let mut document = imported(&mob_toml);
+        document.mob_toml = None;
+        let carried = document.mob_settings["otherDefinitionKeys"].clone();
+        assert_eq!(carried, carried_runtime(), "{}", document.mob_settings);
+        let edited = apply_mobpack_authoring_operation(&json!({
+            "document": document,
+            "operation": {
+                "type": "update_mob_settings",
+                "field": "backendDefault",
+                "value": "session",
+            }
+        }))
+        .expect("settings edit");
+        assert!(
+            edited["validation"]["ok"].as_bool().unwrap_or(false),
+            "{edited}"
+        );
+        assert_eq!(
+            edited["document"]["mob_settings"]["otherDefinitionKeys"],
+            carried
+        );
+        let document: MobpackDocument =
+            serde_json::from_value(edited["document"].clone()).expect("document");
+        let rendered = render_editor_document_mob_toml(&document).expect("rendered mob.toml");
+        assert_eq!(
+            definition_of(&rendered).runtime,
+            definition_of(&mob_toml).runtime,
+            "the definition's runtime table"
+        );
+    }
+
+    #[test]
+    fn an_exported_archive_holds_the_definition_keys_and_imports_with_them() {
+        let mob_toml = pack_with_all_three();
+        let before = definition_of(&mob_toml);
+        let mut document = imported(&mob_toml);
+        document.mob_toml = None;
+        let carried = document.mob_settings["otherDefinitionKeys"].clone();
+        let export = export_mobpack(&json!({ "document": document })).expect("export");
+        let exported = definition_of(&export.mob_toml);
+        assert_eq!(
+            exported.models, before.models,
+            "the exported pack's model entries"
+        );
+        assert_eq!(
+            exported.runtime, before.runtime,
+            "the exported pack's runtime table"
+        );
+        assert_eq!(
+            exported.image_generation_provider, before.image_generation_provider,
+            "the exported pack's image generation provider"
+        );
+
+        let again = import_mobpack(&json!({ "content_base64": export.content_base64 }))
+            .expect("import the exported archive");
+        assert!(
+            again["validation"]["ok"].as_bool().unwrap_or(false),
+            "{}",
+            again["validation"]
+        );
+        assert_eq!(
+            again["document"]["mob_settings"]["otherDefinitionKeys"],
+            carried
+        );
+    }
+
+    #[test]
+    fn an_earlier_draft_takes_the_definition_keys_from_the_stored_mob_toml_it_exports() {
+        // The stored mob.toml is this draft's source: it has no flow
+        // projection, so the export writes that text. Its settings are as an
+        // earlier release saved them.
+        let draft = serde_json::to_value(mob_toml_sourced(earlier_settings())).expect("draft");
+        let loaded = document_from_value(&draft).expect("the draft loads");
+        assert_eq!(
+            loaded.mob_settings["otherDefinitionKeys"],
+            carried_runtime(),
+            "the settings take the definition's keys from the stored mob.toml"
+        );
+        assert_eq!(
+            loaded.mob_settings["backendDefault"],
+            json!("session"),
+            "what the settings held stays"
+        );
+        let validation = validate_document(&loaded);
+        assert!(validation.ok, "{:?}", validation.diagnostics);
+        let export = export_mobpack(&json!({ "document": draft })).expect("export");
+        assert_eq!(
+            definition_of(&export.mob_toml).runtime,
+            definition_of(&pack_with_runtime()).runtime,
+            "the exported pack's runtime table"
+        );
+    }
+
+    #[test]
+    fn an_earlier_draft_whose_settings_hold_other_definition_keys_is_left_as_it_is_and_refused() {
+        // The stored mob.toml is the source and names one fallback model;
+        // the settings name another. Loading derives nothing over what the
+        // settings hold.
+        let mut other = carried_runtime();
+        other["runtime"]["model_fallback"]["chain"][0]["model"] = json!("gpt-5.5");
+        let draft = serde_json::to_value(mob_toml_sourced(settings_carrying(other.clone())))
+            .expect("draft");
+        let loaded = document_from_value(&draft).expect("the draft loads");
+        assert_eq!(
+            loaded.mob_settings["otherDefinitionKeys"], other,
+            "the settings' keys are left as they are"
+        );
+        let validation = validate_document(&loaded);
+        assert!(!validation.ok, "{:?}", validation.diagnostics);
+        assert_eq!(
+            other_definition_key_diagnostics(&loaded),
+            vec![(
+                "editor_mob_other_definition_keys_mismatch".to_string(),
+                Some("mob_settings.otherDefinitionKeys".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn a_draft_that_renders_from_its_document_takes_no_definition_keys_from_its_stored_mob_toml() {
+        // With a flow projection the document is the source, and the stored
+        // text can be older than it is: nothing is read back from it.
+        let mut document = imported(&pack_with_runtime());
+        if let Some(settings) = document.mob_settings.as_object_mut() {
+            settings.remove("otherDefinitionKeys");
+        }
+        let draft = serde_json::to_value(&document).expect("draft");
+        assert!(
+            draft["mob_toml"]
+                .as_str()
+                .is_some_and(|text| text.contains("[runtime.model_fallback]")),
+            "the stored text still holds the runtime table"
+        );
+        let loaded = document_from_value(&draft).expect("the draft loads");
+        assert!(
+            loaded.mob_settings.get("otherDefinitionKeys").is_none(),
+            "{}",
+            loaded.mob_settings
+        );
+    }
+
+    #[test]
+    fn mob_settings_that_are_no_object_are_given_no_definition_keys() {
+        // A draft without settings has the editor's defaults for all of
+        // them; it is not given a settings object for these keys alone.
+        let draft = serde_json::to_value(mob_toml_sourced(Value::Null)).expect("draft");
+        let loaded = document_from_value(&draft).expect("the draft loads");
+        assert!(loaded.mob_settings.is_null(), "{}", loaded.mob_settings);
+        let validation = validate_document(&loaded);
+        assert!(validation.ok, "{:?}", validation.diagnostics);
+    }
+
+    #[test]
+    fn the_runtime_projections_hold_none_of_the_definition_keys() {
+        let definition = definition_of(&pack_with(
+            IMAGE_PROVIDER,
+            "gpt-5.5",
+            &format!("{MODEL_ENTRY}{RUNTIME_FALLBACK}"),
+        ));
+        let flow_rows = runtime_flow_registry_rows_from_definition(&definition);
+        let profile_sources = runtime_agent_definition_sources_from_definition(&definition);
+        assert_eq!(flow_rows.len(), 1, "one row for the one flow");
+        assert_eq!(profile_sources.len(), 1, "one source for the profiles");
+        for row in flow_rows.iter().chain(&profile_sources) {
+            assert!(
+                row["document"]["mob_settings"]
+                    .get("otherDefinitionKeys")
+                    .is_none(),
+                "a runtime projection keeps the settings shape it had: {}",
+                row["document"]["mob_settings"]
+            );
+            let text = row.to_string();
+            assert!(
+                !text.contains("Lab model one"),
+                "the pack's model entry is not in the row: {text}"
+            );
+        }
+    }
+
+    /// The information rows of a pack's validation: code, path and message.
+    fn information_rows(mob_toml: &str) -> Vec<(String, Option<String>, String)> {
+        validate_document(&imported(mob_toml))
+            .diagnostics
+            .into_iter()
+            .filter(|diagnostic| diagnostic.severity == "info")
+            .map(|diagnostic| (diagnostic.code, diagnostic.path, diagnostic.message))
+            .collect()
+    }
+
+    #[test]
+    fn validation_names_the_keys_a_definition_holds_that_the_editor_does_not_show() {
+        let rows = information_rows(&pack_with_all_three());
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let (code, path, message) = &rows[0];
+        assert_eq!(code, "definition_holds_unshown_keys");
+        assert_eq!(path, &None, "the row is about the definition as a whole");
+        assert!(
+            message.ends_with(": image_generation_provider, models, runtime"),
+            "{message}"
+        );
+        for value in ["gemini", "Lab model one", "gpt-5.4"] {
+            assert!(
+                !message.contains(value),
+                "the row names keys and never a value: {message}"
+            );
+        }
+        assert_eq!(
+            information_rows(&pack_with("", "gpt-5.5", "")),
+            Vec::new(),
+            "a pack without such keys has no such row"
+        );
+    }
+}

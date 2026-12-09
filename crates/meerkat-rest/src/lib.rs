@@ -10127,6 +10127,7 @@ mod tests {
     mod copilot_sign_in_at_the_door_tests;
     mod default_context_root_tests;
     mod served_hosts_tests;
+    mod skill_resources_config_tests;
     mod webhook_secret_order_tests;
     use futures::stream;
     use meerkat::{OccurrenceFailureClass, OccurrencePhase, ScheduleId};

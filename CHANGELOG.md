@@ -48,6 +48,8 @@ them.
 
 - **Readers of `tool_catalog_search` results (behavior change):** `tool_catalog_search` answers permitted tools only. A tool the session's tool filters do not allow, or that a closed tool grant gate holds back, has no row in a search and is not counted in `total_matches`. Such a tool used to be returned with its name, its description and the status `blocked_by_filter`; that status is no longer produced, and neither the name nor the description of such a tool is in a search result (for a gated tool, the description could be read there before a grant and no longer can). The deferred-catalog notice and its typed delta do not offer a tool the filters do not allow: it is not announced as available, a tool that was never offered is never named, and a tool that was announced, is still deferred and is later disallowed is reported once as no longer available, as a tool its source dropped is. A search whose tool scope cannot be read names no entry: it returns no result and `temporarily_unavailable` as its `empty_result_status`, the same for every query, where it returned one row per deferrable entry. Tool load and call behaviour is unchanged: a load of such a tool is refused (`not_filterable`) and a call of it is refused by the session's tool policy, as before. The filters are the session's standing ones (the tools its model can use, an inherited ceiling, the launch tool policy, a staged filter). A single turn's overlay is not one of them, and neither the search, the notice nor the load consults it: in a turn whose overlay blocks a deferred tool, a search still finds the tool, the notice still offers it and a load made in that turn is accepted, while no request of that turn carries the tool's definition and a call of it in that turn answers `access_denied`. A reader of search results that looked for a `blocked_by_filter` row to learn that a tool is denied finds no row now; read a denial from the host's own tool policy.
 
+- **Rust hosts that write `SkillsConfig` in full, or match it field by field:** `meerkat_core::skills_config::SkillsConfig` gains the public field `resources`, a `meerkat_core::skills_config::SkillResourcesConfig`: the `[skills.resources]` section, the skill resources a realm's configuration declares (see Added). A struct literal that names every field no longer compiles until it names the new one (`resources: Default::default()` declares nothing) or ends in `..Default::default()`, and a pattern that names every field needs the new one or `..`. The field is left out of a serialized configuration that declares nothing, so a stored document and a `config get` answer keep their bytes until a declaration is written. `SkillRepositoryConfig` and `SkillRepoTransport` are unchanged.
+
 - **Rust hosts matching the MobMachine kernel's `TransitionId` exhaustively:** `meerkat_machine_kernels::generated::mob::TransitionId` gains `RevokeHostNotRunningStopped` and `RevokeHostNotRunningCompleted`, in that order, after the last variant already published, `ResolvePlacedMemberRetirementQuiesceStopped`. No published variant moves. Add arms for them, or a wildcard. They are the transitions a host's revoke takes in a stopped mob and, inside its destroy, in a completed mob (see Fixed).
 
 - **Rust hosts that write `SessionBuildOptions`, `AgentBuildConfig` or `MobToolsBuildArgs` in full:** `meerkat_core::service::SessionBuildOptions`, `meerkat::AgentBuildConfig` and `meerkat_core::service::MobToolsBuildArgs` each gain the public field `tool_discovery`, a `meerkat_core::ToolDiscovery`: what the host of a build says about tool discovery (whether the build's tools may wait behind the deferred tool catalog, and which of them are sent with every request all the same). A struct literal that names every field of one of the three no longer compiles until it names the new field (`tool_discovery: Default::default()` states nothing) or, for `SessionBuildOptions`, ends in `..Default::default()`; `AgentBuildConfig::new` sets the field and is unchanged for its callers. The value is set by host code only: it has no wire form, no tool sets it and nothing a model writes reaches it. Its default states nothing, and a build then does what it did.
@@ -296,6 +298,96 @@ them.
   source on which no document is declared answers every call as before. On
   a target that is neither Unix nor wasm32 nothing is served. See
   "Filesystem skill resources" in `docs/guides/skills.mdx`.
+
+- **Skill resources are declared in a realm's configuration.** The section
+  `[skills.resources]` makes both declarations of a filesystem skill source
+  on every stock surface, with no Rust host. `skills` names the skills that
+  list and read their own `references/*.md`. Each
+  `[[skills.resources.shared_documents]]` entry declares one Markdown
+  document of a plugin (`plugin_root`, an absolute path; `document`, its
+  path inside the root; `skills`, the skills that read it), which each named
+  skill lists as `shared/<document>` (see the entry above). A skill is named
+  by its key (`source_uuid`, `skill_name`), and a declaration reaches the
+  filesystem source whose source id the key carries: a `filesystem`
+  repository of `skills.repositories`, or the project skills directory
+  under `00000000-0000-4b11-8111-000000000002`. It is made with the source's
+  own constructors, so it grants and refuses what a declaration made in Rust
+  does.
+  - *Tools.* A session built with the builtin tools on
+    (`tools.builtins_enabled`, `enable_builtins` on a create request, any
+    `rkat run --tools` preset but `none`) whose realm's configuration
+    declares at least one resource has `skill_list_resources` and
+    `skill_read_resource`, whether or not the declaration finds its source.
+    A session built without the builtin tools has neither, a tool filter
+    that takes one away wins, and a configuration that declares nothing
+    builds what it built before. Where the two tools are composed they also
+    serve the references of the embedded skills, which no declaration
+    names, as they do for a host that enables them in Rust.
+  - *Realm chain.* Both lists compose along a realm's parent chain, parent
+    first. A child realm adds to what its parents declare and removes
+    nothing; a declaration equal to an inherited one is kept once, and a
+    parent and a child that declare one plugin root and document for
+    different skills both hold.
+  - *Writes.* The keys are written with `rkat config set` and `rkat config
+    patch`, JSON-RPC `config/set` and `config/patch`, REST `PUT /config` and
+    `PATCH /config`, and the Python and TypeScript SDKs over JSON-RPC. A
+    write takes effect for the sessions built after it, and nothing of a
+    declaration is stored with a session.
+  - *Refused writes.* A declaration that is wrong without a look at the
+    file system refuses the write, and neither the document nor its
+    generation changes: a shared document that names no skill, a plugin
+    root that is not absolute, a document path the source refuses, one
+    listed name for two files of a skill, more than 64 shared documents for
+    one skill. The refusal carries typed data, for example `{"type":
+    "skill_resource_declaration_refused", "key":
+    "skills.resources.shared_documents[1]", "reason":
+    "plugin_root_not_absolute"}`: the `data` of the JSON-RPC `-32602`, the
+    `details` of the REST `400` (`CONFIG_WRITE_REFUSED`), and the key and
+    the code in the text `rkat config` prints. The reason codes are
+    `no_skill`, `plugin_root_not_absolute`, `document_path_refused`,
+    `listing_name_taken` and `too_many_shared_documents`, read from the
+    typed cause of the source's own refusal; more can be added. A misspelt
+    member of the section fails the load of the whole document.
+  - *New public Rust items.* `meerkat_core::skills_config`:
+    `SkillResourcesConfig`, `SharedSkillDocumentConfig` and
+    `SkillResourceRefusalReason` (the reason codes; `#[non_exhaustive]`).
+    `meerkat_contracts::wire::WireConfigDeclarationRefusal` (the typed
+    data; `#[non_exhaustive]`). `meerkat_skills`:
+    `validate_skill_resources`, `RefusedSkillResourceDeclaration`,
+    `SkillResourceRefusal` and `SkillResourceGrants` (what a section
+    grants, for a host that compares two sections). `meerkat`:
+    `validate_skill_resource_declarations`,
+    `SkillResourceDeclarationRefused` and
+    `skill_resource_declarations_widen`. Neither wire type is in the
+    emitted schemas.
+  - *Other writers.* The check is made by those surfaces and by the Rust
+    `SdkConfigStore` (`set` and `patch`), not by the configuration store. A
+    wrong declaration that reaches a document through a host's own
+    `ConfigStore` or `ConfigRuntime` call, or by hand, is met when a
+    session's skill sources are built: it is logged with its configuration
+    key and reason and serves nothing, and every other repository, skill
+    and resource is served. A key of no composed filesystem source is
+    logged and served nothing in the same way.
+  - *The MCP server's config tool.* `meerkat_config` reads the section and
+    adds nothing to it. A `set` or `patch` after which the realm's own
+    `skills.resources`, or the one the realm composes along its parent
+    chain, serves a skill a resource it is not served now is refused with
+    `confinement_administration_required`. A write that keeps the section,
+    writes the same grants in another order or takes a declaration away
+    passes, as the removal of a launching entry does; a removal that brings
+    another declaration into force (the earlier of two shared documents
+    that give one skill one listed name for two files) is refused. A `set`
+    may state the section with both lists empty. The realm declares in its
+    document or through another surface, and a session run through
+    `meerkat_run` is served what is declared.
+  - *What the configuration does not reach.* A Rust host that hands the
+    factory its own skill source or skill engine serves what it declared
+    in Rust. The browser runtime profile refuses a configuration that
+    declares a skill resource (`runtime_skills`), as it refuses one with a
+    repository. A remap of `skills.identity` is not applied to a
+    declaration's keys. Nothing is served off Unix.
+
+  See "Declaring resources in configuration" in `docs/guides/skills.mdx`.
 
 - For a host: `SurfaceScheduleMobHost` (`meerkat`) has a new provided
   method, `member_keyed`, answered with `MobMemberNamed`. A mob host can

@@ -133,6 +133,7 @@ Meerkat uses three update models:
   - per-provider model defaults: union, child-wins per provider (a child overrides its anthropic default while inheriting the parent's openai default)
   - MCP servers: map-key union, child-wins per name (add or override, never remove)
   - hook entries and skill sources: append parent-first (child cannot remove inherited entries); hook scalars retain the nondefault-value rule
+  - skill resource declarations (`skills.resources`): both lists append parent-first; a child adds to what its parents declare and removes nothing, and a declaration equal to an inherited one is kept once (see [Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration))
   - limits: per-field optional child-wins (a child can tighten `max_sessions` while inheriting other caps)
   - `shell`, `store`, `comms`, `compaction`, and `rest`: retain nondefault whole-section replacement, not per-field inheritance
   - filesystem-backed docs additionally use raw TOML presence for `tools`, `retry`, and `skills` overrides, so explicitly setting a supported field to its default can override a parent; this is not a universal rule for all scalar fields or non-filesystem sources

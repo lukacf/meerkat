@@ -119,6 +119,7 @@ base_properties="
   AuditNoPlanWrittenForTracked
   AuditNeverDropped"
 base_invariants="
+  AuditAdmissionRuntimeMatchesPhase
   AuditSupersededEndsWhole
   AuditNoPlanForTracked"
 
@@ -241,6 +242,9 @@ witness() {
     echo "error: peer message supersede audit witness ${name} is not reachable at bound ${max_steps} (tlc exit ${status})" >&2
     exit 1
   fi
+  python3 "${spec_dir}/audit_admission_trace.py" "${work_dir}/${name}.log" \
+    --output-dir "${MACHINE_AUDIT_TRACE_DIR:-${work_dir}}/peer_message_supersede" \
+    --audit-source "${spec_dir}/peer_message_supersede_audit.tla"
   local depth
   depth="$(grep -cE '^State [0-9]+:' "${work_dir}/${name}.log" || true)"
   echo "witness ${name} reached in ${depth} states"

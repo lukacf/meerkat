@@ -278,13 +278,13 @@ sets are read with [`meta/gating/questions`](/api/rpc#meta%2Fgating%2Fquestions)
   field in `data.field` (for one question's answer,
   `{"name": "answer", "question_id": "..."}`) and the rule it breaks in
   `data.reason` (`unknown_choice`, `free_text_too_long`, ...). Nothing is
-  recorded for the attempt, the set stays open as it was held, and the
-  same `pending_id` takes the corrected answer; the agent is told once,
-  with the answers that were taken. The Console marks the question to
-  correct on the set's card, keeps what the person picked and wrote, and
-  sends the corrected reply from the same card. A set that is no longer
-  open, a person who may not decide and a candidate launch are refused in
-  their own ways and name no field. See
+  recorded on the decision for the attempt, the set stays open as it was
+  held, and the same `pending_id` takes the corrected answer; the agent is
+  told once, with the answers that were taken. The Console marks the
+  question to correct on the set's card, keeps what the person picked and
+  wrote, and sends the corrected reply from the same card. A set that is no
+  longer open, a person who may not decide and a candidate launch are
+  refused in their own ways and name no field. See
   [Correcting a field](/api/rpc#correcting-a-field).
 - **How a set ends.** The agent receives one of `answered`, `dismissed`,
   `timed_out` (nobody answered before the deadline) or `withdrawn` (the host

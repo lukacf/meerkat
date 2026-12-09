@@ -94,16 +94,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `data.reason`, the rule the field breaks (`required`, `malformed`,
   `not_accepted`, `no_answers`, `unknown_question`, `repeated_question`,
   `unanswered_given`, `unknown_choice`, `free_text_not_allowed`,
-  `empty_free_text`, `free_text_too_long`). Nothing is recorded for the
-  attempt, the set or alert stays open as it was held, the same
-  `pending_id` takes the corrected request, and the agent is told once,
-  with the answers that were taken. The Console and stdio answer alike.
+  `empty_free_text`, `free_text_too_long`). Nothing is recorded on the
+  decision for the attempt, the set or alert stays open as it was held,
+  the same `pending_id` takes the corrected request, and the agent is told
+  once, with the answers that were taken. The Console and stdio name the
+  same fields and rules, in the same order. As for every decision, they
+  differ in the decision words they take (the Console takes `deny` and
+  takes its words exactly as written; stdio trims the word, ignores its
+  case and has no `deny`) and in `approver_id`, which stdio requires and
+  the Console refuses with no data before it looks at the decision; the
+  reference lists what each answers.
   - The Console marks the question whose answer the gateway named, says
     what to correct under its prompt, keeps what the person picked and
     wrote, puts the focus on the answer, and sends the corrected reply from
-    the same card. A host that embeds the Console's question set resource
-    reads one more refusal kind there, `field_invalid`, with the `field`
-    and the `reason`.
+    the same card, also when the person sends it at once, while the
+    Console is still reading the list again.
   - Both SDKs raise `DecisionFieldInvalidError` (`field`, `question_id` or
     `questionId`, `reason`) from the calls that answer, dismiss and
     acknowledge; `DECISION_FIELD_NAMES` and `DECISION_FIELD_REASONS` are
@@ -131,9 +136,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   answered as plain invalid params, which read as something to correct.
 - A decide of an open question set or alert that is at fault in one field
   was refused as invalid params with a sentence and no data; it now carries
-  data (see Added). The code and the sentence are what they were. A client
-  that read the absence of `data` as "the request was at fault" reads
-  `data.kind` instead.
+  data (see Added). The code is what it was, and so is the sentence, with
+  two exceptions: a `presented_digest` that is no string, and on the
+  Console a `decision` that is no string, now say that the field must be a
+  string, where they said it was required. A client that read the absence
+  of `data` as "the request was at fault" reads `data.kind` instead.
+- A host that embeds the Console's question set resource or its alert
+  resource (the `console-core` package of this repository) reads one more
+  refusal kind in both,
+  `field_invalid`: a refused reply that read `not_accepted` there now
+  reads `field_invalid` when the gateway names a field and a rule the
+  Console lists. On a question set it carries the `field` and the
+  `reason`, the card shows it at once, and a corrected reply is sent from
+  the same card. On an alert, whose acknowledgement holds nothing a person
+  corrects, it reads in the words `not_accepted` had and is shown after
+  the next read of the list, as `not_accepted` is.
+- An acknowledgement of an alert on another digest than the alert's is
+  answered `subject_changed` whatever else the request carries. On stdio
+  such a request with a `reason` too long for the decision's evidence was
+  refused as invalid params with no data; a question set already answered
+  `subject_changed` there.
 
 ### Fixed
 

@@ -619,6 +619,18 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # guidance_state_maps_lockstep among them).
 printf '%s\n' \
   '#!/bin/sh' \
+  'case "$*" in *"finite_admission_audit.tla")' \
+  '  cfg=""; prev=""' \
+  '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \
+  '  printf "%s\n" "$JAVA_TOOL_OPTIONS" > "$TLC_JAVA_OPTIONS_CAPTURE"' \
+  '  printf "%s\n" "$JDK_JAVA_OPTIONS" > "$TLC_JDK_JAVA_OPTIONS_CAPTURE"' \
+  '  case "$cfg" in' \
+  '    */safety.cfg) echo "Model checking completed. No error has been found."; exit 0 ;;' \
+  '    */witness-*.cfg) echo "Error: Invariant NotAuditCoexistence is violated."; exit 12 ;;' \
+  '    */mutant-*.cfg) echo "Error: Invariant finite_pending_switch_excludes_active_turn is violated."; exit 12 ;;' \
+  '    *) echo "stand-in tlc: unknown finite admission config $cfg" >&2; exit 2 ;;' \
+  '  esac ;;' \
+  'esac' \
   'case "$*" in *"/continuity_witness_audit.tla")' \
   '  cfg=""; prev=""' \
   '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \

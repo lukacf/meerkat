@@ -1104,6 +1104,18 @@ if run_part audits-t; then
   TLC_WORKERS="${tlc_workers}" "${switch_turn_withdrawal_audit}" "${SWITCH_TURN_WITHDRAWAL_AUDIT_MAX_STEPS:-10}" --mutants
 fi
 
+# Finite admission's actual declared exclusion: all three phases, remaining
+# one and two, until-changed coexistence, and three expected invariant mutants.
+finite_admission_audit="${workspace_root}/specs/machines/meerkat_machine/finite_admission_audit.sh"
+if [[ ! -x "${finite_admission_audit}" ]]; then
+  echo "error: finite admission audit runner is missing from workspace runfiles: ${finite_admission_audit}" >&2
+  exit 1
+fi
+if run_part audits-t; then
+  echo "running bounded finite admission TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${finite_admission_audit}" "${FINITE_ADMISSION_AUDIT_MAX_STEPS:-12}" --mutants
+fi
+
 # The member generation high-water (resume recovers each identity's highest
 # generation from the whole log, every reset epoch included, then seals the
 # window; minting reads it) is empty in the MobMachine ci sweep, whose

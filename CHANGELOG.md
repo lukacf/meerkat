@@ -897,6 +897,22 @@ them.
   leaves the wrapper in place and points `SCCACHE_PATH` at a pass-through
   that runs the compiler command; a job whose wrapper is sccache gets the
   empty wrapper as before. CI only.
+
+- **A journal read that one row stops names the row.** When a mob's journal
+  holds a row the running build cannot decode (a later build wrote an event
+  kind this one does not know, and the deployment went back to this one),
+  the SQLite mob store fails the read, as before, and its error now ends
+  with the row's cursor: `... (journal row at cursor 41)`. The decode's own
+  text still comes first, so a reader of the start of the text reads what
+  it read. This holds for the replay a mob's load makes, for `poll`, and
+  for the store's reads of the whole journal with no running mob (the
+  definition read, the owner read and the member binding history read).
+  The scans of the journal inside the store's own writes still give the
+  decode's text without the cursor. A start that fails on a journal, or
+  keeps a hosted mob aside for it, carries that text as its cause, so the
+  row is found without reading the journal by hand. Nothing else changes:
+  the row is not skipped, and the mob does not start.
+
 - Finalizing compaction usually avoids rebuilding the whole session memory index. With a memory
   store, a compaction's close took time that grew with the rows the
   session's conversation had put into memory: finalizing the compaction

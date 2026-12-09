@@ -60,7 +60,8 @@
 //!    whose commit point comes before the acquire stays visible, whether or
 //!    not its writer saw the acknowledgement: a load after the acquire shows
 //!    it. The store refuses such a batch at commit
-//!    ([`HostStoreError::FencedOut`]): the writer learns there that another
+//!    ([`HostStoreError::FencedOut`], on the handle that was returned the
+//!    batch's token): the writer learns there that another
 //!    writer holds the realm, and Core ends its runs and tells their waiters
 //!    that the store keeps their inputs for the new owner. A store that only
 //!    hides such a batch at load (ignoring every batch whose token is below
@@ -974,14 +975,18 @@ pub enum HostStoreError {
     /// retries it with the same commit id, or loads the head to tell.
     #[error("outcome unknown: {0}")]
     Indeterminate(String),
-    /// The request breaks a limit or is malformed; nothing was applied.
+    /// The request breaks a limit or is malformed; nothing was applied. A
+    /// store that binds a token to the handle whose acquire returned it
+    /// answers so for a token presented on another handle
+    /// ([`HostStore::renew_fence`]).
     #[error("invalid: {0}")]
     Invalid(String),
     /// The store cannot be reached or cannot serve now. Nothing of a batch
-    /// was applied, and an acquire was granted no token. A renew that
-    /// answers it gives its caller no lease; a lease the store recorded
-    /// before it refused the renew may still count for other processes, for
-    /// no longer than the lease it declared.
+    /// was applied, and an acquire that answers it holds no token: a grant
+    /// its call had written is voided ([`HostStore::acquire_fence`]). A
+    /// renew that answers it gives its caller no lease; a lease the store
+    /// recorded before it refused the renew may still count for other
+    /// processes, for no longer than the lease it declared.
     #[error("unavailable: {0}")]
     Unavailable(String),
     /// An exclusive acquire found a live holder: `holder`, the highest token

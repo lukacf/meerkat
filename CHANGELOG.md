@@ -186,8 +186,10 @@ them.
   first one is unfinished. This spells out what `Unavailable` and
   `FencedOut` already mean for such a store, and their own texts say it
   now: `FencedOut` names a token the store granted, and `Unavailable` means
-  that nothing of a batch was applied and that an acquire was granted no
-  token. A renew that answers `Unavailable` gives its caller no lease; a
+  that nothing of a batch was applied and that an acquire holds no token
+  (a grant its call had written is voided, as the host store entry under
+  Changed in this section says). A renew that answers `Unavailable` gives
+  its caller no lease; a
   lease the store recorded before it refused the renew may still count for
   other processes, for no longer than the declared lease.
   `HostStore::renew_fence` names the renews a store refuses in the same

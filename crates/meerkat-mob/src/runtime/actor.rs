@@ -4230,6 +4230,21 @@ async fn run_member_readiness_step(
     }
 }
 
+/// Whether `error` says that a member's bounded readiness step
+/// ([`run_member_readiness_step`]) outlasted
+/// [`RESUME_MEMBER_READINESS_BOUND`]. Of everything a readiness outcome
+/// carries, only the step's own bound answers
+/// [`MobError::ReadyWaitTimedOut`]: none of the step's work does.
+///
+/// A step that did not finish in time, on a slow host, says nothing about
+/// the member, so no caller records the member Broken for it. A member held
+/// Waking for its first readiness is left Dormant with its session kept and
+/// its wake retried; a Live member is woken again on its live session. Every
+/// other readiness failure stays the member's own.
+fn readiness_step_outlasted_its_bound(error: &MobError) -> bool {
+    matches!(error, MobError::ReadyWaitTimedOut { .. })
+}
+
 /// Test seam: members whose bounded readiness step
 /// ([`run_member_readiness_step`]) answers a failure of its own, which is
 /// not its bound, after the first `skip` steps (the third member of an
@@ -6601,6 +6616,13 @@ pub(super) fn startup_recovery_failures_for_test(mob_id: &MobId, member: &AgentI
 #[cfg(test)]
 static READINESS_BOUND_WAKEABLE_FOR_TEST: std::sync::Mutex<BTreeMap<(MobId, AgentIdentity), u64>> =
     std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn record_readiness_bound_wakeable_for_test(mob_id: &MobId, member: &AgentIdentity) {
+    if let Ok(mut counts) = READINESS_BOUND_WAKEABLE_FOR_TEST.lock() {
+        *counts.entry((mob_id.clone(), member.clone())).or_default() += 1;
+    }
+}
 
 /// Test read: how many times `member`'s readiness step in `mob_id` outlasted
 /// its bound and left the member wakeable.
@@ -38622,6 +38644,20 @@ impl MobActor {
         }
         let entry = outcome.entry.clone();
         if let Err(error) = self.apply_member_readiness_outcomes(vec![outcome]).await {
+            // The recovery's own readiness step outlasted its bound: the
+            // member it revived is Live and is woken again on its live
+            // session, as the readiness passes wake such a member. Where
+            // MobMachine authorizes no revival, the failure is recorded as
+            // any other.
+            if readiness_step_outlasted_its_bound(&error)
+                && self.wake_live_member_again_after_readiness_bound(
+                    &entry,
+                    &error,
+                    "right after the start",
+                )
+            {
+                return;
+            }
             self.record_startup_recovery_failure(cause, &entry, &error)
                 .await;
         }

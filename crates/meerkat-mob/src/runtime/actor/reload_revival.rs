@@ -1508,6 +1508,11 @@ impl MobActor {
         ) == mob_dsl::MemberWakeFeedbackVerdict::Applied
         {
             let _ = work.take_committed();
+            // Every end that makes a local member Live opens the inproc
+            // route a retryable end may have closed, before its callers hear
+            // of it ([`Self::resolve_member_wake_retryable`]).
+            self.reopen_member_peer_route(&work.entry.agent_identity)
+                .await;
             self.finish_closed_member_wake(&work.entry.agent_identity, attempt)
                 .await;
             work.reply(Ok(outcome));

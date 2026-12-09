@@ -681,6 +681,41 @@ them.
   a latent behavior of the public machine API; the runtime currently has no
   caller of this signal.
 
+- A member whose readiness check does not finish in time at a mob start or
+  at an explicit resume is no longer left broken until the next restart. A
+  start and an explicit resume give each member five seconds for its
+  readiness (its runtime state and its comms drain; an autonomous member's
+  host loop too). On a slow host a member could miss that, and it was
+  recorded broken although nothing was wrong with it: every delivery to it
+  was refused `member_broken` until the process was restarted. Missing the
+  five seconds now says nothing about the member. A member the start
+  restored, or the resume rebuilt, goes back to dormant with the session
+  built for it kept: the mob wakes it again on its wake retry backoff, a
+  delivery wakes it at once, and that wake binds the session that is there
+  and builds nothing. A caller that waited for the member is answered the
+  retryable `wake_timed_out`. A member that was already live when its check
+  was cut (in the pass an explicit resume runs over its live members after
+  it rebuilt others, or recovered right after a start) is woken again on its
+  live session. One warning per member says so in the host's log. Every
+  other readiness failure is recorded as before. While such a member is
+  dormant its in-process route is closed, so a peer's message does not reach
+  its inbox behind the mob's back: the message wakes the member and is
+  delivered once, or is refused retryably. The route is closed the same way
+  at every wake that ends retryably with a session still live. A deployment
+  that configures nothing sees members that were broken after a slow start
+  come back by themselves. Limits: the session of such a member stays in
+  memory, as it did under the broken record, so the change takes no session
+  slot and frees none. A release of the dormant member finds nothing to
+  release, and once a wake has bound the kept session the member serves but
+  its release keeps answering the retryable refusal
+  (`MobError::LifecycleOperationPending`) until the member is retired or the
+  process restarts; a registration reload does not change that. A member
+  woken again on its live session can be released as before, unless that
+  wake itself ended at the wake bound. A route a host registered to the
+  member's inbox in another namespace is not closed. A run that was queued
+  while the mob was stopped starts when the resume releases the mob's run
+  starts, which can be before the member's next wake; it runs once.
+
 - A durable host could stop making progress when many operations ended at
   once. An operation's end waited for its durable write on a runtime worker
   while it held the operations registry for writing, and every end and

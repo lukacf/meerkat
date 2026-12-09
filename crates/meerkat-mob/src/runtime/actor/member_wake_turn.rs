@@ -1776,6 +1776,11 @@ impl MobActor {
                 self.member_wakes.running.remove(&run.attempt);
                 self.clear_member_restore_failure(&run.identity).await;
                 self.reset_member_build_preparation_retry(&run.identity);
+                // A wake that bound a session a retryable end had left live
+                // with its inproc route closed opens the route again, before
+                // any caller hears Ready: a peer's send held for this wake
+                // resolves the member's live route next.
+                self.reopen_member_peer_route(&run.identity).await;
                 self.member_wakes
                     .answer(run.attempt, Ok(MemberWakeOutcome::Ready));
                 self.report_member_built_after_wake(&run.identity).await;

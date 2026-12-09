@@ -519,6 +519,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   hosted mobs' stores (`mobs/`), which the verb does not list, the finding
   says so. The findings' codes (`backup-artifact`, `quarantine-artifact`)
   and severity are unchanged; only the message text is new.
+- Console: two things an event of a running member did as a side effect of
+  looking its member up no longer happen once the member's session has
+  been asked for (the entry under Fixed on a gateway's processor use while
+  a member runs says why the lookup went).
+  - A change of a live member's attributes (its labels, its role, its
+    wiring, its status) reaches the frames of a session that is in the
+    middle of a run with the Console's next sweep of its runtime, which
+    runs every five seconds, or at the session's next run or interaction
+    start, whichever comes first. Until now it reached them with the event
+    after next. The frames stored in between carry the member's attributes
+    from before the change, and the access rules decide those frames by
+    them, as they decide every stored frame by the attributes it was
+    stored with. A read of the identities and a pass at a run's end renew
+    them as well.
+  - An event that names a session its member has left (a retained event
+    replayed when a runtime registers or after a lag, or work still in
+    flight when a member is reset or spawned again) no longer starts the
+    first pass over the session the member holds now. That session is
+    asked for by its own first event, by the next sweep, by a run's end or
+    by a read of its timeline. The same holds for an event whose member's
+    name is found in another runtime registered for the default mob.
 - A purge of a forgotten memory record (`meta/agent_memory/purge`) now also
   blanks the rationale of the memory steward's usage-audit verdicts on that
   record and on the earlier versions it replaced. The rationale is the
@@ -897,6 +918,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `runtime_options.agent_memory.distiller.max_output_tokens`. It refused
   the ceiling as an unsupported option, though the gateway and the Python
   builder take it.
+- Console: while a member ran, a gateway's processor use grew with the
+  number of members of its mob and with the wiring between them. For each
+  streamed text delta of a member, each start of a turn or a run, each
+  tool call's request and the start of its execution, each completed
+  reasoning block and each system notice, the Console listed every member
+  of the runtime, and read the mob's wiring for each of them, to find the
+  one member's session. Only then did it ask whether a pass over that
+  session's history had already been asked for, and after a session's
+  first event it always had. It has done so since 0.6.23. An event that
+  names a session already asked for now lists nothing, so a streamed
+  answer and a tool round of such a session cost no listing of the mob,
+  whatever its size.
+  What stays as it was: a session's first event lists the members and asks
+  for its pass, and so does the first event of a member's later session;
+  until that first lookup has answered, each further event of the session
+  lists once more; an event that names no session is looked up each time;
+  so is an event of a session no pass was asked for (its member is hidden
+  by the visibility policy, is not live, or holds another session by
+  now), and the first event after such a member can be found asks for its
+  pass; and a session whose pass failed or was dropped is not asked for
+  again by a live event, and is read by the next sweep, by its run's end
+  or by a read of its timeline. Two things the lookup did on the side no
+  longer happen for a session already asked for: see the entry under
+  Changed.
 - Meta's gateways mark their runtime threads, so a wait for a durable
   registry write hands its worker back to the runtime (see the Core entry
   on a durable host that stopped making progress). See

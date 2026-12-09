@@ -801,15 +801,16 @@ test("the Ready figure leaves out an item the runtime reports ready when the sna
   assert.equal(shown([free, waiting, blocker, stale], []), 3);
   // An unresolved link in the snapshot leaves its item out.
   assert.equal(shown([free, waiting, blocker, stale], [link]), 2);
-  // A stored blocker count above zero leaves its item out.
-  assert.equal(shown([free, waiting, blocker, staleCounted], []), 2);
-  // Both at once: one item is left.
+  // A blocker count the item stores does not: the runtime counted it when
+  // it last checked that item, and its ready ids are its word at this read.
+  assert.equal(shown([free, waiting, blocker, staleCounted], []), 3);
+  // Both at once: the link alone leaves its item out.
   const both = renderPanel(panelData({ items: [free, waiting, blocker, staleCounted], edges: [link], readyItemIds }));
-  assert.equal(readyFigure(both), 1);
+  assert.equal(readyFigure(both), 2);
   assert.match(figureText(both, "ready"), /can start now/);
   // The summary says the same number in words.
   const summary = both.slice(both.indexOf('data-testid="workgraph-summary"')).replace(/<[^>]+>/g, " ");
-  assert.match(summary, /\b1 ready\b/);
+  assert.match(summary, /\b2 ready\b/);
 });
 
 test("the Ready figure's hover says what is counted, and only when the runtime sent its ready set", () => {

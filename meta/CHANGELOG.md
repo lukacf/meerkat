@@ -780,9 +780,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   gateway does not serve); a Console send whose name the Console resolves
   to a member of another roster name, or to a member of a mob inside the
   mob; a Console send to an identity Core holds no member for at that
-  moment, which the send itself seats; and a fire for an identity whose
-  member Core binds to no session, which is read against the member the
-  roster holds and carries no fence.
+  moment, which the send itself seats; a Console send whose member's name
+  passes to an identity between the read and the send's dispatch (for a
+  member of the mob the dispatch follows the recorded send, and it then
+  takes the identity's door by name); a Console send to a member of the
+  mob that holds no runtime id and fence when the send finds it (it is not
+  read, and the send's own submit refuses a member without them, so
+  nothing is delivered, unless the name is an identity's by then, whose
+  door the dispatch takes); and a fire for an identity whose member Core
+  binds to no session, which is read against the member the roster holds
+  and carries no fence. On the identity runtime's dispatch an identity
+  Core holds no member for is seated before its fire is read, as for any
+  delivery: a fire the read then ends or keeps has seated that identity's
+  own member, which runs its kickoff turn where it owes one, and nothing
+  of the fire reaches it.
 
 - Console: a gateway's processor use, and with it the time its members'
   tool rounds take, grew with every message or notice delivered to a member

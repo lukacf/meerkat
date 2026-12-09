@@ -1550,14 +1550,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   documented, with one limit that is new in the documentation.
   - Of its own accord, over a directory its own release wrote, a candidate
     writes the `-shm` and `-wal` files beside a SQLite store (its
-    connection may make or rewrite them and, at its close, remove them; the
-    store's tables are unchanged) and the lock file of the maintenance
-    fence beside a store that has none yet. A test compares every file and
-    every table of a state directory before and after a candidate launch
-    and allows the `-shm` and `-wal` files only; the directory holds an
-    identity intent row Core cannot read, about which a candidate's actor
-    records nothing (see the Core entry on a candidate launch's identity
-    intents).
+    connection may make or rewrite them and, at its close, remove them;
+    where the `-wal` file it removes still held pages, SQLite first copies
+    them into the store's file, whose bytes then change; the store's rows
+    and schema are unchanged in every case) and the lock file of the
+    maintenance fence beside a store that has none yet. A test compares
+    every file and every table of a state directory before and after a
+    candidate launch and allows the `-shm` and `-wal` files only; the
+    directory holds an identity intent row Core cannot read, about which a
+    candidate's actor records nothing (see the Core entry on a candidate
+    launch's identity intents).
   - It also writes what the configuration reference names where it names
     it: the Console audit row of a change a person tries there, the expiry
     of a due grant on a grant read, the keyed injects peers send into its

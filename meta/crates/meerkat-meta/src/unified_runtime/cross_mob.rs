@@ -4003,15 +4003,10 @@ pub(crate) struct StartMissingTrust {
 }
 
 impl StartMissingTrust {
-    /// Whether the start has nothing to report: a healthy start's report
-    /// carries no member for it.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.links_not_read.is_none()
-    }
-
     /// Add the report's members to `result`, the init result or the
     /// `meta/status` answer: `missing_trust` only when there is an entry,
     /// `missing_trust_error` only when the read of the links is not whole.
+    /// A start that has nothing to report adds no member.
     pub(crate) fn write_into(&self, result: &mut serde_json::Value) {
         if !self.entries.is_empty() {
             result["missing_trust"] =
@@ -5087,7 +5082,6 @@ mod tests {
     fn a_starts_report_writes_its_members_only_when_it_has_something_to_say() {
         let mut result = serde_json::json!({ "kept": true });
         let nothing = StartMissingTrust::default();
-        assert!(nothing.is_empty());
         nothing.write_into(&mut result);
         assert_eq!(result, serde_json::json!({ "kept": true }));
         assert_eq!(nothing.kinds_for_log(), "");
@@ -5112,7 +5106,6 @@ mod tests {
             ],
             links_not_read: Some(list_refused.clone()),
         };
-        assert!(!report.is_empty());
         report.write_into(&mut result);
         assert_eq!(result["kept"], true);
         assert_eq!(
@@ -5138,7 +5131,6 @@ mod tests {
             entries: Vec::new(),
             links_not_read: Some(list_refused),
         };
-        assert!(!unknown_only.is_empty());
         let mut result = serde_json::json!({});
         unknown_only.write_into(&mut result);
         assert_eq!(
@@ -5154,7 +5146,6 @@ mod tests {
                 first_error: "the read was refused".to_string(),
             }),
         };
-        assert!(!documents_refused.is_empty());
         let mut result = serde_json::json!({});
         documents_refused.write_into(&mut result);
         assert_eq!(

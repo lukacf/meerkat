@@ -143,6 +143,22 @@ them.
   further drop point, and a drop after a time reaches the `Unavailable`
   branch.
 
+- For a host: `SurfaceScheduleMobHost` (`meerkat`) has a new provided
+  method, `member_keyed`, answered with `MobMemberNamed`. A mob host can
+  say which member the id of a holder's member owner key
+  (`mob/<mob_id>/agent/<id>`) names, among the members it wakes as the
+  holder of a work item. The wait host asks it for the wake a wait owes the
+  holder of its item at its deadline, in the realm of the key's own mob,
+  inside the fired occurrence and before the delivery; a waiter named by
+  such a key is not asked for. `Member`: the wake is delivered by the key
+  itself, as before. `NoMember`: nobody is woken, the wait is told, and the
+  wake ends as undeliverable at the wait's deadline plus seven days, as for
+  a holder's name that names no member. `NotNow`: the question is put
+  again. The default states nothing, and the stock mob hosts keep it: on
+  them a holder named by a member owner key is woken, deferred or ended
+  exactly as before. A host that wraps a mob host that defines the method
+  forwards it.
+
 - `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
   the mob it created when it fails after it wrote the mob's creation. The
   mob is resumed only to be torn down, with its destroy admitted before

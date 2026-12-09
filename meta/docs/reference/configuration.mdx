@@ -1731,13 +1731,17 @@ alone (`{"kind": "agent", "id": "<its name>"}`): the item is in the realm of
 the member's mob, and the gateway wakes the member of that mob the name
 names, through the mob's own lane, for the launch mob and for a mob the
 gateway serves beside it, if it can name the member within seven days after
-the deadline. On a gateway a plain name is resolved among the members of the
-mob that can hold work themselves. The member the claim names is woken, not
-the member that made the call. A holder the gateway cannot wake takes no
-turn.
-Where it is named as a member (a name no member of that mob has, a member of
-another mob) its wake ends as undeliverable seven days after the deadline;
-the wake of a principal or a label stays owed.
+the deadline. For those mobs a plain name and the id of a member owner key
+are both resolved among the members of the mob that can hold work
+themselves: a member private to a person holds none, and is not woken as a
+holder. The member the claim names is woken, not the member that made the
+call. A holder the gateway cannot wake takes no turn.
+Where it is named as a member and the gateway wakes no member for it (a name
+or a key's id no member of that mob that can hold work has, a member whose
+life ended, a member of another mob) its wake ends as undeliverable seven
+days after the deadline; an agent with no seated member is a member still,
+and its wake stays owed until it can be delivered; the wake of a principal
+or a label stays owed.
 The wake is a prompt that says which item's wait ended and how, with the
 wake's facts as its last line (the label `Work wait wake: ` and one JSON
 object), delivered to the session the member is in when the wake arrives; a

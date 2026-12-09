@@ -5208,6 +5208,149 @@ async fn a_holder_whose_member_key_names_an_agent_with_no_seated_member_is_asked
     );
 }
 
+// ---- What the lanes answer for the id of a holder's member owner key ----
+
+/// What a lane's mob host answers when it is asked which member of a mob a
+/// holder's member owner key names.
+#[derive(Debug, PartialEq, Eq)]
+struct Keyings {
+    /// For the id of the desk of the lane's own mob, a shared member.
+    of_the_desk: meerkat::surface::MobMemberNamed,
+    /// For an id the lane's own mob holds nothing for.
+    of_nobody: meerkat::surface::MobMemberNamed,
+    /// For the id of a member whose life ended.
+    of_an_ended_member: meerkat::surface::MobMemberNamed,
+    /// For the id of a side chat a person opened, which its mob's roster
+    /// holds as private to that person.
+    of_a_private_side_chat: meerkat::surface::MobMemberNamed,
+    /// For the id of an agent whose identity entry has no seated member.
+    of_an_agent_with_no_seated_member: meerkat::surface::MobMemberNamed,
+    /// For a name that is no member id, whose encoding a member is seated
+    /// under: the member a delivery by that key reaches.
+    of_a_name_its_encoding_seats: meerkat::surface::MobMemberNamed,
+    /// For the desk while whether it is private to a person cannot be
+    /// read, and once it can.
+    of_the_desk_unread: meerkat::surface::MobMemberNamed,
+    of_the_desk_read_again: meerkat::surface::MobMemberNamed,
+    /// For the desk of a mob no record of the host names: the question is
+    /// the wrapped host's, which states no fact.
+    in_no_mob_of_the_host: meerkat::surface::MobMemberNamed,
+}
+
+/// Ask the launch's schedule mob host, through `lane`, which member a
+/// holder's member owner key names. A lane answers for its own mob by the
+/// rule it reads a holder's name by: from that mob's recorded membership,
+/// among the members that can hold work themselves. A member the mob holds
+/// as private to a person, a member whose life ended and an id the mob
+/// holds nothing for are answered alike, as no member; an agent with no
+/// seated member is a member still; where the private fact cannot be read
+/// the lane says that it cannot say now. A key of a mob the host does not
+/// serve is the wrapped host's. Answers what the lane answered, what the
+/// row wants, and whether the mob holds its members as the row says.
+async fn keyings_through(slug: &str, lane: Lane) -> (Keyings, Keyings, bool) {
+    use crate::workgraph_admission::fail_the_read_of_a_member_in_tests;
+    use meerkat::surface::MobMemberNamed;
+
+    let lanes = TwoLanes::over(slug, lane).await;
+    let own = lanes.own.clone();
+    let host = &lanes.launch.host;
+    let seated_as = meerkat_mob::ids::member_id_for_name(HOLDERS_NAME).into_owned();
+    seat(host, &own, &seated_as).await;
+    let ended = a_member_whose_life_ended(host, &own, ENDED_MEMBER).await;
+    let unseated = an_agent_with_no_seated_member(host, &own, UNSEATED_AGENT).await;
+    a_private_side_chat_of(host, &own, SIDE_CHATS_SOURCE, SIDE_CHAT).await;
+    let held_as_the_row_says = ended && unseated && holds_as_private(host, &own, SIDE_CHAT).await;
+    let handle = set_of(host)
+        .handle_for(&own)
+        .await
+        .expect("the mob of the lane");
+    let keyed = |id: &'static str| lanes.mob_host.member_keyed(own.as_str(), id);
+
+    let of_the_desk = keyed("desk").await;
+    let of_nobody = keyed(NO_MEMBERS_ID).await;
+    let of_an_ended_member = keyed(ENDED_MEMBER).await;
+    let of_a_private_side_chat = keyed(SIDE_CHAT).await;
+    let of_an_agent_with_no_seated_member = keyed(UNSEATED_AGENT).await;
+    let of_a_name_its_encoding_seats = keyed(HOLDERS_NAME).await;
+    fail_the_read_of_a_member_in_tests(&handle, "desk", true);
+    let of_the_desk_unread = keyed("desk").await;
+    fail_the_read_of_a_member_in_tests(&handle, "desk", false);
+    let of_the_desk_read_again = keyed("desk").await;
+    let in_no_mob_of_the_host = lanes.mob_host.member_keyed(&lanes.of_no_mob, "desk").await;
+    lanes.ended().await;
+
+    let member = |id: &str| MobMemberNamed::Member {
+        member_id: id.to_string(),
+    };
+    (
+        Keyings {
+            of_the_desk,
+            of_nobody,
+            of_an_ended_member,
+            of_a_private_side_chat,
+            of_an_agent_with_no_seated_member,
+            of_a_name_its_encoding_seats,
+            of_the_desk_unread,
+            of_the_desk_read_again,
+            in_no_mob_of_the_host,
+        },
+        Keyings {
+            of_the_desk: member("desk"),
+            of_nobody: MobMemberNamed::NoMember,
+            of_an_ended_member: MobMemberNamed::NoMember,
+            of_a_private_side_chat: MobMemberNamed::NoMember,
+            of_an_agent_with_no_seated_member: member(UNSEATED_AGENT),
+            of_a_name_its_encoding_seats: member(&seated_as),
+            of_the_desk_unread: MobMemberNamed::NotNow,
+            of_the_desk_read_again: member("desk"),
+            in_no_mob_of_the_host: MobMemberNamed::CannotSay,
+        },
+        held_as_the_row_says,
+    )
+}
+
+/// The launch mob's lane says which member of the launch mob a holder's
+/// member owner key names, among the members that can hold work
+/// themselves: a shared member and an agent with no seated member are
+/// named; a side chat private to a person, a member whose life ended and
+/// an id the mob holds nothing for are answered alike, as no member; where
+/// the private fact cannot be read the lane cannot say now. A key of a mob
+/// no record names is the wrapped host's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launch_mobs_lane_says_which_member_of_its_own_a_holders_key_names() {
+    let (answered, wanted, held_as_the_row_says) =
+        keyings_through("lane-keying", Lane::OfTheLaunchMob).await;
+    assert!(
+        held_as_the_row_says,
+        "the mob holds the side chat as private to a person, the retired member no more and the \
+         agent with no seated member as an entry"
+    );
+    assert_eq!(
+        answered, wanted,
+        "the launch mob's lane names a member that is private to a person for a holder's key, \
+         tells it from an id the mob does not hold, ends a wake on a read it could not make, or \
+         keeps another mob's key from the wrapped host"
+    );
+}
+
+/// The same through the lane of another mob the host serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_mobs_lane_says_which_member_of_its_own_a_holders_key_names() {
+    let (answered, wanted, held_as_the_row_says) =
+        keyings_through("lanes-keying", Lane::OfAServedMob).await;
+    assert!(
+        held_as_the_row_says,
+        "the mob holds the side chat as private to a person, the retired member no more and the \
+         agent with no seated member as an entry"
+    );
+    assert_eq!(
+        answered, wanted,
+        "a served mob's lane names a member that is private to a person for a holder's key, \
+         tells it from an id the mob does not hold, ends a wake on a read it could not make, or \
+         keeps another mob's key from the wrapped host"
+    );
+}
+
 // ---- The forms the id of a holder's member owner key can take ----
 
 /// One case of the row of the forms a key's id can take: the id the

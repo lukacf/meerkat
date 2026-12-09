@@ -48,6 +48,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
 
+### Changed
+
+- WorkGraph waits, a holder named by a member owner key
+  (`mob/<mob_id>/agent/<id>`) in the launch's mob or in a mob the host
+  serves beside it: two answers change for a key whose id names no member
+  of the mob that can hold work.
+  - A key whose id the mob never held. Before: its wake stayed owed with
+    no end, and the host asked again after a pause that grew to fifteen
+    minutes. Now: the wait is told, `owner_wake` reads `owed`, and the
+    wake ends as `undeliverable` at the wait's deadline plus seven days.
+  - A key whose member's life ended. Before: its wake ended as
+    `undeliverable` at once. Now: it reads `owed` until the wait's
+    deadline plus seven days and ends as `undeliverable` then.
+  - The two read alike. Until such a wake ends, the mob is asked again
+    only by an occurrence of the wait's own schedules: at the deadline,
+    once at each start of a host, and at the time the wake may end at. An
+    occurrence of another wait's schedule asks nothing.
+  - A key written with the generated id of one incarnation of an agent
+    (`rt:<identity>:<generation>`) names no member and takes the same
+    answer (read from the source, not run).
+  - Unchanged: an agent with no seated member and an archived agent are
+    members still, and a wake for them stays owed until it can be
+    delivered.
+
 ### Fixed
 
 - A member that holds a work item under its own name is now woken when a
@@ -183,6 +207,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   later read that could not answer (a degraded session, a failed store
   read, a governed input whose result may no longer be disclosed) used to
   turn it provisional again.
+- WorkGraph waits: at a wait's deadline, a holder of the item that its
+  claim names by a member owner key (`mob/<mob_id>/agent/<id>`) is woken by
+  the rule a holder named by a name alone already has. For a member of the
+  launch's mob and of a mob the host serves beside it, the mob's own lane
+  says which member the key's id names, among the members of the mob that
+  can hold work themselves, before the wake is delivered.
+  - A shared member is woken once, as before. The id is read as a name is:
+    a key written with a member's name reaches the member seated under the
+    name's encoding, as before, and where the id's two readings are two
+    members it names none.
+  - A member that holds no work itself is not woken as a holder: a member
+    private to a person has no WorkGraph tools. Nobody takes a turn, the
+    wait is told, `owner_wake` reads `owed`, and the wake ends as
+    `undeliverable` at the wait's deadline plus seven days, as for a key
+    whose id names no member of the mob (see Changed).
+  - Where the mob cannot say now whether a member can hold work, nothing
+    ends: the wake stays owed, the host asks again after its pause, and the
+    holder is woken once the mob can say.
+  - A waiter is woken as before, whoever it is, and so is a holder that is
+    a session. The wake is judged whoever wrote the claim.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made

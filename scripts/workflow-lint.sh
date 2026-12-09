@@ -437,7 +437,6 @@ report_uses_expressions() {
       if [[ "${text}" == *'${{'* ]]; then holds=true; fi
     else
       under=-1
-      if [[ "${text}" == "#"* ]]; then continue; fi
       uncommented "${text}"
       if [[ "${bare}" =~ ${block_pattern} ]]; then
         under=$((indent + ${#BASH_REMATCH[1]}))

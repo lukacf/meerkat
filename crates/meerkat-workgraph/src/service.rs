@@ -8028,6 +8028,14 @@ mod tests {
             }
         }
 
+        /// The wrapped store's face for a caller. The rows wrap the two
+        /// built-in stores, which both have one.
+        fn wrapped_face(&self) -> &dyn crate::WorkGraphAttributedStore {
+            self.inner
+                .attributed()
+                .expect("the wrapped store has a view for a caller")
+        }
+
         async fn land(&self, now: Lands) {
             let due = {
                 let mut slot = self.meanwhile.lock().await;
@@ -8082,6 +8090,15 @@ mod tests {
 
         async fn opt_into_named_audiences(&self) -> Result<(), crate::WorkGraphError> {
             self.inner.opt_into_named_audiences().await
+        }
+
+        // The face a feed of events reads through: this store's own where
+        // the wrapped store has one, so that the feed's reads of records are
+        // named and the writes of another writer land before them.
+        fn attributed(&self) -> Option<&dyn crate::WorkGraphAttributedStore> {
+            self.inner
+                .attributed()
+                .map(|_| self as &dyn crate::WorkGraphAttributedStore)
         }
 
         async fn audience_history(
@@ -8411,6 +8428,62 @@ mod tests {
         ) -> Result<Vec<WorkGraphEvent>, crate::WorkGraphError> {
             self.note("list_events");
             self.inner.list_events(filter).await
+        }
+    }
+
+    /// The counting store's face for a caller: the wrapped store's, with
+    /// the two reads of event records named for the reader they were made
+    /// for, as the reads of the ledger above are, and the writes of another
+    /// writer landing before them, as before the first read of any other
+    /// page. A feed of events reads through this face.
+    #[async_trait]
+    impl crate::WorkGraphAttributedStore for WritesAmongReads {
+        fn for_actor(&self, actor: WorkOwnerKey) -> Arc<dyn WorkGraphStore> {
+            self.wrapped_face().for_actor(actor)
+        }
+
+        fn actor(&self) -> Option<&WorkOwnerKey> {
+            None
+        }
+
+        async fn list_public_event_records(
+            &self,
+            filter: WorkGraphEventFilter,
+        ) -> Result<Vec<crate::feed::WorkGraphEventRecord>, crate::WorkGraphError> {
+            self.wrapped_face().list_public_event_records(filter).await
+        }
+
+        async fn list_public_event_records_for_reader(
+            &self,
+            filter: WorkGraphEventFilter,
+            reader: &crate::WorkGraphAudienceGrant,
+        ) -> Result<Vec<crate::feed::WorkGraphEventRecord>, crate::WorkGraphError> {
+            self.land(Lands::BeforeAPageRead).await;
+            self.note(if reader.reads_every_audience() {
+                "list_public_event_records_for_reader"
+            } else {
+                "list_public_event_records_for_reader, judged"
+            });
+            self.wrapped_face()
+                .list_public_event_records_for_reader(filter, reader)
+                .await
+        }
+
+        async fn read_public_event_records_for_reader(
+            &self,
+            filter: WorkGraphEventFilter,
+            max_bytes: usize,
+            reader: &crate::WorkGraphAudienceGrant,
+        ) -> Result<crate::WorkGraphEventRecordsRead, crate::WorkGraphError> {
+            self.land(Lands::BeforeAPageRead).await;
+            self.note(if reader.reads_every_audience() {
+                "read_public_event_records_for_reader"
+            } else {
+                "read_public_event_records_for_reader, judged"
+            });
+            self.wrapped_face()
+                .read_public_event_records_for_reader(filter, max_bytes, reader)
+                .await
         }
     }
 
@@ -9341,9 +9414,11 @@ mod tests {
         ReadyPage,
         Snapshot,
         EventsPage,
+        Feed,
+        FeedByLabel,
     }
 
-    const COUNTED_READS: [CountedRead; 13] = [
+    const COUNTED_READS: [CountedRead; 15] = [
         CountedRead::Get,
         CountedRead::GetView,
         CountedRead::AttentionBinding,
@@ -9357,15 +9432,28 @@ mod tests {
         CountedRead::ReadyPage,
         CountedRead::Snapshot,
         CountedRead::EventsPage,
+        CountedRead::Feed,
+        CountedRead::FeedByLabel,
     ];
 
-    /// The three pages a reader was judged for in every store: the ready
-    /// items, a snapshot and the events.
-    const PAGE_READS: [CountedRead; 3] = [
+    /// The pages a reader was judged for in every store: the ready items, a
+    /// snapshot, the events, and the feed of events, plain and by a label.
+    /// The feed is the read the surfaces make of the events.
+    const PAGE_READS: [CountedRead; 5] = [
         CountedRead::ReadyPage,
         CountedRead::Snapshot,
         CountedRead::EventsPage,
+        CountedRead::Feed,
+        CountedRead::FeedByLabel,
     ];
+
+    /// The label of the scene's labelled item.
+    const FEED_LABEL: &str = "a-label";
+
+    /// The feed of the events of items under [`FEED_LABEL`].
+    fn the_label_feed() -> crate::WorkGraphFeedFilter {
+        crate::WorkGraphFeedFilter::default().with_labels(BTreeSet::from([FEED_LABEL.to_string()]))
+    }
 
     /// The store calls `service` makes for one `read`, by name, in order.
     async fn store_calls_of(
@@ -9461,15 +9549,31 @@ mod tests {
                     .await
                     .expect("the events page");
             }
+            CountedRead::Feed => {
+                service
+                    .events_page_in_feed(
+                        WorkGraphEventFilter::default(),
+                        &crate::WorkGraphFeedFilter::default(),
+                    )
+                    .await
+                    .expect("the feed");
+            }
+            CountedRead::FeedByLabel => {
+                service
+                    .events_page_in_feed(WorkGraphEventFilter::default(), &the_label_feed())
+                    .await
+                    .expect("the label's feed");
+            }
         }
         scene.store.take_calls()
     }
 
     /// A store that never held an audience, with what the count rows and
     /// the order rows read in it: a goal with its attention binding and an
-    /// execution binding, a target on the goal's item, and an item made
-    /// under a key. With them a reader of every audience and the reader of
-    /// a service whose host said nothing, both over the counting store.
+    /// execution binding, a target on the goal's item, an item made under a
+    /// key, and an item under a label. With them a reader of every audience
+    /// and the reader of a service whose host said nothing, both over the
+    /// counting store.
     /// The default reader has made one read: the first read of a service
     /// asks its store once more than the later ones, to learn whether the
     /// store can say "never held" at all.
@@ -9477,6 +9581,7 @@ mod tests {
         scene: RowScene,
         key: crate::WorkAdmissionKey,
         keyed: WorkItem,
+        labelled: WorkItem,
         every: WorkGraphService,
         default: WorkGraphService,
     }
@@ -9493,6 +9598,13 @@ mod tests {
             .item()
             .cloned()
             .expect("the keyed item");
+        let mut labelled = create_req("a labelled item");
+        labelled.labels = BTreeSet::from([FEED_LABEL.to_string()]);
+        let labelled = scene
+            .host
+            .create(labelled)
+            .await
+            .expect("the labelled item");
         scene.item = scene
             .host
             .update_with_targets(
@@ -9526,6 +9638,7 @@ mod tests {
             scene,
             key,
             keyed,
+            labelled,
             every,
             default,
         }
@@ -9626,7 +9739,11 @@ mod tests {
             );
             if matches!(
                 read,
-                CountedRead::ReadyPage | CountedRead::Snapshot | CountedRead::EventsPage
+                CountedRead::ReadyPage
+                    | CountedRead::Snapshot
+                    | CountedRead::EventsPage
+                    | CountedRead::Feed
+                    | CountedRead::FeedByLabel
             ) {
                 assert!(
                     ledger_read_for_its_reader,
@@ -9774,24 +9891,55 @@ mod tests {
                     .collect();
                 (!of_the_item.is_empty()).then(|| json!(of_the_item))
             }
+            CountedRead::Feed => {
+                let of_the_item: Vec<serde_json::Value> = service
+                    .events_page_in_feed(
+                        WorkGraphEventFilter::default(),
+                        &crate::WorkGraphFeedFilter::default(),
+                    )
+                    .await
+                    .expect("the feed")
+                    .events
+                    .iter()
+                    .filter(|record| record.event.item_id.as_ref() == Some(&item))
+                    .map(as_text)
+                    .collect();
+                (!of_the_item.is_empty()).then(|| json!(of_the_item))
+            }
+            // Every event of the label's feed is an event of the labelled
+            // item, the one item under the label.
+            CountedRead::FeedByLabel => {
+                let of_the_label: Vec<serde_json::Value> = service
+                    .events_page_in_feed(WorkGraphEventFilter::default(), &the_label_feed())
+                    .await
+                    .expect("the label's feed")
+                    .events
+                    .iter()
+                    .map(as_text)
+                    .collect();
+                (!of_the_label.is_empty()).then(|| json!(of_the_label))
+            }
         }
     }
 
     /// The host writes the store's first audience and, behind it, what a
-    /// reader outside it must not be answered: the goal's item and the
-    /// keyed item go into "finance"; then the item is rewritten and given
-    /// another target, the keyed item is rewritten, the attention binding
-    /// is paused and the execution is seen running.
+    /// reader outside it must not be answered: the goal's item, the keyed
+    /// item and the labelled item go into "finance"; then the item is
+    /// rewritten and given another target, the keyed item and the labelled
+    /// item are rewritten, the attention binding is paused and the
+    /// execution is seen running.
     fn the_first_audience_and_what_is_written_behind_it(held: &NeverHeld) -> Meanwhile {
         let (finance, _) = finance_and_ops();
         let host = held.scene.host.clone();
         let item = held.scene.item.id.clone();
         let keyed = held.keyed.id.clone();
+        let labelled = held.labelled.id.clone();
         let attention = held.scene.attention.clone();
         let execution = held.scene.execution.clone();
         Box::pin(async move {
             moved_into(&host, &item, finance.clone()).await;
-            moved_into(&host, &keyed, finance).await;
+            moved_into(&host, &keyed, finance.clone()).await;
+            moved_into(&host, &labelled, finance).await;
             let now = host
                 .get(None, None, item.clone())
                 .await
@@ -9811,6 +9959,7 @@ mod tests {
             .await
             .expect("the hidden item, rewritten");
             described(&host, &keyed, WRITTEN_HIDDEN).await;
+            described(&host, &labelled, WRITTEN_HIDDEN).await;
             host.pause_attention(crate::types::AttentionPauseRequest {
                 binding_id: attention.binding_id.clone(),
                 realm_id: None,
@@ -9935,8 +10084,9 @@ mod tests {
         the_first_audience_written_before_or_inside_a_read(CountedRead::FencedKeyedCreate).await;
     }
 
-    /// THE THREE PAGES ASK THEIR STORE AFTER THE READ TOO. The ready items,
-    /// a snapshot and a page of events are read as a reader of every
+    /// THE PAGES ASK THEIR STORE AFTER THE READ TOO. The ready items, a
+    /// snapshot, a page of events and the feed of events (plain and by a
+    /// label, the read the surfaces make) are read as a reader of every
     /// audience reads them where the store then says that it never held an
     /// audience. The host writes the store's first audience, and behind it
     /// what the reader must not be answered, at two places of the reader's

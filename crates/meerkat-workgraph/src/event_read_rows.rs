@@ -19,10 +19,10 @@ use serde_json::{Value, json};
 
 use crate::types::{WorkGraphEvent, WorkItem, WorkNamespace, WorkOwnerKey};
 use crate::{
-    AttentionTargetRealmResolver, CreateWorkItemRequest, MemoryWorkGraphStore,
-    SqliteWorkGraphStore, UpdateWorkItemRequest, WorkAudience, WorkGraphAudienceGrant,
-    WorkGraphError, WorkGraphEventFilter, WorkGraphFeedFilter, WorkGraphService, WorkGraphStore,
-    WorkGraphToolSurface,
+    AttentionTargetRealmResolver, CreateWorkItemRequest, LinkWorkItemsRequest,
+    MemoryWorkGraphStore, SqliteWorkGraphStore, UpdateWorkItemRequest, WorkAudience, WorkEdgeKind,
+    WorkGraphAudienceGrant, WorkGraphError, WorkGraphEventFilter, WorkGraphFeedFilter,
+    WorkGraphService, WorkGraphStore, WorkGraphToolSurface,
 };
 
 /// The events one call of a feed that asks anything examines at most: four
@@ -826,10 +826,15 @@ async fn a_payload_of_an_event_a_reader_is_not_given_does_not_fail_its_reads() {
 /// - the event of the item in "ops" as an earlier release stored it, with
 ///   no actor, no earlier labels and no audience in its item: given, by
 ///   the item as it stands.
+///
+/// The reader's mark is read twice: while the second of them is the newest
+/// row of the ledger, and after the third. The item a row is filed under
+/// opens no event for the mark either: with the second row newest, the
+/// mark is still the event of the reader's own item.
 #[tokio::test]
 async fn the_item_a_row_is_filed_under_closes_its_event_and_opens_none() {
     let scene = a_store_with_an_item_its_reader_is_not_given().await;
-    let appended = in_the_store_file(&scene.path, |tx| {
+    let filed_under_the_given_item = in_the_store_file(&scene.path, |tx| {
         tx.execute(
             ROW_UNDER_ANOTHER_ITEM,
             rusqlite::params![scene.given_created, scene.hidden.id.as_str()],
@@ -840,6 +845,36 @@ async fn the_item_a_row_is_filed_under_closes_its_event_and_opens_none() {
             rusqlite::params![scene.hidden_created, scene.given.id.as_str()],
         )
         .expect("the hidden item's event, filed under the given item");
+        tx.last_insert_rowid()
+    });
+    assert_eq!(
+        sequences(&scene.store).await.last().copied(),
+        Some(filed_under_the_given_item),
+        "the newest row is the hidden item's event, filed under the given item"
+    );
+    assert_eq!(
+        page_of(&scene.reader, None).await,
+        (
+            vec![scene.given_created],
+            Some(false),
+            Some(scene.given_created)
+        ),
+        "the reader is given neither of the two rows filed under another item than their \
+         payload's, and its mark is not the newest row, whose row names an item it is given \
+         and whose payload is the hidden item's"
+    );
+    let listed = scene
+        .reader
+        .list_page(Default::default())
+        .await
+        .expect("the reader's list");
+    assert_eq!(
+        listed.anchor_event_seq,
+        Some(scene.given_created),
+        "the reader's list is anchored on the event of its own item"
+    );
+
+    let appended = in_the_store_file(&scene.path, |tx| {
         let stored: String = tx
             .query_row(
                 "SELECT event_json FROM workgraph_events WHERE seq = ?1",
@@ -871,6 +906,88 @@ async fn the_item_a_row_is_filed_under_closes_its_event_and_opens_none() {
         ),
         "the reader is given the event of its item and the one stored as an earlier release \
          stored it, and neither of the two rows filed under another item than their payload's"
+    );
+}
+
+/// AN EVENT FILED UNDER NO ITEM IS JUDGED BY THE ITEMS IT NAMES. A link is
+/// written with no item of its own, so its row is filed under none and the
+/// item of the row says nothing of it: the event is open until its payload
+/// is read, and is judged whole. The reader in "ops" is given the link
+/// between two items in "ops", in its page of events and as its mark, and
+/// is not given the link from its item to the item in "finance", which
+/// moves neither its page nor its mark. A reader of every audience is given
+/// both.
+#[tokio::test]
+async fn an_event_filed_under_no_item_is_judged_by_the_items_it_names() {
+    let scene = a_store_with_an_item_its_reader_is_not_given().await;
+    let (_, ops) = finance_and_ops();
+    let given_too = scene
+        .host
+        .create_with_audience(an_item("also given to ops"), ops)
+        .await
+        .expect("a second item in ops");
+    let link_to = |to: &WorkItem| LinkWorkItemsRequest {
+        realm_id: None,
+        namespace: None,
+        kind: WorkEdgeKind::Related,
+        from_id: scene.given.id.clone(),
+        to_id: to.id.clone(),
+    };
+    scene
+        .host
+        .link(link_to(&given_too))
+        .await
+        .expect("a link between the two items in ops");
+    let ledger = sequences(&scene.store).await;
+    assert_eq!(ledger.len(), 4, "the scene's two items, a third and a link");
+    let (created_too, link_in_ops) = (ledger[2], ledger[3]);
+    assert_eq!(
+        page_of(&scene.reader, None).await,
+        (
+            vec![scene.given_created, created_too, link_in_ops],
+            Some(false),
+            Some(link_in_ops)
+        ),
+        "the reader is given the link between two items it is given, and its mark is that link"
+    );
+
+    scene
+        .host
+        .link(link_to(&scene.hidden))
+        .await
+        .expect("a link to the item in finance");
+    let ledger = sequences(&scene.store).await;
+    assert_eq!(ledger.len(), 5, "one more link");
+    let link_to_finance = ledger[4];
+    assert_eq!(
+        page_of(&scene.reader, None).await,
+        (
+            vec![scene.given_created, created_too, link_in_ops],
+            Some(false),
+            Some(link_in_ops)
+        ),
+        "a link that names an item the reader is not given is withheld, and the reader's mark \
+         stays at the link it is given"
+    );
+    assert_eq!(
+        page_of(&scene.host, None).await.0,
+        ledger,
+        "a reader of every audience is given both links"
+    );
+    let filed_under = in_the_store_file(&scene.path, |tx| {
+        [link_in_ops, link_to_finance].map(|seq| {
+            tx.query_row(
+                "SELECT item_id FROM workgraph_events WHERE seq = ?1",
+                [seq],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .expect("the link's row")
+        })
+    });
+    assert_eq!(
+        filed_under,
+        [None, None],
+        "the scene: a link is filed under no item"
     );
 }
 

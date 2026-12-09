@@ -2397,9 +2397,10 @@ fn work_declared_release_tlc_controls() {
     eprintln!("declared-rows missing standing condition: NoAmbiguousTransition violated");
 }
 
-/// A completed TLC search with either payload sample removed must fail the
-/// domain ratchet. Kickoff uses identity alone, so only that mutation must also
-/// fail the named-action gate. This isolates the ordinary CI profile; the
+/// Removing the identity sample must fail the domain and named-action gates.
+/// After the retirement helper proofs, removing the runtime-id sample leaves
+/// the unresolved census unchanged: kickoff uses identity alone. Both mutations
+/// still complete real TLC searches. This isolates the ordinary CI profile; the
 /// complete Mob sweep applies its tighter aggregate ratchet after supplements.
 #[cfg(feature = "machine-authority")]
 #[test]
@@ -2455,14 +2456,15 @@ fn mob_kickoff_exclusivity_tlc_controls() {
         credit_machine_exclusivity_coverage(&schema, &mut coverage).expect("checked coverage");
         let census = exclusivity_action_census(&schema, &baseline, &coverage);
         eprintln!("Mob sample control missing={missing:?}: {domains:?}; {census:?}");
-        if missing.is_none() {
+        assert_eq!(domains.total, 60);
+        if missing != Some("AgentIdentityValues") {
             actions.expect("both kickoff actions generate successors");
-            assert_eq!(domains.empty, 63);
+            assert_eq!(domains.empty, 59);
             assert_eq!(census.both, 1);
             check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
                 .expect("domain gate");
             assert_eq!(
-                census.neither, 64,
+                census.neither, 59,
                 "ordinary CI profile, without supplements"
             );
         } else {
@@ -2470,21 +2472,16 @@ fn mob_kickoff_exclusivity_tlc_controls() {
                 check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains).is_err(),
                 "missing {missing:?}: {domains:?}"
             );
-            if missing == Some("AgentIdentityValues") {
-                let error = actions.expect_err("green TLC alone is insufficient");
-                assert!(
-                    format!("{error:#}")
-                        .contains("Mob kickoff did not generate a checked successor")
-                );
-                assert_eq!(
-                    census.neither, 65,
-                    "missing identity loses the kickoff pair"
-                );
-            } else {
-                actions.expect("kickoff uses identity, not runtime identity");
-                assert_eq!(census.both, 1);
-                assert_eq!(census.neither, 64, "identity still reaches kickoff");
-            }
+            let error = actions.expect_err("green TLC alone is insufficient");
+            assert!(
+                format!("{error:#}").contains("Mob kickoff did not generate a checked successor")
+            );
+            assert_eq!(domains.empty, 60);
+            assert_eq!(census.both, 0);
+            assert_eq!(
+                census.neither, 60,
+                "missing identity loses the kickoff pair"
+            );
         }
     }
 }

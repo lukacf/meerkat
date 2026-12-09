@@ -751,6 +751,70 @@ pub struct CurrentSessionScheduleToolDispatcher {
     /// Whether the composition that built these tools mounted the mob
     /// tools for the session ([`Self::with_mob_tools_held`]).
     mob_tools_held: bool,
+    /// The definitions built for the wrapped tools' definitions of the
+    /// latest listing ([`ShownDefinitions`]).
+    shown_definitions: ShownDefinitions,
+}
+
+/// The definitions a [`CurrentSessionScheduleToolDispatcher`] has built from
+/// the wrapped tools' own, for the wrapped definitions of its latest
+/// listing.
+///
+/// A shown definition is read from the wrapped definition and from nothing
+/// else ([`current_session_tool_def`]), so it is built once for a wrapped
+/// definition and listed for as long as the wrapped tools list that same
+/// definition. Each entry holds the wrapped definition it was built from,
+/// which is how the next listing recognises it: while the entry lives no
+/// other definition can be that object.
+///
+/// A listing whose wrapped definitions are not the kept ones, one for one,
+/// builds from the ones it does not know and keeps the entries of what it
+/// listed and no other: nothing is kept of a wrapped definition that is
+/// listed no more. The entries go with the dispatcher.
+#[derive(Default)]
+struct ShownDefinitions {
+    of_latest_listing: std::sync::Mutex<Vec<ShownDefinition>>,
+}
+
+struct ShownDefinition {
+    /// The wrapped tools' definition `shown` was built from.
+    wrapped: Arc<ToolDef>,
+    shown: Arc<ToolDef>,
+}
+
+impl ShownDefinitions {
+    /// The definitions shown for the entries of `wrapped`, in their order.
+    fn shown_for(&self, wrapped: &[meerkat_core::ToolCatalogEntry]) -> Vec<Arc<ToolDef>> {
+        let mut kept = self
+            .of_latest_listing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let as_kept = kept.len() == wrapped.len()
+            && kept
+                .iter()
+                .zip(wrapped)
+                .all(|(known, entry)| Arc::ptr_eq(&known.wrapped, &entry.tool));
+        if !as_kept {
+            let listed: Vec<ShownDefinition> = wrapped
+                .iter()
+                .map(|entry| {
+                    let shown = kept
+                        .iter()
+                        .find(|known| Arc::ptr_eq(&known.wrapped, &entry.tool))
+                        .map_or_else(
+                            || Arc::new(current_session_tool_def(entry.tool.as_ref())),
+                            |known| Arc::clone(&known.shown),
+                        );
+                    ShownDefinition {
+                        wrapped: Arc::clone(&entry.tool),
+                        shown,
+                    }
+                })
+                .collect();
+            *kept = listed;
+        }
+        kept.iter().map(|known| Arc::clone(&known.shown)).collect()
+    }
 }
 
 impl CurrentSessionScheduleToolDispatcher {
@@ -774,6 +838,7 @@ impl CurrentSessionScheduleToolDispatcher {
             creator_tool_access_policy: None,
             host_default_build: false,
             mob_tools_held: false,
+            shown_definitions: ShownDefinitions::default(),
         }
     }
 
@@ -1051,12 +1116,14 @@ impl AgentToolDispatcher for CurrentSessionScheduleToolDispatcher {
     }
 
     fn tool_catalog(&self) -> Arc<[meerkat_core::ToolCatalogEntry]> {
-        self.inner
-            .tool_catalog()
+        let wrapped = self.inner.tool_catalog();
+        let shown = self.shown_definitions.shown_for(&wrapped);
+        wrapped
             .iter()
-            .map(|entry| {
+            .zip(shown)
+            .map(|(entry, tool)| {
                 let mut rewritten = entry.clone();
-                rewritten.tool = Arc::new(current_session_tool_def(entry.tool.as_ref()));
+                rewritten.tool = tool;
                 rewritten
             })
             .collect::<Vec<_>>()

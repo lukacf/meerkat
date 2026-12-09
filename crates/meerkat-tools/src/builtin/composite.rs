@@ -148,9 +148,68 @@ pub struct CompositeDispatcher {
     /// the exact registration that resolved it. Invariant: any change to
     /// which owner wins a tool name must advance this generation.
     builtin_registration_epoch: u64,
+    /// The definitions built for the tools this composite lists, kept for
+    /// one registration generation ([`KeptDefinitions`]).
+    kept_definitions: std::sync::Mutex<KeptDefinitions>,
+}
+
+/// The definitions a composite has built for the tools it lists.
+///
+/// A local tool's definition is read from the tool as it was registered:
+/// its name, its documentation and its argument schema, and for the model
+/// switch the model list and for the shell the job manager's bindings it
+/// was built with. None of that changes while the tool stays registered,
+/// so the definition is built at the first listing after a registration
+/// and listed from then on.
+///
+/// A tool is registered, replaced or removed only through a method that
+/// advances the composite's registration generation. The first listing
+/// after one finds another generation here and drops everything kept, so
+/// no definition built for an earlier registration is listed after it. The
+/// definitions go with the composite.
+#[derive(Default)]
+struct KeptDefinitions {
+    /// The registration generation the kept definitions were built in.
+    generation: u64,
+    /// By tool name: the definition of the local tool that owns the name.
+    by_name: std::collections::HashMap<&'static str, Arc<ToolDef>>,
 }
 
 impl CompositeDispatcher {
+    /// The definition a listing shows for the local tool `tool`, where
+    /// `owner` is the local tool that owns its name
+    /// ([`Self::resolve_tool_owner`]).
+    ///
+    /// The owner's definition is built once in a registration generation.
+    /// Two definitions are built at every listing, as before: the image
+    /// tool's, whose description states what the host's planner documents
+    /// at the moment it is listed, and that of a tool that is listed under
+    /// a name another tool owns, which no constructor or registration
+    /// produces.
+    fn listed_definition(&self, tool: &dyn BuiltinTool, owner: &dyn BuiltinTool) -> Arc<ToolDef> {
+        let name = tool.name();
+        #[cfg(not(target_arch = "wasm32"))]
+        if IMAGE_GENERATION_TOOL_NAMES.contains(&name) {
+            return Arc::new(tool.def());
+        }
+        if !std::ptr::addr_eq(tool, owner) {
+            return Arc::new(tool.def());
+        }
+        let mut kept = self
+            .kept_definitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.generation != self.builtin_registration_epoch {
+            kept.by_name.clear();
+            kept.generation = self.builtin_registration_epoch;
+        }
+        Arc::clone(
+            kept.by_name
+                .entry(name)
+                .or_insert_with(|| Arc::new(tool.def())),
+        )
+    }
+
     fn next_execution_authority_id() -> u64 {
         NEXT_BUILTIN_EXECUTION_AUTHORITY_ID.fetch_add(1, Ordering::Relaxed)
     }
@@ -453,6 +512,7 @@ impl CompositeDispatcher {
             allowed_tools,
             execution_authority_id: Self::next_execution_authority_id(),
             builtin_registration_epoch: 0,
+            kept_definitions: std::sync::Mutex::default(),
         })
     }
 
@@ -514,6 +574,7 @@ impl CompositeDispatcher {
             allowed_tools,
             execution_authority_id: Self::next_execution_authority_id(),
             builtin_registration_epoch: 0,
+            kept_definitions: std::sync::Mutex::default(),
         })
     }
 
@@ -571,6 +632,7 @@ impl CompositeDispatcher {
             allowed_tools: HashSet::new(),
             execution_authority_id: Self::next_execution_authority_id(),
             builtin_registration_epoch: 0,
+            kept_definitions: std::sync::Mutex::default(),
         };
         dispatcher.register_skill_tools(SkillToolSet::new(engine));
         dispatcher
@@ -1012,22 +1074,16 @@ impl AgentToolDispatcher for CompositeDispatcher {
         // precedence owner (`resolve_tool_owner`), so advertisement can never
         // disagree with dispatch about who handles a colliding name.
         for tool in &self.builtin_tools {
-            if matches!(
-                self.resolve_tool_owner(tool.name()),
-                ResolvedToolOwner::Builtin(_)
-            ) {
-                tools.push(Arc::new(tool.def()));
+            if let ResolvedToolOwner::Builtin(owner) = self.resolve_tool_owner(tool.name()) {
+                tools.push(self.listed_definition(tool.as_ref(), owner));
             }
         }
 
         #[cfg(feature = "skills")]
         if let Some(ref skill) = self.skill_tools {
             for tool in skill.tools() {
-                if matches!(
-                    self.resolve_tool_owner(tool.name()),
-                    ResolvedToolOwner::Skill(_)
-                ) {
-                    tools.push(Arc::new(tool.def()));
+                if let ResolvedToolOwner::Skill(owner) = self.resolve_tool_owner(tool.name()) {
+                    tools.push(self.listed_definition(tool, owner));
                 }
             }
         }
@@ -1128,13 +1184,13 @@ impl AgentToolDispatcher for CompositeDispatcher {
         // Each source contributes exactly the names it wins per the single
         // precedence owner (`resolve_tool_owner`).
         for tool in &self.builtin_tools {
-            if matches!(
-                self.resolve_tool_owner(tool.name()),
-                ResolvedToolOwner::Builtin(_)
-            ) {
+            if let ResolvedToolOwner::Builtin(owner) = self.resolve_tool_owner(tool.name()) {
                 catalog.push(
-                    ToolCatalogEntry::session_inline(Arc::new(tool.def()), true)
-                        .with_execution_contract(tool.execution_contract()),
+                    ToolCatalogEntry::session_inline(
+                        self.listed_definition(tool.as_ref(), owner),
+                        true,
+                    )
+                    .with_execution_contract(tool.execution_contract()),
                 );
             }
         }
@@ -1142,12 +1198,9 @@ impl AgentToolDispatcher for CompositeDispatcher {
         #[cfg(feature = "skills")]
         if let Some(ref skill) = self.skill_tools {
             for tool in skill.tools() {
-                if matches!(
-                    self.resolve_tool_owner(tool.name()),
-                    ResolvedToolOwner::Skill(_)
-                ) {
+                if let ResolvedToolOwner::Skill(owner) = self.resolve_tool_owner(tool.name()) {
                     catalog.push(
-                        ToolCatalogEntry::session_inline(Arc::new(tool.def()), true)
+                        ToolCatalogEntry::session_inline(self.listed_definition(tool, owner), true)
                             .with_execution_contract(tool.execution_contract()),
                     );
                 }

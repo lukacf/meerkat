@@ -2458,7 +2458,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   materialization`), and the member was refused every run until the gateway
   restarted: a member that failure left behind runs with the threshold after
   the restart, on 0.9.21 and after the upgrade, and needs one of the two
-  remedies. From this release such a record no longer fails the call.
+  remedies. From this release one such record no longer fails the call: the
+  rebuild reads the session again. Records that keep arriving for the member
+  while it is rebuilt can still refuse the wake (`resume_gate_unavailable`),
+  and the call then fails as above: 30 host instruction writes in nine
+  seconds failed one call of two, and 60 in fifteen seconds failed five of
+  five.
   [A first rebuild whose wake fails](docs/api/rpc.mdx#a-first-rebuild-whose-wake-fails)
   has the runs.
 

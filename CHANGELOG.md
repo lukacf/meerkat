@@ -1581,9 +1581,19 @@ them.
   before and ends no call. The first such line of a connection is now
   logged as a warning with the server's name and the line's size, and
   nothing of the line; later ones are logged at debug, as all of them were.
-  Servers reached over streamable HTTP or SSE are not changed. For a Rust
+  Over streamable HTTP and SSE the same holds. An answer with such a key
+  ends its call at once with the same text. So does any other answer this
+  host cannot decode where it decodes the answer itself: a streamable HTTP
+  JSON body, which until now failed its call with the transport's own
+  text, and an SSE message event, which was dropped while its call waited.
+  On a streamable HTTP event stream, an event without such a key that
+  cannot be decoded for another reason is still dropped, and its call ends
+  at its time limit. An event that names no request ends no call and is
+  logged as such a line is; a JSON body that names no request, or another
+  request than the one it answers, fails its call as before. For a Rust
   host, `ReservedJsonKey::in_request_bytes` (`meerkat-core`) is new: the
-  check for such a key in the bytes of JSON text, before the text is parsed.
+  check for such a key in the bytes of JSON text, before the text is
+  parsed.
 
 - Destroying a session whose runtime registration holds no runtime binding
   no longer announces a destroyed runtime. `MeerkatMachine` answered

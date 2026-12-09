@@ -652,6 +652,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - This holds for a member that has not run since it was seated and for
     one that resumes a session it already has. The gateway logs one warning
     for each refused wake, with the member and `Max sessions reached`.
+  - One case ends broken although its delivery was answered with a retry:
+    a member that is wired to a member placed on another host. The
+    refused wake leaves the mob owing that member a wake of its own, and
+    that wake records the member broken when no place is free then.
   - A start that builds more members than the limit admits
     (`member_restore: "eager"`) still leaves the members past the limit
     broken, and names them in the ready report and in `meta/status`. So

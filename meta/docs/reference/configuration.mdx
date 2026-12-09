@@ -182,8 +182,12 @@ Past the limit a host meets one of three things:
   delivered and nothing is queued, the member stays seated and dormant, and
   the same send, made again once a turn has ended, wakes it. The gateway
   logs one warning for each refused wake, with the member and
-  `Max sessions reached`. Up to 0.9.21 such a wake left the member broken,
-  as at a start.
+  `Max sessions reached`. One case ends broken although its send was
+  answered with a retry: a member that is wired to a member placed on
+  another host. The refused wake leaves the mob owing that member a wake
+  of its own, and that wake records the member broken when no capacity
+  is free then. Up to 0.9.21 such a wake left the member broken, as at a
+  start.
 - **A turn of a live member that finds no capacity is dropped.** Its start is
   tried three times in all, with no wait between the tries when the member
   has no other queued input, and then the input is abandoned. The gateway

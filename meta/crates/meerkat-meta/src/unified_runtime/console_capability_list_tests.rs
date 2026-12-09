@@ -1442,8 +1442,10 @@ async fn ledger_created_and_its_removal_asked(
 /// agent by a rule that names it exactly what an operation nobody asked
 /// answers, as the other person's change did while it was still held: the
 /// same error, member for member. Whose a change is is asked before
-/// anything of its decision is read. Its own requester still reads how it
-/// ended.
+/// anything of its decision is read. An administrator is answered the same
+/// of another requester's ended change, by the family's own rule
+/// ([`the_family_tells_a_requester_nothing_of_another_requesters_ended_change`]).
+/// Its own requester still reads how a change ended.
 #[tokio::test]
 async fn another_requesters_ended_change_withdraws_as_one_nobody_asked() {
     use meerkat_core::approval::decision::DecisionPhase;
@@ -1518,6 +1520,8 @@ async fn another_requesters_ended_change_withdraws_as_one_nobody_asked() {
         .map(|decision_id| phase_of(&host, decision_id));
     let of_the_rejected = withdraws(READER, by_its_id(&operation_of(&rejected))).await;
     let of_the_carried_out = withdraws(READER, by_its_id(&operation_of(&carried_out))).await;
+    let of_the_rejected_to_an_administrator =
+        withdraws(ADMIN, by_its_id(&operation_of(&rejected))).await;
     let of_the_withdrawn = withdraws(READER, by_its_id(&withdrawn["result"]["operation_id"])).await;
     let of_its_own_nobody_asked = withdraws(
         READER,
@@ -1568,6 +1572,10 @@ async fn another_requesters_ended_change_withdraws_as_one_nobody_asked() {
             "the host's change that was carried out",
             &of_the_carried_out,
         ),
+        (
+            "the host's change that was rejected, named by an administrator",
+            &of_the_rejected_to_an_administrator,
+        ),
     ] {
         assert!(
             answer["result"].is_null(),
@@ -1595,6 +1603,137 @@ async fn another_requesters_ended_change_withdraws_as_one_nobody_asked() {
         ),
         (Some("decision_closed"), &serde_json::json!("withdrawn")),
         "its own requester still reads how its change ended: {by_its_requester_again}"
+    );
+}
+
+/// A withdrawal asked of the launch mob's family by `requester`, on a
+/// surface that has no access view of its caller and so reads that caller
+/// every operation: the whole answer, its result and its error.
+async fn withdrawal_asked_by(
+    host: &UnifiedRuntime,
+    requester: crate::identity_creation::ChangeRequester,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let mob = host
+        .resolve_mob(None)
+        .await
+        .expect("the launch mob is served");
+    let family = mob
+        .identity_runtime_ref()
+        .and_then(|identities| identities.identity_family())
+        .expect("the launch mob has a family of its agents' changes");
+    let handle = mob.mob_runtime().handle();
+    let surface = crate::rpc::identity_methods::IdentityFamilySurface {
+        mob: &handle,
+        family: family.as_ref(),
+        requester,
+        access: None,
+        tools_change_refused: None,
+        tools: crate::rpc::identity_methods::SurfaceTools::Left,
+    };
+    let answer = crate::rpc::identity_methods::handle_identity_family_rpc(
+        &surface,
+        IDENTITY_WITHDRAW,
+        serde_json::json!(1),
+        &params,
+    )
+    .await
+    .expect("the withdrawal is a method of the family");
+    serde_json::json!({
+        "result": answer.result,
+        "error": answer.error.map(|error| serde_json::json!({
+            "code": error.code,
+            "message": error.message,
+            "data": error.data,
+        })),
+    })
+}
+
+/// The family itself asks whose a change is, whatever surface a withdrawal
+/// came through. A person asks it on a surface that has no access view of
+/// its caller, as a Console that enforces no access rule has none, so that
+/// surface reads that person every operation and asks nothing first. Named
+/// by its operation id, the host's change that its approver rejected
+/// answers that person exactly what an operation nobody asked answers, in
+/// the person's own name and in the host's. The host's operator still reads
+/// how the change ended.
+#[tokio::test]
+async fn the_family_tells_a_requester_nothing_of_another_requesters_ended_change() {
+    use meerkat_core::approval::decision::DecisionPhase;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (host, _roster, _definition, second_id) =
+        two_mobs_whose_removals_a_person_decides(&temp).await;
+    let created = scout_created_in(&host, None).await;
+    let rejected = scout_changed_in(&host, None, "remove").await;
+    let rejected_as = match held_by(&rejected) {
+        Ok(decision_id) => match decided(&host, &decision_id, false).await {
+            Ok(()) => phase_of(&host, &decision_id),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    let a_person =
+        || crate::identity_creation::ChangeRequester::human("another-person@example.test");
+    let named = operation_of(&rejected);
+    let of_the_rejected = withdrawal_asked_by(
+        &host,
+        a_person(),
+        serde_json::json!({ "operation_id": named }),
+    )
+    .await;
+    let of_its_own_nobody_asked = withdrawal_asked_by(
+        &host,
+        a_person(),
+        serde_json::json!({ "request_id": "capability-rows-nobody-asked" }),
+    )
+    .await;
+    let of_the_hosts_nobody_asked = withdrawal_asked_by(
+        &host,
+        a_person(),
+        serde_json::json!({ "operation_id": of_its_requester_and_nobody_asked(&named) }),
+    )
+    .await;
+    let by_the_operator = asked_of_the_family(
+        &host,
+        None,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "operation_id": named }),
+    )
+    .await;
+    shut_down(&host, &[&second_id]).await;
+    assert!(created.is_ok(), "the agent is created: {created:?}");
+    assert_eq!(
+        refusal_kind(&of_its_own_nobody_asked),
+        Some("decision_not_found"),
+        "an operation nobody asked: {of_its_own_nobody_asked}"
+    );
+    for (what, answer) in [
+        (
+            "the host's operation that nobody asked",
+            &of_the_hosts_nobody_asked,
+        ),
+        ("the host's change that was rejected", &of_the_rejected),
+    ] {
+        assert!(
+            answer["result"].is_null(),
+            "{what} withdraws nothing: {answer}"
+        );
+        assert_eq!(
+            answer["error"], of_its_own_nobody_asked["error"],
+            "{what} answers a person as an operation nobody asked: {answer}"
+        );
+    }
+    assert_eq!(
+        rejected_as,
+        Ok(DecisionPhase::Rejected),
+        "the host's removal of the scout had been rejected: {rejected:?}"
+    );
+    assert!(
+        by_the_operator
+            .as_ref()
+            .is_err_and(|refusal| refusal.contains("decision_closed")),
+        "the host's operator still reads how the change ended: {by_the_operator:?}"
     );
 }
 

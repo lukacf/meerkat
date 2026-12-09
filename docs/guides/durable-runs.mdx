@@ -49,7 +49,7 @@ Structured-output extraction takes no round commits.
 Two kinds of round take only the second commit. The first is a round whose
 model response contains an image: the run cursor cannot hold images. The
 second is a round with a tool call whose arguments use a reserved key (an
-object key that starts with `$serde_json::private::`): that call is answered
+object key that begins with `$serde_json::private::`): that call is answered
 with a tool error and is not run, and the run cursor cannot hold the refusal.
 If the process stops during the tools of such a round, the run asks the model
 again for that round, as it does when the process stops during a model call,
@@ -641,11 +641,12 @@ This applies to:
 - a call that would run as a detached job under a runner that declares it
   cannot resume or repeat work;
 - a call whose staged arguments use a reserved key (an object key that
-  starts with `$serde_json::private::`), whatever its tool. The error names
-  the namespace. A round with such a call takes no first commit (see
-  [What A Round Commits](#what-a-round-commits)), so only a run that a
-  release without that check staged holds one, and that run may have run
-  the call.
+  begins with `$serde_json::private::`), whatever its tool, also where
+  the process custody records say that its process never started. The
+  error names the namespace. A round with such a call takes no first
+  commit (see [What A Round Commits](#what-a-round-commits)), so only a
+  run that a release without that check staged holds one, and that run may
+  have run the call.
 
 Process custody records are not kept on every host. Where there are none,
 the first case does not apply and a foreground shell call is dispatched

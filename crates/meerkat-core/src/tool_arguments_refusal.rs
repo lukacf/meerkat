@@ -1,6 +1,6 @@
 //! Tool-call arguments that are refused where they enter a session.
 //!
-//! The JSON layer reserves object keys that start with
+//! The JSON layer reserves object keys that begin with
 //! `$serde_json::private::` for values of its own: an object keyed that way
 //! is not read back as the object it is. Arguments that use such a key, at
 //! any depth, are refused where they enter: the call is not dispatched,
@@ -70,7 +70,7 @@ impl fmt::Display for Finding<'_> {
         match self.0 {
             ToolArgumentsRefusal::ReservedKey => write!(
                 f,
-                "the arguments use an object key that starts with `{RESERVED_KEY_NAMESPACE}`, \
+                "the arguments use an object key that begins with `{RESERVED_KEY_NAMESPACE}`, \
                  which is reserved and cannot be passed to a tool"
             ),
             ToolArgumentsRefusal::NotJson => {
@@ -233,7 +233,7 @@ fn json_text_uses_reserved_key(text: &str) -> bool {
 }
 
 /// Walk the string whose first byte after the opening quote is at `at`.
-/// Yields the index after its closing quote, or, for a key that starts with
+/// Yields the index after its closing quote, or, for a key that begins with
 /// the reserved namespace, `true` as soon as the namespace is read.
 fn walk_string(bytes: &[u8], mut at: usize, is_key: bool) -> (usize, bool) {
     let namespace = RESERVED_KEY_NAMESPACE.as_bytes();

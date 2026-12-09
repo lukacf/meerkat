@@ -419,7 +419,7 @@ Contract and limits: `docs/guides/durable-runs.mdx`.
   failed first commit dispatches nothing. Exceptions: a round whose model
   response contains an image (the cursor cannot hold images), and a round
   with a tool call whose arguments use a reserved key (an object key that
-  starts with `$serde_json::private::`; the call gets a tool error and is not
+  begins with `$serde_json::private::`; the call gets a tool error and is not
   run), take only the second commit; a crash during the tools of such a
   round re-asks the model for that round.
 - Cost: `sqlite` (HeadCanonical) writes the round's rows; `jsonl` and

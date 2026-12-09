@@ -11298,10 +11298,12 @@ where
     ///
     /// A staged call whose arguments this resume refused
     /// (`refused_arguments`) is not dispatched again and is answered as a
-    /// call whose outcome is unknown, whatever its class: only a build
-    /// without the check stages such a call, and the run that staged it may
-    /// have dispatched it. Its class is not asked, since the execution plan
-    /// that tells a detached call is resolved from the call's arguments.
+    /// call whose outcome is unknown, whatever its class and whatever its
+    /// process custody evidence says (also that its process never started):
+    /// only a build without the check stages such a call, and the run that
+    /// staged it may have dispatched it. Its class is not asked, since the
+    /// execution plan that tells a detached call is resolved from the call's
+    /// arguments.
     fn partition_resumed_calls(
         &self,
         round: &ResumedToolRound,

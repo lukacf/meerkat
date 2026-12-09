@@ -190,6 +190,21 @@ them.
   further drop point, and a drop after a time reaches the `Unavailable`
   branch.
 
+- `meerkat-core`: `ToolArgumentsRefusal` and `RefusedToolArguments`, for a
+  tool call whose arguments are refused where they enter a session.
+  `ToolArgumentsRefusal` is the reason (`ReservedKey`, `NotJson`; the enum
+  is `#[non_exhaustive]`), and its text is what the model reads in the tool
+  error. `RefusedToolArguments` is one refused call: its id, the reason and
+  the size of its arguments in bytes; it holds nothing of the arguments. An
+  `AgentLlmClient` reports such calls with its response through
+  `LlmStreamResult::with_refused_tool_arguments`, and
+  `LlmStreamResult::refused_tool_arguments` reads the report; the stream
+  adapter of `meerkat-llm-core` reports the calls whose arguments it cannot
+  carry this way. The agent loop answers each reported call with an
+  invalid-arguments tool error in place of dispatching it. A consumer of an
+  `LlmStreamResult` that ignores the report gets, for such a call, a block
+  whose arguments are not an object and cannot be dispatched.
+
 - `tool_catalog_search` reads a query of several words. The query is split at whitespace and read without regard to case, and a deferred tool that holds at least one of the words in its name or description is found. A tool that holds the whole query as one phrase is listed first, then the tools that hold more of its words; tools that match alike keep catalog order. The limit is applied after that order, and `total_matches` counts every match. Until now the whole query was matched as one substring, so a query such as `calendar event` found a tool only where those two words stood next to each other. A query of one word answers what it answered before, in the same order. A query of several words separated by single spaces still lists first, in catalog order, the tools that hold it as one phrase, which are the rows it answered before; the tools that hold only some of its words follow. A query of whitespace alone lists every deferred tool, as an empty or absent query does; it used to match nothing. The search tool's description and the description of its `query` argument tell the model so. A session that mounts the mob tools (a mob member whose profile sets `mob = true`) has no deferred catalog and so nothing to search: it is sent every tool definition in every request, as before. For a Rust host, `ToolScope::staged_session_filters` (`meerkat-core`) is new: it returns the session's staged tool filters composed, for a caller that asks about several names, and `staged_session_filters_allow_name` asks it for one.
 - `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
   the mob it created when it fails after it wrote the mob's creation. The
@@ -232,20 +247,6 @@ them.
   other processes, for no longer than the declared lease.
   `HostStore::renew_fence` names the renews a store refuses in the same
   words.
-- `meerkat-core`: `ToolArgumentsRefusal` and `RefusedToolArguments`, for a
-  tool call whose arguments are refused where they enter a session.
-  `ToolArgumentsRefusal` is the reason (`ReservedKey`, `NotJson`; the enum
-  is `#[non_exhaustive]`), and its text is what the model reads in the tool
-  error. `RefusedToolArguments` is one refused call: its id, the reason and
-  the size of its arguments in bytes; it holds nothing of the arguments. An
-  `AgentLlmClient` reports such calls with its response through
-  `LlmStreamResult::with_refused_tool_arguments`, and
-  `LlmStreamResult::refused_tool_arguments` reads the report; the stream
-  adapter of `meerkat-llm-core` reports the calls whose arguments it cannot
-  carry this way. The agent loop answers each reported call with an
-  invalid-arguments tool error in place of dispatching it. A consumer of an
-  `LlmStreamResult` that ignores the report gets, for such a call, a block
-  whose arguments are not an object and cannot be dispatched.
 
 ### Changed
 
@@ -673,7 +674,7 @@ them.
   too, and the mob cannot tell the two apart: for such a member the line
   is the INFO one until the member is woken.
 
-- Tool calls: arguments in which an object uses a key that starts with
+- Tool calls: arguments in which an object uses a key that begins with
   `$serde_json::private::`, a namespace the JSON layer keeps for itself, are
   refused where they enter a session. In a model response the call is
   answered with an invalid-arguments tool error that names the namespace,
@@ -686,9 +687,10 @@ them.
   resumed at a round's first commit checks the round's staged calls too. A
   staged call with such a key is not dispatched again and is answered with
   an `outcome_uncertain` tool error that names the namespace, whatever its
-  tool: only a release without this check stages such a call, and the run
-  that staged it may have run it, so the model is told that the call may
-  have taken effect and decides
+  tool, also where the process custody record says that its process never
+  started: only a release without this check stages such a call, and the
+  run that staged it may have run it, so the model is told that the call
+  may have taken effect and decides
   (`docs/guides/durable-runs.mdx`, Calls Answered As Interrupted). A round
   with such a call takes only its second round commit, so a crash during its
   tools asks the model again for that round

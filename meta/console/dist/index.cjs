@@ -59010,8 +59010,7 @@ function workGraphBindingTrailer(bindings, directory, now3) {
   const text18 = joinMeta(target?.name ?? "", paused ? workGraphBindingStateText(live, now3) : workGraphModeWord(live.mode));
   return text18 ? { text: text18, ...target?.name ? { avatar: agentInitial(target.name) } : {} } : null;
 }
-function drawPriority(entry, selectedId) {
-  if (entry.id === selectedId) return 0;
+function drawPriority(entry) {
   if (entry.frameId === entry.id) return 1;
   if (entry.status === "in_progress") return 2;
   if (entry.status === "blocked") return 3;
@@ -59175,7 +59174,7 @@ function buildWorkGraphGraph(model, options = {}) {
   const position3 = new Map(model.order.map((id, index3) => [id, index3]));
   const frameOrder = (entry) => frameRank.get(entry.frameId ?? "") ?? Number.MAX_SAFE_INTEGER;
   if (filtered) {
-    candidates.sort((a2, b2) => drawPriority(a2, selectedId) - drawPriority(b2, selectedId) || (position3.get(a2.id) ?? 0) - (position3.get(b2.id) ?? 0));
+    candidates.sort((a2, b2) => drawPriority(a2) - drawPriority(b2) || (position3.get(a2.id) ?? 0) - (position3.get(b2.id) ?? 0));
   } else {
     candidates.sort((a2, b2) => {
       const aHeader = a2.frameId === a2.id ? 0 : 1;
@@ -90549,7 +90548,7 @@ function ItemActivity({ events, activity, itemId: itemId2, titleOf }) {
     activity?.cut ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: "Newer activity may exist than was read." }) : null
   ] });
 }
-function WorkItemDrawer({ model, itemId: itemId2, events, activity, items, doneBy, canManage, handlers: handlers2, onSelect, onFocus, returnFocus }) {
+function WorkItemDrawer({ model, itemId: itemId2, events, activity, items, doneBy, canManage, handlers: handlers2, onSelect, onFollow, onFocus, returnFocus }) {
   const directory = useAgentDirectory();
   const entry = model.items.get(itemId2);
   const item = entry?.item;
@@ -90560,7 +90559,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity, items, doneB
   const frame2 = entry?.frameId ? model.frames.find((candidate) => candidate.id === entry.frameId) : void 0;
   const goal = entry && (entry.isGoal || entry.isNestedGoal) ? model.frames.find((candidate) => candidate.id === entry.id) : void 0;
   const subtitle = goal ? "Goal \xB7 ".concat(workGraphProgressText(goal.progress, model.finishedHeld)) : frame2 ? frame2.label : entry?.isGoal ? "Goal" : void 0;
-  const select = onSelect ? (id) => onSelect(id) : void 0;
+  const select = onFollow ?? (onSelect ? (id) => onSelect(id) : void 0);
   const actions = item && canManage ? workGraphItemActions(item, itemId2, canManage, handlers2, { variant: "default", release: true }) : null;
   const blockers = entry?.blockerIds ?? [];
   const dependents = entry?.dependentIds.map((id) => model.items.get(id)).filter((value) => Boolean(value)) ?? [];
@@ -90936,6 +90935,16 @@ function WorkGraphGraphView({
   import_react93.default.useEffect(() => {
     if (revealRequest) pendingReveal.current = revealRequest.id;
   }, [revealRequest]);
+  const followed = import_react93.default.useRef(null);
+  const follow = (itemId2) => {
+    followed.current = itemId2;
+    onSelect?.(itemId2);
+  };
+  import_react93.default.useEffect(() => {
+    if (!followed.current) return;
+    if (followed.current === selectedId) pendingReveal.current = selectedId;
+    followed.current = null;
+  }, [selectedId]);
   import_react93.default.useEffect(() => {
     const id = pendingReveal.current;
     if (!id || !graph.nodes.some((node2) => node2.id === id)) return void 0;
@@ -90984,6 +90993,7 @@ function WorkGraphGraphView({
       canManage,
       handlers: handlers2,
       onSelect,
+      onFollow: onSelect ? follow : void 0,
       onFocus: onFocus && graph.focus?.id !== selectedId ? onFocus : void 0,
       returnFocus: () => graphRef.current?.focusNode(selectedId)
     }
@@ -91663,6 +91673,10 @@ function WorkGraphPanel({
   const finishedPending = wantFinished && !finishedHeld;
   const showFigures = !data.denied && !loading && ledgerHasItems;
   const narrowed = workGraphFilterNarrows(filter);
+  const unfoldedGoals = import_react94.default.useMemo(
+    () => narrowed ? new Set(model.frames.map((frame2) => frame2.id)) : openedGoals,
+    [narrowed, model, openedGoals]
+  );
   const nothingShown = shownView.shown.size === 0;
   const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;
   const visibleCount = allRows ? rows2.length : Math.min(rows2.length, WORKGRAPH_OUTLINE_ROW_CAP);
@@ -91686,7 +91700,7 @@ function WorkGraphPanel({
   const looseItems = groups.filter((group) => !isGoal(group));
   const frameById = new Map(model.frames.map((frame2) => [frame2.id, frame2]));
   const isContext = (itemId2) => contextSet.has(itemId2);
-  const goalFolded = (goalId) => filter.showFinished && frameById.get(goalId)?.state === "done" && !openedGoals.has(goalId);
+  const goalFolded = (goalId) => filter.showFinished && frameById.get(goalId)?.state === "done" && !unfoldedGoals.has(goalId);
   const goalFinished = (goalId) => {
     if (narrowed) return null;
     const frame2 = frameById.get(goalId);
@@ -91805,7 +91819,7 @@ function WorkGraphPanel({
         onSelect: select,
         visible: visibleSet,
         context: contextSet,
-        openedGoals,
+        openedGoals: unfoldedGoals,
         onToggleGoal: (goalId) => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !openedGoals.has(goalId))),
         focusId,
         onFocus: showDependencies,
@@ -102392,7 +102406,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "8a81a9bbd5be".trim() : "";
+  const named = true ? "9f3cf74abab9".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

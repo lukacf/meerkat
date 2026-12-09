@@ -24,8 +24,12 @@
 // to a name no member holds, sent by the harness, is refused and leaves no
 // order in what the page reads; an order a second person offered to a
 // member is listed to the page's person, an operator of this open console,
-// as an order it is no party of, with both parties named; and an offer
-// that person made to the page's person is accepted in its detail.
+// as an order it is no party of, with both parties named; an offer that
+// person made to the page's person is accepted in its detail, and is then
+// named by the item its acceptance created, which the panel reads by its id
+// (the page never shows WorkGraph), with the item's description as the
+// work; and one more is taken, given evidence and closed in its detail with
+// a result, and is still named by its item once the item is finished.
 //
 // Structure mirrors memory-e2e.cjs / browser-e2e.cjs (spawn backend via
 // repo-cargo, wait for /healthz + /console, playwright chromium, assert,
@@ -471,7 +475,8 @@ const ORDER_REFUSED = -32061;
  * a document the page has since left can no longer be read, and is not
  * kept. `call(method, { since, matches })` is the first kept call of that
  * method that arrived at or after `since` (a time taken before the act that
- * causes it).
+ * causes it). `call.sent(method)` is the params of every kept call of that
+ * method so far.
  */
 function watchPageCalls(page) {
   const calls = [];
@@ -489,7 +494,7 @@ function watchPageCalls(page) {
       // The page left the document before the answer was read.
     }
   });
-  return function call(method, { since = 0, matches = () => true } = {}) {
+  function call(method, { since = 0, matches = () => true } = {}) {
     const wanted = (made) => made.sent?.method === method && made.at >= since && matches(made.sent.params ?? {});
     const kept = calls.find(wanted);
     if (kept) return Promise.resolve(kept);
@@ -507,7 +512,9 @@ function watchPageCalls(page) {
       }, 15_000);
       waiting.add(told);
     });
-  };
+  }
+  call.sent = (method) => calls.filter((made) => made.sent?.method === method).map((made) => made.sent.params ?? {});
+  return call;
 }
 
 /**
@@ -766,7 +773,7 @@ async function runWorkOrderChecks(browser, baseUrl) {
     const asked = await rpcAnswer(baseUrl, "meta/workgraph/orders/offer", {
       kind: "assign",
       acceptor: { kind: "local", key: { kind: "principal", id: "operator@fixture.test" } },
-      subject: { proposed: { title: "Sign off the release" } },
+      subject: { proposed: { title: "Sign off the release", description: "Read the notes, then sign." } },
       terms: { note: "Today, if you can." },
       operation_key: `wg-e2e-asked-${crypto.randomUUID()}`,
     }, colleague);
@@ -836,9 +843,92 @@ async function runWorkOrderChecks(browser, baseUrl) {
       "the detail shows the order's history: its offer and its acceptance",
     );
 
+    // What a row and a detail say of work that is under way. From its
+    // acceptance on an order is about the item the acceptance created, and
+    // its read carries neither that item's title nor its description. This
+    // page never showed WorkGraph, so the app holds no item: the panel reads
+    // the item of the order by its id, names the order by its title, and
+    // shows its description as the work.
+    const itemOf = async (id) => {
+      const read = await rpcAnswer(baseUrl, "meta/workgraph/orders/get", { order_id: id }, person);
+      const itemId = read.result?.subject?.item?.item_id;
+      assert.ok(itemId, `an accepted order is about an item: ${JSON.stringify(read.result?.subject ?? read)}`);
+      return itemId;
+    };
+    const titleShown = (viewer, id, text) =>
+      page.waitForSelector(`[data-testid="work-order:${viewer}:${id}"] .work-orders__title:text-is("${text}")`, { timeout: 15_000 });
+    const itemReads = (itemId) => pageCalled.sent("meta/workgraph/get").filter((params) => params.id === itemId).length;
+    const askedItem = await itemOf(askedId);
+    await titleShown("acceptor", askedId, "Sign off the release");
+    const askedWork = page.locator(`[data-testid="work-order-detail:${askedId}"] [data-testid="work-order-detail-work"]`);
+    await askedWork.waitFor({ timeout: 15_000 });
+    assert.ok(((await askedWork.textContent()) ?? "").includes("Read the notes, then sign."), "the detail of an accepted order says what the work is, from its item");
+    assert.equal(itemReads(askedItem), 1, "the item of the accepted order was read once, by its id");
+    const acceptedShot = path.join(screenshotDir, "work-orders-accepted.png");
+    await page.screenshot({ path: acceptedShot, fullPage: true });
+    console.log(`workgraph e2e: screenshot ${acceptedShot}`);
+
+    // An order that is closed. The second person offers one more piece of
+    // work; the page's person takes it and records evidence on its item
+    // (the harness's own requests as that person), and closes it in its
+    // detail, naming the evidence and a result.
+    const done = await rpcAnswer(baseUrl, "meta/workgraph/orders/offer", {
+      kind: "assign",
+      acceptor: { kind: "local", key: { kind: "principal", id: "operator@fixture.test" } },
+      subject: { proposed: { title: "Write the changelog", description: "One entry for every change a user sees." } },
+      operation_key: `wg-e2e-done-${crypto.randomUUID()}`,
+    }, colleague);
+    assert.equal(done.result?.outcome, "committed", `the gateway took the offer that will be closed: ${JSON.stringify(done)}`);
+    const doneId = done.result.receipt.order_id;
+    const doneOffered = await rpcAnswer(baseUrl, "meta/workgraph/orders/get", { order_id: doneId }, person);
+    const taken = await rpcAnswer(baseUrl, "meta/workgraph/orders/accept", {
+      order_id: doneId,
+      expected_version: doneOffered.result?.version,
+      operation_key: `wg-e2e-done-accept-${crypto.randomUUID()}`,
+    }, person);
+    assert.equal(taken.result?.outcome, "committed", `the gateway took the acceptance of the order that will be closed: ${JSON.stringify(taken)}`);
+    const doneItem = await itemOf(doneId);
+    const heldItem = await rpcAnswer(baseUrl, "meta/workgraph/get", { id: doneItem }, person);
+    const EVIDENCE = "wg-e2e-changelog-reviewed";
+    const recorded = await rpcAnswer(baseUrl, "meta/workgraph/evidence/add", {
+      id: doneItem,
+      expected_revision: heldItem.result?.item?.revision,
+      evidence: { kind: "note", id: EVIDENCE, summary: "Reviewed against the merged changes." },
+    }, person);
+    assert.ok(recorded.result, `the gateway recorded the evidence on the item: ${JSON.stringify(recorded)}`);
+
+    await page.click('[data-testid="work-orders-reread"]');
+    await page.waitForSelector(`[data-testid="work-order:acceptor:${doneId}"][data-mark="accepted"]`, { timeout: 15_000 });
+    await workOrdersRead(page);
+    await openOrder(page, "acceptor", doneId);
+    await page.click(`[data-testid="work-order-action:acceptor:${doneId}:close"]`);
+    await page.fill(`[data-testid="work-order-close-evidence:acceptor:${doneId}"]`, EVIDENCE);
+    const RESULT = "Written: nine entries, each with what to do on upgrade.";
+    await page.fill(`[data-testid="work-order-close-result:acceptor:${doneId}"]`, RESULT);
+    since = Date.now();
+    await page.click(`[data-testid="work-order-close-send:acceptor:${doneId}"]`);
+    const closing = await pageCalled("meta/workgraph/orders/close", { since });
+    assert.equal(closing.sent.params.order_id, doneId);
+    assert.equal(closing.answer.result?.outcome, "committed", `the gateway took the close: ${JSON.stringify(closing.answer)}`);
+    await page.waitForSelector(`[data-testid="work-order:acceptor:${doneId}"][data-mark="closed"]`, { timeout: 15_000 });
+    await workOrdersRead(page);
+    // The item is finished now. The order is still named by its title, and
+    // its detail shows the holder's result and what the work was.
+    await titleShown("acceptor", doneId, "Write the changelog");
+    const doneDetail = await openOrder(page, "acceptor", doneId);
+    assert.ok(((await doneDetail.locator('[data-testid="work-order-detail-result"]').textContent()) ?? "").includes(RESULT), "the detail of a closed order shows the holder's result");
+    assert.ok(
+      ((await doneDetail.locator('[data-testid="work-order-detail-work"]').textContent()) ?? "").includes("One entry for every change a user sees."),
+      "the detail of a closed order says what the work was, from its item",
+    );
+    assert.equal(await doneDetail.locator('[data-testid^="work-order-action:"]').count(), 0, "a closed order offers no action");
+    assert.equal(itemReads(doneItem), 1, "the item of the closed order was read once, by its id");
+    // No item was read as part of a set: this page never showed WorkGraph.
+    assert.deepEqual(pageCalled.sent("meta/workgraph/snapshot"), [], "the page read no work graph");
+
     const screenshotPath = path.join(screenshotDir, "work-orders.png");
     await page.screenshot({ path: screenshotPath, fullPage: true });
-    console.log(`workgraph e2e: work orders ${orderId} offered, read back, withdrawn; late withdrawal refused (${refusalKind}), shown as "${saidText}"; offer to nobody refused (${toNobody.error.code} ${toNobody.error.data?.kind ?? ""}); ${betweenId} between two others listed to an operator as "${betweenParties}"; ${askedId} accepted in its detail`);
+    console.log(`workgraph e2e: work orders ${orderId} offered, read back, withdrawn; late withdrawal refused (${refusalKind}), shown as "${saidText}"; offer to nobody refused (${toNobody.error.code} ${toNobody.error.data?.kind ?? ""}); ${betweenId} between two others listed to an operator as "${betweenParties}"; ${askedId} accepted in its detail and named by its item ${askedItem}; ${doneId} closed in its detail with a result, named by its finished item ${doneItem}; the page read ${pageCalled.sent("meta/workgraph/get").length} items by id for ${(await orderRows(page)).length} listed orders`);
     console.log(`workgraph e2e: screenshot ${screenshotPath}`);
   } catch (error) {
     await page.screenshot({ path: path.join(screenshotDir, "work-orders-failure.png"), fullPage: true }).catch(() => {});

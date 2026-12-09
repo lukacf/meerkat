@@ -42607,6 +42607,29 @@ depends_on = ["plan"]
         }
     }
 
+    /// The tool discovery sub-table is a key the editor does not show: it is
+    /// carried like the others, written as an inline table or as a table of
+    /// its own.
+    #[test]
+    fn a_tool_discovery_sub_table_is_in_the_pack_after_an_edit() {
+        for keys in [
+            "discovery = { mode = \"deferred\", inline = [\"orders_lookup\"] }",
+            "\n[profiles.planner.tools.discovery]\nmode = \"inline\"\n",
+        ] {
+            let (before, after) = planner_tools_around_an_edit(keys);
+            assert!(
+                before.discovery.mode.is_some(),
+                "the pack states the sub-table, {keys}: {:?}",
+                before.discovery
+            );
+            assert_eq!(
+                after.discovery, before.discovery,
+                "the profile's tool discovery sub-table, {keys}"
+            );
+            assert_eq!(after, before, "the profile's tools table, {keys}");
+        }
+    }
+
     /// The lines of a profile's tools table in a rendered mob.toml.
     fn tools_table_lines(rendered: &str, profile: &str) -> Vec<String> {
         let header = format!("[profiles.{profile}.tools]");

@@ -1228,15 +1228,27 @@ enum Road {
     JsonBody,
     /// Legacy SSE: every answer comes over the connection's one event stream.
     LegacySse,
+    /// Legacy SSE, the answers to tool calls in events of a kind that is not
+    /// the protocol's. The legacy transport decodes the data of every event,
+    /// whatever its kind, and always has.
+    LegacySseOtherKind,
 }
+
+/// An event kind that is not the protocol's.
+const OTHER_KIND: &str = "other";
 
 impl Road {
     /// The transport's name in what this host logs.
     fn transport(self) -> &'static str {
         match self {
             Self::EventStream | Self::JsonBody => "streamable-http",
-            Self::LegacySse => "sse",
+            Self::LegacySse | Self::LegacySseOtherKind => "sse",
         }
+    }
+
+    /// Whether every answer comes over the connection's one event stream.
+    fn is_legacy(self) -> bool {
+        matches!(self, Self::LegacySse | Self::LegacySseOtherKind)
     }
 }
 
@@ -1257,9 +1269,10 @@ async fn http_connection(road: Road) -> McpConnection {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let authority = listener.local_addr().unwrap().to_string();
     let url = format!("http://{authority}/mcp");
-    let app = if road == Road::LegacySse {
+    let app = if road.is_legacy() {
         let endpoint_event = format!("event: endpoint\ndata: http://{authority}/mcp/messages\n\n");
-        let (answers, unanswered) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (answers, unanswered) =
+            tokio::sync::mpsc::unbounded_channel::<(&'static str, Vec<u8>)>();
         let unanswered = Arc::new(Mutex::new(Some(unanswered)));
         axum::Router::new().fallback(move |method: axum::http::Method, body: axum::body::Bytes| {
             let answers = answers.clone();
@@ -1271,8 +1284,8 @@ async fn http_connection(road: Road) -> McpConnection {
                         return axum::http::StatusCode::CONFLICT.into_response();
                     };
                     let messages = futures::stream::unfold(pending, |mut pending| async move {
-                        let line = pending.recv().await?;
-                        let mut event = b"event: message\ndata: ".to_vec();
+                        let (kind, line) = pending.recv().await?;
+                        let mut event = format!("event: {kind}\ndata: ").into_bytes();
                         event.extend_from_slice(&line);
                         event.extend_from_slice(b"\n\n");
                         Some((event, pending))
@@ -1289,8 +1302,16 @@ async fn http_connection(road: Road) -> McpConnection {
                 if let Ok(request) = serde_json::from_slice::<Value>(&body)
                     && let Some(answer) = scripted_answer(&request, Script::default())
                 {
+                    // The handshake and tool discovery are answered in
+                    // events of the protocol's kind on either legacy road.
+                    let kind =
+                        if road == Road::LegacySseOtherKind && request["method"] == "tools/call" {
+                            OTHER_KIND
+                        } else {
+                            "message"
+                        };
                     for line in lines_of(&answer) {
-                        let _ = answers.send(line.to_vec());
+                        let _ = answers.send((kind, line.to_vec()));
                     }
                 }
                 axum::http::StatusCode::ACCEPTED.into_response()
@@ -1333,7 +1354,7 @@ async fn http_connection(road: Road) -> McpConnection {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let config = if road == Road::LegacySse {
+    let config = if road.is_legacy() {
         McpServerConfig::sse(SERVER, url, Default::default())
     } else {
         McpServerConfig::streamable_http(SERVER, url, Default::default())
@@ -1517,6 +1538,61 @@ async fn an_event_that_names_no_request_ends_no_call_over_legacy_sse() {
         .map(|(name, _)| name)
         .collect();
     events_that_name_no_request_end_no_call_on(Road::LegacySse, tools).await;
+}
+
+/// The legacy SSE transport decodes the data of every event, whatever its
+/// kind. An answer that uses a reserved key ends its call there too when it
+/// comes in an event of a kind that is not the protocol's: it is not decoded
+/// for being of another kind.
+#[tokio::test]
+async fn an_answer_that_uses_a_reserved_key_ends_its_call_in_an_event_of_another_kind() {
+    every_answer_ends_its_call_on(Road::LegacySseOtherKind, keyed_tools()).await;
+}
+
+/// Over legacy SSE, an event of another kind that uses a reserved key and
+/// names no request ends no call, is not decoded, and is logged like an
+/// event of the protocol's kind.
+#[tokio::test]
+async fn an_event_of_another_kind_that_names_no_request_ends_no_call_over_legacy_sse() {
+    events_that_name_no_request_end_no_call_on(
+        Road::LegacySseOtherKind,
+        keyed_lines_that_end_no_request(),
+    )
+    .await;
+}
+
+/// As before, over legacy SSE: an event of another kind that uses no
+/// reserved key is a message when its data decodes as one, and is passed
+/// over without a word when it does not. Such an event is not this
+/// transport's to judge, so it ends no call, even where its data has the
+/// shape of an answer.
+#[tokio::test]
+async fn an_event_of_another_kind_without_a_reserved_key_is_read_as_before_over_legacy_sse() {
+    let logged = Logged::from(tracing::Level::DEBUG);
+    let connection = http_connection(Road::LegacySseOtherKind).await;
+    let tools: Vec<&'static str> = lines_that_end_no_request(&json!(0))
+        .into_iter()
+        .filter(|(_, line)| !String::from_utf8_lossy(line).contains(RESERVED_NAMESPACE))
+        .map(|(name, _)| name)
+        .chain(["wrong_version"])
+        .collect();
+    let ended = ended_by_themselves(&connection, &tools).await;
+    assert_eq!(ended, Vec::<String>::new());
+    // The answer to this call comes in an event of the other kind too.
+    assert_still_serving(&connection).await;
+    let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+
+    let all = logged.of_this_crate();
+    assert_eq!(
+        logged.warnings_about_a_line(),
+        Vec::<String>::new(),
+        "{all}"
+    );
+    assert_eq!(
+        logged.debug_lines_about_a_line(),
+        Vec::<String>::new(),
+        "{all}"
+    );
 }
 
 /// A streamable HTTP JSON body that names no request fails its call as

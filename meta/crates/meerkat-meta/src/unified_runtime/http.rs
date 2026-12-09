@@ -503,6 +503,20 @@ impl UnifiedRuntime {
         // the table holds register now, each later one when it is made.
         self.other_mobs()
             .console_projection_built(aggregator.clone(), payload_policy);
+        // The host's retention of the console log: declared on the
+        // projection that owns the log, and run from here on. A candidate
+        // launch counts and removes nothing.
+        if let Some(retention) = self.console_log_retention {
+            match aggregator.declare_log_retention(retention, self.console_log_retention_mode()) {
+                Ok(()) => aggregator.spawn_log_retention_runs(),
+                Err(error) => tracing::error!(
+                    %error,
+                    retention_ms = retention.retention_ms(),
+                    "the console log retention this runtime declares is not applied: nothing \
+                     is removed from the console log"
+                ),
+            }
+        }
         aggregator
     }
 

@@ -352,6 +352,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
 
+- **Console log retention, off unless a launch declares it.** A launch can
+  say how long the console log (`meta_console.sqlite3`) keeps the frames
+  retention removes: `runtime_options.console_log = {"retention_ms": N}` on
+  `rpc_gateway`, the `console_log` init param on `meta_gateway`,
+  `.console_log(retention_ms=N)` in Python, `.consoleLog({ retentionMs: N })`
+  in TypeScript, and `UnifiedRuntimeBuilder::with_console_log_retention` or
+  `UnifiedRuntime::set_console_log_retention` for a Rust host. `N` is a
+  whole number of milliseconds, at least 3600000 (one hour). A launch
+  without the option removes nothing, as before.
+  - When the gateway builds its console, and then every hour, a run
+    removes from the old end of the log each removable frame that is older
+    than the retention and stops at the first that is not. A frame is
+    removed once it, and every removable frame stored before it, is older
+    than the retention: a removable frame is gone at the first run after
+    one retention since it was stored, and never earlier than one
+    retention after its own time. A transcript row stored late with an
+    older time stays up to one retention after it was stored.
+  - Removed once old: the live agent events this release names (text and
+    reasoning, tool calls and results, runs and turns among them), the
+    spawn and retirement of a temporary member, memory events, notices,
+    transcript rows, history snapshots, update markers and gap markers,
+    the frame that says why a console send was not delivered
+    (`message_delivery_failed`; the send's own record stays and says that
+    it was not delivered), and the start of an interaction where a log
+    holds one under the kind `interaction_started`.
+    Kept however old: the record of every console send, every private
+    reply, the agent lifecycle records (`identity_respawned`,
+    `identity_retired`, `identity_reset`, `identity_deleted`), app locators
+    (`mcp_app`), the record of each run, the marker of each launch
+    (`runtime_bootstrapped`), and every frame of a kind this release does
+    not name as removable (a frame a Rust host stored of its own, a kind a
+    later release writes). The newest frame of each mob a gateway hosts
+    beside its own stays too, so a reader of that mob is not told to start
+    over.
+  - Only rows of the console log go. A session's transcript is not touched,
+    and the console's reading of a session's history keeps to the same
+    cutoff, so a removed transcript row is not stored again.
+  - A run removes at most 1,000 frames in one transaction, one transaction
+    for each thousand removable frames that grew old since the run before,
+    and pauses after each for as long as it took, so the log is free for at
+    least half of a run. After a transaction that removed frames the next
+    read of each session's history reads that member's frames once from the
+    first that is left and writes the session's snapshots again; a history
+    read that is under way is run again.
+  - A limit of the option: while a run of many transactions is under way,
+    the history read of a session that is active may not complete until the
+    run ends. On a busy gateway that is every hour's run, not only the first
+    run over a large log.
+  - A run that removes anything leaves one frame of the kind
+    `console_log_pruned` under the console's own identity, with the counts
+    by frame kind. No cursor is given out again.
+  - No schema changes: an older gateway opens a log a run removed frames
+    from. An `rpc_gateway` older than the option refuses it as an
+    unsupported runtime option; an older `meta_gateway` ignores the init
+    param and keeps every frame.
+  - The file does not shrink: the pages of removed frames are reused for
+    the frames to come.
+  - A candidate launch removes nothing and starts no hourly run. It reads
+    the old end of the log once and logs one `candidate launch census` line
+    with the number of frames the first transaction of the authoritative
+    launch's run will remove (1,000 at most) and whether further frames
+    would go after them.
+  - `ConsoleLogStore` has two more provided methods,
+    `remove_frames_older_than` and `supports_removal_by_age`. A custom
+    store that keeps the provided forms compiles as before and removes
+    nothing by age, and a launch that declares a retention over it is
+    refused.
+  - See
+    [Console log retention](docs/reference/configuration.mdx#console-log-retention).
+
 - Console: the Work orders panel is one list of the work orders the gateway
   shows you, with one order in a detail view beside it, in place of three
   stacked lists. A row says what the work is, who offered it and who took

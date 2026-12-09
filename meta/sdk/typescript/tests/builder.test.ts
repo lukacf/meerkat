@@ -315,6 +315,41 @@ describe("MetaBuilder chainable methods", () => {
     assert.equal(builder._config.consoleListNestedMobs, true);
   });
 
+  it("consoleLog() sets the retention and returns this", () => {
+    const builder = Meta.builder();
+    assert.equal(builder._config.consoleLogRetentionMs, null);
+    const thirtyDaysMs = 30 * 24 * 60 * 60 * 1_000;
+    const result = builder.consoleLog({ retentionMs: thirtyDaysMs });
+    assert.equal(result, builder);
+    assert.equal(builder._config.consoleLogRetentionMs, thirtyDaysMs);
+    builder.consoleLog({ retentionMs: 3_600_000 });
+    assert.equal(builder._config.consoleLogRetentionMs, 3_600_000);
+  });
+
+  it("consoleLog() refuses a retention below one hour", () => {
+    for (const retentionMs of [0, 1, 3_599_999, -3_600_000]) {
+      assert.throws(
+        () => Meta.builder().consoleLog({ retentionMs }),
+        /at least 3600000/,
+        String(retentionMs),
+      );
+    }
+  });
+
+  it("consoleLog() refuses a retention that is no whole number", () => {
+    for (const retentionMs of ["30d", 3_600_000.5, null, undefined, true, Number.NaN]) {
+      assert.throws(
+        () => Meta.builder().consoleLog({ retentionMs: retentionMs as number }),
+        /whole number of milliseconds/,
+        String(retentionMs),
+      );
+    }
+    assert.throws(
+      () => Meta.builder().consoleLog(undefined as unknown as { retentionMs: number }),
+      /whole number of milliseconds/,
+    );
+  });
+
   it("consoleFetchTimeoutMs() sets consoleFetchTimeoutMs and returns this", () => {
     const builder = Meta.builder();
     const result = builder.consoleFetchTimeoutMs(120_000);

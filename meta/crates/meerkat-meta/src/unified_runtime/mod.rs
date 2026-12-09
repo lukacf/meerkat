@@ -69,6 +69,9 @@ pub type HeldIdentityCompletion = Box<
 >;
 
 pub(crate) mod console_events;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod console_log_retention_tests;
 pub mod cross_mob;
 mod cross_mob_routes;
 pub mod edge_reconcile;
@@ -468,6 +471,10 @@ pub struct UnifiedRuntimeCore {
     bootstrap_phase_observer: std::sync::OnceLock<UnifiedRuntimeBootstrapPhaseObserver>,
     event_log: Option<event_log::EventLogHandle>,
     console_log_store: Arc<dyn ConsoleLogStore>,
+    /// How long the console log keeps the frames retention removes, when
+    /// the host declared it ([`UnifiedRuntime::set_console_log_retention`]).
+    /// None: the log keeps every frame.
+    console_log_retention: Option<crate::console_aggregator::ConsoleLogRetention>,
     console_projection: std::sync::OnceLock<crate::console_aggregator::MetaConsoleAggregator>,
     /// What the builder asked the live doors to be (console voice and/or
     /// the external `meta/live/*` channel) plus the typed inputs retained
@@ -1284,6 +1291,7 @@ impl UnifiedRuntime {
                 bootstrap_phase_observer: std::sync::OnceLock::new(),
                 event_log: None,
                 console_log_store,
+                console_log_retention: None,
                 console_projection: std::sync::OnceLock::new(),
                 live_plan: None,
                 live_composition: tokio::sync::OnceCell::new(),
@@ -3076,6 +3084,57 @@ impl UnifiedRuntime {
         // The console schedules' send path holds the replaced projection;
         // the next console router build installs one over the new store.
         self.console_schedule_doors.clear();
+    }
+
+    /// The retention this runtime declares for its console log, if any.
+    pub fn console_log_retention(&self) -> Option<crate::console_aggregator::ConsoleLogRetention> {
+        self.console_log_retention
+    }
+
+    /// Declare how long this runtime's console log keeps the frames
+    /// retention removes (see
+    /// [`ConsoleLogRetention`](crate::console_aggregator::ConsoleLogRetention)):
+    /// the console projection removes older removable frames from the old
+    /// end of the log, at its start and then every hour. A runtime that
+    /// declares none keeps every frame. A candidate launch removes nothing:
+    /// it reads the old end of the log once and logs how many frames the
+    /// first step of the authoritative launch's run will remove.
+    ///
+    /// Refused when the console log store the runtime holds cannot remove
+    /// frames by age
+    /// ([`ConsoleLogStore::supports_removal_by_age`]), and when the console
+    /// projection is built and declares another retention. A host that sets
+    /// its own console log store ([`Self::set_console_log_store`]) sets it
+    /// first: a store set afterwards that cannot remove frames by age leaves
+    /// the declaration without effect, which the runtime logs as an error
+    /// when it builds the console projection.
+    pub fn set_console_log_retention(
+        &mut self,
+        retention: crate::console_aggregator::ConsoleLogRetention,
+    ) -> crate::console_aggregator::ConsoleLogResult<()> {
+        if !self.console_log_store.supports_removal_by_age() {
+            return Err(std::io::Error::other(
+                "the console log store does not remove frames by age: a retention cannot be \
+                 declared over it",
+            )
+            .into());
+        }
+        if let Some(projection) = self.console_projection.get() {
+            projection.declare_log_retention(retention, self.console_log_retention_mode())?;
+            projection.spawn_log_retention_runs();
+        }
+        self.console_log_retention = Some(retention);
+        Ok(())
+    }
+
+    /// Whether this launch's retention runs remove: a candidate launch
+    /// counts and removes nothing.
+    fn console_log_retention_mode(&self) -> crate::console_aggregator::ConsoleLogRetentionMode {
+        if self.speaks_for_composition() {
+            crate::console_aggregator::ConsoleLogRetentionMode::Remove
+        } else {
+            crate::console_aggregator::ConsoleLogRetentionMode::CensusOnly
+        }
     }
 
     /// Query structural mob events from the meerkat ledger.

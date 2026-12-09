@@ -124,6 +124,10 @@ struct GatewayRuntimeOptions {
     /// gateway serves lists the mobs nested under its own mob. Absent, it
     /// does.
     console_nested_mobs: crate::console_aggregator::NestedMobListing,
+    /// `runtime_options.console_log = {"retention_ms": N}`: how long the
+    /// console log keeps the frames retention removes. Absent, or an object
+    /// without `retention_ms`, the log keeps every frame.
+    console_log_retention: Option<crate::console_aggregator::ConsoleLogRetention>,
     access: Option<crate::AccessController>,
     /// `runtime_options.decisions`: the decision ingresses whose attested
     /// people decide durable decisions on this stdio host.
@@ -536,6 +540,7 @@ impl Default for GatewayRuntimeOptions {
             console_read_only: None,
             console_fetch_timeout_ms: None,
             console_nested_mobs: crate::console_aggregator::NestedMobListing::default(),
+            console_log_retention: None,
             access: None,
             decision_ingresses: None,
             mcp_accounts: None,
@@ -777,18 +782,19 @@ fn uncatalogued_provider_annotated_model_warnings(
 }
 
 /// `meta/init` params that are `runtime_options` fields on this binary: the
-/// first five are top-level init params on `meta_gateway`, and the member
+/// first six are top-level init params on `meta_gateway`, and the member
 /// route options exist only here. A host that sends one at the top level is
 /// told so, with the field's home named, instead of being bound to loopback
-/// with the default config (or its members to the default binding) in
-/// silence: the same refuse-only rule `meta_gateway` applies to a
-/// `runtime_options` object.
-const RUNTIME_OPTIONS_ONLY_KEYS: [&str; 7] = [
+/// with the default config (or its members to the default binding, or its
+/// console log to no retention) in silence: the same refuse-only rule
+/// `meta_gateway` applies to a `runtime_options` object.
+const RUNTIME_OPTIONS_ONLY_KEYS: [&str; 8] = [
     "http_listen",
     "allow_remote",
     "http_public_base_url",
     "meerkat_config_path",
     "provider_credentials_root",
+    "console_log",
     "native_realm",
     "member_auth_binding",
 ];
@@ -11865,6 +11871,7 @@ fn parse_gateway_runtime_options(
         "console_read_only",
         "console_fetch_timeout_ms",
         "console_list_nested_mobs",
+        "console_log",
         "demo_llm",
         "member_comms_address",
         "contacts_toml",
@@ -12139,6 +12146,13 @@ fn parse_gateway_runtime_options(
             crate::console_aggregator::NestedMobListing::from_listed(value.as_bool().ok_or_else(
                 || "runtime_options.console_list_nested_mobs must be a boolean".to_string(),
             )?);
+    }
+    if let Some(value) = runtime_options.get("console_log") {
+        parsed.console_log_retention =
+            crate::console_aggregator::ConsoleLogRetention::from_launch_options(
+                value,
+                "runtime_options.console_log",
+            )?;
     }
     if let Some(value) = runtime_options.get("console_fetch_timeout_ms") {
         if !value.is_null() {
@@ -23307,6 +23321,18 @@ external_addressable = true
             })?);
         runtime.set_console_log_store(console_log_store);
     }
+    // The console log's retention, declared over the store the runtime
+    // holds now: a store that cannot remove frames by age refuses the
+    // launch, so no host runs with a retention that removes nothing.
+    if let Some(retention) = gateway_options.console_log_retention
+        && let Err(error) = runtime.set_console_log_retention(retention)
+    {
+        return Err(fail_init(
+            &request_id,
+            -32602,
+            format!("runtime_options.console_log.retention_ms: {error}"),
+        ));
+    }
 
     for route in gateway_options.routing_routes.iter().cloned() {
         if let Err(err) = runtime.add_runtime_route(route).await {
@@ -28686,6 +28712,11 @@ mod host_app_routes_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[path = "gateway_console_log_option_tests.rs"]
+mod gateway_console_log_option_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]

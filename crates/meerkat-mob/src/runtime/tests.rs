@@ -69,6 +69,8 @@ mod readiness_bound_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod released_member_wake;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod remote_turn_and_unreadable_record_restart;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod respawn_abandonment_replay_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod retryable_restore_rows;

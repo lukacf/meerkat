@@ -148,7 +148,7 @@ impl SharedSkillDocument {
         let plugin_root = plugin_root.into();
         if !plugin_root.is_absolute() {
             return Err(SharedSkillDocumentError::new(
-                SharedSkillDocumentRefusal::DocumentPath,
+                SharedSkillDocumentRefusal::PluginRootNotAbsolute,
                 format!(
                     "plugin root '{}' of a shared document is refused: it must be an absolute \
                      path",
@@ -942,7 +942,7 @@ impl FilesystemSkillSource {
         {
             if let Some(skill) = grant.skills.intersection(&skills).next() {
                 return Err(refused(
-                    SharedSkillDocumentRefusal::DocumentPath,
+                    SharedSkillDocumentRefusal::NameForTwoFiles,
                     format!(
                         "skill '{}' already reads a document of that name under the plugin \
                          root '{}', and one name cannot stand for a second file under '{}'",
@@ -968,7 +968,7 @@ impl FilesystemSkillSource {
                 .count();
             if held >= MAX_SKILL_RESOURCES {
                 return Err(refused(
-                    SharedSkillDocumentRefusal::DocumentPath,
+                    SharedSkillDocumentRefusal::TooManyDocuments,
                     format!(
                         "skill '{}' already has {MAX_SKILL_RESOURCES} shared documents, the \
                          most one skill is served",

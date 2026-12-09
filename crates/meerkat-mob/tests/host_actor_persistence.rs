@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use meerkat_mob::runtime::bridge_protocol::{BridgeRejectionCause, BridgeReply};
+#[cfg(feature = "test-support")]
 use meerkat_mob::store::MobEventStore as _;
 use meerkat_mob::store::{MobHostBindPhaseRecord, MobRuntimeMetadataStore as _};
 use support::{
@@ -26,6 +27,7 @@ use support::{
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(feature = "test-support")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GenerationRecoveryCase {
     Rebound,
@@ -39,6 +41,7 @@ enum GenerationRecoveryCase {
 /// then reopen it through the production resume path. The seeded variant
 /// explicitly reinstates the old highwater row, so a future change to the
 /// bind writer cannot hide the upgrade regression.
+#[cfg(feature = "test-support")]
 async fn rebind_then_resume(case: GenerationRecoveryCase) {
     let _guard = REAL_COMMS_TEST_LOCK.lock().await;
     let options = HostFixtureOptions::named("generation-recovery-host");
@@ -280,26 +283,31 @@ async fn rebind_then_resume(case: GenerationRecoveryCase) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
 async fn host_generation_recovery_bind_revoke_bind_resumes_generation_two() {
     rebind_then_resume(GenerationRecoveryCase::Rebound).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
 async fn host_generation_recovery_seeded_released_highwater_resumes_generation_two() {
     rebind_then_resume(GenerationRecoveryCase::SeededReleasedRow).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
 async fn host_generation_recovery_unfinished_ordinary_bind_resumes() {
     rebind_then_resume(GenerationRecoveryCase::OrdinaryRequest).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
 async fn host_generation_recovery_unfinished_replacement_bind_preserves_exact_generation() {
     rebind_then_resume(GenerationRecoveryCase::ReplacementRequest).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
 async fn host_generation_recovery_reset_keeps_the_durable_floor() {
     rebind_then_resume(GenerationRecoveryCase::Reset).await;
 }

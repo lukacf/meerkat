@@ -201,6 +201,21 @@ them.
   further drop point, and a drop after a time reaches the `Unavailable`
   branch.
 
+- `meerkat-core`: `ToolArgumentsRefusal` and `RefusedToolArguments`, for a
+  tool call whose arguments are refused where they enter a session.
+  `ToolArgumentsRefusal` is the reason (`ReservedKey`, `NotJson`; the enum
+  is `#[non_exhaustive]`), and its text is what the model reads in the tool
+  error. `RefusedToolArguments` is one refused call: its id, the reason and
+  the size of its arguments in bytes; it holds nothing of the arguments. An
+  `AgentLlmClient` reports such calls with its response through
+  `LlmStreamResult::with_refused_tool_arguments`, and
+  `LlmStreamResult::refused_tool_arguments` reads the report; the stream
+  adapter of `meerkat-llm-core` reports the calls whose arguments it cannot
+  carry this way. The agent loop answers each reported call with an
+  invalid-arguments tool error in place of dispatching it. A consumer of an
+  `LlmStreamResult` that ignores the report gets, for such a call, a block
+  whose arguments are not an object and cannot be dispatched.
+
 - `tool_catalog_search` reads a query of several words. The query is split at whitespace and read without regard to case, and a deferred tool that holds at least one of the words in its name or description is found. A tool that holds the whole query as one phrase is listed first, then the tools that hold more of its words; tools that match alike keep catalog order. The limit is applied after that order, and `total_matches` counts every match. Until now the whole query was matched as one substring, so a query such as `calendar event` found a tool only where those two words stood next to each other. A query of one word answers what it answered before, in the same order. A query of several words separated by single spaces still lists first, in catalog order, the tools that hold it as one phrase, which are the rows it answered before; the tools that hold only some of its words follow. A query of whitespace alone lists every deferred tool, as an empty or absent query does; it used to match nothing. The search tool's description and the description of its `query` argument tell the model so. A session that mounts the mob tools (a mob member whose profile sets `mob = true`) has no deferred catalog and so nothing to search: it is sent every tool definition in every request, as before. For a Rust host, `ToolScope::staged_session_filters` (`meerkat-core`) is new: it returns the session's staged tool filters composed, for a caller that asks about several names, and `staged_session_filters_allow_name` asks it for one.
 - `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
   the mob it created when it fails after it wrote the mob's creation. The
@@ -383,12 +398,30 @@ them.
   and the model is told. Documentation only: no behaviour changes.
 
 - A durable mob member whose restore cannot finish now, for a cause that
-  clears on its own, is retried and is no longer recorded broken. Three
+  clears on its own, is retried and is no longer recorded broken. Six
   causes at the member's provision are read that way from this release: the
   member's stored session was written while the member was being resumed,
-  the session answered busy, and the session's store could not serve the
-  build now. A store failure of unknown kind (one whose source is no typed
+  the session answered busy, the session's store could not serve the
+  build now, runtime authority for the session could not be acquired now
+  for a reason that passes by itself, the session's external write
+  authority could not be checked without waiting, and the build could not
+  get the member's provider credential now (the credential's source or the
+  credential store could not answer, or a lookup of the credential was in
+  flight). A store failure of unknown kind (one whose source is no typed
   session store error) counts as a store that cannot serve now.
+  - Runtime authority is read by its reason at the provision. Retried: the
+    custody of the controller's credential is busy, the authority or the
+    policy changed since it was observed, an original's admission is not
+    settled yet, the session's turn boundary or the input's source is held,
+    what the host prepared names another incarnation, and a preparation of
+    the controller's credential that failed for one of the three credential
+    causes above. Every other reason is the member's recorded failure, as
+    before: a policy or an authority that is not there, an executor or a
+    scope that is not supported, a controller credential that needs a
+    refresh, a new sign-in or a key. So is a reason a later release adds,
+    until it is classed. A seat's first create, a restore that fails before
+    its provision and the lift of a stopped mob read runtime authority as
+    before: there every reason is retried.
   - The written session is the case that was met. A mob records an operator
     instruction in a dormant member's session without waking it. When such
     a record, or any other store-only write of the session, committed after
@@ -412,9 +445,11 @@ them.
     boot work again after 1 s, doubling up to once a minute
     (`MobBuilder::with_member_wake_retry_backoff`), and every delivery to
     the member wakes it too. A cause that never clears (a store that fails
-    for good with an error of unknown kind, for one) used to become the
-    member's recorded failure at its first wake. Now every wake of that
-    member is refused for a retry, and the member is never listed broken.
+    for good with an error of unknown kind, or a credential source the
+    host's own side keeps refusing, such as a token endpoint that answers
+    with a redirect, for two) used to become the member's recorded failure
+    at its first wake. Now every wake of that member is refused for a
+    retry, and the member is never listed broken.
   - Where the cause is shown: the host's log. Each restore that ends for a
     retry writes one WARN line with the member, the cause
     (`RestoreUnavailable`, `ResumeAuthorityMoved` or
@@ -426,9 +461,12 @@ them.
     One retry stays at INFO: the one the host itself asked for (a build
     preparation it answered with a retry).
   - Unchanged: a provision refused because another runtime owner hosts the
-    session breaks the member, and so do a store failure that does not
-    clear on its own (stored state that cannot be decoded, for one) and
-    every other resume refusal.
+    session, or because the session's hosting claim cannot be taken, breaks
+    the member, and so do a provider credential that needs an action (a
+    missing key, a refresh, a new sign-in), an external write authority
+    that was superseded, a store failure that does not clear on its own
+    (stored state that cannot be decoded, for one) and every other resume
+    refusal.
 
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
@@ -554,6 +592,21 @@ them.
   precedes safety filtering and refusal. This removes fifteen overlapping
   transition pairs across Idle, Attached and Running without changing the
   terminal outcomes returned by ordinary dispatch.
+
+- Supervisor rotation submission guards no longer overlap for a replay that
+  arrives after the supervisor was revoked. A rotation that ended keeps its
+  receipt, and a revoke of the supervisor, or a later bind of another one,
+  keeps it too. A replay of the same submission from the receipt's own
+  supervisor then matched two arms: the one that answers from the receipt,
+  and the one that refuses a sender who is not the bound supervisor. The
+  refusal now leaves such a replay to the receipt. Ordinary dispatch already
+  took the receipt's arm first, so the machine's answer is unchanged: the
+  replay is answered as the terminal operation it is, and a submission that
+  only shares the operation id, with another target, is still refused as a
+  sender mismatch. This removes twelve overlapping transition pairs across
+  the six phases. `meerkat-machine-kernels` with the opt-in `test-oracle`
+  feature refused such a replay as ambiguous and now gives the generated
+  authority's answer.
 
 - A `delegate` whose helper finished its turn no longer loses the result
   when the helper's retirement is slow. The call waits for that retirement
@@ -935,6 +988,31 @@ them.
   memory in use" is printed on every runner as before, and on a runner with
   less than 48 GiB the warning is unchanged. CI only.
 
+- A candidate launch of a mob (a composition that does not speak for it,
+  `MobCompositionAuthority::NonAuthoritative`) no longer reconciles the mob's
+  identity intents. From 0.9.7, where candidate compositions arrived, through
+  0.9.21, its actor read the intent rows at its start and on its safety
+  scan's cadence and acted on them as a speaking launch does. For a
+  host-adopted identity it claimed the identity's reconcile lease under its
+  own incarnation, for 30 seconds at each pass, and rewrote the identity's
+  convergence status under that lease. For an intent row it could not read
+  it wrote a `repair_blocked` status.
+  - What a deployment could see: with a candidate running over a state
+    directory in use, the production launch that owns the identity found
+    the lease held by another live incarnation when it next reconciled the
+    identity (for a host's changed declaration, a member to replace or a
+    retry). It recorded `await_lease` and waited for the candidate's lease
+    to expire, up to 30 seconds, before it could act, and a claim it tried
+    meanwhile was answered as held by another. In between, the identity's
+    status row showed the candidate's lease epoch. After the candidate
+    ended its lease stayed held until it expired, unless the next launch
+    could prove that the candidate's process had ended.
+  - A candidate certifies a launch without acting. It now claims no identity
+    lease and writes no convergence status, and the launch that follows it
+    finds each identity's lease as the last speaking launch left it. Its
+    log says once per start that it holds a reconcile back, and once that
+    it holds a status back. A speaking launch reconciles as before.
+
 - A mob no longer asks a sleeping member's session on a timer for an
   operator instruction record that session cannot take before the member
   wakes. A member seated on a conversation that stays archived until its
@@ -981,6 +1059,31 @@ them.
   feature refused a destroy in these states with an evaluation error and
   now gives the generated authority's answer.
 
+- Tool calls: arguments in which an object uses a key that begins with
+  `$serde_json::private::`, a namespace the JSON layer keeps for itself, are
+  refused where they enter a session. In a model response the call is
+  answered with an invalid-arguments tool error that names the namespace,
+  its tool does not run, and the other calls of the round run as usual. The
+  transcript keeps the call with an empty argument object, and one warning
+  is logged with the size of the arguments and nothing of them. A call the
+  host dispatches outside a round, which is how the tool calls of a live
+  session arrive, is answered the same way, and a call a tool application
+  makes is refused with that error before any hook is handed it. A run
+  resumed at a round's first commit checks the round's staged calls too. A
+  staged call with such a key is not dispatched again and is answered with
+  an `outcome_uncertain` tool error that names the namespace, whatever its
+  tool, also where the process custody record says that its process never
+  started: only a release without this check stages such a call, and the
+  run that staged it may have run it, so the model is told that the call
+  may have taken effect and decides
+  (`docs/guides/durable-runs.mdx`, Calls Answered As Interrupted). A round
+  with such a call takes only its second round commit, so a crash during its
+  tools asks the model again for that round
+  (`docs/guides/durable-runs.mdx`, What A Round Commits). Arguments in which
+  the first key of an object is the layer's own key for raw values,
+  `$serde_json::private::RawValue`, are not carried at all: the provider
+  response that holds them fails with a stream parse error, as arguments
+  that are not JSON do, at every provider.
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.
   Callers keep the existing answers: `MemberNotFound` for retirement and
@@ -1152,6 +1255,22 @@ them.
   now names the record and the mob. A record that does not say which mob
   it belongs to fails every list of its table as before, since it may be
   a run of the mob that asks, and is named. No stored form changes.
+
+- A voice request whose worker ends without an answer is no longer dropped
+  without a word. A worker's turn can end with an empty last reply once one
+  of its tool calls succeeded. The request then had no result to hand over:
+  nothing was released and nothing was said, so the user heard the request
+  acknowledged and then nothing, while the request was recorded as completed
+  with a result still to deliver. What follows now depends on the request's
+  work item. Where the worker closed it as completed, the work was done and
+  the request stays completed: the voice announces it as finished and gets
+  `Voice request "<title>" was completed; the worker gave no further
+  answer.` as its result, and so does a request that waited on it. In every
+  other case the request ends as failed: the voice is told `Voice request
+  "<title>" ended without an answer; it may have acted before it ended.`, a
+  work item the worker left open is closed as failed, and requests that
+  waited on it are told it ended without a result. A worker that hands its
+  request back as blocked, or whose answer has text, is treated as before.
 
 - The deferred catalog notice, and the typed delta beside it, name only tools
   offered to the model. A deferred-eligible tool whose audience leaves the

@@ -1871,8 +1871,11 @@ jobs:
         env:
           PACKAGES: ${{ matrix.packages }}
           TARGETS: ${{ matrix.targets }}
-          # One build job for a row that builds meerkat-meta (see main-unit).
+          # The build jobs of a row that builds meerkat-meta follow the
+          # runner's memory (see main-unit).
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') }}
+          # The file the step reads the runner's memory from.
+          MEMINFO: /proc/meminfo
           # Set only on feature-suite rows whose tests need a deeper test-thread
           # stack than the 8 MiB .cargo/config.toml default (see FEATURE_UNIT_SUITES).
           MIN_STACK: ${{ matrix.rust_min_stack }}
@@ -1893,7 +1896,13 @@ jobs:
             *) echo "::error::unexpected unit targets '${TARGETS}'"; exit 1 ;;
           esac
           if [[ "${META_ROW}" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
+            mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "${MEMINFO}" 2>/dev/null || true)"
+            if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && ((10#${mem_kib} >= 48 * 1024 * 1024)); then
+              export CARGO_BUILD_JOBS=8
+            else
+              export CARGO_BUILD_JOBS=1
+            fi
+            echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
           # An empty RUST_MIN_STACK would drop tests to Rust's 2 MiB default, so it
           # is exported only when the row sets one.
@@ -2415,8 +2424,11 @@ jobs:
           # A suite may name its test targets; otherwise every tests/*.rs one.
           TESTS: ${{ matrix.tests }}
           TRANSITION_EXCLUSIVITY_MODE: ${{ matrix.transition_exclusivity_mode }}
-          # One build job for a row whose packages name meerkat-meta (see main-unit).
+          # The build jobs of a row whose packages name meerkat-meta follow
+          # the runner's memory (see main-unit).
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') }}
+          # The file the step reads the runner's memory from.
+          MEMINFO: /proc/meminfo
         run: |
           set -euo pipefail
           [[ -n "${PACKAGES}" ]] || { echo "::error::empty package list in an integration lane"; exit 1; }
@@ -2425,7 +2437,13 @@ jobs:
             exit
           fi
           if [[ "${META_ROW}" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
+            mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "${MEMINFO}" 2>/dev/null || true)"
+            if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && ((10#${mem_kib} >= 48 * 1024 * 1024)); then
+              export CARGO_BUILD_JOBS=8
+            else
+              export CARGO_BUILD_JOBS=1
+            fi
+            echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
           if [[ -n "${TESTS}" ]]; then
             read -r -a test_flags <<<"${TESTS}"
@@ -2923,25 +2941,43 @@ jobs:
           TARGETS: ${{ matrix.targets }}
           # True for a row that builds meerkat-meta: the rows of the swap step
           # above (the part rows of meta, meta[openai-live] and
-          # meta[extension-state]). Such a row
-          # compiles with ONE build job, so that meerkat-meta's library and
-          # its library test binary compile one after the other and not side
-          # by side (17.2 to 17.8 GiB together when measured, the test binary
-          # alone about 14.2 GiB). Two build jobs would still start the two
-          # at once. What is known: in every run of these rows that ended
-          # and was read, the step after the tests showed the runner's
-          # memory used up and 3.3 to 4.6 GiB in swap at the peak, with no
-          # OOM kill counted, and hosted runners were lost in this step. Why
-          # they were lost is not established: a lost runner leaves no log.
-          # One job lowers what the compile holds at once. It is no promise
+          # meta[extension-state]). Such a row's build-job count follows the
+          # runner's memory, which the step reads from the file MEMINFO
+          # names.
+          # Below 48 GiB the row compiles with ONE build job, so that
+          # meerkat-meta's library and its library test binary compile one
+          # after the other and not side by side (17.2 to 17.8 GiB together
+          # when measured, the test binary alone about 14.2 GiB). Two build
+          # jobs would still start the two at once. What is known of a
+          # hosted runner: in every run of these rows that ended there and
+          # was read, the step after the tests showed the runner's memory
+          # used up and 3.3 to 4.6 GiB in swap at the peak, with no OOM kill
+          # counted, and hosted runners were lost in this step. Why they
+          # were lost is not established: a lost runner leaves no log. One
+          # job lowers what the compile holds at once. It is no promise
           # that the row fits the runner's memory, and it also runs each
           # crate's code generation on one thread: the compile took 29 to 63
-          # minutes at Cargo's default of four jobs and has not been timed
-          # at one. The job's limit, the test threads, the features and the
+          # minutes at Cargo's default of four jobs.
+          # From 48 GiB on the count is eight, the Clippy job's first value
+          # (see its swap step). One job was timed on such runners: on main
+          # push 48123574901 the three "part 1 of 3" rows ran with 30 and 32
+          # processors and 117.9 and 125.8 GiB, and their builds took
+          # 118m10s, 123m26s and 135m22s. Of those, meerkat-meta's own units
+          # took 5,662, 6,030 and 6,725 s, one after the other: the library,
+          # the library test part, and the binaries, which only a first
+          # part keeps. The most memory in use was 12.31 to 15.72 GiB. With
+          # eight jobs the library and the library test part compile side
+          # by side and the binaries behind the library several at a time:
+          # not measured yet (the step after the tests prints the most that
+          # was in use). A row of another part builds one unit of
+          # meerkat-meta, so the count changes little for it.
+          # The job's limit, the test threads, the features and the
           # test selection are unchanged. CARGO_BUILD_JOBS is Cargo's own
           # setting (build.jobs); nextest's --build-jobs would override it,
           # and the commands below do not pass it.
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') }}
+          # The file the step reads the runner's memory from.
+          MEMINFO: /proc/meminfo
           # Set only on feature-suite rows whose tests need a deeper test-thread
           # stack than the 8 MiB .cargo/config.toml default (see FEATURE_UNIT_SUITES).
           MIN_STACK: ${{ matrix.rust_min_stack }}
@@ -2962,7 +2998,13 @@ jobs:
             *) echo "::error::unexpected unit targets '${TARGETS}'"; exit 1 ;;
           esac
           if [[ "${META_ROW}" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
+            mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "${MEMINFO}" 2>/dev/null || true)"
+            if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && ((10#${mem_kib} >= 48 * 1024 * 1024)); then
+              export CARGO_BUILD_JOBS=8
+            else
+              export CARGO_BUILD_JOBS=1
+            fi
+            echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
           # An empty RUST_MIN_STACK would drop tests to Rust's 2 MiB default, so it
           # is exported only when the row sets one.
@@ -3187,8 +3229,11 @@ jobs:
         env:
           PACKAGES: ${{ matrix.packages }}
           TARGETS: ${{ matrix.targets }}
-          # One build job for a row that builds meerkat-meta (see main-unit).
+          # The build jobs of a row that builds meerkat-meta follow the
+          # runner's memory (see main-unit).
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') }}
+          # The file the step reads the runner's memory from.
+          MEMINFO: /proc/meminfo
           MIN_STACK: ${{ matrix.rust_min_stack }}
           # A partitioned lane's rows only (see main-unit).
           PARTITION: ${{ matrix.partition }}
@@ -3206,7 +3251,13 @@ jobs:
             *) echo "::error::unexpected unit targets '${TARGETS}'"; exit 1 ;;
           esac
           if [[ "${META_ROW}" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
+            mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "${MEMINFO}" 2>/dev/null || true)"
+            if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && ((10#${mem_kib} >= 48 * 1024 * 1024)); then
+              export CARGO_BUILD_JOBS=8
+            else
+              export CARGO_BUILD_JOBS=1
+            fi
+            echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
           if [[ -n "${MIN_STACK}" ]]; then export RUST_MIN_STACK="${MIN_STACK}"; fi
           partition_args=()
@@ -3614,21 +3665,36 @@ jobs:
           ROW_TARGETS: ${{ matrix.targets }}
           ROW_FEATURES: ${{ matrix.features }}
           # True for at most one row: Meta's part when it checks every target
-          # with every feature ("meta, N crates" after a Core change). It gets
-          # ONE build job, so that meerkat-meta's library and its library test
-          # target are checked one after the other and not side by side, as
-          # the Clippy job does for its meerkat-meta row. Measured on another
-          # machine, for this row's own command: it succeeds, its largest
-          # single process held 12.80 GiB, and two long meerkat-meta checks
-          # ran side by side. Not measured: what the two hold together, and
-          # this row's memory on a hosted runner. A hosted run of this row
-          # ended with exit code 143 while it checked meerkat-meta, with no
-          # memory reading in its log; why is not known. One job lowers what
-          # the check holds at once and is no promise that the row fits the
+          # with every feature ("meta, N crates" after a Core change). Its
+          # build-job count follows the runner's memory, which the step reads
+          # from the file MEMINFO names, as the Clippy job's does for its
+          # meerkat-meta row.
+          # Below 48 GiB the row gets ONE build job, so that meerkat-meta's
+          # library and its library test target are checked one after the
+          # other and not side by side. Measured on another machine, for
+          # this row's own command: it succeeds, its largest single process
+          # held 12.80 GiB, and two long meerkat-meta checks ran side by
+          # side. Not measured: what the two hold together, and this row's
+          # memory on a hosted runner. A hosted run of this row ended with
+          # exit code 143 while it checked meerkat-meta, with no memory
+          # reading in its log; why is not known. One job lowers what the
+          # check holds at once and is no promise that the row fits the
           # runner's memory. The two checks then run in turn, so the step
-          # takes longer. Meta's default-features row and the other products'
-          # rows are not selected and run as before.
+          # takes longer.
+          # From 48 GiB on the row gets eight. On main push 48123574901, in
+          # the pool of runners whose Meta unit rows printed 117.9 and 125.8
+          # GiB (this job prints no size), the row's check took 103m39s with
+          # one job: 1,579 s before the units that need meerkat-meta's
+          # library could start, and 3,396 s for what follows, the library
+          # test target and the row's other units one after the other.
+          # Meta's default-features row, which is not selected and ran with
+          # Cargo's own job count, took 55m08s there. Not measured: this row
+          # with eight jobs, and its memory.
+          # Meta's default-features row and the other products' rows are
+          # not selected and run as before.
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') && matrix.targets == 'all' && matrix.features == 'all' }}
+          # The file the step reads the runner's memory from.
+          MEMINFO: /proc/meminfo
         run: |
           set -euo pipefail
           [[ -n "${CLOSURE}" ]] || { echo "::error::empty closure in the closure-check lane"; exit 1; }
@@ -3648,7 +3714,13 @@ jobs:
             features=()
           fi
           if [[ "${META_ROW}" == "true" ]]; then
-            export CARGO_BUILD_JOBS=1
+            mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "${MEMINFO}" 2>/dev/null || true)"
+            if [[ "${mem_kib}" =~ ^[0-9]+$ ]] && ((10#${mem_kib} >= 48 * 1024 * 1024)); then
+              export CARGO_BUILD_JOBS=8
+            else
+              export CARGO_BUILD_JOBS=1
+            fi
+            echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
           # shellcheck disable=SC2086
           ./scripts/repo-cargo check ${CLOSURE} "${targets[@]}" "${features[@]}"

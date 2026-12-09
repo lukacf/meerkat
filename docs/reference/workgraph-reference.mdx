@@ -939,10 +939,10 @@ delivered, so the woken member reads the item before it acts on it.
 
 A wake is a prompt: `Your wait on work item <id> ended: the item closed.`,
 `Your wait on work item <id> ended: its deadline passed and the item was
-still open then.`, or for the owner `A wait on work item <id>, which you
-held then, ended: <the same ending>.` A wait on a checklist reads `the
-checklist of work item <id>` in place of `work item <id>`. The ending is
-worded from the wake's reason and from what the wait waited for:
+still open then.`, or for the owner `A wait on work item <id>, which was
+held under your name then, ended: <the same ending>.` A wait on a checklist
+reads `the checklist of work item <id>` in place of `work item <id>`. The
+ending is worded from the wake's reason and from what the wait waited for:
 
 | Wait | `condition_met` | `item_closed_first` | `deadline_passed` |
 |------|-----------------|---------------------|-------------------|
@@ -952,8 +952,10 @@ worded from the wake's reason and from what the wait waited for:
 | `evidence` on a checklist | an entry gained evidence | no entry gained evidence before the item itself was closed | its deadline passed and no entry had gained evidence then |
 
 A deadline's ending is in the past tense: it says how the item stood when
-the deadline passed, and `which you held then` says who held it at that
-time. A wake can be delivered long after its deadline, and its words do not
+the deadline passed, and `which was held under your name then` says under
+whose name it was held at that time. The claim names the holder, so the
+words are true of a member seated under that name after the deadline too.
+A wake can be delivered long after its deadline, and its words do not
 change with what happened to the item since.
 
 `the item closed` is said only to a wait for the close of the item itself.
@@ -1077,7 +1079,15 @@ told nothing, and its wake stays owed. Who states it differs:
   the occurrences of other waits: answering can load a mob that is stored
   and not loaded, and a mob is not loaded again and again for a name it does
   not hold. A member seated under the name before the wake ends is woken by
-  the next of those occurrences.
+  the next of those occurrences. A mob host can say the same of the id of
+  a holder's member owner key, in the realm of the key's own mob
+  (`SurfaceScheduleMobHost::member_keyed`): asked inside the fired
+  occurrence, before the delivery, it states which member the id names
+  among the members it wakes as holders. Where it states none, the wait is
+  told and the wake is treated exactly as that of a name that names no
+  member. The stock mob hosts state nothing of a member owner key, and its
+  delivery decides as before; a host with a lane of its own for a mob can
+  state it.
 - **The time says it**: a name is resolved only while the wait's deadline
   plus seven days has not passed. From then on no mob host is asked whom a
   name names, in any pass, and the first pass ends the wake as

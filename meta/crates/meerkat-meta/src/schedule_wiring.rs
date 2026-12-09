@@ -3990,6 +3990,18 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
         self.inner.member_named(mob_id, name).await
     }
 
+    /// The wrapped host's own answer, as for a name: which member the id of
+    /// a holder's member owner key names is not what this guard reads. A
+    /// wake the answer lets through is then delivered by the key, and that
+    /// delivery is read here as every delivery to a member is.
+    async fn member_keyed(
+        &self,
+        mob_id: &str,
+        member_id: &str,
+    ) -> meerkat::surface::MobMemberNamed {
+        self.inner.member_keyed(mob_id, member_id).await
+    }
+
     /// A wake outside a fired occurrence is addressed to a member by name
     /// as a fire is, and its words name the schedule it is about. It is
     /// read as a fire is, by that schedule, before the wrapped host is
@@ -5392,6 +5404,57 @@ async fn member_named_among_holders_of_work(
     }
 }
 
+/// Which member of the mob behind `handle` the id of a holder's member
+/// owner key names, among the members that can hold work themselves: the
+/// answer a holder's name gets ([`member_named_among_holders_of_work`]),
+/// by the same reading of the id.
+///
+/// A member that is private to a person, a member whose life ended and an
+/// id the mob holds nothing for are answered alike, as no member: the
+/// answer says nothing about which ids the mob holds. An identity entry
+/// with no seated member, and an archived one, is a member still: the
+/// delivery by the key decides for it, as before. Where the private fact
+/// cannot be read, that is no statement about the id, and it is asked for
+/// again.
+///
+/// The id is read in both forms a member id has, as a name is, and not as
+/// the one string the key holds. The lane's delivery reads it in both too
+/// ([`InternalDeliveryScheduleMobHost::deliver_on_internal_lane`]): it
+/// takes the name an encoded id spells (an id that is no encoding spells
+/// itself) and seats the delivery under that name's encoding, so a key
+/// written with a member's name reaches the member seated under the name's
+/// encoding, and a delivery the lane does not take is the wrapped host's,
+/// by the id as written. So wherever this answer names exactly one member,
+/// a delivery by the key reaches that member or nobody, and no member is
+/// reached that was not judged here; where the id's two readings are two
+/// members it names none, and nothing is delivered. That rests on three
+/// facts about [`crate::member_comms_id`]:
+///
+/// 1. the lane's encoding of a name into a roster id is the mob's one
+///    encoding ([`meerkat_mob::ids::member_id_for_name`]), the encoding
+///    this answer reads the id's second form by;
+/// 2. encoding the name an encoded id spells gives that id back;
+/// 3. the lane's alias step is that encoding's decode, or the id itself,
+///    and nothing else.
+///
+/// The first and the third hold by construction: the lane's encoding
+/// (`mob_member_id_str`) is that function, and its alias step
+/// (`runtime_alias_str`) is its inverse
+/// ([`meerkat_mob::ids::name_for_member_id`]). The row
+/// `a_lane_reads_a_member_id_by_the_mobs_one_encoding_and_its_inverse`
+/// holds all three for the forms of id the lane rows use, so that a change
+/// of either function that breaks one of them fails there.
+///
+/// An id in the generated form of one incarnation of an agent
+/// (`rt:<identity>:<generation>`) names no member here: no member is
+/// seated under it or under its encoding.
+async fn member_keyed_among_holders_of_work(
+    handle: &meerkat_mob::MobHandle,
+    member_id: &str,
+) -> meerkat::surface::MobMemberNamed {
+    member_named_among_holders_of_work(handle, member_id).await
+}
+
 impl InternalDeliveryScheduleMobHost {
     /// The internal lane a fire addressed to a member of `mob_id` takes:
     /// this host's, when `mob_id` names the mob it serves.
@@ -6132,6 +6195,24 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
         }
     }
 
+    /// Which member of the mob this lane serves the id of a holder's member
+    /// owner key names, among the members that can hold work themselves,
+    /// read on the handle the lane holds as a holder's name is
+    /// ([`member_keyed_among_holders_of_work`]); a key of any other mob is
+    /// the wrapped host's to answer. A wake the answer lets through is
+    /// delivered by the key through this lane, as before. It is written to
+    /// no log.
+    async fn member_keyed(
+        &self,
+        mob_id: &str,
+        member_id: &str,
+    ) -> meerkat::surface::MobMemberNamed {
+        match self.lane_of(mob_id) {
+            Some(lane) => member_keyed_among_holders_of_work(&lane.handle, member_id).await,
+            None => self.inner.member_keyed(mob_id, member_id).await,
+        }
+    }
+
     /// Which session an identity is in. A member of the mob this lane serves
     /// keeps the provided answer (none here: the session host resolves it);
     /// an identity of any other mob, and one that names no member of a mob,
@@ -6523,6 +6604,28 @@ impl SurfaceScheduleMobHost for HostMobsInternalDelivery {
             Ok(Some(host)) => host.member_named(mob_id, name).await,
             Ok(None) | Err(MobResolveError::NotHosted { .. }) => {
                 self.inner.member_named(mob_id, name).await
+            }
+            Err(MobResolveError::Unavailable { .. }) => meerkat::surface::MobMemberNamed::NotNow,
+        }
+    }
+
+    /// Which member of a mob the id of a holder's member owner key names,
+    /// routed as a holder's name is ([`Self::member_named`]): the lane of a
+    /// mob the host serves beside its launch mob answers, which loads a mob
+    /// the set has not loaded; a key of a mob the set says the host does
+    /// not serve is the wrapped host's; and where the mob could not be
+    /// served for the question, it is asked again. The answer is written
+    /// to no log.
+    async fn member_keyed(
+        &self,
+        mob_id: &str,
+        member_id: &str,
+    ) -> meerkat::surface::MobMemberNamed {
+        use crate::unified_runtime::MobResolveError;
+        match self.try_host_of(mob_id).await {
+            Ok(Some(host)) => host.member_keyed(mob_id, member_id).await,
+            Ok(None) | Err(MobResolveError::NotHosted { .. }) => {
+                self.inner.member_keyed(mob_id, member_id).await
             }
             Err(MobResolveError::Unavailable { .. }) => meerkat::surface::MobMemberNamed::NotNow,
         }

@@ -245,7 +245,11 @@ impl Fixture {
     }
 
     /// A console whose runtime is registered and whose replay has stored
-    /// what the event store held: the marker it opens with.
+    /// and shown what the event store held: the marker it opens with. A
+    /// frame is sent to the open streams after the commit that stores it
+    /// with its watermark, so the row starts once the marker's frame has
+    /// been sent: nothing of the registration reaches a stream the row
+    /// opens.
     async fn registered() -> Self {
         let fixture = Self::unregistered().await;
         let opening = fixture
@@ -253,8 +257,17 @@ impl Fixture {
             .latest_event_id()
             .await
             .expect("the event store opens with its marker");
+        let mut stream = fixture.aggregator.subscribe();
         fixture.register();
         fixture.settled(&opening).await;
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        while shown(&mut stream).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the frame of the opening marker is sent to the open streams"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         fixture
     }
 
@@ -275,7 +288,10 @@ impl Fixture {
     }
 
     /// Wait until the projection has recorded `event_id` as the last event
-    /// it handled: the last thing it writes for an event.
+    /// it handled: the log holds that watermark no sooner than the event's
+    /// frame. What the projection does for the event after its commit (the
+    /// frame on the open streams, the streamed block's compaction) can
+    /// still be under way.
     async fn settled(&self, event_id: &str) {
         let deadline = tokio::time::Instant::now() + PATIENCE;
         while self.watermark().await.as_deref() != Some(event_id) {
@@ -722,4 +738,77 @@ async fn a_list_handed_over_again_stores_and_shows_nothing_more() {
     assert_eq!(shown(&mut stream), Vec::<String>::new());
     assert_eq!(fixture.watermark().await.as_deref(), Some("block-complete"));
     fixture.stop().await;
+}
+
+/// A frame as a store is handed it, for the row on a store's own form of a
+/// list.
+fn frame_for_a_store(key: &str) -> NewConsoleFrame {
+    NewConsoleFrame {
+        mob_id: None,
+        id: None,
+        dedupe_key: key.to_string(),
+        timestamp_ms: 1,
+        runtime_key: RUNTIME.to_string(),
+        identity: WORKER.to_string(),
+        conversation_id: Some(WORKER.to_string()),
+        session_id: None,
+        kind: "text_complete".to_string(),
+        status: ConsoleFrameStatus::Completed,
+        payload: json!({ "text": key }),
+        source: ConsoleFrameSource {
+            member_provenance: None,
+            kind: ConsoleFrameSourceKind::ConsoleEvent,
+            source_cursor: None,
+        },
+        source_event_id: None,
+        interaction_id: None,
+        turn_id: None,
+        run_id: None,
+        parent_frame_id: None,
+        caused_by_frame_id: None,
+    }
+}
+
+/// A store written against the trait as it was released has no form of its
+/// own for a list of frames. The provided one does what the projection did
+/// for one event after the other: it appends each frame as a single append
+/// does, in order, and then records the watermark.
+#[tokio::test]
+async fn a_store_with_no_form_of_its_own_appends_each_frame_and_then_records_the_watermark() {
+    let store = super::store::InMemoryConsoleLogStore::default();
+    let outcomes = store
+        .append_frames(
+            vec![
+                frame_for_a_store("one"),
+                frame_for_a_store("two"),
+                frame_for_a_store("one"),
+            ],
+            Some((RUNTIME, ConsoleFrameSourceKind::ConsoleEvent, "event-2")),
+        )
+        .await
+        .expect("the list is taken");
+    let inserted: Vec<bool> = outcomes
+        .iter()
+        .map(|outcome| {
+            outcome
+                .as_ref()
+                .expect("each frame is answered")
+                .disposition
+                == AppendDisposition::Inserted
+        })
+        .collect();
+    assert_eq!(
+        inserted,
+        [true, true, false],
+        "each frame is appended in order, and the key the list holds twice is stored once"
+    );
+    assert_eq!(
+        store
+            .source_watermark(RUNTIME, ConsoleFrameSourceKind::ConsoleEvent)
+            .await
+            .expect("watermark")
+            .as_deref(),
+        Some("event-2"),
+        "the watermark is recorded after the frames"
+    );
 }

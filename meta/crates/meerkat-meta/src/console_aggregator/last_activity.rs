@@ -90,7 +90,7 @@ use std::collections::HashMap;
 use std::sync::{MutexGuard, PoisonError};
 
 use super::store::{ConsoleLogResult, ConsoleLogStore, is_activity_frame, is_departure_frame};
-use super::{AppendDisposition, AppendOutcome, NewConsoleFrame};
+use super::{AppendDisposition, AppendOutcome, ConsoleFrameSourceKind, NewConsoleFrame};
 
 /// Identities a first read walks per store call, under one shared hold.
 pub(super) const SEED_CHUNK: usize = 256;
@@ -256,6 +256,53 @@ impl LastActivityCache {
             self.drop_entry(&outcome.frame.identity).await;
         }
         Ok(outcome)
+    }
+
+    /// [`Self::append`] for the frames the log stores as one unit with
+    /// `watermark` ([`ConsoleLogStore::append_frames`]): once the store has
+    /// answered, each frame it inserted is merged or dropped as a single
+    /// append's is. A unit the store did not store changes no entry.
+    pub(super) async fn append_frames(
+        &self,
+        store: &dyn ConsoleLogStore,
+        frames: Vec<NewConsoleFrame>,
+        watermark: Option<(&str, ConsoleFrameSourceKind, &str)>,
+    ) -> ConsoleLogResult<Vec<ConsoleLogResult<AppendOutcome>>> {
+        let (outcomes, acted, departed) = {
+            let _log = self.log.read().await;
+            let outcomes = store.append_frames(frames, watermark).await?;
+            let mut acted = false;
+            let mut departed = Vec::new();
+            for outcome in outcomes.iter().filter_map(|outcome| outcome.as_ref().ok()) {
+                // The entries are the default mob's members', by name, and
+                // a frame the log already held changes nothing, as for a
+                // single append.
+                if outcome.frame.mob_id.is_some()
+                    || outcome.disposition != AppendDisposition::Inserted
+                {
+                    continue;
+                }
+                if is_activity_frame(&outcome.frame) {
+                    self.entries()
+                        .merge(&outcome.frame.identity, Some(outcome.frame.timestamp_ms));
+                    acted = true;
+                } else if is_departure_frame(&outcome.frame) {
+                    departed.push(outcome.frame.identity.clone());
+                }
+            }
+            (outcomes, acted, departed)
+        };
+        if acted {
+            // The merges may have taken the map past its capacity.
+            self.evict_over_capacity().await;
+        }
+        // A departure's entry is dropped after the unit's merges: an entry
+        // dropped is walked from the log again at its next read, which
+        // finds whatever the member did after it left.
+        for identity in departed {
+            self.drop_entry(&identity).await;
+        }
+        Ok(outcomes)
     }
 
     /// Clear the log's frames and every entry, alone: the appends and the

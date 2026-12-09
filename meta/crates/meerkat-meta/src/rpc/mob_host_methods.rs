@@ -405,20 +405,157 @@ mod tests {
     /// own making.
     #[test]
     fn a_refusal_of_the_mob_keeps_its_code_and_data() {
-        let denied = meerkat_mob::MobError::ScopeDenied(meerkat_mob::ScopeDenial {
-            required: meerkat_mob::ControlScope::AdminHost,
-            presented: [meerkat_mob::ControlScope::List].into_iter().collect(),
-        });
-        let (code, data) = crate::identity_first::runtime::mob_error_wire(&denied).expect("wire");
-        let response = super::super::mob_methods::mob_declaration_error(json!(7), &denied);
-        assert!(response.result.is_none());
-        let error = response.error.expect("a refusal");
-        assert_eq!(error.code, code);
-        assert_eq!(error.data, data);
-        assert_eq!(
-            error.data,
-            Some(json!({"required": "admin_host", "presented": ["list"]}))
-        );
+        use meerkat_contracts::wire::supervisor_bridge::BridgeRejectionCause;
+
+        // What the mob refuses a bind or a revoke with, and what Meerkat's
+        // own RPC answers for each: the code and the data.
+        let refusals = [
+            // The caller's control scopes do not allow the change.
+            (
+                meerkat_mob::MobError::ScopeDenied(meerkat_mob::ScopeDenial {
+                    required: meerkat_mob::ControlScope::AdminHost,
+                    presented: [meerkat_mob::ControlScope::List].into_iter().collect(),
+                }),
+                -32025,
+                Some(json!({"required": "admin_host", "presented": ["list"]})),
+            ),
+            // The host rejected the proof made from the descriptor's token.
+            (
+                meerkat_mob::MobError::BridgeCommandRejected {
+                    cause: BridgeRejectionCause::InvalidBootstrapToken,
+                    reason: "bind host rejected: InvalidBootstrapToken".to_string(),
+                },
+                -32602,
+                None,
+            ),
+            // The host is bound for this mob id by another supervisor.
+            (
+                meerkat_mob::MobError::BridgeCommandRejected {
+                    cause: BridgeRejectionCause::AlreadyBound,
+                    reason: "bind host rejected: AlreadyBound".to_string(),
+                },
+                -32602,
+                None,
+            ),
+            // The host holds a newer binding generation than the bind names.
+            (
+                meerkat_mob::MobError::BridgeCommandRejected {
+                    cause: BridgeRejectionCause::StaleFence,
+                    reason: "bind host rejected: StaleFence".to_string(),
+                },
+                -32028,
+                Some(json!({})),
+            ),
+            // The host's address took no connection: nothing was sent to it.
+            (
+                meerkat_mob::MobError::HostUnreachable {
+                    host_id: "host-west".to_string(),
+                    address: "tcp://198.51.100.7:4300".to_string(),
+                    detail: "no connection was made: Connection refused (os error 111)".to_string(),
+                },
+                -32026,
+                Some(json!({"host": "host-west"})),
+            ),
+            // The host did not answer within the wait.
+            (
+                meerkat_mob::MobError::BridgeRequestTimedOut {
+                    request_envelope_id: "5a1c0d0e-7c59-4b55-9b0a-3f1b2a8f6d11".to_string(),
+                    timeout_ms: 60_000,
+                },
+                -32026,
+                Some(json!({"timeout_ms": 60_000})),
+            ),
+            // The host answered that it is unavailable.
+            (
+                meerkat_mob::MobError::BridgeCommandRejected {
+                    cause: BridgeRejectionCause::Unavailable,
+                    reason: "host unavailable".to_string(),
+                },
+                -32026,
+                Some(json!({})),
+            ),
+            // A descriptor whose identity is no key, a host the mob does not
+            // track: the mob's own word, as invalid params.
+            (
+                meerkat_mob::MobError::WiringError(
+                    "invalid host binding descriptor identity: not a key".to_string(),
+                ),
+                -32602,
+                None,
+            ),
+        ];
+        for (refusal, code, data) in refusals {
+            // Meerkat's own projection of the error, read from Meerkat.
+            let projected = match refusal.wire_detail() {
+                Some(detail) => (
+                    i64::from(detail.code().jsonrpc_code()),
+                    Some(detail.detail_value().expect("detail")),
+                ),
+                None => (
+                    refusal
+                        .wire_error_code()
+                        .map_or(-32602, |code| i64::from(code.jsonrpc_code())),
+                    refusal.structured_data(),
+                ),
+            };
+            assert_eq!(projected, (code, data.clone()), "{refusal}");
+
+            let response = super::super::mob_methods::mob_declaration_error(json!(7), &refusal);
+            assert!(response.result.is_none(), "{refusal}");
+            let error = response.error.expect("a refusal");
+            assert_eq!((error.code, error.data), (code, data), "{refusal}");
+            // The message is the mob's, with nothing put before or after it.
+            assert_eq!(error.message, refusal.to_string());
+        }
+    }
+
+    /// A bind or a revoke whose outcome is not known is answered with the
+    /// mob's own structured data: it names the command and the host and
+    /// says that the mob's actor stopped. That data is what tells this
+    /// answer from a refusal, so it is passed on whole, also from inside
+    /// the failure the mob's actor shares with every command it then
+    /// refuses.
+    #[test]
+    fn an_outcome_that_is_not_known_keeps_the_mobs_data() {
+        use meerkat_contracts::wire::supervisor_bridge::BridgeRejectionCause;
+        use std::sync::Arc;
+
+        // What left the outcome uncertain, and the mob's own text and data
+        // for it.
+        let cause = || meerkat_mob::MobError::BridgeCommandRejected {
+            cause: BridgeRejectionCause::AlreadyBound,
+            reason: "bind host rejected: AlreadyBound".to_string(),
+        };
+        let uncertain = |command| meerkat_mob::MobError::HostCommandOutcomeUncertain {
+            command,
+            host_id: "host-west".to_string(),
+            cause: Arc::new(cause()),
+        };
+        for (command, name) in [
+            (meerkat_mob::MobHostCommand::BindHost, "bind_host"),
+            (meerkat_mob::MobHostCommand::RevokeHost, "revoke_host"),
+        ] {
+            let expected = json!({
+                "kind": "mob_host_command_outcome_uncertain",
+                "command": name,
+                "host_id": "host-west",
+                "cause": cause().to_string(),
+                "cause_data": cause().structured_data(),
+                "actor_stopped": true,
+            });
+            for answered in [
+                uncertain(command),
+                meerkat_mob::MobError::SharedLifecycleFailure(Arc::new(uncertain(command))),
+            ] {
+                let response =
+                    super::super::mob_methods::mob_declaration_error(json!(7), &answered);
+                assert!(response.result.is_none(), "{answered}");
+                let error = response.error.expect("an error");
+                assert_eq!(error.code, -32602, "{answered}");
+                assert_eq!(error.data, Some(expected.clone()), "{answered}");
+                assert_eq!(error.message, uncertain(command).to_string());
+            }
+        }
     }
 
     /// A runtime over one mob, the default mob, with no identity plane.

@@ -88,9 +88,23 @@ impl Gateway {
                 .expect("clock")
                 .as_nanos()
         ));
-        let mut child = gateway_bin::command("rpc_gateway", env!("CARGO_BIN_EXE_rpc_gateway"))
+        // No provider key reaches the gateway, a placeholder included: the
+        // rows run on the demo model, and no row asks a member for a turn.
+        let mut command = gateway_bin::command("rpc_gateway", env!("CARGO_BIN_EXE_rpc_gateway"));
+        for provider_key in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "XAI_API_KEY",
+            "RKAT_OPENAI_API_KEY",
+            "RKAT_ANTHROPIC_API_KEY",
+            "RKAT_GEMINI_API_KEY",
+        ] {
+            command.env_remove(provider_key);
+        }
+        let mut child = command
             .arg("--persistent")
-            .env("OPENAI_API_KEY", "sk-regression-test")
             .env("XDG_STATE_HOME", scratch.join("xdg-state"))
             .env("XDG_CONFIG_HOME", scratch.join("xdg-config"))
             .env("RUST_LOG", log_filter)
@@ -407,6 +421,26 @@ fn a_bind_that_reaches_no_host_leaves_a_requested_host_that_a_revoke_clears() {
         .as_str()
         .unwrap_or_else(|| panic!("the host's id: {host:#}"))
         .to_string();
+    // The mob's own answer for a host it could not reach, as Meerkat's RPC
+    // gives it: the host-unavailable code, and the host named in the data.
+    assert_eq!(refused["error"]["code"], json!(-32026), "{refused:#}");
+    assert_eq!(
+        refused["error"]["data"],
+        json!({"host": host_id}),
+        "{refused:#}"
+    );
+    assert_eq!(mob_and_member(&mut gateway), before);
+
+    // Nothing is left unfinished: the same bind is refused the same way
+    // again, and the mob still tracks one host.
+    let again = gateway.rpc(BIND, json!({"descriptor": descriptor(&address)}));
+    assert_eq!(again["error"]["code"], json!(-32026), "{again:#}");
+    assert_eq!(
+        again["error"]["data"],
+        json!({"host": host_id}),
+        "{again:#}"
+    );
+    assert_eq!(hosts(&mut gateway).len(), 1);
     assert_eq!(mob_and_member(&mut gateway), before);
 
     let revoked = gateway.rpc(REVOKE, json!({"host_id": host_id}));
@@ -475,8 +509,10 @@ fn the_bootstrap_token_is_in_no_answer_log_line_or_file() {
     let listed = hosts(&mut gateway);
     assert_eq!(listed.len(), 1, "{listed:?}");
     let host_id = listed[0]["host_id"].as_str().expect("host id").to_string();
+    // The revoke's answer and what the gateway logs for it are searched with
+    // the rest; that the revoke clears the host is asserted last, so that
+    // the search is made whatever the revoke answers.
     let revoked = gateway.rpc(REVOKE, json!({"host_id": host_id}));
-    assert!(revoked["error"].is_null(), "{revoked:#}");
 
     let written = gateway.everything_it_wrote();
     assert!(
@@ -486,6 +522,7 @@ fn the_bootstrap_token_is_in_no_answer_log_line_or_file() {
     gateway.shutdown_and_reap();
     let holding = files_holding(scratch.path(), TOKEN);
     assert!(holding.is_empty(), "files that hold the token: {holding:?}");
+    assert!(revoked["error"].is_null(), "{revoked:#}");
 }
 
 /// A candidate launch refuses the bind and the revoke with the gateway's

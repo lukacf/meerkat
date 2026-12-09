@@ -281,6 +281,48 @@ fn answer_as_an_array(id: &Value) -> Line {
     format!("[\"2.0\",{id},{{\"content\":[{{\"type\":\"text\",\"text\":\"kept\"}}]}}]").into_bytes()
 }
 
+/// Answers this host does not decode that name another request than `id`,
+/// each with its name: a number that no request has, and `id` written as a
+/// string, each under a version marker that is not the protocol's and with
+/// a result that uses a reserved key.
+fn undecodable_answers_to_another_request(id: &Value) -> Vec<(&'static str, Line)> {
+    let nobodys = json!(id.as_i64().unwrap_or_default() + 1000);
+    let as_a_string = json!(id.to_string());
+    let wrong_version = |named: &Value| {
+        format!("{{\"jsonrpc\":\"9.9\",\"id\":{named},\"result\":{{}}}}").into_bytes()
+    };
+    vec![
+        (
+            "wrong_version_for_a_number_nobody_has",
+            wrong_version(&nobodys),
+        ),
+        (
+            "wrong_version_for_the_id_as_a_string",
+            wrong_version(&as_a_string),
+        ),
+        (
+            "reserved_key_for_a_number_nobody_has",
+            Place::StructuredContent.answer(Member::NoJson, &nobodys),
+        ),
+        (
+            "reserved_key_for_the_id_as_a_string",
+            Place::StructuredContent.answer(Member::NoJson, &as_a_string),
+        ),
+    ]
+}
+
+/// The tool the scripted server answers with
+/// [`answer_with_a_reserved_key_behind_a_mark`].
+const RESERVED_KEY_BEHIND_A_MARK: &str = "reserved_key_behind_a_byte_order_mark";
+
+/// An answer to the request `id` that uses a reserved key, with a byte order
+/// mark in front of it.
+fn answer_with_a_reserved_key_behind_a_mark(id: &Value) -> Line {
+    let mut line = b"\xef\xbb\xbf".to_vec();
+    line.extend_from_slice(&Place::StructuredContent.answer(Member::NoJson, id));
+    line
+}
+
 /// A request of the server's own under the id `id` that uses a reserved key.
 fn server_request(id: &Value) -> Line {
     format!(
@@ -818,10 +860,14 @@ fn tool_answer(tool: &str, id: &Value) -> Vec<Line> {
         .into_iter()
         .chain(lines_that_end_no_request(id))
         .chain(answers_that_only_mention_the_namespace(id))
+        .chain(undecodable_answers_to_another_request(id))
         .find(|(name, _)| *name == tool);
     match named {
         Some((_, line)) => vec![line],
         None if tool == ANSWER_AS_AN_ARRAY => vec![answer_as_an_array(id)],
+        None if tool == RESERVED_KEY_BEHIND_A_MARK => {
+            vec![answer_with_a_reserved_key_behind_a_mark(id)]
+        }
         None if tool == REQUEST_FIRST => vec![server_request(id), plain_answer(id, "done")],
         None if tool == STRAY_FIRST => {
             let nobodys = json!(id.as_i64().unwrap_or_default() + 1000);
@@ -1396,11 +1442,13 @@ async fn http_connection(road: Road) -> McpConnection {
         .expect("the server accepts the handshake")
 }
 
-/// The names of the tools the scripted server answers with a reserved key.
+/// The names of the tools the scripted server answers with a reserved key:
+/// the answers of the table, and one behind a byte order mark.
 fn keyed_tools() -> Vec<String> {
     Place::ALL
         .into_iter()
         .flat_map(|place| Member::ALL.map(|member| place.tool(member)))
+        .chain([RESERVED_KEY_BEHIND_A_MARK.to_string()])
         .collect()
 }
 
@@ -1626,18 +1674,12 @@ async fn an_event_of_another_kind_without_a_reserved_key_is_read_as_before_over_
     );
 }
 
-/// A streamable HTTP JSON body that names no request fails its call as
-/// before: the call ends with the transport's own failure, not with the
-/// fixed text, and nothing of the body is in it. That holds also for a body
-/// whose id is an object under a reserved key with a waiting request's id
-/// as its text.
-#[tokio::test]
-async fn a_json_body_that_names_no_request_fails_its_call_as_before() {
+/// Each call of `tools`, answered with a streamable HTTP JSON body, fails at
+/// once as such a body failed its call before: with the transport's own
+/// failure, not with the fixed text, and with nothing of the body in it. The
+/// connection goes on serving.
+async fn bodies_fail_their_call_with_the_transports_own_text(tools: Vec<&'static str>) {
     let connection = http_connection(Road::JsonBody).await;
-    let tools: Vec<&'static str> = lines_that_end_no_request(&json!(0))
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
     let args = json!({});
     let outcomes = futures::future::join_all(tools.iter().map(|tool| {
         let (connection, args) = (&connection, &args);
@@ -1675,6 +1717,34 @@ async fn a_json_body_that_names_no_request_fails_its_call_as_before() {
     );
     assert_still_serving(&connection).await;
     let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+}
+
+/// A streamable HTTP JSON body that names no request fails its call as
+/// before: the call ends with the transport's own failure, not with the
+/// fixed text, and nothing of the body is in it. That holds also for a body
+/// whose id is an object under a reserved key with a waiting request's id
+/// as its text.
+#[tokio::test]
+async fn a_json_body_that_names_no_request_fails_its_call_as_before() {
+    let tools: Vec<&'static str> = lines_that_end_no_request(&json!(0))
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    bodies_fail_their_call_with_the_transports_own_text(tools).await;
+}
+
+/// A streamable HTTP JSON body is the answer to the request that was posted.
+/// One this host does not decode that names another request (a number no
+/// request has, or the posted id written as a string) fails the posted call
+/// as before, with the transport's own failure: it is not taken for an
+/// answer to the request it names, and the posted call is not left waiting.
+#[tokio::test]
+async fn a_json_body_that_names_another_request_fails_the_posted_call_as_before() {
+    let tools: Vec<&'static str> = undecodable_answers_to_another_request(&json!(0))
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    bodies_fail_their_call_with_the_transports_own_text(tools).await;
 }
 
 /// The events the stream of a transport hands on of an event stream with

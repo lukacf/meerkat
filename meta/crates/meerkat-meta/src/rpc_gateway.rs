@@ -36673,6 +36673,134 @@ mod steward_promotion_gate_tests {
         let _ = launch.shut_down().await;
     }
 
+    /// The gating owner takes no request past its bound of requests that
+    /// wait. A dream that asks a promotion there is refused: it records a
+    /// skip, discards the batch it staged and leaves no promotion that
+    /// waits, and the requests that waited all still wait. Once there is
+    /// room, a later dream asks again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dream_at_the_bound_of_requests_that_wait_leaves_no_promotion_and_no_staged_batch() {
+        /// As many requests as the gating owner holds.
+        const BOUND: usize = 512;
+
+        let launch = Launch::first().await;
+        let mut held = Vec::with_capacity(BOUND);
+        for n in 0..BOUND {
+            let evaluated = launch
+                .runtime
+                .evaluate_gating_action(crate::runtime::GatingEvaluateRequest {
+                    action: format!("Deploy {n}"),
+                    actor_id: "worker".to_string(),
+                    risk_tier: crate::runtime::GatingRiskTier::R3,
+                    rationale: None,
+                    requested_approver: None,
+                    approval_recipient: None,
+                    approval_channel: None,
+                    approval_timeout_ms: Some(HALF_AN_HOUR_MS),
+                    entity: None,
+                    topic: None,
+                })
+                .await;
+            held.push(evaluated.pending_id.expect("a request of the host pends"));
+        }
+        let note = launch.set_aside(TITLE, BODY).await;
+        launch.model.promote(&note);
+
+        let run = launch.dream().await;
+
+        let waits: Vec<String> = launch.pending().await.iter().map(id_of).collect();
+        assert_eq!(
+            waits, held,
+            "every request that waited still waits, and no other does"
+        );
+        assert_eq!(run.verdicts.quarantine_gated, 0, "{:?}", run.skips);
+        assert!(
+            run.skips
+                .iter()
+                .any(|skip| skip.contains("pending_limit_reached")),
+            "the dream says why it asked no promotion: {:?}",
+            run.skips
+        );
+        assert!(
+            launch.waiting_promotions().await.is_empty(),
+            "no promotion waits"
+        );
+        let rows = launch.memory_rows();
+        assert_eq!(
+            rows.get("stage").map_or(0, Vec::len),
+            0,
+            "the staged batch is discarded"
+        );
+        assert_eq!(rows.get("pending_promotions").map_or(0, Vec::len), 0);
+        assert!(
+            matches!(
+                launch.record(&note).await.status,
+                RecordStatus::Quarantined { .. }
+            ),
+            "the note waits for its review as before"
+        );
+
+        // Room for one request: the next dream asks the promotion.
+        let decided = launch.decide(&held[0], OTHER, "reject").await;
+        assert!(decided["error"].is_null(), "{decided}");
+        launch.model.promote(&note);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.quarantine_gated, 1, "{:?}", run.skips);
+        let _ = launch.shut_down().await;
+    }
+
+    /// An escalation that leaves no successor is nobody's verdict: the
+    /// gating owner ends a request that way only where it has no place for
+    /// the successor. The steward settles the promotion behind such an end
+    /// as it settles a timeout, not as a rejection: expired, its staged
+    /// batch discarded, nothing published, and the proposal it was made
+    /// from left as it was held, so a later dream may ask again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_escalation_that_leaves_no_successor_expires_the_promotion_and_keeps_its_proposal() {
+        let launch = Launch::first().await;
+        let proposal = launch.propose(TITLE, BODY).await;
+        launch.model.promote_proposal(&proposal);
+        let run = launch.dream().await;
+        assert_eq!(run.verdicts.proposals_gated, 1, "{:?}", run.skips);
+        let gate = launch.gate_of(&proposal).await;
+        let pending_id = id_of(&gate);
+        let held_as = launch.proposal_status(&proposal);
+
+        // The end as the gating owner tells it: an escalation, and no
+        // successor.
+        launch
+            .steward
+            .resolve_gating_notice(crate::runtime::GatingResolutionNotice {
+                pending_id: pending_id.clone(),
+                action_id: gate["action_id"].as_str().unwrap_or_default().to_string(),
+                approved: false,
+                next_pending_id: None,
+                cause: "escalation_decided".to_string(),
+            })
+            .await;
+
+        assert_eq!(
+            launch.promotion(&pending_id),
+            "expired",
+            "nobody denied the promotion"
+        );
+        assert_eq!(
+            launch.proposal_status(&proposal),
+            held_as,
+            "the proposal is left as it was held"
+        );
+        assert!(
+            launch.shared_titles().await.is_empty(),
+            "nothing is published"
+        );
+        assert_eq!(
+            launch.memory_rows().get("stage").map_or(0, Vec::len),
+            0,
+            "the staged batch is discarded"
+        );
+        let _ = launch.shut_down().await;
+    }
+
     /// The host reads the promotions that wait with what it takes to judge
     /// each: the gate's id, approver and deadline, where the promotion
     /// would be published, the steward's rationale, and the source whole:

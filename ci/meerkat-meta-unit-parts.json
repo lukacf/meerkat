@@ -273,6 +273,7 @@
       "runtime::console_ingress::last_activity_tests",
       "runtime::cross_mob_control::tests",
       "runtime::gating::gating_identity_tests",
+      "runtime::gating::pending_limit_tests",
       "runtime::gating::withdraw_tests",
       "runtime::module_boundary::tests",
       "runtime::module_process_tests",

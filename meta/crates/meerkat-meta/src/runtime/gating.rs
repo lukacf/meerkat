@@ -3505,3 +3505,356 @@ mod withdraw_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod pending_limit_tests {
+    //! The owner's bound on the requests that wait for a decision
+    //! (`GATING_PENDING_MAX_RETAINED`). A request that waits is somebody's
+    //! open decision: at the bound a new request is refused, and no request
+    //! that waits is ended for it.
+
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Longer than any row takes: the requests that fill the owner do not
+    /// time out while a row runs.
+    const HALF_AN_HOUR_MS: u64 = 30 * 60 * 1_000;
+
+    fn owner() -> MetaRuntimeHandle {
+        crate::start_meta_runtime(
+            crate::MetaConfig {
+                modules: vec![],
+                discovery: crate::DiscoverySpec {
+                    namespace: "gating-pending-limit".to_string(),
+                    modules: vec![],
+                },
+                pre_spawn: vec![],
+            },
+            vec![],
+            Duration::from_secs(1),
+        )
+        .expect("runtime starts")
+    }
+
+    fn r3(action: &str) -> GatingEvaluateRequest {
+        GatingEvaluateRequest {
+            action: action.to_string(),
+            actor_id: "worker".to_string(),
+            risk_tier: GatingRiskTier::R3,
+            rationale: None,
+            requested_approver: Some("person:owner".to_string()),
+            approval_recipient: None,
+            approval_channel: None,
+            approval_timeout_ms: Some(HALF_AN_HOUR_MS),
+            entity: None,
+            topic: None,
+        }
+    }
+
+    /// Ask for `count` approvals: the ids of the requests, the oldest first.
+    fn pend(owner: &mut MetaRuntimeHandle, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|n| {
+                owner
+                    .evaluate_gating_action(r3(&format!("Deploy {n}")))
+                    .pending_id
+                    .expect("an R3 action pends below the bound")
+            })
+            .collect()
+    }
+
+    /// The ids of the requests that wait, the oldest first.
+    fn waiting(owner: &mut MetaRuntimeHandle) -> Vec<String> {
+        owner
+            .list_gating_pending()
+            .into_iter()
+            .map(|entry| entry.pending_id)
+            .collect()
+    }
+
+    fn decide(pending_id: &str, decision: GatingDecision) -> GatingDecideRequest {
+        GatingDecideRequest {
+            pending_id: pending_id.to_string(),
+            approver_id: "person:owner".to_string(),
+            decision,
+            reason: None,
+        }
+    }
+
+    /// Where an escalation goes: every request to one deputy.
+    fn to_a_deputy() -> GatingEscalationRoutes {
+        GatingEscalationRoutes {
+            default: Some("person:deputy".to_string()),
+            ..GatingEscalationRoutes::default()
+        }
+    }
+
+    /// A request nobody asked through the owner's doors, as a row puts one
+    /// to the set of requests that wait by hand: a copy of the oldest
+    /// request under an id of its own.
+    fn by_hand(owner: &mut MetaRuntimeHandle, pending_id: &str) -> GatingPendingEntry {
+        let mut entry = owner
+            .list_gating_pending()
+            .into_iter()
+            .next()
+            .expect("a request waits");
+        entry.pending_id = pending_id.to_string();
+        entry
+    }
+
+    /// The ids of the requests an observer was told the end of.
+    #[derive(Default)]
+    struct Told(Mutex<Vec<String>>);
+    impl Told {
+        fn of(&self) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+    impl GatingResolutionObserver for Told {
+        fn on_gating_resolution(&self, notice: &GatingResolutionNotice) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(notice.pending_id.clone());
+        }
+    }
+
+    /// At the bound a new request is not taken. It is answered a safe draft
+    /// with a reason of its own and no pending id, the refusal is one row of
+    /// the audit, and every request that waited still waits. Nobody is told
+    /// of an end, because nothing ended.
+    #[test]
+    fn a_request_past_the_bound_is_refused_and_recorded_and_ends_no_request_that_waits() {
+        let mut owner = owner();
+        let told = Arc::new(Told::default());
+        owner.register_gating_resolution_observer(told.clone());
+        let held = pend(&mut owner, GATING_PENDING_MAX_RETAINED);
+
+        let refused = owner.evaluate_gating_action(r3("One too many"));
+
+        assert_eq!(
+            waiting(&mut owner),
+            held,
+            "every request that waited still waits, in its order"
+        );
+        assert_eq!(refused.outcome, GatingOutcome::SafeDraft);
+        assert_eq!(
+            refused.pending_id, None,
+            "no request is made past the bound"
+        );
+        assert_eq!(
+            refused.fallback_reason.as_deref(),
+            Some("pending_limit_reached")
+        );
+        let rows: Vec<_> = owner
+            .gating_audit_entries(GATING_AUDIT_MAX_RETAINED)
+            .into_iter()
+            .filter(|entry| entry.action_id == refused.action_id)
+            .collect();
+        assert_eq!(rows.len(), 1, "the refusal is one row: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.event_type, "pending_limit_blocked");
+        assert_eq!(row.pending_id, None);
+        assert_eq!(row.actor_id, "worker");
+        assert_eq!(row.outcome, GatingOutcome::SafeDraft);
+        assert_eq!(
+            row.detail["reason"],
+            serde_json::json!("pending_limit_reached")
+        );
+        assert_eq!(
+            row.detail["limit"],
+            serde_json::json!(GATING_PENDING_MAX_RETAINED)
+        );
+        assert_eq!(row.detail["action"], serde_json::json!("One too many"));
+        assert!(
+            gating_row_is_an_evaluations(row),
+            "the row is its evaluation's own"
+        );
+        assert_eq!(
+            told.of(),
+            Vec::<String>::new(),
+            "nothing ended, so nobody is told"
+        );
+    }
+
+    /// A request that waits at the bound is decided as any other, also after
+    /// a newcomer was refused: the oldest of them and the newest.
+    #[test]
+    fn a_request_that_waits_at_the_bound_is_still_decided() {
+        let mut owner = owner();
+        let held = pend(&mut owner, GATING_PENDING_MAX_RETAINED);
+        let _ = owner.evaluate_gating_action(r3("One too many"));
+
+        for pending_id in [&held[0], &held[held.len() - 1]] {
+            let decided = owner
+                .decide_gating_action(decide(pending_id, GatingDecision::Approve))
+                .expect("a request that waits is decided");
+            assert_eq!(decided.outcome, GatingOutcome::Allowed, "{pending_id}");
+        }
+        assert_eq!(
+            waiting(&mut owner),
+            held[1..held.len() - 1],
+            "the others wait as before"
+        );
+    }
+
+    /// An escalation at the bound gets its successor. The decision takes its
+    /// own request out before the successor goes in, so the owner holds as
+    /// many requests after it as before, and no other request leaves.
+    #[test]
+    fn an_escalation_at_the_bound_gets_its_successor_and_ends_no_other_request() {
+        let mut owner = owner();
+        owner.set_gating_escalation_routes(to_a_deputy());
+        let held = pend(&mut owner, GATING_PENDING_MAX_RETAINED);
+
+        let successor = owner
+            .decide_gating_action(decide(&held[0], GatingDecision::Escalate))
+            .expect("escalated")
+            .next_pending_id
+            .expect("a successor");
+
+        let mut expected = held[1..].to_vec();
+        expected.push(successor);
+        let waits = waiting(&mut owner);
+        assert_eq!(
+            waits, expected,
+            "the successor waits behind every request that waited"
+        );
+        assert_eq!(
+            waits.len(),
+            GATING_PENDING_MAX_RETAINED,
+            "as many requests wait after the escalation as before it"
+        );
+    }
+
+    /// The bound counts the requests that wait. Once one of them is decided
+    /// the next request is taken, and the one after it is refused again. A
+    /// deadline makes room the same way: an evaluation applies the deadlines
+    /// before it counts.
+    #[test]
+    fn a_request_is_taken_again_once_one_that_waited_is_decided_or_times_out() {
+        let mut owner = owner();
+        let held = pend(&mut owner, GATING_PENDING_MAX_RETAINED);
+        assert_eq!(
+            owner.evaluate_gating_action(r3("At the bound")).pending_id,
+            None,
+            "the owner is at its bound"
+        );
+
+        // A decision makes room for one request.
+        owner
+            .decide_gating_action(decide(&held[0], GatingDecision::Reject))
+            .expect("decided");
+        // The request that takes the room has the shortest window.
+        let mut expiring = r3("Expires");
+        expiring.approval_timeout_ms = Some(1);
+        let short = owner
+            .evaluate_gating_action(expiring)
+            .pending_id
+            .expect("a decision makes room for one request");
+
+        // Its deadline makes room for one request again. Every other
+        // request has a window of half an hour.
+        std::thread::sleep(Duration::from_millis(GATING_APPROVAL_TIMEOUT_MIN_MS + 100));
+        let after_the_deadline = owner.evaluate_gating_action(r3("After a deadline"));
+        assert!(
+            after_the_deadline.pending_id.is_some(),
+            "a deadline makes room for one request: {after_the_deadline:?}"
+        );
+        let ends_of_the_short_one: Vec<_> = owner
+            .gating_audit_entries(GATING_AUDIT_MAX_RETAINED)
+            .into_iter()
+            .filter(|entry| entry.pending_id.as_deref() == Some(short.as_str()))
+            .map(|entry| entry.event_type)
+            .collect();
+        assert!(
+            ends_of_the_short_one.contains(&"timeout_fallback".to_string()),
+            "{ends_of_the_short_one:?}"
+        );
+        assert_eq!(
+            owner
+                .evaluate_gating_action(r3("At the bound again"))
+                .pending_id,
+            None,
+            "the owner is at its bound again"
+        );
+        assert_eq!(waiting(&mut owner).len(), GATING_PENDING_MAX_RETAINED);
+    }
+
+    /// The set of requests that wait refuses what would take it past its
+    /// bound, whoever puts it there: an entry put to it at the bound, past
+    /// the evaluation that answers the bound first, is not held, and no
+    /// request that waited leaves for it.
+    #[test]
+    fn the_set_of_requests_that_wait_refuses_an_entry_past_its_bound() {
+        let mut owner = owner();
+        let held = pend(&mut owner, GATING_PENDING_MAX_RETAINED);
+        let newcomer = by_hand(&mut owner, "gate-pending-by-hand");
+
+        let _ = owner.upsert_gating_pending_entry(newcomer);
+
+        assert_eq!(
+            waiting(&mut owner),
+            held,
+            "every request that waited still waits, and the newcomer does not"
+        );
+    }
+
+    /// A set that holds more than its bound cannot come about: the set
+    /// refuses what would take it there. This row builds one by hand, behind
+    /// the set's door, to pin what an escalation does where the set has no
+    /// place for its successor: the escalated request ends with no
+    /// successor and a safe draft, the audit says why, and no other request
+    /// leaves to make room.
+    #[test]
+    fn an_escalation_the_set_has_no_place_for_ends_its_own_request_and_no_other() {
+        let mut owner = owner();
+        owner.set_gating_escalation_routes(to_a_deputy());
+        let told = Arc::new(Told::default());
+        owner.register_gating_resolution_observer(told.clone());
+        let held = pend(&mut owner, GATING_PENDING_MAX_RETAINED);
+        let extra = by_hand(&mut owner, "gate-pending-by-hand");
+        owner
+            .gating_pending
+            .insert(extra.pending_id.clone(), extra.clone());
+        owner.gating_pending_order.push(extra.pending_id.clone());
+
+        let decided = owner
+            .decide_gating_action(decide(&held[0], GatingDecision::Escalate))
+            .expect("the escalation is decided");
+
+        let mut expected = held[1..].to_vec();
+        expected.push(extra.pending_id);
+        assert_eq!(
+            waiting(&mut owner),
+            expected,
+            "the escalated request left, no other request did, and no successor is held"
+        );
+        assert_eq!(decided.next_pending_id, None);
+        assert_eq!(decided.outcome, GatingOutcome::SafeDraft);
+        let audit = owner.gating_audit_entries(GATING_AUDIT_MAX_RETAINED);
+        let row = audit
+            .iter()
+            .find(|entry| {
+                entry.event_type == "escalation_decided"
+                    && entry.pending_id.as_deref() == Some(held[0].as_str())
+            })
+            .expect("the row of the escalation");
+        assert_eq!(row.outcome, GatingOutcome::SafeDraft);
+        assert_eq!(row.detail["next_pending_id"], serde_json::Value::Null);
+        assert_eq!(
+            row.detail["successor_refused"],
+            serde_json::json!("pending_limit_reached")
+        );
+        assert_eq!(
+            told.of(),
+            vec![held[0].clone()],
+            "one end is told: the escalated request's"
+        );
+    }
+}

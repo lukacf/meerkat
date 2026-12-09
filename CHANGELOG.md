@@ -310,7 +310,9 @@ them.
   (Windows, or a Rust embedding whose agent factory has no runtime root) a
   foreground shell call of an interrupted round is dispatched again, and an
   input whose run had committed no round runs again as a new run whose tool
-  calls carry new dedupe keys. Documentation only: no behaviour changes.
+  calls carry new dedupe keys, unless that run had started a tool process on
+  a host that keeps those records: its inputs are then ended as interrupted
+  and the model is told. Documentation only: no behaviour changes.
 
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event

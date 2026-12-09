@@ -472,8 +472,10 @@ pub(crate) async fn broken_member_facts_of(handle: &MobHandle) -> Vec<BrokenMemb
 }
 
 /// An agent whose record this build cannot read, as the gateway's init
-/// result and `meta/status` name it. Core holds the name reserved: nothing
-/// is restored, built or woken for it, and no new agent takes the name.
+/// result and `meta/status` name it. Core holds the name reserved: no new
+/// agent takes it, and nothing is spawned or seated under it. An agent that
+/// was not seated has nothing restored, built or woken for it; a member that
+/// is already seated stays seated.
 /// `detail` is what the agent's row in the mob's identity store says of why
 /// it does not read, when the store holds such a row and the row could be
 /// read now. Nothing else is said of the agent, and nothing is assumed.

@@ -590,10 +590,12 @@ WorkGraph tools are wrapped in when the session is built
 another session do not wait for it, and neither do the other tools of the
 response. The time recorded for a WorkGraph call, and its deadline, run from
 the response's dispatch, so they include the call's wait for the WorkGraph
-calls before it. A call cut by its deadline lets the next one start while
-its write may still complete behind it. An agent that is handed the bare
-tool surface (`WorkGraphToolSurface`) without that adapter has the store
-work of a response's calls run at the same time.
+calls before it. A call that is cut by its deadline while a write of it is
+under way in the store keeps its place until that write has been made and
+told, so the session's next WorkGraph call is applied after it. A call cut
+at any other point lets the next one start at once. An agent that is handed
+the bare tool surface (`WorkGraphToolSurface`) without that adapter has the
+store work of a response's calls run at the same time.
 
 - A transaction is not interrupted. A caller that is dropped while its call
   runs (a tool call past its deadline, an aborted task) does not stop it:
@@ -625,6 +627,29 @@ transaction runs:
   claim is held and an order step is recorded although nobody read the
   answer. A tool call past its deadline is answered to the model as a
   timeout, whether or not its write was made by then.
+- The host is told of the write as of any other. A service write and its
+  notices are one unit: the notice to the commit observer for each item and
+  attention binding the write advanced, and for an order step the notice to
+  the host of each exchange that carries the order
+  (`WorkOrderHostFacts::exchange_order_moved`). When the caller is dropped,
+  the rest of the unit is moved to a task of its own on the runtime the
+  call began on, takes the store's answer there and gives the notices,
+  once, after the commit. It keeps the call's place among its session's
+  calls until then. Nothing is told for a write that was not made. A caller
+  dropped before its store write (while the call still reads, or asks its
+  host) leaves nothing running and writes nothing.
+- The same holds on every store. Where a store call can be dropped while it
+  waits without having begun its write (the Memory store waiting for its
+  own lock), the write of a cut call is now made and told, where it was not
+  made before.
+- A notice can be given after the caller is gone, and so after a host that
+  stopped by dropping its callers without waiting for their store work
+  owner. An observer is told identifiers and reads the rest from the store.
+- A unit that is dropped where nothing can run it on is dropped whole: one
+  that began with no tokio runtime in its context, or whose runtime is
+  shutting down. A transaction that had begun still runs to its end, and
+  nothing is told of it; the host's next start asks again, as after a
+  crash.
 - A repeat meets what the first write recorded. A write that names the
   revision it read (an update, a claim, a release, a close, added evidence)
   is refused as stale. An order step repeated under its input key writes
@@ -634,8 +659,9 @@ transaction runs:
 - The host can wait for the write. The store work of a task is counted by
   the store work owner the task chose
   (`meerkat_core::store_work::with_store_work_owner`) until the transaction
-  has returned, so a host that dropped the task awaits the owner's
-  `settled()` before it removes, restores or reopens the file.
+  has returned, and the rest of a write's unit is counted until its notices
+  are given, so a host that dropped the task awaits the owner's `settled()`
+  before it removes, restores or reopens the file.
 - When the runtime shuts down, a transaction that has begun runs to its end
   where the runtime waits for its blocking threads. A call whose work no
   blocking thread had begun is not run, and a caller still there is answered
@@ -3457,6 +3483,26 @@ get, pending, accept, decline, close and list for orders, plus
 is not enough. A host callback with the same name as a missing native tool
 does not substitute for it.
 
+On main after 0.9.21 the model must also be shown at least one of the nine
+order tools. Two facts of the build are read for that:
+
+- **The build's own tool policy.** A profile's `tools.deny` or a launch's
+  deny list that names all nine, or an allow list that names none, leaves
+  the model none of them.
+- **The tool filter a spawned member inherits.** A spawner can hand a
+  member the set of tools it may be shown: an agent's `delegate` does, and
+  so does its `mob_spawn_member` with a `tooling` (at most the tools the
+  spawner was shown, less what the `tooling` leaves out). The member is
+  shown no tool outside that set for as long as its session lives. A set
+  without the nine leaves the model none of them, whatever the member's own
+  profile allows.
+
+A build that these leave none of the nine is not matched, and its session is
+told nothing: the text tells an agent how to use tools, and such an agent
+has none of them. A build that mounts the eight tools named above and shows
+the model at least one of the nine is matched as before, and its session is
+told as the rest of this section says.
+
 Version 5 of the skill (on main after 0.9.21) bounds repeated reads. An offerer reads its
 order again when it is told of it or asked about it. An acceptor reads the
 offers made to it (`workgraph_order_pending`) once when its turn begins and
@@ -3472,7 +3518,8 @@ the same occasions.
   one skill-context block, on a governed runtime too: that run is the
   session's birth.
 - **A session that already exists** (one an earlier release created, or one
-  whose tools did not include the order tools before) is given the text
+  whose tools did not include the order tools, or whose builds showed it
+  none of them, before) is given the text
   once, at its next fresh run: one typed skill-context block at the head of
   that run's input, announced by a `skills_resolved` event that names the
   skill. Its first prompt is not rewritten. Nothing is added inside a run,
@@ -3513,14 +3560,18 @@ Rust reports these statuses:
 | `unavailable` | `governed_host` | The session existed before the text was due and its runtime is governed |
 | `unavailable` | `skills_unavailable` | The build has no skill engine (skills are off) |
 | `unavailable` | `unresolved` | The skill engine did not resolve the text at the run start |
-| `not_applicable` | | The session was owed the text, never given it, and its latest build does not compose all the tools the text requires |
+| `not_applicable` | | The session was owed the text, never given it, and its latest build does not compose all the tools the text requires, or shows the model none of the order tools |
 
 A session whose builds never matched the guidance has no record.
 
 **Limits.** A governed runtime adds nothing to a turn of a session that
 already exists, because nobody authorized that content: such a session reads
 `unavailable` with `governed_host`, its turns and its policy are untouched,
-and it is not told about work orders by the product. The same holds for a
+and it is not told about work orders by the product. A session that was
+created while it was shown none of the order tools is such a session too:
+when a later build shows it the tools (a deny list that was lifted, for
+one), it has them and reads `unavailable` with `governed_host`, until it is
+created anew or its host gives it the text itself. The same holds for a
 text that came due later: after a compaction folded the block away, or
 after a host replaced the first prompt, the next fresh run on a governed
 runtime gives nothing and the session reads `unavailable` with
@@ -3529,9 +3580,14 @@ the governed runtime creates is given the text: in its first prompt, or at
 its first fresh run when its first prompt is pinned. A text that cannot be
 resolved never fails a build or a run: the run goes on without it and the
 session reads `unavailable`; the next build of the session owes it again.
-The match uses the tools the host kept in the construction. It does not
-predict later visibility or grant permission: a member whose tools are
-mounted but hidden or denied by policy can still be given the text.
+The match uses the tools the host kept in the construction, the build's own
+tool policy and the tool filter the session inherited, which are fixed for
+the build. It does not predict later visibility or grant permission: a
+member whose order tools are closed by a tool grant gate, hidden by a
+filter staged for its session, or refused by a read-only declaration can
+still be given the text. In 0.9.21 the match read neither the tool policy
+nor the inherited filter: a member that is shown none of the nine order
+tools is still given the text there.
 
 ## RPC
 

@@ -4678,10 +4678,15 @@ GuardEnabled_ResolveRuntimeCompletionWaitFailureAuthorityUnavailableStopped(arg_
 
 GuardEnabled_DestroyInitializing ==
     /\ phase = "Initializing"
-    /\ (active_runtime_id # None)
+    /\ ((active_runtime_id # None) /\ (active_fence_token # None))
 
 GuardEnabled_Destroy ==
     /\ phase = "Idle" \/ phase = "Attached" \/ phase = "Running" \/ phase = "Retired" \/ phase = "Stopped"
+    /\ ((active_runtime_id # None) /\ (active_fence_token # None))
+
+GuardEnabled_DestroyUnbound ==
+    /\ phase = "Idle" \/ phase = "Attached" \/ phase = "Running" \/ phase = "Retired" \/ phase = "Stopped"
+    /\ (IF (active_runtime_id = None) THEN TRUE ELSE (active_fence_token = None))
 
 GuardEnabled_RecoverInitializing ==
     /\ phase = "Initializing"
@@ -25114,8 +25119,20 @@ Checked_DestroyInitializing(arg_session_id) ==
     /\ ambiguous_transition' = FALSE
 
 Checked_Destroy(arg_session_id) ==
-    /\ Destroy(arg_session_id)
-    /\ ambiguous_transition' = FALSE
+    /\ GuardEnabled_Destroy
+    /\ IF ((GuardEnabled_DestroyUnbound))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ Destroy(arg_session_id)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DestroyUnbound(arg_session_id) ==
+    /\ GuardEnabled_DestroyUnbound
+    /\ IF ((GuardEnabled_Destroy))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DestroyUnbound(arg_session_id)
+            /\ ambiguous_transition' = FALSE
 
 Checked_RecoverInitializing ==
     /\ RecoverInitializing
@@ -42868,6 +42885,7 @@ ExclusivityNext ==
     \/ (phase = "Stopped") /\ \E arg_session_id \in SessionIdValues : \E failure \in RuntimeCompletionWaitFailureObservationValues : Checked_ResolveRuntimeCompletionWaitFailureAuthorityUnavailableStopped(arg_session_id, failure)
     \/ (phase = "Initializing") /\ \E arg_session_id \in SessionIdValues : Checked_DestroyInitializing(arg_session_id)
     \/ (phase = "Idle" \/ phase = "Attached" \/ phase = "Running" \/ phase = "Retired" \/ phase = "Stopped") /\ \E arg_session_id \in SessionIdValues : Checked_Destroy(arg_session_id)
+    \/ (phase = "Idle" \/ phase = "Attached" \/ phase = "Running" \/ phase = "Retired" \/ phase = "Stopped") /\ \E arg_session_id \in SessionIdValues : Checked_DestroyUnbound(arg_session_id)
     \/ Checked_RecoverInitializing
     \/ Checked_RecoverIdle
     \/ Checked_RecoverAttached

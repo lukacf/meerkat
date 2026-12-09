@@ -145,6 +145,47 @@ describe("question sets in the Console", () => {
     for (const word of SET_WORDS) expect(document.body.innerHTML.includes(word)).toBe(false);
   });
 
+  it("marks the question a refused reply was at fault in, keeps the card and what was picked, and sends the corrected reply on the same request", async () => {
+    const { fake, decided, list } = gateway(person, (params) => {
+      const [first] = params.answers as Array<{ answer: { choice_id?: string } }>;
+      // The gateway takes no `c-eu` for this question: the reply is at fault
+      // in that one answer, the set stays open, and nothing is decided.
+      if (first.answer.choice_id === "c-eu") {
+        throw rpcRefusal(-32602, "the question `q-region` has no choice `c-eu`", {
+          kind: "decision_field_invalid", field: { name: "answer", question_id: "q-region" }, reason: "unknown_choice",
+        });
+      }
+      list([]);
+      return { pending_id: params.pending_id, kind: "question_set", outcome: "answered", decided_at_ms: Date.now() };
+    });
+    render(<ConsoleApp baseUrl="" transport={fake} />);
+    const card = await openInbox();
+    await waitFor(() => expect((within(card).getByRole("radio", { name: "Europe" }) as HTMLInputElement).disabled).toBe(false));
+    fireEvent.click(within(card).getByRole("radio", { name: "Europe" }));
+    fireEvent.click(within(card).getByRole("button", { name: "Send answers" }));
+    await waitFor(() => expect(screen.getByTestId(`question-set:${PENDING_ID}`).dataset.state).toBe("refused"));
+    const refused = screen.getByTestId(`question-set:${PENDING_ID}`);
+    expect(within(refused).getByTestId(`question-set-sentence:${PENDING_ID}`).textContent)
+      .toBe("Part of this reply was not accepted, so nothing was sent. Correct it, then send again.");
+    expect(within(refused).getByTestId(`question-refused:${PENDING_ID}:q-region`).textContent)
+      .toBe("This choice is not one of the question's choices. Pick one of them, then send again.");
+    // What the person picked is still picked, and the set still needs them.
+    expect((within(refused).getByRole("radio", { name: "Europe" }) as HTMLInputElement).checked).toBe(true);
+    await waitFor(() => expect(screen.getByTestId("nav-badge:gating").textContent).toBe("1"));
+    // The correction, on the same card.
+    await waitFor(() => expect((within(refused).getByRole("radio", { name: "United States" }) as HTMLInputElement).disabled).toBe(false));
+    fireEvent.click(within(refused).getByRole("radio", { name: "United States" }));
+    expect(within(refused).queryByTestId(`question-refused:${PENDING_ID}:q-region`) === null).toBe(true);
+    fireEvent.click(within(refused).getByRole("button", { name: "Send answers" }));
+    await waitFor(() => expect(screen.getByTestId(`question-set:${PENDING_ID}`).dataset.state).toBe("answered"));
+    // Two requests for the one set, on the one digest.
+    expect(decided.map((params) => [params.pending_id, params.decision, params.presented_digest, params.answers])).toEqual([
+      [PENDING_ID, "approve", DIGEST, [{ question_id: "q-region", answer: { kind: "choice", choice_id: "c-eu" } }]],
+      [PENDING_ID, "approve", DIGEST, [{ question_id: "q-region", answer: { kind: "choice", choice_id: "c-us" } }]],
+    ]);
+    await waitFor(() => expect(screen.queryByTestId("nav-badge:gating") === null).toBe(true));
+  });
+
   it("says in Needs you and in the inbox that the questions could not be read, and reads them when asked to", async () => {
     const { fake, list } = gateway(person);
     list(new Error("gateway timeout"));

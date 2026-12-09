@@ -995,6 +995,33 @@ async fn warm_reply(runtime: &meerkat_meta::UnifiedRuntime) -> Option<serde_json
     Some(serde_json::from_str(&reply).expect("a JSON-RPC reply"))
 }
 
+/// Wait (bounded) until [`MEMBER`]'s tool record is in the store, and answer
+/// it. Core reports a member's build off its actor, so a boot can return
+/// before the report of a build it made has read the member's session: work
+/// sent before that could reach the session first, and the report would wait
+/// behind the run. A row that needs the build recorded before the member's
+/// run waits here before it sends the member its work.
+async fn recorded_build(
+    runtime: &meerkat_meta::UnifiedRuntime,
+) -> meerkat_meta::IdentityToolRecord {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let recorded = runtime
+            .persistent_metadata()
+            .identity_tool_record(&runtime.mob_id(), MEMBER)
+            .await
+            .expect("the store reads");
+        if let Some(recorded) = recorded {
+            return recorded;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the member's build to be recorded"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// What both rows below ask of a warm of [`MEMBER`] while its run is open,
 /// waiting on its model after its committed round: the warm answers within
 /// [`AT_ONCE`], so by no read of the member's session, with the member's
@@ -1137,6 +1164,7 @@ async fn a_warm_of_a_member_in_a_run_answers_its_tool_record_at_once() {
     let model = WorkerModel::holding();
     let customizer = Arc::new(ToolCustomizer::default());
     let runtime = boot_spawning(MOB_ID, &state, model.clone(), customizer.clone(), &[MEMBER]).await;
+    recorded_build(&runtime).await;
     send_member(&runtime, &worker_turn(MEMBER))
         .await
         .expect("send the member its work");
@@ -1164,6 +1192,7 @@ async fn a_warm_of_a_member_in_a_run_answers_what_this_process_wrote_not_what_th
     let model = WorkerModel::holding();
     let customizer = Arc::new(ToolCustomizer::default());
     let runtime = boot_spawning(MOB_ID, &state, model.clone(), customizer.clone(), &[MEMBER]).await;
+    recorded_build(&runtime).await;
     send_member(&runtime, &worker_turn(MEMBER))
         .await
         .expect("send the member its work");
@@ -1426,7 +1455,8 @@ fn unix_ms_now() -> u64 {
 ///   ([`warm_is_refused_until_the_members_run_ends`]), and the warm that then
 ///   answers returns a record this launch wrote;
 /// - the report did. This launch wrote the member's record before its run
-///   continued, and the warm answers that record at once.
+///   continued, and the warm answers that record at once; once the run has
+///   ended, the member this launch built offers exactly the tools it lists.
 ///
 /// Either way the answer is never the record the store held when this launch
 /// began.
@@ -1434,26 +1464,18 @@ fn unix_ms_now() -> u64 {
 async fn a_warm_never_answers_the_tool_record_the_launch_before_wrote() {
     const MOB_ID: &str = "customizer-tools-restart-warm-earlier-launch";
     if let Some(state) = std::env::var_os(EARLIER_LAUNCH_CHILD_STATE) {
-        // The child: the member is built and its build recorded, its run
-        // commits a round and waits on its model, then the process exits
+        // The child: the member is built and its build recorded, then its
+        // run commits a round and waits on its model, and the process exits
         // without shutdown.
         let model = WorkerModel::holding();
         let runtime =
             boot_spawning_without_customizer(MOB_ID, Path::new(&state), model.clone(), &[MEMBER])
                 .await;
+        recorded_build(&runtime).await;
         send_member(&runtime, &worker_turn(MEMBER))
             .await
             .expect("send the member its work");
         wait_for_round(&model, MEMBER).await;
-        let recorded = runtime
-            .persistent_metadata()
-            .identity_tool_record(&runtime.mob_id(), MEMBER)
-            .await
-            .expect("the store reads");
-        assert!(
-            recorded.is_some(),
-            "the first launch recorded the member's build before its run"
-        );
         std::process::exit(0);
     }
 
@@ -1527,6 +1549,17 @@ async fn a_warm_never_answers_the_tool_record_the_launch_before_wrote() {
             reply["result"]["record_revision"],
             serde_json::json!(recorded.record_revision),
             "the warm answers the record this launch wrote: {reply}"
+        );
+        // Whose tools the answer holds: once the run has ended, the member
+        // this launch built offers exactly them.
+        model.release();
+        let offered = tokio::time::timeout(Duration::from_mins(1), resolved_tools(&runtime))
+            .await
+            .expect("the member's session answers once its run has ended");
+        assert_eq!(
+            answered_tools(&reply["result"]),
+            offered,
+            "the record lists what the member this launch built offers: {reply}"
         );
         reply["result"].clone()
     };

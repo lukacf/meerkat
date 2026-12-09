@@ -595,10 +595,13 @@ them.
   had finished is answered as a result, as any completed turn is, and a call
   whose own wait ends first answers the error it always answered, saying
   what became of the helper. A deployment that configures nothing sees a
-  difference only where a finished result was thrown away: a helper that was
-  cancelled in a model call or a tool call is answered as before, and no
-  later than before, and so is a helper that could not be retired or whose
-  mob no longer runs.
+  different answer only where a finished result was thrown away: a helper
+  that was cancelled in a model call or a tool call is answered what it was
+  answered before, and so is a helper that could not be retired or whose mob
+  no longer runs. One answer can come later than before: when the helper is
+  gone before the cancelled turn's end has reached the call, the call answers
+  when that end is delivered or when its own wait ends, where before it gave
+  up on that end a quarter of a second after the helper was gone.
 
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
   complete member state and topology epoch unchanged. The first recovery

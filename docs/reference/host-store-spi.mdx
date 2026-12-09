@@ -607,10 +607,13 @@ that those writes do not back off.
 
 The wait covers the whole commit of the call that holds the identity scope:
 the chunk batches of that call's large values (see [Limits](#limits)), the
-batch that refers to them, and Core's retries of an unknown or unavailable
-answer ([How Core Settles A Commit](#how-core-settles-a-commit)). Size the
+batch that refers to them, Core's retries of an unknown or unavailable
+answer ([How Core Settles A Commit](#how-core-settles-a-commit)), and that
+commit's own wait for a stopped holder before its first batch (Core's
+Writer Rules, Renewing). Size the
 bound for the chunk batches and the batch at their slowest; while your
-store is in trouble the retries outlast it, and those writes back off. A
+store is in trouble the retries, or that wait, outlast it, and those writes
+back off. A
 session document's chunk batches are not part of the wait: they belong to
 the commit of the session write itself, which Core sends after the identity
 check has released the identity scope. When no value written with the

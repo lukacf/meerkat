@@ -1762,12 +1762,14 @@ them.
   until then, for at most the commit retry budget
   (`SpiRealmConfig::commit_retry_budget`, 30 s by default). A writer still
   stopped when that time ends fails the commit and poisons its scopes as
-  before, and another writer found meanwhile ends the wait at once. While
-  it waits the commit holds its scopes and counts as a slow commit, so a
-  read across sessions does not hold the other sessions' calls back behind
-  it. The checks a call makes before it changes memory are unchanged: a
-  stopped writer refuses the call there with nothing changed, and a run
-  waits and writes again as before. No stored form and no trait changes.
+  before, and another writer found meanwhile ends the wait at the commit's
+  next check. While it waits the commit holds its scopes and counts as a
+  slow commit, so a read across sessions does not hold the other sessions'
+  calls back behind it; a write that Core fences with a mob's identity
+  scope backs off for as long as a commit that holds that scope waits. The
+  checks a call makes before it changes memory are unchanged: a stopped
+  writer refuses the call there with nothing changed, and a run waits and
+  writes again as before. No stored form and no trait changes.
 
 - A voice request whose worker ends without an answer is no longer dropped
   without a word. A worker's turn can end with an empty last reply once one

@@ -7,8 +7,9 @@
 //!   (the roster only), its Console over HTTP, and its shutdown.
 //! - The loopback model ([`start_model`]): a chat-completions server that
 //!   records every request and answers `ok`, or one tool call where a user
-//!   message the request ends on asks for it with [`CALL_TOOL`]. No provider is
-//!   called and no provider key reaches the gateway.
+//!   message the request ends on asks for it with [`CALL_TOOL`], or the same
+//!   call twice in one answer where it asks with [`CALL_TOOL_TWICE`]. No
+//!   provider is called and no provider key reaches the gateway.
 //! - The host configuration that binds a mob's realm to that model
 //!   ([`host_config_text`]).
 //!
@@ -185,55 +186,79 @@ pub fn requests_where(log: &ModelLog, condition: impl Fn(&Value) -> bool) -> Vec
 /// `CALL-TOOL <tool name> <JSON arguments>`.
 pub const CALL_TOOL: &str = "CALL-TOOL ";
 
-/// The tool call `request` asks for, if one of the user messages it ends on
-/// holds [`CALL_TOOL`]: the tool's name and its arguments. A request that
-/// ends on a tool's answer asks for none, so the model answers a refused
-/// call in prose and never calls again.
-fn scripted_call(request: &Value) -> Option<(String, Value)> {
-    let text = trailing_user_texts(request)
-        .into_iter()
-        .find(|text| text.contains(CALL_TOOL))?;
-    let rest = &text[text.find(CALL_TOOL)? + CALL_TOOL.len()..];
-    let (name, arguments) = rest.split_once(' ')?;
-    let arguments = serde_json::Deserializer::from_str(arguments)
-        .into_iter::<Value>()
-        .next()?
-        .ok()?;
-    Some((name.to_string(), arguments))
+/// A user message that holds this marker asks the model for the same tool
+/// call twice in one answer: `CALL-TOOL-TWICE <tool name> <JSON arguments>`.
+pub const CALL_TOOL_TWICE: &str = "CALL-TOOL-TWICE ";
+
+/// The tool calls `request` asks for, if one of the user messages it ends on
+/// holds [`CALL_TOOL`] (one call) or [`CALL_TOOL_TWICE`] (the same call
+/// twice): the tool's name and its arguments, once for each call. A request
+/// that ends on a tool's answer asks for none, so the model answers a
+/// refused call in prose and never calls again.
+fn scripted_calls(request: &Value) -> Vec<(String, Value)> {
+    let texts = trailing_user_texts(request);
+    let scripted = |marker: &str| -> Option<(String, Value)> {
+        let text = texts.iter().find(|text| text.contains(marker))?;
+        let rest = &text[text.find(marker)? + marker.len()..];
+        let (name, arguments) = rest.split_once(' ')?;
+        let arguments = serde_json::Deserializer::from_str(arguments)
+            .into_iter::<Value>()
+            .next()?
+            .ok()?;
+        Some((name.to_string(), arguments))
+    };
+    match scripted(CALL_TOOL_TWICE) {
+        Some(call) => vec![call.clone(), call],
+        None => scripted(CALL_TOOL).into_iter().collect(),
+    }
 }
 
 async fn chat_completions(
     axum::extract::State(log): axum::extract::State<ModelLog>,
     axum::Json(request): axum::Json<Value>,
 ) -> impl axum::response::IntoResponse {
-    let call = scripted_call(&request);
+    let calls = scripted_calls(&request);
     let number = {
         let mut log = log.lock().unwrap();
         log.push(request);
         log.len()
     };
-    let payload = match call {
-        Some((name, arguments)) => {
-            let delta = json!({ "choices": [{ "delta": { "tool_calls": [{
-                "index": 0,
-                "id": format!("call_scripted_{number}"),
-                "type": "function",
-                "function": { "name": name, "arguments": arguments.to_string() },
-            }] } }] });
-            format!(
-                "data: {delta}\n\n\
-                 data: {{\"choices\":[{{\"finish_reason\":\"tool_calls\"}}],\
-                 \"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":1}}}}\n\n\
-                 data: [DONE]\n\n"
-            )
-        }
-        None => concat!(
+    let payload = if calls.is_empty() {
+        concat!(
             "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
             "data: {\"choices\":[{\"finish_reason\":\"stop\"}],",
             "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n",
             "data: [DONE]\n\n"
         )
-        .to_string(),
+        .to_string()
+    } else {
+        // One call keeps the id it always had; two calls of one answer are
+        // told apart by their place in it.
+        let single = calls.len() == 1;
+        let tool_calls: Vec<Value> = calls
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, arguments))| {
+                let id = if single {
+                    format!("call_scripted_{number}")
+                } else {
+                    format!("call_scripted_{number}_{index}")
+                };
+                json!({
+                    "index": index,
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": arguments.to_string() },
+                })
+            })
+            .collect();
+        let delta = json!({ "choices": [{ "delta": { "tool_calls": tool_calls } }] });
+        format!(
+            "data: {delta}\n\n\
+             data: {{\"choices\":[{{\"finish_reason\":\"tool_calls\"}}],\
+             \"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":1}}}}\n\n\
+             data: [DONE]\n\n"
+        )
     };
     ([("content-type", "text/event-stream")], payload)
 }

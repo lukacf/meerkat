@@ -262,6 +262,8 @@ LANE_INPUTS = (
     ("crates/meerkat-meta/src/identity_creation/", {"python"}),
     ("crates/meerkat-meta/src/identity_creation/refusal.rs", {"console"}),
     ("crates/meerkat-meta/src/rpc/identity_methods.rs", {"console"}),
+    # Console and Python SDK contract tests read the correction wire enums.
+    ("crates/meerkat-meta/src/ask_user/decide_field.rs", {"console", "python"}),
     # Other sources the console and flow editor contract tests read.
     ("crates/meerkat-meta/src/mcp_apps_sandbox.rs", {"console"}),
     ("crates/meerkat-meta/src/rpc/mob_addressing.rs", {"console"}),

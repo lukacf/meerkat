@@ -773,6 +773,7 @@ class CiChangesTests(unittest.TestCase):
             ("crates/meerkat-meta/src/rpc.rs", {"python", "flow_editor", "console"}),
             ("crates/meerkat-meta/src/rpc/mob_methods.rs", {"python"}),
             # Sources the console and flow editor contract tests read.
+            ("crates/meerkat-meta/src/ask_user/decide_field.rs", {"python", "console"}),
             ("crates/meerkat-meta/src/rpc/topology_methods.rs", {"python", "console"}),
             ("crates/meerkat-meta/src/unified_runtime/http.rs", {"flow_editor"}),
             ("crates/meerkat-meta/src/rpc_gateway.rs", {"python", "extension_state"}),
@@ -790,7 +791,8 @@ class CiChangesTests(unittest.TestCase):
                 self.assertEqual(self.lanes(path), RUST_PR_LANES | lanes)
         # Narrow: neighbours of a backend module are not its inputs.
         for path in ("crates/meerkat-meta/src/http_console_tests/mod.rs", "crates/meerkat-meta/src/rpc_types.rs",
-                     "crates/meerkat-meta/src/bin/meta_gateway.rs", "crates/meerkat-meta/src/mobpack_helpers.rs"):
+                     "crates/meerkat-meta/src/bin/meta_gateway.rs", "crates/meerkat-meta/src/mobpack_helpers.rs",
+                     "crates/meerkat-meta/src/ask_user/alerts.rs"):
             with self.subTest(path=path):
                 self.assertEqual(self.lanes(path), RUST_PR_LANES)
 
@@ -818,6 +820,8 @@ class CiChangesTests(unittest.TestCase):
                       reads[("flow-editor/", "crates/")])
         self.assertIn("console/src/lib/voice-session.test.ts -> "
                       "crates/meerkat-meta/tests/fixtures/console_voice_v1.json", reads[("console/", "crates/")])
+        self.assertIn("console/src/lib/decision-field-vocabulary.vitest.test.ts -> "
+                      "crates/meerkat-meta/src/ask_user/decide_field.rs", reads[("console/", "crates/")])
         self.assertIn("sdk/python/tests/test_role_migrations.py -> "
                       "crates/meerkat-meta/tests/fixtures/role_migrations_init_params.json",
                       reads[("sdk/python/", "crates/")])
@@ -1214,6 +1218,9 @@ class MonorepoTests(unittest.TestCase):
         self.assertEqual((meta, set(lanes), set(deferred)), (True, CONSOLE_LANES, set()))
         meta, lanes, deferred = self.classify("pull_request", "meta/crates/meerkat-meta/src/memory/steward_prompt_v0.md")
         self.assertEqual((meta, set(lanes), set(deferred)), (True, RUST_PR_LANES, set(ci_changes.RUST_DEFERRED_LANES)))
+        meta, lanes, deferred = self.classify("pull_request", "meta/crates/meerkat-meta/src/ask_user/decide_field.rs")
+        self.assertEqual((meta, set(lanes)), (True, RUST_PR_LANES | {"console", "python"}))
+        self.assertFalse({"console", "python"} & set(deferred))
         # A docs-only change of Meta's reaches Meta (its checks run) and no lane.
         self.assertEqual(self.classify("pull_request", "meta/docs/guide.mdx"), (True, frozenset(), frozenset()))
         # The root's build configuration is Meta's: the lanes that compile.

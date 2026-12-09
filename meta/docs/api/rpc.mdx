@@ -2623,7 +2623,7 @@ preview never guesses one.
 |----------|--------|--------------|
 | `kept` | `keep` | The agent's member keeps its seat: its role and runtime mode are the roster's |
 | `runtime_mode_restamp` | `keep` | The member is seated under the roster's role in another runtime mode: it is restamped with the roster's mode on its own session |
-| `seat_owed` | `create`, `keep` or `change_role` | No member holds the agent, and the start owes it its seat. `create` when the stored mob holds no session for it to continue on. `keep` when it holds one, which the agent comes back on. `change_role` when that session was last built under another role and the launch declares the migration from it |
+| `seat_owed` | `create`, `keep` or `change_role` | No member holds the agent, and the start owes it its seat. `create` when the stored mob holds no session for it to continue on. `keep` when it holds one. `change_role` when that session was last built under another role and the launch declares the migration from it. For both, the agent comes back on that session only where `session.state` says it can be continued: where it is `unrestorable` the start seats the agent on a fresh session (see `durable_copy_missing`), and where it is `unknown_until_launch` the agent comes back on that session if the session store still holds it |
 | `hosted_on_first_use` | `create` | No member holds the agent, which is placed on another host or bound to an external runtime: its host creates its member on its first use |
 | `await_held_creation` | `create` | The agent was never created and the host holds its creation |
 | `preparation_pending` | `create` | The agent was never seated and awaits its host's preparation |

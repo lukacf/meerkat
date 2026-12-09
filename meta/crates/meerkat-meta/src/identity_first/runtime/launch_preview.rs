@@ -500,10 +500,75 @@ pub(super) fn standing_of(
     }
 }
 
-/// The sentence of a change.
+/// The sentence of an owed seat: the agent comes back on the session the
+/// stored mob holds for it (`kind` keeps the role, or changes it from
+/// `from`), or the start makes it.
+///
+/// The sentence names that session as the one the agent is seated on only
+/// as far as `session`, the entry's own session word, says it can be
+/// continued. Core seats an agent whose stored session is gone from the
+/// store on a fresh one, with the notice that its history is unavailable;
+/// the declared migration then has no session to move.
+fn owed_seat_detail(
+    kind: LaunchChangeKind,
+    session: LaunchSessionState,
+    from: &str,
+    requested: &str,
+) -> String {
+    use LaunchSessionState as State;
+    match kind {
+        LaunchChangeKind::Keep => {
+            let held =
+                "The stored mob holds a session of the agent's earlier life and no member for it";
+            match session {
+                // Held, or named by its seat and not built yet.
+                State::Resumable | State::Fresh => {
+                    format!("{held}: the start seats the agent again on that session.")
+                }
+                State::Unrestorable => format!(
+                    "{held}, and that session cannot be continued: the start seats the agent \
+                     again on a fresh session, with the notice that its history is unavailable."
+                ),
+                State::UnknownUntilLaunch => format!(
+                    "{held}: the start seats the agent again on that session if the session \
+                     store still holds it, and on a fresh one otherwise."
+                ),
+            }
+        }
+        LaunchChangeKind::ChangeRole => {
+            let held = format!(
+                "The stored mob holds a session of the agent's earlier life under the role \
+                 {from} and no member for it"
+            );
+            match session {
+                State::Resumable | State::Fresh => format!(
+                    "{held}: the start seats the agent under the role {requested}, by the \
+                     migration the launch declares, on that session."
+                ),
+                State::Unrestorable => format!(
+                    "{held}, and that session cannot be continued: the start seats the agent \
+                     under the role {requested} on a fresh session, with the notice that its \
+                     history is unavailable."
+                ),
+                State::UnknownUntilLaunch => format!(
+                    "{held}: the start seats the agent under the role {requested}, on that \
+                     session if the session store still holds it, by the migration the launch \
+                     declares, and on a fresh one otherwise."
+                ),
+            }
+        }
+        _ => "The stored mob holds no member of the agent and no session for it to continue on: \
+              the start seats it on a fresh session."
+            .to_owned(),
+    }
+}
+
+/// The sentence of a change. `session` is the entry's own session word,
+/// which the sentence of an owed seat follows ([`owed_seat_detail`]).
 fn change_detail(
     reason: LaunchChangeReason,
     kind: LaunchChangeKind,
+    session: LaunchSessionState,
     stored: Option<&str>,
     requested: &str,
 ) -> String {
@@ -513,21 +578,7 @@ fn change_detail(
         Reason::Kept => format!(
             "The stored mob seats the agent under the role {requested}: the start keeps it."
         ),
-        Reason::SeatOwed => match kind {
-            LaunchChangeKind::Keep => {
-                "The stored mob holds a session of the agent's earlier life and no member for \
-                 it: the start seats the agent again on that session."
-                    .to_owned()
-            }
-            LaunchChangeKind::ChangeRole => format!(
-                "The stored mob holds a session of the agent's earlier life under the role \
-                 {from} and no member for it: the start seats the agent on that session under \
-                 the role {requested}, by the migration the launch declares."
-            ),
-            _ => "The stored mob holds no member of the agent and no session for it to continue \
-                  on: the start seats it on a fresh session."
-                .to_owned(),
-        },
+        Reason::SeatOwed => owed_seat_detail(kind, session, from, requested),
         Reason::HostedOnFirstUse => {
             "The stored mob holds no member of the agent, which is placed on another host or \
              bound to an external runtime: its host creates it on its first use."
@@ -668,7 +719,7 @@ pub(super) fn entry_of(
         change: LaunchChange {
             kind,
             reason,
-            detail: change_detail(reason, kind, stored_role.as_deref(), requested),
+            detail: change_detail(reason, kind, state, stored_role.as_deref(), requested),
         },
         role: LaunchRole {
             stored: stored_role,

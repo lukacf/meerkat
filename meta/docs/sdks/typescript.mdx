@@ -939,6 +939,32 @@ secret methods with `RealmMcpUnavailableError`; a write whose result is
 unknown rejects with `RealmMcpOutcomeUnknownError`. See
 [Realm MCP administration](/api/rpc#realm-mcp-administration-stdio-gateway).
 
+## Session agent builder
+
+`buildAgent`, registered with `.sessionService(builder)`, is asked before a
+member's session is built, for a fresh spawn and for a resume. The gateway
+fills in `SessionBuildOptions` before it calls you:
+
+| Field | Filled in with |
+|-------|----------------|
+| `profileName` | The spawn's role, taken from the member's `profile_name` (else `role`) label |
+| `labels` | The member's peer labels merged with the request labels |
+| `appContext` | The host context attached to the spawn, if any |
+| `sessionId` | The spawn's `session_id` label when it carries one, else the id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it |
+| `resumeSessionId` | The resumed session's id on a resume; `null` on a mint |
+| `forkSource`, `forkSourceIdentity` | On a fork child's builds, the member and session it was forked from and the source's durable identity; `null` otherwise |
+
+From what you return the gateway applies `additionalInstructions` (mint
+builds only), `labels`, `resumeSessionId` and the registered tools.
+
+To tell a resume from a new session, read `resumeSessionId`: it is set on a
+resume only. A spawn that assigned its session's id beforehand is still a
+mint: `resumeSessionId` is `null`, and the id arrives as `sessionId`. The
+gateway also reads `resumeSessionId` from what you return. On a mint, a value
+seats the build on that stored session (persistent state only); on a resume
+it must stay the id you were given, or the build is refused. Leave it as it
+arrived unless the build is to resume a session.
+
 ## Durable detached tools
 
 Long-running host work must declare detached execution rather than keeping a

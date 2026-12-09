@@ -2004,10 +2004,18 @@ resume). The gateway pre-fills `SessionBuildOptions` before it calls you:
 | `profile_name` | The spawn's role, taken from the member's `profile_name` (else `role`) label that meerkat stamps from the mob-member binding |
 | `labels` | The member's peer labels merged with the request labels |
 | `app_context` | The host context attached to the spawn, if any |
-| `session_id` | The spawn's `session_id` label when it carries one, else the resumed session's id |
+| `session_id` | The spawn's `session_id` label when it carries one, else the id of the session the build is seated on: the resumed session's on a resume, the pre-assigned one on a spawn that assigned it |
 | `resume_session_id` | The resumed session's id on a resume; `None` on a mint |
 | `fork_source` | On a fork child's builds (meerkat 0.8.45+), a `ForkBuildSource`: the source member (`source_member.mob_id`, `.role`, and `.member`, Meta's encoded roster id) and the source session it was forked from (`source_session_id`); `None` otherwise |
 | `fork_source_identity` | On a fork child's builds, the source's durable identity (for example `domain:calendar`), the key to resolve the source's grants by; `None` otherwise |
+
+To tell a resume from a new session, read `resume_session_id`: it is set on a
+resume only. A spawn that assigned its session's id beforehand is still a
+mint: `resume_session_id` is `None`, and the id arrives as `session_id`. The
+gateway also reads `resume_session_id` from what you return. On a mint, a
+value seats the build on that stored session (persistent state only); on a
+resume it must stay the id you were given, or the build is refused. Leave it
+as it arrived unless the build is to resume a session.
 
 meerkat sets the fork lineage on the build that seats a durable fork
 (`fork_off` children, `fork_member` children, local council participants) and

@@ -11484,6 +11484,17 @@ macro_rules! meerkat_catalog_machine_dsl {
             || self.active_runtime_epoch_id != None
         }
 
+        // A finite request is staged only without an active finite override;
+        // activation consumes the pending request atomically. Until-changed
+        // requests have no pending turn count and may coexist with that override
+        // while their persistent reconfigure is in flight. Recovery rejects a
+        // constructed finite overlap instead of choosing an admission arm.
+        invariant finite_pending_switch_excludes_active_turn {
+            self.model_routing_pending_switch_request_id == None
+            || self.model_routing_pending_switch_turns == None
+            || self.model_routing_turn_override_id == None
+        }
+
         invariant running_has_current_run {
             self.lifecycle_phase != Phase::Running || self.current_run_id != None
         }

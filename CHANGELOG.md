@@ -37,6 +37,8 @@ them.
 
 ### Breaking
 
+- **Rust hosts (behavior change):** recovering a host-constructed or copied full machine state that combines a pending finite routing switch with an active finite override now returns `RecoveredStateInvariantRejected`, while pending until-changed switches remain valid.
+
 - **Custom callers of `MobMachineAuthority::recover_from_state` (behavior
   change):** recovery now rejects an in-memory
   `MobMachineState` that marks the same identity as Starting and also Pending

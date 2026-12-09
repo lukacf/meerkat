@@ -10826,6 +10826,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `runtime_binding_identity_is_typed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `finite_pending_switch_excludes_active_turn`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `running_has_current_run`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)

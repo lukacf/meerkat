@@ -153,7 +153,9 @@ under `--scratch-dir <dir>`), classifies every session by comparing Core's
 runtime store with Meta's session projection, checks every identity against
 Core's mob store, and prints a report (`--json` for machine-readable output,
 which spells the names below in snake_case). The scratch directory is
-removed when the run ends. A read-only open of a database
+removed when the run ends; a run that is killed leaves it behind
+(`.meta-storage-migrate-native-*` in the state directory's parent, or under
+`--scratch-dir`). A read-only open of a database
 in WAL mode may leave empty `-wal` and `-shm` files beside it, and the
 maintenance fence empty `*.mpresence` lock files beside the databases;
 nothing else changes. Exit code 0 means clean, 1 means at least one
@@ -712,9 +714,18 @@ detected.
   (`created_rows`, `archived`, `tombstones`, `unreadable`), counted by
   Core's rule, which a release on Core 0.9.8 or earlier does not read
   (`null` without a durable mob store). It writes nothing in the
-  directory: it reads copies of the directory's top-level
-  files, taken into a temporary directory or under `--scratch-dir`, which
-  needs room for them, `runtime.sqlite` included. It refuses a directory a
+  directory: it works on copies of the top-level files it reads
+  (`runtime.sqlite`, the mob store, the continuity and sessions databases
+  and the directory's other files), taken into a temporary directory or
+  under `--scratch-dir`, which needs room for them. It does not copy the
+  stores it never opens (the Console log, the metadata, schedule,
+  WorkGraph, council, mob announcement and extension-state stores), the
+  registered backups, the quarantined files or the `-shm` indexes.
+  Releases through Meta 0.9.21 copied those stores too, so their scratch
+  location also needed room for the Console log. The scratch directory is
+  removed when the run ends; a run that is killed leaves it behind
+  (`meta-identity-census-*` in the temporary directory,
+  `.meta-identity-census-*` under `--scratch-dir`). It refuses a directory a
   runtime holds, and one that is not migrated yet. Exit codes: 0 read, 1
   refused, 2 usage error.
 

@@ -161,6 +161,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - See
     [`meta/identity/launch_preview`](docs/api/rpc.mdx#meta%2Fidentity%2Flaunch_preview).
 
+### Changed
+
+- Storage doctor: the finding for a registered backup
+  (`*.pre-<version>-<timestamp>`) or a quarantined file
+  (`*.corrupt-<digits>`) now gives the file's size and age, the two numbers
+  `meta_gateway storage-prune` prints for it, and names that verb with the
+  state directory to give it. For such a file in the directory of the
+  hosted mobs' stores (`mobs/`), which the verb does not list, the finding
+  says so. The findings' codes (`backup-artifact`, `quarantine-artifact`)
+  and severity are unchanged; only the message text is new.
+
 ### Fixed
 
 - A member that holds a work item under its own name is now woken when a
@@ -509,6 +520,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - An open usage-audit verdict is settled when its record is rewritten or forgotten, in the transaction that changes the record and whoever changes it: the member's `memory` tool, a host call, the memory panel or the steward. Before, it stayed open, and the list of open verdicts (`meta/memory/panel/audit_verdicts`) kept naming records that no longer held the judged text. An update that is held for review settles nothing until it is released. A verdict queued on a revision that was already replaced or forgotten is stored settled. A settled verdict records what happened, who did it and when; the memory database keeps its schema version.
 - A second save of a run's verdict on a record (`StewardStore::save_dream_audit_verdicts` with a run id and a record it was given before) rewrites the verdict, its rationale and its time and leaves what settled it in place. Before, it opened a settled verdict again. The steward saves each run's verdicts once.
 - When the launch that speaks for its composition (the authoritative launch) opens a realm's memory database, open verdicts on records that were rewritten or forgotten earlier are settled from the record's status: at most 4,096 per open, the oldest first, with one log line that says how many. This is the one change a deployment sees without anybody acting, and it applies to a store an earlier release wrote. No verdict on a record that is still active is changed by it. Only a store that such a launch has told it serves it settles them: the stdio gateway tells the store it opens, and the library builder the store it opens and a bundled store it is given (a storage provider's, or one its host opened and handed to `agent_memory()`). Every other open counts them, says how many in one log line and writes nothing: a candidate launch's, a host's own open of the store, a store inside a host's own provider type, which the launch cannot tell, and the offline `storage migrate` verb. Their verdicts stay open until the authoritative launch that serves that store opens the realm.
+- `meta_gateway identity-census` copies only the files it reads. Its
+  scratch copy held every top-level file of the state directory but the
+  registered backups, the quarantined files and the `-shm` indexes, so it
+  also copied the stores the census never opens: the Console log and the
+  metadata, schedule, WorkGraph, council, mob announcement and
+  extension-state stores, each with its log. On a directory with a large
+  Console log the scratch location needed that much room, and the run took
+  the time of the copy. Those stores are now left out, each with its `-wal`
+  and `-journal`; `runtime.sqlite`, the mob store, the continuity and
+  sessions databases and the directory's other files are copied as before,
+  and the report is unchanged. A Console log the census cannot read no
+  longer refuses it (`scratch_copy_failed`).
+  - A run that is killed leaves its scratch directory behind, as it always
+    did: `meta-identity-census-*` in the temporary directory, or
+    `.meta-identity-census-*` under `--scratch-dir`. The same holds for
+    `meta_gateway storage-migrate-native` (`.meta-storage-migrate-native-*`
+    in the state directory's parent, or under `--scratch-dir`). The verbs'
+    usage texts and the
+    [0.9.4 upgrade guide](docs/guides/upgrading-to-0-9-4.mdx) now say so.
+  - [Back up or move a gateway state directory](docs/guides/deployment.mdx#back-up-or-move-a-gateway-state-directory)
+    now says to look at the registered backups with
+    `meta_gateway storage-prune` before copying a state directory: a copy
+    of the whole directory copies them too.
 - **A profile's own prompt bundle must hold each placeholder below the
   comment it opens with.** This concerns a host that loads a distiller or
   hygienist calibration profile from a file (`DistillerProfile::load`,

@@ -1106,12 +1106,20 @@ them.
   each of its scopes at its previous or its next version, and the writer
   resumes. The dropped call's scopes stay poisoned until the realm is
   reopened, as before. The batches that write and delete chunks pass the
-  same record. Not changed: a batch that another writer committed to any
+  same record. What a re-acquire accepts for a remembered batch is what it
+  already accepted for one of unknown outcome, no wider: after a call
+  dropped inside its settle, one batch of another writer on exactly that
+  scope, moving it to that same next version, is not told apart from the
+  remembered one; the scope is poisoned in this process and refuses until
+  the realm is reopened. A batch that another writer committed to any
   other scope while this one was stopped still keeps it down, and so does
-  a further batch on a remembered scope; what a re-acquire accepts for a
-  remembered batch is what it already accepted for one of unknown outcome.
-  A process that ends soon after the runtime of its commits has ended was
-  never affected: it does not re-acquire.
+  a further batch on a remembered scope. Not repaired: a dropped batch
+  that the host applies after the re-acquire's listing. It carries the old
+  token, which a host that keeps the fence refuses by then; if one let it
+  land, the following re-acquire gives the realm up, as before. A caller
+  cancelled while it waits for its commit was never affected (the commit's
+  task runs on and records its batch), nor was a process that ends soon
+  after the runtime of its commits has ended: it does not re-acquire.
 
 - Destroying a session whose runtime registration holds no runtime binding
   no longer announces a destroyed runtime. `MeerkatMachine` answered

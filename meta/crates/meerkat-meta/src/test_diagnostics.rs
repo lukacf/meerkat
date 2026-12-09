@@ -156,6 +156,13 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
     }
 }
 
+/// Hold this second registered Dispatch for the entire capture. Otherwise a
+/// thread without a subscriber can rebuild callsite interest from its empty
+/// default and cache `never`, even while the capture is active on another thread.
+pub(crate) fn capture_anchor() -> tracing::Dispatch {
+    tracing::Dispatch::new(tracing_subscriber::Registry::default())
+}
+
 pub(crate) async fn capture_warnings<T>(future: impl Future<Output = T>) -> (T, String) {
     use tracing::instrument::WithSubscriber;
 
@@ -166,9 +173,7 @@ pub(crate) async fn capture_warnings<T>(future: impl Future<Output = T>) -> (T, 
         .with_ansi(false)
         .without_time()
         .finish();
-    // A second registered Dispatch keeps callsite interest from being cached
-    // `never` by threads without a subscriber.
-    let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+    let _anchor = capture_anchor();
     let result = future.with_subscriber(subscriber).await;
     let log = String::from_utf8_lossy(
         &writer

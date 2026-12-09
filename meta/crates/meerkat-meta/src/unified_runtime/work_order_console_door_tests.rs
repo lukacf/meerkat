@@ -25,7 +25,9 @@
 //!   bytes as every other failure about an acceptor;
 //! - the caller is the signed-in principal, whatever the request names;
 //! - `meta/capabilities` lists the doors a caller may call and names the
-//!   two work order features.
+//!   work order features;
+//! - a list that says `all` is an operator's: it holds every order the
+//!   operator reads by its id, and any other caller is refused it.
 //!
 //! The fixture is the launch of the WorkGraph rows over a WorkGraph store in
 //! memory, as the reference application serves it to people who sign in.
@@ -1245,6 +1247,17 @@ async fn candidate_console(state: &tempfile::TempDir) -> (UnifiedRuntime, axum::
         Arc::new(MemoryWorkGraphStore::new()),
         definition.id.as_str(),
     );
+    candidate_console_over(state, definition, workgraph).await
+}
+
+/// [`candidate_console`], of the mob `definition` over the WorkGraph
+/// `workgraph`: a candidate launch beside a graph that can already hold
+/// what an earlier launch of the mob wrote.
+async fn candidate_console_over(
+    state: &tempfile::TempDir,
+    definition: meerkat_mob::MobDefinition,
+    workgraph: WorkGraphService,
+) -> (UnifiedRuntime, axum::Router) {
     let namespace = definition.id.to_string();
     let spec = crate::MobBootstrapSpec::ephemeral(
         definition,
@@ -6899,4 +6912,728 @@ async fn a_holders_hand_over_to_a_private_colleague_of_a_second_mob_is_answered_
          to nobody:\n{}",
         wrong.join("\n")
     );
+}
+
+// The rows of an operator's list of every order of its mob.
+//
+// `orders/list` takes `all: true`. An operator of the host (a caller with
+// `runtime.admin`; every caller where the host enforces no access control;
+// the host's own door) is then listed every order of the door's mob: the
+// orders it reads one by one by their ids, each as that read gives it. Who
+// may read which order does not change: any other caller is refused the
+// list with the console's own access refusal, lists its own orders without
+// the word, and reads another's order by its id as an id no order has. The
+// list writes nothing: a read-only console and a candidate launch serve
+// it.
+
+/// The feature a door names, in `meta/capabilities`, to a caller it serves
+/// the list that says `all`.
+const ALL_ORDERS_FEATURE: &str = "work_orders.all.v1";
+
+/// `orders` in the order of their ids. A list is newest first, and two
+/// orders of one row can be made within one tick of the store's clock.
+fn by_id(mut orders: Vec<Value>) -> Vec<Value> {
+    orders.sort_by_key(|order| order["id"].as_str().unwrap_or_default().to_string());
+    orders
+}
+
+/// The ids of `orders`.
+fn ids_of(orders: &[Value]) -> Vec<Value> {
+    orders.iter().map(|order| order["id"].clone()).collect()
+}
+
+/// The orders `person` lists on the desk's console with `all` and the
+/// members of `filter` beside it, in the order of their ids.
+async fn all_listed_to(desk: &Desk, person: &str, filter: Value) -> Vec<Value> {
+    let mut params = filter;
+    params["all"] = json!(true);
+    by_id(orders(&desk.ask(person, LIST, params).await))
+}
+
+/// An operator lists every order of its mob, where the list says `all`:
+/// the order between two members, the order a member took and ended, and
+/// the order a person offered a member. Each is the order as the operator
+/// reads it by its id, which it could before: who offered it, who took it,
+/// how it stands and how it ended, and no key of a party's input. An
+/// operator the rules name and an administrator are served alike, on the
+/// console that takes changes and on the read-only one, and so is the
+/// host's own door. A filter narrows the list, and a page's cursor
+/// continues it.
+#[tokio::test]
+async fn an_operator_lists_every_order_of_its_mob_as_it_reads_each_by_its_id() {
+    let desk = desk().await;
+    desk.seat("liaison").await;
+    desk.seat("clerk").await;
+    let held = desk
+        .order_between_members("liaison", "clerk", "liaison-hands-on")
+        .await;
+    let ended = desk
+        .order_between_members("liaison", "clerk", "liaison-hands-on-again")
+        .await;
+    let called_off = close_called_off_by(
+        &desk.host,
+        &desk.mob_id,
+        "clerk",
+        &ended,
+        "clerk-calls-it-off",
+    )
+    .await;
+    assert!(
+        called_off.starts_with("not refused: Ok(Committed"),
+        "the fixture: the clerk closes the second order: {called_off}"
+    );
+    let of_a_person = desk
+        .order_offered_by(MANAGER, "clerk", "manager-offers")
+        .await;
+    let made = [&held["id"], &ended["id"], &of_a_person["id"]];
+
+    for operator in [STEWARD, ROOT] {
+        // Each order as the operator reads it by its id: no new read.
+        let mut one_by_one = Vec::new();
+        for id in made {
+            one_by_one.push(desk.order_read_by(operator, id).await);
+        }
+        let one_by_one = by_id(one_by_one);
+        for order in &one_by_one {
+            assert_eq!(
+                order,
+                &without_input_identities(order),
+                "{operator} is shown no key of a party's input"
+            );
+        }
+        assert_eq!(
+            all_listed_to(&desk, operator, json!({})).await,
+            one_by_one,
+            "{operator} lists every order of the mob, each as it reads it by its id"
+        );
+        let on_the_read_only_console = ask(
+            &desk.read_only_console,
+            operator,
+            LIST,
+            json!({ "all": true }),
+        )
+        .await;
+        assert_eq!(
+            by_id(orders(&on_the_read_only_console)),
+            one_by_one,
+            "{operator} lists every order on the read-only console"
+        );
+    }
+
+    // What the list holds of each order: who offered it, who took it, how
+    // it stands and how it ended.
+    let listed = all_listed_to(&desk, ROOT, json!({})).await;
+    let of = |id: &Value| {
+        listed
+            .iter()
+            .find(|order| &order["id"] == id)
+            .unwrap_or_else(|| panic!("the list holds the order {id}: {listed:?}"))
+    };
+    for id in [&held["id"], &ended["id"]] {
+        assert_eq!(
+            of(id)["offerer"]["key"],
+            json!(member_key(&desk.mob_id, "liaison")),
+            "the list holds who offered the order"
+        );
+        assert_eq!(
+            of(id)["acceptor"]["key"],
+            json!(member_key(&desk.mob_id, "clerk")),
+            "the list holds who took the order"
+        );
+    }
+    assert_eq!(of(&held["id"])["state"], "accepted");
+    assert_eq!(
+        of(&ended["id"])["closure"]["outcome"],
+        "cancelled",
+        "the list holds how the order ended"
+    );
+    assert_eq!(
+        of(&of_a_person["id"])["offerer"]["key"],
+        principal_of(MANAGER)
+    );
+    assert_eq!(of(&of_a_person["id"])["state"], "offered");
+
+    // The host's own door is an operator's: it lists each order as it
+    // reads it by its id there.
+    let at_the_hosts_door = stdio(&desk.host, LIST, json!({ "all": true })).await;
+    assert_eq!(
+        ids_of(&by_id(orders(&at_the_hosts_door))),
+        ids_of(&listed),
+        "the host's own door lists every order of its mob"
+    );
+    let mut read_at_the_hosts_door = Vec::new();
+    for id in made {
+        let read = stdio(&desk.host, GET, json!({ "order_id": id })).await;
+        read_at_the_hosts_door.push(result(&read).clone());
+    }
+    assert_eq!(
+        by_id(orders(&at_the_hosts_door)),
+        by_id(read_at_the_hosts_door),
+        "the host's own door lists each order as it reads it by its id"
+    );
+    // The mark alone lists nothing: the host's list without the word is
+    // its own orders, as before, and it is a party of none.
+    for params in [json!({}), json!({ "all": false })] {
+        let plain = stdio(&desk.host, LIST, params.clone()).await;
+        assert_eq!(
+            result(&plain),
+            &json!({"orders": [], "next_cursor": null}),
+            "{params}: the host's own list without the word holds no order of others"
+        );
+    }
+
+    assert_eq!(
+        ids_of(&all_listed_to(&desk, ROOT, json!({ "states": ["accepted"] })).await),
+        vec![held["id"].clone()],
+        "a filter narrows the list"
+    );
+    let first = desk
+        .ask(ROOT, LIST, json!({ "all": true, "limit": 2 }))
+        .await;
+    let cursor = result(&first)["next_cursor"].clone();
+    assert!(
+        cursor.is_string(),
+        "a page of two orders of three names the next page: {first}"
+    );
+    let second = desk
+        .ask(
+            ROOT,
+            LIST,
+            json!({ "all": true, "limit": 2, "cursor": cursor }),
+        )
+        .await;
+    assert_eq!(result(&second)["next_cursor"], Value::Null, "{second}");
+    let mut pages = orders(&first);
+    assert_eq!(pages.len(), 2, "two orders on the first page: {pages:?}");
+    pages.extend(orders(&second));
+    assert_eq!(
+        ids_of(&by_id(pages)),
+        ids_of(&listed),
+        "the two pages hold the three orders, each once"
+    );
+    desk.host.shutdown().await;
+}
+
+/// A person who is no operator lists and reads what it could before, and
+/// no more: its own orders, and an order of two members as an id no order
+/// has. The list that says `all` is refused it with the console's own
+/// access refusal, in the bytes the read of the host's exchange is refused
+/// it in, on the console that takes changes and on the read-only one, and
+/// in the same bytes whether the mob holds orders or none. The
+/// right to view every member of every mob gives no list of their orders.
+/// A caller without `workgraph.view` is refused the list as every order
+/// read, an operator the rules name included.
+#[tokio::test]
+async fn a_person_who_is_no_operator_is_refused_the_list_of_every_order() {
+    let desk = desk().await;
+    // Asked while the mob holds no order: the refusal is compared below
+    // with the one given while it holds two.
+    let with_no_order = desk.ask(MANAGER, LIST, json!({ "all": true })).await;
+    desk.seat("liaison").await;
+    desk.seat("clerk").await;
+    let between = desk
+        .order_between_members("liaison", "clerk", "liaison-hands-on")
+        .await;
+    let own = desk
+        .order_offered_by(MANAGER, "clerk", "manager-offers")
+        .await;
+    let absent = absent_order();
+
+    let mut wrong = Vec::new();
+    // The refusal tells nothing of what the mob holds: the same bytes
+    // with orders as without.
+    let with_orders = desk.ask(MANAGER, LIST, json!({ "all": true })).await;
+    if with_orders != with_no_order || !refuses_the_access(&with_orders, "runtime.admin") {
+        wrong.push(format!(
+            "the manager is refused the list otherwise while the mob holds orders: {with_orders}\n  \
+             while it held none: {with_no_order}"
+        ));
+    }
+    // As before: its own orders, and nothing of the members' order.
+    let listed = orders(&desk.ask(MANAGER, LIST, json!({})).await);
+    if listed != vec![own.clone()] {
+        wrong.push(format!(
+            "the manager's list without the word is not its own orders: {:?}",
+            ids_of(&listed)
+        ));
+    }
+    let read = desk
+        .ask(MANAGER, GET, json!({ "order_id": between["id"] }))
+        .await;
+    let of_no_order = desk.ask(MANAGER, GET, json!({ "order_id": absent })).await;
+    if !no_such_order(&read, &between["id"])
+        || apart_from_the_order_named(&read, &between["id"])
+            != apart_from_the_order_named(&of_no_order, &absent)
+    {
+        wrong.push(format!(
+            "the manager reads the members' order otherwise than an id no order has: {read}"
+        ));
+    }
+
+    for person in [MANAGER, COLLEAGUE, VIEWER, ROAMER] {
+        for (console, named_console) in [
+            (&desk.console, "the console"),
+            (&desk.read_only_console, "the read-only console"),
+        ] {
+            let refused = ask(console, person, LIST, json!({ "all": true })).await;
+            let of_the_exchange = ask(console, person, EXCHANGES_GET, json!({})).await;
+            if !refuses_the_access(&refused, "runtime.admin")
+                || refused["error"] != of_the_exchange["error"]
+            {
+                wrong.push(format!(
+                    "{named_console} does not refuse {person} the list of every order as it \
+                     refuses it the exchange's read: {refused}\n  the exchange's read: \
+                     {of_the_exchange}"
+                ));
+            }
+        }
+    }
+    for person in [NOBODY, OPERATOR] {
+        let refused = desk.ask(person, LIST, json!({ "all": true })).await;
+        if !refuses_the_access(&refused, "workgraph.view") {
+            wrong.push(format!(
+                "{person}, without workgraph.view, is not refused the list by the access rules: \
+                 {refused}"
+            ));
+        }
+    }
+    desk.host.shutdown().await;
+    assert!(
+        wrong.is_empty(),
+        "a caller that is no operator lists or reads more than its own orders, or is refused \
+         otherwise than by the console's access refusal:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// On a console whose host enforces no access control every signed-in
+/// caller is an operator, as it is for the read of one order by its id: a
+/// list that says `all` holds the order of two members. A host that was
+/// given no access controller and a host whose rules are not enforced are
+/// served alike.
+#[tokio::test]
+async fn a_console_that_enforces_no_access_lists_every_order_to_every_signed_in_caller() {
+    for (rules, named_host) in [
+        (None, "a host with no access controller"),
+        (
+            Some(rules_not_enforced()),
+            "a host whose rules are not enforced",
+        ),
+    ] {
+        let desk = desk_with(rules).await;
+        desk.seat("liaison").await;
+        desk.seat("clerk").await;
+        let order = desk
+            .order_between_members("liaison", "clerk", "liaison-hands-on")
+            .await;
+        for person in [MANAGER, VIEWER] {
+            let by_its_id = desk.order_read_by(person, &order["id"]).await;
+            assert_eq!(
+                all_listed_to(&desk, person, json!({})).await,
+                vec![by_its_id],
+                "{named_host}: {person} lists the order as it reads it by its id"
+            );
+        }
+        desk.host.shutdown().await;
+    }
+}
+
+/// `all` is a boolean of the list. `false` reads as its absence: the
+/// caller's own orders, for an operator too. Any other value is invalid
+/// params, and so is the word beside a pair (`exchange`), which names
+/// another read. A list that says it and asks for the caller's own part
+/// (`mine`) is the caller's own. The pending list and the read by id do
+/// not take the word.
+#[tokio::test]
+async fn all_is_a_boolean_of_the_list_and_of_no_other_read() {
+    let desk = desk().await;
+    desk.seat("liaison").await;
+    desk.seat("clerk").await;
+    let order = desk
+        .order_between_members("liaison", "clerk", "liaison-hands-on")
+        .await;
+    let id = &order["id"];
+    let no_orders = json!({"orders": [], "next_cursor": null});
+
+    for params in [
+        json!({ "all": false }),
+        json!({ "all": null }),
+        json!({ "all": true, "mine": "offerer" }),
+    ] {
+        let listed = desk.ask(ROOT, LIST, params.clone()).await;
+        assert_eq!(
+            result(&listed),
+            &no_orders,
+            "{params}: the list is the operator's own orders"
+        );
+    }
+    // A caller that is no operator is not refused a list that does not ask
+    // for every order.
+    let own = desk.ask(MANAGER, LIST, json!({ "all": false })).await;
+    assert_eq!(result(&own), &no_orders, "{own}");
+
+    for (method, params) in [
+        (LIST, json!({ "all": "yes" })),
+        (LIST, json!({ "all": 1 })),
+        (LIST, json!({ "all": true, "exchange": NO_SUCH_PAIR })),
+        (PENDING, json!({ "all": true })),
+        (GET, json!({ "order_id": id, "all": true })),
+    ] {
+        let refused = desk.ask(ROOT, method, params.clone()).await;
+        assert_eq!(
+            error(&refused)["code"],
+            json!(-32602),
+            "{method} {params}: {refused}"
+        );
+    }
+    desk.host.shutdown().await;
+}
+
+/// A caller is an operator at each call, and a cursor grants nothing. An
+/// operator the rules name reads a first page of every order; the rule
+/// that made it an operator is then removed. Its next page, asked with the
+/// cursor of the first, is refused as the list is refused any caller that
+/// is no operator. The same cursor without the word continues the caller's
+/// own list, which holds no order of another's.
+#[tokio::test]
+async fn a_caller_that_is_an_operator_no_more_is_refused_the_next_page() {
+    let state = tempfile::tempdir().expect("a state directory");
+    let definition = definition("console-orders");
+    let workgraph = crate::workgraph_wiring::scoped_workgraph_service(
+        Arc::new(MemoryWorkGraphStore::new()),
+        definition.id.as_str(),
+    );
+    let mut host = launch_over(&state, definition, Arc::new(ItemWriter), workgraph).await;
+    let mob_id = host.mob_handle().mob_id().clone();
+    let rules = AccessController::new(access_rules()).expect("the controller");
+    host.set_access_controller(rules.clone());
+    let console = host.build_reference_app_router(sign_in(false));
+    let read_only_console = host.build_reference_app_router(sign_in(true));
+    let desk = Desk {
+        host,
+        mob_id,
+        console,
+        read_only_console,
+        _state: state,
+    };
+    desk.seat("liaison").await;
+    desk.seat("clerk").await;
+    for key in ["liaison-hands-on", "liaison-hands-on-again"] {
+        desk.order_between_members("liaison", "clerk", key).await;
+    }
+
+    let first = desk
+        .ask(STEWARD, LIST, json!({ "all": true, "limit": 1 }))
+        .await;
+    assert_eq!(orders(&first).len(), 1, "{first}");
+    let cursor = result(&first)["next_cursor"].clone();
+    assert!(cursor.is_string(), "the first page names the next: {first}");
+
+    rules
+        .delete_rule("operators")
+        .expect("the rule that names the operators is removed");
+    let next = desk
+        .ask(
+            STEWARD,
+            LIST,
+            json!({ "all": true, "limit": 1, "cursor": cursor }),
+        )
+        .await;
+    assert!(
+        refuses_the_access(&next, "runtime.admin"),
+        "the next page is judged by what the caller is at that call: {next}"
+    );
+    let own = desk
+        .ask(STEWARD, LIST, json!({ "limit": 1, "cursor": cursor }))
+        .await;
+    assert_eq!(
+        result(&own),
+        &json!({"orders": [], "next_cursor": null}),
+        "a cursor of the list of every order continues only the caller's own list"
+    );
+    desk.host.shutdown().await;
+}
+
+/// The orders of a second mob of the host are listed at that mob's door:
+/// an administrator, who may address every mob, lists the order of two of
+/// its members there, and not at the launch mob's door. A person who may
+/// address the second mob and is no operator is refused the list there as
+/// at the launch mob's door, and a person no rule lets address the mob is
+/// refused the mob itself.
+#[tokio::test]
+async fn the_orders_of_a_second_mob_are_listed_to_an_operator_at_its_door() {
+    let desk = desk().await;
+    let host = &desk.host;
+    let second = second_mob(host, definition("console-orders-listed")).await;
+    for member in ["liaison", "clerk"] {
+        seated(host, &second, member, BTreeMap::new()).await;
+    }
+    let item = item_held_by_the_member(host, &second, "liaison", "an item that is handed on").await;
+    let offered = as_member_of(host, &second, "liaison")
+        .await
+        .offer_order(
+            OfferWorkOrderRequest::transfer(
+                WorkOrderDesignation::local(member_key(&second, "clerk")),
+                item.0,
+                item.1,
+            ),
+            WorkAdmissionKey::new("liaison-hands-on").expect("a key"),
+        )
+        .await
+        .expect("the liaison's offer to the clerk is admitted");
+    let id = json!(offered.receipt().expect("the offer commits").order_id);
+    let there = |params: Value| naming(params, Some(&second));
+
+    let listed = desk.ask(ROOT, LIST, there(json!({ "all": true }))).await;
+    assert_eq!(
+        ids_of(&orders(&listed)),
+        vec![id.clone()],
+        "the administrator lists the order at the second mob's door"
+    );
+    assert_eq!(
+        orders(&listed)[0]["acceptor"]["key"],
+        json!(member_key(&second, "clerk")),
+        "{listed}"
+    );
+    let at_the_launch_mob = desk.ask(ROOT, LIST, json!({ "all": true })).await;
+    assert!(
+        orders(&at_the_launch_mob).is_empty(),
+        "an order of the second mob is no order of the launch mob: {at_the_launch_mob}"
+    );
+    let refused = desk.ask(ROAMER, LIST, there(json!({ "all": true }))).await;
+    assert!(
+        refuses_the_access(&refused, "runtime.admin"),
+        "a person who may address the mob and is no operator: {refused}"
+    );
+    let unaddressed = desk.ask(MANAGER, LIST, there(json!({ "all": true }))).await;
+    assert!(
+        refuses_the_mob(&unaddressed, second.as_str()),
+        "{unaddressed}"
+    );
+    shut_down(host, &[&second]).await;
+}
+
+/// `meta/capabilities` names the feature of the list that says `all` to a
+/// caller the list is served: one that may read orders and is an operator.
+/// It is named on the console that takes changes and on the read-only one,
+/// and to no other caller. A candidate launch serves the list: it writes
+/// nothing.
+#[tokio::test]
+async fn the_console_names_the_feature_of_the_list_of_every_order_to_an_operator() {
+    let desk = desk().await;
+    let mut wrong = Vec::new();
+    for (person, served) in [
+        (NOBODY, false),
+        (VIEWER, false),
+        (MANAGER, false),
+        (ROAMER, false),
+        (OPERATOR, false),
+        (STEWARD, true),
+        (ROOT, true),
+    ] {
+        for (console, named_console) in [
+            (&desk.console, "the console"),
+            (&desk.read_only_console, "the read-only console"),
+        ] {
+            let features = named(console, person, "feature_capabilities").await;
+            let times = features
+                .iter()
+                .filter(|name| *name == ALL_ORDERS_FEATURE)
+                .count();
+            if times != usize::from(served) {
+                wrong.push(format!(
+                    "{named_console} names {person} {ALL_ORDERS_FEATURE} {times} times, expected \
+                     {}",
+                    usize::from(served)
+                ));
+            }
+        }
+    }
+    desk.host.shutdown().await;
+
+    assert!(
+        !crate::rpc::candidate_launch_refuses(LIST, &json!({ "all": true }), None),
+        "a candidate serves the list that says all"
+    );
+    let state = tempfile::tempdir().expect("a state directory");
+    let (host, console) = candidate_console(&state).await;
+    let listed = ask(&console, STEWARD, LIST, json!({ "all": true })).await;
+    if listed.get("result") != Some(&json!({"orders": [], "next_cursor": null})) {
+        wrong.push(format!(
+            "a candidate launch does not serve the list that says all: {listed}"
+        ));
+    }
+    let refused = ask(&console, MANAGER, LIST, json!({ "all": true })).await;
+    if !refuses_the_access(&refused, "runtime.admin") {
+        wrong.push(format!(
+            "a candidate launch does not refuse the list to a caller that is no operator: \
+             {refused}"
+        ));
+    }
+    host.shutdown().await;
+    assert!(
+        wrong.is_empty(),
+        "the feature is named to other callers than those the list is served, or a candidate \
+         does not serve it:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// What the WorkGraph store of a row keeps, as the store itself answers and
+/// no door does: the record of each order of `ids`, the items of the graph,
+/// and the last entry of the item ledger. A read that writes anything of an
+/// order or of an item changes it.
+async fn store_as_kept(
+    store: &MemoryWorkGraphStore,
+    graph: &WorkGraphService,
+    ids: &[Value],
+) -> Value {
+    use meerkat::WorkGraphStore as _;
+
+    let realm = graph.default_realm_id().to_string();
+    let namespace = graph.default_namespace().clone();
+    let mut kept = Vec::new();
+    for id in ids {
+        let id: meerkat::WorkOrderId = serde_json::from_value(id.clone()).expect("the order's id");
+        let order = store
+            .get_order(&realm, &namespace, &id)
+            .await
+            .expect("the store reads the order")
+            .expect("the store keeps the order");
+        kept.push(serde_json::to_value(&order).expect("the order's record in JSON"));
+    }
+    let items = store
+        .list_items(meerkat::WorkItemFilter {
+            realm_id: Some(realm.clone()),
+            namespace: Some(namespace.clone()),
+            include_terminal: true,
+            ..Default::default()
+        })
+        .await
+        .expect("the store lists its items");
+    let last_item_event = store
+        .latest_event_seq(meerkat::WorkGraphEventFilter {
+            realm_id: Some(realm),
+            namespace: Some(namespace),
+            ..Default::default()
+        })
+        .await
+        .expect("the store reads its item ledger");
+    json!({
+        "orders": kept,
+        "items": serde_json::to_value(&items).expect("the items in JSON"),
+        "last_item_event": last_item_event,
+    })
+}
+
+/// The list of every order is a read: a read-only console and a candidate
+/// launch serve it, and nothing is written for it. What the WorkGraph store
+/// keeps (each order's record, the items, the last entry of the item
+/// ledger) is the same before the list and after it: asked whole and page
+/// by page by an operator, and refused a caller that is no operator. The
+/// candidate is a launch of the same mob beside the graph its earlier
+/// launch wrote, which is how a host starts one.
+#[tokio::test]
+async fn the_list_of_every_order_writes_nothing_on_a_read_only_console_or_a_candidate_launch() {
+    let state = tempfile::tempdir().expect("a state directory");
+    let mob = definition("console-orders");
+    let store = Arc::new(MemoryWorkGraphStore::new());
+    let graph = crate::workgraph_wiring::scoped_workgraph_service(store.clone(), mob.id.as_str());
+    let mut host = launch_over(&state, mob, Arc::new(ItemWriter), graph.clone()).await;
+    let mob_id = host.mob_handle().mob_id().clone();
+    host.set_access_controller(AccessController::new(access_rules()).expect("the controller"));
+    let console = host.build_reference_app_router(sign_in(false));
+    let read_only_console = host.build_reference_app_router(sign_in(true));
+    let desk = Desk {
+        host,
+        mob_id,
+        console,
+        read_only_console,
+        _state: state,
+    };
+    desk.seat("liaison").await;
+    desk.seat("clerk").await;
+    let between = desk
+        .order_between_members("liaison", "clerk", "liaison-hands-on")
+        .await;
+    let of_a_person = desk
+        .order_offered_by(MANAGER, "clerk", "manager-offers")
+        .await;
+    let made = [between["id"].clone(), of_a_person["id"].clone()];
+    let expected = ids_of(&by_id(vec![between, of_a_person]));
+    let listed_ids = |answer: &Value| ids_of(&by_id(orders(answer)));
+
+    // The read-only console, while the mob runs.
+    let before = store_as_kept(&store, &graph, &made).await;
+    for operator in [STEWARD, ROOT] {
+        let whole = ask(
+            &desk.read_only_console,
+            operator,
+            LIST,
+            json!({ "all": true }),
+        )
+        .await;
+        assert_eq!(
+            listed_ids(&whole),
+            expected,
+            "{operator} lists every order on the read-only console: {whole}"
+        );
+        let first = ask(
+            &desk.read_only_console,
+            operator,
+            LIST,
+            json!({ "all": true, "limit": 1 }),
+        )
+        .await;
+        let cursor = result(&first)["next_cursor"].clone();
+        assert!(cursor.is_string(), "a page of one names the next: {first}");
+        let second = ask(
+            &desk.read_only_console,
+            operator,
+            LIST,
+            json!({ "all": true, "limit": 1, "cursor": cursor }),
+        )
+        .await;
+        assert_eq!(orders(&second).len(), 1, "{second}");
+    }
+    let refused = ask(
+        &desk.read_only_console,
+        MANAGER,
+        LIST,
+        json!({ "all": true }),
+    )
+    .await;
+    assert!(refuses_the_access(&refused, "runtime.admin"), "{refused}");
+    assert_eq!(
+        store_as_kept(&store, &graph, &made).await,
+        before,
+        "the list of every order wrote something through the read-only console"
+    );
+    desk.host.shutdown().await;
+
+    // A candidate launch of the same mob, beside the graph that launch
+    // wrote. What the store keeps is read again once the candidate stands:
+    // the row is about the list, not about what a launch does.
+    let candidate_state = tempfile::tempdir().expect("a state directory");
+    let (candidate, console) = candidate_console_over(
+        &candidate_state,
+        definition("console-orders"),
+        graph.clone(),
+    )
+    .await;
+    let before = store_as_kept(&store, &graph, &made).await;
+    let listed = ask(&console, STEWARD, LIST, json!({ "all": true })).await;
+    assert_eq!(
+        listed_ids(&listed),
+        expected,
+        "a candidate launch lists every order of its mob: {listed}"
+    );
+    let refused = ask(&console, MANAGER, LIST, json!({ "all": true })).await;
+    assert!(refuses_the_access(&refused, "runtime.admin"), "{refused}");
+    assert_eq!(
+        store_as_kept(&store, &graph, &made).await,
+        before,
+        "the list of every order wrote something on a candidate launch"
+    );
+    candidate.shutdown().await;
 }

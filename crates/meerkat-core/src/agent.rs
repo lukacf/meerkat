@@ -1948,9 +1948,11 @@ impl ToolDispatchContext {
     /// When the dispatcher of this call started the timer its deadline
     /// counts from: the agent loop sets it for every call it dispatches,
     /// before the call's plan is resolved and before the call waits for a
-    /// dispatch slot. A tool that owns its wait reads it to end before that
-    /// deadline, whatever time the call spent before it reached the tool.
-    /// `None` when the dispatcher did not say.
+    /// dispatch slot. It is one instant for all the calls the loop
+    /// dispatches together (the tool calls of one answer of the model). A
+    /// tool that owns its wait reads it to end before that deadline,
+    /// whatever time the call spent before it reached the tool. `None` when
+    /// the dispatcher did not say.
     pub const fn dispatch_started(&self) -> Option<crate::time_compat::Instant> {
         self.dispatch_started
     }

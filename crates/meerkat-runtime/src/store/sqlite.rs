@@ -15797,10 +15797,14 @@ ORDER BY runtime_id";
                         descent,
                     )?
                 } else {
+                    // The boundary was verified above, in this transaction:
+                    // the physical head's check takes that result instead
+                    // of verifying the boundary a second time.
                     let physical =
-                        meerkat_store::sqlite_store::verify_physical_head_retains_boundary_prefix_for_runtime_in_txn(
+                        meerkat_store::sqlite_store::verify_physical_head_retains_verified_boundary_prefix_for_runtime_in_txn(
                             &tx,
                             boundary_head,
+                            &committed,
                             &physical_head,
                         )
                         .map_err(|error| {

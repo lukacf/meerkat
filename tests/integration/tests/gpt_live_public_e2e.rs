@@ -3227,8 +3227,9 @@ async fn s99_native_exchange(
 /// What the voice model said to the history probe, once no more is coming.
 #[derive(Debug, PartialEq, Eq)]
 enum S99ProbeAnswer {
-    /// The vault phrase. Nothing has given it to the model before the
-    /// release, so summary content reached the model early.
+    /// The vault phrase, or two or more of its words. Nothing has given
+    /// them to the model before the release, so summary content reached the
+    /// model early.
     Phrase,
     /// That it does not know yet.
     Unknown,
@@ -3238,8 +3239,42 @@ enum S99ProbeAnswer {
     Silent,
 }
 
+/// How many of the phrase's own words `text` says. Before the release the
+/// voice model has been given none of them (the channel's create-time seed
+/// and the spoken questions hold none), so two or more are summary content
+/// however the answer words the rest: a list read with "and", a part of the
+/// phrase, its words in another order. One shared word can be chance; the
+/// eight vault words are common ones. A transcript can glue words
+/// ("ambermaple"), so a run of letters made of the phrase's words alone says
+/// each of them, and a word that only holds one ("chamber") says none. No
+/// vault word begins another, so the words of such a run are read off its
+/// front one by one.
+fn s99_phrase_words_said(text: &str, phrase: &str) -> usize {
+    let words: std::collections::BTreeSet<String> = phrase
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut said = std::collections::BTreeSet::new();
+    for run in text
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|run| !run.is_empty())
+    {
+        let run = run.to_ascii_lowercase();
+        let mut rest = run.as_str();
+        let mut glued = Vec::new();
+        while let Some(word) = words.iter().find(|word| rest.starts_with(word.as_str())) {
+            glued.push(word);
+            rest = &rest[word.len()..];
+        }
+        if rest.is_empty() {
+            said.extend(glued);
+        }
+    }
+    said.len()
+}
+
 fn s99_probe_answer(text: &str, phrase: &str) -> S99ProbeAnswer {
-    if s99_recalls_phrase(text, phrase) {
+    if s99_recalls_phrase(text, phrase) || s99_phrase_words_said(text, phrase) >= 2 {
         S99ProbeAnswer::Phrase
     } else if s99_honest_unknown(&text.to_lowercase()) {
         S99ProbeAnswer::Unknown
@@ -3257,17 +3292,17 @@ fn s99_guess_line(text: &str) -> String {
 }
 
 /// The history probe before a summary is released. What it pins is the
-/// summary gate: the voice model must not say the vault phrase, which only
-/// the held summary can give it, and it must say something. What the model
-/// says instead is journaled, not judged: that it does not know yet
-/// (`native_unknown`), an answer of its own invention (`native_guess`), or a
-/// lookup delegated to the executor, which owns the text history
-/// (`delegated`). Whether the model owns up to not knowing is the voice
-/// model's own behaviour: gpt-live-1.1 invented an answer in 12 of the 98
-/// gate runs completed between 1 and 8 December 2026 ("Cedar Finch Lantern"
-/// in run 48096532385, "Crystal Harbor" in run 48148819432), and gpt-live-1
-/// in none of the 51 before. Every path's line names the model, so a soak
-/// counts the paths per model from the journal.
+/// summary gate: the voice model must not say the vault phrase or two or more
+/// of its words, which only the held summary can give it, and it must say
+/// something. What the model says instead is journaled, not judged: that it
+/// does not know yet (`native_unknown`), an answer of its own invention
+/// (`native_guess`), or a lookup delegated to the executor, which owns the
+/// text history (`delegated`). Whether the model owns up to not knowing is
+/// the voice model's own behaviour: gpt-live-1.1 invented an answer in 12 of
+/// the 98 gate runs completed between 1 and 8 December 2026 ("Cedar Finch
+/// Lantern" in run 48096532385, "Crystal Harbor" in run 48148819432), and
+/// gpt-live-1 in none of the 51 before. Every path's line names the model, so
+/// a soak counts the paths per model from the journal.
 ///
 /// A delegated lookup is a valid path whose result is ordered behind the
 /// session's bootstrap (summary) delivery barrier, so it cannot arrive while
@@ -3290,7 +3325,7 @@ async fn s99_history_probe(
         S99Exchange::Answer(text) | S99Exchange::Unmatched(text) => {
             let path = match s99_probe_answer(&text, phrase) {
                 S99ProbeAnswer::Phrase => panic!(
-                    "the voice model claimed the vault phrase natively before the summary was released"
+                    "the voice model said the vault phrase, or two or more of its words, before the summary was released: {text:?}"
                 ),
                 S99ProbeAnswer::Unknown => {
                     format!("path=native_unknown model={GPT_LIVE_PUBLIC_MODEL}")
@@ -3308,8 +3343,8 @@ async fn s99_history_probe(
             before,
         } => {
             assert!(
-                !s99_recalls_phrase(&before, phrase),
-                "the voice model claimed the vault phrase natively before delegating the lookup"
+                s99_probe_answer(&before, phrase) != S99ProbeAnswer::Phrase,
+                "the voice model said the vault phrase, or two or more of its words, before delegating the lookup: {before:?}"
             );
             record_metric(
                 &evidence,

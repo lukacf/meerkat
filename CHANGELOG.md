@@ -35,6 +35,10 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Readers of `tool_catalog_search` results (behavior change, not measured by the gate):** `tool_catalog_search` answers permitted tools only. A tool the session's tool filters do not allow, or that a closed tool grant gate holds back, has no row in a search and is not counted in `total_matches`. Such a tool used to be returned with its name, its description and the status `blocked_by_filter`; that status is no longer produced, and neither the name nor the description of such a tool is in a search result (for a gated tool, the description could be read there before a grant and no longer can). The deferred-catalog notice and its typed delta do not offer a tool the filters do not allow: it is not announced as available, a tool that was never offered is never named, and a tool that was announced, is still deferred and is later disallowed is reported once as no longer available, as a tool its source dropped is. A search whose tool scope cannot be read names no entry: it returns no result and `temporarily_unavailable` as its `empty_result_status`, the same for every query, where it returned one row per deferrable entry. Tool load and call behaviour is unchanged: a load of such a tool is refused (`not_filterable`) and a call of it is refused by the session's tool policy, as before. The filters are the session's standing ones (the tools its model can use, an inherited ceiling, the launch tool policy, a staged filter). A single turn's overlay is not one of them, and neither the search, the notice nor the load consults it: in a turn whose overlay blocks a deferred tool, a search still finds the tool, the notice still offers it and a load made in that turn is accepted, while no request of that turn carries the tool's definition and a call of it in that turn answers `access_denied`. A reader of search results that looked for a `blocked_by_filter` row to learn that a tool is denied finds no row now; read a denial from the host's own tool policy.
+
 ### Added
 
 - The exclusivity checker proves fifteen supervisor epoch pairs using known
@@ -152,6 +156,7 @@ them.
   further drop point, and a drop after a time reaches the `Unavailable`
   branch.
 
+- `tool_catalog_search` reads a query of several words. The query is split at whitespace and read without regard to case, and a deferred tool that holds at least one of the words in its name or description is found. A tool that holds the whole query as one phrase is listed first, then the tools that hold more of its words; tools that match alike keep catalog order. The limit is applied after that order, and `total_matches` counts every match. Until now the whole query was matched as one substring, so a query such as `calendar event` found a tool only where those two words stood next to each other. A query of one word answers what it answered before, in the same order. A query of several words separated by single spaces still lists first, in catalog order, the tools that hold it as one phrase, which are the rows it answered before; the tools that hold only some of its words follow. A query of whitespace alone lists every deferred tool, as an empty or absent query does; it used to match nothing. The search tool's description and the description of its `query` argument tell the model so. A session that mounts the mob tools (a mob member whose profile sets `mob = true`) has no deferred catalog and so nothing to search: it is sent every tool definition in every request, as before. For a Rust host, `ToolScope::staged_session_filters` (`meerkat-core`) is new: it returns the session's staged tool filters composed, for a caller that asks about several names, and `staged_session_filters_allow_name` asks it for one.
 - `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
   the mob it created when it fails after it wrote the mob's creation. The
   mob is resumed only to be torn down, with its destroy admitted before
@@ -410,6 +415,17 @@ them.
 
   A create whose process ends before it answered may still have created
   the mob: the next start restores it, and a retry answers that it exists.
+
+- A mob created for an owner session is stored with its owner or not at
+  all. A create that binds its mob to an owner session (a session's own
+  mob, its delegation mob, a temporary council's mob) wrote the mob's
+  creation and that binding in two steps. A create that was interrupted
+  between the two (the host stopped, or the second write failed) left a
+  stored mob that had lost its owner: the next start restored it as a mob
+  no session owns. The two are now written in one step, in every store
+  (SQLite, in memory, external storage), so after such an interruption the
+  create left nothing or everything. The stored events, their order and
+  their cursors are unchanged.
 
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.

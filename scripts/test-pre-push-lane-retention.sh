@@ -11,7 +11,17 @@
 # retention only after a passed gate.
 #
 # Offline and file-only: the fake cache layout lives under a temp root.
+#
+# The test runs from the push hook, so it holds on a host it shares
+# (scripts/test-pre-push-lane-retention-shared-host.sh): it takes neither
+# retention setting from the shell that runs it, and it names its lanes for
+# this run only.
 set -euo pipefail
+
+# The pruner and the dispatcher take the lane budget and the idle window from
+# these two settings, and the shell that pushes may hold either. Every command
+# below gives the pruner what its case needs, and nothing of the caller's.
+unset MEERKAT_PRE_PUSH_KEEP_LANES MEERKAT_PRE_PUSH_LANE_IDLE_SECS
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PRUNER="${REPO_ROOT}/scripts/pre-push-prune-lanes.sh"
@@ -138,15 +148,29 @@ git -C "$SOURCE_REPO" -c user.name=Meerkat -c user.email=meerkat@example.invalid
 
 mkdir -p "$WORKTREES" "$TOOLCHAIN_OLD" "$TOOLCHAIN_NEW" "$OUTSIDE_ROOT"
 
+# Each run names its lanes for itself. The pruner keeps a lane that any live
+# process on the host names, by its path or by its bare lane id, so two runs
+# that named their lanes alike (two pushes at once on one host) would keep
+# each other's. The first twelve hex digits of an id are this run's own; the
+# last four tell the run's lanes apart. (The lane-shaped names below that are
+# no lanes, a file, a symlink and rename residue, are the same in every run:
+# the pruner asks no process about them.)
+RUN_ID="$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+[[ "$RUN_ID" =~ ^[0-9a-f]{12}$ ]] ||
+  fail "could not draw twelve hex digits for this run's lane ids" "drawn: ${RUN_ID}"
+lane_id() {
+  printf 'pre-push-%s%s' "$RUN_ID" "$1"
+}
+
 # Idle window is 6 hours (360 min) by default; "old" below means well past it.
-LANE_A="pre-push-aaaaaaaaaaaaaaaa" # oldest orphan
-LANE_B="pre-push-bbbbbbbbbbbbbbbb" # second-oldest orphan
-LANE_C="pre-push-cccccccccccccccc" # newest peer: used 10 min ago, unlocked
-LANE_D="pre-push-dddddddddddddddd" # the caller's own lane, stamped old on purpose
-LANE_E="pre-push-eeeeeeeeeeeeeeee" # oldest of all, but its dispatcher lock is live
-LANE_F="pre-push-ffffffffffffffff" # old stamp, but a build artifact changed 1 min ago
-LANE_G="pre-push-1111111111111111" # old, unlocked, but a live process names it
-LANE_H="pre-push-2222222222222222" # old, unlocked, but a live process has cwd inside
+LANE_A="$(lane_id aaaa)" # oldest orphan
+LANE_B="$(lane_id bbbb)" # second-oldest orphan
+LANE_C="$(lane_id cccc)" # newest peer: used 10 min ago, unlocked
+LANE_D="$(lane_id dddd)" # the caller's own lane, stamped old on purpose
+LANE_E="$(lane_id eeee)" # oldest of all, but its dispatcher lock is live
+LANE_F="$(lane_id ffff)" # old stamp, but a build artifact changed 1 min ago
+LANE_G="$(lane_id 1111)" # old, unlocked, but a live process names it
+LANE_H="$(lane_id 2222)" # old, unlocked, but a live process has cwd inside
 
 # Targets: two toolchain generations under one repo; retention ranks across
 # both so a toolchain bump still bounds the total.
@@ -395,9 +419,9 @@ dispatch_lane_target="$(cd "$DISPATCH_REPO" && XDG_CACHE_HOME="$DISPATCH_CACHE" 
 [[ "$dispatch_lane_target" == "${DISPATCH_CACHE}/"* ]] ||
   fail "dispatcher fixture escaped its temporary cache" "$dispatch_lane_target"
 dispatch_toolchain_dir="$(dirname "$dispatch_lane_target")"
-PEER_X="pre-push-7777777777777777"
-PEER_Y="pre-push-8888888888888888"
-PEER_Z="pre-push-9999999999999999"
+PEER_X="$(lane_id 7777)"
+PEER_Y="$(lane_id 8888)"
+PEER_Z="$(lane_id 9999)"
 make_target "$dispatch_toolchain_dir" "$PEER_X" 9000
 make_target "$dispatch_toolchain_dir" "$PEER_Y" 8000
 make_target "$dispatch_toolchain_dir" "$PEER_Z" 7000

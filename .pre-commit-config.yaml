@@ -228,7 +228,7 @@ repos:
       # The retention contract above runs on every push: in whatever shell
       # pushes, and beside whatever else the host is doing. This one runs it
       # in a shell that holds the pruner's two settings and twice at once
-      # (about 20 s), when a push changes the test or the pruner.
+      # (16 to 28 s here), when a push changes the test or the pruner.
       - id: pre-push-lane-retention-shared-host-contract
         name: pre-push lane retention contract holds under a caller's settings and beside another run
         entry: scripts/test-pre-push-lane-retention-shared-host.sh

@@ -1539,7 +1539,10 @@ ready, to finish, and first "Finished N of M" while finished items are
 hidden (the gateway says how many finished, not how each one ended) or
 "Done N of M" with them shown. While finished items are hidden, a goal's card
 and frame say how many of its items are open ("3 open"); with them shown
-they say how many are done ("1 of 4 done").
+they say how many are done ("1 of 4 done"). An item is ready when the gateway
+calls it ready at the read, unless a link among the items read shows it as
+still blocked; the blocker count an item stores, which the runtime writes
+when it checks that item, is not read.
 
 While finished items are hidden the panel holds none of them, and three
 things read differently than with them shown. An open item that waits on a
@@ -1586,7 +1589,13 @@ counts such links, and "Draw every link between goals" in the panel menu
 draws them all. Selecting a card opens the same drawer. **Show its
 dependencies** in the drawer (from either view) redraws the picture as that
 one item with everything that blocks it and everything it blocks, across
-goals, and **Back to all work** returns. The wheel scrolls the picture, Ctrl
+goals. That picture opens as Fit shows it.
+On a pane too narrow to hold the drawer beside it (under 900 px) the drawer
+closes as the picture opens; on a wider pane the drawer stays beside the
+picture. **Back to all work** returns, with the item brought back into view.
+The keyboard focus follows each way: to the item's card, or to the drawer
+where one opens with the picture. A click on a card, or Enter on it, opens
+that item's drawer again. The wheel scrolls the picture, Ctrl
 or Cmd with the wheel zooms, dragging the background pans, and Fit shows the
 whole picture down to a quarter of full size (of a picture taller than that,
 its top). The Graph draws at most 300 cards: when more are shown it
@@ -1617,7 +1626,9 @@ are read again when an item joined or left the unfinished ones, and for a
 person's own refresh: the refresh button, a change they make in the panel,
 docking the panel. An item that is created and finished between two reads
 never joins the unfinished ones as the panel sees them: it is counted with the
-next count, and the refresh button counts at once. A change of the layout while the panel stays on screen
+next count. While signals that the ledger changed keep coming, the finished
+items are counted again once the last count is a minute old; the refresh
+button counts at once. A change of the layout while the panel stays on screen
 reads the unfinished items once. With finished items shown: the 1,000 most recently updated
 items of every status and, when the ledger holds more, the unfinished items
 in a second read, so that open work is never left out for a long history; a

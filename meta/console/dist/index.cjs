@@ -32961,6 +32961,19 @@ function DrawerLayout({
     ] }) : null
   ] }) });
 }
+function drawerLayoutCoversMain(root4) {
+  if (!root4) return false;
+  const layout = root4.matches(".cc-drawer-layout") ? root4 : root4.querySelector(".cc-drawer-layout");
+  const inner = layout?.querySelector(":scope > .cc-drawer-layout__inner");
+  const drawer = inner?.querySelector(":scope > .cc-drawer-layout__drawer");
+  const main = inner?.querySelector(":scope > .cc-drawer-layout__main");
+  if (!drawer || !main) return false;
+  const drawerBox = drawer.getBoundingClientRect();
+  if (drawerBox.width <= 0 || drawerBox.height <= 0) return false;
+  const mainBox = main.getBoundingClientRect();
+  if (mainBox.width <= 0 || mainBox.height <= 0) return true;
+  return drawerBox.left < mainBox.right - 1;
+}
 function DetailDrawer({
   title,
   mark: mark2,
@@ -54464,7 +54477,7 @@ var GraphView = import_react48.default.forwardRef(function GraphView2(props, ref
     setViewport((current) => zoomAt(current, factor, size.width / 2, size.height / 2), true);
   }, [setViewport, size.width, size.height]);
   const reveal = import_react48.default.useCallback((id) => {
-    const box = boxesRef.current.get(id);
+    const box = layoutRef.current.nodes.get(id) ?? boxesRef.current.get(id);
     if (!box || size.width <= 0) return;
     setViewport((current) => revealViewport(current, { x: box.x, y: box.y, w: Math.max(box.w, 24 / current.scale), h: Math.max(box.h, 24 / current.scale) }, size.width, size.height), false);
   }, [setViewport, size.width, size.height]);
@@ -58558,10 +58571,6 @@ function linkId(kind, from, to) {
 function textId(value) {
   return typeof value === "string" ? value : "";
 }
-function storedBlockerCount(item) {
-  const count3 = item.machine_state?.unresolved_blocker_count;
-  return typeof count3 === "number" && Number.isFinite(count3) ? count3 : 0;
-}
 function workGraphBlockerResolved(blocker) {
   return Boolean(blocker) && workGraphItemStatus(blocker) === "completed";
 }
@@ -58790,7 +58799,7 @@ function buildWorkGraphModel(input) {
     const parentId = parentOf.get(id) ?? null;
     const ownFrame = frameId === id;
     const breadcrumb = !ownFrame && parentId && parentId !== frameId ? byId.get(parentId)?.title || "Untitled work item" : null;
-    const ready = readySet ? readySet.has(id) && unresolvedBlockerIds.length === 0 && storedBlockerCount(item) === 0 : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), now3);
+    const ready = readySet ? readySet.has(id) && unresolvedBlockerIds.length === 0 : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), now3);
     const waitsUnseen = readySet !== null && status === "open" && !readySet.has(id) && clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), readAt);
     items.set(id, {
       id,
@@ -66439,6 +66448,7 @@ function workGraphItemReadRefused(error48) {
   if (rpc2.code === -32030) return true;
   return rpc2.code === -32e3 && rpc2.data?.kind === "workgraph_error";
 }
+var WORKGRAPH_COUNT_AGE_MS = 6e4;
 function sameIds(left, right) {
   if (!left || left.size !== right.size) return false;
   for (const id of right) if (!left.has(id)) return false;
@@ -66487,21 +66497,24 @@ async function readWorkGraphPanel(read, options) {
     return {
       ledger: held2.ledger,
       finishedCounts: null,
-      memory: { countedIds: null, finishedCounts: null, unreadable: held2.unreadable, keptItems: held2.keptItems },
+      memory: { countedIds: null, finishedCounts: null, countedAt: null, unreadable: held2.unreadable, keptItems: held2.keptItems },
       kept: held2.kept
     };
   }
   const workingSet = await readWorkGraphWorkingSet(read, options.limit);
   const ids = idsOf(workingSet.items);
   const previous3 = options.previous;
-  const due = options.counts === "always" || !previous3?.finishedCounts || !sameIds(previous3.countedIds, ids);
+  const now3 = (options.now ?? Date.now)();
+  const aged = typeof options.countsOlderThanMs === "number" && typeof previous3?.countedAt === "number" && now3 - previous3.countedAt >= options.countsOlderThanMs;
+  const due = options.counts === "always" || !previous3?.finishedCounts || !sameIds(previous3.countedIds, ids) || aged;
   const finishedCounts = due ? await readWorkGraphFinishedCounts(read, workingSet.liveTotal) : previous3.finishedCounts;
   const countedIds = due ? finishedCounts ? ids : null : previous3.countedIds;
+  const countedAt = due ? finishedCounts ? now3 : null : previous3.countedAt ?? null;
   const held = await keepItems(workingSet, options);
   return {
     ledger: held.ledger,
     finishedCounts,
-    memory: { countedIds, finishedCounts, unreadable: held.unreadable, keptItems: held.keptItems },
+    memory: { countedIds, finishedCounts, countedAt, unreadable: held.unreadable, keptItems: held.keptItems },
     kept: held.kept
   };
 }
@@ -66571,6 +66584,7 @@ function createWorkGraphRefreshSchedule(options) {
   let timer3 = null;
   let inFlight = false;
   let owed = null;
+  let ledgerSignalled = false;
   let lastEnd = null;
   let lastDuration = 0;
   const startFor = (kind) => {
@@ -66597,6 +66611,8 @@ function createWorkGraphRefreshSchedule(options) {
   const run = () => {
     inFlight = true;
     const started = clock3.now();
+    const cause = { ledger: ledgerSignalled };
+    ledgerSignalled = false;
     const done = () => {
       inFlight = false;
       lastEnd = clock3.now();
@@ -66609,7 +66625,7 @@ function createWorkGraphRefreshSchedule(options) {
     };
     let flight;
     try {
-      flight = Promise.resolve(options.refresh());
+      flight = Promise.resolve(options.refresh(cause));
     } catch (error48) {
       flight = Promise.reject(error48);
     }
@@ -66617,6 +66633,7 @@ function createWorkGraphRefreshSchedule(options) {
   };
   return {
     signal(kind = "ledger") {
+      if (kind === "ledger") ledgerSignalled = true;
       if (inFlight) {
         owed = owed === "ledger" || kind === "ledger" ? "ledger" : "activity";
         return;
@@ -66635,6 +66652,7 @@ function createWorkGraphRefreshSchedule(options) {
     },
     stop() {
       owed = null;
+      ledgerSignalled = false;
       if (timer3) {
         clock3.clear(timer3.handle);
         timer3 = null;
@@ -90510,13 +90528,35 @@ function WorkGraphGraphView({
   const selection = import_react93.default.useMemo(() => selectedId ? [selectedId] : [], [selectedId]);
   const pendingReveal = import_react93.default.useRef(null);
   const focusKey = graph.focus?.id ?? null;
-  const shownFocus = import_react93.default.useRef(focusKey);
+  const shownFocus = import_react93.default.useRef(null);
   import_react93.default.useEffect(() => {
-    if (shownFocus.current === focusKey) return;
+    if (shownFocus.current === focusKey) return void 0;
+    const from = shownFocus.current;
     const leaving = focusKey === null;
     shownFocus.current = focusKey;
-    graphRef.current?.fit();
-    if (leaving && selectedId) pendingReveal.current = selectedId;
+    const focusLost = () => typeof document !== "undefined" && (document.activeElement === null || document.activeElement === document.body);
+    if (leaving) {
+      graphRef.current?.fit();
+      const back = selectedId ?? (from && graph.nodes.some((node2) => node2.id === from) ? from : null);
+      if (back) {
+        pendingReveal.current = back;
+        if (focusLost()) graphRef.current?.focusNode(back);
+      }
+      return void 0;
+    }
+    const show = () => {
+      graphRef.current?.fitAll();
+      if (focusLost()) graphRef.current?.focusNode(focusKey);
+    };
+    show();
+    if (typeof requestAnimationFrame !== "function") return void 0;
+    let frames = 2;
+    let frame2 = requestAnimationFrame(function again() {
+      show();
+      frames -= 1;
+      if (frames > 0) frame2 = requestAnimationFrame(again);
+    });
+    return () => cancelAnimationFrame(frame2);
   }, [focusKey, selectedId]);
   import_react93.default.useEffect(() => {
     if (revealRequest) pendingReveal.current = revealRequest.id;
@@ -91148,6 +91188,10 @@ function WorkGraphPanel({
     setSelectedId(itemId2);
     if (itemId2) setActivityOpen(false);
   };
+  const showDependencies = (itemId2) => {
+    if (itemId2 !== null && drawerLayoutCoversMain(measureRef.current?.closest(".workgraph"))) select(null);
+    setFocusChoice(itemId2);
+  };
   const [revealRequest, setRevealRequest] = import_react94.default.useState(null);
   const focusWorkItem = (itemId2) => {
     setViewMode("graph");
@@ -91389,7 +91433,7 @@ function WorkGraphPanel({
         openedGoals,
         onToggleGoal: (goalId) => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !openedGoals.has(goalId))),
         focusId,
-        onFocus: setFocusChoice,
+        onFocus: showDependencies,
         crossFrameLinks: allLinks ? "all" : "selected",
         highlightCriticalPath,
         density: density === "compact" || width !== null && width < 600 ? "compact" : "comfortable",
@@ -91508,8 +91552,8 @@ function WorkGraphPanel({
             handlers: handlers2,
             onSelect: select,
             onFocus: (itemId2) => {
+              showDependencies(itemId2);
               setViewMode("graph");
-              setFocusChoice(itemId2);
             }
           }
         ) : null,
@@ -101973,7 +102017,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "979516c8ed78".trim() : "";
+  const named = true ? "47aabb002bb1".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -107033,7 +107077,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const workGraphRefreshScheduleRef = import_react111.default.useRef(null);
   if (!workGraphRefreshScheduleRef.current) {
     workGraphRefreshScheduleRef.current = createWorkGraphRefreshSchedule({
-      refresh: () => workGraphSignalRefreshRef.current()
+      refresh: (cause) => workGraphSignalRefreshRef.current(cause)
     });
   }
   const readWorkGraphActivityData = import_react111.default.useCallback(() => panelRefreshFlight("workgraph-activity:".concat(panelRuntimeKey), async () => {
@@ -107067,7 +107111,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }));
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
-  const refreshWorkGraphData = import_react111.default.useCallback((by = "person") => panelRefreshFlight("workgraph:".concat(panelRuntimeKey), async () => {
+  const refreshWorkGraphData = import_react111.default.useCallback((by = "person", ledgerSignal = false) => panelRefreshFlight("workgraph:".concat(panelRuntimeKey), async () => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
@@ -107088,6 +107132,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             limit: WORKGRAPH_SNAPSHOT_LIMIT,
             finished,
             counts: by === "owed" ? "changed" : "always",
+            countsOlderThanMs: by === "owed" && ledgerSignal ? WORKGRAPH_COUNT_AGE_MS : null,
             previous: workGraphReadMemoryRef.current,
             keep: [...workGraphKeptItemsRef.current.values()],
             readItem: async (id) => {
@@ -107165,7 +107210,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
-  workGraphSignalRefreshRef.current = () => refreshWorkGraphData("owed");
+  workGraphSignalRefreshRef.current = (cause) => refreshWorkGraphData("owed", cause.ledger);
   const setWorkGraphWantsFinished = import_react111.default.useCallback((want, pane) => {
     const wishes = workGraphFinishedWishesRef.current;
     if (!want) {

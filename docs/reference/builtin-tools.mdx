@@ -525,7 +525,10 @@ bounded result, and retires the helper. The tool owns its wait:
   exact member the call seated: the caller's other work, the helper of another
   call, and a later member under the same member id are not touched. A helper
   whose turn completed before the cancel reached it is answered as a completed
-  call.
+  call, whenever the call learns of it while it still waits: the call goes on
+  waiting for the turn's end beside the cleanup, and once the helper is gone
+  for as long as it waits for a helper's end. A call whose own wait ends
+  first answers the typed error with what became of the helper.
 - **A slow retirement does not cost a completed turn.** Once the helper's
   turn has completed, the call returns its result, whatever the helper's
   retirement then does. The call waits for that retirement as long as it

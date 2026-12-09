@@ -59,21 +59,24 @@ test("only a present and completed blocker resolves", () => {
   assert.equal(target.ready, false);
 });
 
-test("ready comes from the server's ready ids, cross-checked against blockers and the stored count", () => {
+test("ready comes from the server's ready ids, cross-checked against the blockers the snapshot holds", () => {
   const items = [
     item("free", at(0)),
     item("waiting", at(1)),
     item("blocker", at(2), { status: "in_progress" }),
-    item("stale", at(3), { machine_state: { unresolved_blocker_count: 2 } }),
+    item("counted", at(3), { machine_state: { unresolved_blocker_count: 2 } }),
   ];
   const edges = [blocks("blocker", "waiting")];
-  const model = buildWorkGraphModel({ items, edges, readyItemIds: ["free", "waiting", "stale"], now: NOW });
+  const model = buildWorkGraphModel({ items, edges, readyItemIds: ["free", "waiting", "counted"], now: NOW });
   assert.equal(model.readySource, "server");
   assert.equal(model.items.get("free")!.ready, true);
   assert.equal(model.items.get("waiting")!.ready, false, "an unresolved blocker in the snapshot overrides the set");
-  assert.equal(model.items.get("stale")!.ready, false, "a stored unresolved count overrides the set");
+  // The count an item stores is what the runtime counted when it last
+  // checked that item (at a claim, or at a host's readiness sweep). The
+  // ready ids are its word at this read, judged from every item and link.
+  assert.equal(model.items.get("counted")!.ready, true, "a stored blocker count does not override the set");
   assert.equal(model.items.get("blocker")!.ready, false, "items outside the set are not ready");
-  assert.equal(model.counts.ready, 1);
+  assert.equal(model.counts.ready, 2);
 
   // An empty set is an answer, not a missing field: nothing is ready.
   const none = buildWorkGraphModel({ items, edges, readyItemIds: [], now: NOW });

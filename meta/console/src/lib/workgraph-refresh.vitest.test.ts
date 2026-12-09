@@ -63,18 +63,21 @@ function fakeClock() {
 function harness(durationMs: number) {
   const time = fakeClock();
   const starts: number[] = [];
+  /// What each refresh was told of the signals it answers.
+  const causes: Array<{ ledger: boolean }> = [];
   const state = { durationMs, fail: false };
   const schedule = createWorkGraphRefreshSchedule({
     clock: time.clock,
-    refresh: () => {
+    refresh: (cause) => {
       starts.push(time.now());
+      causes.push(cause);
       const failing = state.fail;
       return new Promise<void>((resolve, reject) => {
         time.clock.set(() => (failing ? reject(new Error("the read failed")) : resolve()), state.durationMs);
       });
     },
   });
-  return { ...time, starts, state, schedule };
+  return { ...time, starts, causes, state, schedule };
 }
 
 describe("the WorkGraph panel's refresh schedule", () => {
@@ -209,6 +212,32 @@ describe("the WorkGraph panel's refresh schedule", () => {
     await advance(60_000);
     // Owed by the ledger's signal: the short floor, not the long one.
     expect(starts).toEqual([250, 2650]);
+  });
+
+  it("tells each refresh whether a signal about the ledger is among those it answers", async () => {
+    const { schedule, causes, advance } = harness(400);
+    // Activity alone.
+    schedule.signal("activity");
+    await advance(1000);
+    expect(causes).toEqual([{ ledger: false }]);
+    // Activity planned the next one, and a signal about the ledger came
+    // before it started: the refresh answers both.
+    await advance(20_000);
+    schedule.signal("activity");
+    await advance(100);
+    schedule.signal("ledger");
+    await advance(1000);
+    expect(causes).toEqual([{ ledger: false }, { ledger: true }]);
+    // A signal about the ledger during a refresh belongs to the next one,
+    // and once answered it is not told again.
+    await advance(20_000);
+    schedule.signal("activity");
+    await advance(300);
+    schedule.signal("ledger");
+    await advance(20_000);
+    schedule.signal("activity");
+    await advance(1000);
+    expect(causes).toEqual([{ ledger: false }, { ledger: true }, { ledger: false }, { ledger: true }, { ledger: false }]);
   });
 
   it("keeps going after a refresh that failed", async () => {

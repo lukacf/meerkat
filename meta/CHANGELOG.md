@@ -37,6 +37,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - A member can read and answer the memory steward's usage-audit verdicts on its own records. Where the steward is enabled, the `memory` tool has two more actions: `verdicts` lists, in pages, the member's own records that an open `dead_weight` verdict stands against, each whole with its usage figures, and `keep` with a `reason` settles the open verdicts of one record with that reason and the member's name. Both act on the scope the host bound the tool to, so a member reads and settles nothing of another member, and the steward's own rationale is not shown to it. The usage audit does not judge a kept revision again until the record is rewritten, and a purge blanks the reason of a keep with the record it is about. A keep is the member's own judgment of its record and follows the rule of its memory writes: while they are held for review (its session read untrusted content, or `llm_writes` is `"quarantined"`), the keep is not applied, the member is told so and why, and the verdict stays open on the list a person reads. Where `llm_writes` is `"quarantined"`, that is every member's keep: no member's keep is applied there, and a verdict is answered by the application's keep or by a rewrite or a forget of the record. Without a steward the tool's name, description and input schema are unchanged. See [Usage-audit verdicts](docs/concepts/memory.mdx#usage-audit-verdicts).
+- Agent memory: a record can hold a review-by time, the time after which it
+  is due for a second look. A record whose time has passed is still stored,
+  recalled, injected and listed. It is placed after the records whose time
+  has not passed and the records that hold none: in a recall, and so in the
+  records injected when an agent is built and on each turn, in the manifest,
+  and in the memory index an agent is given. Where a bound leaves no room
+  for every record, the ones past their time are the first left out.
+  Nothing is deleted, withdrawn or hidden by a time, and a store in which
+  no record holds one orders and answers exactly as before.
+  - An agent sets, moves and clears the time of its own records with the
+    `memory` tool: `review_by` on `remember` and `update`, an RFC 3339
+    date-time or date (a date stands for the end of that day in UTC), and
+    `"none"` in an `update` to clear it. An `update` may name `review_by`
+    alone, which writes no revision and so settles no open verdict of the
+    usage audit. `recall` shows `review_by` on a record that holds a time.
+    Every other action refuses a call that names `review_by` and does
+    nothing. A deployment that configures nothing sees its agents' tool
+    definitions change once: the input schema of the `memory` tool gains
+    this one optional argument. The tool's name and description are the
+    released ones.
+  - A host does it with `review_by_ms` on `meta/agent_memory/remember` and
+    `meta/agent_memory/update`, on the stdio gateway and on the Console's
+    RPC: milliseconds since the Unix epoch set or move the time, `null`
+    clears it, and a request without the member keeps it. The answer
+    carries `review_by_ms`, and a manifest row and a recalled record carry
+    it where the record holds a time. Python: `review_by_ms` and
+    `clear_review_by`; TypeScript: `reviewByMs`.
+  - The record is written first and its time second. Where the time cannot
+    be stored, the record write stands and the answer says so:
+    `review_by_not_stored` with the reason and `review_by_not_stored_kind`
+    with its token, and the tool says it in its answer.
+  - A session whose memory writes are held for review (it has read
+    untrusted content, or `llm_writes` is `"quarantined"`) sets, moves and
+    clears no time: a time changes which records a reader is shown first,
+    and it has no held form that a review could release. This is decided
+    from the gateway's own record of the session and the write posture,
+    never from what the call says. A call that names only a time is refused
+    with a typed tool error (`data.kind` is `review_by_held`) that names the
+    gate's reason and nothing of the record. A host's call is not held.
+  - The time is the record's: it stays with the record across updates, and
+    forgetting or purging the record drops it.
+  - The bundled SQLite store keeps the times in storage of their own in the
+    realm's memory database, which the first stored time creates. Opening a
+    store and reading from it create nothing, also on a candidate launch,
+    so a database in which no time was set is the file it was. An earlier
+    release opens a database that holds times and shows none of them.
+    `meta/storage/doctor` lists the new storage among a realm database's
+    schema domains and has no finding about it, and `meta_gateway
+    storage-migrate` reports it without changing it.
+  - A step back to this release from a later one that changed the storage
+    of the times leaves memory working without times: this release reads
+    no time from storage of a later version, orders records as before
+    review-by times, refuses to set, move or clear a time there (typed,
+    with both versions named), logs one warning for each such realm
+    database it opens, and reports it in `meta/storage/doctor`
+    (`memory-review-by-later-version`). The stored times are not touched.
+  - For an embedder: `AgentMemoryProvider` has two new provided methods,
+    `set_review_by` (refused as unsupported by default) and `review_by_of`
+    (no times by default), so an existing provider compiles unchanged and
+    keeps no times. `ReviewByOutcome` and `RecordReviewBy` are their types.
+  - Not included: the Console's Memory panel does not show the time, and
+    neither does the tool's `verdicts` action on the records it lists. The
+    memory steward and the distiller set no time and are shown none; the
+    manifest they read lists the records past their time after the others,
+    as every manifest does.
+  - See [Review-by times](docs/concepts/memory.mdx#review-by-times).
 - Rust: `AgentMemoryProvider::open_verdicts`, `keep_record` and `supports_verdict_review`, `StewardStore::kept_revisions` and `MemoryPanelStore::kept_dream_audit_verdicts` are provided methods (the bundled SQLite store implements them), with the types of `memory::verdicts` (`VerdictResolution`, `ReadResolution`, `OpenVerdictsPage`, `RecordUnderVerdict`, `OpenVerdictCursor`, `VerdictKeepReceipt`, `KeepNotApplied`). A custom provider, steward store or panel store compiles unchanged and offers none of it.
 - Hosts read and answer the same verdicts for an identity they name: `meta/agent_memory/verdicts` lists its records under an open usage-audit verdict in pages, each whole with its usage figures and each verdict's rationale, and `meta/agent_memory/keep` answers that a record is kept, recorded as the application's or, with `resolver: "member"`, as the identity's. A keep recorded as the identity's follows the rule of that identity's own memory writes: while they are held for review it is not applied, and the answer says so (`kept: false`, `settled: 0`, and `not_applied` with `kind: "writes_held"` and the reason). The application's keep is always applied. The stdio gateway serves both and the Console neither; they are advertised in `meta/capabilities` when the provider keeps such verdicts, and a candidate launch refuses the keep. TypeScript `handle.listAgentMemoryVerdicts` and `handle.keepAgentMemory`; Python `handle.list_agent_memory_verdicts` and `handle.keep_agent_memory`. A rationale is model-written text over transcripts that can include untrusted content: treat it as untrusted where it is shown to an agent. See [`meta/agent_memory/verdicts`](docs/api/rpc.mdx#metaagent_memoryverdicts).
 - The Console's list of usage-audit verdicts, `meta/memory/panel/audit_verdicts`, answers the kept verdicts beside the open ones: `kept` lists the verdicts a keep settled on records that are still active, the newest keep first, each with who kept it (`kept_by`), when (`kept_at_ms`), the keeper's `reason` and the steward's rationale, under the same per-record read rule as `verdicts`. A verdict that a rewrite or a forget of its record settled is in neither list. The Console's memory panel does not show the second list yet.
@@ -316,7 +382,117 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   refused as invalid params with no data; a question set already answered
   `subject_changed` there.
 
-### Changed
+- Console, WorkGraph panel: the panel opens on open work, both views can be
+  filtered, the Graph is laid out and moved differently, and the panel asks
+  the gateway for less, less often. This changes what the panel shows and
+  what it reads by default.
+  - Default: items that are open, in progress or blocked are shown, in the
+    Outline and in the Graph alike. Completed, cancelled and failed items
+    are hidden and are no longer read by default: the gateway counts them,
+    the line under the filters says how many finished items are hidden and
+    how many of those failed ("7 finished items hidden (1 failed)"), and
+    "Show finished" reads and shows them, then counted by status. Before,
+    every item was read and listed, and a finished goal was shown folded.
+    The choice holds while the page is open. "Show finished items" on a
+    goal's card reads the finished items and opens that goal's in place,
+    and a finished ancestor of an unfinished item stays as a quiet context
+    row while finished items are read. The figures (in progress, blocked,
+    ready, to finish) still count the whole ledger; the first figure reads
+    "Finished N of M" while finished items are hidden (the gateway says how
+    many finished, not how each one ended) and "Done N of M" with them
+    shown. While finished items are hidden a goal says how many of
+    its items are open ("3 open") where it said how many were done; "done
+    today" is shown with finished items. The menu entries "Show done goals"
+    and "Show cancelled" are gone.
+  - What the default no longer shows, because the panel holds no finished
+    item then: an open item that waits on a failed or cancelled item (which
+    still holds it back) no longer names it, and says "Waits on an item
+    that is not shown" in its row, card and drawer. The panel says so for
+    an open item the gateway did not call ready when nothing it holds says
+    why (no blocker among the items, every child done, its time window
+    open at the time of the read), and not for an item in progress
+    or one whose own status is blocked. The item it waits on may also be
+    one the person is not shown, or one beyond a read that was cut; the
+    drawer names a failed or cancelled item as the likely cause, not as
+    the fact. An unfinished item
+    under a finished goal is listed without that goal; "To finish" counts
+    unfinished steps only, where a failed item on the way counted as a
+    step; and the Blocked figure's "waiting on N items" counts the blockers
+    held. "Show finished" brings these back. The item a person has open
+    stays in its drawer when it finishes, and a link from another panel to
+    a finished item opens it: the panel reads that one item by its ID.
+  - Filters over both views: text (title, description, label, holder name,
+    item ID), status chips with counts (In progress, Blocked and Ready, and
+    the finished statuses once those are shown), holder by name with
+    Unassigned, and label. A filter narrows what the gateway answered for
+    the signed-in person and shows nothing else.
+  - Outline: goals in progress come first, then blocked, open and finished
+    ones (they were listed oldest first). A goal's items are listed by
+    status and then age, and a row reads title, what the item waits on,
+    priority, holder, status and age. A row, or a goal's title, opens the
+    item's drawer beside the list (the drawer the Graph opens); before,
+    only the Graph had it.
+  - Graph: items with no dependency wrap in rows across the pane, where
+    each goal was one column of cards. A link that skips a step no longer
+    runs through the card between. A link between items of two goals is
+    drawn only while one of them is selected and is counted on both cards
+    until then; "Draw every link between goals" in the panel menu draws
+    them all, as before. "Show its dependencies" in an item's drawer draws
+    that item alone with everything that blocks it and everything it
+    blocks, across goals. Fit shows the whole picture down to a quarter of
+    full size, and the top of a picture that is taller than that. The wheel scrolls
+    the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed
+    before. When more items are shown than the 300 cards the Graph draws,
+    the most pressing are drawn first and the rest are counted.
+  - Activity: the ledger's events are read on request and no longer with
+    every refresh. "Show activity" reads the newest 200 events (the week's
+    chart, the latest events, the full list), "Read again" reads them anew,
+    and opening an item reads them for its drawer unless they were read in
+    the last 30 seconds. A page of events that the gateway cut is followed
+    for up to four pages; a read that stayed cut says that newer activity
+    may exist and is never shown as "No activity yet". A read that found no
+    event says "No activity in the recent window." unless it began at the
+    start of the ledger.
+  - Reads: by default the panel reads the unfinished items (up to 1,000)
+    and, in two reads that return no item, the number of all items and of
+    failed ones; the counts are read again only when an item
+    joined or left the unfinished ones, or for a person's own refresh (the
+    refresh button, a change they make in the panel, docking the panel).
+    An item that is created and finished between two reads never joins the
+    unfinished ones as the panel sees them: it is counted with the next
+    count, and the refresh button counts at once.
+    Before,
+    each refresh read the 1,000 most recently updated items of every
+    status, which left out open items updated longer ago on a ledger with
+    a long history, and the newest 200 events with their payloads. With
+    finished items shown the panel reads that page of every status, and the
+    unfinished items in a second read when the page is cut; hiding them
+    again, or closing the last WorkGraph pane, reads nothing (the rows that
+    are held are hidden, and the next refresh reads the unfinished items).
+    An item a
+    person has open that the read does not hold is read by its ID
+    (`meta/workgraph/get`), one item at each refresh while it is open. When
+    the WorkGraph answers that read with its own error the drawer closes:
+    the gateway answers an ID no item holds, an item the person is not
+    shown and a fault of the WorkGraph's store alike. When the read fails
+    without the WorkGraph's answer, the item stays as an earlier read by
+    its ID gave it; where no such read was made yet (the item finished
+    while it was open) the drawer closes until a read gives the item, and
+    then opens again by itself. When
+    more than 1,000 items are open the panel says that it shows a part of
+    them. Agent
+    details and the Work orders panel read the same items: they now get
+    every unfinished item, and a finished item's title only while finished
+    items are shown. No gateway method and no wire type changes.
+  - Refresh: while the panel is docked, a change of the ledger still reads
+    the items again a quarter of a second later, now with at least 2
+    seconds between two such reads, or four times as long as the last read
+    took, and with at most one read under way and one owed. Other activity
+    (a turn that starts, a tool that runs) read the items after every
+    event; it now owes the panel a read at most every 15 seconds. The
+    refresh button and a person's own change read at once.
+  - See the WorkGraph panel section of the
+    [Console guide](docs/guides/console.mdx).
 
 - Storage doctor: the finding for a registered backup
   (`*.pre-<version>-<timestamp>`) or a quarantined file
@@ -691,6 +867,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   registry write hands its worker back to the runtime (see the Core entry
   on a durable host that stopped making progress). See
   [Worker threads and thread limits](docs/guides/deployment.mdx#worker-threads-and-thread-limits).
+
+- A shell command that was in flight when a stdio gateway was killed is not
+  run a second time. The stdio gateway (`rpc_gateway`, the one the SDKs
+  start) kept no record of the processes its members' tools start. The
+  start after a kill found the member's open run and no record of the
+  command its round had asked for, and ran the command again: its effect
+  happened twice, and the model was given the second execution's output as
+  an ordinary result. The gateway now keeps those records, as the HTTP
+  gateway already did. A start that finds a record left by a gateway
+  process that has ended stops what that process left running, does not
+  run the command again, and answers the call as interrupted: the model is
+  told that a restart interrupted it, that it was not run again, and that
+  whether it took effect is unknown.
+
+  Five things change for a host that runs the stdio gateway with members:
+  - Where the records lie: in `tool_process_custody` in the state
+    directory, one directory a session with one file a process, and the
+    gateway process's own lock under `.incarnations`. A member's file tools
+    cannot write there. The HTTP gateway keeps its records under the
+    directory it is started in, beside its state directory, as before.
+  - A member's commands are started through `/bin/sh`, which holds each
+    until its record is written. A host image without `/bin/sh` cannot
+    start a member's command.
+  - A start stops what a killed gateway left running (a shell command, a
+    background job, a monitor, a command hook): every process of the
+    command's group is killed with SIGKILL and no earlier signal, for every
+    session under the state directory, whether or not its member is built
+    again. Before, those processes kept running.
+  - A member's agent is not built while one of that member's records cannot
+    be settled; other members are built. The guide lists the causes and the
+    way out of each.
+  - A record of another boot (a reboot, or a state directory moved to
+    another host) is settled without a signal: the command is not run
+    again, and the model is told.
+
+  What the records do not cover, and what stays as it was:
+  - The records are kept on Linux and macOS only. On Windows the command is
+    run again.
+  - A candidate launch keeps no records, stops no process and leaves the
+    directory as it finds it.
+  - A launch with no state directory keeps none: its sessions do not
+    outlive the process. A Rust program that embeds the library runtime
+    (`MobHandleRuntime`) keeps none yet.
+  - A tool that starts no process (an MCP tool, a host callback tool) is
+    called again under the same call id and dedupe key, as before.
+  - A return to an earlier release is safe for the directory: its stdio
+    gateway does not read it and leaves it as it is, and runs an
+    interrupted command again, as it did.
+  - See [A member's shell command across a restart](docs/guides/deployment.mdx#a-members-shell-command-across-a-restart).
+
 - A promotion whose gate ended while the gateway was down is settled when
   the gateway starts. A gate whose deadline had passed ended at the start,
   before the steward listened, so the promotion stayed pending until the
@@ -823,8 +1049,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     know, a digest that does not match, the wrong mob or key), and a row
     stored in the wrong storage class, whatever it holds. A row stored as it
     should be that is no longer JSON, or that has lost its schema version,
-    is not recognised as an agent's record: it is not named, and the start
-    says nothing of it.
+    is not recognised as an agent's record: it is not named. A start
+    records one thing for it, readable by name only: the convergence status
+    of the name it is stored under reads `repair_blocked`, with
+    `malformed identity intent row <digest>: <detail>` as its detail.
   - A start that reads every record reports exactly what it reported
     before: the fields are absent, and `/healthz` answers as it did.
   - A readiness check that requires `ok` in the `/healthz` JSON summary
@@ -968,6 +1196,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   every evaluation but an R3 action that named an approval route. A tool
   that evaluates gating actions against a candidate gateway now gets that
   refusal: send the evaluation to the authoritative launch.
+
+- Stdio gateways with members. A persistent `rpc_gateway` now keeps a
+  record of every process a member's tool starts, in `tool_process_custody`
+  in its state directory, and its start settles the records an earlier
+  gateway process left (the entry under Fixed on a shell command in flight
+  has the whole change). For a host that runs one:
+  - The host image needs `/bin/sh`: a member's commands are started through
+    it, and without it none of them starts.
+  - The first start after the upgrade finds no records, since an earlier
+    release's stdio gateway wrote none. It stops nothing, and a command
+    that was in flight when the earlier release was killed is run again at
+    that start, as before. From then on a start after a kill stops what the
+    killed gateway's members left running, with SIGKILL and no earlier
+    signal: nothing may rely on such a process outliving its gateway.
+  - A member's agent is not built while one of that member's records cannot
+    be settled. An image or a platform can cause three of the cases: a
+    kernel or a seccomp profile without `pidfd_open` (Linux before 5.3), a
+    `/proc` that is not of the gateway's own pid namespace, and a state
+    directory on a network file system that is opened from another
+    container of the same boot.
+    [When a record cannot be settled](docs/guides/deployment.mdx#when-a-record-cannot-be-settled)
+    lists every cause and the way out of each. Removing a record's file is
+    the last resort: the member's interrupted command is then run again.
+  - A record of another boot (after a reboot, or a state directory moved to
+    another host) is settled without a signal: the command is not run
+    again, and the model is told.
+  - Going back is safe for the directory: a 0.9.21 stdio gateway does not
+    read it and leaves it as it is.
 
 ## [0.9.21] - 2026-12-07
 

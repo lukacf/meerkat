@@ -1159,6 +1159,19 @@ const newest = await handle.recallAgentMemory("scout", {
 });
 ```
 
+A record can hold a review-by time, after which it is due for a second look:
+it is still recalled and listed, after the records that are not past theirs
+(see [Review-by times](/concepts/memory#review-by-times)).
+`rememberAgentMemory(identity, { ..., reviewByMs })` sets it, in
+milliseconds since the Unix epoch. In `updateAgentMemory`, a `reviewByMs`
+number sets or moves it, `null` clears it, and an update without the member
+keeps it. `reviewByMs` on a recalled record and a manifest row is the time
+the record holds, and on an update's result the time it holds after an
+update that named one (`null` once cleared). Where a time the call named
+could not be stored, the record write stands and the result's
+`reviewByNotStored` says why, with `reviewByNotStoredKind` as its token (the
+[RPC reference](/api/rpc#review-by-times) lists the tokens).
+
 A record of a shared scope is retired with `handle.forgetAgentMemoryInScope({ kind: "mob", key: mobId }, memoryId, { realm })` (or `{ kind: "realm" }`), and the content of a retired record is blanked for good with `handle.purgeAgentMemory({ kind: "identity", key: identity }, memoryId, { realm })`, which answers `{ memoryId, purged, purgedIds }`. The memory steward's write limit is `agentMemory({ steward: { writeScopes: "all" | "identity" | "own_identity" } })`. On main after 0.9.21, a deployment's guidance to a memory stage is `agentMemory({ distiller: { guidance: "..." }, steward: { guidance: "..." } })`. See [Removing and purging records](/concepts/memory#removing-and-purging-records), [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes) and [Deployment guidance for the distiller and the steward](/concepts/memory#deployment-guidance-for-the-distiller-and-the-steward).
 
 On main after 0.9.21, the records of an identity that an open usage-audit verdict stands against are read in pages with `handle.listAgentMemoryVerdicts(identity, { cursor, limit, realm })`, which answers `{ records, nextCursor }` (each record whole, with its `usage` and its open `verdicts`), and a record is answered as kept with `handle.keepAgentMemory(identity, recordId, { reason, resolver, realm })`, which answers `{ recordId, memoryId, kept, settled, notApplied }`. A keep recorded as the member's (`resolver: "member"`) is not applied while what that identity writes is held for review: `kept` is `false`, nothing is settled and `notApplied` is `{ kind, reason }` (`kind` is `"writes_held"`; the kinds may grow, and a keep with a `kind` you do not know was not applied either). See [Usage-audit verdicts](/concepts/memory#usage-audit-verdicts).

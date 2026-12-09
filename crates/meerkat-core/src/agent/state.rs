@@ -11508,12 +11508,9 @@ where
                 .await;
         }
 
-        for ((tool_index, tc, _args), pre_tool_report) in tool_calls.into_iter().zip(
-            collected
-                .into_iter()
-                .map(|execution| execution.into_result()),
-        ) {
-            let pre_tool_report = match pre_tool_report {
+        for ((tool_index, tc, _args), execution) in tool_calls.into_iter().zip(collected) {
+            let payload_not_carried = execution.denial_payload_not_carried;
+            let pre_tool_report = match execution.into_result() {
                 Ok(report) => report,
                 Err(AgentError::HookLaunchRefused {
                     reason: crate::hooks::HookFailureReason::ConfinementRefused { refusal },
@@ -11548,9 +11545,14 @@ where
                 }
             };
 
-            if let Some(denial) = pre_tool_report.denial(HookPoint::PreToolExecution) {
+            if let Some(mut denial) = pre_tool_report.denial(HookPoint::PreToolExecution) {
                 // The entered guardrail's decision refuses only this attempted
                 // tool. The same settlement path retains ordering and siblings.
+                // Where the hook's payload was not carried, the model's
+                // feedback says so in the payload's place.
+                if let Some(fault) = payload_not_carried {
+                    denial.payload = Some(super::hook_impl::denial_payload_not_carried(fault));
+                }
                 refused_tool_calls.push((
                     tool_index,
                     tc,

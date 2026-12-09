@@ -200,6 +200,10 @@ pub(super) struct CollectedHookExecution {
     pub(super) result: Result<HookExecutionReport, AgentError>,
     pub(super) notices: Vec<crate::types::Message>,
     pub(super) events: Vec<AgentEvent>,
+    /// The fault of a denial payload that was not carried
+    /// ([`HookExecutionReport::withhold_unkept_denial_payload`]); `None`
+    /// when the report's denial carries what its hook handed over.
+    pub(super) denial_payload_not_carried: Option<crate::JsonEntryFault>,
 }
 
 impl CollectedHookExecution {
@@ -332,12 +336,19 @@ pub(super) async fn collect_hook_execution_with_engine(
         result: Ok(HookExecutionReport::empty()),
         notices: Vec::new(),
         events: Vec::new(),
+        denial_payload_not_carried: None,
     };
     let Some(hook_engine) = hook_engine else {
         return collected;
     };
+    // This is the one place that takes a hook engine's report, for every
+    // engine and every point. A denial's payload that a store could not
+    // read back is dropped from the report here, in front of the events
+    // projected from it and of every caller that acts on it.
     collected.result = match hook_engine.execute(invocation.clone(), overrides).await {
-        Ok(report) => {
+        Ok(mut report) => {
+            collected.denial_payload_not_carried =
+                withhold_unkept_denial_payload(&invocation, &mut report);
             project_hook_report(
                 &invocation,
                 &report,
@@ -349,9 +360,10 @@ pub(super) async fn collect_hook_execution_with_engine(
         Err(mut error) => loop {
             match error {
                 HookEngineError::WithReport {
-                    report,
+                    mut report,
                     error: next,
                 } => {
+                    withhold_unkept_denial_payload(&invocation, &mut report);
                     project_hook_report(
                         &invocation,
                         &report,
@@ -368,6 +380,40 @@ pub(super) async fn collect_hook_execution_with_engine(
         },
     };
     collected
+}
+
+/// Take a hook engine's report as a store can keep it: a denial's payload
+/// that a store could not read back is not carried
+/// ([`HookExecutionReport::withhold_unkept_denial_payload`]). One warning
+/// says so, with the hook, the point and the kind of fault, and with nothing
+/// of the payload, not even its size: nothing of a refused value is written
+/// out to be counted. Returns the fault of a payload that was not carried.
+fn withhold_unkept_denial_payload(
+    invocation: &HookInvocation,
+    report: &mut HookExecutionReport,
+) -> Option<crate::JsonEntryFault> {
+    let fault = report.withhold_unkept_denial_payload()?;
+    let hook_id = match &report.decision {
+        Some(HookDecision::Deny { hook_id, .. }) => Some(hook_id.0.as_str()),
+        Some(HookDecision::Allow) | None => None,
+    };
+    tracing::warn!(
+        hook_id,
+        point = ?invocation.point,
+        reason = %fault,
+        "a hook's denial handed over a payload that cannot be kept; the denial stands and \
+         its payload is not carried"
+    );
+    Some(fault)
+}
+
+/// What stands in the place of a denial's payload in the feedback a model is
+/// given for the refused call, when the payload was not carried: one fixed
+/// sentence that says so and names the fault, and nothing of the payload.
+pub(super) fn denial_payload_not_carried(fault: crate::JsonEntryFault) -> serde_json::Value {
+    serde_json::Value::String(format!(
+        "The hook's payload was not carried: it uses {fault}."
+    ))
 }
 
 fn project_hook_report(

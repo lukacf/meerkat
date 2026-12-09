@@ -9086,75 +9086,239 @@ async fn an_operator_s_page_is_its_read_by_id_of_every_order_of_the_scope() {
 }
 
 /// The page of every order is the host's to give: it is served under the
-/// mark the host set after it bound the actor, and to nobody else. A
-/// principal the host did not mark, a member the mark was set on, and a
-/// service bound again after the mark are listed their own orders, as the
-/// actor's own page lists them. An unbound service is refused as it is
-/// everywhere.
+/// mark the host set after it bound the actor, and refused to everybody
+/// else, whatever the scope holds and whatever the filter says. A principal
+/// the host did not mark (a stranger, and a party of every order), a member
+/// the mark was set on, and a service bound again after the mark are
+/// refused as invalid input, in words that name the mark: the host asked
+/// this service for a read its binding does not give, and the read has no
+/// smaller answer. A service bound to no actor is refused as it is
+/// everywhere. Each bound actor still lists its own orders on its own
+/// page.
 #[tokio::test]
-async fn the_page_of_every_order_is_served_only_under_the_host_s_mark() {
+async fn the_page_of_every_order_is_refused_without_the_host_s_mark() {
     let reviewer = member("reviewer");
     for graph in
         SeverGraph::both(|| RowFacts::default().with_member(&member("reviewer"), Some(seat(1))))
     {
         let made = three_orders_of_two_others(&graph).await;
 
-        // No mark: a stranger is listed nothing, and a party its own
-        // orders, exactly as on its own page.
         let stranger = graph.as_principal("carol");
-        assert_eq!(
-            operator_page(&stranger, WorkOrderFilter::default()).await,
-            Vec::new(),
-            "{}: a principal the host did not mark",
-            graph.on
-        );
         let bob = graph.as_principal("bob");
-        let own = page(&bob, WorkOrderFilter::default()).await;
-        assert_eq!(own.len(), made.len(), "{}", graph.on);
-        assert_eq!(
-            operator_page(&bob, WorkOrderFilter::default()).await,
-            own,
-            "{}: a party without the mark",
-            graph.on
-        );
-
-        // The mark counts only for a host principal: a member it was set
-        // on is no operator, and is listed its own orders, which are none.
+        // The mark counts only for a host principal: a member it was set on
+        // is no operator.
         let marked_member = graph
             .bound(WorkActor::mob_member(reviewer.clone(), seat(1)).expect("member"))
             .as_order_operator();
         assert!(!marked_member.is_order_operator(), "{}", graph.on);
-        assert_eq!(
-            operator_page(&marked_member, WorkOrderFilter::default()).await,
-            Vec::new(),
-            "{}: a member the mark was set on",
-            graph.on
-        );
-
         // The mark is of the binding: binding again clears it.
         let bound_again = graph
             .as_principal("ops")
             .as_order_operator()
             .bound_to(principal_actor("ops"));
         assert!(!bound_again.is_order_operator(), "{}", graph.on);
+
+        let own_part = WorkOrderFilter {
+            mine: Some(crate::order::WorkOrderRole::Acceptor),
+            ..Default::default()
+        };
+        let one = WorkOrderFilter {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let filters = [WorkOrderFilter::default(), own_part, one];
+        for (who, service) in [
+            ("a principal the host did not mark", &stranger),
+            ("a party of every order, without the mark", &bob),
+            ("a member the mark was set on", &marked_member),
+            ("a service bound again after the mark", &bound_again),
+        ] {
+            for filter in &filters {
+                let answer = service.operator_orders_page(filter.clone()).await;
+                assert!(
+                    matches!(
+                        &answer,
+                        Err(WorkOrderError::Graph(WorkGraphError::InvalidInput(words)))
+                            if words.contains("operator mark")
+                    ),
+                    "{}: {who} is refused the page of every order as invalid input that names \
+                     the mark ({filter:?}): {answer:?}",
+                    graph.on
+                );
+            }
+        }
+        // No actor: the refusal of every order read.
+        for filter in &filters {
+            let answer = graph
+                .unbound()
+                .as_order_operator()
+                .operator_orders_page(filter.clone())
+                .await;
+            assert!(
+                matches!(
+                    answer,
+                    Err(WorkOrderError::Refused(WorkOrderRefusal::ActorRequired))
+                ),
+                "{}: an unbound service ({filter:?}): {answer:?}",
+                graph.on
+            );
+        }
+
+        // The refusal takes nothing from an actor's own page.
         assert_eq!(
-            operator_page(&bound_again, WorkOrderFilter::default()).await,
-            Vec::new(),
-            "{}: a service bound again after the mark",
+            ids(&page(&bob, WorkOrderFilter::default()).await),
+            made.iter().cloned().collect(),
+            "{}: a party's own page",
             graph.on
         );
+        assert_eq!(
+            page(&stranger, WorkOrderFilter::default()).await,
+            Vec::new(),
+            "{}: a stranger's own page",
+            graph.on
+        );
+    }
+}
 
-        // No actor: the refusal of every order read.
-        assert!(
-            matches!(
-                graph
-                    .unbound()
-                    .as_order_operator()
-                    .operator_orders_page(WorkOrderFilter::default())
-                    .await,
-                Err(WorkOrderError::Refused(WorkOrderRefusal::ActorRequired))
-            ),
-            "{}: an unbound service",
+/// The mark alone widens nothing. The actor's own page of a service the
+/// host marked is, byte for byte, the page of the same actor without the
+/// mark, in a scope that holds an order of the operator's own beside the
+/// orders of two others: whole, by a part, by a state and across a cursor.
+/// Only the page that is asked for by its own name holds the others'
+/// orders.
+#[tokio::test]
+async fn an_operator_s_own_page_is_the_page_of_the_same_actor_without_the_mark() {
+    for graph in SeverGraph::both(RowFacts::default) {
+        let others = three_orders_of_two_others(&graph).await;
+        let item = claim_for_order(&graph.unbound(), &principal("ops"), "the operator's own").await;
+        let own = committed(
+            graph
+                .as_principal("ops")
+                .offer_order(offer_to(&principal("bob"), &item), key("ops-offers"))
+                .await
+                .expect("the operator's own offer"),
+        );
+        let marked = graph.as_principal("ops").as_order_operator();
+        assert!(marked.is_order_operator(), "{}", graph.on);
+        let unmarked = graph.as_principal("ops");
+
+        for filter in [
+            WorkOrderFilter::default(),
+            WorkOrderFilter {
+                mine: Some(crate::order::WorkOrderRole::Offerer),
+                ..Default::default()
+            },
+            WorkOrderFilter {
+                mine: Some(crate::order::WorkOrderRole::Acceptor),
+                ..Default::default()
+            },
+            WorkOrderFilter {
+                states: [WorkOrderState::Accepted].into_iter().collect(),
+                ..Default::default()
+            },
+            WorkOrderFilter {
+                limit: Some(1),
+                ..Default::default()
+            },
+        ] {
+            let with_the_mark = marked
+                .orders_page(filter.clone())
+                .await
+                .expect("the marked actor's own page");
+            let without_it = unmarked
+                .orders_page(filter.clone())
+                .await
+                .expect("the same actor's own page");
+            assert_eq!(
+                serde_json::to_string(&with_the_mark).expect("wire form"),
+                serde_json::to_string(&without_it).expect("wire form"),
+                "{}: the mark changed the actor's own page ({filter:?})",
+                graph.on
+            );
+        }
+        assert_eq!(
+            ids(&page(&marked, WorkOrderFilter::default()).await),
+            [own.order_id.clone()].into_iter().collect(),
+            "{}: the operator's own page holds its own order and no other",
+            graph.on
+        );
+        assert_eq!(
+            operator_page(&marked, WorkOrderFilter::default())
+                .await
+                .len(),
+            others.len() + 1,
+            "{}: the page of every order holds the others' orders too",
+            graph.on
+        );
+    }
+}
+
+/// The page of every order is a read: nothing is written for it. The
+/// orders of the scope as the store keeps them, the order ledger and the
+/// items are the same, record for record, before the page and after it:
+/// whole, by a state, and page by page across its cursors.
+#[tokio::test]
+async fn an_operator_s_page_writes_nothing() {
+    for graph in SeverGraph::both(RowFacts::default) {
+        let made = three_orders_of_two_others(&graph).await;
+        let ops = graph.as_principal("ops").as_order_operator();
+        let items = crate::WorkItemFilter {
+            realm_id: Some(REALM.to_string()),
+            namespace: Some(WorkNamespace::default()),
+            include_terminal: true,
+            ..Default::default()
+        };
+        let before = (
+            graph.stored_orders().await,
+            graph.ledger().await,
+            graph
+                .store
+                .list_items(items.clone())
+                .await
+                .expect("the items"),
+        );
+        assert_eq!(before.0.len(), made.len(), "{}: the fixture", graph.on);
+
+        assert_eq!(
+            operator_page(&ops, WorkOrderFilter::default()).await.len(),
+            made.len(),
+            "{}",
+            graph.on
+        );
+        operator_page(
+            &ops,
+            WorkOrderFilter {
+                states: [WorkOrderState::Offered].into_iter().collect(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut paged = WorkOrderFilter {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let mut pages = 0;
+        loop {
+            let (_, cursor) = ops
+                .operator_orders_page(paged.clone())
+                .await
+                .expect("a page of one");
+            pages += 1;
+            match cursor {
+                Some(next) => paged.cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(pages, made.len(), "{}: one page for each order", graph.on);
+
+        let after = (
+            graph.stored_orders().await,
+            graph.ledger().await,
+            graph.store.list_items(items).await.expect("the items"),
+        );
+        assert_eq!(
+            after, before,
+            "{}: the page of every order wrote something",
             graph.on
         );
     }

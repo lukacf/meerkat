@@ -537,10 +537,14 @@ pub(crate) enum AlertRefusal {
 /// The match on the decision's kind is closed: only a decision of kind
 /// `alert_user.alert` proceeds, and every other kind is
 /// [`AlertRefusal::NotAnAlert`] with the decision untouched. For an alert,
-/// the decision is decided for the alert's approver id as an approval that
-/// carries no answer, with a presentation that shows every canonical part
-/// of its rendering at the event's observed time: what the route itself
-/// states of the person's act, never something a browser reported.
+/// the request is first judged as a route judges it before it records
+/// anything ([`HeldAlert::refuses`]: the alert is open and the digest is
+/// the alert's), so an alert that is no longer open, or one shown on
+/// another digest, answers its own refusal before any evidence is built;
+/// the decision is then decided for the alert's approver id as an approval
+/// that carries no answer, with a presentation that shows every canonical
+/// part of its rendering at the event's observed time: what the route
+/// itself states of the person's act, never something a browser reported.
 /// `eligibility` is checked by the owner when the decision commits.
 ///
 /// # Errors
@@ -560,6 +564,12 @@ pub(crate) fn acknowledge_alert(
         Err(error) => return Err(AlertRefusal::Failed(error.to_string())),
     };
     let alert = HeldAlert::of(row)?;
+    // The alert is judged before any evidence is built, as a question set
+    // is: an alert that is no longer open, or one shown on another digest,
+    // answers its own refusal whatever else the request carries.
+    if let Some(refusal) = alert.refuses(&acknowledge.presented_digest) {
+        return Err(refusal);
+    }
     let QuestionSetEvent {
         approver,
         channel,

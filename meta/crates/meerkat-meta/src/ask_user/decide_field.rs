@@ -5,9 +5,10 @@
 //! request is refused as invalid params, with its sentence, and names that
 //! field as typed data ([`DecideFieldInvalid::data`]): the kind
 //! [`DECISION_FIELD_INVALID_KIND`], the field ([`DecideField`]) and the rule
-//! it breaks ([`DecideFieldReason`]). Nothing is recorded for such a request
-//! and the decision stays as it was held, so the same decision takes the
-//! corrected request.
+//! it breaks ([`DecideFieldReason`]). Nothing is recorded on the decision for
+//! such a request (the Console's audit log lists the refused request, as it
+//! lists every refused change) and the decision stays as it was held, so
+//! the same decision takes the corrected request.
 //!
 //! A route answers so only for a decision that was open when the route read
 //! it, and only to a caller it lets decide. A decision that is no longer
@@ -181,16 +182,24 @@ pub(crate) fn absent_or_malformed(params: &Value, name: &str) -> DecideFieldReas
 /// `subject_digest` of `what` (the question set, the alert) as it was shown.
 ///
 /// # Errors
-/// The field, when the request carries no digest or one that is none.
+/// The field, when the request carries no digest, a value that is no
+/// string, or a string that is no digest. The sentence says which: a
+/// value that is no string is not read as a missing one.
 pub(crate) fn presented_digest(
     params: &Value,
     what: &str,
 ) -> Result<Sha256Digest, DecideFieldInvalid> {
     let Some(digest) = params.get("presented_digest").and_then(Value::as_str) else {
+        let reason = absent_or_malformed(params, "presented_digest");
+        let fault = if reason == DecideFieldReason::Malformed {
+            "must be a string"
+        } else {
+            "required"
+        };
         return Err(DecideFieldInvalid::new(
             DecideField::PresentedDigest,
-            absent_or_malformed(params, "presented_digest"),
-            format!("presented_digest required: the subject_digest of the {what} as it was shown"),
+            reason,
+            format!("presented_digest {fault}: the subject_digest of the {what} as it was shown"),
         ));
     };
     Sha256Digest::new(digest).map_err(|error| {

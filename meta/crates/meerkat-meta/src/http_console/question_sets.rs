@@ -84,13 +84,21 @@ pub(super) fn field_invalid(response_id: Value, invalid: &DecideFieldInvalid) ->
 /// Console decide reads it ([`console_gating_decision`]).
 ///
 /// # Errors
-/// The field, for a request that names no decision or a word that is none.
+/// The field, for a request that names no decision, a value that is no
+/// string (the sentence says so: it is not read as a missing one), or a
+/// word that is none.
 pub(super) fn requested_decision(params: &Value) -> Result<GatingDecision, DecideFieldInvalid> {
     let Some(raw_decision) = params.get("decision").and_then(Value::as_str) else {
+        let reason = absent_or_malformed(params, "decision");
+        let sentence = if reason == DecideFieldReason::Malformed {
+            "decision must be a string"
+        } else {
+            "decision required"
+        };
         return Err(DecideFieldInvalid::new(
             DecideField::Decision,
-            absent_or_malformed(params, "decision"),
-            "decision required",
+            reason,
+            sentence,
         ));
     };
     console_gating_decision(raw_decision).map_err(|sentence| {

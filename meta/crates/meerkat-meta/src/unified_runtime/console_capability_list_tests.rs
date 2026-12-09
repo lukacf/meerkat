@@ -1929,6 +1929,115 @@ async fn the_family_tells_a_requester_nothing_of_another_requesters_ended_change
     );
 }
 
+/// A person the host names as the proposer of a change does not withdraw
+/// it. The host asks a removal and names a person as its proposer by that
+/// person's principal key: the decision records that person as its
+/// requester, and the change's operation id is the host's. Named by that
+/// id, the change answers that person exactly what an operation nobody
+/// asked answers, while it is held and once it has ended, and it stays
+/// held: `proposer` is recorded and gives no authority, and whose a change
+/// is is read from its operation id. The host's operator withdraws it.
+#[tokio::test]
+async fn a_person_the_host_names_as_proposer_does_not_withdraw_the_hosts_change() {
+    use meerkat_core::approval::decision::DecisionPhase;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (host, _roster, _definition, second_id) =
+        two_mobs_whose_removals_a_person_decides(&temp).await;
+    let created = scout_created_in(&host, None).await;
+    let read = asked_of_the_family(
+        &host,
+        None,
+        IDENTITY_GET,
+        serde_json::json!({ "name": SCOUT }),
+    )
+    .await;
+    let proposed = match &read {
+        Ok(read) => {
+            asked_of_the_family(
+                &host,
+                None,
+                IDENTITY_REMOVE,
+                serde_json::json!({
+                    "request_id": "proposed-by-a-person",
+                    "name": SCOUT,
+                    "expected_spec_digest": read["spec_digest"],
+                    "proposer": A_PERSON,
+                }),
+            )
+            .await
+        }
+        Err(error) => Err(error.clone()),
+    };
+    let recorded_for = held_by(&proposed).and_then(|decision_id| {
+        decision_row(&host, &decision_id).map(|row| row.descriptor.requester.as_str().to_string())
+    });
+    let the_proposer = || crate::identity_creation::ChangeRequester::human(A_PERSON);
+    let named = operation_of(&proposed);
+    let while_held = withdrawal_asked_by(
+        &host,
+        the_proposer(),
+        serde_json::json!({ "operation_id": named }),
+    )
+    .await;
+    let held_still = held_by(&proposed).and_then(|decision_id| phase_of(&host, &decision_id));
+    let of_its_own_nobody_asked = withdrawal_asked_by(
+        &host,
+        the_proposer(),
+        serde_json::json!({ "request_id": "capability-rows-nobody-asked" }),
+    )
+    .await;
+    let by_the_operator = asked_of_the_family(
+        &host,
+        None,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "operation_id": named }),
+    )
+    .await;
+    let once_ended = withdrawal_asked_by(
+        &host,
+        the_proposer(),
+        serde_json::json!({ "operation_id": named }),
+    )
+    .await;
+    shut_down(&host, &[&second_id]).await;
+    assert!(created.is_ok(), "the agent is created: {created:?}");
+    assert!(
+        recorded_for.as_ref().is_ok_and(|requester| {
+            requester.starts_with("principal:[\"human\",") && requester.contains("\"a-person\"")
+        }),
+        "the decision records the person the host named as its requester: {recorded_for:?}"
+    );
+    assert_eq!(
+        refusal_kind(&of_its_own_nobody_asked),
+        Some("decision_not_found"),
+        "an operation nobody asked: {of_its_own_nobody_asked}"
+    );
+    for (when, answer) in [
+        ("while it is held", &while_held),
+        ("once it has ended", &once_ended),
+    ] {
+        assert!(
+            answer["result"].is_null(),
+            "the proposer withdraws nothing of the host's change {when}: {answer}"
+        );
+        assert_eq!(
+            answer["error"], of_its_own_nobody_asked["error"],
+            "the host's change answers its proposer as an operation nobody asked {when}: \
+             {answer}"
+        );
+    }
+    assert_eq!(
+        held_still,
+        Ok(DecisionPhase::Open),
+        "the change stays held after its proposer's withdrawal"
+    );
+    assert!(
+        by_the_operator.is_ok(),
+        "the host's operator withdraws it: {by_the_operator:?}"
+    );
+}
+
 /// The same of a change nobody decided in time. The host's removal of the
 /// scout is held for a second and a half; its own withdrawal after that
 /// ends it expired. Named by its operation id, it answers a caller who

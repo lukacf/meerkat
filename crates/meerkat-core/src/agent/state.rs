@@ -1003,6 +1003,11 @@ struct CallingLlmAssistantTurn {
     /// turn is otherwise ordinary; only the accounting axis is absent, and
     /// absence is carried as absence rather than substituted.
     usage: Option<TurnUsage>,
+    /// The tool calls of the response whose arguments were refused where
+    /// they entered, by call id. The message holds an empty argument object
+    /// for each; the round answers it with a tool error and takes no first
+    /// commit, so a restart never dispatches what was kept for it.
+    refused_arguments: BTreeMap<String, crate::ToolArgumentsRefusal>,
 }
 
 /// Accumulated outcome of one dispatched tool batch.
@@ -2350,10 +2355,13 @@ where
     /// takes no round commits (see [`Agent::round_commit_allowed`]), when the
     /// message carries an image, because the cursor travels in the session
     /// head, which media externalization does not reach, and for a message
-    /// without an assistant message id, which recovery could not match. A
-    /// round that skips it dispatches its calls without one; a crash inside it
-    /// asks the model again, and only a call with the same name and arguments
-    /// under the same call id meets the same dedupe key.
+    /// without an assistant message id, which recovery could not match. The
+    /// caller skips it for a fourth kind of round, one with a call whose
+    /// arguments were refused where they entered: the staged message would
+    /// keep an empty argument object for that call. A round that skips it
+    /// dispatches its calls without one; a crash inside it asks the model
+    /// again, and only a call with the same name and arguments under the
+    /// same call id meets the same dedupe key.
     ///
     /// A first commit that fails, or that the checkpointer does not make
     /// durable (it returns no receipt), fails the round before any of its
@@ -8154,12 +8162,28 @@ where
         resumed: ResumedToolRound,
     ) -> Result<CallingLlmStep, AgentError> {
         let tool_defs = self.apply_calling_llm_tool_scope(ctx).await?;
-        let assistant_msg = resumed.assistant_message.clone();
+        // The staged calls are checked as the calls of a fresh response are:
+        // a call whose arguments are refused where they enter the session
+        // keeps an empty argument object and is not dispatched again. It is
+        // answered as a call whose outcome is unknown, since the run that
+        // staged it may have dispatched it
+        // ([`Agent::partition_resumed_calls`]). A round this build stages
+        // holds no such call, since a round with a refused call takes no
+        // first commit; a round staged any other way meets the same check.
+        let mut assistant_msg = resumed.assistant_message.clone();
+        let mut refused_arguments = BTreeMap::new();
+        super::settle_refused_tool_use_blocks(&mut assistant_msg.blocks, &mut refused_arguments)
+            .map_err(|error| {
+                AgentError::InternalError(format!(
+                    "failed to settle refused tool-call arguments: {error}"
+                ))
+            })?;
         let assistant = CallingLlmAssistantTurn {
             assistant_text: assistant_msg.to_string(),
             stop_reason: assistant_msg.stop_reason.unwrap_or(StopReason::ToolUse),
             // Accounted when the model answered, before the restart.
             usage: None,
+            refused_arguments,
             assistant_msg,
         };
         self.run_calling_llm_tool_phase(ctx, false, &tool_defs, assistant, Some(resumed))
@@ -10548,6 +10572,17 @@ where
         // ends the run, so the next provider turn always mints a fresh id and
         // an id is never on two committed rows.
         *ctx.reserved_assistant_message = None;
+        // Tool calls whose arguments are refused where they enter the
+        // session: the ones reported with the response, and every call whose
+        // arguments use a key the JSON layer reserves for itself. From here
+        // on each is a call with an empty argument object, and its round
+        // answers it with a tool error in place of dispatching it.
+        let mut result = result;
+        let refused_arguments = result.settle_refused_tool_arguments().map_err(|error| {
+            AgentError::InternalError(format!(
+                "failed to settle refused tool-call arguments: {error}"
+            ))
+        })?;
         let response_controller = if *ctx.controller_feedback {
             self.tool_dispatch_context
                 .work_authorization()
@@ -11030,6 +11065,7 @@ where
             assistant_text,
             stop_reason,
             usage: turn_usage,
+            refused_arguments,
         }))
     }
     /// Tool-call turn: admission, dispatch, outcome collection, and the
@@ -11053,6 +11089,7 @@ where
             assistant_msg,
             stop_reason,
             usage,
+            refused_arguments,
             ..
         } = assistant;
         if in_extraction {
@@ -11140,7 +11177,14 @@ where
         // resumed round's first commit is the tail it resumed from. Boxed so
         // the checkpoint future stays out of this driver's frame, which sits
         // beneath the executing tools.
+        //
+        // A round with a call whose arguments were refused takes none: its
+        // message keeps an empty argument object for that call, and a run
+        // resumed from it would dispatch the call with it. A crash inside
+        // such a round asks the model again, as in any round without a first
+        // commit.
         if resumed.is_none()
+            && refused_arguments.is_empty()
             && let Err(error) = Box::pin(self.commit_round_tools_pending(ctx, &assistant_msg)).await
         {
             self.terminalize_round_failure(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
@@ -11162,9 +11206,13 @@ where
             .map(|(tool_index, (tc, args))| (tool_index, tc, args))
             .collect::<Vec<_>>();
         let (indexed_calls, mut interrupted_calls) = match resumed.as_ref() {
-            Some(round) => self.partition_resumed_calls(round, indexed_calls),
+            Some(round) => self.partition_resumed_calls(round, indexed_calls, &refused_arguments),
             None => (indexed_calls, Vec::new()),
         };
+        // A fresh response's calls with refused arguments: none of them was
+        // dispatched. A resumed round's were answered by the split above.
+        let (indexed_calls, mut calls_with_refused_arguments) =
+            answer_refused_arguments(indexed_calls, &refused_arguments);
         let CallingLlmToolAdmission {
             executable_tool_calls,
             mut refused_tool_calls,
@@ -11175,6 +11223,7 @@ where
             interrupt_resumed_refusals(&mut refused_tool_calls);
         }
         refused_tool_calls.append(&mut interrupted_calls);
+        refused_tool_calls.append(&mut calls_with_refused_arguments);
 
         // Execute all allowed tool calls in parallel, bounding
         // concurrency with a semaphore and applying the typed
@@ -11246,10 +11295,20 @@ where
     /// dispatched again (each through admission, with its pre-tool hooks,
     /// visibility check and review, as any call), and the results of the
     /// calls that are not, at their own positions in the batch.
+    ///
+    /// A staged call whose arguments this resume refused
+    /// (`refused_arguments`) is not dispatched again and is answered as a
+    /// call whose outcome is unknown, whatever its class and whatever its
+    /// process custody evidence says (also that its process never started):
+    /// only a build without the check stages such a call, and the run that
+    /// staged it may have dispatched it. Its class is not asked, since the
+    /// execution plan that tells a detached call is resolved from the call's
+    /// arguments.
     fn partition_resumed_calls(
         &self,
         round: &ResumedToolRound,
         calls: Vec<(usize, ToolCallOwned, ToolCallArguments)>,
+        refused_arguments: &BTreeMap<String, crate::ToolArgumentsRefusal>,
     ) -> (
         Vec<(usize, ToolCallOwned, ToolCallArguments)>,
         Vec<ToolDispatchResult>,
@@ -11257,7 +11316,13 @@ where
         let mut rerun = Vec::with_capacity(calls.len());
         let mut interrupted = Vec::new();
         for (tool_index, tc, args) in calls {
-            match self.resumed_call_disposition(round, &tc) {
+            let disposition = match refused_arguments.get(tc.id.as_str()) {
+                Some(refusal) => ResumedCallDisposition::Interrupted {
+                    reason: refusal.interrupted_staged_call_reason(),
+                },
+                None => self.resumed_call_disposition(round, &tc),
+            };
+            match disposition {
                 ResumedCallDisposition::Rerun => rerun.push((tool_index, tc, args)),
                 ResumedCallDisposition::Interrupted { reason } => {
                     let error = ToolError::OutcomeUncertain {
@@ -11284,7 +11349,9 @@ where
     ///   declares itself non-resumable,
     ///
     /// which get an outcome-uncertain result instead: they are not run again,
-    /// and the model decides.
+    /// and the model decides. A staged call whose arguments the resume
+    /// refused does not come here: [`Agent::partition_resumed_calls`]
+    /// answers it before its class is asked.
     fn resumed_call_disposition(
         &self,
         round: &ResumedToolRound,
@@ -12404,6 +12471,9 @@ where
             assistant_text,
             stop_reason,
             usage,
+            // A response without tool calls has none whose arguments were
+            // refused.
+            refused_arguments: _,
         } = assistant;
         // No tool calls - we're done with the agentic loop
         let final_text = assistant_text.clone();
@@ -12802,6 +12872,34 @@ type ToolDispatchResult = (
     Result<crate::ops::ToolDispatchOutcome, ToolError>,
     u64,
 );
+
+/// Take the calls whose arguments were refused where they entered out of a
+/// round's batch. Each is answered with an invalid-arguments tool error at
+/// its own position in the batch, and none of them reaches a hook, a review
+/// or its tool; the other calls go on to admission.
+fn answer_refused_arguments(
+    calls: Vec<(usize, ToolCallOwned, ToolCallArguments)>,
+    refused: &BTreeMap<String, crate::ToolArgumentsRefusal>,
+) -> (
+    Vec<(usize, ToolCallOwned, ToolCallArguments)>,
+    Vec<ToolDispatchResult>,
+) {
+    if refused.is_empty() {
+        return (calls, Vec::new());
+    }
+    let mut admitted = Vec::with_capacity(calls.len());
+    let mut answered = Vec::new();
+    for (tool_index, tc, args) in calls {
+        match refused.get(tc.id.as_str()) {
+            Some(refusal) => {
+                let error = ToolError::invalid_arguments(tc.name.as_str(), refusal.to_string());
+                answered.push((tool_index, tc, Err(error), 0));
+            }
+            None => admitted.push((tool_index, tc, args)),
+        }
+    }
+    (admitted, answered)
+}
 
 struct CallingLlmToolAdmission {
     executable_tool_calls: Vec<(usize, ToolCallOwned)>,

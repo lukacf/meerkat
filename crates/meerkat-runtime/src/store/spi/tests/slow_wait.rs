@@ -1,12 +1,15 @@
 //! A call that waits for a scope says who holds it: the scope, the store
 //! call that has it, and for how long. The record behind that line names a
-//! call only while it holds the scope. A call that waits for the store's
-//! gate, or for the end of a controller custody of the in-memory image,
-//! says what it waits behind in the same way.
+//! call only while it holds the scope: a scope let go for a call queued for
+//! it is said to be let go until one of them has it. A call that waits for
+//! the store's gate, or for the end of a controller custody of the
+//! in-memory image, says what it waits behind in the same way. The line
+//! that ends a reported wait names the lock alone.
 
 use super::*;
+use crate::store::release_thread::ReleaseThread;
 use crate::store::spi::RUNTIME_FAMILY;
-use crate::store::spi::handoff::LockKey;
+use crate::store::spi::handoff::{LockKey, ScopeWait};
 
 /// A writer that keeps what a subscriber prints.
 #[derive(Clone)]
@@ -39,15 +42,28 @@ fn capture() -> (Lines, tracing::subscriber::DefaultGuard) {
     (lines, tracing::subscriber::set_default(subscriber))
 }
 
-/// The captured lines that report an await as still pending.
-fn still_pending(lines: &Lines) -> Vec<String> {
+/// The captured lines that hold `words`.
+fn lines_with(lines: &Lines, words: &str) -> Vec<String> {
     String::from_utf8(lines.0.lock().expect("the captured lines").clone())
         .expect("captured lines are utf8")
         .lines()
-        .filter(|line| line.contains("watched await is still pending"))
+        .filter(|line| line.contains(words))
         .map(str::to_owned)
         .collect()
 }
+
+/// The captured lines that report an await as still pending.
+fn still_pending(lines: &Lines) -> Vec<String> {
+    lines_with(lines, "watched await is still pending")
+}
+
+/// The captured lines that end a wait which was reported as pending.
+fn ended_after_a_report(lines: &Lines) -> Vec<String> {
+    lines_with(lines, "slow watched await finished")
+}
+
+/// How long a row lets the store's release thread stand still.
+const RELEASE_THREAD_HELD: Duration = Duration::from_secs(10);
 
 #[tokio::test(start_paused = true)]
 async fn a_call_that_waits_for_a_scope_names_the_call_that_holds_it() {
@@ -102,6 +118,16 @@ async fn a_call_that_waits_for_a_scope_names_the_call_that_holds_it() {
     held_open.notify_one();
     writer.await.unwrap().expect("the held write lands");
     reader.await.unwrap().expect("the read answers");
+
+    // The line that ends the reported wait names the scope alone: the call
+    // that waited has it by then, and holds it for no call to wait behind.
+    let ended = ended_after_a_report(&lines);
+    assert!(
+        ended
+            .iter()
+            .any(|line| line.contains("scope=rt:held step=\"host store: wait for a scope\"")),
+        "the line that ends the wait names more than the scope: {ended:?}"
+    );
 }
 
 // A scope held by a call that gave no name is reported as such, and not
@@ -139,8 +165,8 @@ async fn a_call_that_waits_behind_a_call_without_a_name_names_no_earlier_holder(
     assert!(
         reported
             .iter()
-            .any(|line| line.contains("rt:unnamed held by a call this store does not name")),
-        "no line says that the scope's holder gave no name: {reported:?}"
+            .any(|line| line.contains("rt:unnamed held by a call that is not on record")),
+        "no line says that the record has no holder for the scope: {reported:?}"
     );
     assert!(
         !reported.iter().any(|line| line.contains("locked_for_test")),
@@ -149,6 +175,227 @@ async fn a_call_that_waits_behind_a_call_without_a_name_names_no_earlier_holder(
 
     drop(unnamed);
     reader.await.unwrap().expect("the read answers");
+}
+
+// A scope let go for a call queued for it is that call's from then on, but
+// the call has it only when its task runs again. A call that waits behind it
+// meanwhile says that the scope was let go and has not been taken since: the
+// call that held it holds it no more, and the call it went to does not hold
+// it yet. The line names neither.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_waits_for_a_scope_let_go_and_not_yet_taken_says_so() {
+    let (lines, _capturing) = capture();
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open(&host).await;
+    let store = Arc::new(store);
+    let runtime_id = LogicalRuntimeId::new("passing");
+    let scope = ScopeId::new(RUNTIME_FAMILY, runtime_id.0.clone());
+
+    let first = store
+        .locked_for_test(std::slice::from_ref(&scope))
+        .await
+        .expect("the scope locks");
+    // The next call queues for the scope. This row polls it, no task does:
+    // it runs again only when the row says so.
+    let mut next = Box::pin(store.locked_for_test(std::slice::from_ref(&scope)));
+    assert!(
+        futures::poll!(next.as_mut()).is_pending(),
+        "the next call waits for the scope"
+    );
+    // A read of the runtime queues behind it.
+    let reader = {
+        let store = Arc::clone(&store);
+        let runtime_id = runtime_id.clone();
+        tokio::spawn(async move { store.load_input_states(&runtime_id).await })
+    };
+    while realm.handoff().queued_for(&LockKey::Scope(scope.clone())) < 2 {
+        tokio::task::yield_now().await;
+    }
+
+    // The first call lets the scope go. It is the next call's now, and that
+    // call does not run.
+    drop(first);
+    tokio::time::sleep(
+        meerkat_core::slow_await::SLOW_AWAIT_WARN_AFTER + Duration::from_millis(100),
+    )
+    .await;
+
+    let reported = still_pending(&lines);
+    assert!(
+        reported.iter().any(|line| line
+            .contains("rt:passing, let go 2000 ms ago and not yet taken by a call queued for it")),
+        "no line says that the scope was let go and is not taken yet: {reported:?}"
+    );
+    assert!(
+        !reported.iter().any(|line| line.contains("locked_for_test")),
+        "a line names a call that holds the scope no more, or one that does not hold it yet: \
+         {reported:?}"
+    );
+
+    let next = next.await.expect("the next call has the scope");
+    drop(next);
+    reader.await.unwrap().expect("the read answers");
+}
+
+// A scope whose release is on its way to the store's release thread is
+// reported as let go from the moment its holder gave it up, before the call
+// queued for it is handed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scope_whose_release_is_on_its_way_is_named_as_let_go() {
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open(&host).await;
+    let store = Arc::new(store);
+    let scope = ScopeId::new(RUNTIME_FAMILY, "on-its-way");
+    let cell = realm.cell(&scope);
+    let wait = ScopeWait::new(realm.handoff(), &scope, &cell);
+
+    let call = store
+        .locked_for_test(std::slice::from_ref(&scope))
+        .await
+        .expect("the scope locks");
+    let queued = tokio::spawn({
+        let store = Arc::clone(&store);
+        let scope = scope.clone();
+        async move { store.locked_for_test(std::slice::from_ref(&scope)).await }
+    });
+    while realm.handoff().queued_for(&LockKey::Scope(scope.clone())) == 0 {
+        tokio::task::yield_now().await;
+    }
+    let held = wait.to_string();
+    assert!(
+        held.starts_with("rt:on-its-way held by locked_for_test for "),
+        "a held scope names its holder: {held}"
+    );
+
+    // The release thread stands still: a release sent to it stays on its
+    // way until the row lets the thread go on.
+    let (go_on, standing) = std::sync::mpsc::channel::<()>();
+    ReleaseThread::of_process().make(Box::new(move || {
+        let _ = standing.recv_timeout(RELEASE_THREAD_HELD);
+    }));
+    drop(call);
+    let on_its_way = wait.to_string();
+    assert!(
+        on_its_way.starts_with("rt:on-its-way, let go ")
+            && on_its_way.ends_with(" ms ago and not yet taken by a call queued for it"),
+        "a scope on its way to the call queued for it is not named as let go: {on_its_way}"
+    );
+
+    go_on.send(()).expect("the release thread goes on");
+    let call = queued
+        .await
+        .unwrap()
+        .expect("the queued call has the scope");
+    let held = wait.to_string();
+    assert!(
+        held.starts_with("rt:on-its-way held by locked_for_test for "),
+        "a scope a queued call took names that call: {held}"
+    );
+    drop(call);
+}
+
+// A scope is named as let go only until a call has it again, or no call is
+// queued for it any more: a call that gave no name and took it from the
+// queue, a call that took it at once while another was counted for it, and
+// a queued call that gave up all end it.
+#[tokio::test]
+async fn a_scope_is_named_as_let_go_only_until_a_call_has_it_or_none_is_queued() {
+    const NOT_ON_RECORD: &str = "rt:taken-again held by a call that is not on record";
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open(&host).await;
+    let store = Arc::new(store);
+    let scope = ScopeId::new(RUNTIME_FAMILY, "taken-again");
+    let cell = realm.cell(&scope);
+    let record = realm.handoff();
+    let wait = ScopeWait::new(record, &scope, &cell);
+    let queued_calls = || record.queued_for(&LockKey::Scope(scope.clone()));
+    let named = || async {
+        store
+            .locked_for_test(std::slice::from_ref(&scope))
+            .await
+            .expect("the scope locks")
+    };
+
+    // Taken from the queue by a call that gave no name.
+    let call = named().await;
+    let unnamed = tokio::spawn({
+        let realm = Arc::clone(&realm);
+        let scope = scope.clone();
+        async move { realm.lock_scopes(std::slice::from_ref(&scope)).await }
+    });
+    while queued_calls() == 0 {
+        tokio::task::yield_now().await;
+    }
+    drop(call);
+    assert!(
+        wait.to_string().contains(", let go "),
+        "a scope handed to a queued call is let go until that call runs: {wait}"
+    );
+    let unnamed = unnamed.await.unwrap();
+    assert_eq!(
+        wait.to_string(),
+        NOT_ON_RECORD,
+        "a scope a call took from the queue without a name is named as let go still"
+    );
+    drop(unnamed);
+
+    // Taken at once by a call that gave no name, while another call is
+    // counted for it and has not joined the lock's own queue.
+    let first = record
+        .try_or_queue_scope(&scope, &cell, Some("first"))
+        .expect("the scope is free");
+    let counted = record
+        .try_or_queue_scope(&scope, &cell, Some("counted"))
+        .expect_err("the scope is taken");
+    record.release(vec![first], None);
+    assert!(
+        wait.to_string().contains(", let go "),
+        "a scope let go for a counted call is let go until a call has it: {wait}"
+    );
+    let at_once = record
+        .try_or_queue_scope(&scope, &cell, None)
+        .expect("the scope is free: the counted call has not joined its queue");
+    assert_eq!(
+        wait.to_string(),
+        NOT_ON_RECORD,
+        "a scope a call took at once is named as let go still"
+    );
+    drop(counted);
+    record.release(vec![at_once], None);
+
+    // Given up by the one call queued for it.
+    let call = named().await;
+    let gives_up = tokio::spawn({
+        let store = Arc::clone(&store);
+        let scope = scope.clone();
+        async move {
+            store
+                .locked_for_test(std::slice::from_ref(&scope))
+                .await
+                .map(|_| ())
+        }
+    });
+    while queued_calls() == 0 {
+        tokio::task::yield_now().await;
+    }
+    drop(call);
+    assert!(
+        wait.to_string().contains(", let go "),
+        "a scope handed to a queued call is let go until that call runs: {wait}"
+    );
+    gives_up.abort();
+    assert!(
+        gives_up.await.is_err_and(|ended| ended.is_cancelled()),
+        "the queued call is dropped"
+    );
+    assert_eq!(queued_calls(), 0);
+    assert_eq!(
+        wait.to_string(),
+        NOT_ON_RECORD,
+        "a scope no call is queued for any more is named as let go still"
+    );
+    // Free again: a call takes it at once.
+    drop(named().await);
 }
 
 // The record names a scope's holder from the moment a named call has the
@@ -320,6 +567,88 @@ async fn calls_that_wait_at_the_gate_name_the_read_queued_for_it_and_the_call_in
         .unwrap()
         .expect("the listing answers once the call inside returned");
     reader.await.unwrap().expect("the read answers");
+
+    // The line that ends the read's reported wait for the gate whole names
+    // the gate alone: the read has it by then.
+    let ended = ended_after_a_report(&lines);
+    assert!(
+        ended.iter().any(|line| line.contains(
+            "scope=the gate step=\"host store: wait for the runtime store's gate, whole\""
+        )),
+        "the line that ends the wait for the gate whole names more than the gate: {ended:?}"
+    );
+}
+
+// The line that ends a reported wait for a share of the gate names the gate
+// alone, and not a cross-scope read that queued for the gate whole behind
+// the call.
+#[tokio::test(start_paused = true)]
+async fn the_line_that_ends_a_wait_for_a_share_names_no_read_queued_behind_it() {
+    let (lines, _capturing) = capture();
+    // A cross-scope read stays in the gate's queue past the point at which
+    // a watched await is reported, as in the row above.
+    let timing = FenceTiming::try_new(Duration::from_secs(10), Duration::from_secs(30))
+        .and_then(|timing| timing.try_with_max_commit_latency(Duration::from_secs(10)))
+        .unwrap();
+    let host = Arc::new(TestHost::with_timing(timing));
+    let (_realm, store) = open(&host).await;
+    let store = Arc::new(store);
+
+    // The gate is held whole. A read queues for a share of it, and a
+    // cross-scope read queues for the gate whole behind that read.
+    let whole = store.hold_whole_gate_for_test().await;
+    let reader = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            store
+                .load_input_states(&LogicalRuntimeId::new("kept-out"))
+                .await
+        })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let listing = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { store.list_runtime_delivery_authorities().await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        store.whole_gate_calls_for_test(),
+        (
+            Some("hold_whole_gate_for_test"),
+            Some("list_runtime_delivery_authorities")
+        ),
+        "the cross-scope read is queued for the gate whole"
+    );
+    tokio::time::sleep(
+        meerkat_core::slow_await::SLOW_AWAIT_WARN_AFTER + Duration::from_millis(100),
+    )
+    .await;
+    let reported = still_pending(&lines);
+    assert!(
+        reported.iter().any(|line| {
+            line.contains("host store: wait for a share of the runtime store's gate")
+                && line.contains("the gate, held whole by hold_whole_gate_for_test for")
+        }),
+        "no line names the call that holds the gate whole: {reported:?}"
+    );
+
+    // The gate is let go: the read has its share, and the cross-scope read
+    // is still queued, behind it.
+    drop(whole);
+    reader.await.unwrap().expect("the read answers");
+    listing.await.unwrap().expect("the listing answers");
+
+    let ended = ended_after_a_report(&lines);
+    assert!(
+        ended.iter().any(|line| line.contains(
+            "scope=the gate step=\"host store: wait for a share of the runtime store's gate\""
+        )),
+        "the line that ends the wait for a share names more than the gate: {ended:?}"
+    );
 }
 
 // A call that waits for a share of the gate while a controller custody
@@ -399,6 +728,17 @@ async fn a_call_that_waits_for_the_image_names_the_custody_that_holds_it() {
 
     drop(custody);
     reader.await.unwrap().expect("the read answers");
+
+    // The line that ends the reported wait names the image alone: the
+    // custody has ended by then.
+    let ended = ended_after_a_report(&lines);
+    assert!(
+        ended.iter().any(|line| line.contains(
+            "scope=the in-memory image step=\"runtime store: wait for the end of a controller \
+             custody\""
+        )),
+        "the line that ends the wait names a custody that has ended: {ended:?}"
+    );
 }
 
 // The record names the call that has the gate whole from its take to its

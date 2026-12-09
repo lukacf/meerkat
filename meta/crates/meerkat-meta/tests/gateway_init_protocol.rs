@@ -2273,6 +2273,21 @@ fn a_start_names_the_recorded_link_this_build_cannot_read() {
         status["result"].get("missing_trust_error").is_none(),
         "{status}"
     );
+    // The health summary counts the entry, names nothing of it, and does
+    // not read `degraded` for it: missing trust is a report.
+    let health = health_summary(&settled);
+    assert_eq!(
+        health["missing_trust_count"], 1,
+        "the health summary counts the one entry: {health}"
+    );
+    assert_eq!(
+        health["status"], "ok",
+        "the health summary's status is not changed for it: {health}"
+    );
+    assert!(
+        !health.to_string().contains(peer_name) && !health.to_string().contains(&key_rest),
+        "the health summary names nothing of the entry: {health}"
+    );
     assert_eq!(
         members_listed_not_broken(&mut again),
         roster_identities(3)

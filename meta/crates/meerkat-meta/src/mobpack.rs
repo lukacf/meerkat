@@ -43963,9 +43963,12 @@ depends_on = ["plan"]
         assert_eq!(information_rows(&plain["validation"]), Vec::new());
 
         // A failing validation keeps its error first; the information row
-        // comes after it.
+        // comes after it. The member holds a key its stored mob.toml lacks,
+        // and the provider that text states: another provider than the
+        // model's would be warned of as well, which is not this row's case.
         let mut document = mob_toml_sourced();
-        document.members[0]["otherProfileKeys"] = json!({ "provider": "gemini" });
+        document.members[0]["otherProfileKeys"] =
+            json!({ "provider": "openai", "auto_compact_threshold": 120_000 });
         let failing = serde_json::to_value(validate_document(&document)).expect("validation");
         assert_eq!(failing["ok"], false, "{failing}");
         let kinds = failing["display_rows"]

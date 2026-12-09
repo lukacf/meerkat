@@ -1510,6 +1510,10 @@ where
         }
         // An external call belongs to no round of the agent's loop: it
         // carries no dedupe key, whatever round the agent bound last.
+        // Arguments that use a key the JSON layer reserves for itself are
+        // refused by the dispatch itself, as in a round of the loop: the
+        // call is answered with an invalid-arguments tool error and its tool
+        // does not run.
         let context = self
             .observed_tool_dispatch_context(self.operation_review.clone())
             .outside_round();
@@ -2995,7 +2999,10 @@ where
     ///   again: a call whose process `interrupted_calls` shows may have run, a
     ///   call to one of Core's comms tools that sends to another agent, and a
     ///   call whose plan is Detached under a runner that cannot resume or
-    ///   repeat it.
+    ///   repeat it. A staged call whose arguments use a reserved key (an
+    ///   object key that starts with `$serde_json::private::`) is answered
+    ///   the same way, whatever its kind, with the namespace named: it is
+    ///   not run again, and the run that staged it may have run it.
     /// - At `AwaitingModel` the run makes its next model call. Asynchronous
     ///   operations the run was to wait for ended with the restart; it does
     ///   not wait for them, and the model is told so.
@@ -5681,6 +5688,156 @@ mod skill_activation_effect_tests {
                 .is_err()
         );
         assert!(!entered.load(Ordering::SeqCst));
+    }
+
+    /// An application's call whose arguments use a key the JSON layer
+    /// reserves for itself is answered by an invalid-arguments tool error
+    /// that names the reserved keys, wherever the key stands among the keys
+    /// of its object: no hook is handed the arguments, and the tool is not
+    /// entered. One warning is logged for the refusal, with the size of the
+    /// arguments and nothing of them.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn an_application_call_with_a_reserved_key_in_its_arguments_is_answered_by_a_tool_error_naming_the_reserved_key()
+     {
+        /// Records the tool of every call a pre-tool hook is handed.
+        struct RecordingPreToolHook {
+            handed: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+        impl crate::hooks::HookEngine for RecordingPreToolHook {
+            fn mandatory_topology(
+                &self,
+                _overrides: Option<&crate::config::HookRunOverrides>,
+            ) -> Result<crate::hooks::HookMandatoryTopology, crate::hooks::HookEngineError>
+            {
+                Ok(crate::hooks::HookMandatoryTopology::none())
+            }
+
+            async fn execute(
+                &self,
+                invocation: crate::hooks::HookInvocation,
+                _overrides: Option<&crate::config::HookRunOverrides>,
+            ) -> Result<crate::hooks::HookExecutionReport, crate::hooks::HookEngineError>
+            {
+                if invocation.point == crate::hooks::HookPoint::PreToolExecution
+                    && let Some(call) = &invocation.tool_call
+                {
+                    self.handed.lock().unwrap().push(call.name.clone());
+                }
+                Ok(crate::hooks::HookExecutionReport::empty())
+            }
+        }
+
+        let mut every_case_is_refused = true;
+        let mut observed = Vec::new();
+        for (case, arguments) in [
+            (
+                "the reserved key first among the keys of its object",
+                serde_json::json!({"path": "x", "$serde_json::private::RawValue": "{}"}),
+            ),
+            (
+                "the reserved key behind a key that sorts before it",
+                serde_json::json!({"!path": "x", "$serde_json::private::RawValue": "{}"}),
+            ),
+        ] {
+            let (warnings, _installed) =
+                crate::agent::refusal_warning_capture::RefusalWarnings::install();
+            let arguments_bytes = serde_json::to_string(&arguments).unwrap().len();
+            let entered = Arc::new(AtomicBool::new(false));
+            let handed = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+                .with_hook_engine(Arc::new(RecordingPreToolHook {
+                    handed: Arc::clone(&handed),
+                }))
+                .build_standalone(
+                    Arc::new(StaticLlmClient),
+                    Arc::new(AppTestTools {
+                        entered: entered.clone(),
+                        effects: Vec::new(),
+                        settlement_failures: Vec::new(),
+                    }),
+                    Arc::new(NoopStore),
+                )
+                .await;
+            agent
+                .session
+                .push(Message::BlockAssistant(BlockAssistantMessage::new(
+                    vec![AssistantBlock::ToolUse {
+                        id: "original".into(),
+                        name: "show".into(),
+                        args: serde_json::value::to_raw_value(&serde_json::json!({})).unwrap(),
+                        meta: None,
+                    }],
+                    StopReason::ToolUse,
+                )));
+            let mut original =
+                crate::ToolResult::new("original".into(), "text fallback".into(), false);
+            original
+                .host_metadata
+                .insert("test.app".into(), serde_json::json!({"original":true}));
+            agent.session.push(Message::ToolResults {
+                results: vec![original],
+                created_at: crate::types::message_timestamp_now(),
+            });
+            let request = crate::ToolApplicationRequest {
+                tool_call_id: "original".into(),
+                extension: "test.app".into(),
+                operation: crate::ToolApplicationOperation::CallTool {
+                    name: "raw-action".into(),
+                    arguments,
+                },
+            };
+            let control = crate::ToolApplicationControlRequest::from_trusted_ingress(
+                agent.session.id().clone(),
+                request.clone(),
+                Arc::new(AppTestIngress),
+            )
+            .unwrap();
+            let result = agent
+                .tool_application(
+                    request,
+                    crate::ToolDispatchContext::default().with_tool_application_control(control),
+                )
+                .await;
+            let answer = match &result {
+                Ok(value) => format!("answered {value}"),
+                Err(error) => format!("refused: {error}"),
+            };
+            let names_the_reserved_keys_only = answer.contains("`$serde_json::private::`")
+                && !answer.contains("RawValue")
+                && !answer.contains("path");
+            let refused_as_invalid_arguments = result
+                .as_ref()
+                .err()
+                .and_then(crate::error::AgentError::tool_error_code)
+                == Some("invalid_arguments");
+            let was_entered = entered.load(Ordering::SeqCst);
+            let handed = handed.lock().unwrap().clone();
+            let logged = warnings.logged();
+            let one_warning_with_the_size_only = matches!(
+                logged.as_slice(),
+                [warning] if warning.contains(&format!("arguments_bytes={arguments_bytes} "))
+                    && warning.contains("reserved")
+                    && !warning.contains("RawValue")
+            );
+            every_case_is_refused &= refused_as_invalid_arguments
+                && names_the_reserved_keys_only
+                && !was_entered
+                && handed.is_empty()
+                && one_warning_with_the_size_only;
+            observed.push(format!(
+                "{case}: {answer}; tool entered: {was_entered}; calls handed to a pre-tool hook: {handed:?}; warnings: {logged:?}"
+            ));
+        }
+        assert!(
+            every_case_is_refused,
+            "each call is answered by an invalid-arguments tool error that names the reserved \
+             keys only, before any hook and without entering the tool, and logs one warning \
+             with the size of its arguments:\n{}",
+            observed.join("\n")
+        );
     }
 
     /// The application test dispatcher, whose action also declares that the

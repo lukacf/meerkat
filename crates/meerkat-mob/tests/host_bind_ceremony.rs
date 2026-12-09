@@ -2683,6 +2683,54 @@ async fn a_completed_mob_refuses_the_revoke_of_its_bound_host_and_its_destroy_re
     fixture.shutdown().await;
 }
 
+/// The other way to free a completed mob's host: the mob is reset, which
+/// keeps its bound host and makes it run again, and the host is revoked
+/// then. The revoke's records stand after the reset in the mob's journal,
+/// and the mob's next start loads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_mob_that_is_reset_revokes_its_bound_host() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture =
+        spawn_host_daemon_fixture(HostFixtureOptions::named("completed-reset-revoke-host"))
+            .await
+            .expect("spawn host daemon fixture");
+    let controlling = create_controlling_mob("completed-reset-revoke").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .handle
+        .complete()
+        .await
+        .expect("complete the mob");
+
+    controlling
+        .handle
+        .reset()
+        .await
+        .expect("reset the completed mob");
+    assert_mob_running(&controlling, "the reset").await;
+    assert_host_still_bound(&controlling, &fixture, &report.host_id, "the reset").await;
+
+    controlling
+        .handle
+        .revoke_host(&report.host_id)
+        .await
+        .expect("the reset mob revokes its bound host");
+    assert!(
+        host_bind_phase(&controlling, &report.host_id).is_none(),
+        "the mob tracks the host no more"
+    );
+    assert_host_binding_gone(&controlling, &fixture, "the revoke").await;
+
+    let controlling = controlling.restart().await;
+    assert_mob_running(&controlling, "a start after the reset and the revoke").await;
+    assert!(
+        host_bind_phase(&controlling, &report.host_id).is_none(),
+        "a start after the revoke tracks the host no more"
+    );
+
+    fixture.shutdown().await;
+}
+
 /// A mob that is not running is destroyed with its bound host: the destroy
 /// revokes the host first, as a destroy of a running mob does, and goes
 /// through in its one call. It leaves nothing of the mob for a later start

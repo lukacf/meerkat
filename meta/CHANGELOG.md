@@ -760,29 +760,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A withdrawal of a held change of an agent (`meta/identity/withdraw`) that
   names another requester's change by its operation id now answers
   `decision_not_found` whatever became of that change. It answered so
-  while the change was still held. Once the change had ended (approved,
-  rejected, expired, withdrawn or carried out) it answered
-  `decision_closed` with the change's state, or the kind of the refusal
-  the change ended with, so a person could tell that another person's
-  request had ended and how. The withdrawal has answered this way since
-  Meta 0.9.15, where it first appears, to every caller the gateway lets
-  reach it. No such call withdrew anything, and none does now: a held
-  change is withdrawn by the requester that asked for it or by the host's
-  operator.
+  while the change was still held, to everyone but a person the change
+  named as its proposer (the last point but one below). Once the change
+  had ended (approved, rejected, expired, withdrawn or carried out) it
+  answered `decision_closed` with the change's state, or the kind of the
+  refusal the change ended with, so a person could tell that another
+  person's request had ended and how. The withdrawal has answered this
+  way since Meta 0.9.15, where it first appears, to every caller the
+  gateway lets reach it. A held change is withdrawn by the requester
+  whose operation it is, or by the host's operator.
   - Whose a change is is now asked before anything of its decision is
     read, in two places. The Console asks it where it asks it for
     `meta/identity/operation`, which reads another requester's operation
     as `unknown` to a caller who does not administer the runtime. The
     family of the agents' changes asks it of every requester but the
     host's operator, whatever surface the withdrawal came through.
-  - Unchanged: a requester's withdrawal of its own change, which still
-    says how an ended one ended, and the host's operator on the stdio
-    gateway, who withdraws any held change and reads an ended one's
-    state.
+  - Unchanged: a requester's withdrawal of a change whose operation id is
+    its own, which still says how an ended one ended, and the host's
+    operator on the stdio gateway, who withdraws any held change and
+    reads an ended one's state.
   - Changed with it: an administrator on the Console, and a person on a
     Console that enforces no access rule, read `decision_not_found` for
     another requester's ended change too. They read what became of that
     change through `meta/identity/operation`, as before.
+  - Changed with it too: a person a host names as the `proposer` of a
+    change it asks no longer withdraws that change. Its decision records
+    that person as its requester, but its operation id is the host's, and
+    whose a change is is read from its operation id: that person reads
+    `decision_not_found` while the change is held and once it has ended.
+    `proposer` is recorded and gives no authority. The host's operator
+    withdraws such a change, as before.
   - Not changed here: the durable decision itself asks who withdraws only
     while the decision is open. Nothing in Meta asks it any more for
     another requester's change, but for the host's operator.

@@ -3485,7 +3485,12 @@ became of it, to every caller but the host's operator: on main after Meta
 0.9.21 whose the change is is asked before anything of its decision is
 read. In 0.9.15 through 0.9.21 such a withdrawal answered `decision_closed`
 with the state, or the kind of the refusal the change ended with, once the
-change had ended, and `decision_not_found` while it was still held.
+change had ended, and `decision_not_found` while it was still held. Whose
+a change is is read from its operation id, so a person a host names as the
+`proposer` of a change it asks does not withdraw that change: its decision
+records that person as its requester, the operation is the host's, and the
+person reads `decision_not_found` (in 0.9.21 that person could withdraw
+it by its operation id).
 
 `meta/identity/changes_hold` takes `{held, reason?}` and answers `{held}`.
 While changes are held, every change of the family is refused the retryable

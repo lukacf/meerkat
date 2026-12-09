@@ -225,7 +225,10 @@ impl Default for ConsoleAggregatorOptions {
 
 const MEMBER_PROVENANCE_CACHE_LIMIT: usize = 2_048;
 const NOTICE_OBSERVATION_CACHE_LIMIT: usize = 16;
-const NOTICE_OBSERVATION_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// What the history indexes of the cached observations may weigh together
+/// ([`cache_notice_observation`]): what the cache's sixteen sessions could
+/// hold when each index was cut at 8 MiB by itself.
+const NOTICE_OBSERVATION_BUDGET_BYTES: usize = NOTICE_OBSERVATION_CACHE_LIMIT * 8 * 1024 * 1024;
 
 struct BoundedProjectionCache<K, V> {
     entries: BTreeMap<K, V>,
@@ -9217,19 +9220,10 @@ async fn observe_runtime_notice_attempts_with_cache(
     Ok(observation)
 }
 
-fn cache_notice_observation(
-    inner: &AggregatorInner,
-    key: (String, String, String),
-    observation: &RuntimeNoticeObservation,
-) {
-    let mut cache = inner
-        .notice_observations
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Attempt identities remain exact and independently retained: the owner
-    // can settle an attempt without a corresponding console event. Only the
-    // expensive history index is eligible for bounded frontier-only caching.
-    let retained_bytes = observation
+/// What `observation` weighs in the cache: its history index, and the few
+/// records kept beside it.
+fn notice_observation_weight(observation: &RuntimeNoticeObservation) -> usize {
+    observation
         .retained_bytes
         .saturating_add(observation.restoration_search.as_ref().map_or(0, |search| {
             std::mem::size_of::<HistoryRestorationSearch>() + search.request_digest.len()
@@ -9254,19 +9248,72 @@ fn cache_notice_observation(
                         + frame.identity.len()
                         + frame.cursor.as_str().len()
                 }),
-        );
-    if retained_bytes <= NOTICE_OBSERVATION_MAX_BYTES {
-        cache.insert(key, observation.clone());
-    } else {
-        let mut frontier = observation.clone();
-        frontier.canonical_frames = Vec::new();
-        frontier.retained_bytes = 0;
-        frontier.history_index_complete = false;
+        )
+}
+
+fn cache_notice_observation(
+    inner: &AggregatorInner,
+    key: (String, String, String),
+    observation: &RuntimeNoticeObservation,
+) {
+    let mut cache = inner
+        .notice_observations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.insert(key, observation.clone());
+    // The history indexes of the cached sessions share one budget. While
+    // they weigh more together, the heaviest gives its index up and keeps
+    // its frontier: a long session keeps its index while the others leave
+    // room for it, and a pass after an append of it reads its new frames
+    // alone. The pass that next needs an index that went builds it again
+    // from the member's stored frames ([`rebuild_history_index`]).
+    //
+    // Attempt identities remain exact and independently retained: the owner
+    // can settle an attempt without a corresponding console event. Only the
+    // expensive history index is eligible for bounded frontier-only caching.
+    while cache
+        .entries
+        .values()
+        .map(notice_observation_weight)
+        .fold(0_usize, usize::saturating_add)
+        > NOTICE_OBSERVATION_BUDGET_BYTES
+    {
+        let Some(heaviest) = cache
+            .entries
+            .values_mut()
+            .filter(|cached| cached.retained_bytes > 0)
+            .max_by_key(|cached| cached.retained_bytes)
+        else {
+            break;
+        };
+        heaviest.canonical_frames = Vec::new();
+        heaviest.retained_bytes = 0;
+        heaviest.history_index_complete = false;
         // A restoration witness was checked with exact active reservations.
         // Dropping that index cannot carry its negative lookup forward.
-        frontier.restoration_search = None;
-        cache.insert(key, frontier);
+        heaviest.restoration_search = None;
     }
+}
+
+/// Build the history index of a session again for a pass that finds it gone
+/// from the cache: the member's stored frames are read from the first
+/// ([`cache_notice_observation`] keeps the frontier alone of the heaviest
+/// index while the cached indexes weigh more than their budget together).
+async fn rebuild_history_index(
+    inner: &AggregatorInner,
+    runtime_key: &str,
+    identity: &str,
+    session_id: &str,
+) -> ConsoleLogResult<RuntimeNoticeObservation> {
+    tracing::debug!(
+        runtime_key,
+        identity,
+        session_id,
+        "console session history: the session's history index left the cache, and its member's \
+         stored frames are read from the first to build it again"
+    );
+    observe_runtime_notice_attempts_with_cache(inner, runtime_key, identity, session_id, false)
+        .await
 }
 
 fn complete_current_history_page(
@@ -10646,14 +10693,9 @@ where
             // Rebuild the bounded index before the owner read, then recheck
             // runtime status against that new cutoff. This needs one history
             // read, not a speculative read followed by the same read again.
-            notice_observation = observe_runtime_notice_attempts_with_cache(
-                &inner,
-                &entry.runtime_key,
-                &record.identity,
-                &session_id,
-                false,
-            )
-            .await?;
+            notice_observation =
+                rebuild_history_index(&inner, &entry.runtime_key, &record.identity, &session_id)
+                    .await?;
             settled_attempts =
                 settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
             continue;
@@ -10733,14 +10775,9 @@ where
             // A changed image cannot use a truncated index as absence proof.
             // Rebuild once, then obtain settlement before a fresh history read
             // so the original observation ordering remains intact.
-            notice_observation = observe_runtime_notice_attempts_with_cache(
-                &inner,
-                &entry.runtime_key,
-                &record.identity,
-                &session_id,
-                false,
-            )
-            .await?;
+            notice_observation =
+                rebuild_history_index(&inner, &entry.runtime_key, &record.identity, &session_id)
+                    .await?;
             settled_attempts =
                 settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
             continue;

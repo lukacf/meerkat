@@ -1201,7 +1201,7 @@ async fn oversized_history_bodies_keep_the_cached_notice_frontier() -> ConsoleLo
     let initial = observe(&aggregator, &session).await?;
     let queries = store.query_count.load(Ordering::SeqCst);
     assert_eq!(initial.canonical_frames.len(), 10);
-    assert!(initial.retained_bytes < NOTICE_OBSERVATION_MAX_BYTES);
+    assert!(initial.retained_bytes < EARLIER_CUT);
     assert_eq!(
         observe(&aggregator, &session).await?.observed_through,
         initial.observed_through
@@ -1631,7 +1631,7 @@ async fn oversized_descriptor_cache_keeps_frontier_and_exact_attempts() -> Conso
     observation.verified_history_digest = Some(history_image_digest(&messages));
     observation.verified_relevant_frontier = observation.relevant_frontier;
     // Exercise the actual byte-cap branch without thousands of fixtures.
-    observation.retained_bytes = NOTICE_OBSERVATION_MAX_BYTES + 1;
+    observation.retained_bytes = INDEX_BUDGET + 1;
     cache_notice_observation(
         &aggregator.inner,
         (RUNTIME.into(), IDENTITY.into(), session.to_string()),
@@ -1741,7 +1741,7 @@ async fn overflow_frontier_invalidates_when_a_known_attempt_settles() -> Console
     observation.verified_history_digest = Some(history_image_digest(&[]));
     observation.verified_relevant_frontier = observation.relevant_frontier;
     observation.verified_settled_digest = Some(settled_attempts_digest(&BTreeSet::new()));
-    observation.retained_bytes = NOTICE_OBSERVATION_MAX_BYTES + 1;
+    observation.retained_bytes = INDEX_BUDGET + 1;
     cache_notice_observation(
         &aggregator.inner,
         (RUNTIME.into(), IDENTITY.into(), session.to_string()),
@@ -2105,7 +2105,7 @@ fn force_frontier_only_cache(
         .clone();
     // Exercise the production cap branch with a scoped cache fixture. No global
     // limit override or several thousand synthetic descriptors are needed.
-    observed.retained_bytes = NOTICE_OBSERVATION_MAX_BYTES + 1;
+    observed.retained_bytes = INDEX_BUDGET + 1;
     cache_notice_observation(&aggregator.inner, key, &observed);
     Ok(())
 }

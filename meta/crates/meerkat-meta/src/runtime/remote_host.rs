@@ -2603,6 +2603,50 @@ mod tests {
         assert_eq!(empty.members_not_known(), PairingMembersNotKnown::default());
     }
 
+    /// The lifecycle of a launch that does not speak for its composition is
+    /// loaded as any other, so it names what the pairing file holds that
+    /// this build does not know. It probes no host, refuses a probe that is
+    /// asked of it, and leaves the file as it was written, byte for byte.
+    #[tokio::test]
+    async fn a_read_only_lifecycle_names_what_the_file_holds_and_leaves_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(HOST_PAIRING_FILE_NAME);
+        let with_members = GatewayPeerKeys::ephemeral().pubkey_b64();
+        let plain = GatewayPeerKeys::ephemeral().pubkey_b64();
+        let written = a_pairing_file_a_later_build_wrote(&with_members, &plain);
+        std::fs::write(&path, &written).expect("write the pairing file");
+
+        let lifecycle = RemoteHostLifecycle::load_read_only(&path, HostReconnectPolicy::default())
+            .expect("the file loads");
+        assert_eq!(
+            lifecycle.members_not_known_at_load(),
+            &PairingMembersNotKnown {
+                file: vec!["format_of_a_later_build".to_string()],
+                records: vec![(
+                    with_members.clone(),
+                    vec![
+                        "a_member_of_a_later_form".to_string(),
+                        "rotation_mark".to_string()
+                    ]
+                )],
+            }
+        );
+
+        assert!(
+            lifecycle.probe_due(None, 9).await.is_empty(),
+            "a read-only lifecycle probes no host"
+        );
+        assert!(
+            lifecycle.refresh(&with_members, None, 9).await.is_err(),
+            "a read-only lifecycle refuses a probe that is asked of it"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the pairing file"),
+            written,
+            "the file is the authoritative launch's and is not written"
+        );
+    }
+
     /// Forgetting a pairing drops what its record held that this build does
     /// not know: the host paired again is a record this build wrote. What
     /// the file and the other records hold is kept.

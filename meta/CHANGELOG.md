@@ -625,6 +625,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   every evaluation but an R3 action that named an approval route. A tool
   that evaluates gating actions against a candidate gateway now gets that
   refusal: send the evaluation to the authoritative launch.
+- Schedules that create a session: Meerkat's scheduling guide
+  (`docs/guides/scheduling.mdx`, in its part on a schedule that creates a
+  session) prints one read-only statement that lists the stored schedules
+  the create spec rule of this release affects and says what its columns
+  mean; a gateway's schedule store is `schedule.sqlite` in its state
+  directory.
 
 ## [0.9.21] - 2026-12-07
 

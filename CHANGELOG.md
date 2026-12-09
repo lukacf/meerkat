@@ -914,6 +914,11 @@ them.
   nothing kept. A store whose acquire answers at its first poll is not
   dropped and is not affected. Run the chapter against your store before
   you upgrade.
+- Schedules that create a session: the scheduling guide
+  (`docs/guides/scheduling.mdx`, in its part on a schedule that creates a
+  session) prints one read-only statement for the schedule store that lists
+  the stored schedules the create spec rule of this release affects, and
+  says what its columns mean.
 
 ## [0.9.21] - 2026-12-07
 

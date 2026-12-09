@@ -19,9 +19,10 @@ use meerkat_core::skills::{
     SkillArtifact, SkillArtifactContent, SkillError, SkillFilter, SkillKey, SkillName, SkillScope,
     SkillSource, SourceUuid,
 };
-use meerkat_skills::FilesystemSkillSource;
+use meerkat_skills::{FilesystemSkillSource, SharedSkillDocument};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn write_skill(root: &Path, skill: &str, body: &str) {
     let dir = root.join(skill);
@@ -763,4 +764,806 @@ async fn resources_opted_in_refuse_a_resource_over_the_size_limit() {
         Err(SkillError::Load(message)) => assert_eq!(message.as_ref(), too_many),
         other => panic!("more resources than the limit is an error; got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// A shared document of a plugin: one Markdown file of the directory tree the
+// skills live in, which the host lets the skills it names read under their
+// own keys.
+// ---------------------------------------------------------------------------
+
+/// The shared document of the plugin fixtures.
+const COMMON: &str = "# Common\n\nread by two skills\n";
+
+/// A plugin directory: its skills in `<plugin>/skills/<skill>/`, its other
+/// files anywhere else under the plugin root.
+struct Plugin {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Plugin {
+    fn new(skills: &[&str]) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("plugin");
+        for skill in skills {
+            write_skill(&root.join("skills"), skill, "body");
+        }
+        Self { _tmp: tmp, root }
+    }
+
+    /// The directory the plugin's skill source is built over.
+    fn skills(&self) -> PathBuf {
+        self.root.join("skills")
+    }
+
+    /// Writes one file of the plugin, by its path inside the plugin root.
+    fn write(&self, path: &str, content: impl AsRef<[u8]>) {
+        let path = self.root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    /// The plugin's skill source as a host builds it without a declaration.
+    fn source(&self) -> FilesystemSkillSource {
+        resource_source(&self.skills())
+    }
+
+    /// The host's declaration of `document` of this plugin for `skills`.
+    fn shared(&self, document: &str, skills: &[&str]) -> SharedSkillDocument {
+        SharedSkillDocument::new(&self.root, document, names(skills)).unwrap()
+    }
+}
+
+fn names(skills: &[&str]) -> Vec<SkillName> {
+    skills
+        .iter()
+        .map(|skill| SkillName::parse(skill).unwrap())
+        .collect()
+}
+
+/// A read of the shared document listed as `path` is refused for `cause`.
+async fn assert_not_served(
+    source: &FilesystemSkillSource,
+    key: &SkillKey,
+    path: &str,
+    cause: &str,
+) {
+    match source.read_artifact(key, path).await {
+        Err(SkillError::Load(message)) => assert_eq!(
+            message.as_ref(),
+            format!("shared document '{path}' of skill {key} is not served: {cause}")
+        ),
+        other => panic!("a read of {path:?} must be refused for {cause:?}; got {other:?}"),
+    }
+}
+
+/// The listing of `key` and a read of `path` are the typed not found, as in
+/// a source that serves no resources.
+async fn assert_not_found(source: &FilesystemSkillSource, key: &SkillKey, path: &str) {
+    match source.list_artifacts(key).await {
+        Err(SkillError::NotFound { key: missing }) => assert_eq!(&missing, key),
+        other => panic!("the listing of {key} must be the typed not found; got {other:?}"),
+    }
+    match source.read_artifact(key, path).await {
+        Err(SkillError::NotFound { key: missing }) => assert_eq!(&missing, key),
+        other => panic!("a read of {key} must be the typed not found; got {other:?}"),
+    }
+}
+
+/// The declaration is exact: an absolute plugin root, and one relative path
+/// of plain names to a Markdown file. Nothing else is a declaration, so no
+/// declared path can leave the root by its spelling.
+#[test]
+fn shared_document_declaration_takes_one_markdown_path_inside_an_absolute_root() {
+    for document in ["common.md", "docs/common.md", "docs/guides/common.md"] {
+        let declared =
+            SharedSkillDocument::new("/opt/plugins/team", document, names(&["alpha"])).unwrap();
+        assert_eq!(declared.resource_path(), format!("shared/{document}"));
+    }
+
+    for document in [
+        "",
+        "/opt/plugins/team/common.md",
+        "../common.md",
+        "docs/../common.md",
+        "docs/../../common.md",
+        "./common.md",
+        "docs/./common.md",
+        "docs//common.md",
+        "docs/common.md/",
+        "docs/",
+        "docs",
+        "common.txt",
+        "common",
+        ".md",
+        "docs/.common.md",
+        "common.MD",
+        "docs\0/common.md",
+    ] {
+        match SharedSkillDocument::new("/opt/plugins/team", document, names(&["alpha"])) {
+            Err(SkillError::Load(message)) => assert_eq!(
+                message.as_ref(),
+                format!(
+                    "shared document path '{document}' is refused: it must be a relative path \
+                     whose parts are plain names (no empty part, no '.', no '..') and whose \
+                     last part ends in '.md' and does not start with a dot"
+                ),
+            ),
+            other => panic!("{document:?} is no document path; got {other:?}"),
+        }
+    }
+
+    match SharedSkillDocument::new("plugins/team", "common.md", names(&["alpha"])) {
+        Err(SkillError::Load(message)) => assert_eq!(
+            message.as_ref(),
+            "plugin root 'plugins/team' of a shared document is refused: it must be an \
+             absolute path"
+        ),
+        other => panic!("a relative plugin root is no declaration; got {other:?}"),
+    }
+}
+
+/// The grant: each skill the declaration names lists the shared document
+/// under its own key, by a name outside its own resources, and reads its
+/// bytes. Nothing else of the skill is served by this declaration.
+#[tokio::test]
+async fn shared_document_is_listed_and_read_under_each_named_skills_own_key() {
+    let plugin = Plugin::new(&["alpha", "beta"]);
+    plugin.write("docs/common.md", COMMON);
+    // Own Markdown the host did not name the skill for.
+    write_reference(&plugin.skills(), "alpha", "guide.md", "# Guide\n");
+    let source = plugin
+        .source()
+        .with_shared_document(plugin.shared("docs/common.md", &["alpha", "beta"]));
+
+    for skill in ["alpha", "beta"] {
+        let key = resource_key(skill);
+        assert_eq!(
+            source.list_artifacts(&key).await.unwrap(),
+            vec![markdown("shared/docs/common.md", COMMON)],
+            "listing of {skill}"
+        );
+        assert_eq!(
+            source
+                .read_artifact(&key, "shared/docs/common.md")
+                .await
+                .unwrap(),
+            SkillArtifactContent {
+                path: "shared/docs/common.md".to_string(),
+                mime_type: "text/markdown".to_string(),
+                content: COMMON.to_string(),
+            },
+            "read of {skill}"
+        );
+    }
+    assert_no_resource(&source, &resource_key("alpha"), "references/guide.md").await;
+}
+
+/// The layout with the document directly beside the skill directories: the
+/// plugin root is the directory the source is built over. The document is
+/// served by its listed name; its parent-relative spelling stays refused.
+#[tokio::test]
+async fn shared_document_beside_the_skill_directories_is_served_by_its_listed_name_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    write_skill(&root, "alpha", "body");
+    write_skill(&root, "beta", "body");
+    fs::write(root.join("common.md"), COMMON).unwrap();
+    let declaration =
+        SharedSkillDocument::new(&root, "common.md", names(&["alpha", "beta"])).unwrap();
+    let source = resource_source(&root).with_shared_document(declaration);
+
+    for skill in ["alpha", "beta"] {
+        let key = resource_key(skill);
+        assert_eq!(
+            source.list_artifacts(&key).await.unwrap(),
+            vec![markdown("shared/common.md", COMMON)],
+            "listing of {skill}"
+        );
+        assert_eq!(
+            source
+                .read_artifact(&key, "shared/common.md")
+                .await
+                .unwrap()
+                .content,
+            COMMON,
+            "read of {skill}"
+        );
+        assert_no_resource(&source, &key, "../common.md").await;
+        assert_no_resource(&source, &key, "common.md").await;
+    }
+}
+
+/// The shared document joins the own resources of a skill the host also
+/// named for those. A skill's own resources are listed under `references/`
+/// and a shared document under `shared/`, so two files of one name stay two
+/// entries, each read with its own bytes.
+#[tokio::test]
+async fn shared_document_joins_a_skills_own_resources_under_a_name_that_cannot_collide() {
+    let plugin = Plugin::new(&["alpha"]);
+    write_reference(&plugin.skills(), "alpha", "common.md", "# Own\n");
+    plugin.write("references/common.md", COMMON);
+    plugin.write("common.md", "# Root\n");
+    let source = plugin
+        .source()
+        .with_skill_resources(names(&["alpha"]))
+        .with_shared_document(plugin.shared("references/common.md", &["alpha"]))
+        .with_shared_document(plugin.shared("common.md", &["alpha"]));
+    let key = resource_key("alpha");
+
+    assert_eq!(
+        source.list_artifacts(&key).await.unwrap(),
+        vec![
+            markdown("references/common.md", "# Own\n"),
+            markdown("shared/common.md", "# Root\n"),
+            markdown("shared/references/common.md", COMMON),
+        ]
+    );
+    for (path, content) in [
+        ("references/common.md", "# Own\n"),
+        ("shared/common.md", "# Root\n"),
+        ("shared/references/common.md", COMMON),
+    ] {
+        assert_eq!(
+            source.read_artifact(&key, path).await.unwrap(),
+            SkillArtifactContent {
+                path: path.to_string(),
+                mime_type: "text/markdown".to_string(),
+                content: content.to_string(),
+            }
+        );
+    }
+}
+
+/// Exact grant: a skill of the same plugin that the declaration does not
+/// name neither lists nor reads the shared document. One named by nothing
+/// answers the typed not found, as in a source that serves no resources;
+/// one named for its own resources keeps exactly those.
+#[tokio::test]
+async fn shared_document_is_not_served_to_a_skill_the_declaration_does_not_name() {
+    let plugin = Plugin::new(&["alpha", "beta", "gamma", "delta"]);
+    plugin.write("docs/common.md", COMMON);
+    write_reference(&plugin.skills(), "delta", "guide.md", "# Guide\n");
+    let source = plugin
+        .source()
+        .with_skill_resources(names(&["delta"]))
+        .with_shared_document(plugin.shared("docs/common.md", &["alpha", "beta"]));
+
+    // Installed in the same plugin, named by no declaration.
+    let unnamed = resource_key("gamma");
+    assert_eq!(source.load(&unnamed).await.unwrap().descriptor.key, unnamed);
+    assert_not_found(&source, &unnamed, "shared/docs/common.md").await;
+
+    // Named for its own resources only.
+    let own_only = resource_key("delta");
+    assert_eq!(
+        source.list_artifacts(&own_only).await.unwrap(),
+        vec![markdown("references/guide.md", "# Guide\n")]
+    );
+    assert_no_resource(&source, &own_only, "shared/docs/common.md").await;
+
+    // The named skills beside them are served.
+    assert_eq!(
+        source.list_artifacts(&resource_key("beta")).await.unwrap(),
+        vec![markdown("shared/docs/common.md", COMMON)]
+    );
+}
+
+/// Exact grant: no skill of another plugin reads the document. A source of
+/// another plugin without the declaration answers the typed not found; one
+/// handed the declaration is not inside the declared plugin root and is
+/// served nothing; so is a skills directory that is a link out of the
+/// plugin; a key of another source id is not found.
+#[tokio::test]
+async fn shared_document_is_not_served_to_a_skill_of_another_plugin() {
+    let plugin = Plugin::new(&["alpha"]);
+    plugin.write("docs/common.md", COMMON);
+    let other = Plugin::new(&["alpha"]);
+    let key = resource_key("alpha");
+    let listed = "shared/docs/common.md";
+    let outside = "the skill's source is not inside the plugin root";
+
+    // The plugin's own source serves it.
+    let own = plugin
+        .source()
+        .with_shared_document(plugin.shared("docs/common.md", &["alpha"]));
+    assert_eq!(
+        own.list_artifacts(&key).await.unwrap(),
+        vec![markdown(listed, COMMON)]
+    );
+
+    // The other plugin's source, as its host built it.
+    assert_not_found(&other.source(), &key, listed).await;
+
+    // The other plugin's source, handed this plugin's declaration.
+    let crossed = other
+        .source()
+        .with_shared_document(plugin.shared("docs/common.md", &["alpha"]));
+    assert_eq!(crossed.list_artifacts(&key).await.unwrap(), Vec::new());
+    assert_not_served(&crossed, &key, listed, outside).await;
+
+    // A skills directory inside the plugin root that is a link out of it.
+    #[cfg(unix)]
+    {
+        let linked = Plugin::new(&[]);
+        linked.write("docs/common.md", COMMON);
+        std::os::unix::fs::symlink(other.skills(), linked.skills()).unwrap();
+        let source = linked
+            .source()
+            .with_shared_document(linked.shared("docs/common.md", &["alpha"]));
+        assert_eq!(source.load(&key).await.unwrap().descriptor.key, key);
+        assert_eq!(source.list_artifacts(&key).await.unwrap(), Vec::new());
+        assert_not_served(&source, &key, listed, outside).await;
+    }
+
+    // The named skill's name under another source's id.
+    let foreign = SkillKey {
+        source_uuid: SourceUuid::parse("fe52aa61-1111-4a22-9999-bbbbbbbbbbbb").unwrap(),
+        skill_name: SkillName::parse("alpha").unwrap(),
+    };
+    assert_not_found(&own, &foreign, listed).await;
+}
+
+/// Exact grant: a read accepts only the listed name of the declared
+/// document. No spelling reaches another file of the plugin, the document
+/// by another name, or a file of another skill.
+#[tokio::test]
+async fn shared_document_read_accepts_only_the_listed_name() {
+    let plugin = Plugin::new(&["alpha", "beta"]);
+    plugin.write("docs/common.md", COMMON);
+    plugin.write("docs/other.md", "# Other\n");
+    plugin.write("notes.md", "# Notes\n");
+    write_reference(&plugin.skills(), "beta", "secret.md", "# Secret\n");
+    let source = plugin
+        .source()
+        .with_shared_document(plugin.shared("docs/common.md", &["alpha"]));
+    let key = resource_key("alpha");
+    let absolute = plugin.root.join("docs/common.md");
+
+    for path in [
+        // Other files of the plugin.
+        "shared/docs/other.md",
+        "shared/notes.md",
+        "docs/other.md",
+        "../../docs/other.md",
+        "shared/docs/../notes.md",
+        // The document by any name but the listed one.
+        "docs/common.md",
+        "../docs/common.md",
+        "../../docs/common.md",
+        "shared/docs/../docs/common.md",
+        "shared/docs/common.md/",
+        "./shared/docs/common.md",
+        "shared//docs/common.md",
+        "/shared/docs/common.md",
+        "shared/docs",
+        "shared",
+        "",
+        absolute.to_str().unwrap(),
+        // Files of another skill and of the skill itself.
+        "../beta/references/secret.md",
+        "shared/skills/beta/references/secret.md",
+        "shared/skills/beta/SKILL.md",
+        "shared/skills/alpha/SKILL.md",
+        "SKILL.md",
+    ] {
+        assert_no_resource(&source, &key, path).await;
+    }
+
+    // The listed name itself still reads.
+    assert_eq!(
+        source
+            .read_artifact(&key, "shared/docs/common.md")
+            .await
+            .unwrap()
+            .content,
+        COMMON
+    );
+}
+
+/// No link is followed on the way to a shared document. A declared document
+/// that is a link, or that lies behind a directory that is a link, is
+/// neither listed nor read, whether the link leads out of the plugin root or
+/// to a file of the plugin; the document beside it is served.
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_document_behind_a_link_is_not_served_wherever_the_link_leads() {
+    use std::os::unix::fs::symlink;
+
+    let plugin = Plugin::new(&["alpha"]);
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::write(elsewhere.path().join("outside.md"), "# Outside\n").unwrap();
+    fs::create_dir_all(elsewhere.path().join("docs")).unwrap();
+    fs::write(elsewhere.path().join("docs/common.md"), "# Outside\n").unwrap();
+    plugin.write("docs/common.md", COMMON);
+    plugin.write("docs/real.md", "# Real\n");
+    // Documents that are links: out of the plugin, and to a file of it.
+    symlink(
+        elsewhere.path().join("outside.md"),
+        plugin.root.join("docs/out.md"),
+    )
+    .unwrap();
+    symlink("real.md", plugin.root.join("docs/in.md")).unwrap();
+    // Directories that are links: out of the plugin, and to one of it.
+    symlink(elsewhere.path().join("docs"), plugin.root.join("away")).unwrap();
+    symlink("docs", plugin.root.join("alias")).unwrap();
+
+    let mut source = plugin.source();
+    for document in [
+        "docs/common.md",
+        "docs/out.md",
+        "docs/in.md",
+        "away/common.md",
+        "alias/common.md",
+    ] {
+        source = source.with_shared_document(plugin.shared(document, &["alpha"]));
+    }
+    let key = resource_key("alpha");
+
+    assert_eq!(
+        source.list_artifacts(&key).await.unwrap(),
+        vec![markdown("shared/docs/common.md", COMMON)]
+    );
+    assert_not_served(&source, &key, "shared/docs/out.md", "it is a link").await;
+    assert_not_served(&source, &key, "shared/docs/in.md", "it is a link").await;
+    assert_not_served(
+        &source,
+        &key,
+        "shared/away/common.md",
+        "'away' on its path is a link",
+    )
+    .await;
+    assert_not_served(
+        &source,
+        &key,
+        "shared/alias/common.md",
+        "'alias' on its path is a link",
+    )
+    .await;
+    assert_eq!(
+        source
+            .read_artifact(&key, "shared/docs/common.md")
+            .await
+            .unwrap()
+            .content,
+        COMMON
+    );
+}
+
+/// A declared document that is removed, or replaced by something that is no
+/// regular file, is left out of the listing and its read answers an error
+/// that names the cause. Nothing else changes: the skill's own resources,
+/// its other shared document and the other named skill answer as before,
+/// and the document is served again once it is back.
+#[tokio::test]
+async fn shared_document_removed_or_replaced_answers_an_error_and_breaks_nothing_else() {
+    let plugin = Plugin::new(&["alpha", "beta"]);
+    plugin.write("docs/common.md", COMMON);
+    plugin.write("notes/second.md", "# Second\n");
+    write_reference(&plugin.skills(), "alpha", "guide.md", "# Guide\n");
+    let source = plugin
+        .source()
+        .with_skill_resources(names(&["alpha"]))
+        .with_shared_document(plugin.shared("docs/common.md", &["alpha", "beta"]))
+        .with_shared_document(plugin.shared("notes/second.md", &["alpha"]));
+    let alpha = resource_key("alpha");
+    let beta = resource_key("beta");
+    let common = "shared/docs/common.md";
+    let document = plugin.root.join("docs/common.md");
+    let guide = markdown("references/guide.md", "# Guide\n");
+    let second = markdown("shared/notes/second.md", "# Second\n");
+
+    assert_eq!(
+        source.list_artifacts(&alpha).await.unwrap(),
+        vec![guide.clone(), markdown(common, COMMON), second.clone()]
+    );
+    assert_eq!(
+        source.list_artifacts(&beta).await.unwrap(),
+        vec![markdown(common, COMMON)]
+    );
+
+    // What is left for each skill while the document is not served.
+    let assert_the_rest_is_served = async || {
+        assert_eq!(
+            source.list_artifacts(&alpha).await.unwrap(),
+            vec![guide.clone(), second.clone()]
+        );
+        assert_eq!(source.list_artifacts(&beta).await.unwrap(), Vec::new());
+        assert_eq!(
+            source
+                .read_artifact(&alpha, "references/guide.md")
+                .await
+                .unwrap()
+                .content,
+            "# Guide\n"
+        );
+        assert_eq!(
+            source
+                .read_artifact(&alpha, "shared/notes/second.md")
+                .await
+                .unwrap()
+                .content,
+            "# Second\n"
+        );
+    };
+
+    // Removed.
+    fs::remove_file(&document).unwrap();
+    for key in [&alpha, &beta] {
+        assert_not_served(&source, key, common, "it does not exist").await;
+    }
+    assert_the_rest_is_served().await;
+
+    // Replaced by a directory.
+    fs::create_dir(&document).unwrap();
+    for key in [&alpha, &beta] {
+        assert_not_served(&source, key, common, "it is not a regular file").await;
+    }
+    assert_the_rest_is_served().await;
+    fs::remove_dir(&document).unwrap();
+
+    // Replaced by a named pipe: the open does not wait for a writer.
+    #[cfg(target_os = "linux")]
+    {
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &document,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        for key in [&alpha, &beta] {
+            assert_not_served(&source, key, common, "it is not a regular file").await;
+        }
+        assert_the_rest_is_served().await;
+        fs::remove_file(&document).unwrap();
+    }
+
+    // Its directory removed, then replaced by a file.
+    fs::remove_dir(plugin.root.join("docs")).unwrap();
+    for key in [&alpha, &beta] {
+        assert_not_served(&source, key, common, "'docs' on its path does not exist").await;
+    }
+    fs::write(plugin.root.join("docs"), "a file\n").unwrap();
+    for key in [&alpha, &beta] {
+        assert_not_served(
+            &source,
+            key,
+            common,
+            "'docs' on its path is not a directory",
+        )
+        .await;
+    }
+    assert_the_rest_is_served().await;
+    fs::remove_file(plugin.root.join("docs")).unwrap();
+
+    // Back, with other bytes: served again, read from the file as it is now.
+    plugin.write("docs/common.md", "# Common, again\n");
+    for key in [&alpha, &beta] {
+        assert_eq!(
+            source.read_artifact(key, common).await.unwrap().content,
+            "# Common, again\n"
+        );
+    }
+    assert_eq!(
+        source.list_artifacts(&beta).await.unwrap(),
+        vec![markdown(common, "# Common, again\n")]
+    );
+}
+
+/// The bounds of a skill's own resources hold for a shared document: one
+/// over the byte limit is listed with its length and its read is refused,
+/// one at the limit reads, one that is not UTF-8 is refused; and a skill's
+/// own resources and its shared documents together stay within the count
+/// limit, or the skill answers an error, not a cut listing.
+#[tokio::test]
+async fn shared_document_keeps_the_bounds_of_a_skills_own_resources() {
+    use meerkat_skills::source::filesystem::{MAX_SKILL_RESOURCE_BYTES, MAX_SKILL_RESOURCES};
+
+    let limit = usize::try_from(MAX_SKILL_RESOURCE_BYTES).unwrap();
+    let plugin = Plugin::new(&["alpha", "many"]);
+    let at_limit = "a".repeat(limit);
+    let over_limit = "b".repeat(limit + 1);
+    plugin.write("docs/at-limit.md", &at_limit);
+    plugin.write("docs/over-limit.md", &over_limit);
+    plugin.write("docs/binary.md", [0xff_u8, 0xfe, 0x00]);
+    plugin.write("docs/common.md", COMMON);
+    for index in 0..MAX_SKILL_RESOURCES {
+        write_reference(&plugin.skills(), "many", &format!("r{index:03}.md"), "x\n");
+    }
+    let source = plugin
+        .source()
+        .with_skill_resources(names(&["many"]))
+        .with_shared_document(plugin.shared("docs/at-limit.md", &["alpha"]))
+        .with_shared_document(plugin.shared("docs/over-limit.md", &["alpha"]))
+        .with_shared_document(plugin.shared("docs/binary.md", &["alpha"]))
+        .with_shared_document(plugin.shared("docs/common.md", &["many"]));
+    let key = resource_key("alpha");
+
+    let listed = source.list_artifacts(&key).await.unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|artifact| (artifact.path.as_str(), artifact.byte_length))
+            .collect::<Vec<_>>(),
+        vec![
+            ("shared/docs/at-limit.md", limit),
+            ("shared/docs/binary.md", 3),
+            ("shared/docs/over-limit.md", limit + 1),
+        ]
+    );
+    assert_eq!(
+        source
+            .read_artifact(&key, "shared/docs/at-limit.md")
+            .await
+            .unwrap()
+            .content,
+        at_limit
+    );
+    match source
+        .read_artifact(&key, "shared/docs/over-limit.md")
+        .await
+    {
+        Err(SkillError::Load(message)) => assert_eq!(
+            message.as_ref(),
+            format!(
+                "resource 'shared/docs/over-limit.md' of skill {key} is longer than the limit \
+                 of {MAX_SKILL_RESOURCE_BYTES} bytes"
+            )
+        ),
+        other => panic!("a shared document over the limit is refused; got {other:?}"),
+    }
+    match source.read_artifact(&key, "shared/docs/binary.md").await {
+        Err(SkillError::Load(message)) => assert_eq!(
+            message.as_ref(),
+            format!("resource 'shared/docs/binary.md' of skill {key} is not valid UTF-8")
+        ),
+        other => panic!("a shared document that is not UTF-8 is refused; got {other:?}"),
+    }
+
+    // The count limit, reached by the skill's own resources, is passed by
+    // its one shared document.
+    let many = resource_key("many");
+    let too_many = format!(
+        "skill {many} has {} resources, more than the limit of {MAX_SKILL_RESOURCES}",
+        MAX_SKILL_RESOURCES + 1
+    );
+    match source.list_artifacts(&many).await {
+        Err(SkillError::Load(message)) => assert_eq!(message.as_ref(), too_many),
+        other => panic!("more resources than the limit is an error; got {other:?}"),
+    }
+    for path in ["references/r000.md", "shared/docs/common.md"] {
+        match source.read_artifact(&many, path).await {
+            Err(SkillError::Load(message)) => assert_eq!(message.as_ref(), too_many),
+            other => panic!("more resources than the limit is an error; got {other:?}"),
+        }
+    }
+}
+
+/// A source that judges links by the paths its host does not trust applies
+/// the same judgement to a shared document: one a confined process could
+/// change is neither listed nor read.
+#[tokio::test]
+async fn shared_document_at_a_path_the_host_does_not_trust_is_not_served() {
+    let plugin = Plugin::new(&["alpha"]);
+    plugin.write("docs/common.md", COMMON);
+    plugin.write("drop/common.md", "# Dropped\n");
+    let writable = plugin.root.join("drop");
+    let untrusted: meerkat_skills::UntrustedPaths =
+        Arc::new(move |path: &Path, _subtree: bool| path.starts_with(&writable));
+    let source = plugin
+        .source()
+        .with_untrusted_targets(untrusted)
+        .with_shared_document(plugin.shared("docs/common.md", &["alpha"]))
+        .with_shared_document(plugin.shared("drop/common.md", &["alpha"]));
+    let key = resource_key("alpha");
+
+    assert_eq!(
+        source.list_artifacts(&key).await.unwrap(),
+        vec![markdown("shared/docs/common.md", COMMON)]
+    );
+    assert_not_served(
+        &source,
+        &key,
+        "shared/drop/common.md",
+        "a confined process can change it",
+    )
+    .await;
+}
+
+/// A shared document is served only for a skill this source loads from a
+/// directory of its own: a named skill that is not installed is not found,
+/// one whose `SKILL.md` does not parse answers the load's own error, and
+/// one the source loads through a link is refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_document_is_served_only_for_a_skill_the_source_loads_from_its_own_directory() {
+    use std::os::unix::fs::symlink;
+
+    let plugin = Plugin::new(&["alpha"]);
+    plugin.write("docs/common.md", COMMON);
+    fs::create_dir_all(plugin.skills().join("broken")).unwrap();
+    fs::write(plugin.skills().join("broken/SKILL.md"), "no frontmatter\n").unwrap();
+    write_skill(&plugin.root.join("elsewhere"), "linked", "body");
+    symlink("../elsewhere/linked", plugin.skills().join("linked")).unwrap();
+    let source = plugin.source().with_shared_document(
+        plugin.shared("docs/common.md", &["alpha", "ghost", "broken", "linked"]),
+    );
+    let listed = "shared/docs/common.md";
+
+    // Named by the host, not installed.
+    assert_not_found(&source, &resource_key("ghost"), listed).await;
+
+    // Named by the host, installed, and not loadable.
+    let broken = resource_key("broken");
+    assert!(matches!(
+        source.list_artifacts(&broken).await,
+        Err(SkillError::Parse(_))
+    ));
+    assert!(matches!(
+        source.read_artifact(&broken, listed).await,
+        Err(SkillError::Parse(_))
+    ));
+
+    // Named by the host and loaded through a link.
+    let linked = resource_key("linked");
+    assert_eq!(source.load(&linked).await.unwrap().descriptor.key, linked);
+    let refusal =
+        format!("the directory of skill {linked} is a link; its resources are not served");
+    match source.list_artifacts(&linked).await {
+        Err(SkillError::Load(message)) => assert_eq!(message.as_ref(), refusal),
+        other => panic!("the listing of {linked} must be refused; got {other:?}"),
+    }
+    match source.read_artifact(&linked, listed).await {
+        Err(SkillError::Load(message)) => assert_eq!(message.as_ref(), refusal),
+        other => panic!("a read of {linked} must be refused; got {other:?}"),
+    }
+
+    // The named skill in its own directory is served.
+    assert_eq!(
+        source
+            .read_artifact(&resource_key("alpha"), listed)
+            .await
+            .unwrap()
+            .content,
+        COMMON
+    );
+}
+
+/// Default off: a document beside the skills changes no answer of a source
+/// whose host declared none. A source that names nothing answers the typed
+/// not found; one that names a skill for its own resources serves exactly
+/// those, and refuses the document by every spelling.
+#[tokio::test]
+async fn shared_document_on_disk_without_a_declaration_changes_no_answer() {
+    let plugin = Plugin::new(&["alpha", "beta"]);
+    plugin.write("docs/common.md", COMMON);
+    plugin.write("skills/common.md", COMMON);
+    write_reference(&plugin.skills(), "alpha", "guide.md", "# Guide\n");
+    let alpha = resource_key("alpha");
+    let beta = resource_key("beta");
+
+    let source = plugin.source();
+    for key in [&alpha, &beta] {
+        assert_not_found(&source, key, "shared/docs/common.md").await;
+    }
+
+    let source = plugin.source().with_skill_resources(names(&["alpha"]));
+    assert_eq!(
+        source.list_artifacts(&alpha).await.unwrap(),
+        vec![markdown("references/guide.md", "# Guide\n")]
+    );
+    for path in [
+        "shared/docs/common.md",
+        "shared/common.md",
+        "../../docs/common.md",
+        "../common.md",
+        "docs/common.md",
+        "common.md",
+    ] {
+        assert_no_resource(&source, &alpha, path).await;
+    }
+    assert_not_found(&source, &beta, "shared/docs/common.md").await;
 }

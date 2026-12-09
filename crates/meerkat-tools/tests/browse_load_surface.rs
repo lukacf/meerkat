@@ -1590,3 +1590,226 @@ async fn resource_tools_refuse_a_named_skill_the_session_may_not_load() {
         FILESYSTEM_GUIDE
     );
 }
+
+// ---------------------------------------------------------------------------
+// A shared document of a plugin, through the resource tools.
+// ---------------------------------------------------------------------------
+
+/// The shared document of the plugin fixture.
+const SHARED_DOCUMENT: &str = "# Conventions\n\nread by two skills of one plugin\n";
+
+/// The name the shared document is listed and read under.
+const SHARED_DOCUMENT_PATH: &str = "shared/docs/conventions.md";
+
+/// Writes a plugin under `tmp`: `<plugin>/skills/<skill>/SKILL.md` for each
+/// skill, and the shared document at `<plugin>/docs/conventions.md`. Returns
+/// the plugin root.
+fn write_plugin(tmp: &std::path::Path, skills: &[&str]) -> std::path::PathBuf {
+    let plugin = tmp.canonicalize().unwrap().join("plugin");
+    std::fs::create_dir_all(plugin.join("skills")).unwrap();
+    for skill in skills {
+        write_filesystem_skill(&plugin.join("skills"), skill);
+    }
+    std::fs::create_dir_all(plugin.join("docs")).unwrap();
+    std::fs::write(plugin.join("docs/conventions.md"), SHARED_DOCUMENT).unwrap();
+    plugin
+}
+
+/// The plugin's skill source as a host builds it with the shared document
+/// declared for `skills`.
+fn plugin_source(
+    plugin: &std::path::Path,
+    skills: &[&str],
+) -> meerkat_skills::FilesystemSkillSource {
+    let names = skills.iter().map(|skill| SkillName::parse(skill).unwrap());
+    filesystem_source(&plugin.join("skills")).with_shared_document(
+        meerkat_skills::SharedSkillDocument::new(plugin, "docs/conventions.md", names).unwrap(),
+    )
+}
+
+/// What both resource tools answer for the shared document under `key`: the
+/// listing and the read, each as its JSON or its failure text.
+async fn shared_document_answers(
+    runtime: &Arc<SkillRuntime>,
+    key: &SkillKey,
+) -> [Result<serde_json::Value, String>; 2] {
+    let listing = SkillListResourcesTool::new(Arc::clone(runtime))
+        .call(key_args(key))
+        .await;
+    let read = SkillReadResourceTool::new(Arc::clone(runtime))
+        .call(read_args(key, SHARED_DOCUMENT_PATH))
+        .await;
+    [listing, read].map(|answer| match answer {
+        Ok(output) => Ok(output.into_json().unwrap()),
+        Err(meerkat_tools::BuiltinToolError::ExecutionFailed(message)) => Err(message),
+        Err(other) => panic!("expected an answer or an execution failure; got {other:?}"),
+    })
+}
+
+/// What both tools answer for a skill the host named for the shared
+/// document, in a session that may load the skill.
+fn shared_document_served(skill: &str) -> [Result<serde_json::Value, String>; 2] {
+    [
+        Ok(serde_json::json!({
+            "source_uuid": FILESYSTEM_SOURCE,
+            "skill_name": skill,
+            "artifacts": [{
+                "path": SHARED_DOCUMENT_PATH,
+                "mime_type": "text/markdown",
+                "byte_length": SHARED_DOCUMENT.len(),
+            }],
+        })),
+        Ok(serde_json::json!({
+            "source_uuid": FILESYSTEM_SOURCE,
+            "skill_name": skill,
+            "artifact": {
+                "path": SHARED_DOCUMENT_PATH,
+                "mime_type": "text/markdown",
+                "content": SHARED_DOCUMENT,
+            },
+        })),
+    ]
+}
+
+/// Each skill the host named reads the one shared document under its own
+/// key through both tools; the document's location relative to the skill is
+/// no resource; the skill of the same plugin that the host did not name
+/// answers as a source without resources does; the embedded skills are
+/// unchanged.
+#[tokio::test]
+async fn resource_tools_serve_a_shared_document_under_each_named_skills_own_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plugin = write_plugin(tmp.path(), &["alpha", "beta", "gamma"]);
+    let runtime = embedded_then_filesystem_runtime(plugin_source(&plugin, &["alpha", "beta"]));
+
+    for skill in ["alpha", "beta"] {
+        let key = filesystem_key(skill);
+        assert_eq!(
+            shared_document_answers(&runtime, &key).await,
+            shared_document_served(skill),
+            "answers for {skill}"
+        );
+
+        // The document by its location relative to the skill.
+        let relative = "../../docs/conventions.md";
+        let refused = SkillReadResourceTool::new(Arc::clone(&runtime))
+            .call(read_args(&key, relative))
+            .await;
+        assert_eq!(
+            execution_failure(refused),
+            SkillError::Load(format!("skill {key} has no resource '{relative}'").into())
+                .to_string()
+        );
+    }
+
+    // The skill of the same plugin the host did not name: as without a
+    // declaration.
+    let unnamed = filesystem_key("gamma");
+    assert_eq!(
+        shared_document_answers(&runtime, &unnamed).await,
+        [
+            Err(listed_without_listing(&unnamed)),
+            Err(SkillError::NotFound {
+                key: unnamed.clone()
+            }
+            .to_string()),
+        ]
+    );
+
+    assert_embedded_skills_answer_as_registered(&runtime).await;
+}
+
+/// Default off through the tools: with the same files and no declaration,
+/// both skills answer what a filesystem skill answered before, byte for
+/// byte.
+#[tokio::test]
+async fn resource_tools_answer_a_plugin_without_a_declaration_as_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plugin = write_plugin(tmp.path(), &["alpha", "beta"]);
+    let runtime = embedded_then_filesystem_runtime(filesystem_source(&plugin.join("skills")));
+
+    for skill in ["alpha", "beta"] {
+        let key = filesystem_key(skill);
+        assert_eq!(
+            shared_document_answers(&runtime, &key).await,
+            [
+                Err(listed_without_listing(&key)),
+                Err(SkillError::NotFound { key: key.clone() }.to_string()),
+            ],
+            "answers for {skill}"
+        );
+    }
+    assert_embedded_skills_answer_as_registered(&runtime).await;
+}
+
+/// A shared document is served only for a skill the session may load. A
+/// skill the host named and the session may not load answers from both
+/// tools as a skill that is not found; with the same files and the same
+/// declaration, a session that may load it is served.
+#[tokio::test]
+async fn resource_tools_refuse_a_shared_document_for_a_named_skill_the_session_may_not_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plugin = write_plugin(tmp.path(), &[]);
+    write_filesystem_skill_with(
+        &plugin.join("skills"),
+        "omega",
+        "requires_capabilities: [shell]",
+    );
+    let key = filesystem_key("omega");
+
+    let runtime = embedded_then_filesystem_runtime(plugin_source(&plugin, &["omega"]));
+    assert!(!browse_shows(&runtime, &key).await);
+    let not_found = SkillError::NotFound { key: key.clone() }.to_string();
+    assert_eq!(
+        shared_document_answers(&runtime, &key).await,
+        [Err(not_found.clone()), Err(not_found)]
+    );
+
+    let runtime = embedded_then_filesystem_runtime_with(
+        plugin_source(&plugin, &["omega"]),
+        vec![meerkat_core::skills::CapabilityId::parse("shell").unwrap()],
+    );
+    assert!(browse_shows(&runtime, &key).await);
+    assert_eq!(
+        shared_document_answers(&runtime, &key).await,
+        shared_document_served("omega")
+    );
+}
+
+/// Nothing about the grant is kept with a session. Every agent build makes
+/// its skill engine anew over the host's source, on a resumed, rebuilt or
+/// forked session as on a new one, so engines built over the same
+/// declaration answer the same, whichever is asked first and however often.
+#[tokio::test]
+async fn resource_tools_answer_a_shared_document_the_same_from_every_engine_over_the_declaration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plugin = write_plugin(tmp.path(), &["alpha", "beta"]);
+    let build = || embedded_then_filesystem_runtime(plugin_source(&plugin, &["alpha"]));
+    let named = filesystem_key("alpha");
+    let unnamed = filesystem_key("beta");
+    let refused = [
+        Err(listed_without_listing(&unnamed)),
+        Err(SkillError::NotFound {
+            key: unnamed.clone(),
+        }
+        .to_string()),
+    ];
+
+    let first = build();
+    assert_eq!(
+        shared_document_answers(&first, &named).await,
+        shared_document_served("alpha")
+    );
+    assert_eq!(shared_document_answers(&first, &unnamed).await, refused);
+
+    // A later build, asked in the other order, and the first one again.
+    let later = build();
+    assert_eq!(shared_document_answers(&later, &unnamed).await, refused);
+    for runtime in [&later, &first, &later] {
+        assert_eq!(
+            shared_document_answers(runtime, &named).await,
+            shared_document_served("alpha")
+        );
+        assert_eq!(shared_document_answers(runtime, &unnamed).await, refused);
+    }
+}

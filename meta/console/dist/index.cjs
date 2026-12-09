@@ -88501,6 +88501,79 @@ function workOrderLastChangeMs(order2) {
   return order2.terminalAtMs ?? order2.updatedAtMs ?? order2.createdAtMs;
 }
 
+// src/lib/work-order-item-titles.ts
+var ITEM_READS_AT_ONCE = 4;
+var NOTHING_READABLE = { title: null, description: null };
+function createWorkOrderItemTitles() {
+  const kept = /* @__PURE__ */ new Map();
+  const asked = /* @__PURE__ */ new Set();
+  const waiting = [];
+  const listeners2 = /* @__PURE__ */ new Set();
+  let reading = 0;
+  let version2 = 0;
+  const ended = (itemId2) => {
+    asked.delete(itemId2);
+    reading -= 1;
+    version2 += 1;
+    for (const listener of [...listeners2]) listener();
+    next();
+  };
+  const next = () => {
+    while (reading < ITEM_READS_AT_ONCE && waiting.length > 0) {
+      const { itemId: itemId2, readItem } = waiting.shift();
+      reading += 1;
+      let answer;
+      try {
+        answer = Promise.resolve(readItem(itemId2));
+      } catch (error48) {
+        answer = Promise.reject(error48);
+      }
+      answer.then(
+        (words3) => {
+          kept.set(itemId2, words3 ? { title: textOrNull(words3.title), description: textOrNull(words3.description) } : NOTHING_READABLE);
+          ended(itemId2);
+        },
+        // No answer: nothing is known of the item, and it may be asked for again.
+        () => ended(itemId2)
+      );
+    }
+  };
+  return {
+    titleOf: (itemId2) => kept.get(itemId2)?.title,
+    descriptionOf: (itemId2) => kept.get(itemId2)?.description,
+    read: (itemIds, readItem) => {
+      for (const itemId2 of itemIds) {
+        if (!itemId2 || kept.has(itemId2) || asked.has(itemId2)) continue;
+        asked.add(itemId2);
+        waiting.push({ itemId: itemId2, readItem });
+      }
+      next();
+    },
+    subscribe: (listener) => {
+      listeners2.add(listener);
+      return () => {
+        listeners2.delete(listener);
+      };
+    },
+    version: () => version2
+  };
+}
+function textOrNull(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+function workOrderItemWordsIn(answer) {
+  const item = answer?.item;
+  return { title: textOrNull(item?.title), description: textOrNull(item?.description) };
+}
+function workOrderItemsWithoutTitle(orders, titled) {
+  const ids = [];
+  for (const { subject } of orders) {
+    const itemId2 = subject.kind === "item" ? subject.itemId : void 0;
+    if (itemId2 && titled(itemId2) === void 0 && !ids.includes(itemId2)) ids.push(itemId2);
+  }
+  return ids;
+}
+
 // src/panels/WorkOrdersPanel.tsx
 var import_jsx_runtime117 = require("react/jsx-runtime");
 var TONE2 = { ok: "ok", warn: "warn", crit: "crit", neutral: "neutral" };
@@ -88518,10 +88591,12 @@ function placeOf(order2, viewer) {
   return "".concat(viewer, ":").concat(order2.id);
 }
 var PAGE_ACT_KEYS = /* @__PURE__ */ new Map();
+var PAGE_ITEM_TITLES = createWorkOrderItemTitles();
 function WorkOrdersPanel({
   api,
   memberTitle = () => void 0,
   itemTitle = () => void 0,
+  readTitles = PAGE_ITEM_TITLES,
   newKey = () => createConsoleId("work-order"),
   actKeys = PAGE_ACT_KEYS,
   teamControl,
@@ -88703,6 +88778,22 @@ function WorkOrdersPanel({
   const notShownWords = workOrdersNotShownWords(notShown);
   const open = selected ? orders.find((listed2) => listed2.order.id === selected) ?? null : null;
   const locked = busy !== null || refreshing;
+  import_react90.default.useSyncExternalStore(readTitles.subscribe, readTitles.version, readTitles.version);
+  const titleOf = (itemId2) => itemTitle(itemId2) ?? readTitles.titleOf(itemId2) ?? void 0;
+  const openSubject = open?.order.subject;
+  const openItem = openSubject?.kind === "item" ? openSubject.itemId : void 0;
+  const untitled = workOrderItemsWithoutTitle(orders.map((listed2) => listed2.order), itemTitle);
+  const wanted = openItem && !untitled.includes(openItem) ? [...untitled, openItem] : untitled;
+  const toRead = import_react90.default.useRef(wanted);
+  toRead.current = wanted;
+  const readItem = import_react90.default.useRef(api.readItem);
+  readItem.current = api.readItem;
+  const wantedKey = JSON.stringify(wanted);
+  import_react90.default.useEffect(() => {
+    const read2 = readItem.current;
+    if (!read2 || refreshing || toRead.current.length === 0) return;
+    readTitles.read(toRead.current, read2);
+  }, [readTitles, refreshing, wantedKey]);
   const listedPlaces = new Set(orders.flatMap((listed2) => (listed2.sides.length ? listed2.sides : ["operator"]).map((viewer) => placeOf(listed2.order, viewer))));
   const unlisted = firstLoad || refreshing ? [] : Object.keys(said).filter((at) => !listedPlaces.has(at));
   const reread = () => {
@@ -88803,6 +88894,7 @@ function WorkOrdersPanel({
     const history = workOrderHistory(listed2, memberTitle);
     const taken = workOrderTaken(listed2);
     const result = order2.closure?.result;
+    const work = order2.subject.kind === "proposed" ? order2.subject.description : order2.subject.kind === "item" ? readTitles.descriptionOf(order2.subject.itemId) ?? void 0 : void 0;
     const actions = actionsOf(listed2).filter(Boolean);
     const technical = [
       { label: "Work order", value: order2.id },
@@ -88816,7 +88908,7 @@ function WorkOrdersPanel({
     return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(
       DetailDrawer,
       {
-        title: workOrderSubjectTitle(order2.subject, itemTitle),
+        title: workOrderSubjectTitle(order2.subject, titleOf),
         status: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", testId: "work-order-detail-state", children: shown.label }),
         subtitle: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { "data-testid": "work-order-detail-parties", children: workOrderPartiesWords(listed2, memberTitle) }),
         onClose: () => select(null),
@@ -88839,7 +88931,7 @@ function WorkOrdersPanel({
             /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("blockquote", { className: "work-orders__quote", children: result }),
             /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note", children: "In the words of whoever held the work. It is their report, not a check of it." })
           ] }) : null,
-          order2.subject.kind === "proposed" && order2.subject.description ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(DrawerSection, { label: "The work", testId: "work-order-detail-work", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__text", children: order2.subject.description }) }) : null,
+          work ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(DrawerSection, { label: "The work", testId: "work-order-detail-work", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__text", children: work }) }) : null,
           terms.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(DrawerSection, { label: "Terms of the offer", testId: "work-order-detail-terms", children: terms.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__text", children: line }, index3)) }) : null,
           history.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(DrawerSection, { label: "History", count: history.length, testId: "work-order-detail-history", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("ol", { className: "work-orders__history", children: history.map((step, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("li", { "data-testid": "work-order-step", children: [
             /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__step", children: step.text }),
@@ -88861,7 +88953,7 @@ function WorkOrdersPanel({
       ListRow,
       {
         testId: "work-order:".concat(placeOf(order2, viewer)),
-        title: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__title", children: workOrderSubjectTitle(order2.subject, itemTitle) }),
+        title: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__title", children: workOrderSubjectTitle(order2.subject, titleOf) }),
         subtitle: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { "data-testid": "work-order-parties", children: workOrderPartiesWords(listed2, memberTitle) }),
         meta: /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(import_jsx_runtime117.Fragment, { children: [
           waits ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(StatusPill, { tone: "warn", testId: "work-order-needs-answer", children: "Needs your answer" }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", variant: "quiet", testId: "work-order-state", children: shown.label }),
@@ -89181,8 +89273,25 @@ function consoleWorkOrdersApi(input) {
       if (asked.list === "all") return call(CONSOLE_COMMAND_NAMES2.workOrderList, { all: true, ...from(cursor) });
       return call(CONSOLE_COMMAND_NAMES2.workOrderList, { mine: asked.side, ...from(cursor) });
     },
-    send: (write, params) => call(WRITE_COMMANDS[write], params)
+    send: (write, params) => call(WRITE_COMMANDS[write], params),
+    readItem: (itemId2) => call(CONSOLE_COMMAND_NAMES2.workgraphGet, { id: itemId2 }).then(
+      workOrderItemWordsIn,
+      (error48) => {
+        if (workOrderItemReadRefused(error48)) return null;
+        throw error48;
+      }
+    )
   };
+}
+var WORKGRAPH_REFUSED = { code: -32e3, kind: "workgraph_error" };
+var ACCESS_REFUSED_CODE = -32030;
+function workOrderItemReadRefused(error48) {
+  const failure2 = error48 ?? {};
+  if (failure2.workOrderNotSent === true) return true;
+  const answered = failure2.rpcError ?? failure2.responseRpcError;
+  if (!answered || typeof answered !== "object") return false;
+  const kind = answered.data?.kind;
+  return answered.code === ACCESS_REFUSED_CODE || answered.code === WORKGRAPH_REFUSED.code && kind === WORKGRAPH_REFUSED.kind;
 }
 function workOrderOwnerTitle(ownerId, directory) {
   const entry = directory?.lookup(ownerId) ?? workGraphOwnerMemberEntry(ownerId, directory);
@@ -100852,7 +100961,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "e21087ec1d5b".trim() : "";
+  const named = true ? "79eeebcc6e17".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -105317,9 +105426,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const forgetWorkOrderTeamChoice = import_react111.default.useCallback(() => {
     setWorkOrderTeamKey(null);
   }, []);
-  const workOrderKeys = import_react111.default.useRef({ principal: void 0, byTeam: /* @__PURE__ */ new Map() });
+  const workOrderKeys = import_react111.default.useRef({ principal: void 0, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() });
   if (workOrderKeys.current.principal !== workGraphClaimant) {
-    workOrderKeys.current = { principal: workGraphClaimant, byTeam: /* @__PURE__ */ new Map() };
+    workOrderKeys.current = { principal: workGraphClaimant, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() };
   }
   const workOrderKeysOf = (teamKey) => {
     let keys2 = workOrderKeys.current.byTeam.get(teamKey);
@@ -105328,6 +105437,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workOrderKeys.current.byTeam.set(teamKey, keys2);
     }
     return keys2;
+  };
+  const workOrderReadTitlesOf = (teamKey) => {
+    let titles = workOrderKeys.current.titlesByTeam.get(teamKey);
+    if (!titles) {
+      titles = createWorkOrderItemTitles();
+      workOrderKeys.current.titlesByTeam.set(teamKey, titles);
+    }
+    return titles;
   };
   const signOutOfConsole = import_react111.default.useCallback(() => callerHandlersRef.current.onSignOut(), []);
   const signOutHref = experience?.console_config?.sign_out?.href;
@@ -108486,6 +108603,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
               }),
               memberTitle: (ownerId) => workOrderOwnerTitle(ownerId, agentDirectory),
               itemTitle: workOrderItemTitles(teamItems),
+              readTitles: workOrderReadTitlesOf(team.key),
               actKeys: workOrderKeysOf(team.key),
               teamControl,
               teamNote: teamsNote

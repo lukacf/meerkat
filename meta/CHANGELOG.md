@@ -274,6 +274,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   hosted mobs' stores (`mobs/`), which the verb does not list, the finding
   says so. The findings' codes (`backup-artifact`, `quarantine-artifact`)
   and severity are unchanged; only the message text is new.
+- A purge of a forgotten memory record (`meta/agent_memory/purge`) now also
+  blanks the rationale of the memory steward's usage-audit verdicts on that
+  record and on the earlier versions it replaced. The rationale is the
+  steward's own text about a record it judged dead weight and can restate
+  the record. Until now a purge left it in the realm's memory database:
+  the documentation listed it as a limit of a purge, among the things a
+  purge does not touch. A pending promotion's rationale and a dream's run
+  notes are still not touched.
+- The Console's list of open usage-audit verdicts
+  (`meta/memory/panel/audit_verdicts`) leaves out a verdict on a record
+  that was forgotten or purged also where the verdict was not settled, and
+  such verdicts take no place in the list's `limit`. A verdict stays
+  unsettled on such a record where a release that settled none left it and
+  the store's open settles none: a candidate launch's store, and a store a
+  host opened for itself. There the list named the record, with the
+  steward's rationale, also after the record was purged. Forgetting still
+  erases nothing: the verdict's row and its rationale stay in the realm's
+  memory database until the record is purged, as the record's own text
+  does.
+- Rationale that earlier purges left is blanked for the launch's memory
+  realm at the next start of a launch that speaks for its composition (a
+  candidate launch reads and writes nothing for it), and in any realm by
+  the next purge of a forgotten record made there. A verdict saved on a
+  record after its purge, as a dream that was under way during the purge
+  saves it, is stored without its rationale. Nothing changes in the stored
+  shape: a blanked rationale is an empty text in the same column, and an
+  earlier release reads it as such.
 - **A profile's own prompt bundle must hold each placeholder below the
   comment it opens with.** This concerns a host that loads a distiller or
   hygienist calibration profile from a file (`DistillerProfile::load`,

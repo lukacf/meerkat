@@ -194,10 +194,13 @@ fn an_owed_seat_is_named_by_the_session_core_would_resume() {
 /// only where that session can be continued, as the entry's own session
 /// word says. A session the store holds, and one no build created yet, is
 /// the session the start seats the agent on again. A session that cannot be
-/// continued is not promised: the start seats the agent on a fresh one,
-/// with the notice that its history is unavailable. A session whose
-/// standing did not read is promised only if the store still holds it. The
-/// same holds for an owed seat that changes the role.
+/// continued is not promised, and the sentence names both ends a start has
+/// for it: a fresh session, with the notice that its history is unavailable,
+/// where the stored mob archived the session, and the refusal of the agent
+/// where the session is the one of the launch's pending first-boot row. A
+/// session whose standing did not read is promised only if the store still
+/// holds it, and the sentence says nothing of what the start does otherwise.
+/// The same holds for an owed seat that changes the role.
 #[test]
 fn an_owed_seats_sentence_promises_its_session_only_where_it_can_be_continued() {
     let session = SessionId::new();
@@ -236,6 +239,11 @@ fn an_owed_seats_sentence_promises_its_session_only_where_it_can_be_continued() 
             sentence.contains("on a fresh session") && sentence.contains("history is unavailable"),
             "{sentence}"
         );
+        assert!(
+            sentence.contains("archived for the agent")
+                && sentence.contains("pending first-boot row, the start refuses the agent"),
+            "both ends of a session that cannot be continued are named: {sentence}"
+        );
 
         let (read_kind, state, sentence) = read(built_under, None);
         assert_eq!(
@@ -247,6 +255,11 @@ fn an_owed_seats_sentence_promises_its_session_only_where_it_can_be_continued() 
             sentence.contains("on that session if the session store still holds it"),
             "a session whose standing did not read is promised only if it is still held: \
              {sentence}"
+        );
+        assert!(
+            sentence.ends_with("what it does otherwise is known at the start.")
+                && !sentence.contains("fresh"),
+            "nothing is said of a session that is not held: {sentence}"
         );
     }
 }

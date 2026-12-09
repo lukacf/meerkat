@@ -506,9 +506,14 @@ pub(super) fn standing_of(
 ///
 /// The sentence names that session as the one the agent is seated on only
 /// as far as `session`, the entry's own session word, says it can be
-/// continued. Core seats an agent whose stored session is gone from the
-/// store on a fresh one, with the notice that its history is unavailable;
-/// the declared migration then has no session to move.
+/// continued. A session that cannot be continued has two ends at a start,
+/// and the sentence names both, since the word does not tell which session
+/// it is: Core seats an agent whose archived session is gone from the store
+/// on a fresh one, with the notice that its history is unavailable (the
+/// declared migration then has no session to move), and refuses an agent
+/// whose pending first-boot row names a session Core does not hold. Where
+/// the session's standing did not read, the sentence says what the start
+/// does if the store still holds it, and no more.
 fn owed_seat_detail(
     kind: LaunchChangeKind,
     session: LaunchSessionState,
@@ -516,50 +521,44 @@ fn owed_seat_detail(
     requested: &str,
 ) -> String {
     use LaunchSessionState as State;
-    match kind {
-        LaunchChangeKind::Keep => {
-            let held =
-                "The stored mob holds a session of the agent's earlier life and no member for it";
-            match session {
-                // Held, or named by its seat and not built yet.
-                State::Resumable | State::Fresh => {
-                    format!("{held}: the start seats the agent again on that session.")
-                }
-                State::Unrestorable => format!(
-                    "{held}, and that session cannot be continued: the start seats the agent \
-                     again on a fresh session, with the notice that its history is unavailable."
-                ),
-                State::UnknownUntilLaunch => format!(
-                    "{held}: the start seats the agent again on that session if the session \
-                     store still holds it, and on a fresh one otherwise."
-                ),
-            }
-        }
-        LaunchChangeKind::ChangeRole => {
-            let held = format!(
+    // What the stored mob holds, what the start does with the agent, and the
+    // migration a role change moves the session by.
+    let (held, seats, by_migration) = match kind {
+        LaunchChangeKind::Keep => (
+            "The stored mob holds a session of the agent's earlier life and no member for it"
+                .to_owned(),
+            "the start seats the agent again".to_owned(),
+            "",
+        ),
+        LaunchChangeKind::ChangeRole => (
+            format!(
                 "The stored mob holds a session of the agent's earlier life under the role \
                  {from} and no member for it"
-            );
-            match session {
-                State::Resumable | State::Fresh => format!(
-                    "{held}: the start seats the agent under the role {requested}, by the \
-                     migration the launch declares, on that session."
-                ),
-                State::Unrestorable => format!(
-                    "{held}, and that session cannot be continued: the start seats the agent \
-                     under the role {requested} on a fresh session, with the notice that its \
-                     history is unavailable."
-                ),
-                State::UnknownUntilLaunch => format!(
-                    "{held}: the start seats the agent under the role {requested}, on that \
-                     session if the session store still holds it, by the migration the launch \
-                     declares, and on a fresh one otherwise."
-                ),
-            }
+            ),
+            format!("the start seats the agent under the role {requested}"),
+            ", by the migration the launch declares,",
+        ),
+        _ => {
+            return "The stored mob holds no member of the agent and no session for it to \
+                    continue on: the start seats it on a fresh session."
+                .to_owned();
         }
-        _ => "The stored mob holds no member of the agent and no session for it to continue on: \
-              the start seats it on a fresh session."
-            .to_owned(),
+    };
+    match session {
+        // Held, or named by its seat and not built yet.
+        State::Resumable | State::Fresh => {
+            format!("{held}: {seats}{by_migration} on that session.")
+        }
+        State::Unrestorable => format!(
+            "{held}, and that session cannot be continued: where it is the session the stored \
+             mob archived for the agent, {seats} on a fresh session, with the notice that its \
+             history is unavailable; where it is the session of the launch's pending first-boot \
+             row, the start refuses the agent."
+        ),
+        State::UnknownUntilLaunch => format!(
+            "{held}: {seats}{by_migration} on that session if the session store still holds \
+             it; what it does otherwise is known at the start."
+        ),
     }
 }
 

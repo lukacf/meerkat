@@ -3120,7 +3120,22 @@ if (section()) {
     );
   }
   const ci = users.find(({ name }) => name === "ci.yml").text;
-  for (const job of ["clippy", "clippy-rest"]) {
+  // The same wrapper gives meerkat-meta's library test target rustc's
+  // dependency graph in a build and in a check too: without it that one
+  // compilation passes the compiler's 32-bit task limit, as a unit row's did.
+  // So every job that runs the planner's rows over `${PACKAGES}` or
+  // `${CLOSURE}`, and so can be handed that package, names the wrapper.
+  const rowJobs = [...ci.matchAll(/^ {2}([a-z0-9-]+):$/gm)]
+    .map(([, job]) => job)
+    .filter((job) =>
+      jobLines(ci, job).some((line) => /repo-cargo (?:nextest (?:run|archive)|clippy|check) \$\{(?:PACKAGES|CLOSURE)\}/.test(line)),
+    );
+  assert.deepEqual(
+    rowJobs,
+    ["clippy", "clippy-rest", "unit", "integration", "main-unit", "main-unit-rest", "main-unit-archive-build", "closure-check"],
+    "the jobs of ci.yml that run the planner's rows over its packages",
+  );
+  for (const job of rowJobs) {
     const lines = jobLines(ci, job);
     assert.ok(lines.includes(`      RUSTC_WRAPPER: ${clippyWrapper}`), `${job}: the job's RUSTC_WRAPPER is the Clippy wrapper`);
     // Once, for the whole job: a step that named a wrapper of its own, were

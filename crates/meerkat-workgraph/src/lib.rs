@@ -100,6 +100,7 @@ mod wait;
 mod wait_host;
 mod wait_machine;
 mod wait_status;
+mod write_unit;
 
 pub use attention_ledger_opt_in::{
     AttentionContinuityWitnessPlace, AttentionLedgerHost, AttentionLedgerOptIn,
@@ -176,6 +177,8 @@ pub use machine::{
 mod admission_tests;
 #[cfg(test)]
 mod blocked_close_rows;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod cut_caller_rows;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod feed_actor_tests;
 #[cfg(test)]

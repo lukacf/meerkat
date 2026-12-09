@@ -27,6 +27,26 @@
 //! [`realm::INLINE_VALUE_LIMIT`] live in chunk scopes, written before the
 //! batch that references them. See [`codec`] for the durable formats.
 //!
+//! A runtime's two session documents (the committed one and its run's
+//! candidate) are kept as the host declares
+//! ([`meerkat_core::host_store::SessionDocumentLayout`]): whole, each one
+//! value that every save writes again, or segmented, each a manifest that
+//! names segments cut at points the document's content decides. A segment is
+//! a row entry of the runtime's own scope under its digest, shared by every
+//! document that names it, so a save appends the segments the scope does not
+//! hold yet and the manifest, in the call's one batch. A load reads either
+//! form whatever is declared, and puts a segmented document together only
+//! after it checked every segment against its digest.
+//!
+//! A release without the segmented layout cannot read a session that holds
+//! segments, and no turn saves an archived session, or the session of a
+//! retired or destroyed member, again. A host that withdrew the declaration
+//! therefore has [`SpiRuntimeStore::save_session_documents_whole`]: it saves
+//! whole every document the realm still holds as segments, each session in
+//! one batch that checkpoints the session's journal, and
+//! [`SpiRuntimeStore::sessions_holding_segments`] lists the sessions that
+//! still hold any. Nothing calls either at an open.
+//!
 //! # Boot and memory
 //!
 //! A boot lists every head once. The pinned entries of every runtime are
@@ -60,7 +80,10 @@
 //! [`realm::CHECKPOINT_MIN_BYTES`], whichever is larger, its next commit
 //! writes the live image and drops every earlier row in one batch. Only a
 //! loaded scope is checkpointed: a body that stays on the host keeps its
-//! rows until its next commit.
+//! rows until its next commit. An adapter can ask for a checkpoint whatever
+//! a scope's rows amount to (`ScopeState::checkpoint_at_next_commit`): the
+//! call that saves segmented session documents whole does, so that no row
+//! that carried a segment stays on the host.
 //!
 //! # Limits of this adapter
 //!
@@ -73,9 +96,17 @@
 //!   adapter, and the default council store declares itself process-bound,
 //!   so a council that requires durable custody is refused and a
 //!   process-bound one does not survive a restart.
-//! - The WholeBlob candidate document is written whole at every per-round
-//!   commit, so the bytes a run writes grow with the square of its rounds.
-//!   Its chunks are replaced, not accumulated.
+//! - With whole session documents (the default), the candidate document is
+//!   written whole at every per-round commit, so the bytes a run writes grow
+//!   with the square of its rounds. Its chunks are replaced, not
+//!   accumulated. With segmented documents a save writes what it changed,
+//!   and the cost moves to the journal: superseded segments stay in the
+//!   scope's rows until its next checkpoint, which writes every live segment
+//!   again, so a load can read several times the document.
+//! - A call that names a runtime waits for that runtime's scope, and a save
+//!   holds the scope until its batch settled: a read of a session's state
+//!   queues behind the save in flight, whatever the layout. With segmented
+//!   documents that save is one small batch.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -84,6 +115,7 @@ pub mod chapter;
 pub mod codec;
 pub mod realm;
 mod runtime;
+mod segments;
 mod session;
 #[cfg(test)]
 pub(crate) mod test_host;
@@ -99,7 +131,10 @@ pub use realm::{
     ArmedScopes, PoisonedScope, QuarantinedScope, ScopeCell, ScopeDelta, ScopeFamily, ScopeGuard,
     ScopeId, ScopeState, SpiRealm, SpiRealmConfig,
 };
-pub use runtime::{RUNTIME_FAMILY, SpiRuntimeStore};
+pub use runtime::{
+    RUNTIME_FAMILY, SegmentedSessions, SessionDocumentsRefusal, SpiRuntimeStore,
+    WholeDocumentsReport,
+};
 pub use session::SpiSessionStore;
 
 use super::{RefusedScope, RuntimeStoreError};

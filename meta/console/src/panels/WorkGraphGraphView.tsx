@@ -1003,11 +1003,12 @@ export function WorkGraphGraphView({
   const pendingReveal = React.useRef<string | null>(null);
   // The focus on one item and the whole ledger are two pictures: entering
   // or leaving the focus shows the new one, wherever the person had moved
-  // the old one. One item's dependencies open whole (they are few, and what
-  // the item blocks is drawn at the far right): fitted now, and again over
-  // the next frames while a drawer that gave way lets the canvas take its
-  // room. Back among all work the picture opens from its start, and the
-  // item the person came from is brought into view.
+  // the old one. One item's dependencies open as Fit shows them, whole down
+  // to a quarter of full size (they are few, and what the item blocks is
+  // drawn at the far right): fitted now, and again over the next frames
+  // while a drawer that gave way lets the canvas take its room. Back among
+  // all work the picture opens from its start, and the item the person came
+  // from is brought into view.
   const focusKey = graph.focus?.id ?? null;
   // Nothing was shown before the first render: a view that is built on one
   // item's dependencies (they were asked for in the Outline) opens them
@@ -1022,16 +1023,19 @@ export function WorkGraphGraphView({
       if (selectedId) pendingReveal.current = selectedId;
       return undefined;
     }
-    // A drawer that gave way took the keyboard focus with it: the button
-    // that was pressed was in it. The item's own card takes the focus, as
-    // when a drawer is closed, so Enter opens the drawer again. A focus that
-    // rests on a control that is still there is left alone. A view that was
-    // just built draws its cards a frame later: the frames below try again.
+    // The button that was pressed is gone when the picture is shown: the
+    // drawer that held it gave way, or it stays and no longer offers a
+    // button for the item the picture is of. The keyboard focus went with
+    // it. The item's own card takes the focus, as when a drawer is closed,
+    // so Enter opens the drawer again. A focus that rests on something that
+    // is still there (a control, a drawer that was just built) is left
+    // alone. A view that was just built draws its cards a frame later: the
+    // frames below try again.
     const show = () => {
       graphRef.current?.fitAll();
       const focusLost = typeof document !== "undefined"
         && (document.activeElement === null || document.activeElement === document.body);
-      if (!selectedId && focusLost) graphRef.current?.focusNode(focusKey);
+      if (focusLost) graphRef.current?.focusNode(focusKey);
     };
     show();
     if (typeof requestAnimationFrame !== "function") return undefined;

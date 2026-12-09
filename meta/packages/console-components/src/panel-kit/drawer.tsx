@@ -133,12 +133,14 @@ export function DrawerLayout({
 }
 
 /**
- * Whether the open drawer of a DrawerLayout lies over its main view, or has
- * replaced it, as the page is laid out now: under 900 px of the layout's
- * width. False where the drawer is a column beside the main view, where no
- * drawer is open, and where nothing is laid out (no browser). `root` is the
- * layout's element or one that holds it. Read from where the two boxes are,
- * so a caller needs no copy of the widths at which the layout changes.
+ * Whether the open drawer of a DrawerLayout lies over its main view as the
+ * page is laid out now: over its right from 600 to 900 px of the layout's
+ * width, over all of it under 600 px (the main view is hidden there and
+ * keeps its box). False where the drawer is a column beside the main view,
+ * where no drawer is open, and where nothing is laid out (no browser).
+ * `root` is the layout's element or one that holds it. Read from where the
+ * two boxes are, so a caller needs no copy of the widths at which the layout
+ * changes.
  */
 export function drawerLayoutCoversMain(root: Element | null | undefined): boolean {
   if (!root) return false;
@@ -151,7 +153,8 @@ export function drawerLayoutCoversMain(root: Element | null | undefined): boolea
   // No drawer on the page (or no page): nothing lies over anything.
   if (drawerBox.width <= 0 || drawerBox.height <= 0) return false;
   const mainBox = main.getBoundingClientRect();
-  // The main view is not laid out: the drawer took its place.
+  // A main view with no box of its own, which no rule of the kit's
+  // stylesheet gives it: the drawer is all there is to see.
   if (mainBox.width <= 0 || mainBox.height <= 0) return true;
   // Beside it the drawer begins where the main view ends (the handle may
   // lie between); over it the drawer begins before that.

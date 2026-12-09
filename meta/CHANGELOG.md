@@ -383,11 +383,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     until then; "Draw every link between goals" in the panel menu draws
     them all, as before. "Show its dependencies" in an item's drawer draws
     that item alone with everything that blocks it and everything it
-    blocks, across goals: the picture opens whole, and on a pane too narrow
-    to hold the drawer beside it (under 900 px) the drawer closes as it
-    opens and the keyboard focus moves to the item's card; a click on a
-    card, or Enter on it, opens that item's drawer again. Fit shows the whole picture down to a quarter of
-    full size, and the top of a picture that is taller than that. The wheel scrolls
+    blocks, across goals. The picture opens as Fit shows it. On a pane too
+    narrow to hold the drawer beside the picture (under 900 px) the drawer
+    closes as the picture opens. The keyboard focus follows: to the item's
+    card, or to the drawer where one opens with the picture. A click on a
+    card, or Enter on it, opens that item's drawer again. Fit shows the
+    whole picture down to a quarter of full size, and the top of a picture
+    that is taller than that. The wheel scrolls
     the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed
     before. When more items are shown than the 300 cards the Graph draws,
     the most pressing are drawn first and the rest are counted.
@@ -402,14 +404,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     start of the ledger.
   - Reads: by default the panel reads the unfinished items (up to 1,000)
     and, in two reads that return no item, the number of all items and of
-    failed ones; the counts are read again only when an item
-    joined or left the unfinished ones, or for a person's own refresh (the
-    refresh button, a change they make in the panel, docking the panel).
-    An item that is created and finished between two reads never joins the
-    unfinished ones as the panel sees them: it is counted with the next
-    count. While signals that the ledger changed keep coming, the finished
-    items are counted again once the last count is a minute old; the
-    refresh button counts at once.
+    failed ones. The counts are read again in three cases: when an item
+    joined or left the unfinished ones; for a person's own refresh (the
+    refresh button, a change they make in the panel, docking the panel);
+    and, while signals that the ledger changed keep coming, once the last
+    count is a minute old. The third is for an item that is created and
+    finished between two reads: it never joins the unfinished ones as the
+    panel sees them, so nothing else says to count it.
     Before,
     each refresh read the 1,000 most recently updated items of every
     status, which left out open items updated longer ago on a ledger with

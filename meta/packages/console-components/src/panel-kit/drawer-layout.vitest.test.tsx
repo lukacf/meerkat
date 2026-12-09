@@ -3,9 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DrawerLayout, drawerLayoutCoversMain } from "./drawer";
 
-// Whether an open drawer lies over the main view, or has replaced it, is a
-// fact of the page's layout, which a unit environment does not compute. The
-// rows give the two boxes the places a browser gives them at each width.
+// Whether an open drawer lies over the main view is a fact of the page's
+// layout, which a unit environment does not compute. The rows give the two
+// boxes the places a browser gives them at each width.
 
 type Box = { left: number; width: number; height?: number };
 
@@ -50,13 +50,15 @@ describe("drawerLayoutCoversMain", () => {
     expect(drawerLayoutCoversMain(view.getByTestId("pane"))).toBe(true);
   });
 
-  it("is true where the drawer has replaced the main view", () => {
+  it("is true where the drawer lies over all of the main view", () => {
     const view = layout(true);
-    // Under 600 px: the drawer takes the pane and the main view is not laid out.
-    lay({ main: { left: 0, width: 0, height: 0 }, drawer: { left: 0, width: 560 } });
-    expect(drawerLayoutCoversMain(view.getByTestId("layout"))).toBe(true);
-    // Or it lies over all of it.
+    // Under 600 px: the drawer is as wide as the pane. The main view is
+    // hidden under it and keeps its box.
     lay({ main: { left: 0, width: 560 }, drawer: { left: 0, width: 560 } });
+    expect(drawerLayoutCoversMain(view.getByTestId("layout"))).toBe(true);
+    // A main view with no box of its own (the kit's stylesheet gives it one
+    // at every width): the drawer is all there is to see.
+    lay({ main: { left: 0, width: 0, height: 0 }, drawer: { left: 0, width: 560 } });
     expect(drawerLayoutCoversMain(view.getByTestId("layout"))).toBe(true);
   });
 

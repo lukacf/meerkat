@@ -90528,7 +90528,7 @@ function WorkGraphGraphView({
     const show = () => {
       graphRef.current?.fitAll();
       const focusLost = typeof document !== "undefined" && (document.activeElement === null || document.activeElement === document.body);
-      if (!selectedId && focusLost) graphRef.current?.focusNode(focusKey);
+      if (focusLost) graphRef.current?.focusNode(focusKey);
     };
     show();
     if (typeof requestAnimationFrame !== "function") return void 0;
@@ -101999,7 +101999,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "0968f2524076".trim() : "";
+  const named = true ? "5406e3562537".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

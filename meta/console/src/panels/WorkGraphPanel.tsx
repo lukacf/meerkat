@@ -1035,9 +1035,9 @@ export function WorkGraphPanel({
   };
   // An item's dependencies, opened from its drawer. They are a picture, so
   // the drawer gives way where it does not sit beside the picture: on a pane
-  // too narrow for both the drawer lies over the picture's right, or has
-  // taken its place. Where there is room the drawer stays beside it. A card
-  // of the picture opens its item's drawer again.
+  // too narrow for both the drawer lies over the picture's right, or over
+  // all of it. Where there is room the drawer stays beside it. A card of the
+  // picture opens its item's drawer again.
   const showDependencies = (itemId: string | null) => {
     if (itemId !== null && drawerLayoutCoversMain(measureRef.current?.closest(".workgraph"))) select(null);
     setFocusChoice(itemId);

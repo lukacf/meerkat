@@ -28,7 +28,7 @@
     clippy::uninlined_format_args
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -123,10 +123,11 @@ fn alive(pid: &str) -> bool {
 }
 
 /// Every file and directory below the process custody directory of the
-/// state directory `state`, by its path below it; nothing when the state
-/// directory holds no such directory.
-fn custody_tree(state: &Path) -> BTreeSet<String> {
-    fn walk(root: &Path, directory: &Path, found: &mut BTreeSet<String>) {
+/// state directory `state`, by its path below it: a file with its bytes, a
+/// directory with none. Nothing when the state directory holds no such
+/// directory.
+fn custody_tree(state: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    fn walk(root: &Path, directory: &Path, found: &mut BTreeMap<String, Option<Vec<u8>>>) {
         let Ok(entries) = std::fs::read_dir(directory) else {
             return;
         };
@@ -138,17 +139,38 @@ fn custody_tree(state: &Path) -> BTreeSet<String> {
                 .display()
                 .to_string();
             if path.is_dir() {
-                found.insert(format!("{below}/"));
+                found.insert(format!("{below}/"), None);
                 walk(root, &path, found);
             } else {
-                found.insert(below);
+                found.insert(below, Some(std::fs::read(&path).unwrap_or_default()));
             }
         }
     }
     let root = state.join(CUSTODY_DIR);
-    let mut found = BTreeSet::new();
+    let mut found = BTreeMap::new();
     walk(&root, &root, &mut found);
     found
+}
+
+/// The paths of a custody tree, for a row's printed line.
+fn paths(tree: &BTreeMap<String, Option<Vec<u8>>>) -> Vec<&String> {
+    tree.keys().collect()
+}
+
+/// The paths at which two custody trees differ: a path only one of them
+/// holds, or a file whose bytes are not the same in both.
+fn differences(
+    before: &BTreeMap<String, Option<Vec<u8>>>,
+    after: &BTreeMap<String, Option<Vec<u8>>>,
+) -> Vec<String> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// The tool answers the model was given for the marked message: the text of
@@ -274,7 +296,8 @@ fn a_shell_command_in_flight_at_a_kill_is_not_run_again_by_the_next_start() {
     let ran = executions(&file);
     eprintln!(
         "ROW interrupted shell call: the command ran {ran} time(s); the model was told: \
-         {answers:?}; the killed gateway left these process records: {records:?}"
+         {answers:?}; the killed gateway left these process records: {:?}",
+        paths(&records)
     );
 
     assert!(
@@ -300,7 +323,8 @@ fn a_shell_command_in_flight_at_a_kill_is_not_run_again_by_the_next_start() {
 /// was killed in the middle of a member's shell command it keeps no process
 /// records of its own and settles none: the command the killed gateway left
 /// is still running when the candidate has become ready and has been shut
-/// down, the records are what they were, and no model was asked anything.
+/// down, the records are what they were (the same files, each byte for
+/// byte), and no model was asked anything.
 /// The production launch after it then settles the call: it stops the
 /// command, does not run it again, and tells the model that the call's
 /// outcome is uncertain.
@@ -328,9 +352,10 @@ fn a_candidate_launch_settles_no_process_and_leaves_the_process_records_as_they_
     );
     let records = custody_tree(row.state.path());
     assert!(
-        records.iter().any(|path| path.ends_with(".json")),
+        records.keys().any(|path| path.ends_with(".json")),
         "the killed gateway left a record of the command's process under its state directory: \
-         {records:?}"
+         {:?}",
+        paths(&records)
     );
 
     let mut candidate = row.launch("candidate", true);
@@ -339,10 +364,12 @@ fn a_candidate_launch_settles_no_process_and_leaves_the_process_records_as_they_
         alive(&pid),
         "a candidate launch stops no process: the command is still running (process {pid})"
     );
-    assert_eq!(
-        custody_tree(row.state.path()),
-        records,
-        "a candidate launch leaves the process records as it found them"
+    let after_candidate = custody_tree(row.state.path());
+    assert!(
+        differences(&records, &after_candidate).is_empty(),
+        "a candidate launch leaves the process records as it found them, each file byte for \
+         byte; these differ: {:?}",
+        differences(&records, &after_candidate)
     );
     assert!(
         tool_answers(&row.log).is_empty(),
@@ -354,13 +381,15 @@ fn a_candidate_launch_settles_no_process_and_leaves_the_process_records_as_they_
     let told = second.eventually(SETTLE_TIMEOUT, || !tool_answers(&log_seen).is_empty());
     let stopped = second.eventually(SETTLE_TIMEOUT, || !alive(&pid));
     let answers = tool_answers(&row.log);
+    let settled = custody_tree(row.state.path());
     eprintln!(
         "ROW candidate launch over a killed gateway's state: the killed gateway left these \
-         process records: {records:?}; the candidate left them as they were and process {pid} \
-         alive; the production launch stopped the process: {stopped}, the command ran {} \
-         time(s), the model was told: {answers:?}, and the records are now: {:?}",
+         process records: {:?}; the candidate left them as they were, byte for byte, and \
+         process {pid} alive; the production launch stopped the process: {stopped}, the command \
+         ran {} time(s), the model was told: {answers:?}, and the records are now: {:?}",
+        paths(&records),
         executions(&file),
-        custody_tree(row.state.path())
+        paths(&settled)
     );
     assert!(
         told,
@@ -401,7 +430,7 @@ fn a_candidate_launch_creates_no_directory_for_process_records() {
     assert!(
         !custody.exists(),
         "a production launch that builds no member keeps no process records: {:?}",
-        custody_tree(row.state.path())
+        paths(&custody_tree(row.state.path()))
     );
 
     let mut candidate = row.launch("candidate", true);
@@ -409,7 +438,7 @@ fn a_candidate_launch_creates_no_directory_for_process_records() {
     assert!(
         !custody.exists(),
         "a candidate launch creates no directory for process records: {:?}",
-        custody_tree(row.state.path())
+        paths(&custody_tree(row.state.path()))
     );
 
     let mut second = row.launch("second", false);
@@ -421,7 +450,8 @@ fn a_candidate_launch_creates_no_directory_for_process_records() {
     let records = custody_tree(row.state.path());
     eprintln!(
         "ROW candidate launch over a state with no process records: the candidate created \
-         none; the production launch with the member keeps: {records:?}"
+         none; the production launch with the member keeps: {:?}",
+        paths(&records)
     );
     assert!(
         kept,

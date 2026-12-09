@@ -1323,8 +1323,9 @@ pub(crate) enum GatingRequestStanding {
         approval: Option<GatingRecordedApproval>,
     },
     /// The owner holds no request under the id and keeps no audit row of
-    /// its end: a request it was never told of, one dropped at the bound on
-    /// pending requests, or one whose end has left the bounded audit.
+    /// its end: a request it was never told of, one the owner of a release
+    /// up to 0.9.21 dropped at its bound on pending requests, or one whose
+    /// end has left the bounded audit.
     NotKnown,
 }
 

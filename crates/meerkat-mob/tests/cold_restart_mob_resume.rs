@@ -113,6 +113,20 @@ fn persistent_service_with_client(
     Arc<PersistentSessionService<FactoryAgentBuilder>>,
     Arc<JsonlStore>,
 ) {
+    persistent_service_with_client_and_limit(paths, runtime_store, client, 32)
+}
+
+/// [`persistent_service_with_client`] on a service that admits
+/// `max_sessions` sessions with live work at once.
+fn persistent_service_with_client_and_limit(
+    paths: &Paths,
+    runtime_store: Arc<dyn meerkat_runtime::RuntimeStore>,
+    client: Arc<dyn meerkat_client::LlmClient>,
+    max_sessions: usize,
+) -> (
+    Arc<PersistentSessionService<FactoryAgentBuilder>>,
+    Arc<JsonlStore>,
+) {
     paths.materialize_project_context();
     let factory = factory(paths);
     let mut builder = FactoryAgentBuilder::new(factory, Config::default());
@@ -125,7 +139,7 @@ fn persistent_service_with_client(
         Arc::new(meerkat_store::MemoryBlobStore::default());
     let service = Arc::new(PersistentSessionService::new(
         builder,
-        32,
+        max_sessions,
         store_dyn,
         runtime_store,
         blob_store,
@@ -15842,4 +15856,300 @@ async fn a_wired_pair_with_an_adopted_end_exchanges_messages_after_a_stop_and_st
     pair.exchange("started").await;
 
     pair.handle.shutdown().await.expect("shutdown mob");
+}
+
+// ---------------------------------------------------------------------------
+// The session limit, met by the turn of a member that is already live
+// ---------------------------------------------------------------------------
+
+/// The prompt of a turn [`HeldAtTheLimitClient`] holds.
+const HELD_AT_THE_LIMIT_PROMPT: &str = "HELD_AT_THE_LIMIT token-tau";
+
+/// A provider that holds every request for [`HELD_AT_THE_LIMIT_PROMPT`]
+/// until the row releases them, and answers every other request at once.
+struct HeldAtTheLimitClient {
+    /// Requests that reached the provider and were held.
+    entered: std::sync::atomic::AtomicUsize,
+    released: tokio::sync::watch::Sender<bool>,
+}
+
+impl HeldAtTheLimitClient {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: std::sync::atomic::AtomicUsize::new(0),
+            released: tokio::sync::watch::channel(false).0,
+        })
+    }
+
+    fn entered(&self) -> usize {
+        self.entered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Answer every held request, and every later one at once.
+    fn release(&self) {
+        self.released.send_replace(true);
+    }
+}
+
+#[async_trait::async_trait]
+impl meerkat_client::LlmClient for HeldAtTheLimitClient {
+    fn project_replay_messages(
+        &self,
+        messages: &[meerkat_core::Message],
+    ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+        Ok(messages.to_vec())
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a meerkat_client::LlmRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn futures::Stream<Item = Result<meerkat_client::LlmEvent, meerkat_client::LlmError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        use futures::StreamExt as _;
+        let events = vec![
+            meerkat_client::LlmEvent::TextDelta {
+                delta: "done".to_string(),
+                meta: None,
+            },
+            meerkat_client::LlmEvent::UsageUpdate {
+                usage: meerkat_core::TurnUsage::host_declared(
+                    meerkat_core::Provider::OpenAI,
+                    &request.model,
+                    meerkat_core::Usage::default(),
+                ),
+            },
+            meerkat_client::LlmEvent::Done {
+                outcome: meerkat_client::LlmDoneOutcome::success(meerkat_core::StopReason::EndTurn),
+            },
+        ];
+        let mentions_held_prompt = request.messages.iter().any(|message| {
+            !matches!(message, meerkat_core::Message::System(_))
+                && to_string(message).is_ok_and(|text| text.contains(HELD_AT_THE_LIMIT_PROMPT))
+        });
+        if mentions_held_prompt {
+            let mut released = self.released.subscribe();
+            return Box::pin(
+                futures::stream::once(async move {
+                    self.entered
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = released.wait_for(|released| *released).await;
+                })
+                .flat_map(move |()| futures::stream::iter(events.clone().into_iter().map(Ok))),
+            );
+        }
+        Box::pin(futures::stream::iter(events.into_iter().map(Ok)))
+    }
+
+    fn provider(&self) -> meerkat_core::Provider {
+        meerkat_core::Provider::OpenAI
+    }
+
+    async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+        Ok(())
+    }
+}
+
+/// Wait, within `bound`, until `reached` answers true.
+async fn wait_at_the_limit(what: &str, bound: Duration, mut reached: impl FnMut() -> bool) {
+    let deadline = Instant::now() + bound;
+    while !reached() {
+        assert!(Instant::now() < deadline, "{what}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// What the sender of a turn is told when the turn of a member that is
+/// already live finds no place under the session limit.
+///
+/// Three members are built and run once, one after the other, on a service
+/// that admits two sessions with live work. Two of them then hold a turn
+/// each, so both places are taken, and the third is sent a turn of its own.
+/// The row prints what that third sender gets: whether the turn was
+/// admitted, and then its completion, or that none came within the bound.
+/// It requires what does not depend on that answer: the limit is met while
+/// the two turns are held, the held turns complete once they are released,
+/// the third member is not broken, and a turn sent to it after the release
+/// completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_members_turn_past_the_session_limit_prints_what_its_sender_is_told() {
+    const STEP: Duration = Duration::from_secs(30);
+    let temp = tempfile::tempdir().expect("temp dir");
+    let paths = Paths::new(temp.path());
+    let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
+        meerkat_runtime::store::SqliteRuntimeStore::new_whole_blob(&paths.realm_db_path)
+            .expect("open the durable runtime store"),
+    );
+    let client = HeldAtTheLimitClient::new();
+    let (service, _store) =
+        persistent_service_with_client_and_limit(&paths, runtime_store, client.clone(), 2);
+    let mut definition = mob_definition(MobRuntimeMode::TurnDriven);
+    definition.orchestrator = None;
+    definition.wiring = WiringRules {
+        auto_wire_orchestrator: false,
+        role_wiring: vec![],
+    };
+    let handle = MobBuilder::new(
+        definition,
+        MobStorage::persistent(&paths.mob_db_path).expect("persistent mob storage"),
+    )
+    .with_session_service(service.clone())
+    .with_default_llm_client(client.clone())
+    .create()
+    .await
+    .expect("create persistent mob");
+
+    // A member built and not yet run holds a place, so the three are built
+    // and run one after the other: each first turn ends before the next
+    // member is built.
+    let workers = ["w-1", "w-2", "w-3"].map(AgentIdentity::from);
+    for worker in &workers {
+        handle
+            .spawn_spec(SpawnMemberSpec::new("worker", worker.clone()))
+            .await
+            .unwrap_or_else(|error| panic!("spawn {worker}: {error}"));
+        let first = handle
+            .member(worker)
+            .await
+            .expect("member handle")
+            .start_turn(
+                format!("FIRST_TURN_AT_THE_LIMIT {worker}"),
+                HandlingMode::Queue,
+                meerkat_mob::MemberTurnOptions::default(),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{worker}: its first turn is admitted: {error}"));
+        tokio::time::timeout(STEP, first.wait())
+            .await
+            .unwrap_or_else(|_| panic!("{worker}: its first turn answers"))
+            .unwrap_or_else(|error| panic!("{worker}: its first turn completes: {error}"));
+        wait_at_the_limit(
+            &format!("{worker}: its first turn never gave its place back"),
+            STEP,
+            || service.ensure_active_capacity_available().is_ok(),
+        )
+        .await;
+    }
+
+    // Two held turns take both places. The second is started only once the
+    // first holds its place and the other place reads free.
+    let mut held = Vec::new();
+    for (index, worker) in workers[..2].iter().enumerate() {
+        wait_at_the_limit("no place was free for a held turn", STEP, || {
+            service.ensure_active_capacity_available().is_ok()
+        })
+        .await;
+        let turn = handle
+            .member(worker)
+            .await
+            .expect("member handle")
+            .start_turn(
+                format!("{HELD_AT_THE_LIMIT_PROMPT} {worker}"),
+                HandlingMode::Queue,
+                meerkat_mob::MemberTurnOptions::default(),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{worker}: its held turn is admitted: {error}"));
+        wait_at_the_limit(
+            &format!("{worker}: its held turn never reached the provider"),
+            STEP,
+            || client.entered() > index,
+        )
+        .await;
+        held.push((worker.clone(), turn));
+    }
+    let limit = service
+        .ensure_active_capacity_available()
+        .expect_err("two held turns take both places");
+    eprintln!(
+        "SESSION-LIMIT the service's probe with both places taken: {limit} (structured data \
+         {:?})",
+        limit.structured_data()
+    );
+
+    // The third member is live and idle, and its turn finds no place.
+    let third = &workers[2];
+    let sent_at = Instant::now();
+    let admitted = handle
+        .member(third)
+        .await
+        .expect("member handle")
+        .start_turn(
+            format!("{HELD_AT_THE_LIMIT_PROMPT} {third}"),
+            HandlingMode::Queue,
+            meerkat_mob::MemberTurnOptions::default(),
+            None,
+        )
+        .await;
+    match admitted {
+        Err(error) => eprintln!(
+            "SESSION-LIMIT the sender of a live member's turn past the limit: refused at \
+             admission after {:?}: {error:?}",
+            sent_at.elapsed()
+        ),
+        Ok(turn) => {
+            eprintln!(
+                "SESSION-LIMIT the sender of a live member's turn past the limit: admitted \
+                 after {:?}",
+                sent_at.elapsed()
+            );
+            match tokio::time::timeout(Duration::from_secs(20), turn.wait()).await {
+                Ok(completion) => eprintln!(
+                    "SESSION-LIMIT its completion came {:?} after the send: {completion:?}",
+                    sent_at.elapsed()
+                ),
+                Err(_) => eprintln!(
+                    "SESSION-LIMIT no completion came within 20 s of the send, with both \
+                     places still taken"
+                ),
+            }
+        }
+    }
+    let entry = member_entry(&handle, third.as_str()).await;
+    eprintln!(
+        "SESSION-LIMIT the third member afterwards: status {:?}, error {:?}",
+        entry.status, entry.error
+    );
+    assert_ne!(
+        entry.status,
+        MobMemberStatus::Broken,
+        "a live member whose turn found no place is not broken: {:?}",
+        entry.error
+    );
+
+    client.release();
+    for (worker, turn) in held {
+        tokio::time::timeout(STEP, turn.wait())
+            .await
+            .unwrap_or_else(|_| panic!("{worker}: its held turn answers once released"))
+            .unwrap_or_else(|error| panic!("{worker}: its held turn completes: {error}"));
+    }
+    wait_at_the_limit("no place came back after the release", STEP, || {
+        service.ensure_active_capacity_available().is_ok()
+    })
+    .await;
+    let later = handle
+        .member(third)
+        .await
+        .expect("member handle")
+        .start_turn(
+            format!("AFTER_THE_LIMIT {third}"),
+            HandlingMode::Queue,
+            meerkat_mob::MemberTurnOptions::default(),
+            None,
+        )
+        .await
+        .expect("a turn sent once places are free is admitted");
+    let later = tokio::time::timeout(STEP, later.wait())
+        .await
+        .expect("the later turn answers");
+    eprintln!("SESSION-LIMIT a turn sent to the third member after the release: {later:?}");
+    later.expect("a turn sent once places are free completes");
+    handle.shutdown().await.expect("shutdown mob");
 }

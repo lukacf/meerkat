@@ -415,6 +415,43 @@ mod tests {
         );
     }
 
+    /// A full registry refuses a create, a turn start and the capacity probe
+    /// with one typed refusal: its structured data names the kind, the
+    /// places taken and the limit, so a host classifies it without reading
+    /// its message, and the message is the sentence a host has read so far.
+    #[test]
+    fn a_full_registry_refuses_with_the_typed_session_limit_refusal() {
+        let registry = StagedSessionRegistry::bounded(2);
+        let _turn = registry.reserve(&sid()).expect("the first place");
+        let _built = registry.reserve_capacity().expect("the second place");
+
+        let refusals = [
+            ("a create", registry.reserve_capacity().err()),
+            ("a turn start", registry.reserve(&sid()).err()),
+            (
+                "the capacity probe",
+                registry.ensure_capacity_available().err(),
+            ),
+        ];
+        for (what, refusal) in refusals {
+            let refusal = refusal.unwrap_or_else(|| panic!("{what} is refused at the limit"));
+            assert_eq!(
+                refusal.structured_data(),
+                Some(serde_json::json!({
+                    "kind": "session_limit_reached",
+                    "active": 2,
+                    "max_sessions": 2,
+                })),
+                "{what} is refused with the typed refusal: {refusal:?}"
+            );
+            assert_eq!(
+                refusal.to_string(),
+                "Max sessions reached (2/2)",
+                "{what}: the message names the places taken and the limit"
+            );
+        }
+    }
+
     #[test]
     fn permit_returns_to_gate_when_outcome_dropped() {
         let registry = StagedSessionRegistry::bounded(1);

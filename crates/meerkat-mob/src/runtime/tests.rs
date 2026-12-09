@@ -2003,6 +2003,20 @@ fn test_resume_authority_from_atomic_snapshot(
     })
 }
 
+/// The refusal a session service gives a create past its session limit, as
+/// the service's own registry makes it: a registry of one place, taken once
+/// and asked again.
+fn session_limit_refusal() -> SessionError {
+    let registry = meerkat_session::staged_registry::StagedSessionRegistry::bounded(1);
+    let _taken = registry
+        .reserve_capacity()
+        .expect("the registry's one place is free");
+    match registry.reserve_capacity() {
+        Err(refusal) => refusal,
+        Ok(_) => panic!("a full registry refuses the next place"),
+    }
+}
+
 struct AtomicInFlightGuard<'a>(&'a AtomicU64);
 
 impl Drop for AtomicInFlightGuard<'_> {
@@ -3407,6 +3421,12 @@ impl MockSessionService {
     /// session) fail with the session error `make` builds.
     async fn fail_session_mints_with(&self, make: fn() -> SessionError) {
         *self.create_mint_fail_error.write().await = Some(make);
+    }
+
+    /// Let creates that mint a new session succeed again
+    /// ([`Self::fail_session_mints_with`]).
+    async fn stop_failing_session_mints(&self) {
+        *self.create_mint_fail_error.write().await = None;
     }
     /// as the facade reports a provider credential its build could not get:
     /// the typed provider-auth session error of `kind`.

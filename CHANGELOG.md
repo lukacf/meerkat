@@ -562,6 +562,39 @@ them.
   audiences. A keyed create under a host's admission fence runs on the
   caller's thread as before, and so does a call made with no tokio runtime;
   the attention ledger is not handed over. Nothing stored changes.
+- Tool calls: the deadline of a tool call counts from one start for all the
+  tool calls of one answer of the model, and a call is started only while it
+  has time. Two things change in the agent loop's dispatch:
+  - **One start for a batch.** The deadline of every call the loop
+    dispatches together counts from the dispatch of the batch. The deadline
+    is the narrowest of `tools.default_timeout` (10 minutes by default), the
+    tool's `[tools.tool_timeouts]` entry, and a shorter deadline of the tool
+    or of the caller the session runs for. It used to count from the moment
+    the loop first polled that call, which for the second and later calls of
+    a batch was later by what the calls before it did before they first
+    yielded. Measured with a dispatcher that resolves the default plan, in a
+    debug build: 16 to 17 microseconds for each earlier call, so 0.15
+    milliseconds for the tenth call of a batch, and 0.67 milliseconds in a
+    process's first batch; more where an earlier call's plan resolution or
+    the synchronous start of its tool takes longer. The first call of a
+    batch and a call dispatched alone do not move.
+    `ToolDispatchContext::dispatch_started` names that one instant for every
+    call of the batch, so a tool that owns its wait (`delegate`) counts from
+    it.
+  - **A floor at the dispatch slot.** A call that waits for a dispatch slot
+    (`tools.max_concurrent`, 10 by default) and gets it with less than one
+    second of its deadline left, or less than a tenth of a deadline shorter
+    than ten seconds, is not started: it is answered with the tool `timeout`
+    of its deadline at that moment. It used to be started with what was left
+    and cut at its deadline. Under a per-tool timeout of two seconds the
+    floor is 200 milliseconds. A call whose deadline passes while it waits
+    is answered with that `timeout` at its deadline, as before; a call that
+    gets its slot at once, and a call with no deadline, are unaffected.
+
+  The defect this closes is under Fixed (a call queued behind a call that
+  times out). A call that is not started is answered with the same
+  `timeout` as a call that was started and cut: the answer does not say
+  which of the two it was.
 - SQLite realms: opening a stored session reads less of it. A load checks
   the session's stored head against its rows, and that check read some of
   the session's compaction records twice: the ones made since the head's
@@ -1170,6 +1203,17 @@ them.
   `$serde_json::private::RawValue`, are not carried at all: the provider
   response that holds them fails with a stream parse error, as arguments
   that are not JSON do, at every provider.
+- Tool calls: a call queued behind a call that times out is no longer
+  started in the moment its own deadline comes due. Where one answer of the
+  model holds more tool calls than `tools.max_concurrent` runs at once, a
+  call waits for a dispatch slot. When the call before it ran into the
+  deadline the two shared, its timeout freed the slot, and the queued call,
+  whose own clock had started a moment later, was started with a fraction
+  of a millisecond left and cut: a command was spawned and killed, a host
+  was asked for a call whose timeout its agent was given in the same
+  moment. The queued call is now answered with its `timeout` and is not
+  started. See Changed (one start for a batch, a floor at the dispatch
+  slot).
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.
   Callers keep the existing answers: `MemberNotFound` for retirement and

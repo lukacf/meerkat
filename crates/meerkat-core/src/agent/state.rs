@@ -11239,7 +11239,10 @@ where
         // the permit wait, the fence wait counts against the call's own
         // deadline: a call whose deadline passes while it waits ends as a
         // tool timeout although it never started, and a call that starts
-        // after a wait runs with what is left of its deadline.
+        // after a wait runs with what is left of its deadline. Every call's
+        // deadline counts from the batch's one start, and a call that gets
+        // its permit with less than the floor left of its deadline
+        // (`tool_call_start_floor`) ends as a tool timeout there, unstarted.
         let suspendable_run = self.suspendable_run_id();
         let fence = self
             .checkpointer
@@ -11254,7 +11257,8 @@ where
             executable_tool_calls,
             fence.clone(),
             // The session's outer bound, as its host set it by now: read
-            // once for the batch, applied to each call from its own start.
+            // once for the batch, applied to every call from the batch's
+            // start.
             self.tool_call_outer_bound
                 .as_ref()
                 .and_then(|slot| slot.get()),
@@ -13119,6 +13123,13 @@ fn dispatch_tool_calls_fenced_boxed<T: AgentToolDispatcher + ?Sized + 'static>(
     outer_bound: Option<crate::ToolCallOuterBound>,
 ) -> ToolDispatchFuture {
     Box::pin(async move {
+        // One start for the whole batch, taken before any call's future is
+        // made: every call counts its deadline from it. A clock per call,
+        // started at the call's own first poll, puts a later call's deadline
+        // behind an earlier one's by what the earlier call did before it
+        // yielded. A call queued behind one that timed out then got the
+        // freed slot a moment before its own deadline, and was started.
+        let batch_started = crate::time_compat::Instant::now();
         let dispatch_semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
         let dispatch_futures: Vec<_> = executable_tool_calls
             .into_iter()
@@ -13140,12 +13151,13 @@ fn dispatch_tool_calls_fenced_boxed<T: AgentToolDispatcher + ?Sized + 'static>(
                     ),
                 };
                 async move {
-                    let start = crate::time_compat::Instant::now();
-                    // The call's own timer starts here: a tool that owns its
-                    // wait counts what the call's deadline leaves from it.
+                    let start = batch_started;
+                    // The call's timer counts from the batch's start: a tool
+                    // that owns its wait counts what the call's deadline
+                    // leaves from it.
                     let tool_dispatch_context = tool_dispatch_context.with_dispatch_started(start);
                     // The session's outer bound: what the caller it runs for
-                    // has left at this call's start, less the room the
+                    // has left at the batch's start, less the room the
                     // session needs to report. One more contributor of the
                     // chain, so the narrowest deadline wins; the context
                     // carries the same duration for a tool that owns its
@@ -13249,15 +13261,21 @@ fn dispatch_tool_calls_fenced_boxed<T: AgentToolDispatcher + ?Sized + 'static>(
                                 // own timer, and a starved runtime notices a freed
                                 // slot and a passed deadline in the same turn: a
                                 // call admitted after its deadline times out here,
-                                // without entering its body.
-                                if matches!(
-                                    effective_timeout,
-                                    Some(timeout) if start.elapsed() >= timeout
-                                ) {
-                                    return Err(ToolError::timeout(
-                                        tc.name.clone(),
-                                        advertised_timeout_ms,
-                                    ));
+                                // without entering its body. So does a call that
+                                // gets its slot with less than the floor left of
+                                // its deadline: what it would start is cut a
+                                // moment later (`tool_call_start_floor`).
+                                if let Some(timeout) = effective_timeout {
+                                    let left = timeout.saturating_sub(start.elapsed());
+                                    if left.is_zero()
+                                        || left
+                                            < crate::tool_execution::tool_call_start_floor(timeout)
+                                    {
+                                        return Err(ToolError::timeout(
+                                            tc.name.clone(),
+                                            advertised_timeout_ms,
+                                        ));
+                                    }
                                 }
                                 if let Some(fence) = fence.as_ref()
                                     && !fence.admits_call().await

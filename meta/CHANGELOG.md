@@ -888,8 +888,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Not told apart by the count and the anchor, where every commit of
   another connection used to cost the place: frames that another holder
   of the file clears and stores again under the same keys at the same
-  cursors, and a frame it rewrites in place. The gateway's own in-place
-  updates touch a send's records only, which a pass does not read.
+  cursors; a frame of the member below the place that it removes while
+  it stores another of the member at a cursor it chooses below the
+  place, which leaves the count as it was (nothing in this repository
+  stores a frame at a chosen cursor); and a frame it rewrites in place.
+  The gateway's own in-place updates touch a send's records only, which
+  a pass does not read.
   The search for a member's stored witness keeps its own mark by the
   revision and is unchanged: for a session with no stored witness and no
   live member it still reads the member's frames from the first after

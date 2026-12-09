@@ -773,6 +773,19 @@ impl FilesystemSkillSource {
         self
     }
 
+    /// Take a declaration of a shared document without consuming the
+    /// source.
+    ///
+    /// This is the shape of the call only: the declaration is taken, nothing
+    /// is judged and nothing is declared.
+    pub fn declare_shared_document(
+        &mut self,
+        document: SharedSkillDocument,
+    ) -> Result<(), SkillError> {
+        drop(document);
+        Ok(())
+    }
+
     /// Let the skills a declaration names read one Markdown document of the
     /// plugin they belong to, each under its own key. A source built without
     /// this call serves no shared document, as before. It is a call a host

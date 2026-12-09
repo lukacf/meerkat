@@ -60,6 +60,9 @@ mod send_recovery;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod send_recovery_tests;
 mod send_scope;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+mod shutdown_hand_over_tests;
 mod state;
 mod store;
 // The thread a send records is used outside tests; the delivery into it is
@@ -2185,14 +2188,10 @@ impl MetaConsoleAggregator {
         });
     }
 
-    /// Project `events` of `runtime_key`'s console event store into the log
-    /// and return once each is durable. Runtime shutdown calls it with the
-    /// events its final drains appended, right before
-    /// [`Self::unregister_runtime`] detaches the live projection, which may
-    /// stop before it receives them. Projection dedupes on the source event
-    /// id, so an event the live projection already wrote is not written
-    /// twice. Every event is attempted, stored by as few commits as their
-    /// number and size allow; the first failure is returned.
+    /// [`Self::project_runtime_events_by_commit`] for a caller that wants one
+    /// answer for the whole list: every event is attempted and the first
+    /// failure is returned. The rows hand their lists over through it.
+    #[cfg(test)]
     pub(crate) async fn project_runtime_events(
         &self,
         runtime_key: &str,
@@ -2203,6 +2202,30 @@ impl MetaConsoleAggregator {
             .into_iter()
             .find_map(Result::err)
             .map_or(Ok(()), Err)
+    }
+
+    /// Project `events` of `runtime_key`'s console event store into the log
+    /// and return once each is durable. Runtime shutdown calls it with the
+    /// events the console log does not hold yet, right before
+    /// [`Self::unregister_runtime`] detaches the live projection, which may
+    /// stop before it receives them. Projection dedupes on the source event
+    /// id, so an event the live projection already wrote is not written
+    /// twice. Every event is attempted, stored by as few commits as their
+    /// number and size allow.
+    ///
+    /// The answers are told one commit at a time: `answered` gets one
+    /// result for each event of a commit, in the events' order, when that
+    /// commit ended. A caller that stops waiting knows what was answered
+    /// until then.
+    pub(crate) async fn project_runtime_events_by_commit(
+        &self,
+        runtime_key: &str,
+        events: Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>,
+        mut answered: impl FnMut(Vec<ConsoleLogResult<()>>) + Send,
+    ) {
+        for commit in commits_of(events) {
+            answered(project_console_event_commit(self.inner.clone(), runtime_key, commit).await);
+        }
     }
 
     /// Register the console events of the mob `mob`, a mob the host serves
@@ -2445,8 +2468,9 @@ impl MetaConsoleAggregator {
     }
 
     /// Project `events` of the console events of the mob `mob` into the log
-    /// and return once each is durable, as [`Self::project_runtime_events`]
-    /// does for a runtime: the runtime calls it with what the mob's store
+    /// and return once each is durable, as
+    /// [`Self::project_runtime_events_by_commit`] does for a runtime: the
+    /// runtime calls it with what the mob's store
     /// still holds right before it ends the registration, whose live
     /// projection may stop before it received them. An event already
     /// written is not written twice.
@@ -11647,13 +11671,18 @@ async fn run_targeted_session_history_backfill(
                     // whatever is asked after it.
                     let force_refresh =
                         force_refresh || owed.as_ref().is_some_and(|pass| pass.force_refresh);
+                    let first_owed = owed.is_none();
                     *owed = Some(OwedSessionPass {
                         pass: WaitingSessionPass::of(&target),
                         force_refresh,
                     });
                     // A slot that waits out its session's own share of a
-                    // wait runs what is owed now.
-                    inner.session_pass_asked.notify_waiters();
+                    // wait runs what is owed now. A pass that replaces an
+                    // owed one wakes nobody: the slot was woken by the
+                    // first, or sees what is owed at its own look.
+                    if first_owed {
+                        inner.session_pass_asked.notify_waiters();
+                    }
                 }
                 return Ok(());
             }

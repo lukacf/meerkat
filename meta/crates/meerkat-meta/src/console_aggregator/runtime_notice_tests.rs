@@ -4059,3 +4059,45 @@ fn a_sessions_share_of_a_wait_is_the_last_digit_of_its_id_in_sixteenths() {
     );
     assert_eq!(session_pass_share("", half_a_second), Duration::ZERO);
 }
+
+/// Only a pass that becomes owed to a slot wakes the slots that wait out
+/// their share. A pass that replaces an owed one wakes none: the slot was
+/// woken by the first, or sees what is owed at its own look.
+///
+/// The slot fails four passes first, so that it waits two seconds while
+/// the row asks twice: a stall of the row's own does not let the slot take
+/// the first owed pass and make the second request a first one.
+#[tokio::test]
+async fn a_pass_that_replaces_an_owed_one_wakes_no_slot() -> ConsoleLogResult<()> {
+    let (fixture, started_before, slot) =
+        failing_slot("0199f3c2-0000-7000-8000-0000000000a0", 4).await?;
+    // After its fourth failed pass the slot waits two seconds.
+    pass_started(&fixture, started_before, 4).await?;
+    let inner = fixture.aggregator.inner.clone();
+
+    let first = inner.session_pass_asked.notified();
+    tokio::pin!(first);
+    first.as_mut().enable();
+    run_targeted_session_history_backfill(inner.clone(), fixture.target.clone(), true).await?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), first)
+            .await
+            .is_ok(),
+        "a pass that becomes owed wakes the slots that wait out their share"
+    );
+
+    let second = inner.session_pass_asked.notified();
+    tokio::pin!(second);
+    second.as_mut().enable();
+    run_targeted_session_history_backfill(inner.clone(), fixture.target.clone(), true).await?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), second)
+            .await
+            .is_err(),
+        "a pass that replaces an owed one wakes no slot"
+    );
+
+    targeted_pass_ended(slot).await?;
+    fixture.runtime.mob_handle().stop().await?;
+    Ok(())
+}

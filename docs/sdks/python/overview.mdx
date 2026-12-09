@@ -150,6 +150,49 @@ turn context is not durable transcript history.
 
 All config APIs return an **envelope** (`config`, `generation`, realm metadata), not a bare config object; writes additionally carry `live_propagation`.
 
+#### Skill resources
+
+A realm's `skills.resources` configuration states which filesystem skills
+serve resources to the realm's sessions through `skill_list_resources` and
+`skill_read_resource`. The SDK has no method of its own for it: write the
+declaration with `patch_config` (or `set_config`) as a plain mapping.
+
+```python
+import dataclasses
+
+keys = {
+    entry.key.skill_name: dataclasses.asdict(entry.key)
+    for entry in await client.list_skills()
+}
+await client.patch_config(
+    {
+        "skills": {
+            "resources": {
+                # The skills whose own references/*.md are served.
+                "skills": [keys["release-notes"]],
+                # One Markdown document of a plugin, for the skills it names.
+                "shared_documents": [
+                    {
+                        "plugin_root": "/opt/plugins/team",
+                        "document": "docs/conventions.md",
+                        "skills": [keys["release-notes"], keys["changelog"]],
+                    }
+                ],
+            }
+        }
+    }
+)
+```
+
+A skill is named by its key, `{"source_uuid": ..., "skill_name": ...}`. The
+declaration is in force for the next session, with no restart, and a session
+is offered the two tools when it is created with the builtin tools on
+(`enable_builtins=True`). See the
+[reference](/sdks/python/reference#skill-resources) for the key's form and
+for what a refused declaration raises, and
+[Filesystem skill resources](/guides/skills#filesystem-skill-resources) for
+what a session is then served.
+
 ### Additional runtime surfaces
 
 - `await client.get_models_catalog()`

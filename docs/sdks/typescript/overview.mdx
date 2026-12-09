@@ -1030,6 +1030,97 @@ const updated = await client.patchConfig(
 console.log(updated.config);
 ```
 
+### Skill resources
+
+A realm's `skills.resources` configuration states which filesystem skills
+serve resources to the realm's sessions through `skill_list_resources` and
+`skill_read_resource`. The SDK has no method of its own for it: write the
+declaration with `patchConfig` (or `setConfig`) as a plain object.
+
+```typescript
+const keys = Object.fromEntries(
+  (await client.listSkills()).map((entry) => [entry.key.skill_name, entry.key]),
+);
+await client.patchConfig({
+  skills: {
+    resources: {
+      // The skills whose own references/*.md are served.
+      skills: [keys["release-notes"]],
+      // One Markdown document of a plugin, for the skills it names.
+      shared_documents: [
+        {
+          plugin_root: "/opt/plugins/team",
+          document: "docs/conventions.md",
+          skills: [keys["release-notes"], keys["changelog"]],
+        },
+      ],
+    },
+  },
+});
+```
+
+- `skills`: the skills whose own `references/*.md` files are served, each
+  listed as `references/<name>.md`.
+- `shared_documents`: each entry approves one Markdown document of a plugin
+  for the skills it names. `plugin_root` is an absolute path; `document` is a
+  path of plain names inside it whose file name ends in `.md`; `skills` names
+  at least one skill. Each named skill lists the document under its own key
+  as `shared/<document>` and reads it by that path.
+- A key is the wire form `{ source_uuid, skill_name }`: what the two tools
+  take as arguments and what `listSkills()` returns as `entry.key`, so a
+  listed key goes into the declaration as it is. The config methods write the
+  object unchanged; the camelCase `SkillKey` (`sourceUuid`, `skillName`)
+  that `skillRefs` and `preloadSkills` take is not this form.
+- `patchConfig` applies a merge patch, which replaces an array whole: send
+  every entry of `skills` and of `shared_documents` that is to hold
+  afterwards. `{ skills: { resources: null } }` removes the declaration.
+
+A declaration is in force for the next session the server builds: nothing is
+restarted, and a session built before the write keeps the tools it was built
+with. The two tools are builtin tools, so a session is offered them only when
+it is created with the builtin tools on (`enableBuiltins: true`, or
+`tools.builtins_enabled = true` in the realm's configuration).
+`listSkills()` answers from the skill sources the process started with: the
+keys of a repository added in this process are listed from the next process
+on. A declaration can be written without listing, since a key is the
+repository's source id and the skill's name.
+
+A declaration that cannot be served as written is refused when it is
+written. `patchConfig` and `setConfig` reject with `MeerkatError` with code
+`"-32602"`, nothing is stored and the generation does not move. The error's
+`details` name the refused entry and the reason:
+
+```typescript
+import { MeerkatError } from "@rkat/sdk";
+
+try {
+  await client.patchConfig({ skills: { resources: declaration } });
+} catch (error) {
+  const refusal =
+    error instanceof MeerkatError ? (error.details as Record<string, unknown>) : undefined;
+  if (refusal?.type !== "skill_resource_declaration_refused") throw error;
+  // { type: "skill_resource_declaration_refused",
+  //   key: "skills.resources.shared_documents[0]",
+  //   reason: "plugin_root_not_absolute" }
+  console.log(refusal.key, refusal.reason);
+}
+```
+
+| `reason` | The refused entry |
+|----------|-------------------|
+| `no_skill` | names no skill |
+| `plugin_root_not_absolute` | has a `plugin_root` that is not an absolute path |
+| `document_path_refused` | has a `document` that is not a relative path of plain names ending in `.md` |
+| `listing_name_taken` | would give one skill one listing name for two files: the same `document` under another `plugin_root` |
+| `too_many_shared_documents` | would give one skill more than 64 shared documents |
+
+Branch on `reason`, never on the message; the list of reasons can grow. A
+write the server cannot read as a declaration (a member the section does not
+hold, a key that is no key) is refused with the same code and the server's
+sentence, and carries no `details`. See
+[Filesystem skill resources](/guides/skills#filesystem-skill-resources) for
+what a session is then served.
+
 ---
 
 ## Examples

@@ -134,6 +134,93 @@ from meerkat import ConfigEnvelope
 
 `ConfigWriteResult` carries the same fields plus `live_propagation: WireLiveConfigPropagationReport | None`, the typed per-channel hot-swap / refresh / close outcome (`swapped`, `skipped`, `swap_failed`, `refreshed`, `closed`, `refresh_failed`, `close_failed`).
 
+### Skill resources
+
+`skills.resources` in a realm's configuration states which filesystem skills
+serve resources through `skill_list_resources` and `skill_read_resource`.
+The SDK has no method of its own for it: the declaration is a plain mapping
+written with `patch_config` or `set_config` and read with `get_config`.
+
+```python
+{
+    "skills": {
+        "resources": {
+            "skills": [key],
+            "shared_documents": [
+                {
+                    "plugin_root": "/opt/plugins/team",
+                    "document": "docs/conventions.md",
+                    "skills": [key, other_key],
+                }
+            ],
+        }
+    }
+}
+```
+
+- `skills`: the skills whose own `references/*.md` files are served, each
+  listed as `references/<name>.md`.
+- `shared_documents`: each entry approves one Markdown document of a plugin
+  for the skills it names. `plugin_root` is an absolute path; `document` is a
+  path of plain names inside it whose file name ends in `.md`; `skills` names
+  at least one skill. Each named skill lists the document under its own key
+  as `shared/<document>` and reads it by that path.
+- A key is `{"source_uuid": str, "skill_name": str}`: what the two tools take
+  as arguments and what `list_skills()` returns as `SkillEntry.key`.
+  `list_skills()` returns the key as a dataclass, so the mapping holds
+  `dataclasses.asdict(entry.key)` or a literal mapping. The config methods
+  write the mapping as JSON and convert nothing: a `SkillKey` object left in
+  it raises `TypeError` and no request is sent.
+- `patch_config` applies a merge patch, which replaces a list whole: send
+  every entry of `skills` and of `shared_documents` that is to hold
+  afterwards. `{"skills": {"resources": None}}` removes the declaration.
+
+A declaration is in force for the next session the server builds: nothing is
+restarted, and a session built before the write keeps the tools it was built
+with. The two tools are builtin tools, so a session is offered them only when
+it is created with the builtin tools on (`enable_builtins=True`, or
+`tools.builtins_enabled = true` in the realm's configuration).
+`list_skills()` answers from the skill sources the process started with: the
+keys of a repository added in this process are listed from the next process
+on. A declaration can be written without listing, since a key is the
+repository's source id and the skill's name.
+
+A declaration that cannot be served as written is refused when it is
+written. `patch_config` and `set_config` raise `MeerkatError` with code
+`"-32602"`, nothing is stored and the generation does not move. The error's
+`details` name the refused entry and the reason:
+
+```python
+from meerkat import MeerkatError
+
+try:
+    await client.patch_config({"skills": {"resources": declaration}})
+except MeerkatError as error:
+    refusal = error.details
+    if not (
+        isinstance(refusal, dict)
+        and refusal.get("type") == "skill_resource_declaration_refused"
+    ):
+        raise
+    # {"type": "skill_resource_declaration_refused",
+    #  "key": "skills.resources.shared_documents[0]",
+    #  "reason": "plugin_root_not_absolute"}
+    print(refusal["key"], refusal["reason"])
+```
+
+| `reason` | The refused entry |
+|----------|-------------------|
+| `no_skill` | names no skill |
+| `plugin_root_not_absolute` | has a `plugin_root` that is not an absolute path |
+| `document_path_refused` | has a `document` that is not a relative path of plain names ending in `.md` |
+| `listing_name_taken` | would give one skill one listing name for two files: the same `document` under another `plugin_root` |
+| `too_many_shared_documents` | would give one skill more than 64 shared documents |
+
+Branch on `reason`, never on the message; the list of reasons can grow. A
+write the server cannot read as a declaration (a member the section does not
+hold, a key that is no key) is refused with the same code and the server's
+sentence, and carries no `details`.
+
 ## Models and schedules
 
 ### Models catalog

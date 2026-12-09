@@ -193,14 +193,18 @@ fn access_of_the_rows(
     })?)
 }
 
-/// A Console with sign-in over a runtime whose sessions persist, with
-/// [`SOURCE`] seated and one turn of it committed, under `access` (no
-/// access configuration when it is `None`). Every person of the rows may
-/// sign in.
+/// A Console with sign-in over a runtime whose sessions persist and whose
+/// mob is `mob_id`, with [`SOURCE`] seated and one turn of it committed,
+/// under `access` (no access configuration when it is `None`). Every person
+/// of the rows may sign in. A row that asks more than one Console gives
+/// each a mob id of its own: the mob of the Console before still holds its
+/// supervisor's name when the next one starts, and a second mob of that id
+/// is refused the name.
 async fn console_under(
+    mob_id: &str,
     access: Option<AccessController>,
 ) -> Result<(tempfile::TempDir, MobRuntime, Router), Box<dyn std::error::Error + Send + Sync>> {
-    let (temp_dir, runtime) = runtime("member-making-rows").await?;
+    let (temp_dir, runtime) = runtime(mob_id).await?;
     seeded_member(&runtime, "worker", SOURCE, &[("team", "blue")]).await?;
     let mut console = enforced_console(&runtime, access);
     console
@@ -215,7 +219,7 @@ async fn console_under(
 /// enforced, with [`ROOT`] its administrator.
 async fn console_of_the_rows()
 -> Result<(tempfile::TempDir, MobRuntime, Router), Box<dyn std::error::Error + Send + Sync>> {
-    console_under(Some(access_of_the_rows(true)?)).await
+    console_under("member-making-rows", Some(access_of_the_rows(true)?)).await
 }
 
 /// The bearer token `person` signs in with.
@@ -495,14 +499,19 @@ async fn a_rule_that_lists_a_name_gives_the_spawn_of_that_name_alone() -> TestRe
 /// are enforced.
 #[tokio::test]
 async fn a_console_that_enforces_no_rule_says_yes_and_makes_the_member() -> TestResult {
-    for (console, access) in [
-        ("no access configuration", None),
+    for (console, mob_id, access) in [
+        (
+            "no access configuration",
+            "member-making-rows-no-access",
+            None,
+        ),
         (
             "rules that are not enforced",
+            "member-making-rows-not-enforced",
             Some(access_of_the_rows(false)?),
         ),
     ] {
-        let (_temp_dir, runtime, app) = console_under(access).await?;
+        let (_temp_dir, runtime, app) = console_under(mob_id, access).await?;
         for (index, person) in [DRIVER, KEPT_FROM_EVERY_NAME].into_iter().enumerate() {
             let bearer = signed_in(person);
             let experience = experience_of(&app, &bearer).await;

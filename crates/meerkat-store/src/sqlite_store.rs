@@ -4455,6 +4455,48 @@ fn settle_strand_topology_in_txn(
     Ok(())
 }
 
+/// Test support: what the reads and verifications of one thread fetched
+/// since the last [`read_tally::take`]. A transaction's body runs on one
+/// thread, so a test empties the tally inside its transaction and reads it
+/// there.
+#[cfg(test)]
+mod read_tally {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct ReadTally {
+        /// Rows of `session_rewrites` fetched with their documents.
+        pub(super) rewrite_documents: u64,
+        /// Rows of `session_strand_messages` fetched.
+        pub(super) strand_rows: u64,
+        /// Head verifications run.
+        pub(super) verifications: u64,
+    }
+
+    thread_local! {
+        static TALLY: Cell<ReadTally> = const {
+            Cell::new(ReadTally {
+                rewrite_documents: 0,
+                strand_rows: 0,
+                verifications: 0,
+            })
+        };
+    }
+
+    pub(super) fn add(update: impl FnOnce(&mut ReadTally)) {
+        TALLY.with(|tally| {
+            let mut current = tally.get();
+            update(&mut current);
+            tally.set(current);
+        });
+    }
+
+    /// The tally so far, which starts again from zero.
+    pub(super) fn take() -> ReadTally {
+        TALLY.with(Cell::take)
+    }
+}
+
 fn strand_row_bytes_in_txn(
     tx: &Transaction<'_>,
     id: &SessionId,
@@ -4484,6 +4526,8 @@ fn strand_row_bytes_in_txn(
         .collect::<Result<Vec<_>, _>>()
         .map_err(StoreError::from)
         .map_err(into_session_store_error)?;
+    #[cfg(test)]
+    read_tally::add(|tally| tally.strand_rows += rows.len() as u64);
     let expected = range.end - range.start;
     if rows.len() as u64 != expected {
         return Err(SessionStoreError::Corrupted(id.clone()));
@@ -4714,6 +4758,8 @@ fn indexed_rewrite_rows_range_in_txn(
         .collect::<Result<Vec<_>, _>>()
         .map_err(StoreError::from)
         .map_err(into_session_store_error)?;
+    #[cfg(test)]
+    read_tally::add(|tally| tally.rewrite_documents += rows.len() as u64);
     rows.into_iter()
         .map(
             |(
@@ -6752,6 +6798,8 @@ fn verify_head_canonical_with_metadata_owner_in_txn(
     head: &SessionHead,
     owner: HeadMetadataProjectionOwner,
 ) -> Result<meerkat_core::VerifiedSessionHeadMaterialization, SessionStoreError> {
+    #[cfg(test)]
+    read_tally::add(|tally| tally.verifications += 1);
     let mut head = head.clone();
     attach_head_metadata_projection(tx, &mut head, owner)?;
     let ReplayedHeadCanonicalRows {
@@ -6823,6 +6871,24 @@ pub fn verify_physical_head_retains_boundary_prefix_for_runtime_in_txn(
         HeadMetadataProjectionOwner::PhysicalHead,
     )?;
     physical.with_verified_ancestor_row_prefix(expected_boundary_prefix.clone())
+}
+
+/// [`verify_physical_head_retains_boundary_prefix_for_runtime_in_txn`] for a
+/// caller that verified `boundary_head` in this transaction already:
+/// `boundary` is what [`verify_runtime_boundary_head_canonical_in_txn`]
+/// answered for it.
+#[doc(hidden)]
+pub fn verify_physical_head_retains_verified_boundary_prefix_for_runtime_in_txn(
+    tx: &Transaction<'_>,
+    boundary_head: &SessionHead,
+    _boundary: &meerkat_core::VerifiedSessionHeadMaterialization,
+    physical_head: &SessionHead,
+) -> Result<meerkat_core::VerifiedSessionHeadMaterialization, SessionStoreError> {
+    verify_physical_head_retains_boundary_prefix_for_runtime_in_txn(
+        tx,
+        boundary_head,
+        physical_head,
+    )
 }
 
 /// What the store proved about a physical head that carries transcript
@@ -13552,6 +13618,267 @@ mod tests {
             assert_eq!(loaded.messages(), session.messages(), "cycle {cycle}");
         }
         session
+    }
+
+    /// What one verification of `id`'s physical head reads.
+    async fn one_verification_reads(
+        store: &SqliteSessionStore,
+        id: &SessionId,
+    ) -> (SessionHead, read_tally::ReadTally) {
+        let head = incremental(store)
+            .load_head(id)
+            .await
+            .expect("load head")
+            .expect("head");
+        let verified = head.clone();
+        let tally = store
+            .in_read_txn(move |tx| {
+                read_tally::take();
+                verify_physical_head_canonical_in_txn(tx, &verified)?;
+                Ok(read_tally::take())
+            })
+            .await
+            .expect("the head verifies");
+        (head, tally)
+    }
+
+    /// Drive `cycles` compactions through the prepared HeadCanonical path as
+    /// [`rewrite_cycles_with_live_tail`] does, with a transcript that stays
+    /// long: each cycle appends `turns` ordinary turns, then one rewrite
+    /// replaces the older half of the transcript by one summary and persists
+    /// a live-tail message with it.
+    async fn compaction_cycles_keeping_half(
+        store: &SqliteSessionStore,
+        cycles: usize,
+        turns: usize,
+        retention: Option<meerkat_core::TranscriptHistoryRetention>,
+    ) -> Session {
+        let incremental = incremental(store);
+        let mut session = Session::new();
+        session.push(user("seed"));
+        let root = PreparedHeadCanonicalMutation::prepare_root(&session).expect("prepare root");
+        incremental
+            .apply_prepared_head_canonical_mutation(&root)
+            .await
+            .expect("persist root");
+        root.acknowledge_session(&mut session, root.successor_head_token())
+            .expect("acknowledge root");
+        let mut observed_head = root.successor_head().clone();
+        for cycle in 0..cycles {
+            for turn in 0..turns {
+                session.push(user(&format!("cycle {cycle} turn {turn}")));
+                let mutation = PreparedHeadCanonicalMutation::prepare_intra_turn(
+                    &session,
+                    &observed_head,
+                    observed_head.clone(),
+                )
+                .expect("prepare ordinary turn");
+                incremental
+                    .apply_prepared_head_canonical_mutation(&mutation)
+                    .await
+                    .expect("persist ordinary turn");
+                mutation
+                    .acknowledge_session(&mut session, mutation.successor_head_token())
+                    .expect("acknowledge ordinary turn");
+                observed_head = mutation.successor_head().clone();
+            }
+            let end = session.messages().len() / 2;
+            session
+                .commit_transcript_rewrite(
+                    TranscriptRewriteSelection::MessageRange { start: 0, end },
+                    vec![user(&format!("summary {cycle}"))],
+                    TranscriptRewriteReason::new("compaction"),
+                    Some("unit-test".to_string()),
+                    None,
+                )
+                .expect("commit rewrite");
+            if let Some(retention) = retention {
+                session
+                    .retire_transcript_history(retention)
+                    .expect("retire live history");
+            }
+            session.push(user(&format!("cycle {cycle} live tail")));
+            let rewrite = PreparedHeadCanonicalRewriteMutation::prepare_intra_turn(
+                &session,
+                &observed_head,
+                observed_head.clone(),
+            )
+            .expect("prepare rewrite");
+            incremental
+                .apply_prepared_head_canonical_rewrite_mutation(&rewrite)
+                .await
+                .map_err(|error| format!("cycle {cycle}: persist rewrite: {error}"))
+                .expect("persist rewrite");
+            rewrite
+                .acknowledge_physical_projection(&mut session, rewrite.successor_head_token())
+                .expect("acknowledge rewrite");
+            observed_head = rewrite.successor_head().clone();
+        }
+        session
+    }
+
+    // One verification of a head reads each rewrite document the store keeps
+    // for the session once, wherever the head's row-lineage anchor stands: on
+    // the first anchor of a session that never retired a rewrite, at the
+    // retention cut, and right after the anchor was re-minted. The rewrites
+    // after the anchor are the ones the lineage replay needs, and the history
+    // replay of the same verification has read them already.
+    #[tokio::test]
+    async fn a_verification_reads_each_rewrite_document_once() {
+        let retention = meerkat_core::TranscriptHistoryRetention::from_count(4).expect("retention");
+        // Compactions, retention, and how many rewrites the anchor is behind
+        // the head afterwards.
+        for (cycles, retention, behind) in [
+            (0_usize, None, 0_u64),
+            (3, None, 3),
+            (9, Some(retention), 4),
+            (10, Some(retention), 0),
+        ] {
+            let (_dir, store) = temp_store();
+            let session = compaction_cycles_keeping_half(&store, cycles, 6, retention).await;
+            let (head, tally) = one_verification_reads(&store, session.id()).await;
+            let anchor = head.row_lineage_anchor.as_ref().expect("anchor");
+            assert_eq!(
+                head.rewrite_count - anchor.rewrite_count(),
+                behind,
+                "{cycles} compactions: the anchor is {behind} rewrites behind the head"
+            );
+            let (stored, _strand_rows, _bytes) =
+                head_canonical_row_footprint(store.path(), session.id());
+            assert_eq!(tally.verifications, 1, "{cycles} compactions");
+            assert_eq!(
+                tally.rewrite_documents,
+                u64::try_from(stored).expect("a row count"),
+                "{cycles} compactions, the anchor {behind} rewrites behind: one verification \
+                 reads each of the {stored} stored rewrite documents once"
+            );
+            let loaded = store
+                .load(session.id())
+                .await
+                .expect("cold load")
+                .expect("session present");
+            assert_eq!(
+                loaded.messages(),
+                session.messages(),
+                "{cycles} compactions"
+            );
+        }
+    }
+
+    // A resume with a run in flight verifies the runtime boundary and then
+    // the physical head that runs ahead of it. The second step takes the
+    // first one's result, so the boundary is verified once and the physical
+    // head once. The result is the one the step answers when it verifies the
+    // boundary itself, and a verification of another head is refused in the
+    // boundary's place.
+    #[tokio::test]
+    async fn a_physical_head_ahead_of_a_verified_boundary_does_not_verify_the_boundary_again() {
+        let (_dir, store) = temp_store();
+        let (mut session, root) =
+            prepared_root_with_metadata("application", serde_json::json!({"value": 1}));
+        let persisted_root = root.clone();
+        let _ = store
+            .in_write_txn(move |tx| {
+                apply_prepared_head_canonical_mutation_in_txn(tx, &persisted_root)
+            })
+            .await
+            .expect("persist root");
+        let boundary_head = root.successor_head().clone();
+        let retained_boundary = boundary_head.clone();
+        store
+            .in_write_txn(move |tx| {
+                retain_runtime_boundary_head_metadata_in_txn(tx, &retained_boundary)
+            })
+            .await
+            .expect("retain runtime boundary metadata");
+        root.acknowledge_session(&mut session, root.successor_head_token())
+            .expect("acknowledge root");
+        for turn in 0..3 {
+            session.push(user(&format!("a row of the run in flight {turn}")));
+            let observed = incremental(&store)
+                .load_head(session.id())
+                .await
+                .expect("load head")
+                .expect("head");
+            let append = PreparedHeadCanonicalMutation::prepare(&session, Some(observed))
+                .expect("prepare append");
+            incremental(&store)
+                .apply_prepared_head_canonical_mutation(&append)
+                .await
+                .expect("persist append");
+            append
+                .acknowledge_session(&mut session, append.successor_head_token())
+                .expect("acknowledge append");
+        }
+        let physical_head = incremental(&store)
+            .load_head(session.id())
+            .await
+            .expect("load head")
+            .expect("head");
+        assert!(
+            physical_head.message_count > boundary_head.message_count,
+            "the physical head runs ahead of the boundary"
+        );
+        let boundary_count = boundary_head.message_count;
+
+        let (with_result, alone, with_messages, alone_messages, prefixes, refused) = store
+            .in_read_txn(move |tx| {
+                read_tally::take();
+                let boundary = verify_runtime_boundary_head_canonical_in_txn(tx, &boundary_head)?;
+                let physical =
+                    verify_physical_head_retains_verified_boundary_prefix_for_runtime_in_txn(
+                        tx,
+                        &boundary_head,
+                        &boundary,
+                        &physical_head,
+                    )?;
+                let with_result = read_tally::take();
+                let by_itself = verify_physical_head_retains_boundary_prefix_for_runtime_in_txn(
+                    tx,
+                    &boundary_head,
+                    &physical_head,
+                )?;
+                let alone = read_tally::take();
+                let refused =
+                    verify_physical_head_retains_verified_boundary_prefix_for_runtime_in_txn(
+                        tx,
+                        &boundary_head,
+                        &physical,
+                        &physical_head,
+                    )
+                    .map(|_| ());
+                Ok((
+                    with_result,
+                    alone,
+                    physical.session().messages().to_vec(),
+                    by_itself.session().messages().to_vec(),
+                    (
+                        physical.exact_row_prefix_at(boundary_count),
+                        by_itself.exact_row_prefix_at(boundary_count),
+                    ),
+                    refused,
+                ))
+            })
+            .await
+            .expect("both heads verify");
+        assert_eq!(
+            with_result.verifications, 2,
+            "the boundary once and the physical head once"
+        );
+        assert_eq!(
+            alone.verifications, 2,
+            "by itself the step verifies the boundary and the physical head"
+        );
+        assert_eq!(with_messages, session.messages());
+        assert_eq!(with_messages, alone_messages);
+        assert!(
+            prefixes.0.is_some() && prefixes.0 == prefixes.1,
+            "both carry the boundary's verified row prefix"
+        );
+        assert!(
+            refused.is_err(),
+            "a verification of the physical head is refused in the boundary's place"
+        );
     }
 
     /// A retention cut past the row-lineage anchor rotates the anchor inside

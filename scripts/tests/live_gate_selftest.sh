@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Contract test for the live gate's two scripts: scripts/live-gate-changed
-# (which pull requests run the GPT Live scenarios) and scripts/live-gate-verdict
-# (GREEN / RED / VOID from one single-attempt Bazel run).
+# Contract test for the live gate's three scripts: scripts/live-gate-changed
+# (which pull requests run the GPT Live scenarios), scripts/live-gate-test-only
+# (which Rust sources are in no program a scenario runs; the first asks it)
+# and scripts/live-gate-verdict (GREEN / RED / VOID from one single-attempt
+# Bazel run).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -41,6 +43,7 @@ put "$runtime/src/lib.rs" \
   '#[cfg(test)]' \
   'mod included_rows;' \
   'pub const ROWS: &str = include_str!("included_rows.rs");' \
+  'include!("../tests/embedded.rs");' \
   '#[cfg(test)]' \
   'mod tests {' \
   '    mod inline_rows;' \
@@ -49,7 +52,15 @@ put "$runtime/src/lib.rs" \
   '    mod plain_rows;' \
   '}' \
   '#[cfg(test)]' \
-  'mod suite;'
+  'mod suite;' \
+  '#[path = r"../tests/raw_rows.rs"]' \
+  'mod raw_rows;' \
+  '#[path = r#"../tests/hashed_rows.rs"#]' \
+  'mod hashed_rows;' \
+  '#[cfg(feature = "test-support")]' \
+  '#[path = "../tests/support/mod.rs"]' \
+  'pub mod support;' \
+  'mod kit;'
 put "$runtime/src/machine/mod.rs" \
   'pub fn machine() {}' \
   '#[cfg(test)]' \
@@ -72,11 +83,39 @@ for root in bin/rows probe/stored_rows build/child_rows; do
 done
 put "$runtime/src/channel.rs" 'pub fn live_channel_count() -> usize { 0 }'
 put "$runtime/tests/rows.rs" 'fn row() {}'
-put "$runtime/tests/shared.rs" 'pub fn shared() {}'
+put "$runtime/tests/shared.rs" 'pub fn shared() {}' 'mod shared_child;'
+# Files of the package's tests directory that compiled code mounts, each
+# declaring a module of its own: one the library mounts by a path attribute
+# (a directory module and its child), one it includes, one another package's
+# manifest names as its library, and (above) one the harness mounts. And a
+# test root that nothing mounts, with a module of its own.
+put "$runtime/tests/support/mod.rs" 'pub mod helper;'
+put "$runtime/tests/support/helper.rs" 'pub mod deep;'
+put "$runtime/tests/embedded.rs" 'mod embedded_child;'
+put "$runtime/tests/kit_root.rs" 'mod kit_child;'
+put "$runtime/tests/it/main.rs" 'mod it_helper;'
+put crates/meerkat-kit/Cargo.toml '[package]' 'name = "meerkat-kit"' '[lib]' 'path = "../meerkat-runtime/tests/kit_root.rs"'
+for module in shared_child support/helper/deep embedded_child kit_child it/it_helper live_plane config_rows \
+  raw_rows hashed_rows; do
+  put "$runtime/tests/${module}.rs" 'fn row() {}'
+done
+# A library file that the scenario test mounts, with a module under a test cfg.
+put "$runtime/src/kit.rs" '#[cfg(test)]' 'mod kit_rows;'
+put "$runtime/src/kit_rows.rs" 'fn row() {}'
 put tests/integration/Cargo.toml '[package]' 'name = "meerkat-integration-tests"'
 put tests/integration/src/lib.rs '#[cfg(test)]' 'mod unit_rows;'
 put tests/integration/src/unit_rows.rs 'fn row() {}'
-put tests/integration/tests/other.rs 'mod support;' 'fn row() {}'
+put tests/integration/tests/other.rs 'mod support;' 'fn row() {}' \
+  '#[cfg(test)]' \
+  '#[path = "../../../crates/meerkat-runtime/tests/live_plane.rs"]' \
+  'mod live_support;' \
+  '#[cfg(test)]' \
+  'mod config_tests {' \
+  '    #[path = "../../../../crates/meerkat-runtime/tests/config_rows.rs"]' \
+  '    mod config_rows;' \
+  '}' \
+  '#[path = "../../../crates/meerkat-runtime/src/kit.rs"]' \
+  'mod kit;'
 put tests/integration/tests/support/mod.rs \
   '#[path = "../../../../crates/meerkat-runtime/tests/shared.rs"]' \
   'mod shared;'
@@ -254,6 +293,7 @@ $runtime/src/child_rows.rs
 $runtime/src/tests/inline_rows.rs
 $runtime/tests/rows.rs
 $runtime/src/suite/mod.rs
+$runtime/tests/it/it_helper.rs
 LINES
 expect_line 1 "a change removing a line from a file that only tests compile classified live" \
   test-only-removed "$runtime/src/rows.rs" 'fn live_channel_rows() {}' removed
@@ -294,6 +334,48 @@ $runtime/src/bin/rows.rs
 $runtime/src/probe/stored_rows.rs
 $runtime/src/build/child_rows.rs
 LINES
+# A file of a package's tests directory that compiled code mounts brings the
+# modules it declares with it: the child of a file the harness mounts, the
+# child and the grandchild of a directory module the library mounts by a path
+# attribute, the child of a file the library includes, and the child of a
+# file that another package's manifest names as its library.
+rows=0
+while IFS= read -r path; do
+  rows=$((rows + 1))
+  expect_line 0 "a change to a module of a test file that compiled code mounts classified not live (${path})" \
+    "mounted-child-${rows}" "$path" 'fn live_channel_rows(channel: LiveChannelId) {}'
+done <<LINES
+$runtime/tests/shared_child.rs
+$runtime/tests/support/helper.rs
+$runtime/tests/support/helper/deep.rs
+$runtime/tests/embedded_child.rs
+$runtime/tests/kit_child.rs
+LINES
+# The scenario test is a test target of the harness, so cfg(test) is set in
+# it and a test cfg in a file that a harness test holds keeps nothing out:
+# another package's file that a test's root mounts under a test cfg, one that
+# an inline test module of it mounts, and a module under a test cfg inside a
+# library file that it mounts.
+rows=0
+while IFS= read -r path; do
+  rows=$((rows + 1))
+  expect_line 0 "a change to a file that a harness test holds under a test cfg classified not live (${path})" \
+    "scenario-test-cfg-${rows}" "$path" 'fn live_channel_rows(channel: LiveChannelId) {}'
+done <<LINES
+$runtime/tests/live_plane.rs
+$runtime/tests/config_rows.rs
+$runtime/src/kit_rows.rs
+LINES
+# A path attribute may write its string raw, with or without hashes.
+rows=0
+while IFS= read -r path; do
+  rows=$((rows + 1))
+  expect_line 0 "a change to a file mounted by a raw string path attribute classified not live (${path})" \
+    "raw-path-${rows}" "$path" 'fn live_channel_rows(channel: LiveChannelId) {}'
+done <<LINES
+$runtime/tests/raw_rows.rs
+$runtime/tests/hashed_rows.rs
+LINES
 # The path rule is not narrowed: a test file of the live stack is live.
 expect_line 0 "a test file under a live-stack path classified not live" \
   live-stack-test crates/meerkat-live/src/unit_tests.rs 'fn row_two() {}'
@@ -332,9 +414,10 @@ g commit -qam moved-into-tests
 # mod.rs without its directory, a macro that declares a module from a
 # variable, and a source that is a symbolic link. In each tree the changed
 # test file is compiled into the library by that way.
-# unreadable <branch> <changed test file> <what the tree holds>
-unreadable() {
+# tree_row <branch> <changed test file> <what the tree holds>
+tree_row() {
   local name="$1" changed="$2" what="$3"
+  mkdir -p "$(dirname "$repo/$changed")"
   echo 'fn live_channel_rows() {}' >> "$repo/$changed"
   g add -A
   g commit -qm "$name"
@@ -343,18 +426,133 @@ unreadable() {
 }
 g checkout -q "$base" && g checkout -qb mounts-tests-directory
 printf '%s\n' '#[path = "../tests"]' 'mod from_tests {' '    mod rows;' '}' >> "$lib"
-unreadable mounts-tests-directory "$runtime/tests/rows.rs" "a path attribute names a directory"
+tree_row mounts-tests-directory "$runtime/tests/rows.rs" "a path attribute names a directory"
 g checkout -q "$base" && g checkout -qb mounts-bare-mod
 printf '%s\n' '#[path = "suite/host.rs"]' 'mod suite_host;' >> "$lib"
 put "$runtime/src/suite/host.rs" '#[path = "mod.rs"]' 'mod suite_again;'
-unreadable mounts-bare-mod "$runtime/src/suite/mod.rs" "a path attribute names a mod.rs without its directory"
+tree_row mounts-bare-mod "$runtime/src/suite/mod.rs" "a path attribute names a mod.rs without its directory"
 g checkout -q "$base" && g checkout -qb macro-module
 printf '%s\n' 'macro_rules! declare {' '    ($name:ident) => {' '        mod $name;' '    };' '}' 'declare!(rows);' >> "$lib"
-unreadable macro-module "$runtime/src/rows.rs" "a macro declares a module from a variable"
+tree_row macro-module "$runtime/src/rows.rs" "a macro declares a module from a variable"
 g checkout -q "$base" && g checkout -qb linked-source
 ln -s rows.rs "$repo/$runtime/src/linked.rs"
 echo 'mod linked;' >> "$lib"
-unreadable linked-source "$runtime/src/rows.rs" "a Rust source is a symbolic link"
+tree_row linked-source "$runtime/src/rows.rs" "a Rust source is a symbolic link"
+
+# An include can name a mod.rs without its directory too. Its string is
+# always read from the directory of the file that holds it, so it names one
+# file: the tree is read, and the included module is compiled.
+g checkout -q "$base" && g checkout -qb includes-bare-mod
+printf '%s\n' '#[path = "suite/host.rs"]' 'mod suite_host;' >> "$lib"
+put "$runtime/src/suite/host.rs" 'include!("mod.rs");'
+tree_row includes-bare-mod "$runtime/src/suite/mod.rs" "compiled code includes a mod.rs by its bare name"
+g checkout -q "$base" && g checkout -qb includes-parent-mod
+printf '%s\n' '#[path = "../tests/outer/inner/host.rs"]' 'mod outer_host;' >> "$lib"
+put "$runtime/tests/outer/inner/host.rs" 'include!("../mod.rs");'
+tree_row includes-parent-mod "$runtime/tests/outer/mod.rs" "compiled code includes the mod.rs of the directory above"
+
+# A manifest can name a target's root in more spellings than one line of
+# `path = "..."` under a table. Each of these is a root that Cargo builds, and
+# a tree with one gets no answer.
+# manifest_row <branch> <the root, changed> <the spelling> <manifest line>...
+manifest_row() {
+  local name="$1" root="$2" what="$3"
+  shift 3
+  g checkout -q "$base" && g checkout -qb "$name"
+  put "$runtime/Cargo.toml" "$@"
+  tree_row "$name" "$root" "a manifest names a target's root as ${what}"
+}
+package_table=('[package]' 'name = "meerkat-runtime"')
+manifest_row lib-single-quotes "$runtime/tests/root_rows.rs" "a string in single quotes" \
+  "${package_table[@]}" '[lib]' "path = 'tests/root_rows.rs'"
+manifest_row lib-inline-table "$runtime/tests/root_rows.rs" "an inline table" \
+  'lib = { path = "tests/root_rows.rs" }' "${package_table[@]}"
+manifest_row lib-dotted-key "$runtime/tests/root_rows.rs" "a dotted key" \
+  'lib.path = "tests/root_rows.rs"' "${package_table[@]}"
+manifest_row lib-quoted-key "$runtime/tests/root_rows.rs" "a quoted key" \
+  "${package_table[@]}" '[lib]' '"path" = "tests/root_rows.rs"'
+manifest_row lib-long-string "$runtime/tests/root_rows.rs" "a string in three quotes" \
+  "${package_table[@]}" '[lib]' 'path = """tests/root_rows.rs"""'
+manifest_row bin-single-quotes "$runtime/tests/tool_rows.rs" "a binary's string in single quotes" \
+  "${package_table[@]}" '[[bin]]' 'name = "tool"' "path = 'tests/tool_rows.rs'"
+manifest_row bin-inline-array "$runtime/tests/tool_rows.rs" "an inline array of binaries" \
+  'bin = [{ name = "tool", path = "tests/tool_rows.rs" }]' "${package_table[@]}"
+manifest_row build-single-quotes "$runtime/tests/build_rows.rs" "a build script in single quotes" \
+  "${package_table[@]}" "build = 'tests/build_rows.rs'"
+# TOML's escape for a slash, written in two pieces so that nothing that
+# handles this file can take it for an escape of its own.
+slash_escape='\'"u002F"
+manifest_row build-escaped-string "$runtime/tests/build_rows.rs" "a build script in a string with an escape" \
+  "${package_table[@]}" "build = \"tests${slash_escape}build_rows.rs\""
+
+# The harness's manifest names the root of each of its tests. A test that it
+# roots in another package's tests directory makes three kinds of file there
+# the scenario test's own source: the root, a module the root declares, and a
+# module it declares under a test cfg (the test is a test build). A root in a
+# spelling that is not read refuses the tree here too.
+# scenario_root_row <branch> <changed file> <what the tree holds> <harness manifest line>...
+scenario_root_row() {
+  local name="$1" changed="$2" what="$3"
+  shift 3
+  g checkout -q "$base" && g checkout -qb "$name"
+  put tests/integration/Cargo.toml "$@"
+  put "$runtime/tests/scenario_root.rs" 'mod scenario_child;' '#[cfg(test)]' 'mod scenario_rows;'
+  put "$runtime/tests/scenario_child.rs" 'fn row() {}'
+  put "$runtime/tests/scenario_rows.rs" 'fn row() {}'
+  tree_row "$name" "$changed" "$what"
+}
+harness_table=('[package]' 'name = "meerkat-integration-tests"')
+scenario_table=('[[test]]' 'name = "gpt_live_public_e2e"')
+scenario_root='../../crates/meerkat-runtime/tests/scenario_root.rs'
+rooted="the harness's manifest roots a test in another package"
+scenario_root_row scenario-root "$runtime/tests/scenario_root.rs" "${rooted} (the root)" \
+  "${harness_table[@]}" "${scenario_table[@]}" "path = \"${scenario_root}\""
+scenario_root_row scenario-root-module "$runtime/tests/scenario_child.rs" "${rooted} (a module of the root)" \
+  "${harness_table[@]}" "${scenario_table[@]}" "path = \"${scenario_root}\""
+scenario_root_row scenario-root-test-module "$runtime/tests/scenario_rows.rs" "${rooted} (a module of the root under a test cfg)" \
+  "${harness_table[@]}" "${scenario_table[@]}" "path = \"${scenario_root}\""
+scenario_root_row scenario-root-single-quotes "$runtime/tests/scenario_root.rs" "${rooted}, as a string in single quotes" \
+  "${harness_table[@]}" "${scenario_table[@]}" "path = '${scenario_root}'"
+scenario_root_row scenario-root-inline-array "$runtime/tests/scenario_root.rs" "${rooted}, as an inline array of tests" \
+  "test = [{ name = \"gpt_live_public_e2e\", path = \"${scenario_root}\" }]" "${harness_table[@]}"
+
+# A file that is no .rs file can hold Rust that a program includes, and
+# nothing shows which program does. A module that such a file declares under a
+# test cfg is therefore read as compiled: here a harness test includes the
+# file, and cfg(test) is set in it.
+g checkout -q "$base" && g checkout -qb included-fragment
+put "$runtime/src/fragment.inc" '#[cfg(test)]' 'mod fragment_rows;'
+echo 'include!("../../../crates/meerkat-runtime/src/fragment.inc");' >> "$repo/tests/integration/tests/other.rs"
+tree_row included-fragment "$runtime/src/fragment_rows.rs" \
+  "a harness test includes a file that is no .rs file, which declares a module under a test cfg"
+
+# A symbolic link that leads to Rust sources can mount them under another
+# name, so a tree with one gets no answer: a linked directory with a module
+# behind it, a link with another ending that compiled code includes, and a
+# link to the tree's root, which leads to every source.
+g checkout -q "$base" && g checkout -qb linked-directory
+ln -s tests/linked_suite "$repo/$runtime/shared"
+printf '%s\n' '#[path = "../shared/mod.rs"]' 'mod shared_suite;' >> "$lib"
+tree_row linked-directory "$runtime/tests/linked_suite/mod.rs" "a symbolic link leads to a directory of Rust sources"
+g checkout -q "$base" && g checkout -qb linked-include
+mkdir -p "$repo/$runtime/gen"
+ln -s ../tests/rows.rs "$repo/$runtime/gen/rows.inc"
+echo 'include!("../gen/rows.inc");' >> "$lib"
+tree_row linked-include "$runtime/tests/rows.rs" "a symbolic link with another ending leads to a Rust source"
+g checkout -q "$base" && g checkout -qb linked-root
+ln -s ../.. "$repo/$runtime/top"
+tree_row linked-root "$runtime/tests/rows.rs" "a symbolic link leads to the tree's root"
+
+# The helper reads the rows `git grep` prints. The caller's git configuration
+# can change their form (a column after the line number, colour codes), and
+# must not change the answer: here a binary rooted in the tests directory.
+g checkout -q "$base" && g checkout -qb configured-grep
+put "$runtime/Cargo.toml" "${package_table[@]}" '[[bin]]' 'name = "tool"' 'path = "tests/tool_rows.rs"'
+g config grep.column true
+g config color.grep always
+tree_row configured-grep "$runtime/tests/tool_rows.rs" "the caller's git configuration changes the rows git grep prints"
+g config --unset grep.column
+g config --unset color.grep
 
 # The same question asked of this checkout: the file whose names started
 # those runs is in no program a scenario runs; the module that declares it

@@ -31,6 +31,8 @@ The `r0`-`r3` values below belong to the Meta gating service. They do not activa
 
 For `r2` and `r3`, memory-conflict policy can override the default. It returns `safe_draft` when the referenced memory is conflicted, required conflict context is missing while conflicts exist, or the memory conflict lookup fails.
 
+On main after Meta 0.9.21, an `r3` evaluation also returns `safe_draft` when 512 requests already wait for a decision: the request is not taken, and its `fallback_reason` is `pending_limit_reached` (see [Audit records](#audit-records)).
+
 ## Evaluation contract
 
 The evaluate request has this wire shape:
@@ -55,7 +57,7 @@ Only `action`, `actor_id`, and `risk_tier` are required. Meta mints the `action_
 - `action_id`, `action`, `actor_id`, and the effective `risk_tier`
 - one of `allowed`, `allowed_with_audit`, `pending_approval`, or `safe_draft` in `outcome`
 - `pending_id` when approval is pending
-- `fallback_reason` when conflict policy forced `safe_draft`
+- `fallback_reason` when the evaluation fell back to `safe_draft`: the conflict policy's reason, or `pending_limit_reached` when the pending queue is full (on main after Meta 0.9.21)
 
 <Note>
 When the stdio `rpc_gateway` loads an `actions` map from `runtime_options.gating_config_path`, the configured tier for a matching action is authoritative. It replaces a caller-supplied `risk_tier` before evaluation.
@@ -175,6 +177,7 @@ The current runtime writes these event types:
 - `evaluated`
 - `conflict_blocked`
 - `memory_conflict_lookup_failed`
+- `pending_limit_blocked` (on main after Meta 0.9.21)
 - `pending_created`
 - `approval_decided`
 - `rejection_decided`
@@ -182,7 +185,7 @@ The current runtime writes these event types:
 - `timeout_fallback`
 - `request_withdrawn`
 
-The audit log and pending queue are bounded runtime collections: each keeps its newest 512 entries. A pending request raised while 512 already wait drops the oldest one without a decision, an audit row or a notice, so that request can no longer be decided (a decision of it answers an unknown id). They are not the unified event stream. They survive a restart where the runtime keeps the gating state (see [Pending approval](#pending-approval)).
+The audit log and the pending queue are bounded runtime collections of 512 entries each. The audit keeps its newest 512 entries. The pending queue drops nothing: on main after Meta 0.9.21, an `r3` evaluation made while 512 requests already wait is refused. It returns `safe_draft` with `fallback_reason` `pending_limit_reached` and no `pending_id`, and the audit records one `pending_limit_blocked` entry for it, whose `detail` carries `reason`, `limit`, the action and the origin. No request that waits is ended to make room: each of the 512 can still be decided, and an escalation still gets its successor, which takes the place of the request it follows. Evaluations are taken again as soon as a request that waits is decided, withdrawn or times out; an evaluation applies the due timeouts before it counts. Conflict policy answers first, so an evaluation it refuses is refused for its own reason at the bound too. The bound is one count for the runtime: the requests of every mob and of the host fill it together, so one requester can fill it for all the others until its requests are decided or time out. In 0.9.21 and earlier the evaluation was taken instead, and the oldest pending request was dropped without a decision, an audit row or a notice, so that request could no longer be decided. The two collections are not the unified event stream. They survive a restart where the runtime keeps the gating state (see [Pending approval](#pending-approval)).
 
 
 ### Reading audit changes

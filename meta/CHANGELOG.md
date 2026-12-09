@@ -33,6 +33,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   on a `MetaRuntimeHandle`: there the observer is told inside the call.
   The defect this closes is under Fixed (the record of the end of a
   gate).
+- Behaviour only, at the gating owner's bound of pending requests. The
+  owner keeps at most 512 requests that wait for a decision. An `r3`
+  evaluation made while 512 already wait is now refused: it returns
+  `safe_draft` with `fallback_reason` `pending_limit_reached` and no
+  `pending_id`, and the audit records one `pending_limit_blocked` entry
+  for it. Before, the evaluation was taken and the oldest pending request
+  was dropped without a decision, an audit entry or a notice, so an
+  approval somebody was still asked for could no longer be given. No
+  pending request is ended to make room for another now: each of the 512
+  stays decidable, an escalation at the bound still gets its successor,
+  and evaluations are taken again as soon as a request that waits is
+  decided, withdrawn or times out. A requester that treats every
+  `safe_draft` as a fallback needs no change. One that expected an `r3`
+  evaluation to return a `pending_id` whenever conflict policy passes
+  must handle the new reason; the agent memory steward does: a dream
+  whose promotion gate is refused records a skip that names the reason,
+  discards the batch it staged and asks again in a later dream. The bound
+  is one count for the runtime, so one requester can still fill it for
+  all the others until its requests are decided or time out. The steward
+  also settles a promotion whose gate ended as an escalation with no
+  successor as `expired`, where it settled it `denied` and rejected its
+  proposal: nobody denied it. The gating owner records such an end only
+  where it has no place for the successor. See
+  [Audit records](docs/concepts/gating.mdx#audit-records).
 
 ### Added
 
@@ -465,7 +489,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   promotion whose gate ended unheard, by what the gating audit kept: a
   timeout or a withdrawal expires it, a rejection denies it, an escalation
   is followed to its successor, and a gate the gating owner no longer
-  knows (one dropped at its bound of 512 pending requests) expires it. An
+  knows (one that a release up to 0.9.21 dropped at its bound of 512
+  pending requests, or whose end has left the audit) expires it. An
   approval that was recorded and never applied (the process ended between
   the decision and the commit) is applied, once, where the gating audit
   shows who made it and that it was made as the approver the gate named,

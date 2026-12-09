@@ -4998,6 +4998,14 @@ This operational method is served over SDK/stdin, not `POST /console/rpc`.
 `allowed_with_audit`, `pending_approval`, or `safe_draft`; `pending_id` and
 `fallback_reason` are nullable.
 
+On main after Meta 0.9.21, an `r3` evaluation made while 512 requests
+already wait is answered `safe_draft` with `fallback_reason`
+`pending_limit_reached` and a null `pending_id`: the request is not taken,
+and no request that waits is dropped for it (see
+[Audit records](/concepts/gating#audit-records)). In 0.9.21 and earlier the
+evaluation was taken and the oldest pending request was dropped without a
+decision.
+
 On main after Meta 0.9.21, a candidate launch (`mob_composition.authority =
 "candidate"`) refuses this method in every risk tier, before its params are read, with `-32047`
 `candidate_launch`: the record of an evaluation is the authoritative

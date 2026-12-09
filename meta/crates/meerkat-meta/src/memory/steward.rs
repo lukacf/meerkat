@@ -4585,10 +4585,13 @@ impl StewardEngine {
             // operator verdict: like a timeout it leaves the proposal held and
             // re-dreamable instead of rejecting it. So does a gate the gating
             // owner no longer knows ([`GATE_NOT_KNOWN_CAUSE`]): nobody decided
-            // it.
+            // it. And so does an escalation that left no successor (this
+            // branch is reached with none): the gating owner records one
+            // only where it has no place for the successor, and nobody
+            // denied the promotion.
             let status = if matches!(
                 notice.cause.as_str(),
-                "timeout_fallback" | "withdrawn" | GATE_NOT_KNOWN_CAUSE
+                "timeout_fallback" | "withdrawn" | "escalation_decided" | GATE_NOT_KNOWN_CAUSE
             ) {
                 "expired"
             } else {
@@ -5105,9 +5108,10 @@ impl MemberAgentEventSink for StewardTriggers {
 }
 
 /// The cause of the notice a gateway replays, at its start, for a promotion
-/// whose gate the gating owner neither holds nor kept an end of (a gate
-/// dropped at the owner's bound on pending requests, or one whose end has
-/// left its bounded audit): nobody can decide such a gate.
+/// whose gate the gating owner neither holds nor kept an end of (a gate the
+/// owner of a release up to 0.9.21 dropped at its bound on pending
+/// requests, or one whose end has left the bounded audit): nobody can
+/// decide such a gate.
 /// [`StewardEngine::resolve_gating_notice`] settles it as a timeout: the
 /// promotion is expired, and its source may be proposed again.
 pub(crate) const GATE_NOT_KNOWN_CAUSE: &str = "gate_not_known";

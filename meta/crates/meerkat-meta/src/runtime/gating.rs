@@ -11,6 +11,21 @@ use super::*;
 /// read's error text.
 pub(crate) const MEMORY_CONFLICT_LOOKUP_FAILED_EVENT: &str = "memory_conflict_lookup_failed";
 
+/// The event type of the audit entry an evaluation leaves when it is
+/// refused at the owner's bound of requests that wait
+/// ([`GATING_PENDING_MAX_RETAINED`]).
+const GATING_PENDING_LIMIT_BLOCKED_EVENT: &str = "pending_limit_blocked";
+
+/// Why the set of requests that wait refuses an entry: it holds as many as
+/// the owner keeps. It is the `fallback_reason` of the safe draft an
+/// evaluation is answered there.
+const GATING_PENDING_LIMIT_REASON: &str = "pending_limit_reached";
+
+/// The set of requests that wait holds as many as the owner keeps
+/// ([`GATING_PENDING_MAX_RETAINED`]), and the entry put to it is not held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GatingPendingLimitReached;
+
 /// The `kind` of the delivery payload that notifies an approval route's
 /// recipient of a pending request. The payload carries the request's id
 /// and action text.
@@ -73,7 +88,10 @@ impl GatingRequestMob {
 /// escalation successor, which a decision writes.
 pub(crate) fn gating_row_is_an_evaluations(entry: &GatingAuditEntry) -> bool {
     match entry.event_type.as_str() {
-        "evaluated" | "conflict_blocked" | MEMORY_CONFLICT_LOOKUP_FAILED_EVENT => true,
+        "evaluated"
+        | "conflict_blocked"
+        | MEMORY_CONFLICT_LOOKUP_FAILED_EVENT
+        | GATING_PENDING_LIMIT_BLOCKED_EVENT => true,
         "pending_created" => entry.detail.get("escalated_from_pending_id").is_none(),
         _ => false,
     }
@@ -503,16 +521,82 @@ impl MetaRuntimeHandle {
             }
         }
     }
-    fn upsert_gating_pending_entry(&mut self, entry: GatingPendingEntry) {
+    /// Whether the set of requests that wait holds as many as the owner
+    /// keeps.
+    fn gating_pending_at_limit(&self) -> bool {
+        self.gating_pending.len() >= GATING_PENDING_MAX_RETAINED
+    }
+
+    /// Hold `entry` among the requests that wait, behind those that wait
+    /// already.
+    ///
+    /// The owner keeps at most [`GATING_PENDING_MAX_RETAINED`] of them, and
+    /// a request that waits is somebody's open decision: none is ended to
+    /// make room for another. An entry that would take the set past its
+    /// bound is refused here and the set stays as it was. An evaluation
+    /// answers the bound before it comes here, and the successor of an
+    /// escalation takes the place its request left, so neither is refused:
+    /// the refusal is for whatever else would grow the set, and it is said
+    /// in the log.
+    fn upsert_gating_pending_entry(
+        &mut self,
+        entry: GatingPendingEntry,
+    ) -> Result<(), GatingPendingLimitReached> {
         let pending_id = entry.pending_id.clone();
+        if !self.gating_pending.contains_key(&pending_id) && self.gating_pending_at_limit() {
+            tracing::warn!(
+                %pending_id,
+                action_id = %entry.action_id,
+                limit = GATING_PENDING_MAX_RETAINED,
+                reason = GATING_PENDING_LIMIT_REASON,
+                "gating request not held: as many requests wait as the owner keeps"
+            );
+            return Err(GatingPendingLimitReached);
+        }
         self.gating_pending.insert(pending_id.clone(), entry);
         self.gating_pending_order
             .retain(|candidate| candidate != &pending_id);
         self.gating_pending_order.push(pending_id);
-        while self.gating_pending_order.len() > GATING_PENDING_MAX_RETAINED {
-            let oldest = self.gating_pending_order.remove(0);
-            self.gating_pending.remove(&oldest);
-        }
+        Ok(())
+    }
+
+    /// Answer an evaluation the owner does not take because as many
+    /// requests wait as it keeps: one audit row, and a safe draft with the
+    /// reason and no pending entry. Nothing that waits is touched.
+    fn refuse_gating_request_at_pending_limit(
+        &mut self,
+        action_id: String,
+        action: String,
+        actor_id: String,
+        risk_tier: GatingRiskTier,
+        origin: Option<&GatingOrigin>,
+    ) -> Result<GatingEvaluateResult, GatingIdUnavailable> {
+        self.append_gating_audit(GatingAuditEntry {
+            audit_id: String::new(),
+            timestamp_ms: 0,
+            event_type: GATING_PENDING_LIMIT_BLOCKED_EVENT.to_string(),
+            action_id: action_id.clone(),
+            pending_id: None,
+            actor_id: actor_id.clone(),
+            risk_tier: risk_tier.clone(),
+            outcome: GatingOutcome::SafeDraft,
+            detail: serde_json::json!({
+                "policy": "pending_limit_v0_1",
+                "reason": GATING_PENDING_LIMIT_REASON,
+                "limit": GATING_PENDING_MAX_RETAINED,
+                "action": action,
+                "origin": origin,
+            }),
+        })?;
+        Ok(GatingEvaluateResult {
+            action_id,
+            action,
+            actor_id,
+            risk_tier,
+            outcome: GatingOutcome::SafeDraft,
+            pending_id: None,
+            fallback_reason: Some(GATING_PENDING_LIMIT_REASON.to_string()),
+        })
     }
 
     fn parse_memory_conflict_mcp_response(
@@ -827,6 +911,20 @@ impl MetaRuntimeHandle {
             }
         }
 
+        // The owner keeps a bounded set of requests that wait and ends none
+        // of them to make room for another. At the bound the request is
+        // refused, after conflict policy had its say, and before an
+        // identity is minted for the pending entry or its notice is routed.
+        if matches!(request.risk_tier, GatingRiskTier::R3) && self.gating_pending_at_limit() {
+            return self.refuse_gating_request_at_pending_limit(
+                action_id,
+                action,
+                actor_id,
+                risk_tier,
+                origin.as_ref(),
+            );
+        }
+
         Ok(match request.risk_tier {
             GatingRiskTier::R0 | GatingRiskTier::R1 => {
                 self.append_gating_audit(GatingAuditEntry {
@@ -962,7 +1060,20 @@ impl MetaRuntimeHandle {
                     rationale: request.rationale,
                     origin,
                 };
-                self.upsert_gating_pending_entry(pending_entry.clone());
+                if self
+                    .upsert_gating_pending_entry(pending_entry.clone())
+                    .is_err()
+                {
+                    // The bound was answered above, so the set has room and
+                    // this is not met. Were it met, the answer is the same.
+                    return self.refuse_gating_request_at_pending_limit(
+                        action_id,
+                        action,
+                        actor_id,
+                        risk_tier,
+                        pending_entry.origin.as_ref(),
+                    );
+                }
                 self.append_gating_audit(GatingAuditEntry {
                     audit_id: String::new(),
                     timestamp_ms: 0,
@@ -1419,6 +1530,9 @@ impl MetaRuntimeHandle {
             .retain(|candidate| candidate != &pending_id);
 
         let mut next_pending_id = None;
+        // Why an escalation's successor is not held, where the set of
+        // requests that wait refused it.
+        let mut successor_refused = None;
         let (outcome, event_type) = match decision {
             GatingDecision::Approve => (GatingOutcome::Allowed, "approval_decided"),
             GatingDecision::Reject => (GatingOutcome::SafeDraft, "rejection_decided"),
@@ -1442,31 +1556,44 @@ impl MetaRuntimeHandle {
                     rationale: pending_entry.rationale.clone(),
                     origin: pending_entry.origin.clone(),
                 };
-                self.upsert_gating_pending_entry(successor_entry.clone());
-                next_pending_id = Some(successor_pending_id.clone());
-                self.append_gating_audit(GatingAuditEntry {
-                    audit_id: String::new(),
-                    timestamp_ms: 0,
-                    event_type: "pending_created".to_string(),
-                    action_id: successor_entry.action_id.clone(),
-                    pending_id: Some(successor_pending_id),
-                    actor_id: successor_entry.actor_id.clone(),
-                    risk_tier: successor_entry.risk_tier.clone(),
-                    outcome: GatingOutcome::PendingApproval,
-                    detail: serde_json::json!({
-                        "escalated_from_pending_id": pending_id.clone(),
-                        "requested_approver": successor_entry.requested_approver,
-                        "approval_recipient": successor_entry.approval_recipient,
-                        "approval_channel": successor_entry.approval_channel,
-                        "approval_route_id": successor_entry.approval_route_id,
-                        "approval_delivery_id": successor_entry.approval_delivery_id,
-                        "deadline_at_ms": successor_entry.deadline_at_ms,
-                        "action": successor_entry.action,
-                        "origin": successor_entry.origin,
-                    }),
-                })
-                .map_err(GatingDecideError::IdsUnavailable)?;
-                (GatingOutcome::PendingApproval, "escalation_decided")
+                // The request left the set above and its successor takes
+                // the place it left, so the set holds it. Were the set to
+                // refuse it all the same, the escalation ends its request
+                // with no successor: nothing is approved, and no other
+                // request is ended to make room. (A refusal of the decision
+                // would need a name `GatingDecideError` does not have.)
+                match self.upsert_gating_pending_entry(successor_entry.clone()) {
+                    Ok(()) => {
+                        next_pending_id = Some(successor_pending_id.clone());
+                        self.append_gating_audit(GatingAuditEntry {
+                            audit_id: String::new(),
+                            timestamp_ms: 0,
+                            event_type: "pending_created".to_string(),
+                            action_id: successor_entry.action_id.clone(),
+                            pending_id: Some(successor_pending_id),
+                            actor_id: successor_entry.actor_id.clone(),
+                            risk_tier: successor_entry.risk_tier.clone(),
+                            outcome: GatingOutcome::PendingApproval,
+                            detail: serde_json::json!({
+                                "escalated_from_pending_id": pending_id.clone(),
+                                "requested_approver": successor_entry.requested_approver,
+                                "approval_recipient": successor_entry.approval_recipient,
+                                "approval_channel": successor_entry.approval_channel,
+                                "approval_route_id": successor_entry.approval_route_id,
+                                "approval_delivery_id": successor_entry.approval_delivery_id,
+                                "deadline_at_ms": successor_entry.deadline_at_ms,
+                                "action": successor_entry.action,
+                                "origin": successor_entry.origin,
+                            }),
+                        })
+                        .map_err(GatingDecideError::IdsUnavailable)?;
+                        (GatingOutcome::PendingApproval, "escalation_decided")
+                    }
+                    Err(GatingPendingLimitReached) => {
+                        successor_refused = Some(GATING_PENDING_LIMIT_REASON);
+                        (GatingOutcome::SafeDraft, "escalation_decided")
+                    }
+                }
             }
         };
         let decided_at_ms = now_ms;
@@ -1481,6 +1608,9 @@ impl MetaRuntimeHandle {
             "next_pending_id": next_pending_id,
             "origin": pending_entry.origin,
         });
+        if let Some(why) = successor_refused {
+            detail["successor_refused"] = serde_json::json!(why);
+        }
         match evidence {
             Some(evidence) => {
                 detail["deciding_assurance"] = serde_json::json!(evidence.assurance);

@@ -25486,11 +25486,11 @@ async fn gate_ends_no_steward_heard(
 ///
 /// - a timeout or a withdrawal expires it, and a rejection denies it;
 /// - an escalation re-keys it to its successor, whose standing is read in
-///   turn;
+///   turn (one that left no successor expires it: nobody denied it);
 /// - a gate the owner neither holds nor kept an end of can never be decided
-///   (the owner dropped it at its bound on pending requests, or its end has
-///   left the bounded audit), and its promotion is expired
-///   ([`crate::memory::steward::GATE_NOT_KNOWN_CAUSE`]);
+///   (the owner of a release up to 0.9.21 dropped it at its bound on pending
+///   requests, or its end has left the bounded audit), and its promotion is
+///   expired ([`crate::memory::steward::GATE_NOT_KNOWN_CAUSE`]);
 /// - an approval is applied. No door of a gateway decides a gate before its
 ///   steward listens, so an approval the audit kept with a promotion that
 ///   still waits is one of a process that ended between the decision and

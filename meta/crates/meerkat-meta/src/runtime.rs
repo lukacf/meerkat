@@ -1988,6 +1988,10 @@ const GATING_ID_FORMAT: &str = "v2";
 const GATING_IDS_PER_EVALUATION: u64 = 4;
 /// Identities one decision can mint: an escalation successor and two audit records.
 const GATING_IDS_PER_DECISION: u64 = 3;
+/// How many requests that wait for a decision the gating owner keeps. At
+/// this bound an evaluation that would raise another is refused with a safe
+/// draft (`pending_limit_reached`); a request that waits is never ended to
+/// make room for another.
 const GATING_PENDING_MAX_RETAINED: usize = 512;
 const MEMORY_ASSERTIONS_MAX_RETAINED: usize = 4_096;
 const MEMORY_SUPPORTED_STORES: [&str; 5] = [

@@ -702,6 +702,31 @@ describe("mock: the pages of the list", () => {
     expect(view.queryByTestId("work-order-detail:order-77")).toBeNull();
   });
 
+  it("mock: drops what it held of the list of every order when a later read of that list is refused for access: the detail of an order of others is closed for good, and what was read of its item is forgotten, once", async () => {
+    const of = script({ door: OPERATOR, pending: [wireOrder()], every: [others()], titles: ITEM_WORDS });
+    const view = await shown(of);
+    await waitFor(() => expect(titleOf(rowOf(view, "operator:order-77"))).toBe("Ship the fix"));
+    await detailOf(view, "operator:order-77");
+    // The caller is an operator no more: the next read of that list is refused.
+    of.every = { reject: gatewayError(-32030, "access_denied", "access denied: runtime.admin") };
+    fireEvent.click(view.getByTestId("work-orders-reread"));
+    await waitFor(() => expect(rowsOf(view)).toEqual(["work-order:acceptor:order-1"]));
+    expect(view.queryByTestId("work-order-detail:order-77")).toBeNull();
+    expect(view.container.textContent).not.toContain("access");
+    // A second refused read finds nothing more to drop, and reads no item: the caller's own order is about none.
+    fireEvent.click(view.getByTestId("work-orders-reread"));
+    await waitFor(() => expect(of.reads).toHaveLength(12));
+    await quiet(view);
+    expect(of.titleReads).toEqual(["item-9"]);
+    // Served the list again, the panel reads the item again, and the detail that was closed stays closed.
+    of.every = [others()];
+    fireEvent.click(view.getByTestId("work-orders-reread"));
+    await waitFor(() => expect(view.queryByTestId("work-order:operator:order-77")).toBeTruthy());
+    await waitFor(() => expect(of.titleReads).toEqual(["item-9", "item-9"]));
+    await quiet(view);
+    expect(view.queryByTestId("work-order-detail:order-77")).toBeNull();
+  });
+
   it("mock: keeps the list of every order as it is shown when its next page gets no answer: its rows, the open detail and what was read of an item stay, and the next page is offered again", async () => {
     let lost = true;
     const of = script({

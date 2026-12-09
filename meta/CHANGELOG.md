@@ -1268,15 +1268,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     releases left is counted in a warning of its own and not removed.
   - This holds for the store a gateway opens, for the store the library
     builder opens, and for a store a host opened itself and handed to a
-    candidate launch.
-- What a candidate launch still changes in the state directory is the
-  `-shm` and `-wal` files beside a SQLite store: its connection may make or
-  rewrite them and, at its close, remove them. The store's tables are
-  unchanged. A test compares every file and every table of a state
-  directory before and after a candidate launch and allows these files
-  only; the directory holds an identity intent row Core cannot read, about
-  which a candidate's actor records nothing (see the Core entry on a
-  candidate launch's identity intents).
+    candidate launch as its memory provider: it is told which launch it
+    serves, and a realm it had opened before then is opened again, so it
+    takes no write either. A host that keeps the bundled store inside a
+    memory provider of its own type opens that store with
+    `SqliteAgentMemoryStore::open_for_candidate_launch`: the builder tells
+    such a store nothing.
+- What a candidate launch still writes to the state directory is
+  documented, with one limit that is new in the documentation.
+  - Of its own accord, over a directory its own release wrote, a candidate
+    writes the `-shm` and `-wal` files beside a SQLite store (its
+    connection may make or rewrite them and, at its close, remove them; the
+    store's tables are unchanged) and the lock file of the maintenance
+    fence beside a store that has none yet. A test compares every file and
+    every table of a state directory before and after a candidate launch
+    and allows the `-shm` and `-wal` files only; the directory holds an
+    identity intent row Core cannot read, about which a candidate's actor
+    records nothing (see the Core entry on a candidate launch's identity
+    intents).
+  - It also writes what the configuration reference names where it names
+    it: the Console audit row of a change a person tries there, the expiry
+    of a due grant on a grant read, the keyed injects peers send into its
+    inbox, and the repair of an operation an unclean stop interrupted.
+  - A limit, stated and not enforced: a candidate launch opens each store
+    as every launch does and so applies a pending schema step. A store
+    stepped by a later release is refused by an earlier one. Certify a
+    later release over a copy of the state directory, or with the backup
+    taken first.
 
 ### Security
 

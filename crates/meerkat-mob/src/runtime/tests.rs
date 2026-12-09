@@ -29814,6 +29814,7 @@ async fn a_mounted_rust_bundle_carries_its_identity_into_a_witnessed_ceiling() {
     )]);
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &bundles,
         handle.clone(),
         None,
@@ -29929,6 +29930,7 @@ async fn a_rust_bundle_keeps_a_tools_explicit_owner() {
     )]);
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &bundles,
         handle.clone(),
         None,
@@ -30095,6 +30097,7 @@ async fn a_live_rust_bundle_attributes_tools_it_adds_later() {
     )]);
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &bundles,
         handle.clone(),
         None,
@@ -30342,6 +30345,7 @@ async fn profile_tools_mcp_allowlist_scopes_default_external_tools() {
 
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         Some(host_mcp_dispatcher),
@@ -30420,6 +30424,7 @@ async fn profile_tools_mcp_empty_passes_all_default_external_tools() {
 
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         Some(host_mcp_dispatcher),
@@ -30461,6 +30466,7 @@ async fn profile_tools_mob_true_grants_operator_dispatcher_without_persisted_aut
 
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30509,6 +30515,7 @@ async fn profile_tools_mob_false_keeps_operator_dispatcher_off() {
 
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30562,6 +30569,7 @@ async fn profile_tools_mob_true_rejects_deserialized_operator_authority_projecti
 
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30590,6 +30598,7 @@ async fn test_visible_mob_operator_reads_still_require_exact_scope() {
         .unwrap();
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30639,6 +30648,7 @@ async fn test_visible_mob_operator_tools_deny_before_arg_validation_when_scope_m
         .unwrap();
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30687,6 +30697,7 @@ async fn test_coarse_spawn_tool_admission_is_machine_routed() {
     // empty-specs spawn_many_members. ---
     let denied_dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30736,6 +30747,7 @@ async fn test_coarse_spawn_tool_admission_is_machine_routed() {
     // empty-specs spawn_many_members then admits and yields an empty batch. ---
     let allowed_dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30814,6 +30826,7 @@ async fn forker_without_manage_scope_observes_and_retires_only_its_own_children(
         .clone();
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -30932,6 +30945,7 @@ async fn forker_force_cancels_only_running_members_it_owns() {
         .clone();
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -31034,6 +31048,7 @@ async fn owned_member_tool_dispatcher(
         .clone();
     let composed = super::tools::compose_external_tools_for_profile(
         &profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(&profile),
         &BTreeMap::new(),
         handle.clone(),
         None,
@@ -33558,6 +33573,7 @@ async fn test_visible_mob_operator_tools_emit_identity_native_member_payloads() 
         .unwrap();
     let dispatcher = super::tools::compose_external_tools_for_profile(
         profile,
+        &crate::build::MemberToolDiscovery::of_profile_alone(profile),
         &BTreeMap::new(),
         handle.clone(),
         None,

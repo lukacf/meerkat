@@ -39581,10 +39581,11 @@ impl MobActor {
             None => None,
         };
         let mounts = spawn_preparation::LocalToolMounts::prepare(
-            self, &profile,
+            self, &profile_name, &profile,
             matches!(&profile_inputs, spawn_preparation::LocalProfileInputs::StoreOwnedResume(_)),
             per_spawn_external_tools.clone(),
-        );
+        )
+        .await;
         let fallback_prompt = self.fallback_spawn_prompt(&profile_name, &agent_identity);
         // A held setup whose bound ended while this command waited for the
         // actor, or during the inline preparation above, stops before any
@@ -39946,7 +39947,14 @@ impl MobActor {
                         agent_identity.as_str(),
                     )?;
 
-                    let (external_tools, bundle_tools) = mounts.resolve(&profile);
+                    let (external_tools, bundle_tools) = mounts
+                        .resolve(
+                            &preparation_context.definition,
+                            preparation_context.realm_profile_store.as_ref(),
+                            &profile_name,
+                            &profile,
+                        )
+                        .await;
                     if matches!(&selected_binding, crate::RuntimeBinding::Session) {
                         let external_tools = external_tools?;
                         let deferred = DeferredResumeProvision {
@@ -40133,7 +40141,14 @@ impl MobActor {
                 )));
             }
 
-            let (external_tools, bundle_tools) = mounts.resolve(&profile);
+            let (external_tools, bundle_tools) = mounts
+                .resolve(
+                    &preparation_context.definition,
+                    preparation_context.realm_profile_store.as_ref(),
+                    &profile_name,
+                    &profile,
+                )
+                .await;
             let external_tools = external_tools?;
             tracing::debug!(
                 mob_id = %preparation_context.definition.id,
@@ -43963,8 +43978,12 @@ impl MobActor {
             agent_identity,
         )?;
         let runtime_mode = normalize_runtime_mode_for_binding(runtime_mode, &selected_binding);
-        let external_tools =
-            self.external_tools_for_profile(&profile, per_spawn_external_tools.clone())?;
+        let tool_discovery = self.member_tool_discovery(&profile_name, &profile).await?;
+        let external_tools = self.external_tools_for_profile(
+            &profile,
+            &tool_discovery,
+            per_spawn_external_tools.clone(),
+        )?;
         let labels = labels.unwrap_or_default();
         let build_profile = super::member_grant_gate::member_build_profile(
             self.identity.as_ref(),
@@ -69872,10 +69891,30 @@ impl MobActor {
         self.start_spawn_rollback(custody, material, owner).await
     }
 
-    /// Resolve profile-declared rust tool bundles to a dispatcher.
+    /// The tool discovery choice the build of a member of `role` carries on
+    /// `profile` (see [`crate::build::member_tool_discovery`]), for the
+    /// composition of that member's local tool sources.
+    async fn member_tool_discovery(
+        &self,
+        role: &ProfileName,
+        profile: &crate::profile::Profile,
+    ) -> Result<crate::build::MemberToolDiscovery, MobError> {
+        crate::build::member_tool_discovery(
+            &self.definition,
+            role,
+            profile,
+            self.realm_profile_store.as_ref(),
+        )
+        .await
+    }
+
+    /// Resolve profile-declared rust tool bundles to a dispatcher, under the
+    /// member build's own tool discovery choice
+    /// ([`Self::member_tool_discovery`]).
     fn external_tools_for_profile(
         &self,
         profile: &crate::profile::Profile,
+        tool_discovery: &crate::build::MemberToolDiscovery,
         per_spawn_external_tools: Option<Arc<dyn AgentToolDispatcher>>,
     ) -> Result<Option<Arc<dyn AgentToolDispatcher>>, MobError> {
         let default_tools = self
@@ -69884,6 +69923,7 @@ impl MobActor {
             .and_then(|p| p());
         compose_external_tools_for_profile(
             profile,
+            tool_discovery,
             &self.tool_bundles,
             self.mob_handle_for_tools(),
             default_tools,

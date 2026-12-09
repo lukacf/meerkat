@@ -28955,6 +28955,34 @@ auth_profile = "openai_key"
         );
     }
 
+    /// A build's tool discovery choice survives the deferred-session round
+    /// trip through `SessionBuildOptions`. Every member of a mob takes this
+    /// hop: its build reaches the factory as the build options of a session
+    /// request. A mode and a pinned name come back as they went in, and a
+    /// build that states nothing comes back stating nothing.
+    #[test]
+    fn a_tool_discovery_choice_survives_the_session_build_options_round_trip() {
+        let mut stated =
+            meerkat_core::ToolDiscovery::with_mode(Some(meerkat_core::ToolDiscoveryMode::Deferred));
+        stated.inline.insert("orders_lookup");
+        for choice in [stated, meerkat_core::ToolDiscovery::default()] {
+            let mut build = AgentBuildConfig::new("claude-sonnet-4-5");
+            build.tool_discovery = choice.clone();
+            let options = build.to_session_build_options();
+            assert_eq!(
+                options.tool_discovery, choice,
+                "the build options carry the build's choice"
+            );
+
+            let mut rebuilt = AgentBuildConfig::new("claude-sonnet-4-5");
+            rebuilt.apply_session_build_options(&options);
+            assert_eq!(
+                rebuilt.tool_discovery, choice,
+                "a build made from the build options carries the choice they hold"
+            );
+        }
+    }
+
     #[test]
     fn resumed_self_hosted_binding_overrides_current_registry_server() {
         let temp = tempfile::tempdir().unwrap();

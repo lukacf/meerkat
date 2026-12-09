@@ -71,7 +71,7 @@ const CONTROL: [&str; 2] = ["tool_catalog_load", "tool_catalog_search"];
 const STATUS: &str = "desk_status";
 
 /// Tools a host hands the member's build, with an exact catalog. Those of
-/// [`HostTools::new`] are each declared as a tool that may wait behind the
+/// [`HostTools::deferrable`] are each declared as a tool that may wait behind the
 /// deferred catalog; the one of [`HostTools::base`] never waits.
 struct HostTools {
     tools: Arc<[Arc<ToolDef>]>,
@@ -94,7 +94,7 @@ impl HostTools {
     }
 
     /// The three tools that may wait.
-    fn new() -> Arc<dyn AgentToolDispatcher> {
+    fn deferrable() -> Arc<dyn AgentToolDispatcher> {
         Arc::new(Self {
             tools: vec![
                 Self::tool(LOOKUP, LOOKUP_DESCRIPTION),
@@ -307,7 +307,7 @@ impl Member {
         .await
         .expect("the member's build config");
         build.llm_client_override = Some(model.clone());
-        build.host_tools = Some(HostTools::new());
+        build.host_tools = Some(HostTools::deferrable());
         rewrite(&mut build);
         let agent = meerkat::AgentFactory::new(root.path().join("sessions"))
             .builtins(false)

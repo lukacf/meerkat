@@ -263,8 +263,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     sets `mob = true` is sent every tool with every request, with or
     without it.
   - The SDKs' profile types and the profile input of the mob create call
-    carry no sub-table, and a definition written by the Console's pack
-    editor does not keep it.
+    carry no sub-table. The Console's pack editor shows no control for it
+    and carries it unshown, so a pack that states it keeps it through an
+    export or a deploy; a draft made from a running mob's flow or profile
+    does not carry it.
 
 - Python and TypeScript SDKs: token usage is typed on the two completion
   events. `usage` on `run_completed` is the session's total to date, not

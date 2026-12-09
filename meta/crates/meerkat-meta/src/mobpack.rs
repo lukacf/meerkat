@@ -43705,10 +43705,7 @@ depends_on = ["plan"]
             "editor_profile_other_profile_keys_mismatch".to_string(),
             at_the_planner.clone(),
         )];
-        let invalid = (
-            "invalid_other_profile_keys".to_string(),
-            at_the_planner.clone(),
-        );
+        let invalid = ("invalid_other_profile_keys".to_string(), at_the_planner);
         let mut document = mob_toml_sourced();
         let validation = validate_document(&document);
         assert!(validation.ok, "{:?}", validation.diagnostics);

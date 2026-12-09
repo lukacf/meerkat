@@ -42936,15 +42936,21 @@ depends_on = ["plan"]
             vec!["mob_wire".to_string(), "mob_unwire".to_string()],
             "the exported pack's deny list"
         );
+    }
 
-        // A member that holds other keys than its profile is left as it is,
-        // and refused.
-        let changed = earlier_draft(mob_toml_sourced(), Some(json!({ "deny": ["mob_wire"] })));
-        let loaded = document_from_value(&changed).expect("the draft loads");
+    #[test]
+    fn an_earlier_draft_whose_member_holds_other_keys_is_left_as_it_is_and_refused() {
+        // The stored mob.toml is the source and holds two deny entries; the
+        // member holds one. Loading derives nothing over what a member holds.
+        let draft = earlier_draft(mob_toml_sourced(), Some(json!({ "deny": ["mob_wire"] })));
+        let loaded = document_from_value(&draft).expect("the draft loads");
         assert_eq!(
             member(&loaded, "planner")["otherToolKeys"],
-            json!({ "deny": ["mob_wire"] })
+            json!({ "deny": ["mob_wire"] }),
+            "the member's keys are left as they are"
         );
+        let validation = validate_document(&loaded);
+        assert!(!validation.ok, "{:?}", validation.diagnostics);
         assert_eq!(
             other_tool_key_diagnostics(&loaded),
             vec![(

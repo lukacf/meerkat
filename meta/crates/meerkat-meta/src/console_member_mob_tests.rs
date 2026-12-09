@@ -5768,6 +5768,7 @@ mod member_inbox_rows {
         Row: std::future::Future<Output = TestResult>,
     {
         let captured = Captured::default();
+        let _anchor = crate::test_diagnostics::capture_anchor();
         let dispatch = tracing::Dispatch::new(
             tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::TRACE)

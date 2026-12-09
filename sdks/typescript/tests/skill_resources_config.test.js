@@ -185,17 +185,24 @@ describe("skill resources through the configuration methods", () => {
     assert.deepEqual(sent[1].params, { patch: { skills: { resources: DECLARATION } } });
   });
 
-  it("a refused declaration rejects with the server's refusal", async () => {
-    // A declaration the server refuses is an invalid-params error: the
-    // JSON-RPC code as text and the server's own sentence. Nothing is
-    // retried and nothing else is sent.
-    const refusal =
-      "Invalid config: skills.resources.shared_documents[0].plugin_root: " +
-      "`plugins/team` is not an absolute path";
+  it("a refused declaration rejects with its typed refusal", async () => {
+    // A declaration the server refuses is an invalid-params error whose
+    // data names the refused entry and the reason. The data reaches the
+    // caller as the error's `details`, member for member, so a caller
+    // branches on the reason and never on the sentence. Nothing is retried
+    // and nothing else is sent.
+    const sentence =
+      "Invalid config: skills.resources.shared_documents[0]: " +
+      "plugin root 'plugins/team' must be an absolute path";
+    const data = {
+      type: "skill_resource_declaration_refused",
+      key: "skills.resources.shared_documents[0]",
+      reason: "plugin_root_not_absolute",
+    };
     const wrong = structuredClone(DECLARATION);
     wrong.shared_documents[0].plugin_root = "plugins/team";
     const { client, sent } = connected(() => ({
-      error: { code: -32602, message: refusal },
+      error: { code: -32602, message: sentence, data },
     }));
 
     const error = await rejection(
@@ -204,25 +211,26 @@ describe("skill resources through the configuration methods", () => {
 
     assert.ok(error instanceof MeerkatError);
     assert.equal(error.code, "-32602");
-    assert.equal(error.message, refusal);
-    assert.equal(error.details, undefined);
+    assert.equal(error.message, sentence);
+    assert.deepEqual(error.details, data);
+    assert.equal(error.details.reason, "plugin_root_not_absolute");
     assert.deepEqual(
       sent.map((request) => request.method),
       ["config/patch"],
     );
   });
 
-  it("a refusal with data keeps the data as sent", async () => {
-    // Data a server attaches to a config refusal reaches the caller as the
-    // error's `details`, member for member. The data here is the one stock
-    // servers attach to a write of a host-administered section.
-    const data = { type: "governance_administration_required" };
+  it("a reason this SDK does not know is kept as sent", async () => {
+    // The reasons are the server's and their list can grow: the SDK checks
+    // none of them and hands every member of the data on.
+    const data = {
+      type: "skill_resource_declaration_refused",
+      key: "skills.resources.shared_documents[3]",
+      reason: "a_reason_of_a_later_server",
+      a_member_of_a_later_server: 7,
+    };
     const { client } = connected(() => ({
-      error: {
-        code: -32602,
-        message: "the governance section is administered by the realm's host",
-        data,
-      },
+      error: { code: -32602, message: "Invalid config", data },
     }));
 
     const error = await rejection(client.setConfig({ skills: { resources: DECLARATION } }));
@@ -230,5 +238,20 @@ describe("skill resources through the configuration methods", () => {
     assert.ok(error instanceof MeerkatError);
     assert.equal(error.code, "-32602");
     assert.deepEqual(error.details, data);
+  });
+
+  it("a write the server cannot read rejects with its sentence only", async () => {
+    // A write that never became a declaration (a member the section does
+    // not hold, a key that is no key) is refused with no data: the error
+    // holds the code and the server's sentence.
+    const sentence = "Invalid config: skills.resources: unknown field `skill`";
+    const { client } = connected(() => ({ error: { code: -32602, message: sentence } }));
+
+    const error = await rejection(client.patchConfig({ skills: { resources: { skill: [] } } }));
+
+    assert.ok(error instanceof MeerkatError);
+    assert.equal(error.code, "-32602");
+    assert.equal(error.message, sentence);
+    assert.equal(error.details, undefined);
   });
 });

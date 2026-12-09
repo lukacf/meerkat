@@ -63,6 +63,9 @@ _PROVIDER_KEYS = (
     "RKAT_TEST_CLIENT",
 )
 
+_Call = tuple[str, dict[str, Any]]
+_Turn = tuple[list[str], list[SessionToolResult]]
+
 
 def _binary() -> str:
     """The exact ``rkat-rpc`` under test, or no run."""
@@ -98,7 +101,7 @@ class _ScriptedChat:
 
     def __init__(self) -> None:
         self.offered: list[list[str]] = []
-        self._plans: list[list[tuple[str, dict[str, Any]]]] = []
+        self._plans: list[list[_Call]] = []
         self._server: asyncio.AbstractServer | None = None
         self.port = 0
 
@@ -111,7 +114,7 @@ class _ScriptedChat:
             self._server.close()
             await self._server.wait_closed()
 
-    def plan(self, calls: list[tuple[str, dict[str, Any]]]) -> None:
+    def plan(self, calls: list[_Call]) -> None:
         self._plans.append(calls)
 
     async def _serve(
@@ -259,18 +262,23 @@ class _Scene:
         }
 
     async def turn(
-        self, client: MeerkatClient, calls: list[tuple[str, dict[str, Any]]]
-    ) -> tuple[list[str], list[SessionToolResult]]:
+        self, client: MeerkatClient, calls: list[_Call], *, builtins: bool = True
+    ) -> _Turn:
         """Run one session turn in which the model makes ``calls``.
 
-        Returns the tool names the model was offered and the result of each
-        call, in the order of ``calls``, as the session's history holds them.
+        The session is created with the builtin tools on unless ``builtins``
+        says otherwise: the two resource tools are builtin tools. Returns the
+        tool names the model was offered and the result of each call, in the
+        order of ``calls``, as the session's history holds them.
         """
         seen = len(self.chat.offered)
         self.chat.plan(calls)
         session = await asyncio.wait_for(
             client.create_session(
-                "Use the skill resources.", model=_MODEL, provider="self_hosted"
+                "Use the skill resources.",
+                model=_MODEL,
+                provider="self_hosted",
+                enable_builtins=builtins,
             ),
             timeout=_TURN_SECONDS,
         )
@@ -323,58 +331,27 @@ def _read(result: SessionToolResult) -> str:
     return content
 
 
-@pytest.mark.asyncio
-async def test_two_named_skills_list_and_read_one_shared_document(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The declaration is written through the SDK; a session of the realm
-    then serves exactly what it names."""
-    async with _scene(tmp_path, monkeypatch) as scene:
-        realm = "shared-document"
-        declaration = scene.declaration()
+def _every_call() -> list[_Call]:
+    """What the model asks for: the named keys, a key that was not named,
+    and two paths that were not declared."""
+    return [
+        (_LIST, _key("alpha")),
+        (_LIST, _key("beta")),
+        (_READ, {**_key("alpha"), "path": _SHARED}),
+        (_READ, {**_key("beta"), "path": _SHARED}),
+        (_READ, {**_key("alpha"), "path": "references/notes.md"}),
+        (_READ, {**_key("beta"), "path": "references/notes.md"}),
+        (_LIST, _key("gamma")),
+        (_READ, {**_key("gamma"), "path": _SHARED}),
+        (_READ, {**_key("alpha"), "path": "shared/docs/private.md"}),
+        (_READ, {**_key("alpha"), "path": "../../docs/conventions.md"}),
+    ]
 
-        operator = await scene.connect(realm)
-        try:
-            await operator.patch_config(scene.scripted_model(realm))
-            written = await operator.patch_config(
-                {"skills": {"repositories": [scene.repository()], "resources": declaration}}
-            )
-            stored = written["config"]["skills"]
-            assert stored.get("resources") == declaration, (
-                f"the stored skills section does not hold the declaration: {stored}"
-            )
-        finally:
-            await operator.close()
 
-        client = await scene.connect(realm)
-        try:
-            # The keys a declaration names are the keys the realm lists.
-            listed = {
-                entry.key.skill_name: dataclasses.asdict(entry.key)
-                for entry in await client.list_skills()
-                if entry.key.source_uuid == _SOURCE
-            }
-            assert listed == {skill: _key(skill) for skill in ("alpha", "beta", "gamma")}
-
-            offered, results = await scene.turn(
-                client,
-                [
-                    (_LIST, _key("alpha")),
-                    (_LIST, _key("beta")),
-                    (_READ, {**_key("alpha"), "path": _SHARED}),
-                    (_READ, {**_key("beta"), "path": _SHARED}),
-                    (_READ, {**_key("alpha"), "path": "references/notes.md"}),
-                    (_READ, {**_key("beta"), "path": "references/notes.md"}),
-                    (_LIST, _key("gamma")),
-                    (_READ, {**_key("gamma"), "path": _SHARED}),
-                    (_READ, {**_key("alpha"), "path": "shared/docs/private.md"}),
-                    (_READ, {**_key("alpha"), "path": "../../docs/conventions.md"}),
-                ],
-            )
-        finally:
-            await client.close()
-
-    assert {_LIST, _READ} <= set(offered), offered
+def _assert_serves_what_was_declared(turn: _Turn, when: str) -> None:
+    """The answers to ``_every_call`` under ``_Scene.declaration``."""
+    offered, results = turn
+    assert {_LIST, _READ} <= set(offered), f"{when}: {offered}"
     (
         alpha_list,
         beta_list,
@@ -389,23 +366,73 @@ async def test_two_named_skills_list_and_read_one_shared_document(
     ) = results
 
     # Each named skill lists the document under its own key and reads it.
-    assert _listed(alpha_list) == ["references/notes.md", _SHARED]
-    assert _listed(beta_list) == [_SHARED]
-    assert _read(alpha_shared) == _CONVENTIONS
-    assert _read(beta_shared) == _CONVENTIONS
+    assert _listed(alpha_list) == ["references/notes.md", _SHARED], when
+    assert _listed(beta_list) == [_SHARED], when
+    assert _read(alpha_shared) == _CONVENTIONS, when
+    assert _read(beta_shared) == _CONVENTIONS, when
     # `alpha` is named for its own references; `beta` is not.
-    assert _read(alpha_own) == "Notes of alpha.\n"
-    assert beta_own.is_error, beta_own.content
+    assert _read(alpha_own) == "Notes of alpha.\n", when
+    assert beta_own.is_error, f"{when}: {beta_own.content}"
     # A key that was not named is refused, for a listing and for the document.
-    assert gamma_list.is_error, gamma_list.content
-    assert gamma_shared.is_error, gamma_shared.content
+    assert gamma_list.is_error, f"{when}: {gamma_list.content}"
+    assert gamma_shared.is_error, f"{when}: {gamma_shared.content}"
     # A path that was not declared is refused, also for a named skill: another
     # document of the plugin, and the approved document by its relative place.
-    assert undeclared.is_error, undeclared.content
-    assert relative.is_error, relative.content
+    assert undeclared.is_error, f"{when}: {undeclared.content}"
+    assert relative.is_error, f"{when}: {relative.content}"
     for refused in (beta_own, gamma_list, gamma_shared, undeclared, relative):
-        assert "Use plain words" not in str(refused.content)
-        assert "Not approved" not in str(refused.content)
+        assert "Use plain words" not in str(refused.content), when
+        assert "Not approved" not in str(refused.content), when
+
+
+@pytest.mark.asyncio
+async def test_two_named_skills_list_and_read_one_shared_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The declaration is written through the SDK; a session of the realm
+    then serves exactly what it names, in the process that wrote it and in
+    the next one."""
+    async with _scene(tmp_path, monkeypatch) as scene:
+        realm = "shared-document"
+        declaration = scene.declaration()
+
+        operator = await scene.connect(realm)
+        try:
+            await operator.patch_config(scene.scripted_model(realm))
+            written = await operator.patch_config(
+                {"skills": {"repositories": [scene.repository()], "resources": declaration}}
+            )
+            stored = written["config"]["skills"]
+            assert stored.get("resources") == declaration, (
+                f"the stored skills section does not hold the declaration: {stored}"
+            )
+            # In force for the next session of the process that wrote it:
+            # nothing is restarted.
+            at_once = await scene.turn(operator, _every_call())
+            # The two tools are builtin tools: a session created without the
+            # builtin tools is offered neither.
+            without_builtins, _ = await scene.turn(
+                operator, [(_LIST, _key("alpha"))], builtins=False
+            )
+        finally:
+            await operator.close()
+
+        client = await scene.connect(realm)
+        try:
+            # The keys a declaration names are the keys the realm lists.
+            listed = {
+                entry.key.skill_name: dataclasses.asdict(entry.key)
+                for entry in await client.list_skills()
+                if entry.key.source_uuid == _SOURCE
+            }
+            assert listed == {skill: _key(skill) for skill in ("alpha", "beta", "gamma")}
+            after_a_restart = await scene.turn(client, _every_call())
+        finally:
+            await client.close()
+
+    _assert_serves_what_was_declared(at_once, "in the process that wrote it")
+    _assert_serves_what_was_declared(after_a_restart, "in the next process")
+    assert _LIST not in without_builtins and _READ not in without_builtins, without_builtins
 
 
 @pytest.mark.asyncio
@@ -443,11 +470,47 @@ async def test_a_realm_that_declares_no_resources_serves_none(
 
 
 @pytest.mark.asyncio
+async def test_a_removed_declaration_is_served_to_no_later_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A merge patch of ``None`` takes the declaration back: the stored
+    configuration holds none, and the next session is offered neither tool."""
+    async with _scene(tmp_path, monkeypatch) as scene:
+        realm = "removed"
+        client = await scene.connect(realm)
+        try:
+            await client.patch_config(scene.scripted_model(realm))
+            await client.patch_config(
+                {
+                    "skills": {
+                        "repositories": [scene.repository()],
+                        "resources": scene.declaration(),
+                    }
+                }
+            )
+            declared, _ = await scene.turn(client, [(_LIST, _key("alpha"))])
+
+            removed = await client.patch_config({"skills": {"resources": None}})
+            offered, results = await scene.turn(
+                client,
+                [(_LIST, _key("alpha")), (_READ, {**_key("alpha"), "path": _SHARED})],
+            )
+        finally:
+            await client.close()
+
+    assert {_LIST, _READ} <= set(declared), declared
+    assert not removed["config"]["skills"].get("resources"), removed["config"]["skills"]
+    assert _LIST not in offered and _READ not in offered, offered
+    for result in results:
+        assert result.is_error, result.content
+        assert "tool_not_found" in str(result.content), result.content
+
+
+@pytest.mark.asyncio
 async def test_a_wrong_declaration_is_refused_at_the_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A declaration that names no absolute plugin root, a path outside the
-    root or a document that is no Markdown file is refused when it is
+    """A declaration that cannot be served as written is refused when it is
     written, and the stored configuration stays as it was."""
     async with _scene(tmp_path, monkeypatch) as scene:
         realm = "refused"
@@ -458,24 +521,69 @@ async def test_a_wrong_declaration_is_refused_at_the_write(
             )
             before = await client.get_config()
 
-            wrong = {
-                "a plugin root that is not absolute": {"plugin_root": "plugins/team"},
-                "a document outside the plugin root": {"document": "../outside.md"},
-                "a document that is not a Markdown file": {
-                    "document": "docs/conventions.txt"
-                },
-            }
-            for what, change in wrong.items():
+            def changed(**members: Any) -> dict[str, Any]:
                 declaration = scene.declaration()
-                declaration["shared_documents"][0].update(change)
-                with pytest.raises(MeerkatError) as refused:
+                declaration["shared_documents"][0].update(members)
+                return declaration
+
+            twice = scene.declaration()
+            twice["shared_documents"].append(
+                {
+                    "plugin_root": str(scene.root / "plugins" / "other"),
+                    "document": "docs/conventions.md",
+                    "skills": [_key("alpha")],
+                }
+            )
+            # What is refused, the entry the refusal names, and its reason.
+            wrong: dict[str, tuple[dict[str, Any], int, str]] = {
+                "a plugin root that is not absolute": (
+                    changed(plugin_root="plugins/team"),
+                    0,
+                    "plugin_root_not_absolute",
+                ),
+                "a document outside the plugin root": (
+                    changed(document="../outside.md"),
+                    0,
+                    "document_path_refused",
+                ),
+                "a document that is not a Markdown file": (
+                    changed(document="docs/conventions.txt"),
+                    0,
+                    "document_path_refused",
+                ),
+                "a shared document that names no skill": (changed(skills=[]), 0, "no_skill"),
+                "one listing name of one skill for two documents": (
+                    twice,
+                    1,
+                    "listing_name_taken",
+                ),
+            }
+            for what, (declaration, index, reason) in wrong.items():
+                try:
                     await client.patch_config(
                         {"skills": {"resources": declaration}},
                         expected_generation=before["generation"],
                     )
-                assert refused.value.code == "-32602", (
-                    f"{what}: {refused.value.code}: {refused.value.message}"
-                )
+                except MeerkatError as refused:
+                    told = f"{what}: {refused.code}: {refused.message}: {refused.details}"
+                    assert refused.code == "-32602", told
+                    # The refusal is read from its data, never from its text.
+                    assert isinstance(refused.details, dict), told
+                    assert refused.details["type"] == "skill_resource_declaration_refused", told
+                    assert (
+                        refused.details["key"]
+                        == f"skills.resources.shared_documents[{index}]"
+                    ), told
+                    assert refused.details["reason"] == reason, told
+                else:
+                    pytest.fail(f"{what}: the write was accepted")
+
+            # A member the declaration does not hold is refused when the
+            # write is read, with no data: it never became a declaration.
+            with pytest.raises(MeerkatError) as unread:
+                await client.patch_config({"skills": {"resources": {"skill": []}}})
+            assert unread.value.code == "-32602", unread.value.message
+            assert unread.value.details is None, unread.value.details
 
             after = await client.get_config()
         finally:

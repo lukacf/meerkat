@@ -224,46 +224,78 @@ async def test_a_listed_skill_key_spells_the_declaration() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_refused_declaration_raises_the_servers_refusal() -> None:
-    """A declaration the server refuses is an invalid-params error: the
-    JSON-RPC code as text and the server's own sentence. Nothing is retried
-    and nothing else is sent."""
-    refusal = (
-        "Invalid config: skills.resources.shared_documents[0].plugin_root: "
-        "`plugins/team` is not an absolute path"
+async def test_a_key_object_in_the_mapping_is_refused_before_anything_is_written() -> None:
+    """The config methods write the mapping as JSON and convert nothing: a
+    ``SkillKey`` object left in it is the JSON encoder's ``TypeError``, and no
+    request reaches the server. Its mapping form is what a declaration holds."""
+    from meerkat import SkillKey
+
+    key = SkillKey(source_uuid=_SOURCE, skill_name="alpha")
+
+    async with _connected(lambda _method, _params: {"result": _envelope({}, 2)}) as (
+        client,
+        sent,
+    ):
+        with pytest.raises(TypeError, match="not JSON serializable"):
+            await client.patch_config({"skills": {"resources": {"skills": [key]}}})
+        assert sent == []
+
+        await client.patch_config(
+            {"skills": {"resources": {"skills": [dataclasses.asdict(key)]}}}
+        )
+
+    assert [request["params"] for request in sent] == [
+        {"patch": {"skills": {"resources": {"skills": [_ALPHA]}}}}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_declaration_raises_its_typed_refusal() -> None:
+    """A declaration the server refuses is an invalid-params error whose data
+    names the refused entry and the reason. The data reaches the caller as
+    the error's ``details``, member for member, so a caller branches on the
+    reason and never on the sentence. Nothing is retried and nothing else is
+    sent."""
+    sentence = (
+        "Invalid config: skills.resources.shared_documents[0]: "
+        "plugin root 'plugins/team' must be an absolute path"
     )
+    data = {
+        "type": "skill_resource_declaration_refused",
+        "key": "skills.resources.shared_documents[0]",
+        "reason": "plugin_root_not_absolute",
+    }
     wrong = copy.deepcopy(_DECLARATION)
     wrong["shared_documents"][0]["plugin_root"] = "plugins/team"
 
     def answer(_method: str, _params: dict[str, Any]) -> dict[str, Any]:
-        return {"error": {"code": -32602, "message": refusal}}
+        return {"error": {"code": -32602, "message": sentence, "data": data}}
 
     async with _connected(answer) as (client, sent):
         with pytest.raises(MeerkatError) as refused:
             await client.patch_config({"skills": {"resources": wrong}}, expected_generation=4)
 
     assert refused.value.code == "-32602"
-    assert refused.value.message == refusal
-    assert str(refused.value) == refusal
-    assert refused.value.details is None
+    assert refused.value.message == sentence
+    assert str(refused.value) == sentence
+    assert refused.value.details == data
+    assert refused.value.details["reason"] == "plugin_root_not_absolute"
     assert [request["method"] for request in sent] == ["config/patch"]
 
 
 @pytest.mark.asyncio
-async def test_a_refusal_with_data_keeps_the_data_as_sent() -> None:
-    """Data a server attaches to a config refusal reaches the caller as the
-    error's ``details``, member for member. The data here is the one stock
-    servers attach to a write of a host-administered section."""
-    data = {"type": "governance_administration_required"}
+async def test_a_reason_this_sdk_does_not_know_is_kept_as_sent() -> None:
+    """The reasons are the server's and their list can grow: the SDK checks
+    none of them and hands every member of the data on."""
+    data = {
+        "type": "skill_resource_declaration_refused",
+        "key": "skills.resources.shared_documents[3]",
+        "reason": "a_reason_of_a_later_server",
+        "a_member_of_a_later_server": 7,
+    }
 
     def answer(_method: str, _params: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "error": {
-                "code": -32602,
-                "message": "the governance section is administered by the realm's host",
-                "data": data,
-            }
-        }
+        return {"error": {"code": -32602, "message": "Invalid config", "data": data}}
 
     async with _connected(answer) as (client, _sent):
         with pytest.raises(MeerkatError) as refused:
@@ -271,3 +303,22 @@ async def test_a_refusal_with_data_keeps_the_data_as_sent() -> None:
 
     assert refused.value.code == "-32602"
     assert refused.value.details == data
+
+
+@pytest.mark.asyncio
+async def test_a_write_the_server_cannot_read_raises_its_sentence_only() -> None:
+    """A write that never became a declaration (a member the section does
+    not hold, a key that is no key) is refused with no data: the error holds
+    the code and the server's sentence."""
+    sentence = "Invalid config: skills.resources: unknown field `skill`"
+
+    def answer(_method: str, _params: dict[str, Any]) -> dict[str, Any]:
+        return {"error": {"code": -32602, "message": sentence}}
+
+    async with _connected(answer) as (client, _sent):
+        with pytest.raises(MeerkatError) as refused:
+            await client.patch_config({"skills": {"resources": {"skill": []}}})
+
+    assert refused.value.code == "-32602"
+    assert refused.value.message == sentence
+    assert refused.value.details is None

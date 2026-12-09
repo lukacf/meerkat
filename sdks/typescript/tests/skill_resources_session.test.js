@@ -232,16 +232,22 @@ async function withScene(row) {
       ],
     }),
     /**
-     * Run one session turn in which the model makes `calls`. Returns the
-     * tool names the model was offered and the result of each call, in the
-     * order of `calls`, as the session's history holds them.
+     * Run one session turn in which the model makes `calls`. The session is
+     * created with the builtin tools on unless `builtins` says otherwise:
+     * the two resource tools are builtin tools. Returns the tool names the
+     * model was offered and the result of each call, in the order of
+     * `calls`, as the session's history holds them.
      */
-    async turn(client, calls) {
+    async turn(client, calls, { builtins = true } = {}) {
       const seen = chat.offered.length;
       chat.plan(calls);
       let timer;
       const session = await Promise.race([
-        client.createSession("Use the skill resources.", { model: MODEL, provider: "self_hosted" }),
+        client.createSession("Use the skill resources.", {
+          model: MODEL,
+          provider: "self_hosted",
+          enableBuiltins: builtins,
+        }),
         new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error("the turn did not end")), TURN_MILLISECONDS);
         }),
@@ -281,15 +287,72 @@ function read(result) {
   return JSON.parse(result.content).artifact.content;
 }
 
+/**
+ * What the model asks for: the named keys, a key that was not named, and
+ * two paths that were not declared.
+ */
+const everyCall = () => [
+  [LIST, key("alpha")],
+  [LIST, key("beta")],
+  [READ, { ...key("alpha"), path: SHARED }],
+  [READ, { ...key("beta"), path: SHARED }],
+  [READ, { ...key("alpha"), path: "references/notes.md" }],
+  [READ, { ...key("beta"), path: "references/notes.md" }],
+  [LIST, key("gamma")],
+  [READ, { ...key("gamma"), path: SHARED }],
+  [READ, { ...key("alpha"), path: "shared/docs/private.md" }],
+  [READ, { ...key("alpha"), path: "../../docs/conventions.md" }],
+];
+
+/** The answers to `everyCall` under the scene's declaration. */
+function assertServesWhatWasDeclared({ offered, results }, when) {
+  assert.ok(offered.includes(LIST) && offered.includes(READ), `${when}: ${offered}`);
+  const [
+    alphaList,
+    betaList,
+    alphaShared,
+    betaShared,
+    alphaOwn,
+    betaOwn,
+    gammaList,
+    gammaShared,
+    undeclared,
+    relative,
+  ] = results;
+
+  // Each named skill lists the document under its own key and reads it.
+  assert.deepEqual(listed(alphaList), ["references/notes.md", SHARED], when);
+  assert.deepEqual(listed(betaList), [SHARED], when);
+  assert.equal(read(alphaShared), CONVENTIONS, when);
+  assert.equal(read(betaShared), CONVENTIONS, when);
+  // `alpha` is named for its own references; `beta` is not.
+  assert.equal(read(alphaOwn), "Notes of alpha.\n", when);
+  assert.equal(betaOwn.isError, true, `${when}: ${betaOwn.content}`);
+  // A key that was not named is refused, for a listing and for the document.
+  assert.equal(gammaList.isError, true, `${when}: ${gammaList.content}`);
+  assert.equal(gammaShared.isError, true, `${when}: ${gammaShared.content}`);
+  // A path that was not declared is refused, also for a named skill: another
+  // document of the plugin, and the approved document by its relative place.
+  assert.equal(undeclared.isError, true, `${when}: ${undeclared.content}`);
+  assert.equal(relative.isError, true, `${when}: ${relative.content}`);
+  for (const refused of [betaOwn, gammaList, gammaShared, undeclared, relative]) {
+    assert.ok(!String(refused.content).includes("Use plain words"), when);
+    assert.ok(!String(refused.content).includes("Not approved"), when);
+  }
+}
+
 describe("skill resources against a real rkat-rpc", () => {
   it("two named skills list and read one shared document", options, async () => {
     // The declaration is written through the SDK; a session of the realm
-    // then serves exactly what it names.
+    // then serves exactly what it names, in the process that wrote it and
+    // in the next one.
     await withScene(async (scene) => {
       const realm = "shared-document";
       const declaration = scene.declaration();
 
       const operator = await scene.connect(realm);
+      let atOnce;
+      let withoutBuiltins;
       try {
         await operator.patchConfig(scene.scriptedModel(realm));
         const written = await operator.patchConfig({
@@ -300,13 +363,20 @@ describe("skill resources against a real rkat-rpc", () => {
           declaration,
           `the stored skills section does not hold the declaration: ${JSON.stringify(written.config.skills)}`,
         );
+        // In force for the next session of the process that wrote it:
+        // nothing is restarted.
+        atOnce = await scene.turn(operator, everyCall());
+        // The two tools are builtin tools: a session created without the
+        // builtin tools is offered neither.
+        ({ offered: withoutBuiltins } = await scene.turn(operator, [[LIST, key("alpha")]], {
+          builtins: false,
+        }));
       } finally {
         await operator.close();
       }
 
       const client = await scene.connect(realm);
-      let offered;
-      let results;
+      let afterARestart;
       try {
         // The keys a declaration names are the keys the realm lists.
         const keys = Object.fromEntries(
@@ -315,58 +385,17 @@ describe("skill resources against a real rkat-rpc", () => {
             .map((entry) => [entry.key.skill_name, entry.key]),
         );
         assert.deepEqual(keys, { alpha: key("alpha"), beta: key("beta"), gamma: key("gamma") });
-
-        ({ offered, results } = await scene.turn(client, [
-          [LIST, key("alpha")],
-          [LIST, key("beta")],
-          [READ, { ...key("alpha"), path: SHARED }],
-          [READ, { ...key("beta"), path: SHARED }],
-          [READ, { ...key("alpha"), path: "references/notes.md" }],
-          [READ, { ...key("beta"), path: "references/notes.md" }],
-          [LIST, key("gamma")],
-          [READ, { ...key("gamma"), path: SHARED }],
-          [READ, { ...key("alpha"), path: "shared/docs/private.md" }],
-          [READ, { ...key("alpha"), path: "../../docs/conventions.md" }],
-        ]));
+        afterARestart = await scene.turn(client, everyCall());
       } finally {
         await client.close();
       }
 
-      assert.ok(offered.includes(LIST) && offered.includes(READ), String(offered));
-      const [
-        alphaList,
-        betaList,
-        alphaShared,
-        betaShared,
-        alphaOwn,
-        betaOwn,
-        gammaList,
-        gammaShared,
-        undeclared,
-        relative,
-      ] = results;
-
-      // Each named skill lists the document under its own key and reads it.
-      assert.deepEqual(listed(alphaList), ["references/notes.md", SHARED]);
-      assert.deepEqual(listed(betaList), [SHARED]);
-      assert.equal(read(alphaShared), CONVENTIONS);
-      assert.equal(read(betaShared), CONVENTIONS);
-      // `alpha` is named for its own references; `beta` is not.
-      assert.equal(read(alphaOwn), "Notes of alpha.\n");
-      assert.equal(betaOwn.isError, true, String(betaOwn.content));
-      // A key that was not named is refused, for a listing and for the
-      // document.
-      assert.equal(gammaList.isError, true, String(gammaList.content));
-      assert.equal(gammaShared.isError, true, String(gammaShared.content));
-      // A path that was not declared is refused, also for a named skill:
-      // another document of the plugin, and the approved document by its
-      // relative place.
-      assert.equal(undeclared.isError, true, String(undeclared.content));
-      assert.equal(relative.isError, true, String(relative.content));
-      for (const refused of [betaOwn, gammaList, gammaShared, undeclared, relative]) {
-        assert.ok(!String(refused.content).includes("Use plain words"), String(refused.content));
-        assert.ok(!String(refused.content).includes("Not approved"), String(refused.content));
-      }
+      assertServesWhatWasDeclared(atOnce, "in the process that wrote it");
+      assertServesWhatWasDeclared(afterARestart, "in the next process");
+      assert.ok(
+        !withoutBuiltins.includes(LIST) && !withoutBuiltins.includes(READ),
+        String(withoutBuiltins),
+      );
     });
   });
 
@@ -407,9 +436,45 @@ describe("skill resources against a real rkat-rpc", () => {
     });
   });
 
+  it("a removed declaration is served to no later session", options, async () => {
+    // A merge patch of `null` takes the declaration back: the stored
+    // configuration holds none, and the next session is offered neither
+    // tool.
+    await withScene(async (scene) => {
+      const realm = "removed";
+      const client = await scene.connect(realm);
+      let declared;
+      let removed;
+      let offered;
+      let results;
+      try {
+        await client.patchConfig(scene.scriptedModel(realm));
+        await client.patchConfig({
+          skills: { repositories: [scene.repository()], resources: scene.declaration() },
+        });
+        ({ offered: declared } = await scene.turn(client, [[LIST, key("alpha")]]));
+
+        removed = await client.patchConfig({ skills: { resources: null } });
+        ({ offered, results } = await scene.turn(client, [
+          [LIST, key("alpha")],
+          [READ, { ...key("alpha"), path: SHARED }],
+        ]));
+      } finally {
+        await client.close();
+      }
+
+      assert.ok(declared.includes(LIST) && declared.includes(READ), String(declared));
+      assert.ok(!removed.config.skills.resources, JSON.stringify(removed.config.skills));
+      assert.ok(!offered.includes(LIST) && !offered.includes(READ), String(offered));
+      for (const result of results) {
+        assert.equal(result.isError, true, String(result.content));
+        assert.ok(String(result.content).includes("tool_not_found"), String(result.content));
+      }
+    });
+  });
+
   it("a wrong declaration is refused at the write", options, async () => {
-    // A declaration that names no absolute plugin root, a path outside the
-    // root or a document that is no Markdown file is refused when it is
+    // A declaration that cannot be served as written is refused when it is
     // written, and the stored configuration stays as it was.
     await withScene(async (scene) => {
       const client = await scene.connect("refused");
@@ -419,14 +484,38 @@ describe("skill resources against a real rkat-rpc", () => {
         await client.patchConfig({ skills: { repositories: [scene.repository()] } });
         before = await client.getConfig();
 
-        const wrong = {
-          "a plugin root that is not absolute": { plugin_root: "plugins/team" },
-          "a document outside the plugin root": { document: "../outside.md" },
-          "a document that is not a Markdown file": { document: "docs/conventions.txt" },
-        };
-        for (const [what, change] of Object.entries(wrong)) {
+        const changed = (members) => {
           const declaration = scene.declaration();
-          Object.assign(declaration.shared_documents[0], change);
+          Object.assign(declaration.shared_documents[0], members);
+          return declaration;
+        };
+        const twice = scene.declaration();
+        twice.shared_documents.push({
+          plugin_root: path.join(path.dirname(scene.plugin), "other"),
+          document: "docs/conventions.md",
+          skills: [key("alpha")],
+        });
+        // What is refused, the entry the refusal names, and its reason.
+        const wrong = {
+          "a plugin root that is not absolute": [
+            changed({ plugin_root: "plugins/team" }),
+            0,
+            "plugin_root_not_absolute",
+          ],
+          "a document outside the plugin root": [
+            changed({ document: "../outside.md" }),
+            0,
+            "document_path_refused",
+          ],
+          "a document that is not a Markdown file": [
+            changed({ document: "docs/conventions.txt" }),
+            0,
+            "document_path_refused",
+          ],
+          "a shared document that names no skill": [changed({ skills: [] }), 0, "no_skill"],
+          "one listing name of one skill for two documents": [twice, 1, "listing_name_taken"],
+        };
+        for (const [what, [declaration, index, reason]] of Object.entries(wrong)) {
           const refused = await client
             .patchConfig(
               { skills: { resources: declaration } },
@@ -437,8 +526,23 @@ describe("skill resources against a real rkat-rpc", () => {
               (error) => error,
             );
           assert.ok(refused instanceof MeerkatError, `${what}: ${refused}`);
-          assert.equal(refused.code, "-32602", `${what}: ${refused.code}: ${refused.message}`);
+          const told = `${what}: ${refused.code}: ${refused.message}: ${JSON.stringify(refused.details)}`;
+          assert.equal(refused.code, "-32602", told);
+          // The refusal is read from its data, never from its text.
+          assert.equal(refused.details?.type, "skill_resource_declaration_refused", told);
+          assert.equal(refused.details?.key, `skills.resources.shared_documents[${index}]`, told);
+          assert.equal(refused.details?.reason, reason, told);
         }
+
+        // A member the declaration does not hold is refused when the write
+        // is read, with no data: it never became a declaration.
+        const unread = await client.patchConfig({ skills: { resources: { skill: [] } } }).then(
+          () => assert.fail("a member the declaration does not hold: the write was accepted"),
+          (error) => error,
+        );
+        assert.ok(unread instanceof MeerkatError, String(unread));
+        assert.equal(unread.code, "-32602", unread.message);
+        assert.equal(unread.details, undefined, JSON.stringify(unread.details));
 
         after = await client.getConfig();
       } finally {

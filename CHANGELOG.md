@@ -1663,6 +1663,23 @@ them.
   and is never passed to a call that is not running. A controller custody
   keeps calls out as before, and all of them go on when it ends.
 
+- A stopped mob that is lifted restores its members with a born session
+  before it builds a seat that built nothing. A seat's first build creates
+  its session at once, so it could take a place (a comms key, an address)
+  that a member holds by its record before that member was restored; on a
+  host whose local members load one comms key, both members could then end
+  broken after a restart. The lift's plan now applies nothing to a seat whose
+  session is unborn while a member with a born session is still queued, being
+  prepared or open. A seat does not wait for a seat, and a plan without such
+  a seat is dispatched as before. A woken member with no recorded endpoint
+  whose comms key another member holds is now refused before anything of its
+  wake is recorded: the session the wake created is rolled back, no born row
+  is written, and the member is broken with the reason of a held key. Two
+  limits remain. Two members woken outside a lift at one instant, a seat that
+  built nothing and a dormant member with a record, can still meet such a
+  place in the wrong order. And at a start, the first build of a seat that
+  built nothing can wait a born member's whole wake bound.
+
 - A host store call that waits for a runtime's scope, and a call that waits
   for the store's gate, are no longer left behind a task that let the lock go
   and then blocked its worker thread. On a multi-thread runtime a lock that a

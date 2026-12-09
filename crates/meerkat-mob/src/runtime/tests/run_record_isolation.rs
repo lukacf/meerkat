@@ -130,11 +130,8 @@ async fn a_run_record_that_cannot_be_read_stops_only_its_own_mobs_build() {
         .await
         .expect("the built mob lists its runs");
     assert_eq!(
-        listed
-            .iter()
-            .map(|run| run.run_id.clone())
-            .collect::<Vec<_>>(),
-        vec![harbor.run_id.clone()],
+        listed.iter().map(|run| &run.run_id).collect::<Vec<_>>(),
+        vec![&harbor.run_id],
         "the built mob lists its one run and no other mob's"
     );
     built.shutdown().await.expect("shut the built mob down");

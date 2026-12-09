@@ -659,6 +659,21 @@ them.
   too, and the mob cannot tell the two apart: for such a member the line
   is the INFO one until the member is woken.
 
+- A run record that cannot be read fails only its own mob. The SQLite run
+  store listed a mob's flow runs by decoding every record of the run
+  table and keeping the mob's own afterwards, so one record that could
+  not be decoded failed the run list of every mob with runs in that
+  table, and after a restart none of those mobs was built. The list now
+  reads which mob a record belongs to first and decodes only the records
+  of the mob that asks. A record of the mob's own that cannot be decoded
+  fails its list as before, and its build with it, as a store that
+  cannot be read; the error now names the record and the mob. A record
+  that does not say which mob it belongs to fails every list as before,
+  since it may be a run of the mob that asks, and is named. A persistent
+  mob keeps its runs in a database of its own, where only the error's
+  text changes; the difference is for a host that gives one SQLite run
+  store to the storage of several mobs. No stored form changes.
+
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.
   Callers keep the existing answers: `MemberNotFound` for retirement and

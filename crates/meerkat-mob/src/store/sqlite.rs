@@ -4044,6 +4044,25 @@ fn write_run_json(tx: &Transaction<'_>, key: &str, run: &MobRun) -> Result<(), M
     Ok(())
 }
 
+/// Which mob the stored run record under `run_key` belongs to, read without
+/// decoding the record: every other member of the document is skipped, not
+/// built. A record that does not say fails the read and is named. No run
+/// list can tell whose run it is then, and leaving it out could lose a run.
+fn stored_run_owner(run_key: &str, bytes: &[u8]) -> Result<MobId, MobStoreError> {
+    #[derive(serde::Deserialize)]
+    struct StoredRunOwner {
+        mob_id: MobId,
+    }
+    serde_json::from_slice::<StoredRunOwner>(bytes)
+        .map(|owner| owner.mob_id)
+        .map_err(|error| {
+            MobStoreError::Serialization(format!(
+                "run record '{run_key}' cannot be read, and neither can the mob it belongs \
+                 to: {error}"
+            ))
+        })
+}
+
 fn append_loop_iteration_ledger_if_absent(run: &mut MobRun, entry: LoopIterationLedgerEntry) {
     if !run.loop_iteration_ledger.iter().any(|existing| {
         existing.loop_instance_id == entry.loop_instance_id
@@ -12575,17 +12594,38 @@ impl MobRunStore for SqliteMobRunStore {
         let flow_id = flow_id.cloned();
         run_sqlite_task(self.observer_owner(), move || {
             let conn = open_existing_read_connection(&path)?;
+            // The run table has no mob column, so the list reads every row.
+            // It decodes only the records of the mob that asks: another
+            // mob's record, readable or not, is not this list's to read.
             let mut stmt = conn
-                .prepare("SELECT run_json FROM mob_runs")
+                .prepare("SELECT run_id, run_json FROM mob_runs")
                 .map_err(engine_error)?;
             let rows = stmt
-                .query_map([], |row| row.get::<_, Vec<u8>>(0))
+                .query_map([], |row| {
+                    let run_key = match row.get_ref(0)? {
+                        rusqlite::types::ValueRef::Text(text) => {
+                            String::from_utf8_lossy(text).into_owned()
+                        }
+                        // The store writes a text key. Any other value is
+                        // named as SQLite holds it, so that reading the key
+                        // fails no list.
+                        other => format!("{other:?}"),
+                    };
+                    Ok((run_key, row.get::<_, Vec<u8>>(1)?))
+                })
                 .map_err(engine_error)?;
             let mut runs = Vec::new();
             for row in rows {
-                let bytes = row.map_err(engine_error)?;
-                let run: MobRun = decode_json(&bytes)?;
-                if run.mob_id == mob_id && flow_id.as_ref().is_none_or(|fid| run.flow_id == *fid) {
+                let (run_key, bytes) = row.map_err(engine_error)?;
+                if stored_run_owner(&run_key, &bytes)? != mob_id {
+                    continue;
+                }
+                let run: MobRun = serde_json::from_slice(&bytes).map_err(|error| {
+                    MobStoreError::Serialization(format!(
+                        "run record '{run_key}' of mob '{mob_id}' cannot be read: {error}"
+                    ))
+                })?;
+                if flow_id.as_ref().is_none_or(|fid| run.flow_id == *fid) {
                     runs.push(run);
                 }
             }
@@ -18862,11 +18902,8 @@ mod tests {
                 .await
                 .expect("a mob's list reads its own run records and no other mob's");
             assert_eq!(
-                listed
-                    .iter()
-                    .map(|run| run.run_id.clone())
-                    .collect::<Vec<_>>(),
-                vec![harbor_run_id.clone()],
+                listed.iter().map(|run| &run.run_id).collect::<Vec<_>>(),
+                vec![&harbor_run_id],
                 "the other mob's list answers its one run"
             );
         }

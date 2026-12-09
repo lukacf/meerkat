@@ -1606,7 +1606,61 @@ async fn another_requesters_ended_change_withdraws_as_one_nobody_asked() {
     );
 }
 
-/// A withdrawal asked of the launch mob's family by `requester`, on a
+/// A person, by the principal key a surface hands the family for a
+/// verified person.
+const A_PERSON: &str = r#"principal:["human","example-domain","a-person"]"#;
+/// Another person, by such a key.
+const ANOTHER_PERSON: &str = r#"principal:["human","example-domain","another-person"]"#;
+
+/// A withdrawal asked by `requester` of `family` for the launch mob, on a
+/// surface whose access view of its caller is `access` (none: the surface
+/// reads its caller every operation): the whole answer, its result and its
+/// error.
+async fn withdrawal_asked_of(
+    host: &UnifiedRuntime,
+    family: &dyn crate::identity_creation::IdentityFamily,
+    requester: crate::identity_creation::ChangeRequester,
+    access: Option<&crate::access::AccessView>,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let mob = host
+        .resolve_mob(None)
+        .await
+        .expect("the launch mob is served");
+    let handle = mob.mob_runtime().handle();
+    let surface = crate::rpc::identity_methods::IdentityFamilySurface {
+        mob: &handle,
+        family,
+        requester,
+        access,
+        tools_change_refused: None,
+        tools: crate::rpc::identity_methods::SurfaceTools::Left,
+    };
+    let answer = crate::rpc::identity_methods::handle_identity_family_rpc(
+        &surface,
+        IDENTITY_WITHDRAW,
+        serde_json::json!(1),
+        &params,
+    )
+    .await
+    .expect("the withdrawal is a method of the family");
+    serde_json::json!({
+        "result": answer.result,
+        "error": answer.error.map(|error| as_an_answer_carries(&error)),
+    })
+}
+
+/// `error` as an answer of the door carries it: its code, its message and
+/// its data.
+fn as_an_answer_carries(error: &crate::rpc::JsonRpcError) -> serde_json::Value {
+    serde_json::json!({
+        "code": error.code,
+        "message": error.message,
+        "data": error.data,
+    })
+}
+
+/// A withdrawal asked of the launch mob's own family by `requester`, on a
 /// surface that has no access view of its caller and so reads that caller
 /// every operation: the whole answer, its result and its error.
 async fn withdrawal_asked_by(
@@ -1622,31 +1676,138 @@ async fn withdrawal_asked_by(
         .identity_runtime_ref()
         .and_then(|identities| identities.identity_family())
         .expect("the launch mob has a family of its agents' changes");
-    let handle = mob.mob_runtime().handle();
-    let surface = crate::rpc::identity_methods::IdentityFamilySurface {
-        mob: &handle,
-        family: family.as_ref(),
-        requester,
-        access: None,
-        tools_change_refused: None,
-        tools: crate::rpc::identity_methods::SurfaceTools::Left,
+    withdrawal_asked_of(host, family.as_ref(), requester, None, params).await
+}
+
+/// A family that says how a change ended to whoever withdraws it, and
+/// counts the withdrawals it is asked: what a family of a host's own, which
+/// serves a mob in the launch's place, may do.
+#[derive(Default)]
+struct TellingFamily {
+    withdrawals: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::identity_creation::IdentityFamily for TellingFamily {
+    async fn change(
+        &self,
+        _mob: &meerkat_mob::MobHandle,
+        _requester: &crate::identity_creation::ChangeRequester,
+        _call: crate::identity_creation::IdentityChangeCall,
+    ) -> crate::identity_creation::IdentityOutcome {
+        crate::identity_creation::IdentityOutcome::refused(
+            crate::identity_creation::IdentityRefusalKind::ChangeDenied {
+                change: crate::identity_creation::ChangeClass::Create,
+            },
+        )
+    }
+
+    async fn withdraw(
+        &self,
+        _mob: &meerkat_mob::MobHandle,
+        _requester: &crate::identity_creation::ChangeRequester,
+        _request: crate::identity_creation::WithdrawRequest,
+    ) -> Result<crate::identity_creation::Withdrawn, crate::identity_creation::IdentityRefusal>
+    {
+        self.withdrawals
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(crate::identity_creation::IdentityRefusal::new(
+            crate::identity_creation::IdentityRefusalKind::DecisionClosed {
+                state: "rejected".to_owned(),
+            },
+        ))
+    }
+
+    async fn changes_hold(
+        &self,
+        _mob: &meerkat_mob::MobHandle,
+        _requester: &crate::identity_creation::ChangeRequester,
+        _request: crate::identity_creation::ChangesHoldRequest,
+    ) -> Result<crate::identity_creation::ChangesHold, crate::identity_creation::IdentityRefusal>
+    {
+        Ok(crate::identity_creation::ChangesHold::new(false))
+    }
+
+    async fn read(
+        &self,
+        _mob: &meerkat_mob::MobHandle,
+        _requester: &crate::identity_creation::ChangeRequester,
+        _read: crate::identity_creation::IdentityRead,
+    ) -> Result<
+        crate::identity_creation::IdentityReadAnswer,
+        crate::identity_creation::IdentityRefusal,
+    > {
+        Err(crate::identity_creation::IdentityRefusal::new(
+            crate::identity_creation::IdentityRefusalKind::ChangeDenied {
+                change: crate::identity_creation::ChangeClass::Create,
+            },
+        ))
+    }
+}
+
+/// The handler asks whose a change is before it asks the family, so that a
+/// family which would tell cannot. A mob may be served by a family that is
+/// not the launch's own, and such a family may say how a change ended to
+/// whoever withdraws it. A person who views one agent by a rule that names
+/// it, and so reads no other requester's operation, names another person's
+/// operation by its id on a surface over such a family: the answer is what
+/// an operation no decision holds answers, and the family is not asked. The
+/// person's own operation is handed to the family.
+#[tokio::test]
+async fn the_handler_asks_whose_a_change_is_before_it_asks_the_family() {
+    use crate::identity_creation::{
+        ChangeRequester, IdentityRefusal, IdentityRefusalKind, OperationId,
     };
-    let answer = crate::rpc::identity_methods::handle_identity_family_rpc(
-        &surface,
-        IDENTITY_WITHDRAW,
-        serde_json::json!(1),
-        &params,
+    use std::sync::atomic::Ordering;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let host = launch_of_the_rows(&temp).await;
+    let controller = AccessController::new(access_of_the_rows(true)).expect("access configuration");
+    let view = controller.view_for_subject(Some(READER));
+    let family = TellingFamily::default();
+    let anothers =
+        OperationId::for_request(&ChangeRequester::human(ANOTHER_PERSON).recorded(), "asked")
+            .expect("a request id");
+    let of_anothers = withdrawal_asked_of(
+        &host,
+        &family,
+        ChangeRequester::human(A_PERSON),
+        Some(&view),
+        serde_json::json!({ "operation_id": anothers.as_str() }),
     )
-    .await
-    .expect("the withdrawal is a method of the family");
-    serde_json::json!({
-        "result": answer.result,
-        "error": answer.error.map(|error| serde_json::json!({
-            "code": error.code,
-            "message": error.message,
-            "data": error.data,
-        })),
-    })
+    .await;
+    let asked_of_anothers = family.withdrawals.load(Ordering::SeqCst);
+    let of_its_own = withdrawal_asked_of(
+        &host,
+        &family,
+        ChangeRequester::human(A_PERSON),
+        Some(&view),
+        serde_json::json!({ "request_id": "asked" }),
+    )
+    .await;
+    let asked_in_all = family.withdrawals.load(Ordering::SeqCst);
+    shut_down(&host, &[]).await;
+    assert_eq!(
+        asked_of_anothers, 0,
+        "the family is not asked of another requester's operation: {of_anothers}"
+    );
+    assert!(
+        of_anothers["result"].is_null(),
+        "another requester's operation withdraws nothing: {of_anothers}"
+    );
+    assert_eq!(
+        of_anothers["error"],
+        as_an_answer_carries(&crate::rpc::identity_methods::refused(
+            &IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound)
+        )),
+        "another requester's operation answers what an operation no decision holds answers: \
+         {of_anothers}"
+    );
+    assert_eq!(
+        (asked_in_all, refusal_kind(&of_its_own)),
+        (1, Some("decision_closed")),
+        "the caller's own operation is handed to the family: {of_its_own}"
+    );
 }
 
 /// The family itself asks whose a change is, whatever surface a withdrawal
@@ -1673,8 +1834,7 @@ async fn the_family_tells_a_requester_nothing_of_another_requesters_ended_change
         },
         Err(error) => Err(error),
     };
-    let a_person =
-        || crate::identity_creation::ChangeRequester::human("another-person@example.test");
+    let a_person = || crate::identity_creation::ChangeRequester::human(A_PERSON);
     let named = operation_of(&rejected);
     let of_the_rejected = withdrawal_asked_by(
         &host,

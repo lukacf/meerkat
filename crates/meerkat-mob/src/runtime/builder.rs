@@ -16335,9 +16335,10 @@ async fn provision_durable_member_restore_body(
         &profile,
     )
     .await?;
-    // The tool discovery choice the member's build carries, for the
-    // composition of its local tool sources. A failure to read the role's
-    // realm profile here is the failure the build itself would meet.
+    // The tool discovery choice the member's build carries: resolved once,
+    // for the composition of its local tool sources and for the build. A
+    // failure to read the role's realm profile here is the failure the
+    // build itself would meet.
     let tool_discovery = match build::member_tool_discovery(
         definition,
         &entry.role,
@@ -16355,38 +16356,41 @@ async fn provision_durable_member_restore_body(
             ));
         }
     };
-    let resumed_config = build::build_resumed_agent_config(build::BuildResumedAgentConfigParams {
-        base: build::BuildAgentConfigParams {
-            mob_id: &definition.id,
-            profile_name: &entry.role,
-            agent_identity: &entry.agent_identity,
-            profile: &build_profile,
-            definition,
-            realm_profile_store: ctx.realm_profile_store,
-            external_tools: compose_external_tools_for_profile(
-                &profile,
-                &tool_discovery,
-                ctx.tool_bundles,
-                ctx.tool_handle.clone(),
-                default_ext,
-                seated.restore_overlay.clone(),
-                None,
-            )?,
-            compaction_curator_override: restore_spec.compaction_curator_override.clone(),
-            context: restore_spec.context.clone(),
-            labels: Some(restore_labels.clone()),
-            additional_instructions: restore_spec.additional_instructions.clone(),
-            shell_env: restore_spec.shell_env.clone(),
-            mob_tool_authority_context: None,
-            mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
-            inherited_tool_filter: ceiling,
-            tool_access_policy: restore_spec.tool_access_policy.clone(),
-            system_prompt_override: restore_spec.system_prompt_override.clone(),
+    let resumed_config = build::build_resumed_agent_config_under(
+        build::BuildResumedAgentConfigParams {
+            base: build::BuildAgentConfigParams {
+                mob_id: &definition.id,
+                profile_name: &entry.role,
+                agent_identity: &entry.agent_identity,
+                profile: &build_profile,
+                definition,
+                realm_profile_store: ctx.realm_profile_store,
+                external_tools: compose_external_tools_for_profile(
+                    &profile,
+                    &tool_discovery,
+                    ctx.tool_bundles,
+                    ctx.tool_handle.clone(),
+                    default_ext,
+                    seated.restore_overlay.clone(),
+                    None,
+                )?,
+                compaction_curator_override: restore_spec.compaction_curator_override.clone(),
+                context: restore_spec.context.clone(),
+                labels: Some(restore_labels.clone()),
+                additional_instructions: restore_spec.additional_instructions.clone(),
+                shell_env: restore_spec.shell_env.clone(),
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
+                inherited_tool_filter: ceiling,
+                tool_access_policy: restore_spec.tool_access_policy.clone(),
+                system_prompt_override: restore_spec.system_prompt_override.clone(),
+            },
+            expected_session_id: bridge_session_id,
+            resume_from_role: seated.restore_resume_from_role.as_ref(),
+            resumed_session: stored_session,
         },
-        expected_session_id: bridge_session_id,
-        resume_from_role: seated.restore_resume_from_role.as_ref(),
-        resumed_session: stored_session,
-    })
+        &tool_discovery,
+    )
     .await;
     let mut resumed_config = match resumed_config {
         Ok(config) => config,
@@ -16857,8 +16861,8 @@ async fn provision_fresh_member_session(
         profile,
     )
     .await?;
-    // The tool discovery choice the member's build carries, for the
-    // composition of its local tool sources.
+    // The tool discovery choice the member's build carries: resolved once,
+    // for the composition of its local tool sources and for the build.
     let tool_discovery = build::member_tool_discovery(
         definition,
         &entry.role,
@@ -16866,33 +16870,36 @@ async fn provision_fresh_member_session(
         ctx.realm_profile_store,
     )
     .await?;
-    let mut config = build::build_agent_config(build::BuildAgentConfigParams {
-        mob_id: &definition.id,
-        profile_name: &entry.role,
-        agent_identity: &entry.agent_identity,
-        profile: &build_profile,
-        definition,
-        realm_profile_store: ctx.realm_profile_store,
-        external_tools: compose_external_tools_for_profile(
-            profile,
-            &tool_discovery,
-            ctx.tool_bundles,
-            ctx.tool_handle.clone(),
-            default_ext_fresh,
-            seated.restore_overlay.clone(),
-            None,
-        )?,
-        compaction_curator_override: restore_spec.compaction_curator_override.clone(),
-        context: restore_spec.context.clone(),
-        labels: Some(restore_labels),
-        additional_instructions: restore_spec.additional_instructions.clone(),
-        shell_env: restore_spec.shell_env.clone(),
-        mob_tool_authority_context: None,
-        mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
-        inherited_tool_filter: restore_spec.inherited_tool_filter.clone(),
-        tool_access_policy: restore_spec.tool_access_policy.clone(),
-        system_prompt_override: restore_spec.system_prompt_override.clone(),
-    })
+    let mut config = build::build_agent_config_under(
+        build::BuildAgentConfigParams {
+            mob_id: &definition.id,
+            profile_name: &entry.role,
+            agent_identity: &entry.agent_identity,
+            profile: &build_profile,
+            definition,
+            realm_profile_store: ctx.realm_profile_store,
+            external_tools: compose_external_tools_for_profile(
+                profile,
+                &tool_discovery,
+                ctx.tool_bundles,
+                ctx.tool_handle.clone(),
+                default_ext_fresh,
+                seated.restore_overlay.clone(),
+                None,
+            )?,
+            compaction_curator_override: restore_spec.compaction_curator_override.clone(),
+            context: restore_spec.context.clone(),
+            labels: Some(restore_labels),
+            additional_instructions: restore_spec.additional_instructions.clone(),
+            shell_env: restore_spec.shell_env.clone(),
+            mob_tool_authority_context: None,
+            mob_incarnation: Some(ctx.tool_handle.live_incarnation()),
+            inherited_tool_filter: restore_spec.inherited_tool_filter.clone(),
+            tool_access_policy: restore_spec.tool_access_policy.clone(),
+            system_prompt_override: restore_spec.system_prompt_override.clone(),
+        },
+        &tool_discovery,
+    )
     .await?;
     super::tools::attach_declared_bundle_tools(
         &mut config,

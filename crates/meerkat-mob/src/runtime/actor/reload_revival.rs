@@ -1253,6 +1253,7 @@ impl MobActor {
             agent_identity: work.entry.agent_identity.clone(),
             profile,
             external_tools,
+            tool_discovery,
             bundle_tools,
             compaction_curator_override: None,
             // No context: the rebuild carries the session's persisted one

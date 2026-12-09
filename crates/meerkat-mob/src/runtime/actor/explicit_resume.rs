@@ -538,6 +538,7 @@ impl MobActor {
             agent_identity: entry.agent_identity.clone(),
             profile,
             external_tools,
+            tool_discovery: tool_discovery.clone(),
             bundle_tools,
             compaction_curator_override: work
                 .rebuild

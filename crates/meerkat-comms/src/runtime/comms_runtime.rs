@@ -155,6 +155,10 @@ enum NotSentReading {
     Typed,
     /// An ambiguous delivery, [`SendError::AmbiguousDelivery`], with the
     /// text such a send has always answered: what every other send reads.
+    /// By decision, not by oversight: the public send path still answers an
+    /// ambiguous delivery for a dial that never completed, because that
+    /// answer is documented and callers match on it. Answering every send
+    /// typed is a breaking change of its own, to be made with its own note.
     Ambiguous,
 }
 

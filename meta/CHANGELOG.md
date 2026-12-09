@@ -342,13 +342,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Only rows of the console log go. A session's transcript is not touched,
     and the console's reading of a session's history keeps to the same
     cutoff, so a removed transcript row is not stored again.
-  - A run removes at most 1,000 frames in one transaction and pauses for as
-    long as the transaction took, so the log is free for at least half of a
-    run. After a transaction that removed frames the next read of each
-    session's history reads that member's frames once from the first that
-    is left and writes the session's snapshots again; a history read that
-    is under way is run again. The first run over a large log is many
-    transactions and slows those reads while it lasts.
+  - A run removes at most 1,000 frames in one transaction, one transaction
+    for each thousand removable frames that grew old since the run before,
+    and pauses after each for as long as it took, so the log is free for at
+    least half of a run. After a transaction that removed frames the next
+    read of each session's history reads that member's frames once from the
+    first that is left and writes the session's snapshots again; a history
+    read that is under way is run again.
+  - A limit of the option: while a run of many transactions is under way,
+    the history read of a session that is active may not complete until the
+    run ends. On a busy gateway that is every hour's run, not only the first
+    run over a large log.
   - A run that removes anything leaves one frame of the kind
     `console_log_pruned` under the console's own identity, with the counts
     by frame kind. No cursor is given out again.

@@ -2049,20 +2049,18 @@ is first read, for one: such a row stays up to one retention after it was
 stored.
 
 A run starts when the gateway builds its console, and then every hour. It
-removes at most 1,000 frames in one transaction, and pauses after a
-transaction for as long as that transaction took (10 ms at least), so the
-other readers and writers of the log have it for at least half of a run. An
-event a turn writes while a run is under way waits for at most one
-transaction. Of a frame that stays the run reads the cursor, the time and the
-kind, never the payload; of a frame of a send record's kind it also reads
-what wrote it, which lies behind the payload in the row. So a run's work
-follows what it removes, not the size of the log. The first run over a log
-that has grown for a long time removes the most: a run reads what it
-removes, so that run takes about as long as reading that much of the file.
-Measured once on a development host, with a log of 24,000 tool results of
-85 KB each (1.9 GiB) and the file in memory: 24 transactions of 32 to 111 ms.
-With the file's pages out of memory a transaction takes the time of reading
-them from the disk.
+removes at most 1,000 frames in one transaction, so a run is one transaction
+for each thousand removable frames that grew old since the run before it: a
+few on a quiet gateway, thousands on a busy one, and the most in the first
+run over a log that has grown for a long time. It pauses after a transaction
+for as long as that transaction took (10 ms at least), so the other readers
+and writers of the log have it for at least half of a run. An event a turn
+writes while a run is under way waits for at most one transaction. Of a
+frame that stays the run reads the cursor, the time and the kind, never the
+payload; of a frame of a send record's kind it also reads what wrote it,
+which lies behind the payload in the row. So a run's work follows what it
+removes, not the size of the log: it reads what it removes, and takes about
+as long as reading that much of the file.
 
 | Frame | Retention | Why |
 | --- | --- | --- |
@@ -2098,9 +2096,12 @@ member's frames once from the first that is left, and writes the session's
 current snapshots again. A history read that is under way when a transaction
 removes frames is run again, after a wait that starts at a quarter of a
 second and doubles up to thirty seconds, with a warning in the gateway's log
-each time. An hourly run is a few transactions. The first run over a large
-log is many, and the history reads of sessions that are active meanwhile are
-slowed for as long as it lasts.
+each time. A history read has to fit between two removing transactions, and
+it cannot read the log while a transaction holds it. So while a run of many
+transactions is under way, the history read of a session that is active may
+not complete until the run ends. That is a limit of the option on a busy
+gateway, where every hour's run is many transactions, and not only of the
+first run over a large log.
 
 **What a person sees afterwards.** A replay of the timeline begins at the
 oldest frame the log still holds, with the kept frames older than that in
@@ -2148,8 +2149,9 @@ nothing and starts no hourly run. When it builds its console it reads the
 old end of the log once, in one read transaction, and logs one
 `candidate launch census` line, at WARN: `would_remove`, the number of frames
 the first transaction of the authoritative launch's run will remove (1,000
-at most), and `more`, whether further frames would go after them. Its own
-reading of a session's history keeps to the cutoff.
+at most), and `more`, whether further frames would go after them. It
+writes no frame into the log: its registration starts no projection and no
+reading of a session's history.
 
 **Changing the option.** A shorter retention takes effect at the next run.
 A longer one stops the removal of what it now covers; a launch without the

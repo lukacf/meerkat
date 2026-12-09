@@ -63,8 +63,9 @@
 
 use meerkat_mob::store::MobStoreError;
 use meerkat_mob::{
-    InMemoryMobEventStore, MobEvent, MobEventKind, MobEventStore, MobId, MobJournalRecordKind,
-    NewMobEvent, NewMobJournalRecord, SqliteMobStores,
+    InMemoryMobEventStore, MobDefinitionSnapshotReadError, MobEvent, MobEventKind, MobEventStore,
+    MobId, MobJournalRecordKind, MobStorage, MobStoredOwnerReadError, NewMobEvent,
+    NewMobJournalRecord, SqliteMobStores,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -688,11 +689,17 @@ async fn a_journal_row_of_an_unknown_kind_fails_every_store_read_that_reaches_it
     println!("poll that ends before the row: {} events", before.len());
 }
 
+/// How far past the journal's next cursor the row of the unknown kind is
+/// written: its cursor is then not its place in the journal.
+const CURSOR_GAP: i64 = 4;
+
 /// A journal of `mob` under `directory` with two rows this build reads and,
 /// after them, one row of the kind `unknown_kind`, as a newer host's append
-/// leaves it: the next cursor, the envelope and stored version of the row
-/// before it, and a kind whose type tag this build does not know. Answers
-/// the journal's path and the cursor of that row.
+/// leaves it: the envelope and stored version of the row before it, a kind
+/// whose type tag this build does not know, and a cursor that leaves a gap
+/// of [`CURSOR_GAP`] after the rows before it (a journal's cursors only
+/// grow; they need not be consecutive). Answers the journal's path and the
+/// cursor of that row.
 async fn a_journal_that_ends_in_a_row_of_an_unknown_kind(
     directory: &std::path::Path,
     mob: &MobId,
@@ -706,13 +713,14 @@ async fn a_journal_that_ends_in_a_row_of_an_unknown_kind(
     .await;
     assert_eq!(rows.len(), 2);
     let journal = rusqlite::Connection::open(&path).expect("open the journal");
-    let cursor: i64 = journal
+    let next_cursor: i64 = journal
         .query_row(
             "SELECT value FROM mob_event_meta WHERE key = 'next_cursor'",
             (),
             |row| row.get(0),
         )
         .expect("the journal's next cursor");
+    let cursor = next_cursor + CURSOR_GAP;
     let mut row: Value = serde_json::from_slice(&rows[1]).expect("the stored row is JSON");
     row["event"]["cursor"] = Value::from(cursor);
     row["event"]["kind"] = serde_json::json!({ "type": unknown_kind });
@@ -737,9 +745,12 @@ async fn a_journal_that_ends_in_a_row_of_an_unknown_kind(
 
 /// A read that one journal row stops says which row it was: the store's
 /// error keeps the decode's own text first and ends with the row's cursor,
-/// for the replay a mob's load makes and for a poll. A start that fails on
-/// a journal, or keeps a mob aside for it, carries that text as its cause,
-/// so the row is found without reading the journal by hand.
+/// for the replay a mob's load makes, for a poll, and for the store's own
+/// reads of the whole journal with no running mob (the definition read and
+/// the owner read). The row is the journal's third and its cursor is 7, so
+/// an error that named the row's place would not pass. A start that fails
+/// on a journal, or keeps a mob aside for it, carries that text as its
+/// cause, so the row is found without reading the journal by hand.
 #[tokio::test]
 async fn a_journal_row_that_does_not_decode_is_named_by_its_cursor() {
     const UNKNOWN_KIND: &str = "kind_this_build_does_not_know";
@@ -749,8 +760,8 @@ async fn a_journal_row_that_does_not_decode_is_named_by_its_cursor() {
     let (path, cursor) =
         a_journal_that_ends_in_a_row_of_an_unknown_kind(directory.path(), &mob, UNKNOWN_KIND).await;
     assert_eq!(
-        cursor, 3,
-        "the row of the unknown kind is the journal's third"
+        cursor, 7,
+        "the row of the unknown kind is the journal's third row, and its cursor is not 3"
     );
     let named = format!(" (journal row at cursor {cursor})");
 
@@ -765,7 +776,22 @@ async fn a_journal_row_that_does_not_decode_is_named_by_its_cursor() {
         .poll(0, 10)
         .await
         .expect_err("a poll that reaches the row fails too");
-    for (read, error) in [("replay_all", &replay), ("poll", &poll)] {
+    let definition = match MobStorage::read_definition_snapshot(&path).await {
+        Err(MobDefinitionSnapshotReadError::Read(error)) => error,
+        Err(other) => panic!("the definition read fails as a read of the store: {other}"),
+        Ok(_) => panic!("the definition read reaches the row"),
+    };
+    let owner = match MobStorage::read_stored_owner_bridge_binding(&path).await {
+        Err(MobStoredOwnerReadError::Read(error)) => error,
+        Err(other) => panic!("the owner read fails as a read of the store: {other}"),
+        Ok(_) => panic!("the owner read reaches the row"),
+    };
+    for (read, error) in [
+        ("replay_all", &replay),
+        ("poll", &poll),
+        ("read_definition_snapshot", &definition),
+        ("read_stored_owner_bridge_binding", &owner),
+    ] {
         let MobStoreError::Serialization(text) = error else {
             panic!("{read} fails as a serialization error: {error:?}");
         };

@@ -269,6 +269,12 @@ schema set and expose two always-inline control tools instead. The adaptive
 selector enters deferred mode when a source is still pending, at least two
 eligible tools exist, or their combined name, description, and schema volume
 reaches 160 bytes. These tools are not part of the general builtins gate.
+A session has a deferred catalog only while every tool source composed into
+it reports an exact catalog, and the mob tools report none: a mob member
+whose profile sets `mob = true`, like any other session that mounts the mob
+operator tools or the agent mob tools (`delegate`, `fork_off`, `council`,
+`mob_*`), is sent every tool definition in every request and has no control
+tools. Nothing in this section changes what such a session is sent.
 
 A Rust host can read this projection for a live session without a model
 request: `EphemeralSessionService::tool_catalog_view` and
@@ -282,23 +288,50 @@ the other tool-scope snapshot queries, it is not exposed over JSON-RPC or
 REST.
 
 <Accordion title="tool_catalog_search">
-Search deferred-eligible session tools without loading them.
+Search the deferred-eligible session tools the session's tool filters allow,
+without loading them.
 
 <ParamField body="query" type="String">
-  Optional case-insensitive substring search over canonical name and
-  description.
+  Optional words to look for in canonical names and descriptions, separated
+  by whitespace and read without regard to case. A tool that holds at least
+  one of the words is found. A tool that holds the whole query as one phrase
+  is listed first, then the tools that hold more of its words; tools that
+  match alike keep catalog order. A query of one word answers its substring
+  matches in catalog order. Without a word (omitted, empty or whitespace
+  only) every such tool is listed.
 </ParamField>
 
 <ParamField body="limit" type="usize" default="10">
-  Result limit, clamped to `1-50`.
+  Result limit, clamped to `1-50`, applied after the order.
 </ParamField>
 
 The response contains `catalog_exact`, `total_matches`, `results`, optional
 `pending_sources`, and optional `empty_result_status`. Each result reports
 `name`, `description`, `currently_callable`, and `visibility_status`:
-`loaded`, `deferred`, `blocked_by_filter`, or `temporarily_unavailable`.
-`pending_source` is used only as the empty-result status while a catalog source
-is pending.
+`loaded`, `deferred`, or `temporarily_unavailable`. `total_matches` counts
+every match, also the ones past the limit.
+
+A tool the session's tool filters do not allow, or that a closed tool grant
+gate holds back, is not returned and not counted: the answer holds neither
+its name nor its description, and a load of it is refused. Such a tool used
+to be returned with the status `blocked_by_filter`, which is no longer
+produced. The filters are the session's standing ones: the tools its model
+can use, an inherited ceiling, the launch tool policy and a staged filter.
+The deferred-catalog notice follows the same rule: it does not offer a tool
+the filters do not allow, and a tool that was offered, is still deferred, and
+is later disallowed is reported once as no longer available.
+
+A single turn's overlay is not one of those filters, and neither the search,
+the notice nor the load consults it. In a turn whose overlay blocks a
+deferred tool, a search still finds the tool, the notice still offers it and
+a load made in that turn is accepted, while no request of that turn carries
+the tool's definition and a call of it in that turn answers `access_denied`.
+
+`pending_source` is used only as the empty-result status while a catalog
+source is pending, and `temporarily_unavailable` is the empty-result status
+of a search whose tool scope cannot be read. Such a search returns no result
+and answers the same for every query, whether or not the query would have
+matched a tool.
 
 **Source:** `crates/meerkat-tools/src/control_plane.rs`
 </Accordion>
@@ -493,6 +526,23 @@ bounded result, and retires the helper. The tool owns its wait:
   call, and a later member under the same member id are not touched. A helper
   whose turn completed before the cancel reached it is answered as a completed
   call.
+- **A slow retirement does not cost a completed turn.** Once the helper's
+  turn has completed, the call returns its result, whatever the helper's
+  retirement then does. The call waits for that retirement as long as it
+  waits for any helper's end (its wait, plus three quarters of its margin): a
+  retirement that returns in that time is part of the result, so the helper
+  is gone when the call answers, or `retirement_error` says why it is not. A
+  retirement that has not returned by then does not cost the result: the
+  result carries `helper: "end_pending"`, its `system_notice` says how to
+  look at the helper (`mob_check_member` with the result's `mob_id` and the
+  helper's member id answers `member_retired` once it is gone, and
+  `mob_retire_member` retires it if it stays), and the retirement goes on
+  without the call. No other result carries a `helper` field. The caller
+  gets no later notice of the helper's end, after such a result or after an
+  `end_pending` error: the helper only stops being named in its peers
+  listing. A helper whose turn failed is still answered once its retirement
+  has returned, so a retirement that outlasts the wait answers such a call
+  `max_run_elapsed` with `end_pending`.
 - **Nesting.** A `delegate` that a helper makes inherits what the delegate
   above it has left: the bound on the helper's tool calls is the deadline its
   own `delegate` call reads, so each level waits less than the one above it

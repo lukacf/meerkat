@@ -77,7 +77,8 @@ WIRE_METHODS = frozenset(
     meta/agent_definitions/list
     meta/agent_memory/forget meta/agent_memory/forget_in_scope
     meta/agent_memory/keep
-    meta/agent_memory/manifest meta/agent_memory/purge meta/agent_memory/recall
+    meta/agent_memory/manifest meta/agent_memory/pending_promotions
+    meta/agent_memory/purge meta/agent_memory/recall
     meta/agent_memory/remember meta/agent_memory/update
     meta/agent_memory/verdicts
     meta/attach_existing_session
@@ -669,7 +670,7 @@ async def test_every_wire_method_leaves_through_the_one_seam(
 
     assert by_multipart == MULTIPART_ALWAYS | MULTIPART_WITH_ATTACHMENTS
     assert through_seam == (WIRE_METHODS | IDENTITY_FIRST_WIRE_METHODS) - MULTIPART_ALWAYS
-    assert len(WIRE_METHODS) == 179
+    assert len(WIRE_METHODS) == 180
     assert len(IDENTITY_FIRST_WIRE_METHODS) == 30
     assert not WIRE_METHODS & IDENTITY_FIRST_WIRE_METHODS
 
@@ -1855,7 +1856,7 @@ def test_a_report_that_is_not_an_object_is_not_read_as_none(report: Any) -> None
 # of them takes a ``mob_id`` of its own. The same agent name under two handles
 # is two agents, each with its own memory.
 
-# The nine memory calls: what each is given here, its wire method, and the
+# The ten memory calls: what each is given here, its wire method, and the
 # params that leave besides the mob.
 MEMORY_CALLS: dict[str, tuple[dict[str, Any], str, dict[str, Any]]] = {
     "remember_agent_memory": (
@@ -1893,6 +1894,12 @@ MEMORY_CALLS: dict[str, tuple[dict[str, Any], str, dict[str, Any]]] = {
         "meta/agent_memory/manifest",
         {"identity": "scribe", "tier": "full"},
     ),
+    # The promotions that wait name no agent: the mob is all that leaves.
+    "pending_agent_memory_promotions": (
+        {},
+        "meta/agent_memory/pending_promotions",
+        {},
+    ),
     "list_agent_memory_verdicts": (
         {"identity": "scribe", "cursor": "7:m-1", "limit": 8},
         "meta/agent_memory/verdicts",
@@ -1922,7 +1929,7 @@ NO_IDENTITY_CONTEXT = {
 }
 
 
-def test_the_memory_calls_are_the_handles_nine_and_take_no_mob_of_their_own() -> None:
+def test_the_memory_calls_are_the_handles_ten_and_take_no_mob_of_their_own() -> None:
     on_the_handle = {name for name in _public_names() if "_agent_memory" in name}
 
     assert on_the_handle == set(MEMORY_CALLS)
@@ -2021,6 +2028,34 @@ async def test_a_mob_that_keeps_no_memory_answers_a_plain_rpc_error(
     # No new error and no new kind: the answer as the gateway gave it.
     assert type(raised.value) is RpcError
     assert (raised.value.code, raised.value.data) == (error["code"], error.get("data"))
+
+
+@pytest.mark.asyncio
+async def test_a_decision_made_as_another_approver_is_refused_with_its_kind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error = {
+        "code": -32602,
+        "message": (
+            "Invalid params: approver_id 'registrar' does not match "
+            "requested_approver 'archivist'"
+        ),
+        "data": {"kind": "approver_mismatch"},
+    }
+    run = _Run()
+    runtime, _ = _runtime_over(
+        monkeypatch, run, (MOB_ADDRESSING,), {"meta/gating/decide": {"error": error}}
+    )
+
+    with pytest.raises(RpcError) as raised:
+        await runtime.mob_handle().gating_decide(
+            "gate-pending-v2-abc-000001", "approve", "registrar"
+        )
+
+    # The refusal as the gateway gave it: the kind tells it apart, and the
+    # sentence is for a person.
+    assert type(raised.value) is RpcError
+    assert (raised.value.code, raised.value.data) == (-32602, {"kind": "approver_mismatch"})
 
 
 @pytest.mark.asyncio

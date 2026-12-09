@@ -569,7 +569,10 @@ tools (`mob = true`) are such a source.
   asking for it from the realtime session does not make it callable there:
   the load waits for the member's next text turn. A profile whose members
   hold realtime sessions can set `mode = "inline"`, or pin the tools those
-  sessions must call.
+  sessions must call. A tool that is kept in the request this way counts
+  for a live bridge's admission like any other tool the member is offered:
+  the bridge admits a member only when each of them has a Fast-only
+  execution contract, under `mode = "inline"` as under a pin of the tool.
 - **An earlier release.** A release that does not know the key reports
   `tools.discovery` as an unknown key when it parses a TOML definition and
   offers the member its tools as a member of a profile without the sub-table.

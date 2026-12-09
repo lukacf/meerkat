@@ -164,7 +164,14 @@ pub trait BuiltinTool: Send + Sync {
     /// Returns the unique name of this tool
     fn name(&self) -> &'static str;
 
-    /// Returns the tool definition for the LLM
+    /// Returns the tool definition for the LLM.
+    ///
+    /// The definition must not change while the tool stays registered: the
+    /// composite that lists the tool builds it once for a registration and
+    /// lists that one from then on. A tool whose definition reads anything
+    /// that can change while it is registered must be left out of the
+    /// composite's kept definitions by name, as the image generation tool
+    /// is, so that it is built at every listing.
     fn def(&self) -> ToolDef;
 
     /// Returns whether this tool is enabled by default

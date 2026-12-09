@@ -101,7 +101,10 @@
 //! settle whose retry budget runs out first stops typed as well
 //! ([`SpiError::UnsettledPastRetryBudget`]). A
 //! batch whose outcome stays unknown is remembered as such, so a later
-//! re-acquire does not read it as another writer's. The realm keeps every
+//! re-acquire does not read it as another writer's. So is a batch whose call
+//! was dropped while the host held it (the call's task ended with its
+//! runtime): a batch is remembered from before it is handed to the host
+//! until the host acknowledges it. The realm keeps every
 //! poisoned scope with its cause ([`SpiRealm::poisoned_scopes`]), and a read
 //! across many scopes refuses only while a scope of a family it reads is
 //! poisoned ([`SpiRealm::check_cross_scope_read_of`]).
@@ -171,6 +174,7 @@ use super::SpiError;
 use super::codec::{
     self, CHUNK_TAG, ChunkHeadV1, ChunkRef, FORMAT_V1, PinnedV1, RowOp, ScopeHeadV1, WindowV1,
 };
+use super::handoff::{HandoffRecord, ScopeWait};
 use super::writer_fence::{
     HostStoreWriterFenceEffect as FenceEffect, HostStoreWriterFenceInput as FenceInput,
     HostStoreWriterFenceMachineAuthority, HostStoreWriterFenceMachineMutator,
@@ -957,12 +961,16 @@ pub struct SpiRealm {
     /// listing installs it: a re-acquire compares only with a baseline the
     /// open installed, and without one it neither acquires nor lists.
     known_heads: StdMutex<Option<HashMap<(ScopeKind, String), ScopeVersion>>>,
-    /// Scopes a batch with an unknown outcome touched, with every version
-    /// (`None`: absent) each may be at: the batch may or may not have
-    /// landed. A re-acquire accepts any of them; a later landed batch
-    /// on the scope settles it.
+    /// Scopes touched by a batch that was handed to the host and is not
+    /// acknowledged (its settle is running, ended with the outcome unknown,
+    /// or was dropped with its call), with every version (`None`: absent)
+    /// each may be at: the batch may or may not have landed. A re-acquire
+    /// accepts any of them; a landed batch on the scope settles it.
     uncertain: StdMutex<HashMap<(ScopeKind, String), Vec<Option<ScopeVersion>>>>,
     cells: StdMutex<HashMap<ScopeId, Arc<ScopeCell>>>,
+    /// Which calls wait for a scope's cell or for an adapter's gate, and how
+    /// those locks are let go ([`super::handoff`]).
+    handoff: HandoffRecord,
     listed: StdMutex<HashMap<String, Vec<ListedHead>>>,
     /// Families claimed so far, with the refusal of a claim that failed.
     claimed: StdMutex<HashMap<&'static str, Result<(), String>>>,
@@ -1278,6 +1286,7 @@ impl SpiRealm {
             known_heads: StdMutex::new(None),
             uncertain: StdMutex::new(HashMap::new()),
             cells: StdMutex::new(HashMap::new()),
+            handoff: HandoffRecord::default(),
             listed: StdMutex::new(HashMap::new()),
             claimed: StdMutex::new(HashMap::new()),
             chunks: StdMutex::new(HashMap::new()),
@@ -1858,11 +1867,13 @@ impl SpiRealm {
         if let Some(waiting) = self.wait_out_holder(Instant::now()) {
             return Err(waiting);
         }
-        // No batch with the old token may be in flight, and the open's
-        // listing is over: the open holds the gate until it installed the
-        // baseline, or until the writer fence heard that its listing failed
-        // (then the fence refuses the re-acquire below: the realm is never
-        // served, and there is nothing to compare a listing with).
+        // No call may be sending a batch with the old token (one that a
+        // dropped call left with the host is remembered as unsettled), and
+        // the open's listing is over: the open holds the gate until it
+        // installed the baseline, or until the writer fence heard that its
+        // listing failed (then the fence refuses the re-acquire below: the
+        // realm is never served, and there is nothing to compare a listing
+        // with).
         let _no_commits = self.fence_gate.write().await;
         let started = Instant::now();
         let Some(mut step) = self.begin_reacquire()? else {
@@ -2173,9 +2184,10 @@ impl SpiRealm {
     }
 
     /// Whether a fresh listing shows only batches this writer wrote: every
-    /// scope at the version this writer last saw or wrote, or, for a scope a
-    /// batch with an unknown outcome touched, at any version that batch
-    /// leaves possible; and exactly the recorded conflicts
+    /// scope at the version this writer last saw or wrote, or, for a scope
+    /// touched by a batch the host never acknowledged (its outcome unknown,
+    /// or its call dropped), at any version that batch leaves possible; and
+    /// exactly the recorded conflicts
     /// ([`listed_conflicts_match`]). `None` while the open has not installed
     /// the baseline: such a listing proves nothing either way.
     fn listing_matches(&self, listed: &Listing) -> Option<bool> {
@@ -2275,7 +2287,10 @@ impl SpiRealm {
     }
 
     /// Record what a landed batch did to the scope versions this writer
-    /// knows. Nothing commits before the open's listing installed them.
+    /// knows. Nothing commits before the open's listing installed them. The
+    /// batch's unsettled record goes with it: an acknowledged batch leaves
+    /// each of its scopes known at its next version, and a re-acquire
+    /// accepts no other.
     fn record_landed(&self, batch: &CommitBatch) {
         let mut known = lock(&self.known_heads);
         let mut uncertain = lock(&self.uncertain);
@@ -2293,10 +2308,14 @@ impl SpiRealm {
         }
     }
 
-    /// Record a batch whose outcome stays unknown: each scope it touched
-    /// may be at its previous or its next version. Its scopes are
-    /// poisoned; this keeps a re-acquire from reading the batch as
-    /// another writer's.
+    /// Record a batch whose outcome is not known: each scope it touched
+    /// may be at its previous or its next version. Written before the batch
+    /// is handed to the host ([`Self::commit_recorded`]) and removed when
+    /// the host acknowledges it ([`Self::record_landed`]). It stands after a
+    /// settle that ends with the outcome unknown, and after one that never
+    /// ends because its call was dropped. A commit's scopes are poisoned by
+    /// then (a chunk delete has no scope of its own to poison), and this
+    /// record keeps a re-acquire from reading the batch as another writer's.
     fn record_unsettled(&self, batch: &CommitBatch) {
         let mut uncertain = lock(&self.uncertain);
         for update in batch.updates() {
@@ -2313,17 +2332,24 @@ impl SpiRealm {
 
     /// Commit `batch` ([`Self::commit_settled`]) and record what it did to
     /// the scope versions this writer knows, landed or unknown.
+    ///
+    /// The batch is recorded as unsettled before it is handed to the host,
+    /// and as landed once the settle says so. A call dropped inside the
+    /// settle (its task's runtime ended, or the task panicked there) writes
+    /// no record of its own; the earlier one stands, as it does for a settle
+    /// that ends with the outcome unknown, so a batch the host applied for a
+    /// dropped call is not read as another writer's at the next re-acquire.
+    ///
+    /// Every caller holds a share of the fence gate across this call, and a
+    /// listing is compared with these records only while the gate is held
+    /// whole: no listing meets the record of a batch whose call still runs.
     async fn commit_recorded(&self, batch: &CommitBatch) -> Result<(), SpiError> {
-        match self.commit_settled(batch).await {
-            Ok(()) => {
-                self.record_landed(batch);
-                Ok(())
-            }
-            Err(error) => {
-                self.record_unsettled(batch);
-                Err(error)
-            }
+        self.record_unsettled(batch);
+        let outcome = self.commit_settled(batch).await;
+        if outcome.is_ok() {
+            self.record_landed(batch);
         }
+        outcome
     }
 
     /// Lose the realm to `cause`, in words `text`: every call refuses until
@@ -2796,13 +2822,74 @@ impl SpiRealm {
     }
 
     /// Lock several scopes in [`ScopeId`] order (deadlock free), once each.
+    ///
+    /// A scope that is free is taken at once. A call that has to wait is
+    /// counted in the realm's hand-over record while it is queued
+    /// (`super::handoff`), so the scope's holder lets it go on the release
+    /// thread. Dropping this future leaves the queues it joined the same way.
+    /// A wait that lasts is reported with what the record says of the scope
+    /// then: the store call that holds it, when that call gave its name
+    /// (`Self::lock_scopes_for`), or that it was let go and is not taken
+    /// yet.
     pub async fn lock_scopes(&self, ids: &[ScopeId]) -> Vec<ScopeGuard> {
-        let unique: BTreeSet<&ScopeId> = ids.iter().collect();
-        let mut guards = Vec::with_capacity(unique.len());
-        for id in unique {
-            guards.push(self.cell(id).lock_owned().await);
+        self.lock_scopes_as(None, ids).await
+    }
+
+    /// [`Self::lock_scopes`] for the store call `call`: while it holds a
+    /// scope, a call that waits for that scope is told its name. The scopes
+    /// must be let go through [`ArmedScopes`], which ends the record.
+    pub(crate) async fn lock_scopes_for(
+        &self,
+        call: &'static str,
+        ids: &[ScopeId],
+    ) -> Vec<ScopeGuard> {
+        self.lock_scopes_as(Some(call), ids).await
+    }
+
+    async fn lock_scopes_as(&self, call: Option<&'static str>, ids: &[ScopeId]) -> Vec<ScopeGuard> {
+        /// The scopes locked so far: a drop while a later one is waited for
+        /// lets them go as a release does.
+        struct Locked<'a> {
+            record: &'a HandoffRecord,
+            guards: Vec<ScopeGuard>,
         }
-        guards
+        impl Drop for Locked<'_> {
+            fn drop(&mut self) {
+                self.record.release(std::mem::take(&mut self.guards), None);
+            }
+        }
+
+        let unique: BTreeSet<&ScopeId> = ids.iter().collect();
+        let mut locked = Locked {
+            record: &self.handoff,
+            guards: Vec::with_capacity(unique.len()),
+        };
+        for id in unique {
+            let cell = self.cell(id);
+            let guard = match self.handoff.try_or_queue_scope(id, &cell, call) {
+                Ok(guard) => guard,
+                Err(queued) => {
+                    let wait = ScopeWait::new(&self.handoff, id, &cell);
+                    meerkat_core::slow_await::warn_if_slow(
+                        &wait,
+                        "host store: wait for a scope",
+                        Box::pin(async {
+                            let guard = queued.wait(Box::pin(cell.lock_owned())).await;
+                            wait.finish();
+                            guard
+                        }),
+                    )
+                    .await
+                }
+            };
+            locked.guards.push(guard);
+        }
+        std::mem::take(&mut locked.guards)
+    }
+
+    /// The realm's hand-over record, for an adapter's own gate.
+    pub(crate) fn handoff(&self) -> &HandoffRecord {
+        &self.handoff
     }
 
     /// The pinned values of a scope, chunked ones read and verified. A
@@ -3949,6 +4036,16 @@ impl ArmedScopes {
         self
     }
 
+    /// Lock `ids` into these scopes, which hold none yet, for the store call
+    /// `call` ([`SpiRealm::lock_scopes_for`]). An adapter that takes its gate
+    /// first holds it here while it waits for the scopes, so a call dropped
+    /// in that wait lets the gate go as a release does.
+    pub(crate) async fn lock_for(&mut self, call: &'static str, ids: &[ScopeId]) {
+        debug_assert!(self.guards.is_empty(), "these scopes are locked already");
+        let realm = Arc::clone(&self.realm);
+        self.guards = realm.lock_scopes_for(call, ids).await;
+    }
+
     /// From now on a drop poisons every held scope: call it right before the
     /// in-memory change starts.
     pub fn arm(&mut self) {
@@ -4021,7 +4118,8 @@ impl ArmedScopes {
                 Err(error)
             }
             // The task panicked or its runtime shut down: it dropped its
-            // armed scopes, which poisoned them.
+            // armed scopes, which poisoned them, and a batch it had handed
+            // to the host stays remembered as unsettled.
             Err(error) => Err(SpiError::Misuse(format!(
                 "the host commit task failed: {error}"
             ))),
@@ -4038,6 +4136,12 @@ impl Drop for ArmedScopes {
                     .poison_scope(guard, ScopePoisonCause::Dropped, cause);
             }
         }
+        // Through the hand-over record: in place when no call is queued for
+        // a scope or for the gate, on the release thread otherwise, the
+        // scopes before the gate.
+        self.realm
+            .handoff
+            .release(std::mem::take(&mut self.guards), self.gate.take());
     }
 }
 

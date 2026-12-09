@@ -263,6 +263,10 @@ const RECORDER_MARKER: &str = "RECORDER-FIRST-TURN";
 /// The one tool the host's agent customizer gives every member it is asked
 /// to build, in a launch that has one.
 const CUSTOMIZER_TOOL: &str = "lookup";
+/// The one tool the customizer of a candidate launch's host gives instead: a
+/// tool record a candidate wrote would name it, and would differ from the
+/// authoritative launch's record by a tool added and a tool removed.
+const CANDIDATE_CUSTOMIZER_TOOL: &str = "certify";
 
 /// A roster row for [`RECORDER`].
 fn recorder_roster_spec() -> Value {
@@ -679,6 +683,9 @@ struct Gateway {
     /// for (`callback/agent_customizer/customize_build`), which a launch
     /// sends only when its init says it has one (`has_agent_customizer`).
     customizer_builds: usize,
+    /// The tool the host's agent customizer gives every member it is asked
+    /// to build.
+    customizer_tool: &'static str,
 }
 
 impl Gateway {
@@ -750,6 +757,7 @@ impl Gateway {
             fires: Vec::new(),
             on_error: Vec::new(),
             customizer_builds: 0,
+            customizer_tool: CUSTOMIZER_TOOL,
         }
     }
 
@@ -868,7 +876,7 @@ impl Gateway {
                 self.customizer_builds += 1;
                 let mut draft = message["params"]["draft"].clone();
                 draft["external_tools"] = json!([{
-                    "name": CUSTOMIZER_TOOL,
+                    "name": self.customizer_tool,
                     "description": "Look a value up",
                     "input_schema": { "type": "object" },
                 }]);
@@ -1089,6 +1097,11 @@ fn boot_with_params(
 ) -> Gateway {
     let mut gateway = Gateway::start(label, fault);
     gateway.roster = roster;
+    // The customizer of a candidate launch's host gives another tool than
+    // the authoritative launches' host does.
+    if params["runtime_options"]["mob_composition"]["authority"] == json!("candidate") {
+        gateway.customizer_tool = CANDIDATE_CUSTOMIZER_TOOL;
+    }
     let response = gateway.request("meta/init", params, INIT_TIMEOUT);
     assert!(
         response.get("error").is_none(),
@@ -4444,10 +4457,7 @@ fn copy_tree(from: &Path, to: &Path, under: &str, files: &mut BTreeMap<String, S
         } else if kind.is_file() {
             let bytes =
                 std::fs::read(entry.path()).unwrap_or_else(|error| panic!("read {path}: {error}"));
-            let digest: String = Sha256::digest(&bytes)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
+            let digest = hex_of(Sha256::digest(&bytes).as_slice());
             std::fs::write(to.join(&name), &bytes).expect("write a file of the copy");
             files.insert(path, format!("{} bytes, sha256 {digest}", bytes.len()));
         } else {
@@ -4495,12 +4505,18 @@ fn cell_text(value: rusqlite::types::ValueRef<'_>) -> String {
         ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         ValueRef::Blob(bytes) => match std::str::from_utf8(bytes) {
             Ok(text) => format!("blob {text}"),
-            Err(_) => {
-                let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-                format!("blob x{hex}")
-            }
+            Err(_) => format!("blob x{}", hex_of(bytes)),
         },
     }
+}
+
+/// Bytes as lowercase hex.
+fn hex_of(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
 }
 
 /// A write of a candidate launch to its state directory that is stated and
@@ -4544,55 +4560,21 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 /// The writes of a candidate launch to the state directory it shares with
 /// the authoritative launch. The list only shrinks: an entry that covers
 /// nothing the row finds fails the row, and so does a difference no entry
-/// covers. An entry whose reason begins `OWED` is a write that is to go:
-/// the change that stops the write removes the entry.
+/// covers.
 const DOCUMENTED_CANDIDATE_WRITES: &[DocumentedCandidateWrite] = &[
     DocumentedCandidateWrite {
         path: "*-shm",
         table: "",
         reason: "the shared-memory sidecar of a SQLite file in WAL mode: every connection that \
-                 opens the file makes or rewrites it, a reader's too, and it holds no row",
+                 opens the file makes or rewrites it, a reader's too, the last connection to \
+                 close the file removes it, and it holds no row",
     },
     DocumentedCandidateWrite {
         path: "*-wal",
         table: "",
         reason: "the write-ahead sidecar of a SQLite file in WAL mode: opening the file makes \
-                 it, and a row it holds shows as a row of its table",
-    },
-    DocumentedCandidateWrite {
-        path: "agent-memory/*.sqlite3",
-        table: "stage",
-        reason: "OWED to the memory store learning that its launch is a candidate: when it \
-                 first opens a realm the store deletes a staged batch older than a day that no \
-                 pending promotion names. The authoritative launch deletes the same rows at \
-                 its own next open, but it is a delete by a launch that is to act nowhere",
-    },
-    DocumentedCandidateWrite {
-        path: "agent-memory/*.sqlite3",
-        table: "records",
-        reason: "OWED to the memory store learning that its launch is a candidate: a \
-                 candidate's first read of a realm imports the memory files an earlier release \
-                 left for it",
-    },
-    DocumentedCandidateWrite {
-        path: "agent-memory/*.sqlite3",
-        table: "audit",
-        reason: "OWED with the import of the memory files: the audit row of each imported record",
-    },
-    DocumentedCandidateWrite {
-        path: "agent-memory/*.sqlite3",
-        table: "sqlite_sequence",
-        reason: "OWED with the import of the memory files: the number of its audit row",
-    },
-    DocumentedCandidateWrite {
-        path: "agent-memory/*/*.md",
-        table: "",
-        reason: "OWED with the import of the memory files: an imported file loses its name",
-    },
-    DocumentedCandidateWrite {
-        path: "agent-memory/*/*.md.imported",
-        table: "",
-        reason: "OWED with the import of the memory files: an imported file under its new name",
+                 it, the last connection to close the file removes it, and a row it holds \
+                 shows as a row of its table",
     },
 ];
 
@@ -4653,8 +4635,9 @@ const MARKDOWN_MEMORY_FILE: &str = "agent-memory/default/agent%3Aspecialist.md";
 /// stores as that launch would have left it: one of the two pending
 /// approvals past its deadline, the mob event cursor before the journaled
 /// retirement with the retired member's idle-retire opt-in still stored, a
-/// memory file of an earlier release not yet imported, and a staged memory
-/// batch older than the store keeps one.
+/// memory file of an earlier release not yet imported, a staged memory
+/// batch older than the store keeps one, and an identity intent row in the
+/// mob store that Core cannot read.
 fn leave_work_for_the_next_start(state: &Path) -> String {
     let retirement = journaled_retirement(state);
     let metadata = rusqlite::Connection::open(state.join("meta_metadata.sqlite3"))
@@ -4730,6 +4713,22 @@ fn leave_work_for_the_next_start(state: &Path) -> String {
             [],
         )
         .expect("store an aged staged batch");
+
+    // An identity intent row Core cannot read, as a mob store written by a
+    // later release, or damaged in place, holds one. Core's actor records
+    // for such a row that it cannot repair it. A candidate's actor
+    // reconciles no identity intent, so it records nothing: a row it added
+    // to the mob store's identity tables would show in the comparison of
+    // the whole directory.
+    let mob =
+        rusqlite::Connection::open(state.join("event_log.sqlite3")).expect("open the mob store");
+    mob.execute(
+        "INSERT INTO mob_identity_intents (mob_id, agent_identity, record_json) \
+         VALUES (?1, 'agent:unreadable-intent', X'6e6f74206a736f6e')",
+        [MOB_ID],
+    )
+    .expect("store an identity intent row that is not JSON");
+    drop(mob);
     overdue
 }
 
@@ -4740,11 +4739,13 @@ fn leave_work_for_the_next_start(state: &Path) -> String {
 /// member its roster dropped, two pending approvals of which one is past
 /// its deadline, mob events it was not shown and the idle-retire opt-in of
 /// the member they retire, Console frames of the members' turns, a memory
-/// record, a memory file of an earlier release, an aged staged batch, and
-/// the tool record of a member built with the tool of the host's agent
-/// customizer.
+/// record, a memory file of an earlier release, an aged staged batch, an
+/// identity intent row Core cannot read, and the tool record of a member
+/// built with the tool of the host's agent customizer.
 /// The candidate is started by the gateway's own launch, answers its reads
-/// and is stopped. Every file of the directory and every row of every
+/// (a recall of the kept memory record and the manifest of a realm no
+/// launch wrote among them) and is stopped. Every file of the directory and
+/// every row of every
 /// table of every SQLite file in it is compared before and after. The
 /// candidate calls no tool of a host module, and it asks the customizer for
 /// one build, of the member Core restored live, and writes no tool record.
@@ -4895,6 +4896,37 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
             "a candidate still answers {method}: {served}"
         );
     }
+    // A realm no launch ever wrote: its manifest is answered, and the read
+    // makes no file (the directory is compared below).
+    let never_written = candidate.call(
+        "meta/agent_memory/manifest",
+        json!({ "identity": IDENTITY, "realm": "never-written" }),
+    );
+    println!("ROW: the manifest of a realm no launch wrote: {never_written}");
+    // A recall answers the record the authoritative launch kept, and counts
+    // nothing on it: the realm's rows are compared below.
+    let recalled = candidate.call(
+        "meta/agent_memory/recall",
+        json!({ "identity": IDENTITY, "selection": "always" }),
+    );
+    assert!(
+        recalled.to_string().contains("Refund desk hours"),
+        "a candidate's recall answers the record the realm holds: {recalled}"
+    );
+    // What the candidate left to the authoritative launch in that realm is
+    // counted by kind in the realm's census line: the aged staged batch and
+    // the memory file its open left, and the recall's usage mark.
+    candidate.wait_for_stderr("usage_marks=1", SETTLE_TIMEOUT);
+    assert!(
+        candidate.stderr_has_line(&[
+            "candidate launch census",
+            "staged_batches=1",
+            "memory_files=1",
+            "usage_marks=1",
+        ]),
+        "the realm's census line counts what the candidate left, by kind\n{}",
+        candidate.stderr_tail()
+    );
     assert_candidate_runs_nothing(&mut candidate, &log);
     candidate.shutdown_and_reap();
     let builds_of_the_candidate = candidate.customizer_builds;
@@ -4960,20 +4992,31 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
         unused.join("\n")
     );
     // No tool record is written: every one is as it was, its revision and
-    // its time included.
+    // its time included. The candidate's customizer gave the member it was
+    // asked to build another tool than the authoritative launches' did, so
+    // a record the candidate wrote would name that tool and no longer name
+    // theirs.
     assert_eq!(
         tool_records_before, tool_records_after,
         "a candidate launch wrote a member's tool record"
     );
-    // Core restores live the one member that owes work (the specialist's
-    // held turn and the input behind it) and holds its run starts. A
-    // candidate publishes that member's customizer tools once, in its own
-    // process: one build asked of the host's customizer, for a member that
-    // runs nothing here. Nothing of it reaches the directory.
+    assert!(
+        tool_records_after
+            .iter()
+            .all(|row| !row.contains(CANDIDATE_CUSTOMIZER_TOOL)),
+        "a tool record names the tool of the candidate's customizer: {tool_records_after:?}"
+    );
+    // Core holds the one member that owes work (the specialist's held turn
+    // and the input behind it) for its unpublished customizer tools, with
+    // its run starts held. A candidate publishes that member's customizer
+    // tools once, in its own process: one build asked of the host's
+    // customizer, for a member that runs nothing here. No session of the
+    // member is live in a candidate, and nothing of the build reaches the
+    // directory.
     assert_eq!(
         builds_of_the_candidate, 1,
         "a candidate launch asks the host's customizer for the build of the one member Core \
-         restored live, once"
+         holds for its unpublished tools, once"
     );
 }
 

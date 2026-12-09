@@ -16,6 +16,10 @@ use crate::order_store::WorkOrderStepOutcome;
 /// on. A store that is handed an owned hold
 /// ([`crate::WorkGraphStore::commit_order_step_held`]) may run its write,
 /// and with it this call, on another thread than its caller's.
+///
+/// A hold's panic is not caught for it. It is raised in the store's caller,
+/// which is answered nothing, and a step the hold had already run stands as
+/// committed all the same.
 pub trait WorkOrderCommitHold: Send + Sync {
     /// Invoke `commit` exactly once while the held answer still stands and
     /// return `true`; or return `false` without invoking it.

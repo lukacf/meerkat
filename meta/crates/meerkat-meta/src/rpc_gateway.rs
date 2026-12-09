@@ -64,14 +64,15 @@ use meerkat::{
     AgentEvent, AgentFactory, Config, CreateSessionRequest, FactoryAgent, FactoryAgentBuilder,
     SessionAgentBuilder, SessionError,
 };
-use meerkat_core::ContentBlock;
 use meerkat_core::error::{AgentError, ToolError};
 use meerkat_core::ops::ToolDispatchOutcome;
 use meerkat_core::types::{ToolCallView, ToolDef, ToolProvenance, ToolResult, ToolSourceKind};
 use meerkat_core::{
-    AgentToolDispatcher, ToolCatalogCapabilities, ToolCatalogEntry, ToolDeadlineContributor,
-    ToolDeadlineOwner, ToolExecutionContract, ToolExecutionMode,
+    AgentToolDispatcher, ToolCatalogCapabilities, ToolCatalogEntry, ToolExecutionContract,
+    ToolExecutionMode,
 };
+#[cfg(test)]
+use meerkat_core::{ToolDeadlineContributor, ToolDeadlineOwner};
 use meerkat_mob::{MobDefinition, MobStorage};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -2744,6 +2745,120 @@ default_binding = "local"
                 "artifact": {"artifact_id": "ext.weather", "digest": ""}
             }))
             .is_err()
+        );
+    }
+
+    /// A host tool call that reaches the stdio bridge with a millisecond left
+    /// of its narrowest time bound is not sent: no line is written for the
+    /// host, the bridge keeps no slot for an answer, and the call ends with
+    /// the cut of that bound, under the gateway's limit and under an
+    /// operator's tool timeout alike. A call with half its bound left is
+    /// written and names what it has left.
+    #[tokio::test]
+    async fn the_stdio_bridge_sends_no_host_tool_call_with_a_millisecond_left() {
+        use crate::host_tool_call::{
+            HOST_TOOL_CALL_TIME_LIMIT, HostToolCallBounds, HostToolCallCut, HostToolCallCutReason,
+            HostToolCallFailure, HostToolCalls as _, deadline_contributor,
+        };
+
+        let started_ago = |ago: Duration| {
+            meerkat_core::ToolDispatchContext::default().with_dispatch_started(
+                meerkat_core::time_compat::Instant::now()
+                    .checked_sub(ago)
+                    .expect("an instant before now"),
+            )
+        };
+        let operator = Duration::from_secs(2);
+        let operator_plan = meerkat_core::ToolExecutionContract::default()
+            .resolve_default(
+                meerkat_core::ToolDeadlineChain::new(vec![
+                    meerkat_core::ToolDeadlineContributor::per_tool_override(
+                        meerkat_core::ToolDeadlineOwner::CoreToolDispatch,
+                        operator,
+                    ),
+                ])
+                .expect("deadline chain")
+                .with_contributor(deadline_contributor())
+                .expect("deadline chain"),
+            )
+            .expect("execution plan");
+        let (stdout_tx, mut stdout_rx) = mpsc::channel::<GatewayStdoutLine>(4);
+        let bridge = StdioCallbackBridge::new(stdout_tx);
+
+        for (bounds, cut) in [
+            (
+                HostToolCallBounds::of_limit(Some(&started_ago(
+                    HOST_TOOL_CALL_TIME_LIMIT.saturating_sub(Duration::from_millis(1)),
+                ))),
+                HostToolCallCut {
+                    reason: HostToolCallCutReason::HostToolCallTimeLimit,
+                    limit: HOST_TOOL_CALL_TIME_LIMIT,
+                },
+            ),
+            (
+                HostToolCallBounds::of_plan(
+                    &started_ago(operator.saturating_sub(Duration::from_millis(1))),
+                    &operator_plan,
+                ),
+                HostToolCallCut {
+                    reason: HostToolCallCutReason::ToolTimeout,
+                    limit: operator,
+                },
+            ),
+        ] {
+            let ended = tokio::time::timeout(
+                Duration::from_secs(2),
+                bridge.call_host_tool("build-1", "slow", json!({"tool": "slow"}), bounds),
+            )
+            .await;
+            assert!(
+                matches!(&ended, Ok(Err(HostToolCallFailure::Cut(made))) if *made == cut),
+                "{ended:?}"
+            );
+            assert!(
+                stdout_rx.try_recv().is_err(),
+                "a line was written for the host ({cut:?})"
+            );
+            assert!(
+                bridge.state.lock().await.pending.is_empty(),
+                "the bridge keeps a slot for an answer ({cut:?})"
+            );
+        }
+
+        let bounds = HostToolCallBounds::of_plan(&started_ago(operator / 2), &operator_plan);
+        let sent = tokio::spawn({
+            let bridge = bridge.clone();
+            async move {
+                bridge
+                    .call_host_tool("build-1", "slow", json!({"tool": "slow"}), bounds)
+                    .await
+            }
+        });
+        let line = tokio::time::timeout(Duration::from_secs(5), stdout_rx.recv())
+            .await
+            .expect("a line for the host")
+            .expect("the bridge's channel");
+        let request: Value = serde_json::from_str(&line).expect("callback request JSON");
+        assert_eq!(request["method"], "callback/call_tool");
+        let left = request["params"]["time_limit_ms"]
+            .as_u64()
+            .expect("time_limit_ms");
+        assert!(
+            (750..=1_000).contains(&left),
+            "about half of the two seconds: {left} ms"
+        );
+        bridge
+            .route_callback_response(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {"content": "done"},
+            }))
+            .await;
+        assert_eq!(
+            sent.await
+                .expect("the call's task")
+                .expect("the host's answer"),
+            json!({"content": "done"})
         );
     }
 
@@ -10017,6 +10132,11 @@ comms = true
             accepted["result"]["provider_callback_timeout_ms"],
             PROVIDER_CALLBACK_TIMEOUT.as_millis() as u64
         );
+        // The host tool call limit is advertised beside it, and is the
+        // shorter of the two: the gateway cuts a host tool call itself,
+        // before the callback wire deadline could.
+        assert_eq!(accepted["result"]["host_tool_call_time_limit_ms"], 120_000);
+        assert!(crate::host_tool_call::HOST_TOOL_CALL_TIME_LIMIT < PROVIDER_CALLBACK_TIMEOUT);
         opted_in.accepted.store(true, Ordering::Release);
 
         let progress = opted_in
@@ -14565,6 +14685,10 @@ impl InitSession {
                 "init_state": "accepted",
                 "init_id": init_id,
                 "provider_callback_timeout_ms": PROVIDER_CALLBACK_TIMEOUT.as_millis() as u64,
+                // How long the gateway waits for the host's answer to one
+                // host tool call (`callback/call_tool`). Wire-additive.
+                "host_tool_call_time_limit_ms":
+                    crate::host_tool_call::HOST_TOOL_CALL_TIME_LIMIT.as_millis() as u64,
                 "stdio_shutdown_handshake": true,
                 "stdio_shutdown_horizon_ms": self.shutdown_horizon_ms,
             }
@@ -15339,6 +15463,176 @@ impl StdioCallbackBridge {
 impl crate::identity_first::gateway_bridges::CallbackBridge for StdioCallbackBridge {
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         self.call(method, params).await
+    }
+}
+
+/// How long a cut's notification may wait for room in the host's channel
+/// when the channel is full at the cut.
+const HOST_TOOL_CALL_CUT_NOTICE_BOUND: Duration = Duration::from_secs(5);
+
+/// What the stdio bridge does for the watch of one host tool call: it tells
+/// the host of a cut with a notification, and gives up the call's pending
+/// answer. Neither waits: both run where a wait is being given up.
+struct StdioHostToolCallChannel {
+    stdout_tx: mpsc::Sender<GatewayStdoutLine>,
+    state: Arc<Mutex<StdioCallbackState>>,
+    callback_id: String,
+}
+
+impl crate::host_tool_call::HostToolCallChannel for StdioHostToolCallChannel {
+    fn tell_cut(
+        &self,
+        scope_id: &str,
+        tool: &str,
+        cut: crate::host_tool_call::HostToolCallCut,
+    ) -> bool {
+        let notification =
+            crate::host_tool_call::cut_notification(&self.callback_id, scope_id, tool, cut);
+        let Ok(line) = serde_json::to_string(&notification) else {
+            return false;
+        };
+        match self.stdout_tx.try_send(GatewayStdoutLine::plain(line)) {
+            Ok(()) => true,
+            // The host's channel is full: the line follows as soon as it
+            // has room, without holding the caller that gives up its wait.
+            // A line that finds no room within the bound is dropped, and
+            // that is logged: the host was not told.
+            Err(mpsc::error::TrySendError::Full(line)) => {
+                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                    return false;
+                };
+                let stdout_tx = self.stdout_tx.clone();
+                let callback_id = self.callback_id.clone();
+                let (scope_id, tool) = (scope_id.to_string(), tool.to_string());
+                runtime.spawn(async move {
+                    let written =
+                        tokio::time::timeout(HOST_TOOL_CALL_CUT_NOTICE_BOUND, stdout_tx.send(line))
+                            .await;
+                    if !matches!(written, Ok(Ok(()))) {
+                        tracing::warn!(
+                            tool = %tool,
+                            scope_id = %scope_id,
+                            callback_id = %callback_id,
+                            bound_secs = HOST_TOOL_CALL_CUT_NOTICE_BOUND.as_secs(),
+                            "the host was not told that its tool call was cut: its channel had \
+                             no room for the notification within the bound"
+                        );
+                    }
+                });
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    fn give_up(&self) {
+        if let Ok(mut state) = self.state.try_lock() {
+            state.pending.remove(&self.callback_id);
+            return;
+        }
+        // The callback state is in use: the slot is removed right after.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(&self.state);
+            let callback_id = self.callback_id.clone();
+            runtime.spawn(async move {
+                state.lock().await.pending.remove(&callback_id);
+            });
+        }
+    }
+}
+
+#[async_trait]
+impl crate::host_tool_call::HostToolCalls for StdioCallbackBridge {
+    /// One `callback/call_tool` over stdio. The request names what the call
+    /// has left (`time_limit_ms`). The wait for the answer ends at the
+    /// gateway's host tool call limit; a wait that ends at a time bound is
+    /// logged and told to the host with `callback/call_tool/cut`
+    /// ([`crate::host_tool_call`]). A call that has too little time left is
+    /// not sent: no line is written for the host and no slot is kept for an
+    /// answer.
+    async fn call_host_tool(
+        &self,
+        scope_id: &str,
+        tool: &str,
+        mut params: Value,
+        bounds: crate::host_tool_call::HostToolCallBounds,
+    ) -> Result<Value, crate::host_tool_call::HostToolCallFailure> {
+        use crate::host_tool_call::{HostToolCallFailure, HostToolCallWatch};
+
+        if let Some(cut) = crate::host_tool_call::cut_unsent(scope_id, tool, &bounds) {
+            return Err(HostToolCallFailure::Cut(cut));
+        }
+        let id = self
+            .counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id_str = format!("cb-{id}");
+        let (tx, mut rx) = oneshot::channel();
+        {
+            let mut state = self.state.lock().await;
+            if state.closed {
+                return Err(HostToolCallFailure::Bridge(
+                    "callback transport closed".to_string(),
+                ));
+            }
+            state.pending.insert(id_str.clone(), tx);
+        }
+        // From here the bridge keeps a slot for the call's answer. The watch
+        // gives it up whenever the wait ends without the host's answer, and
+        // reports the wait's end when a time bound of the call ended it.
+        let watch = HostToolCallWatch::new(
+            StdioHostToolCallChannel {
+                stdout_tx: self.stdout_tx.clone(),
+                state: Arc::clone(&self.state),
+                callback_id: id_str.clone(),
+            },
+            scope_id,
+            tool,
+            bounds,
+        );
+        params["time_limit_ms"] = json!(bounds.time_left_ms());
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": id_str,
+            "method": "callback/call_tool",
+            "params": params,
+        });
+        let line = serde_json::to_string(&request)
+            .map_err(|error| HostToolCallFailure::Bridge(error.to_string()))?;
+        // The request's admission to the host's channel keeps the bridge's
+        // wire deadline; the wait as a whole ends at the gateway's limit.
+        let wire_deadline = tokio::time::Instant::now() + PROVIDER_CALLBACK_TIMEOUT;
+        let answer = tokio::time::timeout(bounds.own_wait(), async {
+            self.send_callback(GatewayStdoutLine::plain(line), &mut rx, wire_deadline)
+                .await
+                .map_err(HostToolCallFailure::Bridge)?;
+            (&mut rx).await.map_err(|_| {
+                HostToolCallFailure::Bridge("callback response channel dropped".to_string())
+            })
+        })
+        .await;
+        match answer {
+            Ok(Ok(value)) => {
+                // The answer's router took the slot.
+                watch.settled();
+                match value.get("error") {
+                    Some(error) => Err(HostToolCallFailure::HostAnswered(
+                        error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_string(),
+                    )),
+                    None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
+                }
+            }
+            // The bridge failed, which is no cut: the watch reports nothing,
+            // whatever bound has passed meanwhile, and gives the slot up.
+            Ok(Err(failure)) => {
+                watch.failed();
+                Err(failure)
+            }
+            Err(_) => Err(HostToolCallFailure::Cut(watch.cut_at_own_limit())),
+        }
     }
 }
 
@@ -16290,19 +16584,26 @@ impl CallbackToolDispatcher {
     }
 
     /// Send one `callback/call_tool` request for `call`, naming `requester`
-    /// when the run it serves has one, and turn the SDK host's answer into
-    /// the call's result.
+    /// when the run it serves has one, wait for the SDK host's answer within
+    /// the call's time `bounds`, and turn the answer into the call's result.
     async fn call_tool(
         &self,
         call: ToolCallView<'_>,
         requester: Option<&meerkat_core::TurnRequester>,
+        bounds: crate::host_tool_call::HostToolCallBounds,
     ) -> Result<ToolDispatchOutcome, ToolError> {
+        use crate::host_tool_call::HostToolCalls as _;
+
         let params = crate::identity_first::gateway_bridges::callback_call_tool_params(
             &self.scope_id,
             call,
             requester,
         )?;
-        match self.bridge.call("callback/call_tool", params).await {
+        match self
+            .bridge
+            .call_host_tool(&self.scope_id, call.name, params, bounds)
+            .await
+        {
             Ok(result) => Ok(ToolResult {
                 host_metadata: Default::default(),
                 tool_use_id: call.id.to_string(),
@@ -16313,16 +16614,7 @@ impl CallbackToolDispatcher {
                 settlement_failures: Vec::new(),
             }
             .into()),
-            Err(err) => Ok(ToolResult {
-                host_metadata: Default::default(),
-                tool_use_id: call.id.to_string(),
-                content: vec![ContentBlock::Text {
-                    text: format!("Tool execution failed: {err}"),
-                }],
-                is_error: true,
-                settlement_failures: Vec::new(),
-            }
-            .into()),
+            Err(failure) => Ok(crate::host_tool_call::failure_outcome(call, failure)),
         }
     }
 
@@ -16901,11 +17193,10 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
             .ok_or_else(|| meerkat_core::ToolExecutionResolutionError::NotFound {
                 tool_name: call.name.to_string(),
             })?;
+        // The gateway's host tool call limit, as its contribution to the
+        // call's deadline chain ([`crate::host_tool_call`]).
         let resolution_context =
-            resolution_context.with_deadline(ToolDeadlineContributor::finite(
-                ToolDeadlineOwner::ToolInternal,
-                Duration::from_mins(2),
-            ))?;
+            resolution_context.with_deadline(crate::host_tool_call::deadline_contributor())?;
         entry
             .execution
             .resolve_default(resolution_context.deadlines().clone())
@@ -16913,7 +17204,12 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
     }
 
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
-        self.call_tool(call, None).await
+        self.call_tool(
+            call,
+            None,
+            crate::host_tool_call::HostToolCallBounds::of_limit(None),
+        )
+        .await
     }
 
     /// A `callback/call_tool` request that names the original requester of
@@ -16923,7 +17219,12 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
         call: ToolCallView<'_>,
         context: &meerkat_core::ToolDispatchContext,
     ) -> Result<ToolDispatchOutcome, ToolError> {
-        self.call_tool(call, context.requester()).await
+        self.call_tool(
+            call,
+            context.requester(),
+            crate::host_tool_call::HostToolCallBounds::of_limit(Some(context)),
+        )
+        .await
     }
 
     async fn dispatch_resolved_with_context(
@@ -16933,7 +17234,15 @@ impl AgentToolDispatcher for CallbackToolDispatcher {
         plan: &meerkat_core::ResolvedToolExecutionPlan,
     ) -> Result<ToolDispatchOutcome, ToolError> {
         match plan.mode() {
-            ToolExecutionMode::Fast => self.dispatch_with_context(call, context).await,
+            // The call's time bounds are those of its resolved plan.
+            ToolExecutionMode::Fast => {
+                self.call_tool(
+                    call,
+                    context.requester(),
+                    crate::host_tool_call::HostToolCallBounds::of_plan(context, plan),
+                )
+                .await
+            }
             ToolExecutionMode::Detached => self.submit_detached(call, context, plan).await,
             ToolExecutionMode::Streaming => Err(ToolError::unavailable(
                 call.name,
@@ -23209,6 +23518,9 @@ external_addressable = true
         {
             Some(Arc::new(
                 GatewayAgentCustomizer::new(bridge.clone())
+                    // The stdio bridge's own way to call a host tool: a
+                    // call it cuts is told to the host.
+                    .with_host_tool_calls(Arc::new(bridge.clone()))
                     .with_runtime_services(irt.runtime_services())
                     .with_installed_artifacts(gateway_options.installed_artifacts.clone()),
             ))
@@ -23264,14 +23576,24 @@ external_addressable = true
                     ));
                 }
                 GatewayAgentMemoryStoreKind::Sqlite => {
-                    let store =
-                        crate::SqliteAgentMemoryStore::open(&agent_memory.path).map_err(|e| {
-                            fail_init(
-                                &request_id,
-                                STORAGE_RESOLUTION_CODE,
-                                format!("failed to open agent memory store: {e}"),
-                            )
-                        })?;
+                    // A candidate launch's store is opened as one: it makes
+                    // nothing in the directory, which is the authoritative
+                    // launch's.
+                    let opened = if gateway_options
+                        .composition_authority
+                        .speaks_for_composition()
+                    {
+                        crate::SqliteAgentMemoryStore::open(&agent_memory.path)
+                    } else {
+                        crate::SqliteAgentMemoryStore::open_for_candidate_launch(&agent_memory.path)
+                    };
+                    let store = opened.map_err(|e| {
+                        fail_init(
+                            &request_id,
+                            STORAGE_RESOLUTION_CODE,
+                            format!("failed to open agent memory store: {e}"),
+                        )
+                    })?;
                     // The store is told which launch it serves. Only the
                     // store of the launch that speaks for the composition
                     // settles, at a realm's open, the usage-audit verdicts
@@ -30561,15 +30883,33 @@ mob = true
             "one helper build: {:?}",
             delegation.builds
         );
+        let [call] = delegation.calls.as_slice() else {
+            panic!("one host tool call: {:?}", delegation.calls);
+        };
+        // The call's params are its routing scope, the tool and its
+        // arguments, and what the call has left of the host tool call time
+        // limit, which every `callback/call_tool` names.
+        let mut routed = call.clone();
+        let time_left_ms = routed
+            .as_object_mut()
+            .and_then(|params| params.remove("time_limit_ms"));
         assert_eq!(
-            delegation.calls,
-            vec![json!({
+            routed,
+            json!({
                 "scope_id": helper_scopes[0],
                 "tool": HOST_TOOL,
                 "arguments": {},
-            })],
+            }),
             "builds: {:?}",
             delegation.builds
+        );
+        let limit_ms = crate::host_tool_call::HOST_TOOL_CALL_TIME_LIMIT.as_millis() as u64;
+        assert!(
+            time_left_ms
+                .as_ref()
+                .and_then(Value::as_u64)
+                .is_some_and(|left| left > 0 && left <= limit_ms),
+            "the call names what it has left of the {limit_ms} ms limit: {call}"
         );
     }
 
@@ -37383,10 +37723,12 @@ mod steward_promotion_gate_tests {
     /// A candidate launch has no gating state of its own to write: the
     /// stored state is the state of the launch that speaks for the mob. A
     /// candidate starts over an open gate, and a host's own observer is
-    /// registered with it. Asked to store its gating state, the candidate
-    /// answers that it keeps none: the runtime has no writer to hand to an
-    /// observer, so no write is made before an observer is told and none is
-    /// tried again.
+    /// registered with it. The candidate says so in one line of its census,
+    /// a warning as every line of the census is, read here through the
+    /// capture that takes no line below WARN. Asked to store its gating
+    /// state, the candidate answers that it keeps none: the runtime has no
+    /// writer to hand to an observer, so no write is made before an
+    /// observer is told and none is tried again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_candidate_launch_has_no_gating_state_to_write_for_an_observer() {
         use crate::gating_persistence::GatingStateStored;
@@ -37404,10 +37746,28 @@ mod steward_promotion_gate_tests {
 
         let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
         assert!(!candidate.runtime.speaks_for_composition());
-        candidate
-            .runtime
-            .register_gating_resolution_observer(Arc::new(Unheard))
-            .await;
+        let ((), log) = crate::test_diagnostics::capture_warnings(
+            candidate
+                .runtime
+                .register_gating_resolution_observer(Arc::new(Unheard)),
+        )
+        .await;
+        let census: Vec<&str> = log
+            .lines()
+            .filter(|line| {
+                line.contains("candidate launch census")
+                    && line.contains("an observer of the ends of gating requests is registered")
+            })
+            .collect();
+        assert_eq!(
+            census.len(),
+            1,
+            "one line of the candidate's census says that the observer is registered: {log}"
+        );
+        assert!(
+            census.iter().all(|line| line.contains("WARN")),
+            "the line is a warning: {log}"
+        );
         assert_eq!(
             candidate.runtime.store_gating_state().await,
             GatingStateStored::NotKept,

@@ -1413,6 +1413,14 @@
         "sources": [
           "tests/integration/tests/e2e_fast_lane.rs"
         ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "tests/integration/tests/host_council_ceiling.rs"
+        ]
       }
     ],
     "crates/meerkat-mob/src/": [
@@ -1454,6 +1462,16 @@
         ]
       }
     ],
+    "crates/meerkat-mob/tests/forked_participant_host_ceiling.rs": [
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "tests/integration/tests/host_council_ceiling.rs"
+        ]
+      }
+    ],
     "crates/meerkat-mob/tests/support/live_plane.rs": [
       {
         "package": "meerkat-integration-tests",
@@ -1471,6 +1489,14 @@
         "scope": "target",
         "sources": [
           "tests/integration/tests/e2e_fast_lane.rs"
+        ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "crates/meerkat-mob/tests/forked_participant_host_ceiling.rs"
         ]
       }
     ],
@@ -1493,6 +1519,14 @@
       {
         "package": "meerkat-integration-tests",
         "target": "test:e2e_fast_lane",
+        "scope": "target",
+        "sources": [
+          "crates/meerkat-mob/tests/support/shared.rs"
+        ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
         "scope": "target",
         "sources": [
           "crates/meerkat-mob/tests/support/shared.rs"

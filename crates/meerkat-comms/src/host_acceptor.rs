@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use tokio::io::BufReader;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -917,14 +917,162 @@ impl Drop for HostAcceptorHandle {
     }
 }
 
-/// Bind the host acceptor and start its accept loop.
+/// A reserved TCP address that refuses connections until its host is ready.
 ///
-/// The loop mirrors the member TCP listener: bind, resolve the real
-/// ephemeral `local_addr`, then one task per accepted connection — with the
-/// §21.2 pre-auth bounds applied before any envelope is read.
-pub async fn spawn_host_acceptor(
+/// Binding does not call listen: a peer cannot queue a frame that outlives
+/// its send deadline while the host is recovering. Dropping this value
+/// releases the address without ever making it reachable.
+pub struct BoundHostAcceptor {
+    socket: TcpSocket,
+    local_addr: SocketAddr,
+    advertised_address: String,
+    registry: Arc<HostAcceptorIdentityRegistry>,
+    pairing: Option<HostPairingConfig>,
+    bounds: HostAcceptorBounds,
+}
+
+impl BoundHostAcceptor {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn advertised_address(&self) -> &str {
+        &self.advertised_address
+    }
+
+    /// Begin listening and transfer the listener to its owned accept loop.
+    /// Call only after the registered identities' consumers are ready.
+    /// Existing registration/trust grace deadlines remain unchanged; starting
+    /// another acceptor does not grant a registry a new grace period.
+    pub fn start(self) -> Result<HostAcceptorHandle, HostAcceptorError> {
+        let Self {
+            socket,
+            local_addr,
+            advertised_address,
+            registry,
+            pairing,
+            bounds,
+        } = self;
+        // Tokio's current Mio listener uses the same backlog on supported
+        // desktop/server platforms. Connection admission remains separately
+        // bounded by HostAcceptorBounds::max_connections below.
+        let listener = socket.listen(128)?;
+        let semaphore = Arc::new(Semaphore::new(bounds.max_connections));
+        let overflow_dropped = Arc::new(AtomicU64::new(0));
+        let pairing_refused = Arc::new(AtomicU64::new(0));
+        let rate_limiter = Arc::new(PairingRateLimiter::new(bounds.pairing_rate));
+        let pairing = Arc::new(pairing);
+        let read_deadline = bounds.read_deadline;
+
+        let loop_advertised = advertised_address.clone();
+        let loop_overflow = overflow_dropped.clone();
+        let loop_pairing_refused = pairing_refused.clone();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => break,
+                    joined = connections.join_next(), if !connections.is_empty() => {
+                        if let Some(Err(error)) = joined {
+                            tracing::warn!(%error, "mob host acceptor connection task failed");
+                        }
+                        continue;
+                    }
+                    accepted = listener.accept() => accepted,
+                };
+                let (stream, source) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        // Tokio listeners may surface transient accept errors.
+                        // Exiting here would leave the daemon and its published
+                        // binding descriptor alive while ingress had silently
+                        // stopped. Retry under a small backoff so a persistent
+                        // descriptor never claims a dead listener after one
+                        // recoverable kernel error.
+                        tracing::error!(
+                            %error,
+                            retry_delay_ms = HOST_ACCEPTOR_ACCEPT_RETRY_DELAY.as_millis(),
+                            "mob host acceptor failed to accept a connection; retrying"
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = &mut shutdown_rx => break,
+                            () = tokio::time::sleep(HOST_ACCEPTOR_ACCEPT_RETRY_DELAY) => {}
+                        }
+                        continue;
+                    }
+                };
+                // Connection cap is enforced here, before any read, so an
+                // over-cap connection costs nothing beyond the accept.
+                let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                    loop_overflow.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        %source,
+                        "host acceptor connection cap reached; dropping connection"
+                    );
+                    continue;
+                };
+                let registry = registry.clone();
+                let pairing = pairing.clone();
+                let rate_limiter = rate_limiter.clone();
+                let advertised = loop_advertised.clone();
+                let pairing_refused = loop_pairing_refused.clone();
+                connections.spawn(async move {
+                    let _permit = permit;
+                    if let Err(err) = handle_host_connection(
+                        stream,
+                        source,
+                        &registry,
+                        pairing.as_ref().as_ref(),
+                        &rate_limiter,
+                        &pairing_refused,
+                        read_deadline,
+                        &advertised,
+                    )
+                    .await
+                    {
+                        tracing::debug!(
+                            %source,
+                            error = %err,
+                            "host acceptor connection ended with error"
+                        );
+                    }
+                });
+            }
+
+            // Stop kernel admission immediately. Keeping the listener alive
+            // while draining children would leave its backlog connectable even
+            // though no task polls `accept` anymore.
+            drop(listener);
+            // The listener is no longer polled. Retain ownership of accepted
+            // tasks and wait for their already-running, deadline-bounded
+            // exchanges so shutdown cannot return with a live pairing or demux
+            // task still holding transport/state references.
+            while let Some(joined) = connections.join_next().await {
+                if let Err(error) = joined {
+                    tracing::warn!(%error, "mob host acceptor connection task failed during shutdown");
+                }
+            }
+        });
+
+        Ok(HostAcceptorHandle {
+            local_addr,
+            advertised_address,
+            task: Some(task),
+            shutdown_tx: Some(shutdown_tx),
+            overflow_dropped,
+            pairing_refused,
+        })
+    }
+}
+
+/// Validate and reserve the host's address without listening for connections.
+/// The actual ephemeral address is available for descriptor publication.
+pub fn bind_host_acceptor(
     config: HostAcceptorConfig,
-) -> Result<HostAcceptorHandle, HostAcceptorError> {
+) -> Result<BoundHostAcceptor, HostAcceptorError> {
     let HostAcceptorConfig {
         listen_tcp,
         advertise_address,
@@ -957,8 +1105,17 @@ pub async fn spawn_host_acceptor(
             Err(reason) => Err(HostAcceptorError::InvalidAdvertiseAddress { address, reason }),
         })
         .transpose()?;
-    let listener = TcpListener::bind(listen_tcp).await?;
-    let local_addr = listener.local_addr()?;
+    let socket = if listen_tcp.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    // Match TcpListener::bind: Unix permits quick restart rebinding;
+    // Windows must not enable reuseaddr, which permits socket hijacking.
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(listen_tcp)?;
+    let local_addr = socket.local_addr()?;
     let advertised_address = match advertise_address {
         Some(address) => address,
         None => {
@@ -969,117 +1126,26 @@ pub async fn spawn_host_acceptor(
         }
     };
 
-    let semaphore = Arc::new(Semaphore::new(bounds.max_connections));
-    let overflow_dropped = Arc::new(AtomicU64::new(0));
-    let pairing_refused = Arc::new(AtomicU64::new(0));
-    let rate_limiter = Arc::new(PairingRateLimiter::new(bounds.pairing_rate));
-    let pairing = Arc::new(pairing);
-    let read_deadline = bounds.read_deadline;
-    // A connection kept open while trust rows are owed is cut by this same
-    // deadline, so a span never needs to outlast it.
-    registry.set_rows_owed_length(read_deadline);
-
-    let loop_advertised = advertised_address.clone();
-    let loop_overflow = overflow_dropped.clone();
-    let loop_pairing_refused = pairing_refused.clone();
-    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            let accepted = tokio::select! {
-                biased;
-                _ = &mut shutdown_rx => break,
-                joined = connections.join_next(), if !connections.is_empty() => {
-                    if let Some(Err(error)) = joined {
-                        tracing::warn!(%error, "mob host acceptor connection task failed");
-                    }
-                    continue;
-                }
-                accepted = listener.accept() => accepted,
-            };
-            let (stream, source) = match accepted {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    // Tokio listeners may surface transient accept errors.
-                    // Exiting here would leave the daemon and its published
-                    // binding descriptor alive while ingress had silently
-                    // stopped. Retry under a small backoff so a persistent
-                    // descriptor never claims a dead listener after one
-                    // recoverable kernel error.
-                    tracing::error!(
-                        %error,
-                        retry_delay_ms = HOST_ACCEPTOR_ACCEPT_RETRY_DELAY.as_millis(),
-                        "mob host acceptor failed to accept a connection; retrying"
-                    );
-                    tokio::select! {
-                        biased;
-                        _ = &mut shutdown_rx => break,
-                        () = tokio::time::sleep(HOST_ACCEPTOR_ACCEPT_RETRY_DELAY) => {}
-                    }
-                    continue;
-                }
-            };
-            // Connection cap is enforced here, before any read, so an
-            // over-cap connection costs nothing beyond the accept.
-            let Ok(permit) = semaphore.clone().try_acquire_owned() else {
-                loop_overflow.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(
-                    %source,
-                    "host acceptor connection cap reached; dropping connection"
-                );
-                continue;
-            };
-            let registry = registry.clone();
-            let pairing = pairing.clone();
-            let rate_limiter = rate_limiter.clone();
-            let advertised = loop_advertised.clone();
-            let pairing_refused = loop_pairing_refused.clone();
-            connections.spawn(async move {
-                let _permit = permit;
-                if let Err(err) = handle_host_connection(
-                    stream,
-                    source,
-                    &registry,
-                    pairing.as_ref().as_ref(),
-                    &rate_limiter,
-                    &pairing_refused,
-                    read_deadline,
-                    &advertised,
-                )
-                .await
-                {
-                    tracing::debug!(
-                        %source,
-                        error = %err,
-                        "host acceptor connection ended with error"
-                    );
-                }
-            });
-        }
-
-        // Stop kernel admission immediately. Keeping the listener alive
-        // while draining children would leave its backlog connectable even
-        // though no task polls `accept` anymore.
-        drop(listener);
-        // The listener is no longer polled. Retain ownership of accepted
-        // tasks and wait for their already-running, deadline-bounded
-        // exchanges so shutdown cannot return with a live pairing or demux
-        // task still holding transport/state references.
-        while let Some(joined) = connections.join_next().await {
-            if let Err(error) = joined {
-                tracing::warn!(%error, "mob host acceptor connection task failed during shutdown");
-            }
-        }
-    });
-
-    Ok(HostAcceptorHandle {
+    // Member identities may be registered during recovery. Keep their
+    // existing grace bound aligned with the configured connection deadline.
+    registry.set_rows_owed_length(bounds.read_deadline);
+    Ok(BoundHostAcceptor {
+        socket,
         local_addr,
         advertised_address,
-        task: Some(task),
-        shutdown_tx: Some(shutdown_tx),
-        overflow_dropped,
-        pairing_refused,
+        registry,
+        pairing,
+        bounds,
     })
+}
+
+/// Bind and immediately serve an acceptor whose consumers are already ready.
+/// Hosts with asynchronous startup use bind_host_acceptor and start later.
+#[allow(clippy::unused_async)] // Preserve the existing public asynchronous API.
+pub async fn spawn_host_acceptor(
+    config: HostAcceptorConfig,
+) -> Result<HostAcceptorHandle, HostAcceptorError> {
+    bind_host_acceptor(config)?.start()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1430,6 +1496,120 @@ mod tests {
         bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&payload);
         bytes
+    }
+
+    #[tokio::test]
+    async fn bound_host_acceptor_refuses_dials_until_started() {
+        let (registry, _owner) = registry_with_owner();
+        let bound = bind_host_acceptor(HostAcceptorConfig {
+            listen_tcp: "127.0.0.1:0".parse().expect("loopback address"),
+            advertise_address: None,
+            registry,
+            pairing: None,
+            bounds: HostAcceptorBounds::default(),
+        })
+        .expect("reserve host address");
+        let address = bound.local_addr();
+        assert_ne!(
+            address.port(),
+            0,
+            "the descriptor gets the actual reserved port"
+        );
+        let advertised = bound.advertised_address().to_string();
+        assert_eq!(advertised, format!("tcp://{address}"));
+
+        let (sender, _inbox) = sender_router(&Keypair::generate());
+        let recipient = Keypair::generate().public_key();
+        let peer = trust_recipient(&sender, "bound-host", &recipient, &advertised);
+        let connection = crate::router::ConnectionOfASend::default();
+        let sent = sender
+            .send_with_extras_observed(
+                peer,
+                uuid::Uuid::new_v4(),
+                test_message(),
+                None,
+                None,
+                crate::signed_extras::SignedKindExtras::default(),
+                &connection,
+            )
+            .await;
+        assert!(
+            matches!(sent, Err(crate::router::SendError::Io(ref error))
+            if error.kind() == std::io::ErrorKind::ConnectionRefused),
+            "a recovering host refuses the dial before any frame can leave: {sent:?}"
+        );
+        assert!(
+            !connection.was_made(),
+            "the typed request path can safely report not sent"
+        );
+
+        let acceptor = bound.start().expect("start serving the reserved address");
+        assert_eq!(acceptor.local_addr(), address);
+        assert_eq!(acceptor.advertised_address(), advertised);
+        let stream = TcpStream::connect(address)
+            .await
+            .expect("ready host accepts connections");
+        drop(stream);
+        acceptor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_bound_host_acceptor_releases_its_address_without_listening() {
+        let (registry, _owner) = registry_with_owner();
+        let bound = bind_host_acceptor(HostAcceptorConfig {
+            listen_tcp: "127.0.0.1:0".parse().expect("loopback address"),
+            advertise_address: None,
+            registry,
+            pairing: None,
+            bounds: HostAcceptorBounds::default(),
+        })
+        .expect("reserve host address");
+        let address = bound.local_addr();
+        drop(bound);
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .expect("failed startup releases its port");
+        drop(listener);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bound_host_acceptor_listen_collision_leaves_other_listener_alive() {
+        let (registry, _owner) = registry_with_owner();
+        let bound = bind_host_acceptor(HostAcceptorConfig {
+            listen_tcp: "127.0.0.1:0".parse().expect("loopback address"),
+            advertise_address: None,
+            registry,
+            pairing: None,
+            bounds: HostAcceptorBounds::default(),
+        })
+        .expect("reserve host address");
+        let address = bound.local_addr();
+        // Linux permits two reuse-enabled sockets to bind before either
+        // listens. Starting still has to report a competing listener.
+        let competitor = TcpSocket::new_v4().expect("competing socket");
+        competitor
+            .set_reuseaddr(true)
+            .expect("match existing reuse policy");
+        competitor.bind(address).expect("second bound socket");
+        let listener = competitor
+            .listen(128)
+            .expect("competing listener starts first");
+        match bound.start() {
+            Err(HostAcceptorError::Bind(error)) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+            }
+            Err(other) => panic!("wrong listen failure: {other}"),
+            Ok(acceptor) => {
+                acceptor.shutdown().await;
+                panic!("two acceptors cannot listen on the same address");
+            }
+        }
+        let client = TcpStream::connect(address)
+            .await
+            .expect("winner remains reachable");
+        let (server, _) = listener.accept().await.expect("winner still accepts");
+        drop((client, server, listener));
     }
 
     // ---- registry owner gate ----

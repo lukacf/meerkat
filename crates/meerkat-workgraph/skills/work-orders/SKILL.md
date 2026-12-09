@@ -6,7 +6,7 @@ requires_capabilities: [work_graph]
 
 # Work Orders
 
-Work order guidance, version 4. It applies when your tools include all the
+Work order guidance, version 5. It applies when your tools include all the
 native WorkGraph tools named here, starting with `workgraph_order_offer`.
 
 Use an order to hand off work; a message alone records no handoff. A
@@ -28,8 +28,8 @@ question needs no order. An order grants no access.
 - After an offer, say that the order stands and end your turn. Read it again
   with `workgraph_order_get` when you are told of it or asked about it,
   never in a loop.
-- When you start work, and whenever a party tells you of an order, call
-  `workgraph_order_pending`. Use `workgraph_order_accept` or
+- Call `workgraph_order_pending` once when your turn begins and when a party
+  tells you of an order, never in a loop. Use `workgraph_order_accept` or
   `workgraph_order_decline`; do not start ordered work before you accepted it.
 - Close with `workgraph_order_close`. `completed` needs evidence: attach it
   with `workgraph_add_evidence`, then pass its ids as `evidence_ids`. For

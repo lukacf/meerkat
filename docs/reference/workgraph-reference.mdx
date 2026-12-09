@@ -570,6 +570,87 @@ Snapshots are single-namespace atomic observations containing captured store
 time, event high-water mark, bounded items, included edges/attention bindings,
 and machine-derived `ready_item_ids`.
 
+## The SQLite Store And The Runtime
+
+A call on the SQLite WorkGraph store opens the store's file, checks its
+schema and runs one transaction. The store hands that work to a blocking
+thread and the caller awaits the answer, as the session, runtime and mob
+stores do with theirs. A call that waits for the file's write lock, or reads
+many rows, therefore holds no worker thread of the runtime and none of the
+tools beside it in its tool batch: the time recorded for such a tool
+(`duration_ms` of `tool_execution_completed`) holds none of the WorkGraph
+store work beside it.
+
+The WorkGraph tool calls of one session keep the order of the response they
+came in. Each is made once the one before it has its answer, reads included:
+a write that names the revision an earlier write of the same response leaves
+is admitted, and a read sees the writes before it. The adapter a session's
+WorkGraph tools are wrapped in when the session is built
+(`CurrentSessionWorkGraphToolDispatcher`) keeps that order. The calls of
+another session do not wait for it, and neither do the other tools of the
+response. The time recorded for a WorkGraph call, and its deadline, run from
+the response's dispatch, so they include the call's wait for the WorkGraph
+calls before it. A call cut by its deadline lets the next one start while
+its write may still complete behind it. An agent that is handed the bare
+tool surface (`WorkGraphToolSurface`) without that adapter has the store
+work of a response's calls run at the same time.
+
+- A transaction is not interrupted. A caller that is dropped while its call
+  runs (a tool call past its deadline, an aborted task) does not stop it:
+  the transaction runs to its end on its blocking thread.
+- With no tokio runtime in its context, a call runs on the caller's thread.
+
+Some calls still run their store work on the caller's thread, the wait for
+the file's write lock included. Such a call can hold a runtime worker, and
+the other calls of its tool batch, for that long:
+
+- A work order input that stands on an answer of the host: its commit runs
+  inside the host's hold. On a host of mob members (the mob crate's work
+  order host, a Meerkat Meta gateway) that is every offer, accept, decline,
+  withdrawal, closure and sever between members or exchange counterparts.
+- A keyed create under an admission fence of the host.
+- The responsibility register's tools (`workgraph_register_*`): the
+  register's store is not handed over.
+- The read by which `workgraph_wait` on a checklist and
+  `workgraph_wait_status` ask whether the store keeps named audiences.
+- The attention ledger.
+
+What each side holds when the caller of a write is dropped while the write's
+transaction runs:
+
+- The store holds the write whole, or nothing of it. The transaction runs
+  to its end and is one commit: an item with its event, and for an order
+  step the order, its ledger entry and its item part.
+- The caller holds no answer, as after a crash right after a commit: a
+  claim is held and an order step is recorded although nobody read the
+  answer. A tool call past its deadline is answered to the model as a
+  timeout, whether or not its write was made by then.
+- A repeat meets what the first write recorded. A write that names the
+  revision it read (an update, a claim, a release, a close, added evidence)
+  is refused as stale. An order step repeated under its input key writes
+  nothing and answers the receipt recorded first. A create repeated under
+  its key writes nothing and answers the item the key admitted. A create
+  with no key makes a second item.
+- The host can wait for the write. The store work of a task is counted by
+  the store work owner the task chose
+  (`meerkat_core::store_work::with_store_work_owner`) until the transaction
+  has returned, so a host that dropped the task awaits the owner's
+  `settled()` before it removes, restores or reopens the file.
+- When the runtime shuts down, a transaction that has begun runs to its end
+  where the runtime waits for its blocking threads. A call whose work no
+  blocking thread had begun is not run, and a caller still there is answered
+  `WorkGraphError::BackingStoreUnavailable`.
+
+A call that took one second or longer writes one WARN line to the host's log
+once it has ended, `workgraph store call was slow`. It carries `call` (`read`
+or `write`), `total_ms`, and the time of the call's parts: `open_ms` (the
+connection, with the wait for a maintenance fence), `schema_check_ms`, and
+`body_ms` (the transaction, with its wait for the file's write lock, and the
+close of the connection). `ended_in` names the part that was running when
+the call ended. One store writes at most one such line in ten seconds, and
+`slow_calls_not_reported_before` says how many slow calls it left out since
+the last one.
+
 ## Waits
 
 A wait records that somebody wants to be told when an item reaches a
@@ -731,21 +812,83 @@ A waiter that also holds the item at the deadline is owed both. The owner is
 the owner of the item the wait is on: the timeout of a wait on a checklist
 wakes no owner of an entry.
 
+A wake that is owed is delivered where a host wakes its recipient, and has
+an end where no host does.
+
+### Who a host wakes
+
+A wake's recipient is the wait's waiter, or the owner that held the item
+when the deadline passed. A host wakes three kinds of recipient:
+
+- **A session**: a session target, or an owner key of kind `session`.
+- **A mob member named by its member owner key**: kind `agent`, id
+  `mob/<mob_id>/agent/<agent_identity>`, where `<agent_identity>` is the
+  member's id as its mob's roster holds it. The waiter of a member's own
+  wait is recorded in this form.
+- **A mob member named by an agent key that holds a name alone**
+  (`{"kind": "agent", "id": "<name>"}`): what a member writes as `owner`
+  when it claims an item as itself. Such a key names no mob. The members of
+  a mob write to the WorkGraph realm of their mob (`mob.<mob_id>`) and to no
+  other, so the realm the wait is in names the mob. The host asks that mob's
+  host which member the name names, inside the fired occurrence that
+  delivers the wake. A name names the member whose id it is, and the member
+  whose id is the name written as a member id: a member named `team:alice`
+  is seated as `mk--team_calice`, and either spelling names it. Where
+  exactly one member is named, it is woken as a member named by its member
+  owner key is. A member of another mob that has the same name is never
+  woken.
+
+The key decides who is woken, and who wrote it does not: a claim one member
+makes under the name of another makes that other member the holder, and it
+is the member the claim names that is woken, not the member that made the
+call.
+
+In a mob's realm a holder is woken only when its key names a member of that
+mob: by its member owner key, or by a name alone that is the member's roster
+id or its name. A holder named by a member owner key is not woken in any
+other realm: the wait is told, and the wake ends as undeliverable seven days
+after the deadline. A holder that is a session is woken in every realm.
+
+A holder named by a name alone is woken only if the host can name it within
+seven days after the deadline; a member named by its member owner key has no
+such limit. So a member of a stopped mob that is named by a name alone gets
+its wake when the mob runs again within that time, and not after it. A host
+that starts treats the wakes it already owes by the same rule.
+
+A name that wakes nobody has an end: an agent key that holds a name alone in
+a realm that is no mob's, and a name that names no member of the mob of the
+wait's realm, or two. Nobody is woken for it, and its wake ends as
+undeliverable at the wait's deadline plus seven days, as
+[How a wake ends](#how-a-wake-ends) says.
+
+An owner key of kind `principal`, `label` or `mob` is one the host delivers
+no wake to. Nobody is woken for it, and its wake stays owed and listed as
+owed: no host ends it.
+
+A wake reports the state at the deadline: who held the item then, and that
+it was still open then. Nothing reads the item again when the wake is
+delivered, so the woken member reads the item before it acts on it.
+
 ### What a woken turn receives
 
 A wake is a prompt: `Your wait on work item <id> ended: the item closed.`,
-`Your wait on work item <id> ended: its deadline passed and the item is
-still open.`, or for the owner `A wait on work item <id>, which you hold,
-ended: <the same ending>.` A wait on a checklist reads `the checklist of
-work item <id>` in place of `work item <id>`. The ending is worded from the
-wake's reason and from what the wait waited for:
+`Your wait on work item <id> ended: its deadline passed and the item was
+still open then.`, or for the owner `A wait on work item <id>, which you
+held then, ended: <the same ending>.` A wait on a checklist reads `the
+checklist of work item <id>` in place of `work item <id>`. The ending is
+worded from the wake's reason and from what the wait waited for:
 
 | Wait | `condition_met` | `item_closed_first` | `deadline_passed` |
 |------|-----------------|---------------------|-------------------|
-| `closed` on the item | the item closed | (never) | its deadline passed and the item is still open |
-| `evidence` on the item | new evidence was added to the item | no new evidence was added before the item was closed | its deadline passed and the item has no new evidence |
-| `closed` on a checklist | the checklist is complete | the item itself was closed before the checklist was complete | its deadline passed and the checklist is not complete |
-| `evidence` on a checklist | an entry gained evidence | no entry gained evidence before the item itself was closed | its deadline passed and no entry gained evidence |
+| `closed` on the item | the item closed | (never) | its deadline passed and the item was still open then |
+| `evidence` on the item | new evidence was added to the item | no new evidence was added before the item was closed | its deadline passed and the item had no new evidence then |
+| `closed` on a checklist | the checklist is complete | the item itself was closed before the checklist was complete | its deadline passed and the checklist was not complete then |
+| `evidence` on a checklist | an entry gained evidence | no entry gained evidence before the item itself was closed | its deadline passed and no entry had gained evidence then |
+
+A deadline's ending is in the past tense: it says how the item stood when
+the deadline passed, and `which you held then` says who held it at that
+time. A wake can be delivered long after its deadline, and its words do not
+change with what happened to the item since.
 
 `the item closed` is said only to a wait for the close of the item itself.
 The prompt of a wait for evidence, and of a wait on a checklist, ends with
@@ -780,7 +923,7 @@ A wake that is owed ends in one of three ways, each recorded in the wait's
 | End | When |
 |-----|------|
 | Delivered | A host admitted the wake to its recipient and recorded it |
-| Undeliverable | One of two ways. A host positively states that the recipient is gone: an archived session, a retired member, a mob the host's own record says was destroyed. Ends once, at once; nobody is woken. Or the session host that holds a session states that it will never deliver a wake to it: the wake then waits, owed, for another host that serves the store, and ends at the stating host's first pass at or after the wait's deadline plus seven days |
+| Undeliverable | One of three ways. A host positively states that the recipient is gone: an archived session, a retired member, a mob the host's own record says was destroyed. Ends once, at once; nobody is woken. Or the session host that holds a session states that it will never deliver a wake to it. Or the recipient is named as a member and the host wakes no member for it ([Who a host wakes](#who-a-host-wakes)). In the second and third way the wake waits, owed, for another host that serves the store, and ends at the stating host's first pass at or after the wait's deadline plus seven days |
 | Owner not found | No host could find the owner at all (a session the session host has no record of; a member of a mob no mob host of the surface holds). Ends at the first pass, at or after the wait's deadline plus seven days, in which a host still does not find the owner. Nothing says the owner ended, so this is not undeliverable |
 
 Otherwise the wake stays owed and the host delivers it again, under the same
@@ -788,9 +931,16 @@ key, after a pause that starts at one second and doubles up to fifteen
 minutes. A stopped mob, a member that is retiring or broken, and a member
 between the retirement and the spawn of a respawn are owners a host holds:
 their wakes stay owed, however old, and are delivered when the owner can
-take them. A wake for a recipient of a kind the host delivers no wake to (an
-owner key that is neither a session's nor a mob member's) stays owed too;
-the receipt of `workgraph_wait` says so with `waiter_wake: "owed_only"`.
+take them (a member named by a name alone: within seven days after the
+deadline, as [Who a host wakes](#who-a-host-wakes) says). A wake for a
+recipient of a kind the host delivers no wake to (an owner key of kind
+`principal`, `label` or `mob`) stays owed too. A wake for a recipient that
+is named as a member, and for which the host wakes no member, does not stay
+owed for ever: it takes the third way into the undeliverable end. The
+receipt of `workgraph_wait` reads the form of the waiter's key alone: for a
+waiter that is neither a session nor named by a member owner key it says
+`waiter_wake: "owed_only"`, also where the waiter is named by a name alone
+that a mob host names when the wake is delivered.
 
 The second way into the undeliverable end is a statement about one host. A
 session host can state, before any delivery is asked, that a session is
@@ -836,6 +986,52 @@ differs: the host asks the delivery again by itself, after a pause that
 doubles from one second up to fifteen minutes, until the delivery admits the
 wake or the wake ends, so a host that can deliver after all (the session's
 other owner let go of it) delivers the wake before it ends.
+
+The third way is the host's statement that it wakes no member for a
+recipient that is named as one, and it is treated as the second is: the wake
+stays owed, the wait is told with the time a pass observes, the wait's
+carrier is armed for the wait's deadline plus seven days, and the first pass
+at or after that time that states it again ends the wake as undeliverable.
+An owner of kind `principal`, `label` or `mob` is not among them: its wait is
+told nothing, and its wake stays owed. Who states it differs:
+
+- **The owner key and the wait's realm say it**: an agent key that holds a
+  name alone in a realm that is no mob's; and the holder of the item named
+  by a member owner key, where the wait's realm is not the realm of that
+  member's mob. Every pass states it, and no mob host is asked.
+- **The mob host says it**: an agent key that holds a name alone, in the
+  realm of a mob, names a possible member. Outside a fired occurrence such a
+  wake waits for the wait's carrier, as a member's wake does, and the wait
+  is told nothing. Inside a fired occurrence the mob host of the wait's
+  realm is asked which member the name names. One member: it is woken. No
+  member, or two: the wait is told, and from then on a pass outside an
+  occurrence only keeps the carrier armed for the time the wake may end at.
+  Until then the name is asked for again only by an occurrence of the wait's
+  own timer or carrier (a host that starts arms the carrier once), not by
+  the occurrences of other waits: answering can load a mob that is stored
+  and not loaded, and a mob is not loaded again and again for a name it does
+  not hold. A member seated under the name before the wake ends is woken by
+  the next of those occurrences.
+- **The time says it**: a name is resolved only while the wait's deadline
+  plus seven days has not passed. From then on no mob host is asked whom a
+  name names, in any pass, and the first pass ends the wake as
+  undeliverable, whatever a mob host answered before. A wake that is
+  already that old when a host starts ends in the host's first pass.
+
+A mob host that holds the mob and cannot read its membership now (the mob
+is stopped, or could not be read) is asked again after the host's pause, as
+a member that cannot be woken now is: such a wake stays owed and is
+delivered when the mob runs again, if that is before the wait's deadline
+plus seven days. A mob that is stored and not loaded is loaded for the
+question, as a delivery to one of its members loads it. One that states no
+fact about the name (a host that wraps another and does not pass the
+question on) is asked whether it holds the mob, as for a member's delivery:
+where it states that it does not, the wake is left to age as a member's
+wake of such a mob is; where it cannot say, the wake stays owed and nothing
+is armed for it. Either way it ends as undeliverable once the seven days
+have passed. A host with no mob host at all answers that the name names no
+member. A host whose schedule mandate gate refuses the wake tells the wait
+nothing, and there the wake stays owed for the refusal.
 
 Every host answers a wake's delivery by one rule. A cause that no later pass
 of that host mends is answered as above: the wait is told and the wake ends
@@ -966,8 +1162,11 @@ it when every wake of the wait has ended. The host also arms the carrier, in
 place, for a wake that waits out the seven days of an owner no host finds:
 it is due when that wake may end, and its occurrence asks for the owner once
 more and ends the wake then. It arms the carrier the same way for a
-session's wake whose host states it will never deliver it. No carrier is
-armed for a wake the host's schedule mandate gate refuses. A carrier is the
+session's wake whose host states it will never deliver it, and for a wake to
+a recipient that is named as a member and for which the host wakes no
+member. No carrier is armed for a wake to an owner of kind `principal`,
+`label` or `mob`, which does not end, nor for a wake the host's schedule
+mandate gate refuses. A carrier is the
 host's object, not the caller's, as the timer is: a caller's schedule tools
 show neither.
 
@@ -1030,14 +1229,48 @@ schedule on it or retarget one to it`.
   process does not know the timer. Both rows fire nothing, no caller's door
   lists or reads them, and the next pass that looks among the schedules for
   a carrier deletes them.
-- **A member of a mob no host holds.** A member's wake whose mob no host of
-  the surface holds stays owed and ends, as owner not found, at the first
-  pass that asks for the mob at or after the wait's deadline plus seven
-  days; it never ends as undeliverable. Where the host
+- **A member of a mob no host holds.** The wake of a member named by its
+  member owner key whose mob no host of the surface holds stays owed and
+  ends, as owner not found, at the first pass that asks for the mob at or
+  after the wait's deadline plus seven days; it never ends as undeliverable.
+  Where the host
   cannot say whether it holds the mob (a host that wraps the mob host and
   does not pass the question on), such a wake does not age: it stays owed
   until a host that can answer serves the store. A mob that is stored and
-  not loaded is held.
+  not loaded is held. A holder named by a name alone in the realm of such a
+  mob ends as undeliverable at that time, as every such holder does.
+- **A holder named by a member owner key is woken in one realm.** The
+  holder's wake is delivered only where the wait is in the realm of that
+  member's mob. In any other realm it wakes nobody and ends as undeliverable
+  at the wait's deadline plus seven days, whether or not a mob of the host
+  holds the member.
+- **A holder named by a name alone is looked for in one mob.** An agent key
+  that holds a name and no mob is resolved in the mob whose realm the wait
+  is in, and in no other. A member's own claim is there, because a member's
+  tools write to the realm of its mob. An item of any other realm that is
+  held under such a key wakes nobody, also where a mob of the host has a
+  member of that name; its wake ends as undeliverable at the wait's
+  deadline plus seven days.
+- **A holder named by a name alone is woken within seven days or not at
+  all.** Once the wait's deadline plus seven days has passed no host is
+  asked whom the name names, so a member whose mob was stopped for longer,
+  and a wake that is older when a host starts, is not woken: the wake ends
+  as undeliverable. A member named by its member owner key is woken however
+  late its mob runs again.
+- **The name decides who is woken and nothing else.** What a wake tells its
+  recipient is judged by the audiences the host gives the key the wait
+  records, as for every wake. For a member a name names it is judged once
+  more by the audiences the host gives that member under its member owner
+  key, as the member's own tool calls are bound, and the member is told what
+  both are given: the member lends the name nothing, and the name lends the
+  member nothing. Where the host gives either of them no audience, the wake
+  for an item that has one says that a wait on the item ended, without the
+  cause.
+- **A mob host that does not say which member a name names.** A host that
+  wraps a mob host and does not pass that question on states no fact about
+  the name. Such a wake is told to no wait and stays owed until the wait's
+  deadline plus seven days, when it ends as undeliverable. The stock hosts
+  answer.
 - **A host's statement that it will never deliver a wake is about that host
   alone.** A help session that is live in another process on the same store
   is stated as never delivered by a host where it is not live, and the wake
@@ -1127,8 +1360,11 @@ Each door answers the same rows (`WorkWaitStatusRow`), one per wait:
 
 A wake word is `not_owed` (the wait owes no such wake), `owed` (the wait ended
 and no host has delivered the wake yet), `delivered`, `undeliverable` (the
-recipient is durably gone, so the wake ended) or `owner_not_found` (no host
-found the owner for the whole age a wake is kept). A row holds nothing else:
+wake ended with nobody woken: its recipient is durably gone, or no host
+delivers a wake to it and the wait's deadline plus seven days has passed) or
+`owner_not_found` (no host found the owner for the whole age a wake is
+kept). `owed` is not a promise of a delivery: the wake of a recipient no
+host wakes reads `owed` until its end. A row holds nothing else:
 no waiter, no owner, no realm and no text of the item.
 
 `until`, `on`, `state`, `ended_by` and the two wake words are status words
@@ -2050,6 +2286,13 @@ operation.
 
 The Memory store and the SQLite store serve orders. A store that does not
 answers every order tool `capability_unavailable`.
+
+On main after 0.9.21, a SQLite list that names a party filters candidate
+orders before decoding them. The decoded parties still decide which orders
+match; visibility and stored data are unchanged. An incompatible order
+that the filter excludes cannot break the list. Errors in candidate rows,
+including invalid JSON, can still fail the read. A service read that names
+no party does not use this filter.
 
 **The acting party is never an argument.** Every order tool acts as the party
 the host bound. No tool has a field for it, and a call that adds one
@@ -3204,7 +3447,7 @@ given outside its place in the order above is the caller's fault
 ### What an agent is told about work orders
 
 An agent whose tools include the order tools is told how to use them by the
-product itself. The text is the builtin skill `work-orders` (about 590
+product itself. The text is the builtin skill `work-orders` (about 600
 tokens), and it is versioned: `WORK_ORDER_GUIDANCE_VERSIONS` in
 `meerkat-workgraph` holds each version with the digest of its text. No host,
 mob definition or caller passes it. The factory gives it automatically only
@@ -3213,6 +3456,14 @@ get, pending, accept, decline, close and list for orders, plus
 `workgraph_add_evidence` for the item. Keeping `workgraph_order_offer` alone
 is not enough. A host callback with the same name as a missing native tool
 does not substitute for it.
+
+Version 5 of the skill (on main after 0.9.21) bounds repeated reads. An offerer reads its
+order again when it is told of it or asked about it. An acceptor reads the
+offers made to it (`workgraph_order_pending`) once when its turn begins and
+when a party tells it of an order. Neither read is made in a loop: an offer
+and a closure wake nobody, and the text tells each party to tell the other
+in a message. A host whose own instructions name these tools should keep to
+the same occasions.
 
 - **A new session** reads the text in its first prompt, as a preloaded skill,
   and its build records `work-orders` among the session's active skills. A

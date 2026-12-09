@@ -849,6 +849,35 @@ async fn the_probe_answers_ready_between_the_retire_and_the_spawn_of_a_respawn()
     );
 }
 
+/// Between the retirement and the spawn of a respawn a member is still the
+/// member its name names. The mob host reads a name through the standing a
+/// delivery to the member reads, so in that window, where the roster holds
+/// no entry for the member, the name is not answered as naming no member:
+/// the wake of a holder named by it is not told to its wait as one nobody
+/// is woken for. After the respawn the name names the member as before.
+#[tokio::test]
+async fn a_name_names_its_member_between_the_retire_and_the_spawn_of_a_respawn() {
+    use meerkat::surface::MobMemberNamed;
+
+    let hosted = hosted("naming-respawn").await;
+    hosted.seat("worker-1").await;
+    let the_member = MobMemberNamed::Member {
+        member_id: "worker-1".to_string(),
+    };
+    let named = || hosted.host.member_named(hosted.mob_id.as_str(), "worker-1");
+    assert_eq!(named().await, the_member, "while the member is seated");
+
+    let (gate, respawn) = held_respawn(&hosted).await;
+    assert_eq!(
+        named().await,
+        the_member,
+        "between the retirement and the spawn of its respawn"
+    );
+
+    finish_respawn(&hosted, &gate, respawn).await;
+    assert_eq!(named().await, the_member, "after the respawn");
+}
+
 /// An identity entry outlives its member's retirement by its host: it stays
 /// unseated, owed its seat. Its probe answers ready, not missing, and a
 /// scheduled prompt to it is deferred with nothing recorded.

@@ -1300,6 +1300,58 @@ pub struct GatingResolutionNotice {
     pub cause: String,
 }
 
+/// How the gating owner stands on one pending id
+/// ([`MetaRuntimeHandle::gating_request_standing`]). A notice of a request's
+/// end reaches only the observers registered when it ends, so a component
+/// that staged work behind a request and starts to listen later reads this
+/// to learn of an end it did not hear.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GatingRequestStanding {
+    /// The request is pending.
+    Held {
+        /// Its deadline has passed, and no call has ended it yet: the next
+        /// call that applies deadlines ends it as a timeout.
+        deadline_passed: bool,
+    },
+    /// The request ended.
+    Ended {
+        /// The notice its end delivered, rebuilt from the audit row the end
+        /// left.
+        notice: GatingResolutionNotice,
+        /// For an approval, what the audit shows of who made it; `None` for
+        /// any other end.
+        approval: Option<GatingRecordedApproval>,
+    },
+    /// The owner holds no request under the id and keeps no audit row of
+    /// its end: a request it was never told of, one dropped at the bound on
+    /// pending requests, or one whose end has left the bounded audit.
+    NotKnown,
+}
+
+/// What the gating audit shows of who approved a request, against the
+/// approver the request named when it was raised. The owner refuses a
+/// decision made as another approver than the one a request names, and a
+/// decision that names nobody, and records the approver of each decision,
+/// so the audit it writes shows [`Self::AsRequested`]. An earlier
+/// release's owner took a host decision under an empty approver id, which
+/// reads as [`Self::ApproverNotOnRecord`]. A component that applies an
+/// approval it did not hear, from the audit alone, checks this first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GatingRecordedApproval {
+    /// The row of the approval names who made it, and the request named
+    /// that approver or none.
+    AsRequested,
+    /// The approval was made as another id than the request named.
+    NotAsRequested,
+    /// The row of the approval names no approver, or an empty or blank
+    /// one: who made it is not told, whether the request named an approver
+    /// or not.
+    ApproverNotOnRecord,
+    /// The row of the request's creation has left the bounded audit: which
+    /// approver the request named is not told.
+    RequestNotOnRecord,
+}
+
 pub trait GatingResolutionObserver: Send + Sync {
     fn on_gating_resolution(&self, notice: &GatingResolutionNotice);
 }
@@ -1328,6 +1380,12 @@ impl GatingResolutionObservers {
 /// that receive them. Observers may edit access or take other owners, so a
 /// caller holding an access decision fence or the owner must deliver after
 /// releasing them.
+///
+/// The observers are told in the order the batches are delivered. A batch
+/// holds no notice where the owner handed its notices over itself, in the
+/// order they were decided: an owner of a runtime that keeps its gating
+/// state across restarts does, and tells them once that state is written.
+/// Delivering such a batch tells nobody.
 #[must_use = "deliver the notices after releasing guards"]
 pub struct GatingNoticeBatch {
     notices: Vec<GatingResolutionNotice>,
@@ -1348,7 +1406,10 @@ impl GatingNoticeBatch {
 /// closed instead of reusing, wrapping or saturating an identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatingIdUnavailable {
-    /// No owner epoch: the platform's entropy source failed at boot.
+    /// No owner epoch. Either the platform's entropy source failed at boot,
+    /// or the owner belongs to a candidate launch: such an owner holds no
+    /// epoch, so a decision or a withdrawal made in the candidate's own
+    /// process is answered with this and leaves the request pending.
     EpochUnavailable,
     /// The owner's sequence cannot cover the operation.
     SequenceExhausted,
@@ -1383,7 +1444,8 @@ pub enum GatingDecideError {
         expected: String,
         provided: String,
     },
-    /// An authenticated decision named no principal.
+    /// A decision named nobody: an authenticated decision without a
+    /// principal, or a host decision under an empty or blank approver id.
     EmptyPrincipal,
     /// Escalation has no configured successor for this entry; it stays pending.
     NoEscalationRoute {
@@ -1502,14 +1564,25 @@ pub struct MetaRuntimeHandle {
     delivery_idempotency_by_delivery: BTreeMap<String, Vec<String>>,
     delivery_rate_window_counts: BTreeMap<DeliveryRateWindowKey, u32>,
     /// This owner's random epoch, carried by every gate identity it mints.
-    /// `None` when entropy was unavailable at boot: minting then fails.
+    /// `None` when entropy was unavailable at boot, and on a frozen owner
+    /// (`freeze_gating`): minting then fails.
     gating_epoch: Option<String>,
+    /// Whether this owner is frozen (`freeze_gating`): it holds the gating
+    /// state it was restored from and changes none of it.
+    gating_frozen: bool,
     /// Next sequence under `gating_epoch`; starts at 0 for every owner.
     gating_sequence: u64,
     gating_pending: BTreeMap<String, GatingPendingEntry>,
     gating_pending_order: Vec<String>,
     gating_audit: Vec<GatingAuditEntry>,
     gating_resolution_observers: GatingResolutionObservers,
+    /// Where this owner hands the ends of its operations over instead of
+    /// telling them, in a runtime that keeps its gating state across
+    /// restarts: they are told once the state that records them is
+    /// written, in the order they were decided
+    /// ([`crate::gating_persistence::EndsToldOnceStored`]). `None` for an
+    /// owner no runtime set it for.
+    gating_ends_told_once_stored: Option<Arc<crate::gating_persistence::EndsToldOnceStored>>,
     /// Notices queued by the current operation; delivered when it finishes.
     gating_notice_queue: Vec<GatingResolutionNotice>,
     gating_escalation_routes: GatingEscalationRoutes,
@@ -1900,13 +1973,13 @@ const GATING_APPROVAL_TIMEOUT_DEFAULT_MS: u64 = 60_000;
 /// next gating RPC and is replaced with a `timeout_fallback` SafeDraft before
 /// any approver can act — R3 approval can never complete. 1 second is the floor
 /// that keeps a `PendingApproval` outcome actually approvable.
-const GATING_APPROVAL_TIMEOUT_MIN_MS: u64 = 1_000;
+pub(crate) const GATING_APPROVAL_TIMEOUT_MIN_MS: u64 = 1_000;
 /// Upper bound on a caller-supplied R3 approval timeout. Without it a huge
 /// `approval_timeout_ms` makes `created_at_ms.saturating_add(timeout_ms)`
 /// saturate to `u64::MAX`, so `now_ms >= deadline_at_ms` is never true and the
 /// pending approval can never time out to a safe draft. 7 days is far beyond
 /// any real human-approval window.
-const GATING_APPROVAL_TIMEOUT_MAX_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+pub(crate) const GATING_APPROVAL_TIMEOUT_MAX_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const GATING_AUDIT_MAX_RETAINED: usize = 512;
 /// Format tag of newly minted gate identities, `gate-<kind>-v2-<epoch>-<sequence>`.
 const GATING_ID_FORMAT: &str = "v2";

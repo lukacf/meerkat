@@ -761,7 +761,9 @@ release jobs run no
 rust-cache step, `build-windows-cross` restores the Windows SDK cache only
 for a caller that saves it (release.yml does not), the BuildBuddy release
 jobs pass `repository-cache: "false"` and the full-graph validation
-passes `buildbuddy.yml` `repository_cache: "false"`.
+passes `buildbuddy.yml` `repository_cache: ${{ 'false' }}` (an expression,
+so that the input, whose type is string, gets a string under every reading
+of the value).
 No workflow saves that cache on a dispatch-like run either
 (`release-binaries-check.yml` and `release-turbo-s.yml` only restore it).
 The doctor reads release.yml, the local actions it calls and, with the

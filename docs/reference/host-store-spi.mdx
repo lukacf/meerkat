@@ -63,7 +63,7 @@ pub trait HostStore: Send + Sync {
 
 | Operation | What it does |
 |-----------|--------------|
-| `acquire_fence(mode)` | Answers a token higher than any acquired before in the realm, in either mode and to any caller (a takeover of the caller's own recorded lease included), durably, and records the new holder's lease. With `AcquireMode::Exclusive`, a live holder makes it answer `Held`. With `AcquireMode::Takeover`, it supersedes any holder and reports what remained of that holder's lease in `FenceGrant::superseded_lease` (zero when no holder was live) |
+| `acquire_fence(mode)` | Answers a token higher than any acquired before in the realm, in either mode and to any caller (a takeover of the caller's own recorded lease included), durably, and records the new holder's lease. With `AcquireMode::Exclusive`, a live holder makes it answer `Held`. With `AcquireMode::Takeover`, it supersedes any holder and reports what remained of that holder's lease in `FenceGrant::superseded_lease` (zero when no holder was live). An exclusive grant carries zero there, with two exceptions, each for a lease that nobody holds: where the highest granted token's own lease has lapsed and your store still counts a lease for a token below it (a renew it wrote before it refused it), the grant may carry what remains of that lease; and where the acquire voids a grant that an earlier call on the same handle was not returned (see [Fence Leases](#fence-leases)), it may carry what remains of the voided grant's lease. Core waits it out at an open |
 | `renew_fence(token)` | Confirms that no token higher than `token` was granted, and records a new lease for its holder from now, also when that holder's last lease has lapsed. Answers `FencedOut` when a higher token was granted |
 | `fence_timing()` | The renew interval and the lease this store records (see [Fence Leases](#fence-leases)). Defaults to `FenceTiming::default()` |
 | `load_head(scope)` | The scope's visible head as a `VersionedHead { version, commit_id, head }`, or `None` when the scope was never created or was deleted |
@@ -138,14 +138,16 @@ truncates a value and never commits part of a change.
 | `HostStoreError` | Meaning | Applied |
 |------------------|---------|---------|
 | `Conflict { scope, current }` | The store refused the batch at commit: `scope` is at version `current` (`None`: it does not exist), not at the update's `previous`. Only a store that meets obligation 4 at commit answers it. A store that meets obligation 4 by failing the load answers it to a load: `current` is then the version that holds the two batches, the one its listing reports (see [A Conflicted Scope](#a-conflicted-scope)) | Nothing |
-| `FencedOut { current }` | A token higher than the caller's was granted. `current` names a token your store granted, never one that an unfinished acquire has yet to be given. Answered by `renew_fence`, and by `commit` (obligation 5) | Nothing |
+| `FencedOut { current }` | A token higher than the caller's was granted. The answer is final for the caller's token: your store never again applies a batch under it or gives its holder a lease. `current` names the highest token whose grant stands when the answer is made, never one that an unfinished acquire has yet to be given and never one your store voided. It does not say that anyone holds that token. Answered by `renew_fence`, and by `commit` (obligation 5) | Nothing |
 | `Indeterminate(detail)` | The outcome is unknown: the batch may or may not have landed | Unknown |
-| `Invalid(detail)` | The request breaks a limit or is malformed | Nothing |
-| `Unavailable(detail)` | The store cannot be reached or cannot serve now | Nothing of a batch; an acquire is granted no token; a renew gives its caller no lease |
-| `Held { holder, remaining }` | An exclusive acquire found a live holder, whose recorded lease lasts `remaining` longer. Answer it exactly, never rounded down and never beyond the lease you declared: Core waits a holder out for it | Nothing acquired |
+| `Invalid(detail)` | The request breaks a limit or is malformed. Also the answer of a store that binds a token to its handle, for a renew of the current token, or a commit under any token, presented on a handle that was not returned it (see [Fence Leases](#fence-leases)) | Nothing |
+| `Unavailable(detail)` | The store cannot be reached or cannot serve now | Nothing of a batch; an acquire holds no token (a grant its call had written is voided, see [Fence Leases](#fence-leases)); a renew gives its caller no lease |
+| `Held { holder, remaining }` | An exclusive acquire found a live holder, the highest token whose grant stands when the answer is made, whose recorded lease lasts `remaining` longer. Answer it exactly, never rounded down and never beyond the lease you declared: Core waits a holder out for it | Nothing acquired |
 
-Answer `Unavailable` only when nothing of a batch was applied, and to an
-acquire only when no token was granted. A renew that answers it gives its
+Answer `Unavailable` only when nothing of a batch was applied. An acquire
+that answers it holds no token: where its call had written a grant, void
+that grant as [Fence Leases](#fence-leases) says, at once where you can and
+otherwise no later than that handle's next acquire. A renew that answers it gives its
 caller no lease; a lease your store recorded before it refused the renew may
 still count for other processes, for no longer than the lease you declared.
 When you cannot tell whether a commit landed, answer `Indeterminate`: Core
@@ -253,7 +255,8 @@ updates or transactions.
    whose commit point comes later never becomes visible. Every batch whose
    commit point comes before the acquire stays visible, whether or not its
    writer saw the acknowledgement: a load after the acquire shows it. The
-   store refuses such a batch at commit with `FencedOut`. The writer learns
+   store refuses such a batch at commit, with `FencedOut` on the handle that
+   was returned the batch's token. The writer learns
    there that another process holds the realm: Core ends its runs, and
    tells the callers waiting on them that the store keeps their inputs for
    the new owner.
@@ -283,7 +286,10 @@ A store meets obligation 4 either at commit, answering `Conflict`, or at
 load. Refused at commit, or losing to a fixed rule at load, the conflicting
 batch is not part of the realm. A scope whose load fails with a typed
 conflict is neither batch's: Core quarantines it and serves the rest of the
-realm (below). A store meets obligation 5 at commit, answering `FencedOut`.
+realm (below). A store meets obligation 5 at commit, answering `FencedOut`
+on the handle whose acquire returned the batch's token; on a handle that was
+never returned that token it may refuse the batch as `Invalid` instead (see
+the renewing rule of Core's writer under [Fence Leases](#fence-leases)).
 
 ### A Conflicted Scope
 
@@ -505,6 +511,38 @@ is answered as any acquire is, with a grant or with `Held` naming a granted
 token whose lease is live, never with `Unavailable` because that acquire is
 unfinished.
 
+A grant that no call returned is held by nobody: its call was dropped, or
+answered an error after the grant was written, or voided the grant itself
+and went on to a higher token (a takeover that meets a higher claim may
+write two numbers in one call). Your store may let such a grant stand until
+its lease lapses, or void it. Where the call answered an error, void that
+grant at once where you can, and otherwise no later than that handle's next
+acquire; a store that cannot tell whether the grant was written treats it as
+written. Until it is voided the grant stands, held by nobody, and other
+handles may answer `Held` for it until its lease lapses or a higher grant
+supersedes it. That handle's next acquire is the latest point because a
+stopped writer of Core acquires again on the handle it was opened with, and
+takes a holder it does not know for another writer unless an acquire of its
+own timed out. A void takes back that one grant and nothing else:
+
+- the voided token is never granted again and is named in no later answer,
+  and every later grant is above it;
+- no batch is applied and no lease recorded under it;
+- a lower token that was answered `FencedOut` stays refused: `Unavailable`
+  at a commit and at a renew while no token above it is granted,
+  `FencedOut` again once one is. A lower token that was never answered
+  `FencedOut` may be served again or stay refused the same way. Core does
+  not wait to find out: a writer whose renew answered `Unavailable`, or did
+  not answer in time, acquires again whether or not your store would have
+  served its token later, and one that was answered `FencedOut` stops until
+  its realm is opened again;
+- the lease recorded for a lower token counts to its own end, in a `Held`
+  answer and in the `superseded_lease` of a takeover.
+
+A grant that a call returned is never voided. The lines above rest on this
+one: only because no caller was ever returned the voided token is it
+certain that nothing was written under it.
+
 ### Core's Writer Rules
 
 The store relies on Core keeping these rules:
@@ -554,6 +592,15 @@ The store relies on Core keeping these rules:
   It answers `FencedOut` only for a token that was superseded, refuses one
   it never issued, and answers `Unavailable` where it cannot serve the renew
   now (an unfinished acquire above the token is one such case).
+  Core presents a token only on the handle whose acquire returned it. On
+  any other handle a store may refuse, as `Invalid`, a renew of the current
+  token, and a commit under any token, superseded or not. This relaxes what
+  releases up to 0.9.21 said, with no word about handles: that a renew of
+  the current token succeeds, and that a commit under a superseded token
+  answers `FencedOut` (obligation 5). A renew of a superseded token answers
+  `FencedOut` naming the current one on every handle, as before; for a
+  commit, `FencedOut` binds on the handle whose acquire returned the batch's
+  token.
   A stop is a pause, not a failure: a run that reaches a model call or a
   tool call while the holder is stopped waits for that fresh acquire, for
   at most one self-fence window plus the acquire's own timeouts (its two
@@ -820,7 +867,24 @@ realm, which starts empty:
   store that decides between two batches for one version only when it
   folds its batches, so that the conflict row sees what such a store's
   loads and listings show once it folded. A store that cannot fold on
-  demand proves its conflict listing in its own tests.
+  demand proves its conflict listing in its own tests;
+- `further_acquire_drops`, optional (by default it names none), names
+  further points at which the row "An acquire dropped part way" drops an
+  acquire, after its pass at the acquire's first wait:
+  `AcquireDrop::AfterWakes(n)`, at the wait after `n` wakes of the acquire,
+  or `AcquireDrop::After(duration)`, after a time, as Core's timeout drops
+  it (native targets only). The row runs once more for each point, and each
+  run lets every lease lapse once more, twice for a store whose refused
+  renew leaves a lease, and once more where a grant of an earlier dropped
+  acquire holds the fence before the drop point. Name the points where
+  your acquire stands between its store calls;
+- `row_note`, optional (by default it prints to standard error, where a
+  test run shows it with `--nocapture`; on wasm32 that leads nowhere a
+  test shows, so a factory there keeps the lines itself), takes one line
+  for each answer
+  that row took from your store: where the acquire was dropped, what the
+  holder's own token was answered, who held the fence next. A pass says
+  nothing else about the path the row took.
 
 A process that stopped also acquires the fence again on its own handle, as
 Core's writer does after a failed renew: a handle keeps nothing it listed
@@ -828,9 +892,12 @@ under one grant for the next. The chapter kills a process by dropping its
 handle, with any commit it has in flight. On main after 0.9.21 the chapter
 also polls one exclusive acquire once. If it is pending, the chapter drops it
 and later acquires again on the same handle, as Core does after a timeout.
+It does the same once more at each further point your factory names
+(`further_acquire_drops`), where it drops the acquire later.
 Passing the 0.9.21 chapter does not exercise this case. Where an obligation can be met at
 commit or at load, it accepts both, except obligation 5: a commit under a
-superseded token must answer `FencedOut`, so a store that fences only at load
+superseded token, on the handle that was returned that token, must answer
+`FencedOut`, so a store that fences only at load
 fails the chapter. Every listing it reads takes both lists of each page: at
 most `limit` entries a page across them, each list in name order, every name
 once across pages and lists, and a page with no entry ends the listing.
@@ -850,7 +917,7 @@ Its rows run in order:
 | Retry | A commit id sent again acts once, from the same handle or a new one |
 | Rows, removal and listing | Rows keep stable indices through truncation and drops, removal takes effect with its batch, listings page every visible scope once in name order, and a batch at the size limits lands byte-exact |
 | Relisting after a re-acquire | A process that acquires again on its own handle lists every batch another process committed meanwhile (creates, updates and deletes over several kinds, a kind of several pages, the four kinds listed at once), and its next listing shows its own next commit |
-| An acquire dropped part way | Once every lease lapsed, the holder's exclusive acquire on its own handle is polled once and dropped, as Core drops an acquire of its re-acquire at its timeout. The store then says what the dropped call left by how it answers a commit and a renew of the holder's own token: it serves them (no higher token is granted, and the renew makes the holder's lease live), or answers `Unavailable` (an unfinished acquire stands above the token, no higher token is granted, nothing of the batch was applied and the renew gave its caller no lease), or answers `FencedOut` naming the token it granted the dropped call, which renews as the current token does. After `Unavailable` a new process acquires exclusively, and the unfinished acquire does not stand in its way: it is granted, or held by a higher token the store granted meanwhile, so that a lease is live in every case; where the refused renew left a lease that other processes count, it is first held by the holder's own token, and acquires again once every lease lapsed again. The handle's next exclusive acquire then answers `Held` naming the live holder or a later one, never a grant: not the grant the dropped call was given, and not one decided on what the dropped call read. The takeover after it answers a token above every token the store named, with the holder's remaining lease. A commit acknowledged while no higher token was granted stays visible to the end, and a refused one shows nowhere. An acquire that answers at its first poll is not dropped, and the row checks nothing more. A pass is necessary, not proof: Core's timeout can drop an acquire at any of its waits, and the row drops it at the first. It sees what a handle keeps only as far as the acquire got by then, and nothing of an acquire that first waits before it has read or written anything, so your store's acquire must meet the rule of `HostStore::acquire_fence` at every wait by its own argument |
+| An acquire dropped part way | Once every lease lapsed, the holder's exclusive acquire on its own handle is dropped part way, as Core drops an acquire of its re-acquire at its timeout: at its first wait, and in one more pass of the row at each further point your factory names (`further_acquire_drops`). The store then says what the dropped call left by how it answers a commit and a renew of the holder's own token: it serves them (no higher token is granted, and the renew makes the holder's lease live), or answers `Unavailable` (nothing of the batch was applied and the renew gave its caller no lease), or answers `FencedOut` naming a token above the holder's. A token that was answered `FencedOut` is never accepted again: a renew after a commit that answered it does not succeed, and the same commit sent again does not land. The row was not returned the token such an answer names, so it never presents that token for a renew and rests no step on it, and the commit and the renew may name different tokens. After a renew that did not succeed a new process acquires exclusively, and the unfinished acquire does not stand in its way: it is granted, or it is held by a token above the holder's, the dropped call's grant, and then takes the fence over, so that the lease of a token a call was returned is live in every case; where the refused renew left a lease that other processes count, the new process is first held by the holder's own token, and acquires again once every lease lapsed again. The handle's next exclusive acquire then answers `Held` naming that live holder or a later one, never a grant: not the grant the dropped call was given, and not one decided on what the dropped call read. The takeover after it answers a token above every token the store named or returned, with the live holder's remaining lease, and a commit that carries a token the store named and no call was returned does not land after it. A commit acknowledged while no higher token was granted stays visible to the end, and a refused one shows nowhere. An acquire that answers before its drop point is not dropped, and that pass checks nothing more. The leases a pass lets lapse may let through an acquire that an earlier pass dropped: the pass's acquire is then held by that grant before its drop point, the holder takes the fence over, every lease lapses again, and the pass starts again at the same point. Your store may answer that state itself: its acquire voids the grant the earlier call on that handle was not returned and grants above it, carrying what remained of the voided grant's lease, never more than the lease your store declared; the token the holder held then renews `FencedOut` naming that grant, the holder goes on under it, every lease lapses again, and the pass starts again at the same point. The row cannot tell that answer from a grant that carries a lease no grant left, and takes both as long as the lease carried is no longer than the lease your store declared. It takes either answer for a late grant only once it has dropped an acquire, and at most four times in one pass, both counted together, a bound of its own. Before it has dropped one, no call of the row is unanswered, and an acquire held by a higher token fails, and so does a grant that carries a lease, as it does wherever the chapter acquires once every lease lapsed. The row does not count the tokens your store names. A pass is necessary, not proof: Core's timeout can drop an acquire at any of its waits, and each pass sees what a handle keeps only as far as the acquire got by its drop point. Dropped at its first wait, an acquire that first waits before it has read or written anything shows nothing of it, so name the points where your acquire stands between its store calls, and hold your acquire to the rule of `HostStore::acquire_fence` at every wait by its own argument. The row tells your factory each answer it took (`row_note`) |
 | Independence | Over 200 scopes commit concurrently without a stall |
 | Stalled commit | A commit held in flight on one scope does not hold up a commit on another |
 | Superseded token refused at commit | A commit under a superseded token answers `FencedOut` naming the current token, every time, never `Ok`, and shows nowhere |

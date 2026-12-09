@@ -44,7 +44,7 @@ use super::{
 };
 use super::{
     MobCreationOrigin, MobCreationRecord, creation_finalized_at_ms, encode_mob_provenance,
-    refuse_raw_creation_over_record, validate_creation_event,
+    refuse_raw_creation_over_record, validate_creation_event, validate_creation_owner_binding,
 };
 #[cfg(feature = "runtime-adapter")]
 use super::{
@@ -11182,19 +11182,25 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: MobIncarnationId,
         provenance: &MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
         validate_mob_event_write_authority(&event.kind)?;
+        let mob_id = validate_creation_event(&event)?.clone();
+        if let Some(owner_binding) = owner_binding.as_ref() {
+            validate_mob_event_write_authority(&owner_binding.kind)?;
+            validate_creation_owner_binding(&mob_id, owner_binding)?;
+        }
         let record = MobCreationRecord {
-            mob_id: validate_creation_event(&event)?.clone(),
+            mob_id,
             incarnation,
             origin: MobCreationOrigin::Created,
             provenance: encode_mob_provenance(provenance)?,
             finalized_at_ms: None,
         };
         let path = self.path.clone();
-        let stored = run_sqlite_task(self.observer_owner(), move || {
+        let (stored, bound) = run_sqlite_task(self.observer_owner(), move || {
             let mut conn = open_connection(&path)?;
             let tx = begin_immediate(&mut conn)?;
             validate_initial_mob_created_sqlite(&tx, std::slice::from_ref(&event))?;
@@ -11234,11 +11240,37 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
             .map_err(se)?;
             insert_creation_record(&tx, &record)?;
             set_next_cursor(&tx, checked_event_cursor_successor(cursor)?)?;
+            // The owner binding is the log's next event, written in this
+            // transaction: the creation is committed with it or not at all.
+            let bound = match owner_binding {
+                Some(owner_binding) => {
+                    let cursor = next_event_cursor(&tx)?;
+                    let bound = MobEvent {
+                        cursor,
+                        timestamp: owner_binding.timestamp.unwrap_or_else(Utc::now),
+                        mob_id: owner_binding.mob_id,
+                        kind: owner_binding.kind,
+                    };
+                    let encoded = encode_stored_mob_event(&bound)
+                        .map_err(|e| MobStoreError::Serialization(e.to_string()))?;
+                    tx.execute(
+                        "INSERT INTO mob_events (cursor, mob_id, event_json) VALUES (?1, ?2, ?3)",
+                        params![cursor_to_i64(cursor)?, bound.mob_id.as_str(), encoded],
+                    )
+                    .map_err(se)?;
+                    set_next_cursor(&tx, checked_event_cursor_successor(cursor)?)?;
+                    Some(bound)
+                }
+                None => None,
+            };
             tx.commit().map_err(se)?;
-            Ok(stored)
+            Ok((stored, bound))
         })
         .await?;
         self.event_bus.publish_committed(stored.clone());
+        if let Some(bound) = bound {
+            self.event_bus.publish_committed(bound);
+        }
         Ok(stored)
     }
 
@@ -16466,6 +16498,7 @@ mod tests {
                         definition: Box::new(definition.clone()),
                     },
                 },
+                None,
                 meerkat_core::service::MobIncarnationId::mint(),
                 &creator,
             )
@@ -21551,8 +21584,8 @@ mod identity_fence_contention_tests {
     /// commit's fsync). Prints numbers, asserts nothing about them:
     ///
     /// ```text
-    /// ./scripts/repo-cargo test -p meerkat-mob --lib -- --ignored --nocapture \
-    ///     bench_convergence_status_write
+    /// ./scripts/repo-cargo test $(node scripts/core-workspace-args.mjs --tests -p meerkat-mob) \
+    ///     --lib -- --ignored --nocapture bench_convergence_status_write
     /// ```
     #[tokio::test]
     #[ignore = "measurement: prints convergence-status write latencies"]

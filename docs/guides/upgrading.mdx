@@ -79,29 +79,62 @@ Meta reports `applies_at_next_run` for either supported placement. If the
 wire carries no additional System row, or Meta cannot determine the
 placement, it reports `applies_at_next_session` with `lowering_unavailable`.
 
-**Rolling back with the same state.** The stored instruction entry uses a
-format Core 0.9.19 understands. That does not mean 0.9.19 can open every
-realm written by 0.9.21. If the older binary refuses the store before it
-reads the session, keep the newer state intact. To roll back, restore a
-backup taken with the writers stopped that the target version can open;
-it will not contain later work. Do not lower a schema version.
+**Rolling back with the same state.** What follows holds for a step back
+to 0.9.20 and to 0.9.19 alike: the two treat a stored instruction entry
+the same way. The stored entry uses a format both understand. That does
+not mean either can open every realm written by 0.9.21. If the older
+binary refuses the store before it reads the session, keep the newer state
+intact. To roll back, restore a backup taken with the writers stopped that
+the target version can open; it will not contain later work. Do not lower
+a schema version.
 
-If 0.9.19 opens the store and a resume reaches the model binding, it
-refuses to build a request when the session's own instruction entry stands
-after a conversation row and the binding carries additional System rows
-only before the conversation. A switch to such a binding can matter even if
-nobody edited the instructions under 0.9.21. Look for the following diagnostic
-from agent construction. A surface can wrap it in a turn failure; it is not
-an error from the model provider:
+If the earlier release opens the store and a resume reaches the model
+binding, it refuses to build a request when two things hold together:
+
+- an operator-instruction entry that the session wrote itself stands after
+  a conversation row, and
+- the binding the resume builds for carries additional System rows only
+  before the conversation (or carries none).
+
+Neither earlier release writes that combination itself: on such a binding
+both keep a change waiting while the session holds conversation. 0.9.21
+writes it on a binding that carries additional System rows only before the
+conversation: there it applies the change at the next fresh run and moves
+the entry ahead of the conversation only in the model request. On a binding
+that carries none it keeps the change waiting, as the earlier releases do.
+A session that applied a change on a binding that takes a System row
+anywhere, and is then moved to one that does not, has it too: a switch to
+such a binding can matter even if nobody edited the instructions under
+0.9.21. The
+[System-message projection](/reference/capability-matrix#system-message-projection)
+table says which provider wires take a System row anywhere; a model's
+`supports_mid_conversation_system_messages` capability, as its binding
+serves it, decides for one session.
+
+An operator-instruction entry is the row a session writes when it applies
+an operator instruction (`session/set_instruction`, `mob/set_instruction`,
+and in Meerkat Meta `meta/set_instruction` or a changed instructions text
+of an agent). A row written by an instruction activation
+(`session/activate_instruction`, in Meta `meta/member_activate_instruction`)
+is not an entry and is not judged here. On a binding that takes a System
+row anywhere this refusal does not apply, whatever entries the session
+holds, and an activation is admitted only on a session whose model takes
+one there.
+
+Look for the following diagnostic from agent construction. A surface can
+wrap it in a turn failure; it is not an error from the model provider:
 
 ```text
 model '<model>' cannot represent the operator-instruction entries already applied in session <id>: an entry row stands after a conversation row, and the target carries System rows only before the first one
 ```
 
-On Core 0.9.19, if JSON-RPC `turn/start` admits a cold turn and agent
-construction then refuses this placement, the reply is `-32603` with a
-`turn abandoned:` message. Look for the full diagnostic above in
+On Core 0.9.20 and 0.9.19, if JSON-RPC `turn/start` admits a cold turn and
+agent construction then refuses this placement, the reply is `-32603` with
+a `turn abandoned:` message. Look for the full diagnostic above in
 `error.data.error.detail`; `-32603` by itself does not identify this case.
+(For 0.9.20 this is by reading its source, where the refusal and the answer
+of an abandoned turn are the code 0.9.19 has; it was not run against a
+released 0.9.20 binary.)
 
 **Before going back, count candidates.** For each on-disk database,
 `rkat storage doctor` reports `operator-instruction-entry-after-conversation`
@@ -130,6 +163,102 @@ agent, `meta/reset`).
 release applies a change as that release does: on such a model the change
 waits for a compaction, also when a gateway of this release answered the
 update `applies_at_next_run`.
+
+### Work orders: members with the WorkGraph tools are offered nine more tools
+
+On a Meerkat Meta gateway, every mob member that has the WorkGraph tools
+(`workgraph = true` under its profile's `tools`) is offered nine more tools
+from this release: `workgraph_order_offer`, `workgraph_order_accept`,
+`workgraph_order_decline`, `workgraph_order_withdraw`,
+`workgraph_order_close`, `workgraph_order_sever`, `workgraph_order_get`,
+`workgraph_order_list` and `workgraph_order_pending`. A member offers,
+decides and closes its own work orders with them (see
+[What a member does](/meta/guides/work-orders#what-a-member-does)). They
+come with the WorkGraph tools: nothing in a mob definition or in the
+gateway's options switches them on, so the upgrade adds them to every such
+member although its definition did not change. A member that is private to
+a person has no WorkGraph tools and is offered none.
+
+Nothing else gains them. `rkat`, `rkat-rpc`, `rkat-rest` and `rkat-mcp`
+offer none of the nine, and a Rust host offers them only where it asks:
+`MobBuilder::with_member_work_order_tools` for the members of a mob, or
+`WorkGraphToolSurface::with_order_tools` for a tool surface it builds.
+
+**What they add to a model request.** The nine are ordinary tools, not
+entries of the deferred tool catalog: their definitions are part of every
+model request of a member that has them. As compact JSON (name, description
+and input schema) the nine definitions are 19,321 bytes in 0.9.21. The
+product also tells such a member how to use them, with the text of the
+built-in `work-orders` skill, about 2.4 KB. A new session receives the text in its first prompt or
+at its first fresh run if the host can resolve the skill. On an ordinary
+runtime, an existing session receives it at its next fresh run; if compaction
+later removes that block, a subsequent fresh run can supply it again.
+A governed runtime does not add the block to an existing session, including
+after compaction. If the skill cannot be resolved, the run proceeds without
+it. Mounting the tools and receiving their guidance are separate. See
+[What an agent is told about work orders](/reference/workgraph-reference#what-an-agent-is-told-about-work-orders).
+
+**Keeping them from a profile's members.** To keep the other WorkGraph tools
+and leave the nine out, name them in the profile's `tools.deny`:
+
+```toml
+[profiles.worker.tools]
+comms = true
+workgraph = true
+deny = [
+  "workgraph_order_offer",
+  "workgraph_order_accept",
+  "workgraph_order_decline",
+  "workgraph_order_withdraw",
+  "workgraph_order_close",
+  "workgraph_order_sever",
+  "workgraph_order_get",
+  "workgraph_order_list",
+  "workgraph_order_pending",
+]
+```
+
+A denied tool is not sent to the model, and a call of it is refused with an
+`access_denied` tool error. Both hold from the member's next build on, a
+resume included (see
+[Denying individual tools](/guides/mobs#denying-individual-tools)). On a
+persistent Meta state directory the changed profile is a change of the mob
+definition and is declared as one (see
+[One-shot mob definition update](/meta/reference/configuration#one-shot-mob-definition-update)).
+
+- The list is the profile's: every member built from the profile loses the
+  nine. An agent's own tool choice on Meta (`tool_overrides`) adds tools and
+  removes none, so an agent that should differ from the others of its
+  profile needs a profile of its own.
+- A profile without the WorkGraph tools (`workgraph = false`, the default)
+  has none of the nine and none of the item tools, and its members are not
+  given the text.
+- The deny list hides the tools, not the `work-orders` text: that text
+  follows the tools a build mounts, so a member whose profile denies the
+  nine can still be given it once.
+- A member without the tools cannot read, accept, decline or close an order.
+  Keep them for every member that is offered work.
+- An earlier release does not know the nine names. It refuses to build a
+  member whose deny list names one, as it refuses any tool name it does not
+  know, unless the member's build leaves unknown names to call time (the
+  three cases are in
+  [Denying individual tools](/guides/mobs#denying-individual-tools)).
+  Add the names once every host that builds the profile's members runs this
+  release, and take them out again before you step back.
+
+**Review the deny lists you already have.** A restriction works by name (a
+profile's `tools.deny`, for one), and a list written before this release
+names none of the nine. A profile that denies the WorkGraph write tools to
+keep its members to reading therefore still lets them offer work, accept or
+decline an offer, take one back, and close or end an order:
+`workgraph_order_get`, `workgraph_order_list` and `workgraph_order_pending`
+read, and the other six write. When you upgrade, go through every profile
+that carries a deny list and add the names its members should not have. A
+member is offered the nine from its first build on this release.
+
+The other WorkGraph tools, their arguments and their answers are unchanged.
+Reading orders writes nothing; the next section says what the first order
+input adds to the store.
 
 ### Work orders: a work graph's SQLite file gains order tables with its first order input
 
@@ -207,10 +336,11 @@ The ten register tools (`workgraph_register_open`, `_delegate`, `_name`,
 binary offers them, and nothing writes one of these names unless you do: in
 a profile's or a member's tool restriction (a `tools.deny` list, for one).
 An earlier release does not know them: it refuses to build an agent whose
-deny list names one, as it refuses any tool name it does not know (unless a
-declared MCP server without a tool list defers that check). Before you step
-back, take these names out of the restrictions you added them to; the
-refusal goes away with them.
+deny list names one, as it refuses any tool name it does not know, unless
+the agent's build leaves unknown names to call time (the three cases are in
+[Denying individual tools](/guides/mobs#denying-individual-tools)). Before
+you step back, take these names out of the restrictions you added them to;
+the refusal goes away with them.
 
 ## Upgrading to 0.9.20
 

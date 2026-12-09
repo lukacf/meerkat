@@ -6,10 +6,16 @@ mod boot_obligation_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod council_source_restriction_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod create_refusal_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod created_identity_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod creation_binding_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod declared_apply_rows;
 mod delegate_helper_trust_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod delegation_answer_rows;
 mod ensure_convergence_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod event_log_reads;
@@ -7874,11 +7880,18 @@ impl private::MobEventStoreSealed for SqliteWriteThenErrorMobEventStore {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: meerkat_core::service::MobIncarnationId,
         provenance: &crate::MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
-        private::MobEventStoreSealed::append_creation(&self.inner, event, incarnation, provenance)
-            .await
+        private::MobEventStoreSealed::append_creation(
+            &self.inner,
+            event,
+            owner_binding,
+            incarnation,
+            provenance,
+        )
+        .await
     }
 
     async fn assign_legacy_incarnation(
@@ -8166,25 +8179,35 @@ impl private::MobEventStoreSealed for FaultInjectedMobEventStore {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: meerkat_core::service::MobIncarnationId,
         provenance: &crate::MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
-        let kind_label = Self::kind_label(&event.kind);
-        if self.append_refused(kind_label).await {
-            return Err(MobStoreError::Internal(format!(
-                "fault-injected append failure for {kind_label}"
-            )));
+        // A creation is one append, as it is one transaction of a store: a
+        // refusal of either of its events refuses both.
+        for appended in std::iter::once(&event).chain(owner_binding.as_ref()) {
+            let kind_label = Self::kind_label(&appended.kind);
+            if self.append_refused(kind_label).await {
+                return Err(MobStoreError::Internal(format!(
+                    "fault-injected append failure for {kind_label}"
+                )));
+            }
         }
         let mut events = self.events.write().await;
         let mut creation = self.creation.write().await;
-        let stored = crate::store::append_creation_in_memory(
+        let (stored, bound) = crate::store::append_creation_in_memory(
             &mut events,
             &mut creation,
             event,
+            owner_binding,
+            0,
             incarnation,
             provenance,
         )?;
         let _ = self.event_tx.send(stored.clone());
+        if let Some(bound) = bound {
+            let _ = self.event_tx.send(bound);
+        }
         Ok(stored)
     }
 
@@ -56041,12 +56064,14 @@ impl private::MobEventStoreSealed for EventLandsBeforeTheNextPoll {
     async fn append_creation(
         &self,
         event: NewMobEvent,
+        owner_binding: Option<NewMobEvent>,
         incarnation: meerkat_core::service::MobIncarnationId,
         provenance: &crate::MobProvenance,
     ) -> Result<MobEvent, MobStoreError> {
         private::MobEventStoreSealed::append_creation(
             self.inner.as_ref(),
             event,
+            owner_binding,
             incarnation,
             provenance,
         )
@@ -97043,16 +97068,77 @@ impl MobRuntimeParityFixture {
     }
 }
 
-fn mob_runtime_parity_report_path() -> PathBuf {
-    std::env::temp_dir().join("mob-runtime-phase-parity.json")
+/// Where one run of the parity audit writes its reports: a directory of its
+/// own, so two runs on one host never write the same file. It is removed
+/// when the test passes; a failing test keeps it and names it on stderr.
+struct MobParityReportDir(Option<tempfile::TempDir>);
+
+impl MobParityReportDir {
+    fn create() -> Self {
+        Self(Some(
+            tempfile::Builder::new()
+                .prefix("mob-runtime-parity-")
+                .tempdir()
+                .expect("create the parity audit report directory"),
+        ))
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0
+            .as_ref()
+            .expect("the report directory lives until the test ends")
+            .path()
+            .join(name)
+    }
 }
 
-fn mob_runtime_parity_full_report_path() -> PathBuf {
-    std::env::temp_dir().join("mob-runtime-phase-full-parity.json")
+impl Drop for MobParityReportDir {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Some(dir) = self.0.take()
+        {
+            eprintln!(
+                "mob runtime parity audit reports kept in {}",
+                dir.keep().display()
+            );
+        }
+    }
 }
 
-fn mob_modeled_state_report_path() -> PathBuf {
-    std::env::temp_dir().join("mob-runtime-modeled-state-parity.json")
+#[test]
+fn mob_parity_report_directory_is_per_run_removed_on_success_and_kept_on_failure() {
+    let first = MobParityReportDir::create();
+    let second = MobParityReportDir::create();
+    let first_report = first.file("report.json");
+    assert_ne!(
+        first_report,
+        second.file("report.json"),
+        "two runs of the audit must never share a report file"
+    );
+    std::fs::write(&first_report, b"{}").expect("write a report");
+    drop(first);
+    assert!(
+        !first_report.exists(),
+        "a run that passes removes its report directory"
+    );
+    drop(second);
+
+    let failed_run = std::panic::catch_unwind(|| {
+        let reports = MobParityReportDir::create();
+        let report = reports.file("report.json");
+        std::fs::write(&report, b"{}").expect("write a report");
+        std::panic::panic_any(report);
+    });
+    let kept_report = failed_run
+        .expect_err("the run above panics")
+        .downcast::<PathBuf>()
+        .expect("the panic carries the report path");
+    assert!(
+        kept_report.exists(),
+        "a run that fails keeps its reports for whoever reads the failure"
+    );
+    let kept_dir = kept_report.parent().expect("the report has a directory");
+    std::fs::remove_dir_all(kept_dir).expect("remove the kept report directory");
 }
 
 fn mob_runtime_parity_target_pairs() -> &'static [(MobRuntimeParityPhase, MobRuntimeParityPhase)] {
@@ -101070,8 +101156,11 @@ async fn mob_runtime_parity_pair_report_executes_required_probe_inventory() {
 
 #[tokio::test]
 async fn mob_runtime_parity_audit_writers_execute_required_probe_inventory() {
-    let full_report =
-        write_mob_runtime_full_parity_audit_report(mob_runtime_parity_full_report_path()).await;
+    let reports = MobParityReportDir::create();
+    let full_report = write_mob_runtime_full_parity_audit_report(
+        reports.file("mob-runtime-phase-full-parity.json"),
+    )
+    .await;
     assert_eq!(
         full_report.summary.unprobed_rows, 0,
         "full mob runtime parity audit must execute or explicitly exempt every typed input"
@@ -101081,8 +101170,10 @@ async fn mob_runtime_parity_audit_writers_execute_required_probe_inventory() {
         "full mob runtime parity audit must execute the typed probe map, not only inspect it"
     );
 
-    let modeled_report =
-        write_mob_runtime_modeled_state_audit_report(mob_modeled_state_report_path()).await;
+    let modeled_report = write_mob_runtime_modeled_state_audit_report(
+        reports.file("mob-runtime-modeled-state-parity.json"),
+    )
+    .await;
     assert_eq!(
         modeled_report.summary.unprobed_rows, 0,
         "modeled-state audit must execute or explicitly exempt every typed input"

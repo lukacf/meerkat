@@ -416,7 +416,7 @@ fn writer_of(origin: &WorkGraphCommitOrigin) -> AttentionWriteAttribution {
 /// told identifiers; what it needs of the state it reads from the store,
 /// which holds the write by then.
 ///
-/// The path of the write is its unit ([`WorkGraphService::unit`]): the
+/// The path of the write is its unit (`WorkGraphService::unit`): the
 /// caller's own task while the caller is there, and a task of the unit's
 /// own where the caller was dropped while the store call waited. A write
 /// that was made is told either way, so a notice can come after the call

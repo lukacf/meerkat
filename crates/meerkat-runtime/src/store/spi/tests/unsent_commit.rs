@@ -7,9 +7,13 @@
 //! already holds the change by then, so a failure there can only poison the
 //! call's scopes, which then refuse until the realm is opened again. A
 //! re-acquire that fails without showing another writer says nothing about
-//! the batch, which never left. So the commit waits for an attempt that
-//! resumes the writer, within its retry budget, and it poisons only when
-//! none did by then.
+//! the batch, which never left. So the commit waits: it checks again when an
+//! attempt resumes the writer, and once per renew interval otherwise, within
+//! its retry budget, and it poisons only when no attempt resumed the writer
+//! by then. Another writer ends the wait at the check that finds it. While
+//! it waits the commit counts as a slow settle, so a read across scopes does
+//! not queue for the adapter's gate behind it and hold every other call
+//! back.
 //!
 //! The rows run on paused time, with a 1 s renew interval and a 3 s lease (a
 //! 2 s self-fence window).
@@ -63,6 +67,26 @@ fn commit_calls(host: &TestHost) -> usize {
         .iter()
         .filter(|call| matches!(call, HostCall::Commit { .. }))
         .count()
+}
+
+/// A commit of one entry to [`scope`] on a task of its own.
+fn commit_on_its_task(
+    realm: &Arc<SpiRealm>,
+    value: &'static [u8],
+) -> tokio::task::JoinHandle<Result<(), SpiError>> {
+    let realm = Arc::clone(realm);
+    tokio::spawn(async move { commit_one(&realm, &scope(), entry(value)).await })
+}
+
+/// Whether a commit comes to wait for the lease: it counts as slow then.
+async fn a_commit_waits(realm: &SpiRealm) -> bool {
+    let mut slow = realm.slow_settles();
+    tokio::time::timeout(
+        Duration::from_millis(100),
+        slow.wait_for(|count| *count > 0),
+    )
+    .await
+    .is_ok_and(|counted| counted.is_ok())
 }
 
 /// The value of the rows' entry as a new process loads it.
@@ -228,5 +252,220 @@ async fn a_commit_that_sent_nothing_is_poisoned_only_when_its_retry_budget_ends(
         realm.realm_poisoned().is_none(),
         "the realm keeps its fence"
     );
+    assert_eq!(*realm.slow_settles().borrow(), 0, "the wait ended");
+}
+
+// A commit that waited and gave up was never handed to the host, so nothing
+// of it is remembered as unsettled: its scope is accepted at the version
+// this writer last wrote and at no other. The scope exists; a second commit
+// on it waits out its budget and fails. While the writer is still stopped
+// another writer commits to that scope once, which leaves it at the very
+// version the given up batch would have written, and the re-acquire reads
+// that as another writer's.
+#[tokio::test(start_paused = true)]
+async fn a_commit_that_gave_up_waiting_is_not_remembered_as_unsettled() {
+    let host = Arc::new(TestHost::with_timing(timing()));
+    let realm = SpiRealm::open(
+        Arc::clone(&host) as _,
+        SpiRealmConfig {
+            commit_retry_budget: BUDGET,
+            ..SpiRealmConfig::default()
+        },
+    )
+    .await
+    .expect("realm opens");
+    commit_one(&realm, &scope(), entry(b"one"))
+        .await
+        .expect("the scope exists");
+    stop_the_writer(&host, &realm, 1000).await;
+    let gave_up = commit_one(&realm, &scope(), entry(b"two")).await;
+    assert!(
+        matches!(gave_up, Err(SpiError::LeaseLapsed(_))),
+        "the commit waited out its budget: {gave_up:?}"
+    );
+    // Another process writes while this writer is stopped, then dies.
+    host.faults.lock().unwrap().acquire_unavailable = 0;
+    host.expire_lease();
+    {
+        let other = realm_over(&host).await;
+        load_test_family(&other).await;
+        commit_one(&other, &scope(), entry(b"three"))
+            .await
+            .expect("the other writer commits the scope's next version");
+        drop(other);
+    }
+    host.expire_lease();
+    // This writer's next tick re-acquires and lists.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        realm
+            .realm_poisoned()
+            .is_some_and(|cause| cause.contains("another writer committed")),
+        "the given up batch is not remembered, so the scope's next version is another \
+         writer's: {:?}",
+        realm.realm_poisoned()
+    );
+}
+
+// A waiting commit goes on when any attempt resumes the writer, here the
+// attempt another call's check makes, and does not sit out the rest of its
+// own pause with its scopes held.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_commit_goes_on_when_an_attempt_resumes_the_writer() {
+    let host = Arc::new(TestHost::with_timing(timing()));
+    let realm = realm_over(&host).await;
+    stop_the_writer(&host, &realm, 1).await;
+    let commit = commit_on_its_task(&realm, b"one");
+    assert!(
+        a_commit_waits(&realm).await,
+        "the commit waits for the lease"
+    );
+    // Well before the commit's own next check, one renew interval after the
+    // attempt that failed.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    realm.ensure_lease().await.expect("the next attempt grants");
+    let resumed = tokio::time::Instant::now();
+    commit.await.unwrap().expect("the commit lands");
+    assert_eq!(
+        resumed.elapsed(),
+        Duration::ZERO,
+        "the commit went on when the writer resumed"
+    );
+    assert!(realm.poisoned_scopes().is_empty() && realm.realm_poisoned().is_none());
+    assert_eq!(*realm.slow_settles().borrow(), 0, "the wait ended");
+}
+
+// Another process wrote while the commit waited. The next attempt finds the
+// foreign batch and the realm is lost; the commit ends at its next check
+// with the realm's refusal, not at its retry budget.
+#[tokio::test(start_paused = true)]
+async fn another_writer_ends_the_wait_of_a_commit_that_sent_nothing() {
+    let host = Arc::new(TestHost::with_timing(timing()));
+    let realm = realm_over(&host).await;
+    stop_the_writer(&host, &realm, 1).await;
+    let commit = commit_on_its_task(&realm, b"one");
+    assert!(
+        a_commit_waits(&realm).await,
+        "the commit waits for the lease"
+    );
+    host.expire_lease();
+    {
+        let (other_realm, other_store) = open(&host).await;
+        other_store
+            .persist_input_state(
+                &LogicalRuntimeId::new("foreign"),
+                &persistable(StoredInputState::new_accepted(InputId::new())),
+            )
+            .await
+            .unwrap();
+        drop(other_store);
+        drop(other_realm);
+    }
+    host.expire_lease();
+    host.take_calls();
+    let started = tokio::time::Instant::now();
+    let committed = commit.await.unwrap();
+    let waited = started.elapsed();
+    assert!(
+        matches!(committed, Err(SpiError::RealmPoisoned(_))),
+        "the realm's refusal ends the commit: {committed:?}"
+    );
+    assert!(
+        waited <= Duration::from_secs(1),
+        "at the commit's next check, not at its retry budget: {waited:?}"
+    );
+    assert!(
+        realm.realm_poisoned().is_some(),
+        "the foreign batch poisons the realm"
+    );
+    assert_eq!(commit_calls(&host), 0, "the commit's batch was never sent");
+    assert_eq!(*realm.slow_settles().borrow(), 0, "the wait ended");
+}
+
+// A commit that waits for the lease holds its adapter's gate shared, as a
+// settling commit does. It counts as slow, so a read across scopes waits for
+// the gate outside its queue: a read of another runtime is not held back
+// behind it. The read across scopes answers once the commit landed.
+#[tokio::test(start_paused = true)]
+async fn a_commit_that_waits_for_the_lease_does_not_hold_back_other_runtimes() {
+    let host = Arc::new(TestHost::with_timing(timing()));
+    let (realm, store) = open(&host).await;
+    let store = Arc::new(store);
+    let healthy = LogicalRuntimeId::new("healthy");
+    store
+        .persist_input_state(
+            &healthy,
+            &persistable(StoredInputState::new_accepted(InputId::new())),
+        )
+        .await
+        .expect("the healthy runtime lands");
+
+    let parked = store.park_armed_calls_for_test().await;
+    let waiting = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            store
+                .persist_input_state(
+                    &LogicalRuntimeId::new("waiting"),
+                    &persistable(StoredInputState::new_accepted(InputId::new())),
+                )
+                .await
+        })
+    };
+    while store.parked_armed_calls_for_test().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    stop_the_writer(&host, &realm, 1000).await;
+    drop(parked);
+    // The call's in-memory step runs, its commit meets the stopped writer,
+    // and the attempt its check starts fails.
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !waiting.is_finished(),
+        "the call's commit waits for the lease"
+    );
+
+    let listing = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { store.list_runtime_delivery_authorities().await })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !listing.is_finished(),
+        "the read across scopes waits for the commit"
+    );
+    let read = tokio::time::timeout(
+        Duration::from_millis(100),
+        store.load_input_states(&healthy),
+    )
+    .await;
+    assert!(
+        read.is_ok(),
+        "a read of another runtime waited behind the read across scopes for the waiting commit"
+    );
+    read.unwrap().expect("the healthy runtime reads");
+    assert_eq!(
+        *realm.slow_settles().borrow(),
+        1,
+        "the waiting commit counts as slow"
+    );
+    assert!(!waiting.is_finished(), "the commit still waits");
+
+    // The store grants again: the commit lands, then the read across scopes
+    // answers.
+    host.faults.lock().unwrap().acquire_unavailable = 0;
+    waiting
+        .await
+        .unwrap()
+        .expect("the commit lands once an attempt resumed the writer");
+    listing
+        .await
+        .unwrap()
+        .expect("the read across scopes answers after the commit");
+    assert!(realm.poisoned_scopes().is_empty() && realm.realm_poisoned().is_none());
     assert_eq!(*realm.slow_settles().borrow(), 0, "the wait ended");
 }

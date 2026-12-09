@@ -2658,6 +2658,15 @@ fn push_artifacts_in(dir: &Path, dirs_too: bool, artifacts: &mut Vec<MetaPruneAr
 /// Artifacts inside an archived directory belong to the
 /// archive's own entry. Nothing outside these naming patterns is ever
 /// returned — prune's deletion authority is exactly this listing.
+///
+/// The files directly in the directory of the hosted mobs' stores
+/// ([`crate::child_mob_storage::child_mob_root`], `mobs` in the state
+/// directory) are listed too, beside the stores they are copies of. No
+/// directory there is ever returned: no migration archives one there.
+///
+/// These are the directories the storage doctor reports a registered
+/// artifact in, and its finding names the verb of this listing with the
+/// state directory: the verb lists every file such a finding is about.
 pub fn enumerate_state_dir_artifacts(state_dir: &Path) -> Vec<MetaPruneArtifact> {
     let mut artifacts = Vec::new();
     push_artifacts_in(state_dir, true, &mut artifacts);
@@ -2669,6 +2678,11 @@ pub fn enumerate_state_dir_artifacts(state_dir: &Path) -> Vec<MetaPruneArtifact>
             }
         }
     }
+    push_artifacts_in(
+        &crate::child_mob_storage::child_mob_root(state_dir),
+        false,
+        &mut artifacts,
+    );
     artifacts
 }
 

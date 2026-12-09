@@ -3337,6 +3337,17 @@ impl UnchangedSession {
         gate: RefreshGate,
         document: Option<meerkat_core::service::SessionHistoryPage>,
     ) -> ConsoleLogResult<()> {
+        self.run_as(reason, true, gate, document).await
+    }
+
+    /// [`Self::run`], forced or not.
+    async fn run_as(
+        &self,
+        reason: AssistantHistoryRefreshReason,
+        forced: bool,
+        gate: RefreshGate,
+        document: Option<meerkat_core::service::SessionHistoryPage>,
+    ) -> ConsoleLogResult<()> {
         script_backfill_pages(&self.base.service, [document]);
         let mut target = self.base.target.clone();
         target.assistant_refresh = reason;
@@ -3344,7 +3355,7 @@ impl UnchangedSession {
         backfill_one_session_history_with_refresh_observer(
             self.base.aggregator.inner.clone(),
             target,
-            true,
+            forced,
             move |_, _, _, settled_read_owed| {
                 let gate = if settled_read_owed {
                     status_reads.fetch_add(1, Ordering::SeqCst);
@@ -3565,11 +3576,15 @@ async fn a_forced_pass_of_an_unchanged_session_reads_no_document_and_no_log_page
 }
 
 /// The same for a session whose index the cache keeps whole. Such a pass
-/// never reuses the image the last pass verified.
+/// never reuses the image the last pass verified. A pass need not be
+/// forced to end this way: it is the settled read it owes that would make
+/// it read, so the pass a sweep asks at a registration, which owes that
+/// read and is not forced, ends early too.
 ///
 /// RED on the base: every forced pass reads the session's whole document,
 /// maps it to frames and builds both snapshots again, to find the ones the
-/// log already holds.
+/// log already holds, and so does a pass that owes the settled read and is
+/// not forced.
 #[tokio::test]
 async fn a_forced_pass_of_an_unchanged_session_with_a_whole_index_reads_nothing_either()
 -> ConsoleLogResult<()> {
@@ -3581,6 +3596,28 @@ async fn a_forced_pass_of_an_unchanged_session_with_a_whole_index_reads_nothing_
         !fixture.retry_kept()?,
         "a pass that read nothing keeps no settled read as owed"
     );
+
+    let documents = fixture.document_reads();
+    let statuses = fixture.status_reads.load(Ordering::SeqCst);
+    fixture
+        .run_as(
+            AssistantHistoryRefreshReason::Recovery,
+            false,
+            RefreshGate::Settled,
+            Some(fixture.document.clone()),
+        )
+        .await?;
+    assert_eq!(
+        fixture.document_reads(),
+        documents,
+        "a pass that owes the settled read and is not forced reads no document either"
+    );
+    assert_eq!(
+        fixture.status_reads.load(Ordering::SeqCst),
+        statuses + 1,
+        "it asks for its member's status once"
+    );
+    assert!(!fixture.retry_kept()?, "and keeps no settled read as owed");
     fixture.base.runtime.mob_handle().stop().await?;
     Ok(())
 }
@@ -3886,9 +3923,10 @@ async fn a_new_registration_reads_the_session_in_full() -> ConsoleLogResult<()> 
 /// A row another writer of the log appends is no row of these passes: here
 /// a notice snapshot in a form without the witness of what it was verified
 /// against, as an earlier release wrote it. The log's revision moves with
-/// the other writer's commit, so the pass after it trusts nothing it kept:
-/// it reads the session in full and publishes the snapshot in the form the
-/// passes after it compare with.
+/// the other writer's commit, and this log does not count its member's
+/// frames, so nothing says that the frames the passes read all stand: the
+/// pass after it trusts nothing it kept. It reads the session in full and
+/// publishes the snapshot in the form the passes after it compare with.
 #[tokio::test]
 async fn a_forced_pass_reads_in_full_after_another_writer_of_the_log() -> ConsoleLogResult<()> {
     let fixture = UnchangedSession::new().await?;

@@ -480,6 +480,29 @@ impl<'a, O: AudienceObservation> ReaderJudgment<'a, O> {
         Ok(true)
     }
 
+    /// Whether the item an event's row is filed under leaves the event open
+    /// to the reader, before the event's payload is read. `false` closes
+    /// the event whatever its payload holds: the row names an item the
+    /// reader is not given as it stands in this observation, or a name
+    /// that is no item id. [`Self::reads_event`] judges an event by that
+    /// item too, so this decides nothing that it would decide otherwise for
+    /// a row whose key is its event's item; it only spares the payload of
+    /// an event that is closed already. `true` gives nothing: the event is
+    /// still judged whole. A row filed under no item says nothing either
+    /// way. Its callers are the SQLite store's reads, which are not built
+    /// for wasm32.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn row_leaves_event_open(&self, item: Option<&str>) -> Result<bool, O::Error> {
+        if self.grant.reads_every_audience() {
+            return Ok(true);
+        }
+        match item.map(WorkItemId::new) {
+            None => Ok(true),
+            Some(Ok(id)) => self.decide(&id, &mut BTreeSet::new()),
+            Some(Err(_)) => Ok(false),
+        }
+    }
+
     /// The sequence of the newest event the reader is given, of events
     /// handed newest first: the read ends at the first one it is given.
     pub(crate) fn newest_given<'e>(

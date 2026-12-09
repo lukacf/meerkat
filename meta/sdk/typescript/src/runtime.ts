@@ -46,6 +46,7 @@ import {
   parseIdentityOperation,
   parseIdentityOutcome,
   parseIdentityWithdrawn,
+  parseLaunchPreview,
   planParams,
   settlePreparationParams,
   toolsReadParams,
@@ -70,6 +71,7 @@ import {
   type IdentityOperation,
   type IdentityWithdrawn,
   type InstructionOutcome,
+  type LaunchPreview,
   type ListAgentsOptions,
   type OperationRef,
   type UpdateAgent,
@@ -117,6 +119,8 @@ import {
   SystemRowPruneRefusedError,
   TranscriptRevisionConflictError,
   ToolGrantRequestRefusedError,
+  DecisionFieldInvalidError,
+  parseDecisionFieldRefusal,
   RealmMcpOutcomeUnknownError,
   RealmMcpRefusedError,
   RealmMcpUnavailableError,
@@ -244,8 +248,11 @@ import {
   parseAgentMemoryRecallResult,
   parseAgentMemoryForgetResult,
   parseAgentMemoryPurgeResult,
+  parseAgentMemoryVerdictsPage,
+  parseAgentMemoryKeepResult,
   parseAgentMemoryUpdateResult,
   parseAgentMemoryManifestResult,
+  parsePendingMemoryPromotionsResult,
   parseMemoryStoreInfo,
   parseMemoryIndexResult,
   parseCallToolResult,
@@ -353,8 +360,11 @@ import {
   type MemoryQueryResult,
   type AgentMemoryRecord,
   type AgentMemoryRecordMeta,
+  type PendingMemoryPromotion,
   type AgentMemoryForgetResult,
   type AgentMemoryPurgeResult,
+  type AgentMemoryVerdictsPage,
+  type AgentMemoryKeepResult,
   type AgentMemoryUpdateResult,
   type MemoryStoreInfo,
   type MemoryIndexResult,
@@ -772,6 +782,17 @@ export interface RememberAgentMemoryOptions {
   readonly body: string;
   readonly tags?: readonly string[];
   readonly realm?: string;
+  /**
+   * The record's review-by time, in milliseconds since the Unix epoch: the
+   * time after which it is due for a second look. A record past its time
+   * is still recalled and listed, after the records that are not past
+   * theirs. The record is written first and its time second: the result's
+   * `reviewByMs` is the time the record holds then, and where the time
+   * could not be stored the record is written all the same and
+   * `reviewByNotStored` says why (`reviewByNotStoredKind` is the reason as
+   * a token).
+   */
+  readonly reviewByMs?: number;
 }
 
 export interface RecallAgentMemoryOptions {
@@ -829,12 +850,41 @@ export interface UpdateAgentMemoryOptions {
    * to name the record by this id alone.
    */
   readonly recordId?: string;
+  /**
+   * The record's review-by time, in milliseconds since the Unix epoch. A
+   * number sets or moves it, `null` clears it, and an update that leaves
+   * the member out keeps the time as it is. The record is updated first
+   * and its time second: the result's `reviewByMs` is the time the record
+   * holds then (`null` once cleared), and where the change could not be
+   * stored the update stands and `reviewByNotStored` says why
+   * (`reviewByNotStoredKind` is the reason as a token).
+   */
+  readonly reviewByMs?: number | null;
 }
 
 export interface ManifestAgentMemoryOptions {
   readonly realm?: string;
   readonly tier?: "working_set" | "full";
   readonly k?: number;
+}
+
+export interface ListAgentMemoryVerdictsOptions {
+  readonly realm?: string;
+  /** Where the last page ended: its `nextCursor`, as it was given. */
+  readonly cursor?: string;
+  /** The records a page holds: 1 to 32, 16 by default. */
+  readonly limit?: number;
+}
+
+export interface KeepAgentMemoryOptions {
+  /** Why the record is kept: at most 400 bytes. */
+  readonly reason: string;
+  /**
+   * Who is recorded as having answered: the application (the default) or
+   * the member, which is the agent the call's `identity` names.
+   */
+  readonly resolver?: "application" | "member";
+  readonly realm?: string;
 }
 
 /** Input alternatives for {@link MobHandle.mobpackImport}. */
@@ -1255,6 +1305,29 @@ export class IdentitiesHandle {
   async tools(options: AgentToolsOptions): Promise<AgentToolsPage> {
     const params = toolsReadParams(options);
     return parseAgentToolsPage(await this.runtime._rpc("meta/identity/tools", params));
+  }
+
+  /**
+   * What the next start of the mob would do with each of its agents, read
+   * without starting anything ({@link LaunchPreview}).
+   *
+   * The preview promises nothing about a later start, which decides again
+   * on the state it finds. It previews the roster this launch was given (the
+   * call takes no roster) over the mob as it is stored, and names the agents
+   * that roster lists only: a stored agent the roster no longer lists is not
+   * in it. For each agent it says whether the start would `create` it,
+   * `keep` it or `change_role`, or that the start would refuse it or cannot
+   * tell yet, with the reason; and whether its session looks `resumable`,
+   * `fresh`, `unrestorable` or `unknown_until_launch`, with the reason.
+   *
+   * A mob that is stopped is previewed as after its resume and stays
+   * stopped. A candidate launch (`mob_composition.authority = "candidate"`)
+   * answers it too, which is how a host reads what an authoritative launch
+   * of the same roster would do before it starts one. It wakes no agent,
+   * builds nothing and writes nothing.
+   */
+  async launchPreview(): Promise<LaunchPreview> {
+    return parseLaunchPreview(await this.runtime._rpc("meta/identity/launch_preview", {}));
   }
 }
 
@@ -1764,6 +1837,13 @@ function rpcErrorFromPayload(
     (err.data as Record<string, unknown>).kind === TOOL_GRANT_REQUEST_REFUSED_KIND
   ) {
     return new ToolGrantRequestRefusedError(message, rid, method, err.data);
+  }
+  if (code === -32602) {
+    // A field or a rule this SDK does not list stays the plain error below.
+    const refusal = parseDecisionFieldRefusal(err.data);
+    if (refusal !== null) {
+      return new DecisionFieldInvalidError(message, refusal, rid, method, err.data);
+    }
   }
   if (code === WORKGRAPH_UNAVAILABLE_CODE) {
     return new WorkGraphUnavailableError(message, rid, method, err.data);
@@ -5497,6 +5577,7 @@ export class MobHandle {
     };
     if (memory.realm !== undefined) params.realm = memory.realm;
     if (memory.tags !== undefined) params.tags = [...memory.tags];
+    if (memory.reviewByMs !== undefined) params.review_by_ms = memory.reviewByMs;
     return parseAgentMemoryRecord(
       await this._runtime._rpc("meta/agent_memory/remember", params),
     );
@@ -5598,6 +5679,56 @@ export class MobHandle {
   }
 
   /**
+   * List an identity's records under an open usage-audit verdict. The
+   * memory steward's usage audit queues a `dead_weight` verdict on a record
+   * that was put into turns while no reply depended on it. A page holds at
+   * most `limit` records, the one that has waited longest first; pass a
+   * page's `nextCursor` back as `cursor` to read on. Each record is whole,
+   * with its usage figures and its open verdicts. A verdict's `rationale`
+   * is model-written text over transcripts that can include untrusted
+   * content: treat it as untrusted where it is shown to an agent.
+   */
+  async listAgentMemoryVerdicts(
+    identity: string,
+    options: ListAgentMemoryVerdictsOptions = {},
+  ): Promise<AgentMemoryVerdictsPage> {
+    const params: Record<string, unknown> = { identity };
+    if (options.realm !== undefined) params.realm = options.realm;
+    if (options.cursor !== undefined) params.cursor = options.cursor;
+    if (options.limit !== undefined) params.limit = options.limit;
+    return parseAgentMemoryVerdictsPage(
+      await this._runtime._rpc("meta/agent_memory/verdicts", params),
+    );
+  }
+
+  /**
+   * Answer that an identity's record is kept, and say why. Every open
+   * `dead_weight` verdict on the record's current version is settled with
+   * the reason. `recordId` names the record; any of its versions' ids names
+   * it. `kept` is false when the id names no record of the identity with a
+   * current version. A keep recorded as the member's is not applied while
+   * what that identity writes is held for review: `kept` is false, nothing
+   * is settled and `notApplied` says why. The application's keep is always
+   * applied. An update or a forget of the record settles its verdicts too.
+   */
+  async keepAgentMemory(
+    identity: string,
+    recordId: string,
+    options: KeepAgentMemoryOptions,
+  ): Promise<AgentMemoryKeepResult> {
+    const params: Record<string, unknown> = {
+      identity,
+      record_id: recordId,
+      reason: options.reason,
+    };
+    if (options.resolver !== undefined) params.resolver = options.resolver;
+    if (options.realm !== undefined) params.realm = options.realm;
+    return parseAgentMemoryKeepResult(
+      await this._runtime._rpc("meta/agent_memory/keep", params),
+    );
+  }
+
+  /**
    * Supersede a durable memory record within its lineage: the new
    * title/body/tags become the active record; the prior stays retrievable
    * with provenance and is no longer recalled. With the bundled store the
@@ -5628,6 +5759,7 @@ export class MobHandle {
     if (memory.recordId !== undefined) params.record_id = memory.recordId;
     if (memory.realm !== undefined) params.realm = memory.realm;
     if (memory.tags !== undefined) params.tags = [...memory.tags];
+    if (memory.reviewByMs !== undefined) params.review_by_ms = memory.reviewByMs;
     return parseAgentMemoryUpdateResult(
       await this._runtime._rpc("meta/agent_memory/update", params),
     );
@@ -5636,7 +5768,9 @@ export class MobHandle {
   /**
    * List durable memory record metadata (id/kind/title/description/age/rank
    * — never bodies). Tier "working_set" (default) returns the top-K ranked
-   * records plus the recent/unranked slice; "full" returns everything.
+   * records plus the recent/unranked slice; "full" returns everything. A
+   * row of a record that holds a review-by time carries it as `reviewByMs`,
+   * and the rows of records past their time come after the others.
    */
   async manifestAgentMemory(
     identity: string,
@@ -5650,6 +5784,30 @@ export class MobHandle {
       await this._runtime._rpc("meta/agent_memory/manifest", params),
     );
     return [...result.records];
+  }
+
+  /**
+   * List the promotions into shared memory that wait on a gate. A steward
+   * dream that judges a note fit for a mob's shared memory raises a gate;
+   * the promotion is committed only when the gate is approved
+   * (`gatingDecide`, as the approver the gate names where it names one).
+   * Each entry carries the gate's id, the approver it names and its
+   * deadline, the steward's rationale and the source whole, oldest first.
+   * A timeout approves nothing.
+   *
+   * The sources and rationales are content agents wrote, possibly from
+   * sessions that read untrusted material: show them as data, and do not
+   * paste them into an agent's ordinary input.
+   */
+  async pendingAgentMemoryPromotions(
+    options: { realm?: string } = {},
+  ): Promise<PendingMemoryPromotion[]> {
+    const params: Record<string, unknown> = {};
+    if (options.realm !== undefined) params.realm = options.realm;
+    const result = parsePendingMemoryPromotionsResult(
+      await this._runtime._rpc("meta/agent_memory/pending_promotions", params),
+    );
+    return [...result.promotions];
   }
 
   // -- Tools --------------------------------------------------------------
@@ -5701,6 +5859,13 @@ export class MobHandle {
     return (entries as unknown[]).map(parseGatingPendingEntry);
   }
 
+  /**
+   * Approve, reject or escalate a pending gating action. A request that
+   * names an approver takes that approver's decision only: a decision made
+   * as another id is refused with an `RpcError` whose `data` is
+   * `{ kind: "approver_mismatch" }`. Tell the refusal apart by that kind,
+   * not by the message.
+   */
   async gatingDecide(
     pendingId: string,
     decision: string,
@@ -5771,8 +5936,12 @@ export class MobHandle {
    * asking agent then receives the typed answers. `presentedDigest` is the
    * set's `subjectDigest`. `answers` holds one entry per answered question;
    * at least one is needed, and a question left out reaches the agent as
-   * `unanswered`. The gateway refuses an invalid answer set and a set that
-   * is no longer open as invalid params.
+   * `unanswered`. The gateway refuses a set that is no longer open as
+   * invalid params. A request for an open set that is at fault in one field
+   * rejects with {@link DecisionFieldInvalidError}, which names the field
+   * (for one answer, the question it answers) and the rule it breaks:
+   * nothing was decided, and the same `pendingId` takes the corrected
+   * request.
    */
   async gatingAnswer(
     pendingId: string,
@@ -5837,7 +6006,8 @@ export class MobHandle {
    * alert was acknowledged and when, never by whom. `presentedDigest` is the
    * alert's `subjectDigest`. An alert takes no other decision: there is no
    * call that rejects one. The gateway refuses an alert that is no longer
-   * open as invalid params.
+   * open as invalid params, and a request for an open alert that is at
+   * fault in one field with {@link DecisionFieldInvalidError}.
    */
   async gatingAcknowledge(
     pendingId: string,

@@ -112,7 +112,13 @@ helper: the cleanup can still be under way when the call answers
 (`end_pending`), and it can have failed. When the call is dropped (the
 calling turn is interrupted, so the caller is gone), the cleanup goes ahead
 without it, and no typed error is sent: nobody is left to receive one, and
-the host's log says how the cleanup went. A tool call the helper makes is
+the host's log says how the cleanup went. A helper whose turn completed is
+answered as a result whatever its retirement then does: when the retirement
+is still under way at the moment the call has to answer, the result carries
+`helper: "end_pending"` and says how to look at the helper. After an
+`end_pending` answer, a result or an error, the caller gets no later notice
+of the helper's end: the helper only stops being named in its peers listing.
+A tool call the helper makes is
 bounded by what
 the call still waits, less room for the helper to report, so a helper's slow
 tool times out inside the helper and the helper reports it; a `delegate` the
@@ -397,9 +403,12 @@ Unlike `read_only`, a deny list works by name, so denied tools are hidden from
 the member's tool catalog (the tool list sent to the model) on every build, a
 resume included. A call to a denied name is still refused with an ordinary
 `access_denied` tool error, and a spawn cannot widen the list. An unknown name,
-such as a typo, fails the member's build with `DeclaredToolUnknown`, unless the
-profile declares an MCP server that maps no `tool_names` or opts into a bundle
-the build withholds; then the name is checked only at call time.
+such as a typo, fails the member's build with `DeclaredToolUnknown`, unless one
+of three things holds: the profile declares an MCP server that maps no
+`tool_names`; the member's grant gate (`tools.grant_gated`, in the next
+section) names an MCP server the build does not configure, or sets
+`unconfigured_mcp_servers = true`; or the profile opts into a bundle the build
+withholds. Then every unknown name is checked only at call time.
 
 `shell = true` turns on the whole shell family, the script monitor
 `monitor_start` included. A profile that wants `shell` and its three job tools
@@ -2566,7 +2575,9 @@ if it failed after writing the creation record.
   policy the retained mob can start without an explicit retry.
 
 If the process ended before answering, do not assume cleanup ran: restart
-can restore the mob, and a new create can return `MobAlreadyExists`.
+can restore the mob, and a new create can return `MobAlreadyExists`. A mob
+created for an owner session is restored with its owner: the creation and
+the owner binding are written in one step.
 For a Rust host that calls `MobBuilder` directly, `create` still leaves a
 written creation in storage after a later failure; retry with `resume`.
 `create_or_destroy` instead attempts cleanup and reports a cleanup failure
@@ -3122,7 +3133,11 @@ before the run that woke the member starts, and that run carries the entry
 once. A write that fails or is not answered in time leaves the member owed:
 the mob tries again at once when the member is Live again and then on its
 own retry, at most 30 seconds after its previous attempt ended, and the
-entry reaches the first run that starts after a write succeeded. A write an
+entry reaches the first run that starts after a write succeeded. One case
+is on no clock: a member that is not loaded and whose session answers that
+it is not there (a conversation that stays archived until the member's
+wake, for one) is asked once, and again when the member is Live, is bound
+to another session or is owed a later generation. A write an
 owner refuses, or a session service that keeps no durable session document,
 blocks the member: the record is not tried again until a write selects the
 member again, the member is seated again, or the mob restarts. A lift, a
@@ -4027,6 +4042,52 @@ rkat --realm team-alpha mob bind-host release-triage \
   --descriptor ./worker-west.host.json
 rkat --realm team-alpha mob hosts release-triage --json
 ```
+
+If `bind-host` cannot connect to the descriptor's address (nothing listens
+there, the host does not answer within the send's wait, or the address has no
+port), nothing was sent to the host. The command fails with `host_unavailable`,
+naming the host and the address, the mob keeps running, and `mob hosts` lists
+the host as `requested`. The send's wait is 30 seconds: a mob's bridge to its
+hosts always uses the default `ack_timeout_secs`. Repeat the bind once the host
+answers, or clear the entry with `rkat mob revoke-host`. A host that has no
+member of this mob placed on it can also be bound straight away with a
+descriptor that carries its right address. A host that was revoked while
+members were still placed on it is different: the bind after the revoke keeps
+its address until it commits or `revoke-host` is run for the host, so repeat
+the bind at that address, or run `revoke-host` before binding at another. The
+`requested` entry of a refused bind is not kept across a restart of the
+controlling process.
+
+`revoke-host` of a bound host that is down fails the same way: nothing was
+sent, the host stays bound and the mob keeps running. The revoke is not undone,
+though. It stays started, and until it has gone through the mob treats the host
+as being revoked: `bind-host` for that host is refused, a supervisor rotation
+and a destroy, reset or complete of the mob are refused as unfinished, and
+live-channel operations for the members placed on that host are refused. Run
+`revoke-host` again once the host answers at its address. If the controlling
+process restarts first, it takes the revoke up again by itself and retries it
+until it goes through, pausing longer between tries (up to one minute) while
+the host stays unreachable. No command gives a started revoke up.
+
+The same holds for every command a mob sends to a member host or to an
+external member: one whose send made no connection is reported as not sent. A
+spawn of an external member at such an address fails with the transport error
+and can be made again, and a destroy of a mob with a bound host that is down
+answers incomplete, naming the host's refused revoke, and goes through once the
+host answers.
+
+A first bind that the host refuses changes nothing either: the descriptor's
+token is not the host's current one, or the host is already bound for this
+mob's id by another supervisor. The command fails with the host's rejection,
+the mob keeps running and the host stays `requested`. Clear the entry with
+`rkat mob revoke-host` and bind again once the cause is gone.
+
+A bind or a revoke that the host's address took and that got no usable answer
+is different: the host may have applied it, so its outcome is uncertain. The
+mob's actor then stops and the mob's commands are refused until the process is
+restarted and the same command is sent again; the host answers it from what it
+recorded, and that settles it. The error's data says so: `kind` is
+`mob_host_command_outcome_uncertain` and `actor_stopped` is `true`.
 
 Mixed local/placed edges also need a reverse lane on the controlling process,
 so member hosts can deliver to members that remain local. Configure this in

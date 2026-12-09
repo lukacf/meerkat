@@ -24,6 +24,93 @@ All notable changes to the Python SDK are documented here.
   - `usage` is the last field in each class, so existing positional
     arguments and positional patterns keep their meaning.
   - See the Meta changelog for what to add up and what not to.
+- `.agent_memory(distiller={...}, steward={...})` takes `guidance` in both
+  blocks: a deployment's text, at most 4096 bytes of UTF-8, on what belongs
+  in agent memory and what belongs in another system. The builder sends
+  the value as written; the gateway checks it at init and refuses a text
+  that is longer, empty, no string or holds a marker of its own section.
+  See the Meta changelog.
+- A review-by time on an agent's memory records: the time after which a
+  record is due for a second look. `remember_agent_memory` takes
+  `review_by_ms` (milliseconds since the Unix epoch).
+  `update_agent_memory` takes `review_by_ms` to set or move the time and
+  `clear_review_by=True` to clear it; an update that names neither keeps
+  the time as it is, and one that names both raises `ValueError` before
+  anything is sent. `AgentMemoryRecord`, `AgentMemoryUpdateResult` and
+  `AgentMemoryRecordMeta` carry `review_by_ms`, the time the record holds
+  (`None` where it holds none), so a recall and a manifest show it. The
+  record is written first and its time second: where the time could not
+  be stored the write stands, and `review_by_not_stored` on
+  `AgentMemoryRecord` and `AgentMemoryUpdateResult` says why, with
+  `review_by_not_stored_kind` as its token (`held`,
+  `storage_of_a_later_version`, `not_supported`, `refused` or `failed`; a
+  token of a newer gateway is kept as it is). A gateway that keeps no
+  review-by times ignores the param, and its answer names none of these
+  members.
+- `handle.list_agent_memory_verdicts(identity, *, realm=None, cursor=None, limit=None)`
+  reads the records of an identity that an open usage-audit verdict of the
+  memory steward stands against (`meta/agent_memory/verdicts`). It returns
+  an `AgentMemoryVerdictsPage`: `records`, each an
+  `AgentMemoryRecordUnderVerdict` (the record whole, its
+  `AgentMemoryRecordUsage` and its open `AgentMemoryVerdict`s), and
+  `next_cursor`, to pass back as `cursor`. A verdict's `rationale` is
+  model-written text over transcripts that can hold untrusted content.
+- `handle.keep_agent_memory(identity, record_id, *, reason, resolver=None, realm=None)`
+  answers that a record is kept (`meta/agent_memory/keep`), recorded as the
+  application's or, with `resolver="member"`, as the identity's. It returns
+  an `AgentMemoryKeepResult`: `record_id`, `memory_id`, `kept`, `settled`
+  and `not_applied`.
+  - A keep recorded as the identity's is not applied while what that
+    identity writes is held for review: `kept` is `False`, nothing is
+    settled and `not_applied` is an `AgentMemoryKeepNotApplied` (`kind`,
+    `reason`). The application's keep is always applied.
+  - `kind` is `"writes_held"`. The kinds may grow: a `kind` this SDK does
+    not know is kept as it came, and its keep was not applied either.
+  - An answer that says both `kept` and `not_applied` is refused.
+  - The six types are exported.
+
+- `identities.launch_preview()` reads what the next start of the mob would
+  do with each agent of the launch's roster, without starting anything
+  (`meta/identity/launch_preview`). It returns a `LaunchPreview`:
+  `identities`, one `LaunchPreviewAgent` per agent in name order (`name`,
+  `change`, `role`, `session`), and `revision`, the revision of the mob's
+  stored definition (`None` for a Console caller that is no administrator
+  of the access configuration, and for a mob whose store holds no
+  definition). A `LaunchChange` carries `kind` (`create`, `keep`,
+  `change_role`, `refused` or `unknown`), `reason` and `detail`, a sentence
+  a person can read; a `LaunchRole` carries `stored` and `requested`; a
+  `LaunchSession` carries `state` (`resumable`, `fresh`, `unrestorable` or
+  `unknown_until_launch`), `reason` and `detail`. The four vocabularies are
+  closed and checked against the gateway's own: `LAUNCH_CHANGE_KINDS`,
+  `LAUNCH_CHANGE_REASONS`, `LAUNCH_SESSION_STATES` and
+  `LAUNCH_SESSION_REASONS`. The preview promises nothing about a later
+  start, and it names the listed agents only: a stored agent the roster no
+  longer lists is not in it. The call takes no roster. A candidate launch
+  answers it too; it wakes no agent and writes nothing.
+- `DecisionFieldInvalidError`: `gating_answer()`, `gating_dismiss()` and
+  `gating_acknowledge()` raise it when the gateway refuses a request for an
+  open question set or alert that is at fault in one field (`-32602` with
+  data `kind` `decision_field_invalid`). `field` names the field (one of
+  `DECISION_FIELD_NAMES`), `question_id` the question an `answer` belongs
+  to (`None` for every other field), and `reason` the rule the field breaks
+  (one of `DECISION_FIELD_REASONS`). Nothing was decided or recorded:
+  correct the field and call again with the same `pending_id`. It is an
+  `RpcError` with the same code and message, so code that catches
+  `RpcError` is unaffected. Both vocabularies are closed and the error is
+  raised only for a field and a rule of them: a gateway that names another,
+  and a gateway that does not name fields yet, raise the plain `RpcError`
+  with the gateway's `data` kept. A set or an alert that is no longer open
+  names no field and raises as before.
+
+### Changed
+
+- `agent_memory`: a stage (`distiller`, `steward`, `hygienist`) that is
+  given `max_output_tokens` and `maxOutputTokens` with different values is
+  refused with a `ValueError` (`agent_memory <stage> got max_output_tokens
+  and maxOutputTokens with different values`). Such a call passed until
+  now, and `max_output_tokens` won without a word. The same value under
+  both spellings is forwarded, and either spelling alone is forwarded as
+  before.
 
 ## 0.9.21
 

@@ -25,6 +25,12 @@ mod every_mob_tests;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod host_lists_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod memory_dream_run_guidance_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod memory_panel_audit_verdict_tests;
+#[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod mobs_selector_tests;
 
@@ -97,6 +103,7 @@ use crate::rpc::memory_methods::{
     parse_agent_memory_forget_params, parse_agent_memory_manifest_params,
     parse_agent_memory_recall_params, parse_agent_memory_remember_params,
     parse_agent_memory_update_params, parse_memory_quarantine_decide_params,
+    with_review_by_applied,
 };
 use crate::rpc::mob_addressing::LaunchMobOnly;
 use crate::rpc::{JSONRPC_VERSION, JsonRpcError, JsonRpcRequest, JsonRpcResponse};
@@ -7975,6 +7982,11 @@ mod console_side_chat_tests;
 mod console_private_side_chat_tests;
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[path = "console_member_making_tests.rs"]
+mod console_member_making_tests;
+
+#[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_member_mob_tests.rs"]
 mod console_member_mob_tests;
@@ -10954,6 +10966,9 @@ fn console_rpc_access_requirements(
         | crate::rpc::identity_methods::IDENTITY_DIRECTORY
         | crate::rpc::identity_methods::IDENTITY_OPERATION
         | crate::rpc::identity_methods::IDENTITY_WITHDRAW => one(ACTION_AGENT_VIEW, None),
+        // The preview of the mob's next start is a list too: it names no
+        // agent, and its handler answers the agents the caller may view.
+        crate::rpc::identity_methods::IDENTITY_LAUNCH_PREVIEW => one(ACTION_AGENT_VIEW, None),
         // Recovering a send answers only the caller's own sends to the
         // identity, so it needs exactly what sending there needs.
         "meta/console/send" | "meta/console/recover_send" => one(ACTION_AGENT_SEND, identity),
@@ -11476,7 +11491,8 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         | crate::rpc::identity_methods::IDENTITY_DIRECTORY
         | crate::rpc::identity_methods::IDENTITY_OPERATION
         | crate::rpc::identity_methods::IDENTITY_WITHDRAW
-        | crate::rpc::identity_methods::IDENTITY_CHANGES_HOLD => NO_MEMBER,
+        | crate::rpc::identity_methods::IDENTITY_CHANGES_HOLD
+        | crate::rpc::identity_methods::IDENTITY_LAUNCH_PREVIEW => NO_MEMBER,
         // The voice and live channel methods name the member they speak
         // for.
         method
@@ -11703,6 +11719,36 @@ fn console_requests_naming_an_agent(method: &str) -> Vec<Value> {
     }
 }
 
+/// Whether `method` makes the member its request names: the first field of
+/// its entry in the member field table is one the method records under
+/// ([`ConsoleMemberFieldKind::Recorded`]), and the door asks `agent.spawn`
+/// on the member a request names there. That member does not exist when
+/// the door judges the request, so the rules judge it by its name alone.
+fn console_method_makes_the_member_it_names(method: &str) -> bool {
+    console_method_member_fields(method)
+        .and_then(|fields| fields.first())
+        .is_some_and(|field| field.kind == ConsoleMemberFieldKind::Recorded)
+        && console_requests_naming_an_agent(method)
+            .iter()
+            .any(|request| {
+                console_rpc_access_requirements(method, request).is_some_and(|requirements| {
+                    requirements
+                        .iter()
+                        .any(|(action, target)| *action == ACTION_AGENT_SPAWN && target.is_some())
+                })
+            })
+}
+
+/// Whether `method`, which makes the member it names, also answers a
+/// member that already holds the name. `meta/ensure_member` does: it
+/// answers that member and makes nothing, and the door judges such a
+/// request on that member's record, so a rule for the member's role or for
+/// a label it carries passes it. The list therefore asks it what it asks a
+/// method that acts on an agent that exists.
+fn console_method_also_answers_a_member_that_exists(method: &str) -> bool {
+    method == "meta/ensure_member"
+}
+
 /// Whether `meta/capabilities` lists `method` to the caller of `view`, whose
 /// rules are enforced. Two questions, and the method is listed when either
 /// passes; a method with no access requirements is always listed.
@@ -11721,6 +11767,18 @@ fn console_requests_naming_an_agent(method: &str) -> Vec<Value> {
 /// ([`console_requests_naming_an_agent`]): a requirement judged on no agent
 /// still needs [`AccessView::allows`], and one judged on the agent needs the
 /// action on some agent ([`AccessView::may_perform_on_some_agent`]).
+///
+/// A method that makes the member it names
+/// ([`console_method_makes_the_member_it_names`]) is asked the second
+/// question alone, and its spawn is asked of the names a member could be
+/// made under ([`AccessView::may_spawn_under_some_name`]): the first
+/// question reads no deny with a selector, so it kept the method for a
+/// caller a deny keeps from every name, and the action on some agent is
+/// given by a role or a label, which no new member has. The one such
+/// method that also answers a member that exists
+/// ([`console_method_also_answers_a_member_that_exists`]) is asked the two
+/// questions like any other: a rule for a role or a label passes its call
+/// for such a member.
 fn console_method_listed_to(view: &AccessView, method: &str) -> bool {
     let met = |request: &Value, on_an_agent: &dyn Fn(&str) -> bool| {
         console_rpc_access_requirements(method, request).is_none_or(|requirements| {
@@ -11730,8 +11788,22 @@ fn console_method_listed_to(view: &AccessView, method: &str) -> bool {
             })
         })
     };
+    let named = console_requests_naming_an_agent(method);
+    if console_method_makes_the_member_it_names(method)
+        && !console_method_also_answers_a_member_that_exists(method)
+    {
+        return named.iter().any(|request| {
+            met(request, &|action| {
+                if action == ACTION_AGENT_SPAWN {
+                    view.may_spawn_under_some_name()
+                } else {
+                    view.may_perform_on_some_agent(action)
+                }
+            })
+        });
+    }
     met(&json!({ "identity": CAPABILITY_PROBE_NAME }), &|_| true)
-        || console_requests_naming_an_agent(method)
+        || named
             .iter()
             .any(|request| met(request, &|action| view.may_perform_on_some_agent(action)))
 }
@@ -14760,12 +14832,20 @@ async fn handle_memory_panel_dream_runs(
 /// action ("memories you might want to correct"). A verdict judges one
 /// record and its rationale describes it, so it is kept only when the caller
 /// may read that record ([`memory_panel_retain_readable_records`]).
+///
+/// Beside the open ones (`verdicts`) the answer lists the kept ones
+/// (`kept`): the verdicts a keep settled on records that are still active,
+/// the newest keep first, each with who kept it, when and for what reason,
+/// under the same per-record rule. A verdict that a rewrite or a forget of
+/// its record settled is in neither list.
 async fn handle_memory_panel_audit_verdicts(
     store: Option<&dyn crate::memory::capabilities::MemoryPanelStore>,
     caller: MemoryPanelCaller<'_>,
     params: &Value,
     response_id: Value,
 ) -> Value {
+    use crate::memory::verdicts::{ReadResolution, VerdictResolution};
+
     let Some(store) = store else {
         return memory_panel_unavailable(response_id);
     };
@@ -14776,6 +14856,7 @@ async fn handle_memory_panel_audit_verdicts(
         Err(err) => return memory_panel_store_error(response_id, err),
     };
     let mut verdicts = Vec::new();
+    let mut kept = Vec::new();
     for realm in &realms {
         let mut rows = match store.open_dream_audit_verdicts(realm, limit).await {
             Ok(rows) => rows,
@@ -14789,9 +14870,37 @@ async fn handle_memory_panel_audit_verdicts(
             return memory_panel_store_error(response_id, err);
         }
         verdicts.extend(rows.into_iter().map(|row| (realm.clone(), row)));
+
+        let mut rows = match store.kept_dream_audit_verdicts(realm, limit).await {
+            Ok(rows) => rows,
+            Err(err) => return memory_panel_store_error(response_id, err),
+        };
+        let readable =
+            memory_panel_retain_readable_records(store, caller, realm, &mut rows, |row| {
+                row.record_id.as_str()
+            });
+        if let Err(err) = readable.await {
+            return memory_panel_store_error(response_id, err);
+        }
+        // A row is listed as kept only when its stored resolution reads as
+        // a keep and it carries the keep's time: whatever else a store
+        // answers is left out, never shown as a keep.
+        kept.extend(rows.into_iter().filter_map(|row| {
+            let Some(ReadResolution::Typed(VerdictResolution::Kept {
+                reason,
+                resolved_by,
+            })) = ReadResolution::of_verdict(&row)
+            else {
+                return None;
+            };
+            let kept_at_ms = row.resolved_at_ms?;
+            Some((realm.clone(), row, kept_at_ms, resolved_by, reason))
+        }));
     }
     verdicts.sort_by_key(|(_, row)| std::cmp::Reverse(row.created_at_ms));
     verdicts.truncate(limit);
+    kept.sort_by_key(|(_, _, kept_at_ms, _, _)| std::cmp::Reverse(*kept_at_ms));
+    kept.truncate(limit);
     let rows: Vec<Value> = verdicts
         .iter()
         .map(|(realm, row)| {
@@ -14805,9 +14914,25 @@ async fn handle_memory_panel_audit_verdicts(
             })
         })
         .collect();
+    let kept: Vec<Value> = kept
+        .iter()
+        .map(|(realm, row, kept_at_ms, kept_by, reason)| {
+            json!({
+                "realm": realm,
+                "run_id": row.run_id,
+                "record_id": row.record_id,
+                "verdict": row.verdict,
+                "rationale": row.rationale,
+                "created_at_ms": row.created_at_ms,
+                "kept_at_ms": kept_at_ms,
+                "kept_by": kept_by,
+                "reason": reason,
+            })
+        })
+        .collect();
     response_value(
         response_id,
-        Some(json!({ "verdicts": rows, "realms": realms })),
+        Some(json!({ "verdicts": rows, "kept": kept, "realms": realms })),
         None,
     )
 }
@@ -20023,6 +20148,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                     "meta/inspect_identity",
                     "meta/send_status",
                     "meta/input_facts",
+                    "meta/identity/launch_preview",
                 ]);
                 // The grant family, derived from its registry and split by its
                 // own classifier, as the member declarations are.
@@ -20279,9 +20405,12 @@ async fn handle_console_runtime_rpc_with_visibility(
             // who holds the action by a rule with no selector. A method
             // judged on the agent its request names under `identity` stays
             // listed to every caller, and one that reads its agent from
-            // another field (a change of one agent, a spawn) is listed to a
-            // caller who holds its action on some agent; both are enforced
-            // per call ([`console_method_listed_to`]).
+            // another field (a change of one agent) is listed to a caller
+            // who holds its action on some agent; both are enforced per
+            // call. A method that makes the member it names is listed to a
+            // caller the door would make one for under some name; the one
+            // that also answers a member that exists is listed like a
+            // change of one agent ([`console_method_listed_to`]).
             if let Some(view) = access_view.filter(|view| view.enforced()) {
                 methods.retain(|method| console_method_listed_to(view, method));
                 // The purge is irreversible: it is offered only to a caller
@@ -20299,6 +20428,15 @@ async fn handle_console_runtime_rpc_with_visibility(
                         .filter(|view| view.enforced())
                         .is_none_or(|view| view.may_perform_anywhere(action))
             };
+            // Whether the caller may make members under names of its own
+            // choosing (a side chat's): the door's own decision for a spawn
+            // under a name no rule lists, which the experience's flag of the
+            // same name reads too, so the two agree with what a fork is
+            // answered.
+            let can_spawn_members = can_mutate
+                && access_view
+                    .filter(|view| view.enforced())
+                    .is_none_or(AccessView::may_spawn_under_a_new_name);
             let announcement_capabilities =
                 crate::mob_announcements::rpc::capabilities_projection(mob_announcements).await;
             let mut feature_capabilities = if mob_announcements.is_some() {
@@ -20371,7 +20509,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                     "runtime_capabilities": {
                         "can_send_messages": cap(ACTION_AGENT_SEND),
                         "can_retire_members": cap(ACTION_AGENT_RETIRE),
-                        "can_spawn_members": cap(ACTION_AGENT_SPAWN),
+                        "can_spawn_members": can_spawn_members,
                     },
                     "topology_control": topology_capabilities,
                 })),
@@ -20539,10 +20677,19 @@ async fn handle_console_runtime_rpc_with_visibility(
                     Ok(record) => response_value(
                         response_id,
                         Some(
-                            agent_memory_remember_answer(
+                            with_review_by_applied(
                                 identity_runtime,
                                 &remember_request.realm,
-                                &record,
+                                &remember_request.identity,
+                                &record.memory_id,
+                                remember_request.review_by,
+                                console_memory_author(authenticated_principal),
+                                agent_memory_remember_answer(
+                                    identity_runtime,
+                                    &remember_request.realm,
+                                    &record,
+                                )
+                                .await,
                             )
                             .await,
                         ),
@@ -20635,7 +20782,18 @@ async fn handle_console_runtime_rpc_with_visibility(
                 {
                     Ok(revised) => response_value(
                         response_id,
-                        Some(agent_memory_update_answer(&revised)),
+                        Some(
+                            with_review_by_applied(
+                                identity_runtime,
+                                &update_request.realm,
+                                &update_request.identity,
+                                &revised.memory_id,
+                                update_request.review_by,
+                                console_memory_author(authenticated_principal),
+                                agent_memory_update_answer(&revised),
+                            )
+                            .await,
+                        ),
                         None,
                     ),
                     Err(err) => response_value(
@@ -20663,32 +20821,16 @@ async fn handle_console_runtime_rpc_with_visibility(
                 );
             };
             match parse_agent_memory_manifest_params(&request.params) {
-                Ok(manifest_request) => match identity_runtime
-                    .manifest_agent_memory(
-                        &manifest_request.realm,
-                        &manifest_request.identity,
-                        manifest_request.tier,
-                    )
-                    .await
-                {
-                    Ok(records) => response_value(
-                        response_id,
-                        Some(
-                            agent_memory_manifest_answer(
-                                identity_runtime,
-                                &manifest_request.realm,
-                                &records,
-                            )
-                            .await,
+                Ok(manifest_request) => {
+                    match agent_memory_manifest_answer(identity_runtime, manifest_request).await {
+                        Ok(answer) => response_value(response_id, Some(answer), None),
+                        Err(err) => response_value(
+                            response_id,
+                            None,
+                            Some(crate::rpc::agent_memory_rpc_error("manifest", err)),
                         ),
-                        None,
-                    ),
-                    Err(err) => response_value(
-                        response_id,
-                        None,
-                        Some(crate::rpc::agent_memory_rpc_error("manifest", err)),
-                    ),
-                },
+                    }
+                }
                 Err(err) => {
                     invalid_params(response_id, format!("Invalid params: {}", err.message()))
                 }
@@ -24442,6 +24584,34 @@ async fn handle_console_runtime_rpc_with_visibility(
                     Some(crate::rpc::identity_json_rpc_error(&err)),
                 ),
             }
+        })
+        .await,
+        // What the next start of the mob would do with each of its agents
+        // the caller may view, and where each one's session stands: a read
+        // that starts nothing, served by a candidate launch too. Its handler
+        // decides the agents on the caller's view and answers no trace of
+        // one the view does not show.
+        "meta/identity/launch_preview" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            let Some(identity_runtime) = &identity_runtime else {
+                return response_value(
+                    response_id,
+                    None,
+                    Some(JsonRpcError {
+                        code: -32601,
+                        message: "Method not found".to_string(),
+                        data: None,
+                    }),
+                );
+            };
+            let response = crate::rpc::identity_methods::handle_identity_launch_preview(
+                &runtime.handle(),
+                identity_runtime,
+                crate::rpc::identity_methods::LaunchPreviewCaller::Console(access_view),
+                response_id.clone(),
+                &request.params,
+            )
+            .await;
+            response_value(response_id, response.result, response.error)
         })
         .await,
         // The console plane carries its own dispatch; a method wired only in
@@ -47847,6 +48017,10 @@ mod identity_family_console_access_tests {
     /// by a rule with a selector, by one with none, or as an administrator;
     /// not to a caller no rule gives the action, and not to one a deny with
     /// no selector takes it from, while a deny with a selector is not read.
+    /// (A method that makes the member it names is asked of the names a
+    /// member could be made under: here the rule that names the scout gives
+    /// the spawn of that name, and the deny for a role reaches no bare name.
+    /// The rows of `console_member_making_tests` ask the other shapes.)
     /// A plan is listed where one of the changes it can plan would be. A
     /// method judged on no agent still needs its action by a rule with no
     /// selector, and a method judged on the agent a request names under

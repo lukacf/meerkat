@@ -212,7 +212,8 @@ AuditChangeLaneOfANotice(input) ==
 \* staged input is applied, an applied one becomes pending consumption and is
 \* consumed), returns a staged or an applied input to the queue, and ends.
 \* Every input may ask for a front-of-backlog token, and the runtime may be
-\* destroyed.
+\* destroyed. The audit binds no runtime, so its destroy is the unbound arm;
+\* the bound one is listed with it and never fires.
 AuditRunSteps ==
     \/ PrepareIdle(AuditSession, AuditRun)
     \/ \E input \in AuditInputs :
@@ -230,6 +231,7 @@ AuditRunSteps ==
     \/ CancelRunningToIdle(AuditRun)
     \/ RollbackRunRunningToIdle(AuditRun)
     \/ Destroy(AuditSession)
+    \/ DestroyUnbound(AuditSession)
 
 AuditBody ==
     \/ \E input \in AuditInputs : \E origin \in AdmissionInputOriginKindValues :

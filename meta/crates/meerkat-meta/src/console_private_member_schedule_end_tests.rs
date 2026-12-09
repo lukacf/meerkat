@@ -1120,6 +1120,39 @@ impl Launch {
         .is_some()
     }
 
+    /// Whether the schedule comes to owe no fire for the rest of a row
+    /// ([`eventually`]): one occurrence of it has ended, none is claimed or
+    /// being delivered, and every one that waits is due more than ten
+    /// minutes from now.
+    async fn owes_no_fire_soon(&self, schedule_id: &str) -> bool {
+        let id = meerkat::ScheduleId::parse(schedule_id).expect("schedule id");
+        let id = &id;
+        eventually(move || async move {
+            let occurrences = self.attached.service.list_occurrences(id).await.ok()?;
+            let soon = chrono::Utc::now() + chrono::Duration::minutes(10);
+            let ended = occurrences.iter().any(|occurrence| {
+                matches!(
+                    occurrence.phase,
+                    meerkat::OccurrencePhase::Completed
+                        | meerkat::OccurrencePhase::Skipped
+                        | meerkat::OccurrencePhase::Misfired
+                        | meerkat::OccurrencePhase::Superseded
+                        | meerkat::OccurrencePhase::DeliveryFailed
+                )
+            });
+            let owed = occurrences.iter().any(|occurrence| match occurrence.phase {
+                meerkat::OccurrencePhase::Pending => occurrence.due_at_utc <= soon,
+                meerkat::OccurrencePhase::Claimed
+                | meerkat::OccurrencePhase::Dispatching
+                | meerkat::OccurrencePhase::AwaitingCompletion => true,
+                _ => false,
+            });
+            (ended && !owed).then_some(())
+        })
+        .await
+        .is_some()
+    }
+
     /// The schedule's occurrences as the store holds them now, in order:
     /// each one's ordinal, phase and failure.
     async fn occurrences(&self, schedule_id: &str) -> Vec<String> {
@@ -2994,6 +3027,11 @@ async fn stored_cursor(
         .expect("read the cursor")
 }
 
+/// A schedule period, in seconds, that ends inside no run of a row: a
+/// schedule made with it fires as it is made and not again while the row
+/// runs.
+const HOURLY: u64 = 3_600;
+
 /// A launch that does not speak for its composition is shown the end of a
 /// private side chat by its event pump: no follower is installed there, so
 /// the end is only held, and the event cursor stays before it, where the
@@ -3008,7 +3046,21 @@ async fn an_end_a_launch_only_held_is_shown_to_the_launch_that_speaks_for_the_co
 
     let launch = boot("candidate").await;
     let (app, owner) = private_side_chat(&launch).await;
-    let schedule = launch.make_schedule(SIDE_NAME, 4).await;
+    // The schedule fires once, as it is made, and then not again for an
+    // hour, and the row goes on when that first fire has ended. A fire that
+    // came after the side chat's close would be read against the member the
+    // schedule was made for, which has ended by then, and that read deletes
+    // the schedule itself with no follower shown anything. With no fire
+    // owed, only a follower can delete the schedule below.
+    let schedule = launch.make_schedule(SIDE_NAME, HOURLY).await;
+    launch.expect(
+        launch.owes_no_fire_soon(&schedule).await,
+        format!(
+            "the schedule's first fire has ended and no other is due soon (its occurrences: \
+             {:?})",
+            launch.occurrences(&schedule).await
+        ),
+    );
     // This launch's own follower only keeps the ends it is handed, so that
     // what deletes the schedule below is the last pump's follower.
     launch
@@ -3202,6 +3254,16 @@ async fn opt_ins_over(
     opt_ins
 }
 
+/// The file of the metadata store in the state directory `dir`, where the
+/// storage layout places it: the layout owns the file's name, so a row asks
+/// it and spells no name of its own.
+fn metadata_store_file(dir: &std::path::Path) -> std::path::PathBuf {
+    crate::storage_layout::MetaStorageLayout::with_injected_roots(dir.to_path_buf(), None)
+        .metadata_db()
+        .expect("the layout places the metadata store of a new state directory")
+        .path
+}
+
 /// The members whose idle-retire opt-in `store` holds.
 async fn stored_opt_ins(store: &Arc<dyn crate::PersistentMetadataStore>) -> Vec<String> {
     store
@@ -3236,7 +3298,7 @@ async fn a_pump_that_does_not_speak_leaves_the_cursor_and_the_opt_ins_to_the_one
     const MEMBER: &str = "beta";
     let launch = boot("cursor").await;
     let stores = tempfile::tempdir().expect("a directory for the metadata store");
-    let path = stores.path().join("meta_metadata.sqlite3");
+    let path = metadata_store_file(stores.path());
     let cursors: Arc<dyn PersistentMetadataStore> =
         Arc::new(crate::SqliteMetadataStore::open(&path).expect("the metadata store"));
 
@@ -3436,7 +3498,7 @@ async fn metadata_store_across_a_launch(
 
     const MEMBER: &str = "worker-1";
     let stores = tempfile::tempdir().expect("a state directory");
-    let path = stores.path().join("meta_metadata.sqlite3");
+    let path = metadata_store_file(stores.path());
     // The store holds the mob's event cursor before the launch, as a launch
     // before it left it: a pump started on a stored cursor is shown every
     // later event, whenever it comes to subscribe.

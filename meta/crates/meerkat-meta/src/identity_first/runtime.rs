@@ -145,8 +145,13 @@ mod declare;
 mod identity_family;
 pub(crate) use identity_family::UNSEATED_RECORD_MAX_AGE;
 mod instruction_append;
+mod launch_preview;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod launch_preview_tests;
 mod lifecycle_projection;
 mod memory_purge;
+mod memory_verdicts;
 mod records;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
@@ -161,6 +166,10 @@ pub(crate) use declare::HostedIdentities;
 pub use instruction_append::{
     INSTRUCTIONS_NAMESPACE, RESERVED_INSTRUCTION_NAMESPACE_PREFIX,
     is_reserved_instruction_namespace,
+};
+pub use launch_preview::{
+    LaunchChange, LaunchChangeKind, LaunchChangeReason, LaunchPreview, LaunchPreviewEntry,
+    LaunchRole, LaunchSession, LaunchSessionReason, LaunchSessionState,
 };
 pub(crate) use records::host_pending_members_before_build;
 
@@ -7053,6 +7062,50 @@ impl IdentityRuntime {
             identity: identity.as_str().to_string(),
         };
         provider.manifest(&[scope], tier).await
+    }
+
+    /// Set, move or clear (`None`) the review-by time of the record
+    /// `memory_id` names in `identity`'s own memory, recorded as done by
+    /// `author`. Any revision's id names its record.
+    pub(crate) async fn set_agent_memory_review_by(
+        &self,
+        realm: &str,
+        identity: &AgentIdentity,
+        memory_id: &str,
+        review_by_ms: Option<u64>,
+        author: MemoryAuthor,
+    ) -> Result<crate::identity_first::ReviewByOutcome, AgentMemoryError> {
+        let scope = MemoryScope::Identity {
+            realm: realm.to_string(),
+            identity: identity.as_str().to_string(),
+        };
+        self.agent_memory_for_write(identity)
+            .await?
+            .set_review_by(&scope, memory_id, review_by_ms, author)
+            .await
+    }
+
+    /// The review-by times of the records of `identity`'s own memory that
+    /// hold one. A runtime without agent memory answers none.
+    pub(crate) async fn agent_memory_review_by(
+        &self,
+        realm: &str,
+        identity: &AgentIdentity,
+    ) -> Result<Vec<crate::identity_first::RecordReviewBy>, AgentMemoryError> {
+        let Some(provider) = self
+            .agent_memory
+            .read()
+            .await
+            .as_ref()
+            .map(AgentMemoryRuntimeInjector::provider)
+        else {
+            return Ok(Vec::new());
+        };
+        let scope = MemoryScope::Identity {
+            realm: realm.to_string(),
+            identity: identity.as_str().to_string(),
+        };
+        provider.review_by_of(&scope).await
     }
 
     pub async fn recall_agent_memory(

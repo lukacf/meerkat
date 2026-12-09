@@ -471,6 +471,83 @@ pub(crate) async fn broken_member_facts_of(handle: &MobHandle) -> Vec<BrokenMemb
         .collect()
 }
 
+/// An agent whose record this build cannot read, as the gateway's init
+/// result and `meta/status` name it. Core holds the name reserved: no new
+/// agent takes it, and nothing is spawned or seated under it. An agent that
+/// was not seated has nothing restored, built or woken for it; a member that
+/// is already seated stays seated.
+/// `detail` is what the agent's row in the mob's identity store says of why
+/// it does not read, when the store holds such a row and the row could be
+/// read now. Nothing else is said of the agent, and nothing is assumed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnreadableIdentity {
+    pub(crate) member: meerkat_mob::AgentIdentity,
+    pub(crate) detail: Option<String>,
+}
+
+/// The agents of `handle`'s mob whose record this build cannot read
+/// ([`meerkat_mob::IdentityEntryRead::Unreadable`]), in identity order: an
+/// agent whose row a later build wrote, read after a return to this one,
+/// is the common case.
+///
+/// The names are read from the machine state the mob's actor last published
+/// (Core's census first, so a mob that holds none is asked for no page), and
+/// their rows in one paged store read. The read builds no member, wakes
+/// none, and never waits on the mob actor. A row read that fails leaves the
+/// agents named without a detail.
+///
+/// # Errors
+/// Core's refusal of its census or of a page of its entries. The list is
+/// then not known: it is never read as empty or as far as it got.
+pub(crate) async fn unreadable_identities_of(
+    handle: &MobHandle,
+) -> Result<Vec<UnreadableIdentity>, MobError> {
+    if handle.identity_census()?.unreadable == 0 {
+        return Ok(Vec::new());
+    }
+    let mut members = Vec::new();
+    let mut after: Option<meerkat_mob::AgentIdentity> = None;
+    loop {
+        let page = handle.identity_entries(after.as_ref(), meerkat_mob::IDENTITY_ENTRY_PAGE_MAX)?;
+        members.extend(page.unreadable);
+        match page.next {
+            None => break,
+            Some(next) if after.as_ref().is_none_or(|current| &next > current) => {
+                after = Some(next);
+            }
+            Some(_) => {
+                return Err(MobError::Internal(format!(
+                    "the identity entries of mob '{}' returned a cursor that does not advance",
+                    handle.mob_id()
+                )));
+            }
+        }
+    }
+    let rows = match handle.identity_records(&members).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "the rows of the agents whose record this build cannot read could not be read: \
+                 the agents are named without what their rows say"
+            );
+            BTreeMap::new()
+        }
+    };
+    Ok(members
+        .into_iter()
+        .map(|member| {
+            let detail = match rows.get(&member) {
+                Some(meerkat_mob::CreatedIdentityObservation::Unreadable { detail, .. }) => {
+                    Some(detail.clone())
+                }
+                _ => None,
+            };
+            UnreadableIdentity { member, detail }
+        })
+        .collect())
+}
+
 /// The boot answer of a root mob whose stored state could not be restored.
 ///
 /// A failure of the mob's store (a read the store could not serve now, or

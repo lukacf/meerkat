@@ -16,6 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use meerkat_mob::runtime::bridge_protocol::{BridgeRejectionCause, BridgeReply};
+#[cfg(feature = "test-support")]
+use meerkat_mob::store::MobEventStore as _;
 use meerkat_mob::store::{MobHostBindPhaseRecord, MobRuntimeMetadataStore as _};
 use support::{
     ControllingMobPaths, HostFixtureOptions, REAL_COMMS_TEST_LOCK, descriptor_to_bind_request,
@@ -24,6 +26,291 @@ use support::{
 };
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GenerationRecoveryCase {
+    Rebound,
+    SeededReleasedRow,
+    OrdinaryRequest,
+    ReplacementRequest,
+    Reset,
+}
+
+/// Exercise the released store shape through the real bind/revoke protocol,
+/// then reopen it through the production resume path. The seeded variant
+/// explicitly reinstates the old highwater row, so a future change to the
+/// bind writer cannot hide the upgrade regression.
+#[cfg(feature = "test-support")]
+async fn rebind_then_resume(case: GenerationRecoveryCase) {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let options = HostFixtureOptions::named("generation-recovery-host");
+    let options = if case == GenerationRecoveryCase::ReplacementRequest {
+        options.with_member_build()
+    } else {
+        options
+    };
+    let fixture = spawn_host_daemon_fixture(options)
+        .await
+        .expect("host daemon");
+    let temp = tempfile::tempdir().expect("controller directory");
+    let paths = ControllingMobPaths::new(temp.path());
+    let runtime_store = sqlite_runtime_store(temp.path());
+    let mob_id = meerkat_mob::MobId::from(format!(
+        "generation-recovery-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let (host_id, pending_request) = {
+        let service = persistent_service(&paths, Arc::clone(&runtime_store));
+        let storage = meerkat_mob::MobStorage::persistent(&paths.mob_db_path).expect("mob store");
+        let mob_service: Arc<dyn meerkat_mob::MobSessionService> = service;
+        let adapter = mob_service
+            .acquire_runtime_adapter(None)
+            .expect("adapter")
+            .expect("runtime adapter");
+        let handle = meerkat_mob::MobBuilder::new(
+            support::controlling_mob_definition(mob_id.clone()),
+            storage,
+        )
+        .with_session_service(mob_service)
+        .with_runtime_adapter(adapter)
+        .with_owner_bridge_session_create_authority(meerkat_core::SessionId::new(), false, false)
+        .with_spawn_base_prompt_source(Arc::new(meerkat_mob::StaticSpawnBasePromptSource(
+            support::CONTROLLING_BASE_PROMPT.into(),
+        )))
+        .create()
+        .await
+        .expect("create controlling mob");
+        let first = handle
+            .bind_host(descriptor_to_bind_request(&fixture.current_descriptor()))
+            .await
+            .expect("first bind");
+        let stores =
+            meerkat_mob::store::SqliteMobStores::open(&paths.mob_db_path).expect("bound store");
+        let record = stores
+            .runtime_metadata_store()
+            .list_mob_host_authorities(&mob_id)
+            .await
+            .expect("first bound record")
+            .remove(0);
+        if case == GenerationRecoveryCase::ReplacementRequest {
+            handle
+                .spawn_spec(support::placed_spawn_spec(
+                    "quiet-worker",
+                    "retained-member",
+                    &first.host_id,
+                ))
+                .await
+                .expect("place member before revocation");
+        }
+        handle
+            .revoke_host(&first.host_id)
+            .await
+            .expect("revoke generation one");
+        let pending_request = match case {
+            GenerationRecoveryCase::Rebound | GenerationRecoveryCase::SeededReleasedRow => {
+                let second = handle
+                    .bind_host(descriptor_to_bind_request(&fixture.current_descriptor()))
+                    .await
+                    .expect("fresh descriptor binds generation two");
+                assert_eq!(first.host_id, second.host_id);
+                None
+            }
+            GenerationRecoveryCase::OrdinaryRequest
+            | GenerationRecoveryCase::ReplacementRequest => {
+                // Seed exactly the crash boundary after Started commits and
+                // before the host has answered. Recovery, not the live bind
+                // code, must reconstruct this pending request first.
+                Some(meerkat_mob::event::RemoteHostBindRequestEvent {
+                    host_id: record.host_id,
+                    peer_id: record.peer_id,
+                    signing_key: record.signing_key,
+                    endpoint: record.endpoint,
+                    authority_epoch: record.authority_epoch,
+                    binding_generation: 2,
+                    replacement: case == GenerationRecoveryCase::ReplacementRequest,
+                })
+            }
+            GenerationRecoveryCase::Reset => {
+                handle.reset().await.expect("reset after revocation");
+                None
+            }
+        };
+        handle.shutdown().await.expect("stop before cold resume");
+        (first.host_id, pending_request)
+    };
+
+    if case == GenerationRecoveryCase::SeededReleasedRow {
+        // Direct storage seeding is test-only: v0.9.21 leaves the revoked
+        // generation here even when a later bind has committed generation 2.
+        let conn = rusqlite::Connection::open(&paths.mob_db_path).expect("seed released row");
+        conn.execute(
+            "INSERT INTO mob_runtime_host_binding_generation_highwaters (mob_id, host_id, binding_generation) VALUES (?1, ?2, ?3) ON CONFLICT(mob_id, host_id) DO UPDATE SET binding_generation = excluded.binding_generation",
+            rusqlite::params![mob_id.as_str(), host_id.as_str(), 1u64.to_be_bytes().as_slice()],
+        ).expect("write released generation-one highwater");
+    }
+    let stores = meerkat_mob::store::SqliteMobStores::open(&paths.mob_db_path)
+        .expect("inspect durable store");
+    if let Some(request) = pending_request {
+        stores
+            .event_store()
+            .append(meerkat_mob::event::NewMobEvent::for_test(
+                mob_id.clone(),
+                meerkat_mob::event::MobEventKind::RemoteHostBindStarted {
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    request,
+                },
+            ))
+            .await
+            .expect("seed unfinished bind anchor");
+    }
+    let metadata = stores.runtime_metadata_store();
+    assert_eq!(
+        metadata
+            .list_mob_host_binding_generation_highwaters(&mob_id)
+            .await
+            .expect("highwaters"),
+        vec![(host_id.clone(), 1)]
+    );
+    let records = metadata
+        .list_mob_host_authorities(&mob_id)
+        .await
+        .expect("bound record");
+    if matches!(
+        case,
+        GenerationRecoveryCase::Rebound | GenerationRecoveryCase::SeededReleasedRow
+    ) {
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].host_id, host_id);
+        assert_eq!(records[0].binding_generation, 2);
+        assert_eq!(records[0].bind_phase, MobHostBindPhaseRecord::Bound);
+    } else {
+        assert!(
+            records.is_empty(),
+            "unfinished bind or reset has no committed binding"
+        );
+    }
+    let starts: Vec<_> = stores
+        .event_store()
+        .replay_all()
+        .await
+        .expect("journal events")
+        .into_iter()
+        .filter_map(|event| {
+            use meerkat_mob::event::MobEventKind;
+            match event.kind {
+                MobEventKind::RemoteHostBindStarted { request, .. }
+                    if request.host_id == host_id =>
+                {
+                    Some(("bind", request.binding_generation))
+                }
+                MobEventKind::RemoteHostRevokeStarted {
+                    host_id: id,
+                    binding_generation,
+                    ..
+                } if id == host_id => Some(("revoke", binding_generation)),
+                _ => None,
+            }
+        })
+        .collect();
+    if case == GenerationRecoveryCase::Reset {
+        assert_eq!(starts, [("bind", 1), ("revoke", 1)]);
+    } else {
+        assert_eq!(starts, [("bind", 1), ("revoke", 1), ("bind", 2)]);
+    }
+
+    let service = persistent_service(&paths, runtime_store);
+    let mob_service: Arc<dyn meerkat_mob::MobSessionService> = service;
+    let adapter = mob_service
+        .acquire_runtime_adapter(None)
+        .expect("resume adapter")
+        .expect("runtime adapter");
+    let resumed = meerkat_mob::MobBuilder::for_resume(
+        meerkat_mob::MobStorage::persistent(&paths.mob_db_path).expect("reopen mob store"),
+    )
+    .with_session_service(mob_service)
+    .with_runtime_adapter(adapter)
+    .with_spawn_base_prompt_source(Arc::new(meerkat_mob::StaticSpawnBasePromptSource(
+        support::CONTROLLING_BASE_PROMPT.into(),
+    )))
+    .notify_orchestrator_on_resume(false)
+    .resume()
+    .await
+    .expect("a released generation-one row must not refuse the logged generation-two binding");
+    assert_eq!(
+        resumed.status().await.expect("running status"),
+        meerkat_mob::MobState::Running
+    );
+    if !matches!(
+        case,
+        GenerationRecoveryCase::Rebound | GenerationRecoveryCase::SeededReleasedRow
+    ) {
+        let pending = resumed.hosts().expect("pending host roster");
+        if case == GenerationRecoveryCase::OrdinaryRequest {
+            assert_eq!(pending.hosts.len(), 1);
+            assert_eq!(
+                pending.hosts[0].bind_phase,
+                meerkat_contracts::wire::WireHostBindPhase::Requested
+            );
+        } else {
+            assert!(
+                pending.hosts.is_empty(),
+                "replacement and reset must not invent a Bound host"
+            );
+        }
+        resumed
+            .bind_host(descriptor_to_bind_request(&fixture.current_descriptor()))
+            .await
+            .expect("complete generation-two bind after resume");
+    }
+    let hosts = resumed.hosts().expect("live host roster");
+    assert_eq!(hosts.hosts.len(), 1);
+    assert_eq!(hosts.hosts[0].host_id.0, host_id);
+    assert_eq!(
+        hosts.hosts[0].bind_phase,
+        meerkat_contracts::wire::WireHostBindPhase::Bound
+    );
+    assert_eq!(
+        metadata
+            .list_mob_host_authorities(&mob_id)
+            .await
+            .expect("recovered bound record")[0]
+            .binding_generation,
+        2
+    );
+    resumed.shutdown().await.expect("stop recovered mob");
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn host_generation_recovery_bind_revoke_bind_resumes_generation_two() {
+    rebind_then_resume(GenerationRecoveryCase::Rebound).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn host_generation_recovery_seeded_released_highwater_resumes_generation_two() {
+    rebind_then_resume(GenerationRecoveryCase::SeededReleasedRow).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn host_generation_recovery_unfinished_ordinary_bind_resumes() {
+    rebind_then_resume(GenerationRecoveryCase::OrdinaryRequest).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn host_generation_recovery_unfinished_replacement_bind_preserves_exact_generation() {
+    rebind_then_resume(GenerationRecoveryCase::ReplacementRequest).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "test-support")]
+async fn host_generation_recovery_reset_keeps_the_durable_floor() {
+    rebind_then_resume(GenerationRecoveryCase::Reset).await;
+}
 
 fn sqlite_runtime_store(dir: &std::path::Path) -> Arc<dyn meerkat_runtime::RuntimeStore> {
     Arc::new(

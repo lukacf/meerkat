@@ -21,6 +21,110 @@
     counter above `Number.MAX_SAFE_INTEGER` does not fit: `JSON.parse` has
     already rounded it. The SDK computes nothing.
   - See the Meta changelog for what to add up and what not to.
+- `agentMemory({ distiller: {...}, steward: {...} })` takes `guidance` in
+  both blocks: a deployment's text, at most 4096 bytes of UTF-8, on what
+  belongs in agent memory and what belongs in another system. The builder
+  sends the value as written; the gateway checks it at init and refuses a
+  text that is longer, empty, no string or holds a marker of its own
+  section. See the Meta changelog.
+- A review-by time on an agent's memory records: the time after which a
+  record is due for a second look. `rememberAgentMemory` takes
+  `reviewByMs` (milliseconds since the Unix epoch). `updateAgentMemory`
+  takes `reviewByMs` too: a number sets or moves the time, `null` clears
+  it, and an update that leaves the member out keeps the time as it is.
+  `AgentMemoryRecord` and `AgentMemoryRecordMeta` carry `reviewByMs` where
+  the record holds a time, so a recall and a manifest show it, and
+  `AgentMemoryUpdateResult` carries it after an update that named one
+  (`null` once cleared). The record is written first and its time second:
+  where the time could not be stored the write stands, and
+  `reviewByNotStored` on `AgentMemoryRecord` and `AgentMemoryUpdateResult`
+  says why, with `reviewByNotStoredKind` as its token (`held`,
+  `storage_of_a_later_version`, `not_supported`, `refused` or `failed`; a
+  token of a newer gateway is kept as it is). A gateway that keeps no
+  review-by times ignores the member, and its answer names none of them.
+- `handle.listAgentMemoryVerdicts(identity, { realm?, cursor?, limit? })`
+  reads the records of an identity that an open usage-audit verdict of the
+  memory steward stands against (`meta/agent_memory/verdicts`). It resolves
+  an `AgentMemoryVerdictsPage`: `records`, each an
+  `AgentMemoryRecordUnderVerdict` (the record whole, its
+  `AgentMemoryRecordUsage` and its open `AgentMemoryVerdict`s), and
+  `nextCursor`, to pass back as `cursor`. A verdict's `rationale` is
+  model-written text over transcripts that can hold untrusted content.
+- `handle.keepAgentMemory(identity, recordId, { reason, resolver?, realm? })`
+  answers that a record is kept (`meta/agent_memory/keep`), recorded as the
+  application's or, with `resolver: "member"`, as the identity's. It
+  resolves an `AgentMemoryKeepResult`: `recordId`, `memoryId`, `kept`,
+  `settled` and `notApplied`.
+  - A keep recorded as the identity's is not applied while what that
+    identity writes is held for review: `kept` is `false`, nothing is
+    settled and `notApplied` is an `AgentMemoryKeepNotApplied` (`kind`,
+    `reason`). The application's keep is always applied.
+  - `kind` is `"writes_held"`. The kinds may grow: a `kind` this SDK does
+    not know is kept as it came, and its keep was not applied either.
+  - An answer that says both `kept` and `notApplied` is refused.
+  - The six types are exported, with `ListAgentMemoryVerdictsOptions` and
+    `KeepAgentMemoryOptions`.
+
+- `identities.launchPreview()` reads what the next start of the mob would
+  do with each agent of the launch's roster, without starting anything
+  (`meta/identity/launch_preview`). It resolves a `LaunchPreview`:
+  `identities`, one `LaunchPreviewAgent` per agent in name order (`name`,
+  `change`, `role`, `session`), and `revision`, the revision of the mob's
+  stored definition (`null` for a Console caller that is no administrator
+  of the access configuration, and for a mob whose store holds no
+  definition). A `LaunchChange` carries `kind` (`create`, `keep`,
+  `change_role`, `refused` or `unknown`), `reason` and `detail`, a sentence
+  a person can read; a `LaunchRole` carries `stored` and `requested`; a
+  `LaunchSession` carries `state` (`resumable`, `fresh`, `unrestorable` or
+  `unknown_until_launch`), `reason` and `detail`. The four vocabularies are
+  closed and checked against the gateway's own: `LAUNCH_CHANGE_KINDS`,
+  `LAUNCH_CHANGE_REASONS`, `LAUNCH_SESSION_STATES` and
+  `LAUNCH_SESSION_REASONS`, with the types `LaunchChangeKind`,
+  `LaunchChangeReason`, `LaunchSessionState` and `LaunchSessionReason`. The
+  preview promises nothing about a later start, and it names the listed
+  agents only: a stored agent the roster no longer lists is not in it. The
+  call takes no roster. A candidate launch answers it too; it wakes no
+  agent and writes nothing.
+- `DecisionFieldInvalidError`: `gatingAnswer()`, `gatingDismiss()` and
+  `gatingAcknowledge()` reject with it when the gateway refuses a request
+  for an open question set or alert that is at fault in one field
+  (`-32602` with data `kind` `decision_field_invalid`). `field` names the
+  field (`DecisionFieldName`, one of `DECISION_FIELD_NAMES`), `questionId`
+  the question an `answer` belongs to (`null` for every other field), and
+  `reason` the rule the field breaks (`DecisionFieldReason`, one of
+  `DECISION_FIELD_REASONS`); `refusal` holds the three, and
+  `parseDecisionFieldRefusal(data)` reads them from an error's data.
+  Nothing was decided or recorded: correct the field and call again with
+  the same `pendingId`. It is an `RpcError` with the same code and message,
+  so code that catches `RpcError` is unaffected. Both vocabularies are
+  closed and the error is raised only for a field and a rule of them: a
+  gateway that names another, and a gateway that does not name fields yet,
+  reject with the plain `RpcError` with the gateway's `data` kept. A set or
+  an alert that is no longer open names no field and rejects as before.
+
+### Changed
+
+- A stage of `agentMemory` (`distiller`, `steward`, `hygienist`) that is
+  given `maxOutputTokens` and `max_output_tokens` with different values is
+  refused (`agentMemory <stage> got maxOutputTokens and max_output_tokens
+  with different values`). For the steward and the hygienist such a call
+  passed until now, and `maxOutputTokens` won without a word; the
+  distiller's ceiling was refused under either spelling (see Fixed). The
+  same value under both spellings is forwarded.
+- The steward and the hygienist forward the output-token ceiling under the
+  snake spelling `max_output_tokens` too. That spelling passed the check
+  for unknown options and was then left out, so a plain JavaScript caller's
+  value was dropped without a word. A caller that wrote it now has it sent:
+  the steward runs under that ceiling, and a value the gateway refuses
+  (anything but a positive integer) fails `meta/init`. The hygienist is
+  parked, so its ceiling travels on its disabled form and nothing reads it.
+
+### Fixed
+
+- `agentMemory({ distiller })` takes the output-token ceiling of the
+  distill call, as `maxOutputTokens` or `max_output_tokens`, and forwards
+  it as `max_output_tokens`. The builder refused it as an unsupported
+  option; the steward and the hygienist already took `maxOutputTokens`.
 
 ## 0.9.21
 

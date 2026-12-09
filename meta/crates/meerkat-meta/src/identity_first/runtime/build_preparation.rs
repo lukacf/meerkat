@@ -144,7 +144,8 @@ impl IdentityRuntime {
             tracing::warn!(
                 %identity,
                 reason = refusal.reason(),
-                "the member's build was refused: its host's customizer answers labels its seat                  does not carry"
+                "the member's build was refused: its host's customizer answers labels its seat \
+                 does not carry"
             );
             self.record_customizer_failure(
                 identity,

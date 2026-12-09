@@ -12803,10 +12803,11 @@ ControlFlow::Break(()) => return Ok(()),
         // Quiesce the remaining session-scoped operation producers before
         // final lifecycle deletion. Runtime-loop and comms producers are
         // already stopped above; this generated terminalization closes every
-        // live op while holding the registry write lock, persists each
-        // transition synchronously, then drops the registry's persistence
-        // sender. Only after the owned worker joins can the store tombstone
-        // this exact epoch without a late detached callback resurrecting it.
+        // live op under the registry's writers' turn, waits for each
+        // transition's snapshot to be durable, then drops the registry's
+        // persistence sender. Only after the owned worker joins can the
+        // store tombstone this exact epoch without a late detached callback
+        // resurrecting it.
         let ops_lifecycle = {
             let sessions = crate::stack_relief::box_in_own_frame(|| self.sessions.read()).await;
             let entry = sessions.get(session_id).ok_or_else(|| {
@@ -12836,11 +12837,12 @@ ControlFlow::Break(()) => return Ok(()),
             }
             Arc::clone(&entry_incarnation.ops_lifecycle)
         };
-        // Registry retirement may synchronously wait for persistence
-        // acknowledgements while holding the registry's own write lock. M is
-        // only the capture fence: release it before that work, while the exact
-        // coordinator, Draining state, and retained live lease continue to
-        // reject replacement and rematerialization.
+        // Registry retirement waits on its thread for persistence
+        // acknowledgements, holding the registry's writers' turn (not its
+        // state, which readers keep reading). M is only the capture fence:
+        // release it before that work, while the exact coordinator, Draining
+        // state, and retained live lease continue to reject replacement and
+        // rematerialization.
         drop(finalization_gate_guard);
         crate::stack_relief::box_in_own_frame(|| {
             retire_ops_lifecycle_owner_for_unregister(
@@ -14155,9 +14157,9 @@ Ok::<(), RuntimeDriverError>(())
         Some(slot.support_hold_watcher_wake())
     }
 
-    /// Shorten this machine's unregister caller grace (the plain unregister's
+    /// Set this machine's unregister caller grace (the plain unregister's
     /// bounded wait before it reports `UnregisterInProgress`) for a test.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn test_set_unregister_caller_wait_grace(&self, grace: std::time::Duration) {
         *self
             .test_unregister_caller_wait_grace
@@ -14268,7 +14270,7 @@ Ok::<(), RuntimeDriverError>(())
 
     /// The deadline for a plain unregister caller's bounded wait.
     fn unregister_caller_wait_deadline(&self) -> meerkat_core::time_compat::Instant {
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(grace) = *self
             .test_unregister_caller_wait_grace
             .lock()

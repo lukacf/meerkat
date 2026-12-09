@@ -626,6 +626,139 @@ async fn an_event_append_writes_only_the_new_event() {
     );
 }
 
+/// The creation of the mob `mob` and its binding to an owner session, as a
+/// create hands the two to the store.
+fn creation_with_owner_binding() -> (NewMobEvent, NewMobEvent) {
+    (
+        event(
+            MobEventKind::MobCreated {
+                definition: Box::new(MobDefinition::explicit("mob")),
+            },
+            None,
+        ),
+        event(
+            MobEventKind::MobOwnerBridgeSessionBound {
+                bridge_session_id: meerkat_core::SessionId::new(),
+                destroy_on_owner_archive: true,
+                implicit_delegation_mob: false,
+            },
+            None,
+        ),
+    )
+}
+
+/// The cursor of each of the journal's events and whether it is the
+/// creation, the owner binding or another event.
+async fn journal_cursors_and_kinds(storage: &crate::MobStorage) -> Vec<(u64, &'static str)> {
+    storage
+        .events
+        .replay_all()
+        .await
+        .expect("read the journal")
+        .iter()
+        .map(|event| {
+            let kind = match &event.kind {
+                MobEventKind::MobCreated { .. } => "MobCreated",
+                MobEventKind::MobOwnerBridgeSessionBound { .. } => "MobOwnerBridgeSessionBound",
+                _ => "another event",
+            };
+            (event.cursor, kind)
+        })
+        .collect()
+}
+
+/// The creation of a mob bound to an owner session leaves the process in
+/// one batch: the mob's `MobCreated`, its owner binding and its creation
+/// record. A reopen over the same host reads the creation with its binding.
+#[tokio::test]
+async fn a_creation_and_its_owner_binding_commit_in_one_batch() {
+    use crate::store::private::MobEventStoreSealed as _;
+
+    let host = Arc::new(MemoryHost::default());
+    let process = start(&host, "mob").await;
+    let storage = process.stores.storage();
+    let before = host.batches().len();
+    let (created, owner_binding) = creation_with_owner_binding();
+    storage
+        .events
+        .append_creation(
+            created,
+            Some(owner_binding),
+            meerkat_core::service::MobIncarnationId::mint(),
+            &crate::MobProvenance::Host,
+        )
+        .await
+        .expect("append the creation with its owner binding");
+    assert_eq!(
+        host.batches().len(),
+        before + 1,
+        "the creation, its owner binding and its record leave in one batch"
+    );
+    drop(storage);
+
+    let reopened = restart_and_compare(&host, "mob", process).await;
+    let storage = reopened.stores.storage();
+    assert_eq!(
+        journal_cursors_and_kinds(&storage).await,
+        [(1, "MobCreated"), (2, "MobOwnerBridgeSessionBound")],
+        "a reopen reads the creation, then its owner binding"
+    );
+    assert!(
+        storage
+            .events
+            .creation_record()
+            .await
+            .expect("read the creation record")
+            .is_some(),
+        "a reopen reads the creation record"
+    );
+}
+
+/// When the host refuses that batch, nothing of the creation is stored: a
+/// reopen over the same host reads no event and no creation record.
+#[tokio::test]
+async fn a_creation_whose_batch_the_host_refuses_stores_neither_event() {
+    use crate::store::private::MobEventStoreSealed as _;
+
+    let host = Arc::new(MemoryHost::default());
+    let process = start(&host, "mob").await;
+    let storage = process.stores.storage();
+    let (created, owner_binding) = creation_with_owner_binding();
+    host.fail_next_commit(HostStoreError::Invalid("refused by the test".to_string()));
+    let refused = storage
+        .events
+        .append_creation(
+            created,
+            Some(owner_binding),
+            meerkat_core::service::MobIncarnationId::mint(),
+            &crate::MobProvenance::Host,
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(MobStoreError::WriteFailed(_))),
+        "the host refuses the creation's batch: {refused:?}"
+    );
+    drop(storage);
+    drop(process);
+
+    let reopened = start(&host, "mob").await;
+    let storage = reopened.stores.storage();
+    assert_eq!(
+        journal_cursors_and_kinds(&storage).await,
+        Vec::<(u64, &'static str)>::new(),
+        "a reopen reads neither the creation nor its owner binding"
+    );
+    assert_eq!(
+        storage
+            .events
+            .creation_record()
+            .await
+            .expect("read the creation record"),
+        None,
+        "a reopen reads no creation record"
+    );
+}
+
 // Unrun until the candidate's validation.
 #[tokio::test]
 async fn a_failed_batch_poisons_its_scopes_and_only_them() {

@@ -345,6 +345,64 @@ const IDENTITY_RECONCILE_LEASE_TTL_MS: u64 = crate::identity::IDENTITY_LEASE_MAX
 /// notification yet, so retain one deliberately slow PAGE rather than opening
 /// a connection and decoding every intent once per second forever.
 const IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL: Duration = Duration::from_mins(5);
+/// Test override of [`IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL`], per mob, so
+/// a row reaches the identity safety scan without waiting out its cadence.
+#[cfg(test)]
+static IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL_FOR_TEST: std::sync::Mutex<
+    BTreeMap<MobId, Duration>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Make the identity safety scan of every actor of `mob_id` started from now
+/// on tick every `interval`.
+#[cfg(test)]
+pub(in crate::runtime) fn set_identity_reconcile_safety_page_interval_for_test(
+    mob_id: &MobId,
+    interval: Duration,
+) {
+    if let Ok(mut intervals) = IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL_FOR_TEST.lock() {
+        intervals.insert(mob_id.clone(), interval);
+    }
+}
+
+/// What an actor whose composition holds identity reconciliation back has
+/// said it holds back since it started. Each kind is said once, the first
+/// time it is declined: a line for every declined call would repeat at the
+/// safety scan's cadence for as long as the composition runs.
+#[derive(Debug, Default)]
+pub(super) struct IdentityReconcileWithheldCensus {
+    /// A reconcile pass was asked for and not queued.
+    reconcile_said: bool,
+    /// A reconcile status was offered and not written.
+    status_said: bool,
+}
+
+/// The kinds of work a composition that holds identity reconciliation back
+/// has said it holds back, per mob, in the order it said them.
+#[cfg(test)]
+static IDENTITY_RECONCILE_WITHHELD_CENSUS_FOR_TEST: std::sync::Mutex<
+    BTreeMap<MobId, Vec<&'static str>>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn record_identity_reconcile_withheld_for_test(mob_id: &MobId, kind: &'static str) {
+    if let Ok(mut census) = IDENTITY_RECONCILE_WITHHELD_CENSUS_FOR_TEST.lock() {
+        census.entry(mob_id.clone()).or_default().push(kind);
+    }
+}
+
+/// The census lines the actors of `mob_id` have written for identity
+/// reconciliation they held back, by kind, in order.
+#[cfg(test)]
+pub(in crate::runtime) fn identity_reconcile_withheld_census_for_test(
+    mob_id: &MobId,
+) -> Vec<&'static str> {
+    IDENTITY_RECONCILE_WITHHELD_CENSUS_FOR_TEST
+        .lock()
+        .ok()
+        .and_then(|census| census.get(mob_id).cloned())
+        .unwrap_or_default()
+}
+
 /// Hard per-wake work bound for the cross-process safety net. Large fleets are
 /// visited over successive keyset pages; no timer wake materializes all
 /// identities.
@@ -10703,6 +10761,9 @@ pub(super) struct MobActor {
     /// Volatile keyset position for the bounded cross-process safety scan.
     /// `None` starts a new pass; reaching the end resets it to `None`.
     pub(super) identity_reconcile_safety_cursor: Option<crate::store::IdentityIntentScanCursor>,
+    /// What this actor has said it holds back, when its composition holds
+    /// identity reconciliation back: each kind is said once per start.
+    pub(super) identity_reconcile_withheld_census: IdentityReconcileWithheldCensus,
     /// Volatile actuator diagnostics only. They are never classifier input or
     /// restart authority; the next cold process simply re-observes.
     pub(super) identity_reconcile_failures:
@@ -11947,12 +12008,47 @@ impl MobActor {
         MobError::from(rejection)
     }
 
+    /// The refusal of a host command whose send made no connection to the
+    /// host's address. The comms runtime answers such a send with its typed
+    /// transport failure: no byte of the command left this process, so the
+    /// host cannot have received it. The refusal names the host and the
+    /// address; every other error is returned as it is.
+    fn host_unreachable_refusal(
+        host_id: &mob_dsl::HostId,
+        address: &str,
+        error: MobError,
+    ) -> MobError {
+        match error {
+            MobError::CommsError(meerkat_core::comms::SendError::Transport(detail)) => {
+                MobError::HostUnreachable {
+                    host_id: host_id.as_str().to_string(),
+                    address: address.to_string(),
+                    detail,
+                }
+            }
+            other => other,
+        }
+    }
+
     /// Whether an authenticated `BindHost` rejection proves that the host
-    /// could not have installed the offered binding. Only causes emitted
-    /// strictly before host persistence belong here. `AlreadyBound` and
-    /// `Internal` are deliberately excluded: either can arrive after an
-    /// earlier exact bind committed (including a lost ACK or post-persist
-    /// trust-install failure).
+    /// installed nothing for this request. Every cause the host answers
+    /// before or instead of persistence belongs here: the causes that are
+    /// facts of the request alone, and the rejections of the host's binding
+    /// machine, which answers each of them without an update.
+    ///
+    /// `AlreadyBound` is one of those. The host holds a binding for this mob
+    /// id that is not this request's (another supervisor's, for one), and
+    /// the request changed nothing there. It does not say whose binding that
+    /// is, and for a bind with no earlier attempt unfinished it need not:
+    /// the controller then holds no bind of its own that could have
+    /// committed at the host. Over an unfinished bind the caller keeps the
+    /// stop for every rejection, since the binding the host holds may be
+    /// that earlier attempt's own.
+    ///
+    /// `Internal` is deliberately excluded: it can follow a durable write
+    /// whose outcome the host could not prove, a supervisor-trust install
+    /// that failed after the binding became durable, or a host that already
+    /// fail-stopped on such a write.
     fn bind_rejection_certifies_no_remote_effect(
         rejection: &super::bridge_protocol::BridgeRejectionReply,
     ) -> bool {
@@ -11967,6 +12063,7 @@ impl MobActor {
                     | super::bridge_protocol::BridgeRejectionCause::AddressMismatch
                     | super::bridge_protocol::BridgeRejectionCause::StaleFence
                     | super::bridge_protocol::BridgeRejectionCause::Unsupported
+                    | super::bridge_protocol::BridgeRejectionCause::AlreadyBound
             )
         )
     }
@@ -12523,10 +12620,12 @@ impl MobActor {
             error = %error,
             "BindHost outcome is uncertain after request send; retaining trust and pending obligation for exact replay"
         );
-        self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
-            "BindHost outcome for host '{}' is uncertain after request send: {error}; recipient trust and pending obligation retained for exact replay",
-            peer.peer_id
-        )))
+        self.durable_uncertainty_fail_stop
+            .record(MobError::HostCommandOutcomeUncertain {
+                command: crate::error::MobHostCommand::BindHost,
+                host_id: peer.peer_id.to_string(),
+                cause: Arc::new(error),
+            })
     }
 
     fn quarantine_uncertain_host_revoke(
@@ -12539,10 +12638,12 @@ impl MobActor {
             error = %error,
             "RevokeHost outcome crossed the remote terminal boundary; retaining the Started anchor for cold exact replay"
         );
-        self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
-            "RevokeHost outcome for host '{}' is uncertain after remote delivery or terminal acceptance: {error}; Started anchor retained for cold exact replay",
-            host_id.as_str()
-        )))
+        self.durable_uncertainty_fail_stop
+            .record(MobError::HostCommandOutcomeUncertain {
+                command: crate::error::MobHostCommand::RevokeHost,
+                host_id: host_id.as_str().to_string(),
+                cause: Arc::new(error),
+            })
     }
 
     fn quarantine_uncertain_host_rebind(
@@ -12557,10 +12658,12 @@ impl MobActor {
             error = %error,
             "RebindHost may have advanced the host authority; fail-stopping until cold exact convergence"
         );
-        self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
-            "RebindHost outcome for host '{}' epoch {epoch} is uncertain after request delivery: {error}; actor is fail-stopping for cold exact convergence",
-            host_id.as_str()
-        )))
+        self.durable_uncertainty_fail_stop
+            .record(MobError::HostCommandOutcomeUncertain {
+                command: crate::error::MobHostCommand::RebindHost { epoch },
+                host_id: host_id.as_str().to_string(),
+                cause: Arc::new(error),
+            })
     }
 
     // -----------------------------------------------------------------------
@@ -28615,7 +28718,42 @@ impl MobActor {
         self.shutdown_actor_owned_background_work().await;
     }
 
+    /// Whether this composition holds identity reconciliation back. A
+    /// composition that does not speak for the mob (a host's candidate launch
+    /// over the shared mob store) certifies without acting, and a reconcile
+    /// pass acts before it asks the verdict that stops a candidate: it
+    /// records its decision and claims the identity's lease first, and
+    /// converges an identity that is already as its intent says without
+    /// asking at all. The fact is MobMachine's own, and it does not change
+    /// while the actor lives.
+    fn identity_reconcile_withheld(&self) -> bool {
+        self.dsl_authority.state().composition_authority
+            == mob_dsl::CompositionAuthorityKind::NonAuthoritative
+    }
+
+    /// The reconcile queue's only writer. A composition that holds
+    /// reconciliation back queues nothing, whatever asks for a pass: the
+    /// start scan, the safety scan, a host's command or a retry. It says so
+    /// once per start.
     fn enqueue_identity_reconcile(&mut self, identity: AgentIdentity) {
+        if self.identity_reconcile_withheld() {
+            if !std::mem::replace(
+                &mut self.identity_reconcile_withheld_census.reconcile_said,
+                true,
+            ) {
+                tracing::info!(
+                    mob_id = %self.definition.id,
+                    agent_identity = %identity,
+                    "identity reconciliation held back: this composition of the mob does not \
+                     speak for it (a candidate launch), so no reconcile pass starts here, no \
+                     identity lease is claimed and no member is acted on; the identity named is \
+                     the first one a pass was asked for, and this is said once per start"
+                );
+                #[cfg(test)]
+                record_identity_reconcile_withheld_for_test(&self.definition.id, "reconcile");
+            }
+            return;
+        }
         if self.identity_reconcile_enqueued.insert(identity.clone()) {
             self.identity_reconcile_queue.push_back(identity);
         }
@@ -28915,6 +29053,28 @@ impl MobActor {
         decision: crate::identity::IdentityReconcileDecision,
         detail: Option<String>,
     ) {
+        // The status rows are the speaking composition's. A composition that
+        // holds reconciliation back records no decision, an intent row its
+        // scans cannot read included, and says so once per start.
+        if self.identity_reconcile_withheld() {
+            if !std::mem::replace(
+                &mut self.identity_reconcile_withheld_census.status_said,
+                true,
+            ) {
+                tracing::info!(
+                    mob_id = %self.definition.id,
+                    agent_identity = %identity,
+                    decision = ?decision,
+                    "identity reconcile status held back: this composition of the mob does not \
+                     speak for it (a candidate launch), so no convergence status is written \
+                     here; the decision named is the first one offered, and this is said once \
+                     per start"
+                );
+                #[cfg(test)]
+                record_identity_reconcile_withheld_for_test(&self.definition.id, "status");
+            }
+            return;
+        }
         let observed_at_ms = Self::identity_reconcile_now_ms().unwrap_or_default();
         let status = crate::identity::IdentityConvergenceStatus {
             identity: identity.clone(),
@@ -30397,6 +30557,21 @@ impl MobActor {
             }
             cursor = Some(next);
         }
+    }
+
+    /// The cadence of this mob's identity intent safety scan:
+    /// [`IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL`], or a test's override for
+    /// the mob.
+    fn identity_reconcile_safety_page_interval(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(interval) = IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL_FOR_TEST
+            .lock()
+            .ok()
+            .and_then(|intervals| intervals.get(&self.definition.id).copied())
+        {
+            return interval;
+        }
+        IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL
     }
 
     /// One timer wake reads and admits at most one bounded keyset page.
@@ -34340,6 +34515,13 @@ impl MobActor {
                     let result = Box::pin(self.seal_declared_roster(desired, intent_named)).await;
                     let _ = reply_tx.send(result);
                 }
+                MobCommand::PreviewDeclaredEntries {
+                    declarations,
+                    reply_tx,
+                } => {
+                    let result = Box::pin(self.preview_declared_entries(declarations)).await;
+                    let _ = reply_tx.send(result);
+                }
                 MobCommand::OpenDeclaredApply { reply_tx } => {
                     let result = self.open_declared_apply().map(|verdict| {
                         if verdict == mob_dsl::DeclaredApplyOpenVerdict::Opened {
@@ -35873,7 +36055,7 @@ impl MobActor {
         let mut identity_session_witnesses = IdentityConvergedSessionWitnesses::new();
         let mut host_status_poll = tokio::time::interval(super::handle::HOST_STATUS_POLL_INTERVAL);
         let mut identity_reconcile_safety_scan =
-            tokio::time::interval(IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL);
+            tokio::time::interval(self.identity_reconcile_safety_page_interval());
         #[cfg(not(target_arch = "wasm32"))]
         {
             host_status_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -61817,7 +61999,8 @@ impl MobActor {
             let value = self
                 .supervisor_bridge
                 .send_bridge_command(&peer, &command, std::time::Duration::from_mins(1))
-                .await?;
+                .await
+                .map_err(|error| Self::host_unreachable_refusal(&host_id, &address, error))?;
             if let Some(rejection) =
                 Self::bridge_rejection_reply(command.protocol_version(), &value)
             {
@@ -62040,6 +62223,9 @@ impl MobActor {
         {
             Ok(value) => value,
             Err(super::supervisor_bridge::BridgeRequestFailure::BeforeSend(send_error)) => {
+                // A send that made no connection to the host's address is
+                // refused as that, naming the address.
+                let send_error = Self::host_unreachable_refusal(&host_id, &address, send_error);
                 if bind_anchor_is_new {
                     if let Err(anchor_error) =
                         self.abort_host_bind_anchor_no_effect(&bind_anchor).await
@@ -62049,6 +62235,16 @@ impl MobActor {
                     return Err(self
                         .rollback_supervisor_recipient_trust(&peer, install, send_error)
                         .await);
+                }
+                // An earlier attempt of this bind left its outcome uncertain:
+                // its Started anchor, the recipient trust and the pending
+                // obligation stay for the exact replay. This attempt made no
+                // connection to the host, so it adds nothing to what is
+                // uncertain and settles none of it. It is refused, everything
+                // is left as it was, and the actor goes on: the open anchor
+                // still refuses a revoke and a destroy.
+                if matches!(send_error, MobError::HostUnreachable { .. }) {
+                    return Err(send_error);
                 }
                 return Err(self.quarantine_uncertain_host_bind(&peer, send_error));
             }
@@ -62060,6 +62256,10 @@ impl MobActor {
             let rejection_error = Self::bridge_rejection_error(rejection.clone());
             if Self::bind_rejection_certifies_no_remote_effect(&rejection) {
                 if bind_anchor_is_new {
+                    // The host refused this bind and changed nothing, and no
+                    // earlier attempt of it is unfinished: a definite
+                    // refusal. Its record is closed as no effect and the
+                    // actor goes on.
                     if let Err(anchor_error) =
                         self.abort_host_bind_anchor_no_effect(&bind_anchor).await
                     {
@@ -62069,6 +62269,10 @@ impl MobActor {
                         .rollback_supervisor_recipient_trust(&peer, install, rejection_error)
                         .await);
                 }
+                // An earlier attempt of this bind is unfinished. The host's
+                // refusal of this one does not say what became of that one
+                // (the binding the host holds may be its own), so the
+                // outcome stays uncertain.
                 return Err(self.quarantine_uncertain_host_bind(&peer, rejection_error));
             }
             return Err(self.quarantine_uncertain_host_bind(&peer, rejection_error));
@@ -63638,7 +63842,15 @@ impl MobActor {
                 {
                     Ok(value) => value,
                     Err(super::supervisor_bridge::BridgeRequestFailure::BeforeSend(error)) => {
-                        return Err(error);
+                        // Nothing reached the host: the binding, the trust
+                        // and the revoke's Started anchor stay as the retry
+                        // anchor. A send that made no connection to the
+                        // host's address is refused as that.
+                        return Err(Self::host_unreachable_refusal(
+                            &host_id,
+                            endpoint.0.as_str(),
+                            error,
+                        ));
                     }
                     Err(super::supervisor_bridge::BridgeRequestFailure::AfterSend(error)) => {
                         return Err(self.quarantine_uncertain_host_revoke(&host_id, error));

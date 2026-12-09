@@ -1106,6 +1106,7 @@ test_suite(
         "//crates/meerkat:brain_swap_surface_parity_test",
         "//crates/meerkat:callback_resume_ordinary_continuation_test",
         "//crates/meerkat:catalog_control_agent_boundary_test",
+        "//crates/meerkat:catalog_listing_cost_test",
         "//crates/meerkat:cold_restart_resume_after_compaction_test",
         "//crates/meerkat:cold_restart_resume_test",
         "//crates/meerkat:command_hook_confinement_test",

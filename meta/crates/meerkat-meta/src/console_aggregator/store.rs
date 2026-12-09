@@ -1916,7 +1916,7 @@ mod mob_check_probe {
 
     /// Run `probe` once, after the check that follows `skip` further checks
     /// of the operations this thread starts: on this thread, or on the
-    /// blocking thread that reads a page for it.
+    /// blocking thread that runs an operation's work for it.
     pub(super) fn arm(skip: usize, probe: impl FnOnce() + Send + 'static) {
         ARMED.with(|armed| *armed.borrow_mut() = Some((skip, Box::new(probe))));
     }
@@ -1926,9 +1926,9 @@ mod mob_check_probe {
         ARMED.with(|armed| armed.borrow_mut().take().is_some())
     }
 
-    /// What is armed on a thread, taken off it for another thread: a page
-    /// read runs on a blocking thread, and what its caller's thread armed
-    /// goes there with it and comes back with what is left
+    /// What is armed on a thread, taken off it for another thread: work
+    /// handed to a blocking thread takes what its caller's thread armed
+    /// there with it and brings back what is left
     /// ([`super::carried_by_the_rows`]).
     pub(super) struct Carried(Option<(usize, Probe)>);
 
@@ -1963,9 +1963,10 @@ mod mob_check_probe {
 }
 
 /// What the store's own rows arm on the thread that starts an operation
-/// (`mob_check_probe`), taken to the blocking thread that reads a page for
-/// it, and what is left of it back to the thread that awaited the page.
-/// Outside those rows nothing is armed and nothing is carried.
+/// (`mob_check_probe`), taken to the blocking thread that runs the
+/// operation's work (`on_a_blocking_thread`), and what is left of it back
+/// to the thread that awaited the work. Outside those rows nothing is armed
+/// and nothing is carried.
 mod carried_by_the_rows {
     pub(super) struct Armed {
         #[cfg(test)]
@@ -1973,8 +1974,8 @@ mod carried_by_the_rows {
     }
 
     /// Take off this thread what a row armed on it. A blocking thread is
-    /// used again: a page read that begins on it arms it anew, and what
-    /// the read leaves armed is taken off it with the read's answer.
+    /// used again: work that begins on it arms it anew, and what the work
+    /// leaves armed is taken off it with the work's answer.
     pub(super) fn take() -> Armed {
         Armed {
             #[cfg(test)]
@@ -1988,6 +1989,56 @@ mod carried_by_the_rows {
             #[cfg(test)]
             self.probe.arm();
         }
+    }
+}
+
+/// Run `work` over the log on a blocking thread and await its answer. Work
+/// that waits for the log's one connection and then reads or writes many
+/// rows on it is not work for a thread a runtime needs for its other tasks.
+/// What follows for a caller:
+///
+/// - With no tokio runtime in the context of the call, `work` runs on the
+///   caller's thread. Nothing in the store needs a runtime.
+/// - A caller that is dropped while `work` runs (a deadline, an aborted
+///   task) does not stop it: `work` runs to its end, holding what it took
+///   until then, and its answer is dropped.
+/// - A panic inside `work` is the caller's, as it is when the work runs
+///   inside the caller's poll, and it poisons a lock `work` holds as it
+///   does there.
+/// - A runtime that shuts down before a blocking thread takes `work`
+///   answers the call an error. Nothing ran.
+///
+/// Blocking in place is not used: tokio refuses it, with a panic, on a
+/// current-thread runtime and in a local task whose set is driven from
+/// outside the workers.
+async fn on_a_blocking_thread<T, W>(work: W) -> ConsoleLogResult<T>
+where
+    T: Send + 'static,
+    W: FnOnce() -> ConsoleLogResult<T> + Send + 'static,
+{
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return work();
+    };
+    let armed = carried_by_the_rows::take();
+    let handed = runtime.spawn_blocking(move || {
+        armed.arm();
+        let answer = work();
+        (answer, carried_by_the_rows::take())
+    });
+    match handed.await {
+        Ok((answer, left)) => {
+            left.arm();
+            answer
+        }
+        Err(ended) => match ended.try_into_panic() {
+            // The work panicked: the panic is the caller's, as it is when
+            // the work runs inside the caller's poll.
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => Err(boxed_error(
+                "the console log's work was not run: the runtime stopped before a blocking \
+                 thread took it",
+            )),
+        },
     }
 }
 
@@ -2161,29 +2212,14 @@ impl SqliteConsoleLogStore {
     /// names none, whoever the member; with an identity it is that
     /// member's page.
     ///
-    /// The page is read on a blocking thread ([`Self::read_window_page`]).
-    /// The read waits for the log's one connection and then reads and
-    /// decodes up to a thousand rows, which is not work for a thread a
-    /// runtime needs for its other tasks; and a caller that reads page after
-    /// page, as a session history pass reads a member's frames, is suspended
-    /// at every page. What follows for a caller:
-    ///
-    /// - With no tokio runtime in the context of the call, the page is read
-    ///   on the caller's thread. Nothing in the store needs a runtime.
-    /// - A caller that is dropped while its page is read (a deadline, an
-    ///   aborted task) does not stop the read: it runs to its end, holding
-    ///   the connection until then, and its answer is dropped. It reads one
-    ///   page and changes nothing.
-    /// - A panic inside the read is the caller's, as it was when the read
-    ///   ran inside the caller's poll, and it poisons the connection's lock
-    ///   as it did.
-    /// - A runtime that shuts down before a blocking thread takes the read
-    ///   answers the call an error. Nothing was read.
-    ///
-    /// Blocking in place is not used: tokio refuses it, with a panic, on a
-    /// current-thread runtime and in a local task whose set is driven from
-    /// outside the workers. Only the page reads are handed over: the
-    /// store's other operations run on the caller's thread.
+    /// The page is read on a blocking thread ([`on_a_blocking_thread`],
+    /// [`Self::read_window_page`]). The read waits for the log's one
+    /// connection and then reads and decodes up to a thousand rows; and a
+    /// caller that reads page after page, as a session history pass reads a
+    /// member's frames, is suspended at every page. A caller that is dropped
+    /// while its page is read leaves a read of one page, which changes
+    /// nothing. Only the page reads are handed over: the store's other
+    /// operations run on the caller's thread.
     async fn windowed_frames(
         &self,
         query: ConsoleTimelineWindowQuery,
@@ -2195,32 +2231,9 @@ impl SqliteConsoleLogStore {
         // default mob once, before it serves, so the mob is read where the
         // call is made.
         let mob = mob_column(self.default_mob.stored(query.mob_id.as_ref())).to_string();
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return Self::read_window_page(&self.conn, &self.db_path, &mob, &query);
-        };
         let conn = Arc::clone(&self.conn);
         let db_path = self.db_path.clone();
-        let armed = carried_by_the_rows::take();
-        let read = runtime.spawn_blocking(move || {
-            armed.arm();
-            let page = Self::read_window_page(&conn, &db_path, &mob, &query);
-            (page, carried_by_the_rows::take())
-        });
-        match read.await {
-            Ok((page, left)) => {
-                left.arm();
-                page
-            }
-            Err(ended) => match ended.try_into_panic() {
-                // The read panicked: the panic is the caller's, as it was
-                // when the read ran inside the caller's poll.
-                Ok(panic) => std::panic::resume_unwind(panic),
-                Err(_) => Err(boxed_error(
-                    "the console log's page was not read: the runtime stopped before a \
-                     blocking thread took the read",
-                )),
-            },
-        }
+        on_a_blocking_thread(move || Self::read_window_page(&conn, &db_path, &mob, &query)).await
     }
 
     /// One page of the log behind `conn`, whose file is `db_path`: the

@@ -317,8 +317,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   server table, opted bundles, the web search key) and the keys of its own
   table (a provider, a credential binding, fallback models and the like), so
   a person who deploys a draft sees what a profile carries beside what the
-  editor shows. It names keys and never a value, and it says nothing where a
-  key is no longer there. It is read from the pack the validation parsed,
+  editor shows. One more row, `definition_holds_unshown_keys`, names what
+  the definition itself holds beside its settings (its own model entries,
+  its runtime table, its image generation provider). A row names keys and
+  never a value, and it says nothing where a key is no longer there. It is
+  read from the pack the validation parsed,
   which is what an export writes, and it is added last: a failing validation
   keeps its first error first, and a pack that validates still reports that
   first. `severity` so gains the value `info` beside `error` and `warning`;
@@ -970,10 +973,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     model, naming the model and the providers). It says nothing for a model
     the catalog does not list, and nothing about a credential binding.
     Before, the provider was dropped at the first edit and the new model
-    resolved through the catalog.
-  - Not carried yet: a pack's own model entries (`[models.<id>]`), its
-    `[runtime]` table and the definition's `image_generation_provider`. See
+    resolved through the catalog. See
     [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
+
+- After an edit in the pack editor, a pack's own model entries, its
+  fallback models for every member and the definition's image generation
+  provider were no longer in the pack. The editor's document held the
+  definition as the settings it shows and the export wrote only those, so
+  an import followed by an export or a deploy dropped `[runtime]`, the
+  definition's `image_generation_provider` and a model entry no profile
+  runs without a diagnostic, and a pack whose profile runs a model defined
+  only under `[models.<id>]` was refused at import as naming an unknown
+  model. The document's mob settings now carry those keys
+  (`otherDefinitionKeys`: the rest of the definition as meerkat serializes
+  it, set only where a definition holds such a key) and the export writes
+  them back; a key added to a definition later is carried the same way.
+  `update_mob_settings` takes no patch of the field, and validation refuses
+  settings whose carried keys cannot be written
+  (`invalid_other_definition_keys`, a key no definition declares among
+  them) or differ from the stored `mob.toml` they are checked against
+  (`editor_mob_other_definition_keys_mismatch`).
+  - A draft an earlier release saved whose stored `mob.toml` is still its
+    source (it has no flow projection) takes the keys from that text the
+    next time it is sent to the editor, where the draft has mob settings.
+    A draft that rendered from its document lost them at its first save:
+    import the pack again.
+  - A draft made from a running mob's flow or profile carries none of
+    these keys, as before.
+  - A model that only the pack defines is no entry of the editor's model
+    catalog: a member that runs it keeps its `unknown_model_ref` warning.
+    See [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
 
 - A promotion whose gate ended while the gateway was down is settled when
   the gateway starts. A gate whose deadline had passed ended at the start,

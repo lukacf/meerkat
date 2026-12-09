@@ -17184,13 +17184,29 @@ fn project_definition_to_editor_document_for_flow(
     };
     let launch_modes = launch_modes_from_instances(&instances);
 
+    // What the definition itself holds beside what the editor shows (its own
+    // model entries, its runtime table, its image generation provider)
+    // travels with the mob settings, so an edit and the export keep it.
+    // Carried only when the definition holds such a key, so documents of
+    // packs without one keep their shape.
+    let mut mob_settings = mob_settings_from_definition(definition);
+    let other_definition_keys = other_definition_keys_from_definition(definition)?;
+    if !other_definition_keys.is_empty()
+        && let Some(settings) = mob_settings.as_object_mut()
+    {
+        settings.insert(
+            OTHER_DEFINITION_KEYS.to_string(),
+            Value::Object(other_definition_keys),
+        );
+    }
+
     Ok(MobpackDocument {
         schema_version: MOBPACK_SCHEMA_VERSION.to_string(),
         mob_id: definition.id.to_string(),
         name: fallback_name
             .map(ToString::to_string)
             .unwrap_or_else(|| definition.id.to_string()),
-        mob_settings: mob_settings_from_definition(definition),
+        mob_settings,
         members: Value::Array(members),
         instances: Value::Array(instances),
         edges: Value::Array(edges),
@@ -18552,6 +18568,10 @@ fn render_editor_document_mob_toml(document: &MobpackDocument) -> Result<String,
         },
     );
 
+    // What the definition holds beside what the editor shows, as the mob
+    // settings carry it. A plain value is a top-level key of mob.toml and so
+    // comes before the first table; the tables follow the settings' own.
+    emit_rendered_other_definition_values(&mut lines, &settings);
     lines.push("[mob]".to_string());
     lines.push(format!("id = {}", toml_string(&mob_id)));
     if let Some(orchestrator) = settings.string("orchestrator") {
@@ -18562,6 +18582,7 @@ fn render_editor_document_mob_toml(document: &MobpackDocument) -> Result<String,
     emit_rendered_wiring(&mut lines, &settings);
     emit_rendered_backend(&mut lines, &settings);
     emit_rendered_advanced_mob_settings(&mut lines, &settings);
+    emit_rendered_other_definition_tables(&mut lines, &settings);
 
     let realm_skills = RealmSkills::of(&document.skill_realms);
     let mut selected_skills = BTreeMap::<String, Value>::new();
@@ -19509,6 +19530,42 @@ fn emit_rendered_advanced_mob_settings(lines: &mut RenderedLines, settings: &Edi
     }
 }
 
+/// The plain values among the definition keys the mob settings carry: each
+/// is a top-level key of mob.toml. A key the editor writes itself is written
+/// from the document alone (validation refuses settings that carry one), and
+/// TOML has no null.
+fn emit_rendered_other_definition_values(lines: &mut RenderedLines, settings: &EditorMobSettings) {
+    let Some(keys) = settings.other_definition_keys() else {
+        return;
+    };
+    let mut any = false;
+    for (key, value) in keys {
+        if value.is_null()
+            || value.is_object()
+            || EDITOR_SHOWN_DEFINITION_KEYS.contains(&key.as_str())
+        {
+            continue;
+        }
+        lines.push(format!("{} = {}", toml_key(key), toml_value(value)));
+        any = true;
+    }
+    if any {
+        lines.push(String::new());
+    }
+}
+
+/// The tables among the definition keys the mob settings carry.
+fn emit_rendered_other_definition_tables(lines: &mut RenderedLines, settings: &EditorMobSettings) {
+    let Some(keys) = settings.other_definition_keys() else {
+        return;
+    };
+    for (key, value) in keys {
+        if value.is_object() && !EDITOR_SHOWN_DEFINITION_KEYS.contains(&key.as_str()) {
+            emit_json_toml(lines, &toml_key(key), value);
+        }
+    }
+}
+
 fn emit_rendered_profile(
     lines: &mut RenderedLines,
     member: &Value,
@@ -19834,6 +19891,14 @@ impl EditorMobSettings {
             .get("advanced")
             .filter(|value| !value.is_null())
             .and_then(Value::as_object)
+    }
+
+    /// The definition keys the settings carry, when they hold any.
+    fn other_definition_keys(&self) -> Option<&serde_json::Map<String, Value>> {
+        self.value
+            .get(OTHER_DEFINITION_KEYS)
+            .and_then(Value::as_object)
+            .filter(|keys| !keys.is_empty())
     }
 }
 
@@ -20266,6 +20331,7 @@ fn validate_document(document: &MobpackDocument) -> MobpackValidationResult {
     validate_launch_modes(document, &mut diagnostics);
     validate_deploy_settings(&document.deploy, &mut diagnostics);
     validate_deploy_runtime_modes(document, &mut diagnostics);
+    validate_other_definition_keys(document, &mut diagnostics);
     validate_editor_schemas(&document.schemas, &mut diagnostics);
     validate_editor_input_params(&document.flow, &mut diagnostics);
     validate_editor_flow_step_identities(&document.flow, &mut diagnostics);
@@ -20328,7 +20394,7 @@ fn validate_document(document: &MobpackDocument) -> MobpackValidationResult {
             }
             // Last, so that the first row of a failing validation stays its
             // first error.
-            report_unshown_profile_keys(&definition, &mut diagnostics);
+            report_unshown_keys(&definition, &mut diagnostics);
             let flow_ids = definition.flows.keys().map(ToString::to_string).collect();
             let ok = !diagnostics.has_error();
             let diagnostics = diagnostics.finish();
@@ -25238,13 +25304,42 @@ fn unshown_profile_key_names(profile: &meerkat_mob::Profile) -> Result<BTreeSet<
     Ok(names)
 }
 
-/// One information row per profile of the validated pack that holds keys the
-/// editor shows no control for. A person who deploys a draft sees there that
-/// a profile carries a deny list, a grant gate, an MCP server table, a
-/// provider or a credential binding, and misses the row where one is gone.
-/// The row names keys and never a value. It reads the pack the validation
-/// parsed, which is what an export writes.
-fn report_unshown_profile_keys(definition: &MobDefinition, diagnostics: &mut MobpackDiagnostics) {
+/// One information row for the definition of the validated pack, and one
+/// per profile, that holds keys the editor shows no control for. A person
+/// who deploys a draft sees there that the pack defines models of its own
+/// or fallback models for every member, or that a profile carries a deny
+/// list, a grant gate, an MCP server table, a provider or a credential
+/// binding, and misses the row where one is gone. A row names keys and never
+/// a value. It reads the pack the validation parsed, which is what an export
+/// writes.
+fn report_unshown_keys(definition: &MobDefinition, diagnostics: &mut MobpackDiagnostics) {
+    // The definition's own keys first: its model entries, its runtime table,
+    // its image generation provider.
+    match other_definition_keys_from_definition(definition) {
+        Ok(keys) if keys.is_empty() => {}
+        Ok(keys) => diagnostics.push(MobpackDiagnostic {
+            severity: "info".to_string(),
+            code: "definition_holds_unshown_keys".to_string(),
+            message: format!(
+                "the definition holds keys the editor shows no control for: {}",
+                keys.keys()
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            path: None,
+        }),
+        Err(reason) => diagnostics.push(MobpackDiagnostic {
+            severity: "warning".to_string(),
+            code: "definition_unshown_keys_unreadable".to_string(),
+            message: format!(
+                "the keys of the definition that the editor shows no control for could not be read: {reason}"
+            ),
+            path: None,
+        }),
+    }
     for (name, binding) in &definition.profiles {
         let ProfileBinding::Inline(profile) = binding else {
             continue;
@@ -25272,12 +25367,187 @@ fn report_unshown_profile_keys(definition: &MobDefinition, diagnostics: &mut Mob
     }
 }
 
+/// The key of the editor document's mob settings that carries what the
+/// definition itself holds beside what the editor shows: one JSON object,
+/// set only when it holds something.
+const OTHER_DEFINITION_KEYS: &str = "otherDefinitionKeys";
+
+/// The keys of a definition, as meerkat serializes it, that the editor shows
+/// and writes itself (the mob's id and orchestrator, its profiles, wiring,
+/// skills, backend and flows, the advanced settings), and the one a
+/// mob.toml never states (the verified source of a running definition).
+const EDITOR_SHOWN_DEFINITION_KEYS: &[&str] = &[
+    "id",
+    "orchestrator",
+    "profiles",
+    "wiring",
+    "skills",
+    "backend",
+    "flows",
+    "topology",
+    "supervisor",
+    "limits",
+    "spawn_policy",
+    "event_router",
+    "source_identity",
+];
+
+/// A definition as meerkat serializes it.
+fn definition_table(definition: &MobDefinition) -> Result<serde_json::Map<String, Value>, String> {
+    match serde_json::to_value(definition) {
+        Ok(Value::Object(table)) => Ok(table),
+        Ok(_) => Err("a definition did not serialize as a table".to_string()),
+        Err(err) => Err(format!("a definition did not serialize: {err}")),
+    }
+}
+
+/// A definition read from the given keys and nothing else. A definition
+/// needs an id, which the editor writes from the document, so a stand-in is
+/// used where the keys name none.
+fn definition_from_keys(
+    mut keys: serde_json::Map<String, Value>,
+) -> Result<MobDefinition, serde_json::Error> {
+    keys.entry("id")
+        .or_insert_with(|| Value::String("unstated".to_string()));
+    serde_json::from_value(Value::Object(keys))
+}
+
+/// A definition that states nothing but an id, as meerkat serializes it:
+/// every key a definition declares, with the value it has when a pack
+/// leaves it out.
+fn unstated_definition_table() -> Result<serde_json::Map<String, Value>, String> {
+    let unstated = definition_from_keys(serde_json::Map::new())
+        .map_err(|err| format!("a definition that states only an id did not read: {err}"))?;
+    definition_table(&unstated)
+}
+
+/// What a definition holds beside the keys the editor shows: the definition
+/// as meerkat serializes it, without those keys and without the keys a
+/// definition that states none of them serializes to the same value. Only
+/// the editor's own keys are named, so a key meerkat adds to a definition
+/// later is carried like the others.
+fn other_definition_keys_from_definition(
+    definition: &MobDefinition,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let defaults = unstated_definition_table()?;
+    Ok(definition_table(definition)?
+        .into_iter()
+        .filter(|(key, value)| {
+            !EDITOR_SHOWN_DEFINITION_KEYS.contains(&key.as_str())
+                && defaults.get(key) != Some(value)
+        })
+        .collect())
+}
+
+/// Carried definition keys as meerkat reads them: read as keys of a
+/// definition and serialized again, so that two spellings of one value
+/// compare equal. `Err` says which key does not read, and never quotes a
+/// value.
+fn read_other_definition_keys(
+    keys: &serde_json::Map<String, Value>,
+) -> Result<serde_json::Map<String, Value>, String> {
+    match definition_from_keys(keys.clone()) {
+        Ok(definition) => other_definition_keys_from_definition(&definition),
+        Err(_) => {
+            let unread = keys.iter().find(|(key, value)| {
+                let mut one = serde_json::Map::new();
+                one.insert((*key).clone(), (*value).clone());
+                definition_from_keys(one).is_err()
+            });
+            Err(match unread {
+                Some((key, _)) => {
+                    format!("holds '{key}', which does not read as that key of a definition")
+                }
+                None => "does not read as keys of a definition".to_string(),
+            })
+        }
+    }
+}
+
+/// Why the export cannot write the definition keys the mob settings carry,
+/// when it cannot.
+fn other_definition_keys_problem(keys: &Value) -> Option<String> {
+    let Some(keys) = keys.as_object() else {
+        return Some("must be a JSON object when set".to_string());
+    };
+    if let Some(key) = keys
+        .keys()
+        .find(|key| EDITOR_SHOWN_DEFINITION_KEYS.contains(&key.as_str()))
+    {
+        return Some(format!(
+            "must not hold '{key}': the editor writes that key from the document"
+        ));
+    }
+    // A key no definition declares would be written into the pack, where
+    // meerkat does not read it. Such a key does not come back from a read.
+    let read_back = match definition_from_keys(keys.clone()) {
+        Ok(definition) => match definition_table(&definition) {
+            Ok(table) => table,
+            Err(reason) => return Some(reason),
+        },
+        // Says which key does not read.
+        Err(_) => return read_other_definition_keys(keys).err(),
+    };
+    keys.keys()
+        .find(|key| !read_back.contains_key(key.as_str()))
+        .map(|key| format!("must not hold '{key}': a definition declares no such key"))
+}
+
+/// The mob settings write these keys into mob.toml as they carry them; say
+/// what the export cannot write, rather than drop a key or write one twice.
+fn validate_other_definition_keys(
+    document: &MobpackDocument,
+    diagnostics: &mut MobpackDiagnostics,
+) {
+    if let Some(keys) = document
+        .mob_settings
+        .get(OTHER_DEFINITION_KEYS)
+        .filter(|value| !value.is_null())
+        && let Some(problem) = other_definition_keys_problem(keys)
+    {
+        diagnostics.push(MobpackDiagnostic {
+            severity: "error".to_string(),
+            code: "invalid_other_definition_keys".to_string(),
+            message: format!("mob settings {OTHER_DEFINITION_KEYS} {problem}"),
+            path: Some(format!("mob_settings.{OTHER_DEFINITION_KEYS}")),
+        });
+    }
+}
+
+/// The names of the carried definition keys on which the editor's mob
+/// settings and the definition disagree, both as meerkat reads them. `Err`
+/// when either side cannot be read.
+fn other_definition_keys_differing(
+    settings: &serde_json::Map<String, Value>,
+    definition: &MobDefinition,
+) -> Result<BTreeSet<String>, String> {
+    let editor = match settings
+        .get(OTHER_DEFINITION_KEYS)
+        .and_then(Value::as_object)
+        .filter(|keys| !keys.is_empty())
+    {
+        Some(keys) => read_other_definition_keys(keys)?,
+        None => serde_json::Map::new(),
+    };
+    let stated = other_definition_keys_from_definition(definition)?;
+    Ok(editor
+        .keys()
+        .chain(stated.keys())
+        .filter(|key| editor.get(key.as_str()) != stated.get(key.as_str()))
+        .cloned()
+        .collect())
+}
+
 /// A runtime projection is read by every authoring caller, one without host
 /// access included, so it keeps the shape it had: what a live profile holds
 /// beside the editor's own fields and tool ids (an MCP server table with
 /// its command, environment and headers, a credential binding, a provider
-/// route among it) is not put into it.
+/// route among it), and what the live definition holds beside its settings
+/// (its model entries and runtime table), is not put into it.
 fn drop_carried_keys(document: &mut MobpackDocument) {
+    if let Some(settings) = document.mob_settings.as_object_mut() {
+        settings.remove(OTHER_DEFINITION_KEYS);
+    }
     let Some(members) = document.members.as_array_mut() else {
         return;
     };
@@ -25289,15 +25559,16 @@ fn drop_carried_keys(document: &mut MobpackDocument) {
     }
 }
 
-/// A draft an earlier release saved from a pack whose profiles hold keys
-/// the editor shows no control for has members without `otherToolKeys` and
-/// `otherProfileKeys`. While the stored mob.toml is the document's source
-/// (it has no flow projection) the export still writes that text, keys
-/// included, so a member that holds neither field takes its own profile's
-/// keys from it here, each field on its own. The draft then validates as it
-/// did and keeps the keys once it renders from its members. A field a
-/// member holds is left as it is, and a stored text that is not the source
-/// is not read: it can be older than the members.
+/// A draft an earlier release saved from a pack that holds keys the editor
+/// shows no control for has members without `otherToolKeys` and
+/// `otherProfileKeys`, and mob settings without `otherDefinitionKeys`. While
+/// the stored mob.toml is the document's source (it has no flow projection)
+/// the export still writes that text, keys included, so a member that holds
+/// neither field takes its own profile's keys from it here, each field on
+/// its own, and so do mob settings that hold none. The draft then validates
+/// as it did and keeps the keys once it renders from its document. A field
+/// the document holds is left as it is, and a stored text that is not the
+/// source is not read: it can be older than the document.
 fn carry_unshown_keys_from_stored_mob_toml(document: &mut MobpackDocument) {
     if !needs_editor_projection(document) {
         return;
@@ -25310,16 +25581,34 @@ fn carry_unshown_keys_from_stored_mob_toml(document: &mut MobpackDocument) {
     else {
         return;
     };
-    let Some(members) = document.members.as_array_mut() else {
-        return;
-    };
-    if !members.iter().any(|member| {
-        holds_no_field(member, OTHER_TOOL_KEYS) || holds_no_field(member, OTHER_PROFILE_KEYS)
-    }) {
+    let members_lack = document.members.as_array().is_some_and(|members| {
+        members.iter().any(|member| {
+            holds_no_field(member, OTHER_TOOL_KEYS) || holds_no_field(member, OTHER_PROFILE_KEYS)
+        })
+    });
+    // Mob settings that are no object are not given one: the editor writes
+    // its defaults for them.
+    let settings_lack = document.mob_settings.as_object().is_some_and(|settings| {
+        settings
+            .get(OTHER_DEFINITION_KEYS)
+            .is_none_or(Value::is_null)
+    });
+    if !members_lack && !settings_lack {
         return;
     }
     // A text that does not parse is reported by validation.
     let Ok(parsed) = MobDefinition::parse_toml(mob_toml) else {
+        return;
+    };
+    // Keys that do not serialize are reported by the comparison.
+    if settings_lack
+        && let Ok(keys) = other_definition_keys_from_definition(&parsed.definition)
+        && !keys.is_empty()
+        && let Some(settings) = document.mob_settings.as_object_mut()
+    {
+        settings.insert(OTHER_DEFINITION_KEYS.to_string(), Value::Object(keys));
+    }
+    let Some(members) = document.members.as_array_mut() else {
         return;
     };
     let profiles = parsed
@@ -25418,6 +25707,30 @@ fn validate_mob_settings_match_definition(
         });
     }
     compare_advanced_mob_settings(settings, expected, diagnostics);
+    // Definition keys the settings do not carry would be dropped by the next
+    // export that renders from the document, so the settings must hold what
+    // the definition holds beside what the editor shows. The message names
+    // the keys and never a value.
+    match other_definition_keys_differing(settings, definition) {
+        Ok(differing) if differing.is_empty() => {}
+        outcome => {
+            let detail = match outcome {
+                Ok(differing) => format!(
+                    "they differ in {}",
+                    differing.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+                Err(reason) => reason,
+            };
+            diagnostics.push(MobpackDiagnostic {
+                severity: "error".to_string(),
+                code: "editor_mob_other_definition_keys_mismatch".to_string(),
+                message: format!(
+                    "editor mob settings {OTHER_DEFINITION_KEYS} do not match what mob.toml holds beside what the editor shows ({detail}); import the mob.toml again to carry them"
+                ),
+                path: Some(format!("mob_settings.{OTHER_DEFINITION_KEYS}")),
+            });
+        }
+    }
 }
 
 fn compare_advanced_mob_settings(

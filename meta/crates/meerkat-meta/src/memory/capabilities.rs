@@ -704,6 +704,9 @@ pub trait MemoryPanelStore: StewardStore {
 
     /// Open (unresolved) audit verdicts, newest first — the operator review
     /// queue. One row per (run, record); the console dedups by record.
+    /// A verdict on a record that was forgotten or purged since is not
+    /// listed: the queue is of records somebody might still correct, and
+    /// `limit` counts only those.
     async fn open_dream_audit_verdicts(
         &self,
         realm: &str,

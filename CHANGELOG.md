@@ -39,6 +39,8 @@ them.
 
 - **Readers of `tool_catalog_search` results (behavior change, not measured by the gate):** `tool_catalog_search` answers permitted tools only. A tool the session's tool filters do not allow, or that a closed tool grant gate holds back, has no row in a search and is not counted in `total_matches`. Such a tool used to be returned with its name, its description and the status `blocked_by_filter`; that status is no longer produced, and neither the name nor the description of such a tool is in a search result (for a gated tool, the description could be read there before a grant and no longer can). The deferred-catalog notice and its typed delta do not offer a tool the filters do not allow: it is not announced as available, a tool that was never offered is never named, and a tool that was announced, is still deferred and is later disallowed is reported once as no longer available, as a tool its source dropped is. A search whose tool scope cannot be read names no entry: it returns no result and `temporarily_unavailable` as its `empty_result_status`, the same for every query, where it returned one row per deferrable entry. Tool load and call behaviour is unchanged: a load of such a tool is refused (`not_filterable`) and a call of it is refused by the session's tool policy, as before. The filters are the session's standing ones (the tools its model can use, an inherited ceiling, the launch tool policy, a staged filter). A single turn's overlay is not one of them, and neither the search, the notice nor the load consults it: in a turn whose overlay blocks a deferred tool, a search still finds the tool, the notice still offers it and a load made in that turn is accepted, while no request of that turn carries the tool's definition and a call of it in that turn answers `access_denied`. A reader of search results that looked for a `blocked_by_filter` row to learn that a tool is denied finds no row now; read a denial from the host's own tool policy.
 
+- **Rust hosts matching the MeerkatMachine kernel's `TransitionId` exhaustively:** `meerkat_machine_kernels::generated::meerkat::TransitionId` gains `DestroyUnbound`, after the last variant already published, `ResolveLiveContextAppendAmbiguousRevokedRunning`. No published variant moves. Add an arm for it, or a wildcard. It is the transition a destroy takes for a registration that holds no whole runtime binding (see Fixed).
+
 ### Added
 
 - The exclusivity checker proves fifteen supervisor epoch pairs using known
@@ -212,6 +214,52 @@ them.
   such line in ten seconds, and `slow_calls_not_reported_before` says how
   many it left out since the last one.
 
+- Host stores: a store can declare segmented session documents, so that a
+  save of a long session writes what the save changed instead of the whole
+  session document. `HostStore::session_document_layout` is a provided method
+  that answers `SessionDocumentLayout::Whole`: a store that does not override
+  it compiles and behaves as before. A store that answers
+  `SessionDocumentLayout::Segmented` gets each session document as segments
+  cut at points its content decides, kept as row entries of the session's own
+  scope under their SHA-256, with a small manifest that names them in order.
+  A round commit then writes the segments the scope does not hold yet and the
+  manifest, in one batch with no chunk batch before it, however long the
+  session is; the committed document and a run's candidate share their
+  segments, and a load checks every segment against its digest before the
+  session is used. Core reads both forms whatever a store declares, an open
+  or a read rewrites nothing, and each document takes the declared form at
+  its own next save. The reference host store of `meerkat-store-conformance`
+  declares a layout with `InMemoryHostStore::with_session_document_layout`.
+  **Store compatibility:** a release without this change cannot read a
+  session saved in the segmented form. Its open of the realm fails when
+  recovery must act on such a session at open. Where the realm opens, one
+  read of such a session fails and poisons the session's scope: the session
+  then refuses, and so do the session listing, the delivery authority
+  listing and the controller custody, for the whole realm, until that
+  release restarts. Nothing is destroyed by it. Withdrawing the declaration
+  returns a session to the whole form only when a turn saves it again, and
+  no turn saves an archived session, or the session of a retired or
+  destroyed member. So before going back to such a release: withdraw the
+  declaration, restart, and call
+  `SpiRuntimeStore::save_session_documents_whole`. It is refused while the
+  store declares the segmented layout, and nothing calls it at an open. It
+  examines every session of the realm (a session that is not in memory
+  costs a read of its rows, with the chunks its rows spilled to, and of the
+  chunk of no entry, so the first call after a restart reads the rows of
+  every session at rest, which for a session that holds segments carry the
+  segments, and no whole document above 256 KiB) and saves each one that
+  holds segments whole in one batch that re-bases the session's scope, so
+  that the manifests, the segments and every row that carried one leave the
+  store with it; a session in the middle of a run is saved like any other.
+  Its answer (`WholeDocumentsReport`) names the sessions it saved and each
+  session it could not examine or save, with the cause, and it can be called
+  again at any time. A session whose batch did not land refuses until the
+  realm is reopened, and the realm's listings with it, so make the call when
+  the process can be restarted.
+  `SpiRuntimeStore::sessions_holding_segments` lists the sessions that hold
+  segments without writing anything (`SegmentedSessions`). See "Session
+  Documents" in `docs/reference/host-store-spi.mdx`.
+
 - `meerkat-core`: the documentation of `HostStore::acquire_fence` and the
   host store reference say that a store whose acquire takes several store
   calls may keep the progress of an unfinished acquire in its handle and go
@@ -361,8 +409,13 @@ them.
   WorkGraph tools keeps that order, and the time recorded for a WorkGraph
   call, and its deadline, now run from the response's dispatch: they
   include the call's wait for the WorkGraph calls before it. A call cut by
-  its deadline lets the next one start while its write may still complete
-  behind it. A host that hands the bare tool surface to an agent, with no
+  its deadline while a write of it is under way in the store keeps its
+  place until that write has been made and told, so the session's next
+  WorkGraph call is applied after it; a call cut at any other point lets
+  the next one start at once. The cost: that next call waits for the cut
+  write, which is at most the store's wait for the file's write lock (one
+  minute) and the write itself, and its own deadline runs meanwhile. A host
+  that hands the bare tool surface to an agent, with no
   such adapter, gets no order: the store work of a response's calls then
   runs at the same time. What changes for a caller: a deadline or an abort
   can now end the caller while its transaction is still running; before,
@@ -411,6 +464,12 @@ them.
   as before.
 
 ### Fixed
+
+- A mob can resume after a host is revoked and bound again, or after any later
+  bind attempt for that host. Previously, the next start could refuse recovery
+  and quarantine the mob because its durable generation records disagreed.
+  Stores left in this state by earlier releases open again after the upgrade,
+  without rewriting those records.
 
 - WebRTC and WebSocket token-admission guards now require a known token before
   selecting the consumed-token arm. This removes twenty guard overlaps while
@@ -657,6 +716,16 @@ them.
   and serialized set/map entry order for oracle values containing options;
   the value encoding is unchanged. The feature remains off by default.
 
+- The `Meta row memory` warning of the CI rows that build `meerkat-meta` no
+  longer fires on a runner with 48 GiB of memory or more. The step after
+  such a row's tests or lint warns when more than 14 GiB were in use, a
+  figure for a hosted runner's 15 GiB, and advises adding a unit part. On a
+  larger runner the row builds with eight jobs and holds more by design
+  (19.51 GiB when the build of a part 1 unit row was measured), and it had
+  already fired there with one job, at 15.72 GiB of 125.78. The line "Most
+  memory in use" is printed on every runner as before, and on a runner with
+  less than 48 GiB the warning is unchanged. CI only.
+
 - A mob no longer asks a sleeping member's session on a timer for an
   operator instruction record that session cannot take before the member
   wakes. A member seated on a conversation that stays archived until its
@@ -684,6 +753,24 @@ them.
   made. A session whose stored row is gone answers "session not found"
   too, and the mob cannot tell the two apart: for such a member the line
   is the INFO one until the member is woken.
+
+- Destroying a session whose runtime registration holds no runtime binding
+  no longer announces a destroyed runtime. `MeerkatMachine` answered
+  `Destroy` with a `RuntimeDestroyed` effect whether or not the registration
+  held a binding, so a registration with no runtime id, or with a runtime id
+  and no fence (what a reset leaves), produced a notice that named an empty
+  runtime id or fence 0. A mob that composes the session received it as
+  `ObserveRuntimeDestroyed` and did not act on it: it matched no live
+  member, or it failed the member's fence check and the refusal was logged
+  as an error. Such a registration is now destroyed without a notice, as it
+  is already retired without one. A registration that holds both its
+  runtime id and its fence announces its destroy as before. A registration
+  that has not initialized was destroyed only with a runtime id; it now
+  needs the fence as well, a difference no transition of the machine can
+  reach, because none leaves an uninitialized registration with a runtime
+  id and no fence. `meerkat-machine-kernels` with the opt-in `test-oracle`
+  feature refused a destroy in these states with an evaluation error and
+  now gives the generated authority's answer.
 
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.
@@ -740,6 +827,24 @@ them.
   body is read. A `POST` without the secret is answered `401` whatever its
   body holds. A request to either route by another method is answered `405`
   with `Allow: POST`, as before, whether or not it carries the secret.
+- A WorkGraph write that is made after its caller was dropped is told as
+  every other write is. On the SQLite store a write runs on a blocking
+  thread, so a caller can be dropped while it waits there (a tool call past
+  its deadline, an aborted task, an interrupted run) and the write is then
+  made behind it. Such a write was told to nobody: not to the host's commit
+  observer, and an order step not to the host of the exchange that carries
+  its order (`WorkOrderHostFacts::exchange_order_moved`), so a pursuer's
+  turn or a carried order waited for the item's next write or the host's
+  next start. A write and its notices are now one unit: when its caller is
+  dropped, the rest of the unit runs on a task of its own, on the runtime
+  the call began on, and gives the notices. Nothing is told for a write
+  that was not made, a call dropped before its store write still writes
+  nothing, and a unit dropped where nothing can run it on (it began with no
+  tokio runtime, or its runtime is shutting down) is dropped as before, so
+  that the host's next start asks again. The unit holds for every store:
+  where a store call can be dropped while it waits without having begun
+  its write (the Memory store waiting for its own lock), the write of a cut
+  call is now made and told, where it was not made before.
 - A wait's deadline now wakes the holder of the item when the holder's claim
   names it by its name alone. A member that claims an item as itself writes
   an agent owner key that holds its name and no mob

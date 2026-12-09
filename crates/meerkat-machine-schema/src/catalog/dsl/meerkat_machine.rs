@@ -19005,11 +19005,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
-        // 17. Destroy: from all non-Destroyed bound runtime phases → Destroyed.
+        // 17. Destroy: every phase but Destroyed moves to Destroyed;
+        // Initializing only with a whole runtime binding. A destroyed runtime
+        // is announced by its id and its fence, so only a registration that
+        // holds both announces one: the binding guards are the Retire arms'.
         transition DestroyInitializing {
             on input Destroy { session_id }
             guard { self.lifecycle_phase == Phase::Initializing }
-            guard "runtime_is_bound" { self.active_runtime_id != None }
+            guard "runtime_binding_present" {
+                self.active_runtime_id != None && self.active_fence_token != None
+            }
             update {
                 self.current_run_id = None;
                 self.pre_run_phase = None;
@@ -19028,6 +19033,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.lifecycle_phase == Phase::Running
                 || self.lifecycle_phase == Phase::Retired
                 || self.lifecycle_phase == Phase::Stopped
+            }
+            guard "runtime_binding_present" {
+                self.active_runtime_id != None && self.active_fence_token != None
             }
             update {
                 self.input_live_boundary_join_run = EmptyMap;
@@ -19048,6 +19056,39 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             to Destroyed
             emit RuntimeDestroyed { agent_runtime_id: self.active_runtime_id.get("value"), fence_token: self.active_fence_token.get("value") }
+        }
+        // Without the runtime id, or without the fence, there is no runtime
+        // to name: the registration is destroyed by the same state change
+        // and nothing is announced.
+        transition DestroyUnbound {
+            on input Destroy { session_id }
+            guard {
+                self.lifecycle_phase == Phase::Idle
+                || self.lifecycle_phase == Phase::Attached
+                || self.lifecycle_phase == Phase::Running
+                || self.lifecycle_phase == Phase::Retired
+                || self.lifecycle_phase == Phase::Stopped
+            }
+            guard "runtime_binding_absent" {
+                self.active_runtime_id == None || self.active_fence_token == None
+            }
+            update {
+                self.input_live_boundary_join_run = EmptyMap;
+                self.input_live_boundary_join_phase = EmptyMap;
+                self.current_run_id = None;
+                self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
+                self.silent_intent_overrides = EmptySet;
+                self.registration_phase = RegistrationPhase::Queuing;
+                // As in Destroy: no open drain obligation outlives it.
+                self.unregister_runtime_loop_drain_pending = false;
+                self.unregister_comms_drain_exit_pending = false;
+                self.unregister_completion_waiter_drain_pending = false;
+                self.unregister_teardown_retains_snapshot = false;
+                self.unregister_queued_inputs = UnregisterQueuedInputsDisposition::Stop;
+                self.unregister_requeue_max_age_ms = 0;
+            }
+            to Destroyed
         }
 
         // 18. Recover: preserve coarse phase while replaying runtime state.

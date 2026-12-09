@@ -1467,9 +1467,9 @@ impl std::error::Error for InitRefusal {}
 
 fn parse_init_request(line: &str) -> Result<(Value, InitParams), InitRefusal> {
     // The init line is the first JSON this gateway takes from outside. A
-    // line in which an object uses a key the JSON layer reserves for itself
-    // is refused before it is parsed, under its own id when that can be
-    // read.
+    // line in which an object uses a key the JSON layer reserves for itself,
+    // or whose arrays and objects nest deeper than a value is kept, is
+    // refused before it is parsed, under its own id when that can be read.
     if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(line) {
         return Err(InitRefusal {
             request_id: refused.id().cloned().unwrap_or(Value::Null),

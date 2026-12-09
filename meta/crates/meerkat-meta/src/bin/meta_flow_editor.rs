@@ -58,7 +58,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 /// The application this binary serves: the flow editor's routes, with host
 /// deploy when the operator allowed it, behind the walk every Meta listener
 /// puts in front of its routes: a request whose JSON body uses a key the
-/// JSON layer reserves for itself is refused before a route runs.
+/// JSON layer reserves for itself, or nests deeper than a value is kept, is
+/// refused before a route runs.
 fn served_app(allow_host_deploy: bool) -> axum::Router {
     let routes = if allow_host_deploy {
         flow_editor_router_with_host_deploy()

@@ -2615,14 +2615,15 @@ impl IdentityFirstRuntimeContext {
         &self,
     ) -> Result<(Vec<DurableAgentSpec>, Vec<ManagedPeerEdge>), IdentityRuntimeError> {
         let previous_identities = self.runtime.registered_identities().await;
-        let roster = self
-            .roster_provider
-            .roster(&RosterContext {
+        let roster = super::contracts::taken_roster(
+            self.roster_provider.as_ref(),
+            &RosterContext {
                 mob_definition: self.mob_definition.clone(),
                 previous_identities,
-            })
-            .await
-            .map_err(|error| IdentityRuntimeError::Internal(format!("roster provider: {error}")))?;
+            },
+        )
+        .await
+        .map_err(|error| IdentityRuntimeError::Internal(format!("roster provider: {error}")))?;
         // Every identity the runtime serves: the roster's, and the ones
         // registered from their rows in the mob's identity store, each once
         // (a row is its identity's one owner, also while the roster still
@@ -3594,13 +3595,14 @@ impl IdentityFirstRuntimeContext {
             self.runtime.fail_identity_bootstrap(generation, &error);
             return Err(error);
         }
-        let roster = match self
-            .roster_provider
-            .roster(&RosterContext {
+        let roster = match super::contracts::taken_roster(
+            self.roster_provider.as_ref(),
+            &RosterContext {
                 mob_definition: self.mob_definition.clone(),
                 previous_identities: Vec::new(),
-            })
-            .await
+            },
+        )
+        .await
         {
             Ok(roster) => roster,
             Err(err) => {
@@ -11459,12 +11461,14 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         mob_definition: Option<meerkat_mob::MobDefinition>,
     ) -> Result<(), IdentityRuntimeError> {
-        match roster_provider
-            .roster(&RosterContext {
+        match super::contracts::taken_roster(
+            roster_provider.as_ref(),
+            &RosterContext {
                 mob_definition,
                 previous_identities: Vec::new(),
-            })
-            .await
+            },
+        )
+        .await
         {
             Ok(specs) => {
                 if let Some(spec) = specs.into_iter().find(|s| &s.identity == identity)
@@ -11478,8 +11482,9 @@ impl IdentityRuntime {
                 }
             }
             // An authoritative refusal (a prepared application's projection
-            // failed) must not rebuild on the stored spec: that could
-            // revive a member the application removed.
+            // failed, or the answer holds a row that is not taken) must not
+            // rebuild on the stored spec: that could revive a member the
+            // application removed.
             Err(super::types::RosterError::Refused(detail)) => {
                 return Err(IdentityRuntimeError::Internal(format!(
                     "roster provider refused the reset of {identity}: {detail}"

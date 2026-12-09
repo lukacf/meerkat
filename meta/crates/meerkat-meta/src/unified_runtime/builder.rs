@@ -2429,19 +2429,21 @@ impl UnifiedRuntimeBuilder {
             let launch_mob_id = launch_definition.id.to_string();
             (
                 Some(
-                    provider
-                        .roster(&RosterContext {
+                    crate::identity_first::contracts::taken_roster(
+                        provider.as_ref(),
+                        &RosterContext {
                             mob_definition: Some(launch_definition),
                             previous_identities: Vec::new(),
-                        })
-                        .await
-                        .map_err(|error| {
-                            UnifiedRuntimeBuilderError::Bootstrap(
-                                UnifiedRuntimeBootstrapError::IdentityFirst(format!(
-                                    "roster provider failed before mob preparation: {error}"
-                                )),
-                            )
-                        })?,
+                        },
+                    )
+                    .await
+                    .map_err(|error| {
+                        UnifiedRuntimeBuilderError::Bootstrap(
+                            UnifiedRuntimeBootstrapError::IdentityFirst(format!(
+                                "roster provider failed before mob preparation: {error}"
+                            )),
+                        )
+                    })?,
                 ),
                 Some(launch_mob_id),
             )

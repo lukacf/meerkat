@@ -580,9 +580,10 @@ impl GatewayHttpBinding {
         // stops accepting connections, an in-flight drain included.
         let (streams_end_tx, streams_end_rx) = tokio::sync::watch::channel(false);
         // Every route this listener serves sits behind the walk for a key
-        // the JSON layer reserves for itself: it is applied here, where the
-        // routes become one served application, so no group of routes can
-        // be served without it.
+        // the JSON layer reserves for itself and for nesting deeper than a
+        // value is kept: it is applied here, where the routes become one
+        // served application, so no group of routes can be served without
+        // it.
         let app = crate::reserved_json_keys::refusing_reserved_json_keys(app);
         let app = app.layer(axum::Extension(crate::http_sse::StreamShutdown::new(
             streams_end_rx,
@@ -5464,6 +5465,82 @@ default_binding = "local"
         assert_eq!(answer["error"]["code"], -32600, "{keyed}");
         assert_names_the_namespace_only(&keyed, "a request with the key at the dispatch");
         Ok(())
+    }
+
+    /// The door walks a body under every content type the handlers' JSON
+    /// extractor takes, and leaves the others to their routes: the door's
+    /// own reading of the declaration and the extractor are asked of one
+    /// list, the extractor in this row itself, and answer alike. A body
+    /// that the extractor would take and the door did not walk would reach
+    /// its handler unchecked.
+    #[tokio::test]
+    async fn the_http_door_reads_a_content_type_as_the_json_extractor_does() {
+        use tower::ServiceExt as _;
+
+        /// Whether a route whose handler takes its body with the JSON
+        /// extractor runs for a request with this content type.
+        async fn taken_by_the_json_extractor(content_type: &str) -> bool {
+            let router = axum::Router::new().route(
+                "/probe",
+                axum::routing::post(|axum::Json(_): axum::Json<serde_json::Value>| async {
+                    "taken"
+                }),
+            );
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/probe")
+                .header(axum::http::header::CONTENT_TYPE, content_type)
+                .body(axum::body::Body::from("{}"))
+                .expect("a request");
+            router.oneshot(request).await.expect("an answer").status() == axum::http::StatusCode::OK
+        }
+
+        let mut taken = 0;
+        for content_type in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "application/json ;charset=utf-8",
+            "APPLICATION/JSON",
+            "Application/Json",
+            "application/vnd.api+json",
+            "application/problem+json; charset=utf-8",
+            "application/json+x",
+            "application/json+x; charset=utf-8",
+            "application/x+json+y",
+            "application/json+x+y",
+            "application/jsonx",
+            "application/x-json",
+            "application/+json",
+            "application/json+",
+            "text/json",
+            "text/plain",
+            "application/octet-stream",
+            "multipart/form-data; boundary=x",
+            "application/x-www-form-urlencoded",
+        ] {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                content_type.parse().expect("a header value"),
+            );
+            let by_the_extractor = taken_by_the_json_extractor(content_type).await;
+            assert_eq!(
+                crate::reserved_json_keys::carries_json(&headers),
+                by_the_extractor,
+                "{content_type}: the door walks it exactly when the extractor takes it"
+            );
+            if by_the_extractor {
+                taken += 1;
+            }
+        }
+        assert!(
+            taken >= 6,
+            "the list holds content types the extractor takes"
+        );
+        assert!(
+            !crate::reserved_json_keys::carries_json(&axum::http::HeaderMap::new()),
+            "no content type"
+        );
     }
 
     /// A host that serves the reference routes itself, on a listener of its

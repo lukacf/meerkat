@@ -15298,8 +15298,9 @@ impl StdioCallbackBridge {
     }
 
     /// Fail one pending callback whose SDK reply was refused before it was
-    /// parsed (it uses a key the JSON layer reserves for itself), instead
-    /// of letting it wait out its deadline. `message` is the refusal.
+    /// parsed (it uses a key the JSON layer reserves for itself, or nests
+    /// deeper than a value is kept), instead of letting it wait out its
+    /// deadline. `message` is the refusal.
     async fn fail_refused_callback_response(&self, id: &str, message: String) {
         if let Some(tx) = self.state.lock().await.pending.remove(id) {
             let _ = tx.send(json!({
@@ -20417,7 +20418,8 @@ impl GatewayRunResources {
 
 fn decode_gateway_init_request(line: &str) -> Result<Value, String> {
     // The init line is the first JSON this gateway takes from outside. A
-    // line that uses a key the JSON layer reserves for itself is refused
+    // line that uses a key the JSON layer reserves for itself, or nests
+    // deeper than a value is kept, is refused
     // before it is parsed, under its own id when that can be read.
     if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(line) {
         return Err(crate::reserved_json_keys::json_rpc_refusal(&refused).to_string());
@@ -20480,7 +20482,8 @@ async fn read_gateway_stdin<R: tokio::io::AsyncBufRead + Unpin>(
             continue;
         }
         // A line in which an object uses a key the JSON layer reserves for
-        // itself is refused here, before it is parsed, and is never queued.
+        // itself, or whose arrays and objects nest deeper than a value is
+        // kept, is refused here, before it is parsed, and is never queued.
         // It is never skipped in silence: a request is answered under its
         // own id, a line whose id cannot be read with a null id, and a
         // callback response fails its callback now. A notification has
@@ -20489,7 +20492,8 @@ async fn read_gateway_stdin<R: tokio::io::AsyncBufRead + Unpin>(
             tracing::warn!(
                 bytes = trimmed.len(),
                 kind = ?refused.kind(),
-                "refused a stdin line that uses a key the JSON layer reserves for itself"
+                refusal = %refused.message(),
+                "refused a stdin line before it was parsed"
             );
             match refused.kind() {
                 meerkat::surface::RefusedJsonRpcLineKind::Response => {
@@ -22899,15 +22903,15 @@ external_addressable = true
         .map(|definition| definition.id.to_string());
     let boot_roster = if has_roster_provider && let Some(launch_definition) = launch_definition {
         Some(
-            gateway_roster_provider(bridge.clone(), prepared.as_ref())
-                .roster(&crate::identity_first::RosterContext {
+            crate::identity_first::contracts::taken_roster(
+                gateway_roster_provider(bridge.clone(), prepared.as_ref()).as_ref(),
+                &crate::identity_first::RosterContext {
                     mob_definition: Some(launch_definition),
                     previous_identities: Vec::new(),
-                })
-                .await
-                .map_err(|e| {
-                    fail_init(&request_id, -32603, format!("roster provider failed: {e}"))
-                })?,
+                },
+            )
+            .await
+            .map_err(|e| fail_init(&request_id, -32603, format!("roster provider failed: {e}")))?,
         )
     } else {
         None
@@ -27918,6 +27922,104 @@ mod prepared_application_tests {
         assert!(matches!(
             refused.roster(&context()).await,
             Err(RosterError::Refused(_))
+        ));
+    }
+
+    /// The roster provider's answer is checked where it is taken. A row
+    /// whose context nests to the bound is taken as the provider gave it. A
+    /// row whose context nests deeper, or uses a key the JSON layer reserves
+    /// for itself, and a row whose initial message does, refuses the whole
+    /// answer, with the row and the fault named and nothing of the value:
+    /// such a row would be written into the mob's store, and the store
+    /// could not be read again. A provider's own error passes through.
+    #[tokio::test]
+    async fn a_roster_row_whose_context_is_not_taken_refuses_the_providers_answer() {
+        use crate::identity_first::contracts::taken_roster;
+
+        let bound = meerkat_core::MAX_JSON_NESTING;
+        let names_the_bound = format!("arrays and objects nested more than {bound} deep");
+        let nested = |depth: usize| {
+            let mut value = json!("private-notes");
+            for _ in 1..depth {
+                value = Value::Array(vec![value]);
+            }
+            json!({ "rows": value })
+        };
+        let row_with = |identity: &str, context: Value| {
+            let mut row = spec(identity);
+            row.context = Some(context);
+            row
+        };
+        let row_starting_with = |identity: &str, block: Value| {
+            let mut row = spec(identity);
+            let message = json!([
+                { "type": "text", "text": "start" },
+                { "type": "structured", "data": block },
+            ]);
+            row.initial_message = Some(
+                serde_json::from_str(&message.to_string())
+                    .expect("an initial message with a structured block"),
+            );
+            row
+        };
+
+        let taken = FixedRoster(Ok(vec![spec("a"), row_with("worker-1", nested(bound))]));
+        let roster = taken_roster(&taken, &context())
+            .await
+            .expect("a row whose context nests to the bound is taken");
+        assert_eq!(roster.len(), 2);
+        assert_eq!(roster[1].context, Some(nested(bound)));
+
+        for (case, refused_row, names) in [
+            (
+                "a context nested one level past the bound",
+                row_with("worker-1", nested(bound + 1)),
+                names_the_bound.as_str(),
+            ),
+            (
+                "a context nested 124 deep",
+                row_with("worker-1", nested(124)),
+                names_the_bound.as_str(),
+            ),
+            (
+                "a context with a reserved key",
+                row_with(
+                    "worker-1",
+                    json!({ "team": "private-notes", "$serde_json::private::RawValue": "{}" }),
+                ),
+                "a key that begins with `$serde_json::private::`",
+            ),
+            (
+                "an initial message nested past the bound",
+                row_starting_with("worker-1", nested(bound)),
+                names_the_bound.as_str(),
+            ),
+        ] {
+            let refused = FixedRoster(Ok(vec![spec("a"), refused_row]));
+            match taken_roster(&refused, &context()).await {
+                Err(RosterError::Refused(said)) => {
+                    assert!(
+                        said.contains("worker-1"),
+                        "{case}: the refusal names the row: {said}"
+                    );
+                    assert!(
+                        said.contains(names),
+                        "{case}: the refusal names the fault: {said}"
+                    );
+                    assert!(
+                        !said.contains("private-notes") && !said.contains("RawValue"),
+                        "{case}: the refusal holds nothing of the value: {said}"
+                    );
+                }
+                Err(other) => panic!("{case}: the answer is refused as a row not taken: {other}"),
+                Ok(roster) => panic!("{case}: the answer is refused, got {} rows", roster.len()),
+            }
+        }
+
+        let unavailable = FixedRoster(Err("down"));
+        assert!(matches!(
+            taken_roster(&unavailable, &context()).await,
+            Err(RosterError::Io(_))
         ));
     }
 }

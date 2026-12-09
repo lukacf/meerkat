@@ -687,6 +687,15 @@ pub fn handle_meta_rpc_json(
     request_json: &str,
     timeout: Duration,
 ) -> String {
+    // The request is walked as the text it is, in front of its first parse,
+    // as the unified dispatch walks it (`handle_unified_rpc_json_inner`): a
+    // caller of this function passes no door of a gateway.
+    if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(request_json) {
+        return match refused.kind() {
+            meerkat::surface::RefusedJsonRpcLineKind::Notification => String::new(),
+            _ => crate::reserved_json_keys::json_rpc_refusal(&refused).to_string(),
+        };
+    }
     let raw_request: Value = match serde_json::from_str(request_json) {
         Ok(raw_request) => raw_request,
         Err(_) => {
@@ -2646,6 +2655,20 @@ async fn handle_unified_rpc_json_inner(
     launch_identity_ctx: Option<&IdentityFirstContext>,
     live: Option<&crate::live_wiring::LiveRpcHandler>,
 ) -> String {
+    // Every method enters here, whatever door handed the request over:
+    // the stdio reader, the Console's HTTP door, or a host in process.
+    // The request is walked as the text it is, in front of its first
+    // parse. One that uses a key the JSON layer reserves for itself, or
+    // nests deeper than a value is kept, is refused as an invalid
+    // request under its own id: a value in it would be written into a
+    // store of Meta's and could not be read back. A notification gets
+    // no answer, as any notification.
+    if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(request_json) {
+        return match refused.kind() {
+            meerkat::surface::RefusedJsonRpcLineKind::Notification => String::new(),
+            _ => crate::reserved_json_keys::json_rpc_refusal(&refused).to_string(),
+        };
+    }
     let raw_request: Value = match serde_json::from_str(request_json) {
         Ok(raw_request) => raw_request,
         Err(_) => {
@@ -7926,13 +7949,14 @@ async fn handle_unified_rpc_json_inner(
             let reconciled = match mob.refresh_desired_topology().await {
                 Ok(Some(result)) => Ok(result),
                 Ok(None) => {
-                    let roster_specs = match ctx
-                        .roster_provider
-                        .roster(&crate::identity_first::RosterContext {
+                    let roster_specs = match crate::identity_first::contracts::taken_roster(
+                        ctx.roster_provider.as_ref(),
+                        &crate::identity_first::RosterContext {
                             mob_definition: ctx.mob_definition.clone(),
                             previous_identities: Vec::new(),
-                        })
-                        .await
+                        },
+                    )
+                    .await
                     {
                         Ok(specs) => specs,
                         Err(e) => {

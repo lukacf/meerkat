@@ -1254,6 +1254,55 @@ them.
     `WorkGraphEventRecordsRead` beside the trait, so a store written
     against the facade can name it and override the read.
 
+- The in-memory runtime store, and a host store that keeps its image in it, no
+  longer leave the calls of every runtime waiting when a task ends a store
+  step and then blocks its thread. The image is taken for one step at a time
+  and is never passed to a call that is not running. A controller custody
+  keeps calls out as before, and all of them go on when it ends.
+
+- A host store call that waits for a runtime's scope, and a call that waits
+  for the store's gate, are no longer left behind a task that let the lock go
+  and then blocked its worker thread. On a multi-thread runtime a lock that a
+  call is waiting for is let go on a thread of the store's own
+  (`meerkat-store-release`, one per process, started on first use), so the
+  waiting call runs on any free worker. A call that is dropped while it
+  waits for such a lock leaves the lock's queue the same way. With no call
+  waiting, a release is immediate as before.
+
+- A host store call that waits for a lock another call holds no longer
+  waits without a word. A wait that has lasted two seconds logs a warning,
+  and again every five seconds while it lasts; a wait that was reported logs
+  one more warning when it ends. At debug level a wait also logs a line when
+  it starts, and one when it ends if it was never reported. The line at the
+  start carries `step` and `scope`; every other line carries three fields.
+  `step` is fixed words for the kind of wait: for a scope, for
+  a share of the runtime store's gate, for the gate whole, or for the end of
+  a controller custody of the in-memory runtime store. `elapsed_ms` is how
+  long the wait has lasted. `scope` is the lock and what the store knows of
+  it: the lock is a scope's id (its family's tag and its key), `the gate` or
+  `the in-memory image`. For a scope the line names the method of the
+  runtime store call that holds it and for how long, or says since when the
+  scope was let go for a call that is queued for it and has not taken it
+  yet, or says that its holder is not on record, which is what a wait behind
+  a call of a mob storage or of a Meta document reads: those calls give no
+  name. For the gate the line names the method that has it whole (a
+  cross-scope read or a controller custody) or the method of the read that
+  has waited longest to have it whole, each with its time, and a read that
+  waits for the gate whole is told which method inside has held a scope
+  longest. For the in-memory store it says how long the custody has lasted.
+  A line names other calls only, never the call whose wait it reports, and
+  the line that ends a wait names the lock alone. No stored value is in a
+  line. The key of a continuation key binding, which holds the binding's
+  owner and a key that the caller supplied, is left out of these lines: such
+  a scope is named by its family alone, `a ck scope`. A browser build logs
+  none of these lines. The store's other log lines are unchanged.
+
+- A read of a mob storage kept in a host store lets its scopes go the way a
+  write does, and so does a runtime write made under the storage's identity
+  fence, which holds the identity scope while the write runs. A call queued
+  behind either is no longer left behind a task that ended it and then
+  blocked its worker thread.
+
 - The `Meta row memory` warning of the CI rows that build `meerkat-meta` no
   longer fires on a runner with 48 GiB of memory or more. The step after
   such a row's tests or lint warns when more than 14 GiB were in use, a

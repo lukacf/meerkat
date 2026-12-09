@@ -482,14 +482,20 @@ async function runBrowserChecks(page, baseUrl, seeded) {
   assert.equal(await detail.locator("[data-status]").count(), 1, "the drawer has one status");
 
   // The item's dependencies on their own: the item it waits on and itself,
-  // and the way back to all work.
+  // and the way back to all work. A pane of this width cannot hold the
+  // item's drawer beside the picture, so the drawer gives way to it.
   await page.click('[data-testid="workgraph-focus-item"]');
   const focusBar = page.locator('[data-testid="workgraph-focus"]');
   await focusBar.waitFor({ timeout: 5_000 });
+  await detail.waitFor({ state: "detached", timeout: 5_000 });
   await nodeCount(2);
   assert.ok(((await focusBar.textContent()) ?? "").includes("1 before it"), "the focus says what comes before the item");
-  // The item's drawer is still open, and on a pane of this width it lies
-  // over the right of the picture: the way back is on the left, beside it.
+  // Both cards of the picture lie where a person can reach them: nothing
+  // is drawn under a drawer.
+  const focusCards = page.locator('[data-testid="workgraph-graph-node"]');
+  for (let index = 0; index < 2; index += 1) {
+    await focusCards.nth(index).click({ trial: true, timeout: 5_000 });
+  }
   await page.click('[data-testid="workgraph-focus-exit"]');
   await focusBar.waitFor({ state: "detached", timeout: 5_000 });
   await nodeCount(6);

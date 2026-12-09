@@ -61,15 +61,18 @@ async function dockWorkGraph(gateway: TwoRootGateway) {
 }
 
 /** A turn of `planner` in which a WorkGraph tool completed `count` times: each completion is a signal that the ledger changed. */
-function pushSignals(gateway: TwoRootGateway, turn: string, count: number) {
+function pushSignals(gateway: TwoRootGateway, turn: string, count: number, tool = "workgraph_update") {
   const frame = (kind: string, payload: Record<string, unknown>) =>
     gateway.push({ identity: "planner", kind, interactionId: turn, payload });
   frame("interaction_started", { content: "Work the plan", prompt: "Work the plan" });
   for (let index = 0; index < count; index += 1) {
-    frame("tool_call_requested", { id: `${turn}-${index}`, name: "workgraph_update", args: { id: "work-open" } });
-    frame("tool_execution_completed", { id: `${turn}-${index}`, name: "workgraph_update", result: "{}" });
+    frame("tool_call_requested", { id: `${turn}-${index}`, name: tool, args: { id: "work-open" } });
+    frame("tool_execution_completed", { id: `${turn}-${index}`, name: tool, result: "{}" });
   }
 }
+
+/** A turn of `planner` whose tool is no WorkGraph tool: other activity, and no signal about the ledger. */
+const pushActivity = (gateway: TwoRootGateway, turn: string, count: number) => pushSignals(gateway, turn, count, "shell");
 
 /** The dock panes that show the WorkGraph panel, by pane id. */
 const workGraphPanes = () => screen.getAllByTestId("workgraph-panel")
@@ -156,6 +159,48 @@ describe("what the docked WorkGraph panel reads", () => {
     expect(itemReads(gateway).length).toBe(2);
     expect(eventReads(gateway)).toEqual([]);
   }, 40_000);
+
+  it("counts the finished items again at a signal about the ledger once the last count is a minute old", async () => {
+    const gateway = gatewayWithLedger();
+    await dockWorkGraph(gateway);
+    await settle(2200);
+    gateway.clear();
+
+    // A signal about the ledger soon after the count, and nothing joined
+    // or left the working set: the working set alone.
+    await act(async () => { pushSignals(gateway, "turn-soon", 3); });
+    await waitFor(() => expect(itemReads(gateway).length).toBe(1), { timeout: 8000 });
+    await settle(400);
+    expect(countReads(gateway)).toEqual([]);
+
+    // The clock says a minute and more has passed since the count.
+    const clock = Date.now.bind(Date);
+    const later = vi.spyOn(Date, "now").mockImplementation(() => clock() + 61_000);
+    try {
+      // Other activity owes a refresh, and counts nothing for the age: it
+      // does not say that the ledger changed.
+      await act(async () => { pushActivity(gateway, "turn-other", 3); });
+      await waitFor(() => expect(itemReads(gateway).length).toBe(2), { timeout: 8000 });
+      await settle(400);
+      expect(countReads(gateway)).toEqual([]);
+
+      // A signal about the ledger: the working set, and the two counts,
+      // though no item joined or left it.
+      await settle(2200);
+      await act(async () => { pushSignals(gateway, "turn-late", 3); });
+      await waitFor(() => expect(itemReads(gateway).length).toBe(3), { timeout: 8000 });
+      await waitFor(() => expect(countReads(gateway).length).toBe(2), { timeout: 8000 });
+
+      // Counted just now: the next signal reads the working set alone again.
+      await settle(2200);
+      await act(async () => { pushSignals(gateway, "turn-again", 3); });
+      await waitFor(() => expect(itemReads(gateway).length).toBe(4), { timeout: 8000 });
+      await settle(400);
+      expect(countReads(gateway).length).toBe(2);
+    } finally {
+      later.mockRestore();
+    }
+  }, 60_000);
 
   it("reads the finished rows when a person asks for them", async () => {
     const gateway = gatewayWithLedger();

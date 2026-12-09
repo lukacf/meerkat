@@ -360,6 +360,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     the finished statuses once those are shown), holder by name with
     Unassigned, and label. A filter narrows what the gateway answered for
     the signed-in person and shows nothing else.
+  - Ready: the Ready mark, chip and figure follow the items the gateway
+    calls ready at the read, less any that a link among the items read
+    shows as still blocked. The panel no longer also leaves out an item
+    that stores a blocker count above zero. The runtime writes that count
+    when it checks the item (inside a claim, or when a host calls the
+    WorkGraph's readiness observation) and judges its ready items from the
+    links at each read, so on a host that sweeps readiness an item whose
+    blocker completed after the sweep was shown as plain open until the
+    next sweep. A stock gateway makes no such sweep and stores no count
+    above zero: nothing changes there.
   - Outline: goals in progress come first, then blocked, open and finished
     ones (they were listed oldest first). A goal's items are listed by
     status and then age, and a row reads title, what the item waits on,
@@ -373,7 +383,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     until then; "Draw every link between goals" in the panel menu draws
     them all, as before. "Show its dependencies" in an item's drawer draws
     that item alone with everything that blocks it and everything it
-    blocks, across goals. Fit shows the whole picture down to a quarter of
+    blocks, across goals: the picture opens whole, and on a pane too narrow
+    to hold the drawer beside it (under 900 px) the drawer closes as it
+    opens; a click on a card opens that item's drawer again. Fit shows the whole picture down to a quarter of
     full size, and the top of a picture that is taller than that. The wheel scrolls
     the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed
     before. When more items are shown than the 300 cards the Graph draws,
@@ -394,7 +406,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     refresh button, a change they make in the panel, docking the panel).
     An item that is created and finished between two reads never joins the
     unfinished ones as the panel sees them: it is counted with the next
-    count, and the refresh button counts at once.
+    count. While signals that the ledger changed keep coming, the finished
+    items are counted again once the last count is a minute old; the
+    refresh button counts at once.
     Before,
     each refresh read the 1,000 most recently updated items of every
     status, which left out open items updated longer ago on a ledger with

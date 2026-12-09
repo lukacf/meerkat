@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { WorkGraphWireEdge, WorkGraphWireItem } from "../types";
 import { NavigationFocusProvider } from "../lib/navigation-focus";
-import { WorkGraphPanel } from "./WorkGraphPanel";
+import { WorkGraphPanel, __workGraphPanelTest } from "./WorkGraphPanel";
 import type { WorkGraphPanelData } from "./WorkGraphPanel";
 
 // The rendered panel: finished items hidden by default in the Outline and in
@@ -350,6 +350,81 @@ describe("WorkGraph panel outline drawer", () => {
     fireEvent.click(view.getByTestId("workgraph-focus-exit"));
     expect(view.queryByTestId("workgraph-focus")).toBeNull();
     // The panel remembers its view between mounts: leave it in the Outline.
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+});
+
+describe("WorkGraph panel, the drawer when an item's dependencies open", () => {
+  // Each row starts as a page that was just opened does, whatever the row
+  // before it left.
+  beforeEach(() => __workGraphPanelTest.resetPageMemory());
+
+  /// The two boxes of the kit's drawer layout, where a browser puts them: a
+  /// unit environment lays nothing out.
+  function lay(drawer: { left: number; width: number }, main: { left: number; width: number }) {
+    const rect = ({ left, width }: { left: number; width: number }) =>
+      ({ left, right: left + width, top: 0, bottom: 480, width, height: width ? 480 : 0, x: left, y: 0, toJSON: () => ({}) }) as DOMRect;
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (this.classList.contains("cc-drawer-layout__drawer")) return rect(drawer);
+      if (this.classList.contains("cc-drawer-layout__main")) return rect(main);
+      return rect({ left: 0, width: 0 });
+    });
+  }
+  const drawerOpen = (view: View) => view.queryByTestId("workgraph-graph-detail") !== null;
+
+  it("closes the drawer where it lies over the picture, from the Graph and from the Outline", () => {
+    const view = panel();
+    rest(view);
+    // A pane of 860 px: the drawer lies over the right 340 px.
+    lay({ left: 520, width: 340 }, { left: 0, width: 860 });
+
+    // From the Outline's drawer.
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    expect(drawerOpen(view)).toBe(true);
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(pressed(view, "workgraph-view-toggle:graph")).toBe(true);
+    expect(view.getByTestId("workgraph-focus").textContent?.includes("Sign the binaries")).toBe(true);
+    expect(graphIds(view)).toEqual(["build", "sign"]);
+    // The dependencies are a picture: the drawer gave way to it.
+    expect(drawerOpen(view)).toBe(false);
+
+    // From the Graph's own drawer the same holds: the item is opened in the
+    // Outline and the view changed to the Graph, which keeps it open.
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    expect(drawerOpen(view)).toBe(true);
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(view.getByTestId("workgraph-focus").textContent?.includes("Sign the binaries")).toBe(true);
+    expect(drawerOpen(view)).toBe(false);
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+
+  it("closes the drawer where it has replaced the picture", () => {
+    const view = panel();
+    rest(view);
+    // A pane of 560 px: the drawer is the pane, the main view is not laid out.
+    lay({ left: 0, width: 560 }, { left: 0, width: 0 });
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(view.getByTestId("workgraph-focus").textContent?.includes("Sign the binaries")).toBe(true);
+    expect(drawerOpen(view)).toBe(false);
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+
+  it("keeps the drawer where it sits beside the picture", () => {
+    const view = panel();
+    rest(view);
+    // A pane of 1,020 px: the picture ends where the drawer begins.
+    lay({ left: 680, width: 340 }, { left: 0, width: 680 });
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(view.getByTestId("workgraph-focus").textContent?.includes("Sign the binaries")).toBe(true);
+    expect(drawerOpen(view)).toBe(true);
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
     fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
   });
 });

@@ -1002,17 +1002,32 @@ export function WorkGraphGraphView({
   // narrows the canvas.
   const pendingReveal = React.useRef<string | null>(null);
   // The focus on one item and the whole ledger are two pictures: entering
-  // or leaving the focus shows the new one from its start, wherever the
-  // person had moved the old one. Back among all work, the item they came
-  // from is brought into view.
+  // or leaving the focus shows the new one, wherever the person had moved
+  // the old one. One item's dependencies open whole (they are few, and what
+  // the item blocks is drawn at the far right): fitted now, and again over
+  // the next frames while a drawer that gave way lets the canvas take its
+  // room. Back among all work the picture opens from its start, and the
+  // item the person came from is brought into view.
   const focusKey = graph.focus?.id ?? null;
   const shownFocus = React.useRef<string | null>(focusKey);
   React.useEffect(() => {
-    if (shownFocus.current === focusKey) return;
+    if (shownFocus.current === focusKey) return undefined;
     const leaving = focusKey === null;
     shownFocus.current = focusKey;
-    graphRef.current?.fit();
-    if (leaving && selectedId) pendingReveal.current = selectedId;
+    if (leaving) {
+      graphRef.current?.fit();
+      if (selectedId) pendingReveal.current = selectedId;
+      return undefined;
+    }
+    graphRef.current?.fitAll();
+    if (typeof requestAnimationFrame !== "function") return undefined;
+    let frames = 2;
+    let frame = requestAnimationFrame(function again() {
+      graphRef.current?.fitAll();
+      frames -= 1;
+      if (frames > 0) frame = requestAnimationFrame(again);
+    });
+    return () => cancelAnimationFrame(frame);
   }, [focusKey, selectedId]);
   React.useEffect(() => {
     if (revealRequest) pendingReveal.current = revealRequest.id;

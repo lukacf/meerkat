@@ -15,7 +15,9 @@
 #   then find a lane it expected to be pruned: two pushes at once on one host.
 #
 # The second is a race, so it is tried more than once: ROUNDS rounds of two
-# runs at once (MEERKAT_LANE_RETENTION_AT_ONCE_ROUNDS, default 3).
+# runs at once (MEERKAT_LANE_RETENTION_AT_ONCE_ROUNDS, default 3). What the
+# rounds meet only by chance has a check of its own: the test writes no lane
+# id out, so no two runs can share one.
 #
 # Offline and file-only, like the test it runs.
 set -euo pipefail
@@ -54,7 +56,19 @@ MEERKAT_PRE_PUSH_KEEP_LANES=1 MEERKAT_PRE_PUSH_LANE_IDLE_SECS=0 \
 verdict "$status" "${TEST_ROOT}/settings.log" \
   "the contract holds in a shell that sets MEERKAT_PRE_PUSH_KEEP_LANES and MEERKAT_PRE_PUSH_LANE_IDLE_SECS"
 
-# 2. Two runs at once.
+# 2. The contract test writes no lane id out. An id that every run shares is
+#    how two runs come to keep each other's lanes, and the rounds below meet
+#    that only by chance: one lane named alike fails few of them.
+literal="$(grep -n -E 'pre-push-[0-9a-f]{16}([^0-9a-f]|$)' "$CONTRACT" | grep -v -E '^[0-9]+:[[:space:]]*#' || true)"
+if [[ -z "$literal" ]]; then
+  echo "PASS the contract test writes no lane id out: each comes from the run's own digits"
+else
+  echo "FAIL the contract test writes a lane id out, which every run would share:" >&2
+  printf '%s\n' "$literal" | cut -c1-200 | sed 's/^/  /' >&2
+  failures=$((failures + 1))
+fi
+
+# 3. Two runs at once.
 for round in $(seq 1 "$ROUNDS"); do
   "$CONTRACT" > "${TEST_ROOT}/round-${round}-first.log" 2>&1 &
   first_pid=$!
@@ -71,7 +85,7 @@ for round in $(seq 1 "$ROUNDS"); do
 done
 
 if [[ "$failures" -ne 0 ]]; then
-  echo "pre-push lane retention contract test does not hold on a shared host: ${failures} run(s) failed" >&2
+  echo "pre-push lane retention contract test does not hold on a shared host: ${failures} check(s) failed" >&2
   exit 1
 fi
 echo "pre-push lane retention contract test holds on a shared host"

@@ -157,6 +157,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+
+- A shell command that was in flight when a stdio gateway was killed is not
+  run a second time. The stdio gateway (`rpc_gateway`, the one the SDKs
+  start) kept no record of the processes its members' tools start. The
+  start after a kill found the member's open run and no record of the
+  command its round had asked for, and ran the command again: its effect
+  happened twice, and the model was given the second execution's output as
+  an ordinary result. The gateway now keeps those records, in
+  `tool_process_custody` in its state directory; the HTTP gateway already
+  kept them. A start that finds a record left by a gateway process that has
+  ended stops what that process left running, does not run the command
+  again, and answers the call as interrupted: the model is told that a
+  restart interrupted it, that it was not run again, and that whether it
+  took effect is unknown.
+  - What a start of the stdio gateway now does that it did not: it stops
+    the processes a killed gateway left running (a shell command, a
+    background job, a monitor, a command hook), and it does not build a
+    member's agent while a record of that member cannot be settled.
+  - A member's commands are started through `/bin/sh`, which holds each
+    until its record is written.
+  - This holds on Linux and macOS, where Meerkat keeps process records.
+  - A candidate launch keeps no records, stops no process and leaves the
+    directory as it finds it.
+  - A launch with no state directory keeps none: its sessions do not
+    outlive the process. A Rust program that embeds the library runtime
+    (`MobHandleRuntime`) keeps none yet.
+  - A tool that starts no process (an MCP tool, a host callback tool) is
+    called again under the same call id and dedupe key, as before.
+  - See [A member's shell command across a restart](docs/guides/deployment.mdx#a-members-shell-command-across-a-restart).
+
 - The documentation of `meta/mob_status` said more than the read does. It
   said that the mob records a member's work in flight and health class
   when the member's status is read (`meta/member_status`). The mob records

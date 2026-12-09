@@ -431,6 +431,76 @@ They read degraded too while the projection keeps failing (`stalled`): its
 cursor could not be read or started three times in a row, or three runs in a
 row failed, of the new gateway's steps or of the backlog.
 
+## A member's shell command across a restart
+
+A member's run commits its model response before any tool of the round
+runs. A gateway that is killed in the middle of a member's shell command
+therefore finds, at its next start, an open run whose round asked for that
+command, and the command may already have had its effect.
+
+On Linux and macOS a gateway keeps a record of every process a member's
+tool starts (a shell command, a background job, a monitor, a command hook)
+in a directory named `tool_process_custody`: the stdio gateway
+(`rpc_gateway`, the one the SDKs start) in its state directory, the HTTP
+gateway (`meta_gateway`) by default in the directory it is started in,
+beside its state directory. The command is started through `/bin/sh`, which
+holds it until the record is written, and the record is kept until the
+process has ended and the run that started it has ended. A start that finds
+a record left by a gateway process that has ended:
+
+- stops what that process left running (the command's whole process
+  group), before the member's agent is built again, and for a member that
+  is not started again too;
+- does not run the command again;
+- answers the call to the member's model as interrupted: an
+  `outcome_uncertain` tool error which says that a restart interrupted the
+  call, that it was not run again, and that whether it took effect is
+  unknown. The model decides what to do next. Meerkat's durable runs guide
+  describes the answer under
+  [Calls answered as interrupted](https://docs.rkat.ai/guides/durable-runs#calls-answered-as-interrupted).
+
+Through 0.9.21 the stdio gateway kept no such records: the start after a
+kill ran the command a second time and gave the model that second
+execution's output. The HTTP gateway already kept them.
+
+A record the start cannot settle stops the member's agent from being
+built, in place of building it beside a process the gateway cannot account
+for; the error names the record and the cause. The causes are a process
+group that does not end, a record file that cannot be read, a record whose
+gateway process still runs (a copy taken from a running gateway's
+directory), and a record written in another container of the same boot
+when the directory is on a network file system, where a file lock proves
+nothing about that container. End the process the error names and start
+the gateway again. Removing a record's file is the last resort for a file
+that cannot be read or proven: without its record the member's interrupted
+command is run again.
+
+What this does not cover:
+
+- **Other systems.** The records are kept on Linux and macOS only.
+  Elsewhere the command is run again.
+- **A process that left the command's process group** (a daemon, `setsid`)
+  is not stopped.
+- **A candidate launch keeps no records and settles none.** It stops no
+  process and leaves the directory as it finds it; the production launch
+  settles what it finds.
+- **A launch without a state directory** keeps none: its sessions do not
+  outlive the process, so no run of it is continued.
+- **A Rust program that embeds the library runtime** (`MobHandleRuntime`)
+  keeps none yet: after a kill its members' interrupted shell commands are
+  run again.
+- **Another boot or another host.** A record names processes of one boot
+  of one host. A start that finds a record of another boot stops nothing;
+  it does not run the command again, and tells the model. If the directory
+  was moved to another host while the first host still ran the command,
+  the command keeps running there. A copy that leaves
+  `tool_process_custody` behind carries no record, and the command is run
+  again.
+- **Tools that start no process** (an MCP tool, a host callback tool) are
+  called again under the same call id and dedupe key: see
+  [Tools that run again](https://docs.rkat.ai/guides/durable-runs#tools-that-run-again)
+  in Meerkat's durable runs guide.
+
 ## Repairing a refused durable session
 
 A member whose committed WholeBlob document fails meerkat's audited-endpoint

@@ -476,7 +476,7 @@ them.
   for the helper's retirement. The call now cancels and retires the helper
   and goes on waiting for the turn's end beside that; once the helper is
   gone it waits for as long as it waits for any helper's end. A turn that
-  had finished is answered as a result, with no `helper` field, and a call
+  had finished is answered as a result, as any completed turn is, and a call
   whose own wait ends first answers the error it always answered, saying
   what became of the helper. A deployment that configures nothing sees a
   difference only where a finished result was thrown away: a helper that was

@@ -6,11 +6,12 @@
  */
 
 // Type-only import (erased at runtime — no module cycle).
-import type { ToolArtifactRef, ToolHandler } from "./models.js";
+import type { ToolArtifactRef, ToolDiscovery, ToolHandler } from "./models.js";
 import {
   parseToolArtifactRef,
   toolArtifactRefToWire,
   validateToolArtifactRef,
+  validateToolDiscovery,
 } from "./models.js";
 // errors.ts imports nothing, so this runtime import adds no cycle.
 import { ContractMismatchError } from "./errors.js";
@@ -968,6 +969,130 @@ export function parseAgentMemoryManifestResult(raw: unknown): AgentMemoryManifes
   }
   return {
     records: d.records.map(parseAgentMemoryRecordMeta),
+  };
+}
+
+/** The open gate a promotion into shared memory waits on. */
+export interface PendingPromotionGate {
+  /**
+   * The approver the gate names: the one id whose decision it takes.
+   * `null` names none.
+   */
+  readonly requestedApprover: string | null;
+  /** When the gate ends undecided. A timeout approves nothing. */
+  readonly deadlineAtMs: number;
+}
+
+/**
+ * What a promotion would publish, whole. `form` is `"record"` (a note that
+ * waits for a review in its own scope) or `"proposal"` (a proposal an agent
+ * filed for a shared scope). `owner` is the agent the source belongs to,
+ * where one is named. The title, description and body are content an agent
+ * wrote, possibly from a session that read untrusted material: show them as
+ * data and do not paste them into an agent's ordinary input.
+ */
+export interface PendingPromotionSource {
+  readonly form: string;
+  readonly scopeKind: string;
+  readonly scopeKey: string;
+  readonly owner: string | null;
+  readonly kind: string;
+  readonly title: string;
+  readonly description: string;
+  readonly body: string;
+  /** Why the source was set aside, where a reason is kept. */
+  readonly quarantineReason: string | null;
+}
+
+/**
+ * One promotion into shared memory that waits on a gating decision.
+ * `pendingId` is the gate's id: what a decision names. `recordId` is the id
+ * of the source, and `scopeKind`/`scopeKey` name the scope the promotion
+ * would publish into. `gate` is `null` once the gate has ended and the
+ * promotion is not settled: nothing decides it then. `source` is `null`
+ * when the store no longer holds the source. The rationale is the steward
+ * model's text: data, like the source.
+ */
+export interface PendingMemoryPromotion {
+  readonly pendingId: string;
+  readonly recordId: string;
+  readonly scopeKind: string;
+  readonly scopeKey: string;
+  readonly rationale: string | null;
+  readonly createdAtMs: number;
+  readonly gate: PendingPromotionGate | null;
+  readonly source: PendingPromotionSource | null;
+}
+
+/** Envelope returned by meta/agent_memory/pending_promotions. */
+export interface PendingMemoryPromotionsResult {
+  readonly realm: string;
+  readonly promotions: readonly PendingMemoryPromotion[];
+}
+
+function stringOrNullField(
+  d: Record<string, unknown>,
+  field: string,
+  label: string,
+): string | null {
+  const value = d[field] ?? null;
+  if (value !== null && typeof value !== "string") {
+    throw new Error(`${label}.${field} must be a string or null`);
+  }
+  return value;
+}
+
+export function parsePendingPromotionGate(raw: unknown): PendingPromotionGate {
+  const d = asRecord(raw);
+  return {
+    requestedApprover: stringOrNullField(d, "requested_approver", "pending_promotion_gate"),
+    deadlineAtMs: requiredNumberField(d, "deadline_at_ms", "pending_promotion_gate"),
+  };
+}
+
+export function parsePendingPromotionSource(raw: unknown): PendingPromotionSource {
+  const d = asRecord(raw);
+  const label = "pending_promotion_source";
+  return {
+    form: requiredStringField(d, "form", label),
+    scopeKind: requiredStringField(d, "scope_kind", label),
+    scopeKey: stringField(d, "scope_key", label),
+    owner: stringOrNullField(d, "owner", label),
+    kind: requiredStringField(d, "kind", label),
+    title: stringField(d, "title", label),
+    description: stringField(d, "description", label),
+    body: stringField(d, "body", label),
+    quarantineReason: stringOrNullField(d, "quarantine_reason", label),
+  };
+}
+
+export function parsePendingMemoryPromotion(raw: unknown): PendingMemoryPromotion {
+  const d = asRecord(raw);
+  const label = "pending_memory_promotion";
+  const gate = d.gate ?? null;
+  const source = d.source ?? null;
+  return {
+    pendingId: requiredStringField(d, "pending_id", label),
+    recordId: requiredStringField(d, "record_id", label),
+    scopeKind: requiredStringField(d, "scope_kind", label),
+    scopeKey: stringField(d, "scope_key", label),
+    rationale: stringOrNullField(d, "rationale", label),
+    createdAtMs: requiredNumberField(d, "created_at_ms", label),
+    gate: gate === null ? null : parsePendingPromotionGate(gate),
+    source: source === null ? null : parsePendingPromotionSource(source),
+  };
+}
+
+export function parsePendingMemoryPromotionsResult(
+  raw: unknown,
+): PendingMemoryPromotionsResult {
+  const d = asRecord(raw);
+  if (!Array.isArray(d.promotions)) {
+    throw new Error("pending_memory_promotions_result.promotions must be an array");
+  }
+  return {
+    realm: requiredStringField(d, "realm", "pending_memory_promotions_result"),
+    promotions: d.promotions.map(parsePendingMemoryPromotion),
   };
 }
 
@@ -3573,6 +3698,12 @@ export interface ExternalToolDef {
   readonly inputSchema: Record<string, unknown>;
   /** Installed artifact this handler came from; verified by the gateway. */
   readonly artifact?: ToolArtifactRef;
+  /**
+   * Whether the tool may wait behind the member's deferred tool catalog
+   * (`"deferred"`) or is sent with every request (`"inline"`). Absent: unsaid,
+   * and the gateway sends the tool with every request.
+   */
+  readonly discovery?: ToolDiscovery;
 }
 
 export function parseExternalToolDef(raw: unknown): ExternalToolDef {
@@ -3582,9 +3713,13 @@ export function parseExternalToolDef(raw: unknown): ExternalToolDef {
     description: String(d.description ?? ""),
     inputSchema: asRecord(d.input_schema),
   };
-  return d.artifact !== undefined && d.artifact !== null
-    ? { ...tool, artifact: parseToolArtifactRef(d.artifact) }
-    : tool;
+  const withArtifact: ExternalToolDef =
+    d.artifact !== undefined && d.artifact !== null
+      ? { ...tool, artifact: parseToolArtifactRef(d.artifact) }
+      : tool;
+  return d.discovery !== undefined && d.discovery !== null
+    ? { ...withArtifact, discovery: d.discovery as ToolDiscovery }
+    : withArtifact;
 }
 
 export function externalToolDefToDict(
@@ -3596,6 +3731,7 @@ export function externalToolDefToDict(
     input_schema: tool.inputSchema,
   };
   if (tool.artifact !== undefined) out.artifact = toolArtifactRefToWire(tool.artifact);
+  if (tool.discovery !== undefined) out.discovery = validateToolDiscovery(tool.discovery);
   return out;
 }
 
@@ -3672,6 +3808,12 @@ export interface AgentBuildDraftToolOptions {
   inputSchema?: Record<string, unknown>;
   /** Installed artifact this handler came from; verified by the gateway. */
   artifact?: ToolArtifactRef;
+  /**
+   * `"deferred"` lets the tool wait behind the member's deferred tool
+   * catalog; without it the tool is sent with every request, as before. Only
+   * the options form takes it.
+   */
+  discovery?: ToolDiscovery;
 }
 
 export interface AgentBuildDraft {
@@ -3764,6 +3906,7 @@ export function parseAgentBuildDraft(raw: unknown): AgentBuildDraft {
       const description = options.description ?? "";
       const inputSchema = options.inputSchema ?? { type: "object" };
       const artifact = options.artifact;
+      const discovery = options.discovery;
       if (typeof name !== "string") {
         throw new TypeError(
           `tool name must be a string, got ${typeof name}: ${String(name)}`,
@@ -3775,13 +3918,19 @@ export function parseAgentBuildDraft(raw: unknown): AgentBuildDraft {
         );
       }
       // Build and validate the replacement first: a refused registration
-      // leaves the previous definition, artifact and handler untouched.
-      const replacement: ExternalToolDef =
+      // leaves the previous definition, artifact, discovery and handler
+      // untouched.
+      const described: ExternalToolDef =
         artifact !== undefined
           ? { name, description, inputSchema, artifact: validateToolArtifactRef(artifact) }
           : { name, description, inputSchema };
+      const replacement: ExternalToolDef =
+        discovery !== undefined
+          ? { ...described, discovery: validateToolDiscovery(discovery) }
+          : described;
       // Registering a name again replaces its definition wholesale: a
-      // registration without an artifact never inherits the previous one's.
+      // registration without an artifact never inherits the previous one's,
+      // nor its discovery.
       const existing = externalTools.findIndex((tool) => tool.name === name);
       if (existing >= 0) externalTools.splice(existing, 1);
       externalTools.push(replacement);

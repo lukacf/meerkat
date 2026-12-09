@@ -1,0 +1,17 @@
+# Workflow lint fixture: a step's `uses` holds an expression. GitHub evaluates
+# none there, and the linter gives up on such a step without a word: it looks
+# no action up, so neither the path nor the input the step misspells is
+# checked, and its debug output says nothing of the step. The lint reads this
+# one thing from the file's own lines.
+# Expected finding: may hold no expression.
+name: Expression in uses
+on:
+  workflow_dispatch: {}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Use the fixture action by a path with an expression in it
+        uses: ./scripts/tests/fixtures/workflow-lint/support/${{ 'one-input-action' }}
+        with:
+          componet: rustfmt

@@ -1072,6 +1072,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     keys, as before, so it can run on another provider or credential than
     the profile it was made from: add them to its `mob.toml` before
     deploying it.
+  - A change of a member's model in the editor leaves the carried keys as
+    they are: a profile that states a provider, a self-hosted server or a
+    credential binding keeps it under the new model, and validation does
+    not compare the two. Before, the provider was dropped at the first edit
+    and the new model resolved through the catalog.
   - Not carried yet: a pack's own model entries (`[models.<id>]`), its
     `[runtime]` table and the definition's `image_generation_provider`. See
     [Authoring model](docs/guides/flow-editor.mdx#authoring-model).

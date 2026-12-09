@@ -4617,11 +4617,11 @@ impl Carrier {
 enum Awaited {
     /// The turn that tells the holder, by its words, and then the store
     /// listing no carrier of the wait.
-    TheHoldersTurn,
+    HoldersTurn,
     /// The wait's carrier armed for the time the holder's wake may end at.
-    TheCarrierArmedForTheAge,
+    CarrierArmedForTheAge,
     /// The wait's carrier armed for the host to ask again.
-    TheCarrierArmedToAskAgain,
+    CarrierArmedToAskAgain,
 }
 
 /// What a wait on an item held under a member owner key came to once its
@@ -4712,14 +4712,14 @@ async fn keyed_holders_wake(
     let to_the_holder = told_the_holder_the_deadline_passed(&waited_for.id);
     let _ = model.first_showing(&to_the_waiter).await;
     match awaited {
-        Awaited::TheHoldersTurn => {
+        Awaited::HoldersTurn => {
             let _ = model.first_showing(&to_the_holder).await;
             Carrier::awaited_as(launch, waited_for, Carrier::NoneListed).await;
         }
-        Awaited::TheCarrierArmedForTheAge => {
+        Awaited::CarrierArmedForTheAge => {
             Carrier::awaited_as(launch, waited_for, Carrier::DueAtTheAge).await;
         }
-        Awaited::TheCarrierArmedToAskAgain => {
+        Awaited::CarrierArmedToAskAgain => {
             Carrier::awaited_as(launch, waited_for, Carrier::DueBeforeTheAge).await;
         }
     }
@@ -4804,7 +4804,7 @@ async fn a_member_private_to_a_person_takes_no_turn_as_a_holder_named_by_its_mem
                     mob,
                     keyed,
                     waited_for,
-                    Awaited::TheCarrierArmedForTheAge,
+                    Awaited::CarrierArmedForTheAge,
                 )
                 .await,
             );
@@ -4877,7 +4877,7 @@ async fn a_shared_member_is_woken_as_a_holder_named_by_its_member_key() {
                 mob,
                 Keyed::ASharedMember,
                 &waited_for,
-                Awaited::TheHoldersTurn,
+                Awaited::HoldersTurn,
             )
             .await,
         );
@@ -4954,7 +4954,7 @@ async fn a_holder_named_by_its_member_key_is_asked_for_again_while_its_mob_canno
                 mob,
                 Keyed::ASharedMember,
                 &waited_for,
-                Awaited::TheCarrierArmedToAskAgain,
+                Awaited::CarrierArmedToAskAgain,
             )
             .await,
         );
@@ -4967,7 +4967,7 @@ async fn a_holder_named_by_its_member_key_is_asked_for_again_while_its_mob_canno
                 mob,
                 Keyed::ASharedMember,
                 &waited_for,
-                Awaited::TheHoldersTurn,
+                Awaited::HoldersTurn,
             )
             .await,
         );
@@ -5118,7 +5118,7 @@ async fn a_member_private_to_a_person_takes_no_turn_as_a_holder_at_the_next_laun
         "second",
         Keyed::APrivateSideChat,
         &waited_for,
-        Awaited::TheCarrierArmedForTheAge,
+        Awaited::CarrierArmedForTheAge,
     )
     .await;
     next.ended(&[]).await;
@@ -5185,7 +5185,7 @@ async fn a_holder_whose_member_key_names_an_agent_with_no_seated_member_is_asked
                 mob,
                 Keyed::AnAgentWithNoSeatedMember,
                 &waited_for,
-                Awaited::TheCarrierArmedToAskAgain,
+                Awaited::CarrierArmedToAskAgain,
             )
             .await,
         );

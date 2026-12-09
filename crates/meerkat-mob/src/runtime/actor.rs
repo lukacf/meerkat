@@ -345,6 +345,24 @@ const IDENTITY_RECONCILE_LEASE_TTL_MS: u64 = crate::identity::IDENTITY_LEASE_MAX
 /// notification yet, so retain one deliberately slow PAGE rather than opening
 /// a connection and decoding every intent once per second forever.
 const IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL: Duration = Duration::from_mins(5);
+/// Test override of [`IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL`], per mob, so
+/// a row reaches the identity safety scan without waiting out its cadence.
+#[cfg(test)]
+static IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL_FOR_TEST: std::sync::Mutex<
+    BTreeMap<MobId, Duration>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Make the identity safety scan of every actor of `mob_id` started from now
+/// on tick every `interval`.
+#[cfg(test)]
+pub(in crate::runtime) fn set_identity_reconcile_safety_page_interval_for_test(
+    mob_id: &MobId,
+    interval: Duration,
+) {
+    if let Ok(mut intervals) = IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL_FOR_TEST.lock() {
+        intervals.insert(mob_id.clone(), interval);
+    }
+}
 /// Hard per-wake work bound for the cross-process safety net. Large fleets are
 /// visited over successive keyset pages; no timer wake materializes all
 /// identities.
@@ -30399,6 +30417,21 @@ impl MobActor {
         }
     }
 
+    /// The cadence of this mob's identity intent safety scan:
+    /// [`IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL`], or a test's override for
+    /// the mob.
+    fn identity_reconcile_safety_page_interval(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(interval) = IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL_FOR_TEST
+            .lock()
+            .ok()
+            .and_then(|intervals| intervals.get(&self.definition.id).copied())
+        {
+            return interval;
+        }
+        IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL
+    }
+
     /// One timer wake reads and admits at most one bounded keyset page.
     async fn enqueue_next_identity_intent_safety_page(&mut self) {
         let after = self.identity_reconcile_safety_cursor.clone();
@@ -35880,7 +35913,7 @@ impl MobActor {
         let mut identity_session_witnesses = IdentityConvergedSessionWitnesses::new();
         let mut host_status_poll = tokio::time::interval(super::handle::HOST_STATUS_POLL_INTERVAL);
         let mut identity_reconcile_safety_scan =
-            tokio::time::interval(IDENTITY_RECONCILE_SAFETY_PAGE_INTERVAL);
+            tokio::time::interval(self.identity_reconcile_safety_page_interval());
         #[cfg(not(target_arch = "wasm32"))]
         {
             host_status_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

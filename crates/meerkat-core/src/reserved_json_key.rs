@@ -182,12 +182,6 @@ impl fmt::Display for JsonEntryFault {
 
 impl std::error::Error for JsonEntryFault {}
 
-/// The name [`JsonEntryFault`] was first exported under, when the check held
-/// the reserved key alone. `ReservedJsonKey::in_request_bytes` is
-/// [`JsonEntryFault::in_request_bytes`]: a caller that asks it of the bytes
-/// of a frame is answered for both faults.
-pub type ReservedJsonKey = JsonEntryFault;
-
 /// The walk of [`JsonEntryFault::in_request_bytes`] over JSON text that
 /// arrives in pieces: a request body read as a stream.
 ///
@@ -755,22 +749,6 @@ mod tests {
                 .expect("a string is left as it is"),
             None
         );
-    }
-
-    /// The check is also reachable under the name it was first exported
-    /// under, and answers for both faults there: a caller that asks only
-    /// whether a frame's bytes are taken gets the bound with the key.
-    #[test]
-    fn the_earlier_name_of_the_check_answers_for_both_faults() {
-        assert_eq!(
-            ReservedJsonKey::in_request_bytes(br#"{"a":1,"$serde_json::private::RawValue":1}"#),
-            Some(JsonEntryFault::ReservedKey)
-        );
-        assert_eq!(
-            ReservedJsonKey::in_request_bytes(arrays(MAX_JSON_NESTING + 1).as_bytes()),
-            Some(JsonEntryFault::NestedTooDeep)
-        );
-        assert!(ReservedJsonKey::in_request_bytes(arrays(MAX_JSON_NESTING).as_bytes()).is_none());
     }
 
     #[test]

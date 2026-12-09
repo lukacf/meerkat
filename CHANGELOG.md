@@ -430,9 +430,8 @@ them.
   them a holder named by a member owner key is woken, deferred or ended
   exactly as before. A host that wraps a mob host that defines the method
   forwards it.
-- `meerkat-core`: `JsonEntryFault` (`ReservedJsonKey` is a second name for
-  it), `RESERVED_JSON_KEY_NAMESPACE` and `MAX_JSON_NESTING`, the one check
-  of JSON that comes from outside: for an
+- `meerkat-core`: `JsonEntryFault`, `RESERVED_JSON_KEY_NAMESPACE` and
+  `MAX_JSON_NESTING`, the one check of JSON that comes from outside: for an
   object key that begins with `$serde_json::private::`, a namespace the
   JSON layer keeps for itself, and for arrays and objects nested more than
   `MAX_JSON_NESTING` (96) deep. It reads request bytes
@@ -2054,9 +2053,8 @@ them.
   no request ends no call and is logged as such a line is; a JSON body
   that names no request, or another request than the one it answers,
   fails its call as before. The check the transports ask is
-  `ReservedJsonKey::in_request_bytes` (`meerkat-core`), of the bytes of
-  JSON text before the text is parsed; `ReservedJsonKey` is a second name
-  of `JsonEntryFault` (see Added).
+  `JsonEntryFault::in_request_bytes` (`meerkat-core`, see Added), of the
+  bytes of JSON text before the text is parsed.
 
 - Destroying a session whose runtime registration holds no runtime binding
   no longer announces a destroyed runtime. `MeerkatMachine` answered

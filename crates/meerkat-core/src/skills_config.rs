@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{fmt::Write as _, hash::Hasher};
 
 use crate::skills::{
-    SkillAlias, SkillError, SkillKeyRemap, SourceHealthThresholds, SourceIdentityLineage,
+    SkillAlias, SkillError, SkillKey, SkillKeyRemap, SourceHealthThresholds, SourceIdentityLineage,
     SourceIdentityRecord, SourceIdentityRegistry, SourceIdentityStatus, SourceTransportKind,
     SourceUuid,
 };
@@ -38,6 +38,12 @@ pub struct SkillsConfig {
     /// Source identity governance overlays (lineage/remaps/aliases).
     #[serde(default)]
     pub identity: SkillsIdentityConfig,
+    /// The skill resources the host declares for the skill resource tools
+    /// (`[skills.resources]`). It declares nothing unless the document
+    /// states it, and is skipped when it declares nothing, so a document
+    /// without it keeps its bytes.
+    #[serde(default, skip_serializing_if = "SkillResourcesConfig::is_empty")]
+    pub resources: SkillResourcesConfig,
 }
 
 impl Default for SkillsConfig {
@@ -49,6 +55,98 @@ impl Default for SkillsConfig {
             repositories: Vec::new(),
             health_thresholds: SourceHealthThresholds::default(),
             identity: SkillsIdentityConfig::default(),
+            resources: SkillResourcesConfig::default(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Skill resources
+// ---------------------------------------------------------------------------
+
+/// The skill resources a host declares for the skill resource tools
+/// (`[skills.resources]`).
+///
+/// A skill is named by its key, in the form the tools take and the skill
+/// listings show: the source id and the skill name. The section is a host's
+/// declaration: it states which Markdown files a filesystem skill source
+/// serves, and nothing a skill or a session says adds to it. A document
+/// that does not state it declares nothing.
+///
+/// ```toml
+/// [skills.resources]
+/// skills = [
+///     { source_uuid = "dc256086-0d2f-4f61-a307-320d4148107f", skill_name = "release-notes" },
+/// ]
+///
+/// [[skills.resources.shared_documents]]
+/// plugin_root = "/opt/plugins/team"
+/// document = "docs/conventions.md"
+/// skills = [
+///     { source_uuid = "dc256086-0d2f-4f61-a307-320d4148107f", skill_name = "release-notes" },
+///     { source_uuid = "dc256086-0d2f-4f61-a307-320d4148107f", skill_name = "changelog" },
+/// ]
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct SkillResourcesConfig {
+    /// The skills whose own Markdown resources (`references/*.md` inside
+    /// the skill's directory) are served.
+    pub skills: Vec<SkillKey>,
+    /// The shared documents of a plugin, each read by the skills it names.
+    pub shared_documents: Vec<SharedSkillDocumentConfig>,
+}
+
+impl SkillResourcesConfig {
+    /// Declare `skills` for their own resources and `shared_documents`.
+    /// Nothing is checked here: a configuration write and the skill source
+    /// judge the declarations.
+    pub fn new(
+        skills: impl IntoIterator<Item = SkillKey>,
+        shared_documents: impl IntoIterator<Item = SharedSkillDocumentConfig>,
+    ) -> Self {
+        Self {
+            skills: skills.into_iter().collect(),
+            shared_documents: shared_documents.into_iter().collect(),
+        }
+    }
+
+    /// Whether the section declares nothing: no skill and no shared
+    /// document.
+    pub fn is_empty(&self) -> bool {
+        self.skills.is_empty() && self.shared_documents.is_empty()
+    }
+}
+
+/// One Markdown document of a plugin that the skills it names may read,
+/// each under its own key (`[[skills.resources.shared_documents]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct SharedSkillDocumentConfig {
+    /// The plugin's root directory, an absolute path.
+    pub plugin_root: String,
+    /// The document's path inside the plugin root, its parts joined by
+    /// `/`; the file name ends in `.md`.
+    pub document: String,
+    /// The skills that may read the document.
+    pub skills: Vec<SkillKey>,
+}
+
+impl SharedSkillDocumentConfig {
+    /// Declare the document at `document` inside `plugin_root` for
+    /// `skills`. Nothing is checked here: a configuration write and the
+    /// skill source judge the declaration.
+    pub fn new(
+        plugin_root: impl Into<String>,
+        document: impl Into<String>,
+        skills: impl IntoIterator<Item = SkillKey>,
+    ) -> Self {
+        Self {
+            plugin_root: plugin_root.into(),
+            document: document.into(),
+            skills: skills.into_iter().collect(),
         }
     }
 }
@@ -610,6 +708,146 @@ path = ".rkat/skills"
 "#;
         let result = toml::from_str::<SkillsConfig>(toml);
         assert!(result.is_err(), "source_uuid must be required");
+    }
+
+    fn resource_key(skill: &str) -> SkillKey {
+        SkillKey::new(
+            SourceUuid::parse(test_source_uuid()).unwrap(),
+            crate::skills::SkillName::parse(skill).unwrap(),
+        )
+    }
+
+    #[test]
+    fn resources_declare_nothing_by_default_and_are_not_written() {
+        let config = SkillsConfig::default();
+        assert!(config.resources.is_empty());
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(json.get("resources").is_none(), "{json}");
+        let toml = toml::to_string(&config).unwrap();
+        assert!(!toml.contains("resources"), "{toml}");
+        // A document that does not state the section declares nothing.
+        let parsed: SkillsConfig = toml::from_str("enabled = true\n").unwrap();
+        assert!(parsed.resources.is_empty());
+        let parsed: SkillsConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(parsed.resources.is_empty());
+    }
+
+    #[test]
+    fn resources_read_from_toml_and_json_and_are_written_back() {
+        let expected = SkillResourcesConfig::new(
+            [resource_key("alpha")],
+            [SharedSkillDocumentConfig::new(
+                "/opt/plugins/team",
+                "docs/conventions.md",
+                [resource_key("alpha"), resource_key("beta")],
+            )],
+        );
+        assert!(!expected.is_empty());
+
+        let toml = r#"
+[resources]
+skills = [{ source_uuid = "dc256086-0d2f-4f61-a307-320d4148107f", skill_name = "alpha" }]
+
+[[resources.shared_documents]]
+plugin_root = "/opt/plugins/team"
+document = "docs/conventions.md"
+skills = [
+    { source_uuid = "dc256086-0d2f-4f61-a307-320d4148107f", skill_name = "alpha" },
+    { source_uuid = "dc256086-0d2f-4f61-a307-320d4148107f", skill_name = "beta" },
+]
+"#;
+        let from_toml: SkillsConfig = toml::from_str(toml).unwrap();
+        assert_eq!(from_toml.resources, expected);
+
+        let json = serde_json::json!({
+            "resources": {
+                "skills": [{ "source_uuid": test_source_uuid(), "skill_name": "alpha" }],
+                "shared_documents": [{
+                    "plugin_root": "/opt/plugins/team",
+                    "document": "docs/conventions.md",
+                    "skills": [
+                        { "source_uuid": test_source_uuid(), "skill_name": "alpha" },
+                        { "source_uuid": test_source_uuid(), "skill_name": "beta" },
+                    ],
+                }],
+            },
+        });
+        let from_json: SkillsConfig = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(from_json.resources, expected);
+
+        // A stated section is written whole and reads back equal.
+        assert_eq!(
+            serde_json::to_value(&from_toml).unwrap()["resources"],
+            json["resources"]
+        );
+        let written = toml::to_string(&from_toml).unwrap();
+        let read_back: SkillsConfig = toml::from_str(&written).unwrap();
+        assert_eq!(read_back.resources, expected, "{written}");
+    }
+
+    #[test]
+    fn resources_with_one_list_stated_keep_the_other_empty() {
+        let own_only: SkillsConfig = toml::from_str(
+            r#"
+[resources]
+skills = [{ source_uuid = "dc256086-0d2f-4f61-a307-320d4148107f", skill_name = "alpha" }]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            own_only.resources,
+            SkillResourcesConfig::new([resource_key("alpha")], [])
+        );
+        // Both lists are written once the section states anything.
+        assert_eq!(
+            serde_json::to_value(&own_only).unwrap()["resources"]["shared_documents"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn resources_refuse_members_they_do_not_hold_and_keys_that_do_not_read() {
+        for (case, toml) in [
+            (
+                "a member the section does not hold",
+                "[resources]\nskill = []\n",
+            ),
+            (
+                "a member a shared document does not hold",
+                "[[resources.shared_documents]]\nplugin_root = \"/p\"\ndocument = \"a.md\"\n\
+                 skills = []\npath = \"a.md\"\n",
+            ),
+            (
+                "a shared document without a skill list",
+                "[[resources.shared_documents]]\nplugin_root = \"/p\"\ndocument = \"a.md\"\n",
+            ),
+            (
+                "a shared document without a plugin root",
+                "[[resources.shared_documents]]\ndocument = \"a.md\"\nskills = []\n",
+            ),
+            (
+                "a key without a source id",
+                "[resources]\nskills = [{ skill_name = \"alpha\" }]\n",
+            ),
+            (
+                "a source id that is no UUID",
+                "[resources]\nskills = [{ source_uuid = \"project\", skill_name = \"alpha\" }]\n",
+            ),
+            (
+                "a skill name that is no slug",
+                "[resources]\nskills = [{ source_uuid = \
+                 \"dc256086-0d2f-4f61-a307-320d4148107f\", skill_name = \"Alpha Beta\" }]\n",
+            ),
+            (
+                "a key written as one string",
+                "[resources]\nskills = [\"dc256086-0d2f-4f61-a307-320d4148107f/alpha\"]\n",
+            ),
+        ] {
+            assert!(
+                toml::from_str::<SkillsConfig>(toml).is_err(),
+                "{case} must be refused when the document is read"
+            );
+        }
     }
 
     #[test]

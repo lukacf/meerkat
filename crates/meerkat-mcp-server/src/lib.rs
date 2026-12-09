@@ -4351,6 +4351,9 @@ fn added_or_changed_launching_entry(
         inventory_threshold: _,
         health_thresholds: _,
         identity: _,
+        // Skill keys and the paths of Markdown documents: no entry of it
+        // launches a process.
+        resources: _,
     } = skills;
 
     for server in mcp_servers {

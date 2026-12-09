@@ -4231,11 +4231,36 @@ pub fn attach_schedule_tools_with_identity_targets_reporting(
     // this process's schedule host. Firing-intent writes refuse until the
     // composition marks the host bound (Bug C stopgap) — the alternative is
     // a durably accepted schedule that silently never fires.
-    Ok(attach_schedule_tools_with_store_and_binding(
+    let attached = attach_schedule_tools_with_store_and_binding(
         builder,
         Arc::new(store),
         ScheduleFiringHostBinding::pending_in_process_host(),
-    ))
+    );
+    stand_in_the_installations_realm(&attached.service, state_dir);
+    Ok(attached)
+}
+
+/// State the realm the schedules of a gateway over `state_dir` stand in: the
+/// installation's meerkat-level realm
+/// ([`crate::storage_predecessor::resolve_installation`]), under which the
+/// gateway opens its stores. A create spec that names that realm, or none,
+/// is taken, and the session host builds it as it is stored; one that names
+/// another realm is refused when it is written and builds no session when
+/// its schedule fires ([`ScheduleService::stand_in_realm`]). Where the
+/// installation does not resolve, the service states no realm and a spec
+/// that names any realm is refused. A service over a caller's store
+/// ([`attach_schedule_tools_with_store`]) is not a gateway's: its firing
+/// rides with the injector, and no realm is stated for it here.
+fn stand_in_the_installations_realm(service: &ScheduleService, state_dir: &Path) {
+    match crate::storage_predecessor::resolve_installation(state_dir) {
+        Ok(realm) => service.stand_in_realm(Some(realm)),
+        Err(error) => tracing::warn!(
+            state_dir = %state_dir.display(),
+            error = %error,
+            "the installation's realm does not resolve; this gateway's schedule service \
+             states no realm",
+        ),
+    }
 }
 
 /// Attach the agent-facing schedule tools over a caller-supplied

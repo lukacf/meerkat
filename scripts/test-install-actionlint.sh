@@ -1046,6 +1046,23 @@ check "lint-unplaced-miss: it is reported at the file's first line" has_line std
 check "lint-unplaced-miss: a path outside the repository is given as the linter gave it" has_line stdout \
   ".github/workflows/build.yml:1:1: $(missing_action /elsewhere/action)"
 
+# One finding for each place and path is a matter of one file: the same
+# action missing at the same place of two files is a finding in each.
+make_repo same-miss
+cp "$TEST_ROOT/repo-same-miss/.github/workflows/build.yml" "$TEST_ROOT/repo-same-miss/.github/workflows/other.yml"
+for name in build other; do
+  cat > "$TEST_ROOT/repo-same-miss/.stub-debug/.github/workflows/${name}.yml" <<EOF
+[LocalActionsCache] No action metadata found in %ROOT%/.github/actions/used-mor
+[Visitor] VisitStep at line:7,col:9 took 0ms
+EOF
+done
+run_lint lint-same-miss-two-files same-miss "$STANDINS/pinned"
+check "lint-same-miss-two-files: the same action missing at the same place of two files is exit 1" exit_is 1
+for name in build other; do
+  check "lint-same-miss-two-files: it is reported in ${name}.yml" has_line stdout \
+    ".github/workflows/${name}.yml:7:9: $(missing_action ./.github/actions/used-mor)"
+done
+
 # A `uses` that holds an expression. GitHub evaluates none there, and the
 # linter gives up on such a step without a word: it looks no action up, so
 # its debug output says nothing of the step. This one thing is read from the
@@ -1127,7 +1144,9 @@ check "lint-uses-expression-files: a named file is held to the same" test "$(gre
 # The tooling checkout prefix is removed for a step's action only. A job that
 # calls a workflow file through it goes to the linter as it is written:
 # GitHub reads such a call from the repository's own tree, where no such path
-# is, and the linter says that it cannot read the file.
+# is, and the linter says that it cannot read the file. A workflow file is a
+# target that ends in .yml or .yaml: an action whose directory only holds
+# such a name is rewritten.
 make_repo tooling-call
 cat > "$TEST_ROOT/repo-tooling-call/.github/workflows/release.yml" <<'EOF'
 name: Release
@@ -1141,6 +1160,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: ./.release-tooling/.github/actions/used-more
+      - uses: ./.release-tooling/.github/actions/used.yml-more
 EOF
 cp "$TEST_ROOT/repo-tooling-call/.github/workflows/build.yml" "$TEST_ROOT/tooling-call-as-read.yml"
 cat >> "$TEST_ROOT/tooling-call-as-read.yml" <<'EOF'
@@ -1155,6 +1175,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: ./.github/actions/used-more
+      - uses: ./.github/actions/used.yml-more
 EOF
 run_lint lint-tooling-call tooling-call "$STANDINS/pinned"
 check "lint-tooling-call: the stand-in linter finds nothing" exit_is 0

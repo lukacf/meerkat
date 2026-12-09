@@ -1328,10 +1328,10 @@ fn only_a_changed_authority_resume_refusal_is_a_retryable_restore_error() {
 }
 
 // ---------------------------------------------------------------------------
-// A durable provision that meets a cause its session service calls
-// self-clearing: runtime authority that cannot be acquired now, an external
-// write authority that could not be checked without waiting, a provider
-// credential the build cannot get now
+// A durable provision that meets a cause which clears on its own: runtime
+// authority that cannot be acquired now for a reason that passes by itself,
+// an external write authority that could not be checked without waiting, a
+// provider credential the build cannot get now
 // ---------------------------------------------------------------------------
 
 /// How a row makes the build of a member's durable session fail.
@@ -1361,11 +1361,21 @@ impl ProvisionFailure {
     }
 }
 
-/// Runtime authority for the session could not be acquired before the build
-/// started.
-fn runtime_authority_unavailable() -> SessionError {
+/// Runtime authority for the session could not be acquired now, for a reason
+/// that passes by itself: the custody of the controller's credential is
+/// busy.
+fn runtime_authority_busy() -> SessionError {
     SessionError::RuntimeUnavailable {
-        reason: meerkat_runtime::traits::ControllerReadinessFailure::AuthorityUnavailable,
+        reason: meerkat_runtime::traits::ControllerReadinessFailure::Busy,
+    }
+}
+
+/// Runtime authority for the session cannot be acquired, for a reason that
+/// does not pass by itself: the custody of the controller's credential does
+/// not support the session's scope.
+fn runtime_authority_unsupported_scope() -> SessionError {
+    SessionError::RuntimeUnavailable {
+        reason: meerkat_runtime::traits::ControllerReadinessFailure::UnsupportedScope,
     }
 }
 
@@ -1402,14 +1412,14 @@ async fn a_wake_whose_durable_provision_fails_for_now_ends_retryable_and_its_ret
         .await;
 }
 
-/// A wake whose provision finds that runtime authority for the member's
-/// session cannot be acquired now ends for a retry, and the member's next
-/// wake builds it once the authority answers.
+/// A wake whose provision finds runtime authority for the member's session
+/// busy (the custody of the controller's credential is held now) ends for a
+/// retry, and the member's next wake builds it once the custody is free.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_wake_whose_durable_provision_has_no_runtime_authority_now_ends_retryable_and_its_retry_resumes()
+async fn a_wake_whose_durable_provision_finds_runtime_authority_busy_ends_retryable_and_its_retry_resumes()
  {
     a_wake_whose_durable_provision_fails_for_now_ends_retryable_and_its_retry_resumes(
-        ProvisionFailure::Error(runtime_authority_unavailable),
+        ProvisionFailure::Error(runtime_authority_busy),
     )
     .await;
 }
@@ -1550,13 +1560,13 @@ async fn an_eager_start_whose_members_durable_provision_fails_for_now_does_not_b
     );
 }
 
-/// An eager start whose member's provision finds that runtime authority for
-/// its session cannot be acquired now leaves the member dormant, not broken.
+/// An eager start whose member's provision finds runtime authority for its
+/// session busy leaves the member dormant, not broken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_eager_start_whose_members_durable_provision_has_no_runtime_authority_now_does_not_break_it()
+async fn an_eager_start_whose_members_durable_provision_finds_runtime_authority_busy_does_not_break_it()
  {
     an_eager_start_whose_members_durable_provision_fails_for_now_does_not_break_it(
-        ProvisionFailure::Error(runtime_authority_unavailable),
+        ProvisionFailure::Error(runtime_authority_busy),
     )
     .await;
 }
@@ -1622,6 +1632,20 @@ async fn a_wake_whose_durable_provision_fails_for_good_still_breaks_the_member(
 async fn a_wake_whose_durable_provision_cannot_take_its_hosting_claim_still_breaks_the_member() {
     a_wake_whose_durable_provision_fails_for_good_still_breaks_the_member(ProvisionFailure::Error(
         hosting_claim_unavailable,
+    ))
+    .await;
+}
+
+/// A wake whose provision cannot acquire runtime authority for a reason
+/// that does not pass by itself (the credential custody does not support
+/// the session's scope) breaks the member: runtime authority is read by its
+/// reason, and the same wake would answer the same until the configuration
+/// changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_has_no_runtime_authority_for_its_scope_still_breaks_the_member()
+ {
+    a_wake_whose_durable_provision_fails_for_good_still_breaks_the_member(ProvisionFailure::Error(
+        runtime_authority_unsupported_scope,
     ))
     .await;
 }

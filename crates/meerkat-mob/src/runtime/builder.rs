@@ -22742,19 +22742,26 @@ mod tests {
         );
     }
 
-    /// The provision of a durable member's restore is retried for a failure
-    /// of its session service that clears on its own: what
-    /// `session_error_is_retryable` names, except a session another runtime
-    /// owner hosts and a hosting claim that cannot be taken, which clear only
-    /// when that owner lets go. A provider credential that needs an action,
-    /// a superseded external write authority and a missing session fail the
-    /// restore.
+    /// Which failures of the provision of a durable member's restore end it
+    /// for a retry. A failure of the member's session service that clears on
+    /// its own does: what `session_error_is_retryable` names, except a
+    /// session another runtime owner hosts and a hosting claim that cannot
+    /// be taken (they clear only when that owner lets go), and with runtime
+    /// authority read by its reason. Runtime authority that is held or
+    /// stale now is asked for again; runtime authority that is missing for
+    /// a reason nobody's waiting changes (a policy or an authority that is
+    /// not there, a scope or an executor that is not supported, a
+    /// credential that needs a refresh, a new sign-in or a key) fails the
+    /// restore, and so does a reason this build does not know.
     #[cfg(feature = "runtime-adapter")]
     #[test]
     fn a_durable_provision_is_retried_for_the_self_clearing_session_failures_only() {
+        use meerkat_core::AuthErrorKind;
+        use meerkat_core::handles::CredentialUseDisposition;
         use meerkat_core::service::{SessionError, SessionProviderAuthFailure};
+        use meerkat_runtime::traits::ControllerReadinessFailure as Reason;
 
-        fn credential(kind: meerkat_core::AuthErrorKind) -> SessionError {
+        fn credential(kind: AuthErrorKind) -> SessionError {
             SessionError::provider_auth_failure(SessionProviderAuthFailure {
                 kind,
                 provider: meerkat_core::Provider::OpenAI,
@@ -22762,10 +22769,8 @@ mod tests {
                 binding_id: None,
             })
         }
-        fn runtime_authority() -> SessionError {
-            SessionError::RuntimeUnavailable {
-                reason: meerkat_runtime::traits::ControllerReadinessFailure::AuthorityUnavailable,
-            }
+        fn runtime_authority(reason: Reason) -> SessionError {
+            SessionError::RuntimeUnavailable { reason }
         }
         fn write_fence_backoff() -> SessionError {
             SessionError::ExternalWriteFenceBackoff {
@@ -22778,39 +22783,66 @@ mod tests {
 
         let clearing = vec![
             (
-                "busy",
+                "busy".to_string(),
                 SessionError::Busy {
                     id: SessionId::new(),
                 },
             ),
             (
-                "store failure of unknown kind",
+                "store failure of unknown kind".to_string(),
                 SessionError::Store(Box::new(std::io::Error::other(
                     "the store cannot serve the build now",
                 ))),
             ),
-            ("runtime authority unavailable", runtime_authority()),
-            ("write fence backoff", write_fence_backoff()),
+            ("write fence backoff".to_string(), write_fence_backoff()),
             (
-                "credential source unavailable",
-                credential(meerkat_core::AuthErrorKind::SourceUnavailable),
+                "credential source unavailable".to_string(),
+                credential(AuthErrorKind::SourceUnavailable),
             ),
             (
-                "credential store unavailable",
-                credential(meerkat_core::AuthErrorKind::CredentialStoreUnavailable),
+                "credential store unavailable".to_string(),
+                credential(AuthErrorKind::CredentialStoreUnavailable),
             ),
             (
-                "credential lookup pending",
-                credential(meerkat_core::AuthErrorKind::CredentialAccessPending),
+                "credential lookup pending".to_string(),
+                credential(AuthErrorKind::CredentialAccessPending),
             ),
             (
-                "runtime authority unavailable, with settlement failures",
+                "runtime authority busy, with settlement failures".to_string(),
                 SessionError::WithSettlementFailures {
-                    error: Box::new(runtime_authority()),
+                    error: Box::new(runtime_authority(Reason::Busy)),
                     failures: Vec::new(),
                 },
             ),
-        ];
+        ]
+        .into_iter()
+        .chain(
+            [
+                Reason::Busy,
+                Reason::AuthorityChanged,
+                Reason::PolicyChanged,
+                Reason::OriginalAdmissionPending,
+                Reason::TurnBoundaryHeld,
+                Reason::SourceHeld,
+                Reason::PreparationStale,
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::SourceUnavailable,
+                },
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::CredentialStoreUnavailable,
+                },
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::CredentialAccessPending,
+                },
+            ]
+            .into_iter()
+            .map(|reason| {
+                (
+                    format!("runtime authority: {reason:?}"),
+                    runtime_authority(reason),
+                )
+            }),
+        );
         let mut not_retried = Vec::new();
         for (name, error) in clearing {
             if answer(error) != Some(RetryableRestoreCause::RestoreUnavailable) {
@@ -22825,38 +22857,81 @@ mod tests {
 
         let lasting = vec![
             (
-                "served elsewhere",
+                "served elsewhere".to_string(),
                 SessionError::ServedElsewhere {
                     id: SessionId::new(),
                 },
             ),
             (
-                "hosting claim unavailable",
+                "hosting claim unavailable".to_string(),
                 SessionError::HostingUnavailable {
                     id: SessionId::new(),
                 },
             ),
             (
-                "credential needs a new sign-in",
-                credential(meerkat_core::AuthErrorKind::UserReauthRequired),
+                "credential needs a new sign-in".to_string(),
+                credential(AuthErrorKind::UserReauthRequired),
             ),
             (
-                "credential missing",
-                credential(meerkat_core::AuthErrorKind::MissingSecret),
+                "credential missing".to_string(),
+                credential(AuthErrorKind::MissingSecret),
             ),
             (
-                "write fence conflict",
+                "credential needs a refresh".to_string(),
+                credential(AuthErrorKind::RefreshRequired),
+            ),
+            (
+                "write fence conflict".to_string(),
                 SessionError::ExternalWriteFenceConflict {
                     reason: "the write authority was superseded".to_string(),
                 },
             ),
             (
-                "session not found",
+                "session not found".to_string(),
                 SessionError::NotFound {
                     id: SessionId::new(),
                 },
             ),
-        ];
+        ]
+        .into_iter()
+        .chain(
+            [
+                Reason::PolicyUnavailable,
+                Reason::AuthorityUnavailable,
+                Reason::ExecutorUnavailable,
+                Reason::FactsUnavailable,
+                Reason::UnsupportedScope,
+                Reason::ReplacementNotEmpty,
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::ReauthRequired,
+                },
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::LeaseAbsent,
+                },
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::RefreshDisallowed,
+                },
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::RefreshRequired,
+                },
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::AlreadyRefreshing,
+                },
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::MissingSecret,
+                },
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::UserReauthRequired,
+                },
+            ]
+            .into_iter()
+            .map(|reason| {
+                (
+                    format!("runtime authority: {reason:?}"),
+                    runtime_authority(reason),
+                )
+            }),
+        );
         let mut retried = Vec::new();
         for (name, error) in lasting {
             if answer(error).is_some() {

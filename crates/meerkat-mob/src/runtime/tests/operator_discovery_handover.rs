@@ -24,10 +24,10 @@ fn record_handovers(service: &MockSessionService) -> Handovers {
         let Some(build) = request.build.as_ref() else {
             return;
         };
-        if !build
+        if build
             .mob_member_binding
             .as_ref()
-            .is_some_and(|binding| binding.member == MEMBER)
+            .is_none_or(|binding| binding.member != MEMBER)
         {
             return;
         }
@@ -255,10 +255,14 @@ async fn a_store_owned_session_mount_hands_the_current_role_choice_to_its_local_
             definition_and_recorded_profile("operator-session-mount-role", deferred);
         let keys = tempfile::tempdir().expect("comms identity root");
         let storage = MobStorage::in_memory();
+        assert!(
+            storage.identity_member.is_some(),
+            "use the paired row store"
+        );
         let service = Arc::new(MockSessionService::new());
         let _ = service.enable_runtime_adapter();
         let observed = record_handovers(&service);
-        let handle = MobBuilder::new(definition, storage.clone())
+        let handle = MobBuilder::new(definition, storage)
             .with_session_service(service.clone())
             .with_member_comms_identity_root(keys.path())
             .create()

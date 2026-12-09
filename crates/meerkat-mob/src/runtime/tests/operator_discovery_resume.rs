@@ -29,7 +29,9 @@ struct OperatorSurface {
 struct ObservedBuild {
     member: Option<String>,
     discovery: meerkat_core::ToolDiscovery,
-    resume_session_id: Option<SessionId>,
+    session_build_intent: meerkat_core::SessionBuildIntent,
+    carried_session_id: Option<SessionId>,
+    effective_resume_session_id: Option<SessionId>,
     operator: Option<OperatorSurface>,
 }
 
@@ -45,10 +47,20 @@ fn capture_member_builds(service: &MockSessionService) -> ObservedBuilds {
                 .as_ref()
                 .map(|binding| binding.member.clone()),
             discovery: build.tool_discovery.clone(),
-            resume_session_id: build
+            session_build_intent: build.session_build_intent(),
+            carried_session_id: build
                 .resume_session
                 .as_ref()
                 .map(|session| session.id().clone()),
+            effective_resume_session_id: (build.session_build_intent()
+                == meerkat_core::SessionBuildIntent::Resume)
+                .then(|| {
+                    build
+                        .resume_session
+                        .as_ref()
+                        .map(|session| session.id().clone())
+                })
+                .flatten(),
             operator: build.external_tools.as_ref().map(|dispatcher| {
                 let tools = dispatcher.tools();
                 let catalog = dispatcher.tool_catalog();
@@ -201,7 +213,12 @@ async fn restore_follows_current_role(label: &str, path: RestorePath, after: boo
     handle.spawn_spec(spec).await.expect("seat the member");
     let first = take_one_build(&observations, "initial spawn");
     assert_operator_handover(&first, before);
-    assert_eq!(first.resume_session_id, None);
+    assert_eq!(
+        first.session_build_intent,
+        meerkat_core::SessionBuildIntent::Mint,
+        "the initial spawn mints a member under its pre-assigned session id"
+    );
+    assert_eq!(first.effective_resume_session_id, None);
     let entry = handle
         .get_member(&member)
         .await
@@ -222,6 +239,19 @@ async fn restore_follows_current_role(label: &str, path: RestorePath, after: boo
         .resolve_bridge_session_id(&member)
         .await
         .expect("the original member session");
+    // A raw carrier exists even for a mint. Its typed intent, not presence,
+    // distinguishes a pre-assigned new session from an actual resume.
+    assert_eq!(first.carried_session_id.as_ref(), Some(&original_session));
+    let initial_record = last_member_build(&service, &member).await;
+    assert_eq!(initial_record.session_id, original_session);
+    assert_eq!(
+        initial_record.session_build_intent,
+        meerkat_core::SessionBuildIntent::Mint
+    );
+    assert_eq!(
+        initial_record.resume_session_id.as_ref(),
+        Some(&original_session)
+    );
     MobSessionService::discard_live_session(service.as_ref(), &original_session)
         .await
         .expect("drop the live actor before the process restart");
@@ -246,16 +276,28 @@ async fn restore_follows_current_role(label: &str, path: RestorePath, after: boo
         .await
         .expect("the restored member is bound to its session");
     assert_eq!(record.session_id, restored_session);
+    assert_eq!(rebuilt.carried_session_id.as_ref(), Some(&restored_session));
+    assert_eq!(record.resume_session_id.as_ref(), Some(&restored_session));
+    assert_eq!(record.session_build_intent, rebuilt.session_build_intent);
     match path {
         RestorePath::Durable => {
             assert_eq!(restored_session, original_session);
-            assert_eq!(rebuilt.resume_session_id, Some(original_session.clone()));
-            assert_eq!(record.resume_session_id, Some(original_session));
+            assert_eq!(
+                rebuilt.session_build_intent,
+                meerkat_core::SessionBuildIntent::Resume
+            );
+            assert_eq!(
+                rebuilt.effective_resume_session_id.as_ref(),
+                Some(&original_session)
+            );
         }
         RestorePath::Fresh => {
             assert_ne!(restored_session, original_session);
-            assert_eq!(rebuilt.resume_session_id, None);
-            assert_eq!(record.resume_session_id, None);
+            assert_eq!(
+                rebuilt.session_build_intent,
+                meerkat_core::SessionBuildIntent::Mint
+            );
+            assert_eq!(rebuilt.effective_resume_session_id, None);
         }
     }
     assert_eq!(

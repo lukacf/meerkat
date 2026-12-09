@@ -20,7 +20,10 @@
 //! record that cannot be read does not fail it while an open item answers
 //! it: the close beside open work is made, and does not say that the
 //! namespace is done. Where no open item is left, the answer would have to
-//! stand on that record, and the close fails and writes nothing.
+//! stand on that record, and the close fails and writes nothing. A close
+//! that is joined to an open item does not ask the question at all: what it
+//! decodes does not grow with the items finished since that open item was
+//! last written.
 //!
 //! A new edge is not among the writes of these rows: it is judged by what
 //! can be reached from its ends, and its write still reads its namespace.
@@ -662,6 +665,51 @@ async fn a_record_that_cannot_be_read_fails_the_close_that_would_end_the_work_of
             "newest: {newest}: no event was recorded"
         );
     }
+}
+
+/// A close that is joined to an open item asks nothing of the rest of its
+/// namespace: the open item already says that the namespace is not done. A
+/// child is closed under a parent that stays open and was written before
+/// every finished item of the namespace, so a read of the namespace from
+/// the most recently updated back would meet each of them before the
+/// parent. The close decodes the same number of item rows beside five such
+/// items and beside forty, and does not say that the namespace is done.
+#[tokio::test]
+async fn a_close_joined_to_an_open_item_asks_nothing_of_the_rest_of_its_namespace() {
+    let mut decoded = Vec::new();
+    for finished in [5, 40] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = service_over(&dir.path().join("workgraph.sqlite3"));
+        let parent = created(&service, "a parent that stays open").await;
+        let child = created(&service, "its child").await;
+        linked(&service, "parent", &child, &parent).await;
+        // Finished after the parent and its child were written.
+        finished_and_unlinked(&service, finished).await;
+
+        let _ = item_read_probe::take();
+        closed_as(&service, &child, "completed")
+            .await
+            .expect("the close of the child");
+        decoded.push(item_read_probe::take());
+        let events = service
+            .events(WorkGraphEventFilter::default())
+            .await
+            .expect("the events");
+        let last = events.last().expect("the last event");
+        assert_eq!(last.item_id.as_ref(), Some(&child.id));
+        assert!(
+            !last
+                .facts
+                .iter()
+                .any(|fact| matches!(fact, WorkGraphFact::NamespaceTerminal { .. })),
+            "the parent is still open: {:?}",
+            last.facts
+        );
+    }
+    assert_eq!(
+        decoded[0], decoded[1],
+        "beside five finished items, and beside forty"
+    );
 }
 
 /// What the store reads for a write of one item, edge by edge and item by

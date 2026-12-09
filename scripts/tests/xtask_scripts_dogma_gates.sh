@@ -586,11 +586,11 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # AuditLateNeverBesideJoinedEarly, AuditLateNeverQueued twice,
 # AuditNeverBothLost, AuditChainNeverAllLost and
 # AuditLateNeverTakenBesideWaitingEarly four times) violated, and with
-# --mutants each of its thirteen seeded defects' invariant or action property
+# --mutants each of its fourteen seeded defects' invariant or action property
 # violated (AuditPlanOnlyForUnreadTracked, AuditNoPlanForTracked,
 # AuditTakenNeverSuperseded, AuditSupersedeOnlyPlanned,
 # AuditJoinedNeverSuperseded, AuditSupersededOnlyAtAccept,
-# AuditGhostNeverTracked, AuditNothingSuperseded).
+# AuditGhostNeverTracked, AuditNothingSuperseded, AuditAdmissionRuntimeMatchesPhase).
 # operator_notice_audit.sh requires the success line for its safety run, its
 # eight witnesses violated, and with --mutants one violation for each of its
 # eight seeded defects: AuditNoticeOrigin (a notice admitted whatever its
@@ -706,6 +706,7 @@ printf '%s\n' \
   'echo "Error: Action property AuditSupersededOnlyAtAccept is violated."' \
   'echo "Error: Invariant AuditGhostNeverTracked is violated."' \
   'echo "Error: Invariant AuditNothingSuperseded is violated."' \
+  'echo "Error: Invariant AuditAdmissionRuntimeMatchesPhase is violated."' \
   'echo "Error: Invariant AuditNeverReopensAfterFailedRealization is violated."' \
   'echo "Error: Invariant NotGoalDeliveredConfirmed is violated."' \
   'echo "Error: Invariant NotGoalNotDelivered is violated."' \

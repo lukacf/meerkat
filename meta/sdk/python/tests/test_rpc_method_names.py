@@ -641,6 +641,78 @@ async def test_agent_memory_manifest_optional_params_omitted():
 
 
 @pytest.mark.asyncio
+async def test_pending_agent_memory_promotions_rpc_name_params_and_result():
+    """The promotions that wait are read by realm and answered typed: the
+    gate, the target scope, the rationale and the source whole. A promotion
+    whose gate has ended or whose source is gone carries ``None`` there, and
+    a field a later gateway adds is ignored."""
+    handle, calls = make_mock_mob_handle({
+        "meta/agent_memory/pending_promotions": {
+            "realm": "example",
+            "promotions": [
+                {
+                    "pending_id": "gate-pending-v2-abc-000001",
+                    "record_id": "mem-7",
+                    "scope_kind": "mob",
+                    "scope_key": "front-desk",
+                    "rationale": "every agent hands requests to that desk",
+                    "created_at_ms": 1_700_000_000_000,
+                    "gate": {
+                        "requested_approver": "archivist",
+                        "deadline_at_ms": 1_700_000_060_000,
+                        "added_later": 1,
+                    },
+                    "source": {
+                        "form": "record",
+                        "scope_kind": "identity",
+                        "scope_key": "clerk",
+                        "owner": "clerk",
+                        "kind": "fact",
+                        "title": "The archive desk closes at noon on Fridays",
+                        "description": "",
+                        "body": "Requests handed in later wait until Monday.",
+                        "quarantine_reason": "llm_writes=quarantined policy",
+                    },
+                    "added_later": True,
+                },
+                {
+                    "pending_id": "gate-pending-v2-abc-000004",
+                    "record_id": "prop-2",
+                    "scope_kind": "mob",
+                    "scope_key": "front-desk",
+                    "rationale": None,
+                    "created_at_ms": 1_700_000_000_500,
+                    "gate": None,
+                    "source": None,
+                },
+            ],
+        },
+    })
+
+    waiting = await handle.pending_agent_memory_promotions(realm="example")
+    await handle.pending_agent_memory_promotions()
+
+    assert calls == [
+        ("meta/agent_memory/pending_promotions", {"realm": "example"}),
+        ("meta/agent_memory/pending_promotions", {}),
+    ]
+    first, second = waiting
+    assert first.pending_id == "gate-pending-v2-abc-000001"
+    assert (first.record_id, first.scope_kind, first.scope_key) == ("mem-7", "mob", "front-desk")
+    assert first.rationale == "every agent hands requests to that desk"
+    assert first.gate is not None
+    assert first.gate.requested_approver == "archivist"
+    assert first.gate.deadline_at_ms == 1_700_000_060_000
+    assert first.source is not None
+    assert (first.source.form, first.source.owner, first.source.kind) == ("record", "clerk", "fact")
+    assert first.source.title == "The archive desk closes at noon on Fridays"
+    assert first.source.description == ""
+    assert first.source.body == "Requests handed in later wait until Monday."
+    assert first.source.quarantine_reason == "llm_writes=quarantined policy"
+    assert (second.rationale, second.gate, second.source) == (None, None, None)
+
+
+@pytest.mark.asyncio
 async def test_mobpack_editor_catalog_rpc_names():
     handle, calls = make_mock_mob_handle({
         "meta/tools/catalog": {

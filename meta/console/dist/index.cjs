@@ -28602,14 +28602,15 @@ function createQuestionSetResource(input) {
           const slot = places.get(old.pendingId);
           places.delete(old.pendingId);
           if (slot === void 0) continue;
-          lines.push({ slot, kind: own(snapshot.decisions, old.pendingId)?.phase === "failed" ? "sent_unconfirmed" : "gone", atMs: now3 });
+          const last = unsettled.get(old.pendingId) ?? own(snapshot.decisions, old.pendingId);
+          lines.push({ slot, kind: last?.phase === "failed" ? "sent_unconfirmed" : "gone", atMs: now3 });
         }
         for (const set3 of sets) if (!places.has(set3.pendingId)) places.set(set3.pendingId, ++lastPlace);
         const closed = snapshot.closed.filter((old) => !ids.has(old.set.pendingId));
         let decisions = snapshot.decisions;
-        for (const [id, refused2] of Array.from(unsettled)) {
+        for (const [id, waiting] of Array.from(unsettled)) {
           if (ids.has(id) && decisionJobs.has(id)) continue;
-          if (ids.has(id)) decisions = { ...decisions, [id]: refused2 };
+          if (ids.has(id)) decisions = { ...decisions, [id]: waiting };
           unsettled.delete(id);
         }
         if (hold) {
@@ -28700,12 +28701,12 @@ function createQuestionSetResource(input) {
             error: "Answers are unavailable with current access"
           });
         } else if (!refusal) {
-          setDecision(pendingId, { phase: "failed", action, ...sent, error: errorText2(error48) });
+          unsettled.set(pendingId, { phase: "failed", action, ...sent, error: errorText2(error48) });
         } else if (refusal.kind === "not_open" || refusal.kind === "expired") {
           const timedOut = refusal.kind === "not_open" && set3.deadlineAtMs !== void 0 && env2.now() >= set3.deadlineAtMs;
           remove(pendingId, timedOut ? "expired" : refusal.kind);
         } else if (refusal.kind === "not_sent" && previous3?.phase === "failed") {
-          setDecision(pendingId, previous3);
+          unsettled.set(pendingId, previous3);
         } else if (refusal.kind === "field_invalid" || refusal.kind === "access_denied" || refusal.kind === "approver_unauthenticated") {
           if (refusal.kind === "access_denied") hold = { reason: "no_permission", reads: 1 };
           else if (refusal.kind === "approver_unauthenticated") hold = { reason: "sign_in", reads: 1 };
@@ -28721,10 +28722,12 @@ function createQuestionSetResource(input) {
         if (!disposed && !denied) await refresh(true);
         const registered = decisionJobs.get(pendingId) === job;
         if (registered) decisionJobs.delete(pendingId);
-        const waiting = registered ? unsettled.get(pendingId) : void 0;
-        if (waiting && deciding === 0 && !disposed && !denied) {
-          unsettled.delete(pendingId);
-          setDecision(pendingId, waiting);
+        if (deciding === 0 && !disposed && !denied) {
+          for (const [id, waiting] of Array.from(unsettled)) {
+            if (decisionJobs.has(id)) continue;
+            unsettled.delete(id);
+            setDecision(id, waiting);
+          }
         }
       }
     })();
@@ -28976,14 +28979,15 @@ function createAlertResource(input) {
           const slot = places.get(old.pendingId);
           places.delete(old.pendingId);
           if (slot === void 0) continue;
-          lines.push({ slot, kind: own2(snapshot.decisions, old.pendingId)?.phase === "failed" ? "sent_unconfirmed" : "gone", atMs: now3 });
+          const last = unsettled.get(old.pendingId) ?? own2(snapshot.decisions, old.pendingId);
+          lines.push({ slot, kind: last?.phase === "failed" ? "sent_unconfirmed" : "gone", atMs: now3 });
         }
         for (const alert of alerts) if (!places.has(alert.pendingId)) places.set(alert.pendingId, ++lastPlace);
         const closed = snapshot.closed.filter((old) => !ids.has(old.alert.pendingId));
         let decisions = snapshot.decisions;
-        for (const [id, refused2] of Array.from(unsettled)) {
+        for (const [id, waiting] of Array.from(unsettled)) {
           if (ids.has(id) && decisionJobs.has(id)) continue;
-          if (ids.has(id)) decisions = { ...decisions, [id]: refused2 };
+          if (ids.has(id)) decisions = { ...decisions, [id]: waiting };
           unsettled.delete(id);
         }
         if (hold) {
@@ -29073,12 +29077,12 @@ function createAlertResource(input) {
             error: "Acknowledging is unavailable with current access"
           });
         } else if (!refusal) {
-          setDecision(pendingId, { phase: "failed", error: errorText3(error48) });
+          unsettled.set(pendingId, { phase: "failed", error: errorText3(error48) });
         } else if (refusal.kind === "not_open" || refusal.kind === "expired") {
           const timedOut = refusal.kind === "not_open" && alert.deadlineAtMs !== void 0 && env2.now() >= alert.deadlineAtMs;
           remove(pendingId, timedOut ? "expired" : refusal.kind);
         } else if (refusal.kind === "not_sent" && previous3?.phase === "failed") {
-          setDecision(pendingId, previous3);
+          unsettled.set(pendingId, previous3);
         } else if (refusal.kind === "access_denied" || refusal.kind === "approver_unauthenticated") {
           if (refusal.kind === "access_denied") hold = { reason: "no_permission", reads: 1 };
           else if (refusal.kind === "approver_unauthenticated") hold = { reason: "sign_in", reads: 1 };
@@ -29092,10 +29096,12 @@ function createAlertResource(input) {
         --deciding;
         if (!disposed && !denied) await refresh(true);
         decisionJobs.delete(pendingId);
-        const waiting = unsettled.get(pendingId);
-        if (waiting && deciding === 0 && !disposed && !denied) {
-          unsettled.delete(pendingId);
-          setDecision(pendingId, waiting);
+        if (deciding === 0 && !disposed && !denied) {
+          for (const [id, waiting] of Array.from(unsettled)) {
+            if (decisionJobs.has(id)) continue;
+            unsettled.delete(id);
+            setDecision(id, waiting);
+          }
         }
       }
     })();
@@ -34662,7 +34668,7 @@ function AlertCard({ alert, resourceStatus, readFailed = false, decision, closed
     partial2 || readOnly ? locked.sentence : null
   );
   const open = state !== "acknowledged";
-  const actionable = open && !readOnly && !partial2 && (state === "pending" || state === "failed" || state === "refused");
+  const actionable = open && !readOnly && !partial2 && resourceStatus === "ready" && (state === "pending" || state === "failed" || state === "refused");
   const title = "Alert from ".concat(agentName);
   const waiting = open && alert.createdAtMs !== void 0 ? formatDuration(Math.max(0, now3 - alert.createdAtMs)) : "";
   const openChat = navigation?.openAgent && agentOpenable(identity, directory) ? () => navigation.openAgent?.(identity, "chat") : null;
@@ -35027,7 +35033,7 @@ function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decisi
     partial2 || readOnly ? locked.sentence : null
   );
   const open = !closed && state !== "answered" && state !== "dismissed";
-  const editable2 = open && !readOnly && !partial2 && (state === "pending" || state === "failed" || state === "refused");
+  const editable2 = open && !readOnly && !partial2 && resourceStatus === "ready" && (state === "pending" || state === "failed" || state === "refused");
   const answers = questionSetAnswersOffered(set3, draft);
   const sendable = editable2 && questionSetAnswersSendable(set3, answers);
   const named = state === "refused" ? questionSetRefusedAnswer(set3, refusal) : null;
@@ -101967,7 +101973,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "64492f5e477b".trim() : "";
+  const named = true ? "979516c8ed78".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

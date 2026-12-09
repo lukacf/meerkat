@@ -1,63 +1,166 @@
 //! The door's refusal of a request whose body uses an object key the JSON
 //! layer reserves for itself.
 //!
-//! In front of every route's handler, the body of a request is read once,
-//! as its sender wrote it, and walked for a key that begins with
-//! `$serde_json::private::` before any handler parses it
-//! ([`meerkat_core::ReservedJsonKey`]). Such a request is answered `400` in
-//! the server's error envelope, whatever the route and wherever the key
-//! stands, and nothing of it reaches a handler. Every free value a request
-//! carries (an event's payload, an app context, an output schema, a tool
-//! definition's schema, a schedule's payload, a flow's parameters) is
-//! covered by this one walk.
+//! In front of every route's handler, the body of a request is walked as
+//! its sender wrote it for a key that begins with `$serde_json::private::`,
+//! before any handler parses it ([`meerkat_core::ReservedJsonKey`]). Such a
+//! request is refused, whatever the route and wherever the key stands, and
+//! nothing of it reaches a handler. Every free value a request carries (an
+//! event's payload, an app context, an output schema, a tool definition's
+//! schema, a schedule's payload, a flow's parameters) is covered by this
+//! one walk.
+//!
+//! A body within [`REQUEST_BODY_LIMIT`] is read whole and walked, and one
+//! with such a key is answered `400` in the server's error envelope. A
+//! longer body is passed on whole, as it was read: under the default body
+//! limit its route answers it as too large and reads no further. Where a
+//! host raises that limit over the router, the rest of the body is walked
+//! as the handler's reading asks for it, and a reserved key anywhere in it
+//! ends the body with an error: the handler's reading of the body fails
+//! (`400`, with the refusal's words as plain text) and the handler does not
+//! run. So no handler is handed a body with such a key, however long the
+//! body and whatever stands in front of the key.
 //!
 //! The walk is one layer over the router, and a layer of their own for the
 //! two webhook routes, inside their secret check: a webhook request without
 //! the configured secret is answered `401` and its body is not read.
 
-use axum::body::Body;
+use std::fmt;
+
+use axum::BoxError;
+use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
+use meerkat_core::{ReservedJsonKey, ReservedJsonKeyWalk};
 
 use crate::ApiError;
 
-/// The most a request body may hold for a handler to take it: the limit the
-/// handlers' extractors apply (the library's default; no route sets
-/// another). A longer body is passed on as far as it was read, unwalked: no
-/// handler takes it, and a route with a body answers it as before.
+/// How much of a request body the walk buffers before any handler reads
+/// it: the limit the handlers' extractors apply by default (no route sets
+/// another). A body within it is refused or passed on as a whole.
 pub(crate) const REQUEST_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// A request body that uses a reserved JSON key. Its text is the refusal a
+/// caller reads.
+#[derive(Debug)]
+struct ReservedKeyInBody(ReservedJsonKey);
+
+impl fmt::Display for ReservedKeyInBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the request body uses {}; the request was not taken",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ReservedKeyInBody {}
 
 /// Refuse a request whose body uses a reserved JSON key, before its route's
 /// handler runs.
 pub(crate) async fn refuse_reserved_json_keys(request: Request, next: Next) -> Response {
     let (parts, body) = request.into_parts();
     let mut stream = body.into_data_stream();
-    let mut bytes: Vec<u8> = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(_) => {
+    let mut head: Vec<u8> = Vec::new();
+    while head.len() <= REQUEST_BODY_LIMIT {
+        match stream.next().await {
+            Some(Ok(piece)) => head.extend_from_slice(&piece),
+            Some(Err(_)) => {
                 return ApiError::BadRequest("the request body could not be read".to_string())
                     .into_response();
             }
-        };
-        bytes.extend_from_slice(&chunk);
-        if bytes.len() > REQUEST_BODY_LIMIT {
-            return next
-                .run(Request::from_parts(parts, Body::from(bytes)))
-                .await;
+            None => {
+                // The whole body: walked before any handler parses it.
+                if let Some(found) = ReservedJsonKey::in_request_bytes(&head) {
+                    return ApiError::BadRequest(ReservedKeyInBody(found).to_string())
+                        .into_response();
+                }
+                return next.run(Request::from_parts(parts, Body::from(head))).await;
+            }
         }
     }
-    if let Some(found) = meerkat_core::ReservedJsonKey::in_request_bytes(&bytes) {
-        return ApiError::BadRequest(format!(
-            "the request body uses {found}; the request was not taken"
-        ))
-        .into_response();
-    }
-    next.run(Request::from_parts(parts, Body::from(bytes)))
-        .await
+    // A longer body: passed on whole, and walked as it passes.
+    let body = Body::from_stream(longer_body(Bytes::from(head), stream));
+    next.run(Request::from_parts(parts, body)).await
+}
+
+/// Where the passing on of a longer body stands.
+enum LongerBody {
+    /// Nothing was passed on yet.
+    Head { head: Bytes, rest: BodyDataStream },
+    /// The part that was read went on. It is walked before anything more
+    /// goes on; then the rest is, piece by piece.
+    Rest {
+        unwalked_head: Option<Bytes>,
+        walk: ReservedJsonKeyWalk,
+        rest: BodyDataStream,
+    },
+    /// The body ended, or was ended.
+    Done,
+}
+
+/// A body longer than the walk buffers, passed on whole: the part that was
+/// read, then the rest as its reader asks for it.
+///
+/// The part that was read goes first, unwalked. Under the default body
+/// limit the route's reading stops at it and answers the body as too large,
+/// as it did before; nothing more is read or walked. A reader that goes on
+/// (a host raised the limit) is handed nothing further, and is not told
+/// that the body ended, before the walk has read everything in front of
+/// that place: a reserved key ends the body with an error in the place of
+/// the piece that would follow. A handler whose extractor reads the body to
+/// its end, as every handler of this server does, is therefore never handed
+/// a body with such a key.
+fn longer_body(
+    head: Bytes,
+    rest: BodyDataStream,
+) -> impl Stream<Item = Result<Bytes, BoxError>> + Send {
+    futures::stream::unfold(LongerBody::Head { head, rest }, |state| async move {
+        match state {
+            LongerBody::Head { head, rest } => Some((
+                Ok(head.clone()),
+                LongerBody::Rest {
+                    unwalked_head: Some(head),
+                    walk: ReservedJsonKeyWalk::new(),
+                    rest,
+                },
+            )),
+            LongerBody::Rest {
+                unwalked_head,
+                mut walk,
+                mut rest,
+            } => {
+                if let Some(found) = unwalked_head.and_then(|head| walk.feed(&head)) {
+                    return Some((
+                        Err(BoxError::from(ReservedKeyInBody(found))),
+                        LongerBody::Done,
+                    ));
+                }
+                match rest.next().await {
+                    Some(Ok(piece)) => match walk.feed(&piece) {
+                        Some(found) => Some((
+                            Err(BoxError::from(ReservedKeyInBody(found))),
+                            LongerBody::Done,
+                        )),
+                        None => Some((
+                            Ok(piece),
+                            LongerBody::Rest {
+                                unwalked_head: None,
+                                walk,
+                                rest,
+                            },
+                        )),
+                    },
+                    Some(Err(error)) => Some((Err(BoxError::from(error)), LongerBody::Done)),
+                    None => None,
+                }
+            }
+            LongerBody::Done => None,
+        }
+    })
 }
 
 #[cfg(test)]

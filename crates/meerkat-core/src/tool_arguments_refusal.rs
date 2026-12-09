@@ -297,6 +297,155 @@ fn hex_unit(digits: &[u8]) -> Option<u16> {
     Some(unit)
 }
 
+/// The walk of [`json_bytes_use_reserved_key`] for JSON text that arrives
+/// in pieces: a request body read as a stream.
+///
+/// Fed the pieces of a text in order, it answers as the one-pass walk
+/// answers for the whole text, wherever the text is cut: inside a key,
+/// inside an escape, inside a character of several bytes. It is a walk of
+/// its own beside the one-pass walk, which tool-call arguments are checked
+/// with and which stays as it is; a row holds the two equal over a corpus
+/// at every place a text can be cut.
+///
+/// What it keeps between the pieces: one entry for each array or object
+/// that is open, whether a key is expected, and its place inside a string.
+#[derive(Debug, Default)]
+pub(crate) struct ReservedKeyWalk {
+    /// One entry per open array or object: whether it is an object.
+    open: Vec<bool>,
+    key_expected: bool,
+    /// The string the walk stands in, between its quotes.
+    string: Option<StringWalk>,
+    /// Set once a reserved key was read: the answer for every later piece.
+    found: bool,
+}
+
+/// The walk's place inside a string.
+#[derive(Debug)]
+struct StringWalk {
+    /// How much of the namespace a key has matched; `None` for a string
+    /// that is no key, and for a key once it differs.
+    matched: Option<usize>,
+    escape: Escape,
+}
+
+/// The walk's place inside an escape of a string.
+#[derive(Debug, Clone, Copy)]
+enum Escape {
+    /// Not in an escape.
+    No,
+    /// Behind a backslash.
+    Begun,
+    /// Behind `\u`: how many of the four places that follow were read, and
+    /// the unit they stand for while each of them was a hex digit. The
+    /// four places are taken whatever they hold, as the one-pass walk
+    /// takes them.
+    Unit { read: u8, unit: Option<u16> },
+}
+
+impl ReservedKeyWalk {
+    /// Walk the next piece of the text. `true` once a reserved key was
+    /// read, in this piece or in an earlier one.
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> bool {
+        if self.found {
+            return true;
+        }
+        let namespace = RESERVED_KEY_NAMESPACE.as_bytes();
+        for &byte in bytes {
+            let Some(string) = self.string.as_mut() else {
+                match byte {
+                    b'{' => {
+                        self.open.push(true);
+                        self.key_expected = true;
+                    }
+                    b'[' => {
+                        self.open.push(false);
+                        self.key_expected = false;
+                    }
+                    b'}' | b']' => {
+                        self.open.pop();
+                        self.key_expected = false;
+                    }
+                    b',' => self.key_expected = self.open.last().copied().unwrap_or(false),
+                    b'"' => {
+                        self.string = Some(StringWalk {
+                            matched: self.key_expected.then_some(0),
+                            escape: Escape::No,
+                        });
+                    }
+                    _ => {}
+                }
+                continue;
+            };
+            // The character at this place of the string, where it can be
+            // one of the namespace: a plain byte, or a `u` escape of four
+            // hex digits. Every other escape stands for a character the
+            // namespace lacks.
+            let unit = match string.escape {
+                Escape::No => match byte {
+                    b'"' => {
+                        self.string = None;
+                        self.key_expected = false;
+                        continue;
+                    }
+                    b'\\' => {
+                        string.escape = Escape::Begun;
+                        continue;
+                    }
+                    plain => Some(u16::from(plain)),
+                },
+                Escape::Begun => {
+                    if byte == b'u' {
+                        string.escape = Escape::Unit {
+                            read: 0,
+                            unit: Some(0),
+                        };
+                        continue;
+                    }
+                    string.escape = Escape::No;
+                    None
+                }
+                Escape::Unit { read, unit } => {
+                    let unit = match (unit, hex_digit(byte)) {
+                        (Some(unit), Some(digit)) => Some((unit << 4) | u16::from(digit)),
+                        _ => None,
+                    };
+                    if read < 3 {
+                        string.escape = Escape::Unit {
+                            read: read + 1,
+                            unit,
+                        };
+                        continue;
+                    }
+                    string.escape = Escape::No;
+                    unit
+                }
+            };
+            if let Some(count) = string.matched {
+                string.matched = match (namespace.get(count), unit) {
+                    (Some(&expected), Some(unit)) if unit == u16::from(expected) => Some(count + 1),
+                    _ => None,
+                };
+                if string.matched == Some(namespace.len()) {
+                    self.found = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// The value of one hex digit.
+fn hex_digit(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// The size in bytes of `value` written as JSON text.
 fn json_text_len(value: &Value) -> usize {
     struct Count(usize);
@@ -579,6 +728,118 @@ mod tests {
                 .refusal()
                 .to_string()
                 .contains("could not be written as JSON")
+        );
+    }
+
+    /// The walk that takes its text in pieces answers as the one-pass walk
+    /// answers for the whole text, wherever the text is cut. Each text of
+    /// the corpus is fed whole, in two pieces at every place it can be cut,
+    /// and one byte at a time. The corpus holds the key first, behind
+    /// another key, at depth and inside an array; the key's escape forms,
+    /// which a cut can split inside the escape; characters of several
+    /// bytes, which a cut can split in two; keys that only resemble a
+    /// reserved one; and texts that are no JSON, which both walks read the
+    /// same way.
+    #[test]
+    fn the_walk_in_pieces_answers_as_the_one_pass_walk_wherever_a_text_is_cut() {
+        // `KEY` stands for the layer's own key, `DOLLAR` and `COLON` for
+        // those characters written as `u` escapes (lower and upper hex).
+        let dollar = escaped('$', false);
+        let colon = escaped(':', true);
+        let text = |template: &str| {
+            template
+                .replace("KEY", TOKEN)
+                .replace("DOLLAR", &dollar)
+                .replace("COLON", &colon)
+                .into_bytes()
+        };
+        let mut corpus: Vec<Vec<u8>> = vec![
+            // The key in its places: first, behind another key, at depth,
+            // inside an array, and under other names of the namespace.
+            text(r#"{"KEY":"{}","item":"x"}"#),
+            text(r#"{"item":"x","KEY":"{}"}"#),
+            text(r#"{"a":{"b":{"c":[1,{"item":"x","KEY":1}]}}}"#),
+            text(r#"[[[{"item":"x","$serde_json::private::Other":1}]]]"#),
+            text(r#"{"item":[],"$serde_json::private::":1}"#),
+            // Its escape forms: one character and several.
+            text(r#"{"item":"x","DOLLARserde_json::private::RawValue":1}"#),
+            text(r#"{"DOLLARserde_jsonCOLONCOLONprivateCOLONCOLONRawValue":1}"#),
+            text(r#"{"a":[{"b":"c","DOLLARserde_json::privateCOLON:x":[]}]}"#),
+            // An escape that stands for no character of the namespace.
+            text(r#"{"\nKEY":1,"\\KEY":2,"\"KEY":3}"#),
+            // Characters of several bytes around keys and in values.
+            text(r#"{"é":"ü","日本":[1,"𝄞"],"KEY":"é"}"#),
+            text(r#"{"éKEY":1,"名前":"KEY","𝄞":{"KEY":"日本"}}"#),
+            text(r#"{"é":"ü","日本":[1,"𝄞"],"名前":"KEY"}"#),
+            // Keys that only resemble a reserved one.
+            text(r#"{"$serde_json":1,"$serde_json::private":2,"$serde_json::private:":3}"#),
+            text(r#"{"$SERDE_JSON::PRIVATE::RawValue":4,"myKEY":5}"#),
+            text(r#"{"text":"KEY","list":["$serde_json::private::",{"k":"v"},"KEY"]}"#),
+            text(r#"{"note":"}{\"KEY\":1,\\","list":["KEY"]}"#),
+            text(r#"{"DOLLARserde_json::privateCOLON":1,"DOLLARSERDE_JSON::private::x":2}"#),
+            // Texts that are no JSON: cut short, with an escape cut short,
+            // with brackets that do not match, with an escape whose four
+            // places hold a quote.
+            text(r#"{"item":"x","KEY"#),
+            text(r#"{"item":"x","$serde_json::priv"#),
+            text(r#"{"a":"\u00"#),
+            text(r#"{"a\"#),
+            text(r#"}}]{"KEY":1"#),
+            text(r#"{"\u12"3KEY":1,"KEY":2}"#),
+            text(r#"{"\u12"3KEY":1,"b":2}"#),
+            Vec::new(),
+        ];
+        // Bytes that are not UTF-8, in front of a key and of none.
+        for tail in [
+            text(r#"","kept":{"a":1,"KEY":"{}"}}"#),
+            text(r#"","kept":{"a":1}}"#),
+        ] {
+            let mut bytes = br#"{"skipped":""#.to_vec();
+            bytes.extend_from_slice(&[0xff, 0xfe]);
+            bytes.extend_from_slice(&tail);
+            corpus.push(bytes);
+        }
+
+        let mut with_a_key = 0;
+        let mut without = 0;
+        for bytes in &corpus {
+            let shown = String::from_utf8_lossy(bytes);
+            let expected = json_bytes_use_reserved_key(bytes);
+            if expected {
+                with_a_key += 1;
+            } else {
+                without += 1;
+            }
+
+            let mut whole = ReservedKeyWalk::default();
+            assert_eq!(whole.feed(bytes), expected, "fed whole: {shown}");
+            assert_eq!(
+                whole.feed(b""),
+                expected,
+                "the answer stays for a later piece: {shown}"
+            );
+
+            for cut in 0..=bytes.len() {
+                let mut walk = ReservedKeyWalk::default();
+                let in_the_first = walk.feed(&bytes[..cut]);
+                let at_the_end = walk.feed(&bytes[cut..]);
+                assert_eq!(at_the_end, expected, "cut at {cut}: {shown}");
+                assert!(
+                    !in_the_first || at_the_end,
+                    "a key read in the first piece stays read, cut at {cut}: {shown}"
+                );
+            }
+
+            let mut walk = ReservedKeyWalk::default();
+            let mut found = false;
+            for byte in bytes {
+                found = walk.feed(std::slice::from_ref(byte));
+            }
+            assert_eq!(found, expected, "fed one byte at a time: {shown}");
+        }
+        assert!(
+            with_a_key >= 10 && without >= 10,
+            "the corpus holds texts of both kinds: {with_a_key} with a key, {without} without"
         );
     }
 }

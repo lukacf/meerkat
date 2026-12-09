@@ -120,6 +120,83 @@ impl fmt::Display for ReservedJsonKey {
 
 impl std::error::Error for ReservedJsonKey {}
 
+/// The walk for a reserved key over JSON text that arrives in pieces: a
+/// request body read as a stream.
+///
+/// Fed the pieces of a text in order, it answers as
+/// [`ReservedJsonKey::in_request_bytes`] answers for the whole text,
+/// wherever the text is cut. Between the pieces it keeps one entry for each
+/// array or object that is open and its place inside a string, and nothing
+/// of the text.
+#[derive(Debug, Default)]
+pub struct ReservedJsonKeyWalk(crate::tool_arguments_refusal::ReservedKeyWalk);
+
+impl ReservedJsonKeyWalk {
+    /// A walk at the start of a text.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Walk the next piece. `Some` once a reserved key was read, in this
+    /// piece or in an earlier one.
+    pub fn feed(&mut self, bytes: &[u8]) -> Option<ReservedJsonKey> {
+        self.0.feed(bytes).then_some(ReservedJsonKey)
+    }
+}
+
+/// Why a tool's result is not kept with its session.
+///
+/// A tool's structured data is kept as JSON text and is written in a
+/// canonical form. Data in which an object uses a reserved key is not read
+/// back as it was written, and some such data cannot be written in that
+/// form at all; neither can data nested deeper than the JSON layer reads a
+/// value. A tool that a host writes can hand over such data.
+/// The tool has run by the time its result is seen, so its call is answered
+/// with a tool error that says the result was not kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnkeptToolResult {
+    /// Its structured data uses a reserved key.
+    ReservedKey(ReservedJsonKey),
+    /// Its structured data cannot be written in the canonical form.
+    NotWritable,
+}
+
+impl UnkeptToolResult {
+    /// What keeps `result` from being kept, where something does.
+    pub(crate) fn of(result: &crate::types::ToolResult) -> Option<Self> {
+        result.content.iter().find_map(|block| {
+            let data = block.structured_data()?;
+            if let Some(found) = ReservedJsonKey::in_json_text(data.get()) {
+                return Some(Self::ReservedKey(found));
+            }
+            crate::types::canonicalize_raw_json(data)
+                .is_err()
+                .then_some(Self::NotWritable)
+        })
+    }
+
+    /// The tool error that answers the call in the result's place.
+    pub(crate) fn into_tool_error(self) -> crate::error::ToolError {
+        crate::error::ToolError::Other(self.to_string())
+    }
+}
+
+impl fmt::Display for UnkeptToolResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReservedKey(found) => write!(
+                f,
+                "Tool result was not kept: its structured data uses {found}. This does not \
+                 undo any entered tool execution."
+            ),
+            Self::NotWritable => f.write_str(
+                "Tool result was not kept: its structured data cannot be written as the JSON a \
+                 session keeps. This does not undo any entered tool execution.",
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {

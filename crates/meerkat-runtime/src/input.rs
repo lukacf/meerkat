@@ -916,10 +916,19 @@ pub(crate) fn validate_directed_flow_step_correlation(input: &Input) -> Result<(
 /// an input that reaches the runtime another way, from a host in process.
 /// It runs once for an admission, in the resolution: the accept and its
 /// preview take the resolution as their proof, as they take its input id.
+///
+/// An input that cannot be written as JSON at all is refused here too: a
+/// content block of structured data whose canonical form the JSON layer
+/// refuses is one, and no store could keep the input or the turn it starts.
 pub(crate) fn refuse_reserved_json_key(input: &Input) -> Result<(), crate::RuntimeDriverError> {
     #[cfg(any(test, feature = "test-support"))]
     reserved_json_key_walks::count(input.id());
-    match meerkat_core::ReservedJsonKey::in_serialized(input) {
+    let Ok(written) = serde_json::to_vec(input) else {
+        return Err(crate::RuntimeDriverError::ValidationFailed {
+            reason: "the input cannot be written as JSON; it was not admitted".to_string(),
+        });
+    };
+    match meerkat_core::ReservedJsonKey::in_request_bytes(&written) {
         Some(found) => Err(crate::RuntimeDriverError::ValidationFailed {
             reason: format!("the input holds {found}; it was not admitted"),
         }),

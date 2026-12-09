@@ -698,7 +698,7 @@ pub use session::{
 };
 // Product guidance: a compiled-in skill a build matches to its session by
 // its composed tools, and where the session stands with it.
-pub use reserved_json_key::{RESERVED_JSON_KEY_NAMESPACE, ReservedJsonKey};
+pub use reserved_json_key::{RESERVED_JSON_KEY_NAMESPACE, ReservedJsonKey, ReservedJsonKeyWalk};
 pub use session::{
     GuidanceBuildRoad, GuidanceDeferReason, GuidanceRoad, GuidanceRunStartOutcome,
     GuidanceStateError, GuidanceUnavailableReason, ProductGuidance, SESSION_GUIDANCE_STATE_KEY,

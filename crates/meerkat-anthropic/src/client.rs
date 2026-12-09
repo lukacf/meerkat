@@ -4912,13 +4912,16 @@ mod tests {
                 created_at: meerkat_core::types::message_timestamp_now(),
                 assistant_message_id: None,
             });
+            // As the client sends a request: its messages pass the replay
+            // projection, and the body is built from what that leaves.
+            let messages = vec![
+                Message::User(UserMessage::text("Population of Paris?".to_string())),
+                assistant_msg,
+                Message::User(UserMessage::text("As JSON please.".to_string())),
+            ];
             let request = LlmRequest::new(
                 "claude-sonnet-4-5",
-                vec![
-                    Message::User(UserMessage::text("Population of Paris?".to_string())),
-                    assistant_msg,
-                    Message::User(UserMessage::text("As JSON please.".to_string())),
-                ],
+                client.project_replay_messages(&messages)?,
             );
 
             let body = client.build_request_body(&request)?;

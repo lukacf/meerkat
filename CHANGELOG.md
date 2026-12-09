@@ -340,7 +340,10 @@ them.
     patch`, JSON-RPC `config/set` and `config/patch`, REST `PUT /config` and
     `PATCH /config`, and the Python and TypeScript SDKs over JSON-RPC. A
     write takes effect for the sessions built after it, and nothing of a
-    declaration is stored with a session.
+    declaration is stored with a session. A declaration that is removed
+    stops being served to the sessions built after the removal; a live
+    session that was built with it keeps listing and reading the document
+    until it is rebuilt.
   - *Refused writes.* A declaration that is wrong without a look at the
     file system refuses the write, and neither the document nor its
     generation changes: a shared document that names no skill, a plugin
@@ -354,8 +357,12 @@ them.
     the code in the text `rkat config` prints. The reason codes are
     `no_skill`, `plugin_root_not_absolute`, `document_path_refused`,
     `listing_name_taken` and `too_many_shared_documents`, read from the
-    typed cause of the source's own refusal; more can be added. A misspelt
-    member of the section fails the load of the whole document.
+    typed cause of the source's own refusal; more can be added. The check
+    reads the whole document a write would store, so while a document holds
+    a wrong declaration (written by hand, for example) every write through
+    these doors is refused, whatever it changes, until a write takes the
+    declaration out or it is taken out by hand. A misspelt member of the
+    section fails the load of the whole document.
   - *New public Rust items.* `meerkat_core::skills_config`:
     `SkillResourcesConfig`, `SharedSkillDocumentConfig` and
     `SkillResourceRefusalReason` (the reason codes; `#[non_exhaustive]`).
@@ -390,7 +397,10 @@ them.
     that adds, changes or repoints the filesystem repository of a source
     id that a declaration in force names (own document or composed); it
     may take that repository away, and a repository no declaration names
-    stays the tool's to add and change. The operator's own doors
+    stays the tool's to add and change. That judgement sees the
+    declarations of the realm it writes and of that realm's parents, not
+    those of a child realm: a write to a parent realm is judged by the
+    parent's own declarations. The operator's own doors
     (`rkat config`, JSON-RPC, REST, the document) are not affected. A `set`
     may state the section with both lists empty. The realm declares in its
     document or through another surface, and a session run through

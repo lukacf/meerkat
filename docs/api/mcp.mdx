@@ -1785,7 +1785,12 @@ source id, so the tool also refuses a write that adds, changes or repoints
 the filesystem repository (`skills.repositories`) of a source id that a
 declaration in force names, in the realm's own document or in what it
 composes; it may take that repository away, and a repository whose source
-id no declaration names stays the tool's to add and change. A `set` may
+id no declaration names stays the tool's to add and change. The judgement
+sees the declarations of the realm it writes and of that realm's parents: a
+declaration in a child realm that names a repository this realm holds is
+not seen, so a write to the parent realm is judged by the parent's own
+declarations, and a child realm trusts its parents' writers for what it
+inherits. A `set` may
 state the section with both lists empty where the stored configuration has
 none. Declare skill resources, and move the repository of a declared
 source id, in the realm document, with `rkat config`, or through JSON-RPC

@@ -962,6 +962,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - A Console caller's scheduled send: the Console's send path has the
     fire read against the member it found for the send, before it records
     anything for it, and then sends bound to that member's runtime id.
+  - A fire, and the wake that tells of a schedule's expiry, for a name
+    that no member holds. Where the read before the delivery finds no
+    member under the name, or the delivery finds none when it looks the
+    name up because the member ended in between, and the launch's record
+    has noted that a member private to a person held the name when the
+    schedule was made or last changed (for the wake: at any time from the
+    schedule's creation to its end), the fire is not handed on: it is
+    ended where the record has also noted that member's end, and kept and
+    asked again where it has not. Until now such a fire went on to
+    Meerkat's own mob host, which delivers by name, so a member seated
+    under the name before that host sent received it. The read before the
+    delivery keeps such a fire for a private member that is no long-term
+    agent. A long-term agent may stand without a member: a fire its own
+    delivery takes is read again there, once that delivery has seated it.
+    The delivery that finds no member keeps the fire for either. A fire
+    for a name that no member holds now reads its schedule's stored row
+    before it goes on, also on a launch that knows no ended private
+    member; where that row cannot be read the fire is kept and asked
+    again.
 
   A fire that read ends is not delivered and its schedule is deleted, as
   by the read before the delivery; one it cannot decide yet is kept and
@@ -988,7 +1007,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Core holds no member for is seated before its fire is read, as for any
   delivery: a fire the read then ends or keeps has seated that identity's
   own member, which runs its kickoff turn where it owes one, and nothing
-  of the fire reaches it.
+  of the fire reaches it. What stays by name: every other fire for a name
+  that no member holds goes on as before, and where that is to Meerkat's
+  own mob host, that host delivers it to whichever member holds the name
+  when it sends.
 
 - Console: a gateway's processor use, and with it the time its members'
   tool rounds take, grew with every message or notice delivered to a member

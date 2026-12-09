@@ -25,6 +25,7 @@ use meerkat_core::{AgentToolDispatcher, ToolDispatchContext, ToolError};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
+use crate::cut_caller_rows::Recorder;
 use crate::store_worker_rows::{HANG_GUARD, HeldWriteLock, PROMPTLY, SETTLE, opened, service_over};
 use crate::{CurrentSessionWorkGraphToolDispatcher, SqliteWorkGraphStore, WorkGraphToolSurface};
 
@@ -322,6 +323,90 @@ async fn a_call_that_is_cut_does_not_hold_the_calls_behind_it() {
     let after = read(tools.as_ref(), &id).await;
     assert_eq!(after["title"], json!("written behind the next call"));
     assert_eq!(after["revision"], json!(revision + 1));
+}
+
+/// The write of a call that is cut while it has the place is made, and
+/// told, before the session's next call is applied: the place stays with
+/// that write until it has ended. The next call here is a write that names
+/// the revision the cut write leaves, so it is admitted only behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_write_of_a_cut_call_is_made_and_told_before_the_sessions_next_call() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let store = opened(&path);
+    let recorder = Arc::new(Recorder::default());
+    let installed: Arc<dyn AgentToolDispatcher> = Arc::new(WorkGraphToolSurface::new(
+        service_over(&store).with_commit_observer(recorder.clone()),
+    ));
+    let tools = tools_of_a_session(&installed, ONE_SESSION);
+    let (id, revision) = created(tools.as_ref(), "before the cut write").await;
+    recorder.taken();
+
+    // A write that has the place and waits for the file's write lock.
+    let held = HeldWriteLock::take(&path);
+    let owner = StoreWorkOwner::new();
+    let cut = tokio::spawn(with_store_work_owner(owner.clone(), {
+        let (tools, id) = (tools.clone(), id.clone());
+        async move {
+            call(
+                tools.as_ref(),
+                "workgraph_update",
+                retitled(&id, revision, "the cut write"),
+            )
+            .await
+        }
+    }));
+    until_its_write_waits(&owner).await;
+
+    // The session's next call: a write that names the revision the first
+    // one leaves.
+    let next = tokio::spawn({
+        let (tools, id) = (tools.clone(), id.clone());
+        async move {
+            call(
+                tools.as_ref(),
+                "workgraph_update",
+                retitled(&id, revision + 1, "the next write"),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The call that had the place is cut. Its write still waits for the
+    // file's write lock, and the next call waits for that write.
+    cut.abort();
+    assert!(
+        cut.await.is_err_and(|ended| ended.is_cancelled()),
+        "the call that had the place is gone"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !next.is_finished(),
+        "the session's next call waits for the write of the cut call"
+    );
+
+    // Once the lock is free the cut write is made, and then the next one,
+    // which is admitted because it is applied behind it.
+    held.release();
+    tokio::time::timeout(HANG_GUARD, next)
+        .await
+        .expect("the next call is answered once the lock is free")
+        .expect("its task")
+        .expect("the next write, which names the revision the cut write leaves");
+    let after = read(tools.as_ref(), &id).await;
+    assert_eq!(after["title"], json!("the next write"));
+    assert_eq!(after["revision"], json!(revision + 2));
+    let told: Vec<Option<u64>> = recorder
+        .taken()
+        .into_iter()
+        .map(|told| told.item_revision)
+        .collect();
+    assert_eq!(
+        told,
+        [Some(revision + 1), Some(revision + 2)],
+        "each write is told, in the order of the commits"
+    );
 }
 
 /// The place is one session's. While a write of one session waits, a read

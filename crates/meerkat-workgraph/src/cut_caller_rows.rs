@@ -16,26 +16,32 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
+use meerkat_core::SessionId;
+use meerkat_core::store_work::{StoreWorkOwner, with_store_work_owner};
 use serde_json::json;
 
-use crate::store_worker_rows::{cut_while_its_write_waits, opened};
+use crate::store_worker_rows::{HANG_GUARD, SETTLE, cut_while_its_write_waits, opened};
 use crate::{
-    AttentionBindingRequest, AttentionPauseRequest, ClaimWorkItemRequest, CloseWorkItemRequest,
-    CreateWorkItemRequest, GoalCreateRequest, SqliteWorkGraphStore, UpdateWorkItemRequest,
-    WorkAdmissionKey, WorkAttentionBindingId, WorkGraphCommitNotice, WorkGraphCommitObserver,
-    WorkGraphService, WorkItem, WorkItemFilter, WorkItemId, WorkNamespace, WorkStatus,
+    AttentionBindingRequest, AttentionPauseRequest, AttentionTargetRealmResolver,
+    ClaimWorkItemRequest, CloseWorkItemRequest, CreateWorkItemRequest, GoalCreateRequest,
+    SqliteWorkGraphStore, UpdateWorkItemRequest, WorkAdmissionKey, WorkAttentionBindingId,
+    WorkGraphCommitNotice, WorkGraphCommitObserver, WorkGraphError, WorkGraphService, WorkItem,
+    WorkItemFilter, WorkItemId, WorkNamespace, WorkOwnerKey, WorkStatus,
 };
 
 /// What one notice names: the item, the binding where it is the notice of
 /// one, and the revision the write left the item at where it is the notice
 /// of an item.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Told {
-    item: WorkItemId,
-    binding: Option<WorkAttentionBindingId>,
-    item_revision: Option<u64>,
+pub(crate) struct Told {
+    pub(crate) item: WorkItemId,
+    pub(crate) binding: Option<WorkAttentionBindingId>,
+    pub(crate) item_revision: Option<u64>,
 }
 
 impl Told {
@@ -58,11 +64,11 @@ impl Told {
 
 /// Keeps every notice it is given, in order.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<Told>>);
+pub(crate) struct Recorder(Mutex<Vec<Told>>);
 
 impl Recorder {
     /// What the notices given since the last call name, in order.
-    fn taken(&self) -> Vec<Told> {
+    pub(crate) fn taken(&self) -> Vec<Told> {
         std::mem::take(&mut *self.0.lock().expect("the recorded notices"))
     }
 }
@@ -348,4 +354,71 @@ fn a_cut_call_that_writes_nothing_tells_nothing() {
         told.is_empty(),
         "nothing is told of a call that wrote nothing: {told:?}"
     );
+}
+
+/// A host's answer about a session that waits until the row lets it be
+/// given, and says when it was asked for: what a call waits for before it
+/// has written anything.
+#[derive(Default)]
+struct AskedAndHeld {
+    asked: AtomicBool,
+    answer: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl AttentionTargetRealmResolver for AskedAndHeld {
+    async fn member_owner_key_for_session(
+        &self,
+        _session_id: &SessionId,
+    ) -> Result<Option<WorkOwnerKey>, WorkGraphError> {
+        self.asked.store(true, Ordering::SeqCst);
+        self.answer.notified().await;
+        Ok(None)
+    }
+}
+
+/// A call that is cut before its store write writes nothing and tells
+/// nothing: what a call reads and asks before it writes is its caller's and
+/// ends with its caller. The creation of a goal asks the host whose session
+/// its target is before it writes. The row drops the caller while the host
+/// has not answered, and then lets the host answer.
+#[test]
+fn a_call_cut_before_its_store_write_writes_nothing_and_tells_nothing() {
+    let observed = Observed::new();
+    let host = Arc::new(AskedAndHeld::default());
+    let service = observed
+        .service
+        .clone()
+        .with_attention_realm_resolver(host.clone());
+    let owner = StoreWorkOwner::new();
+    let caller = observed
+        .runtime
+        .spawn(with_store_work_owner(owner.clone(), async move {
+            service.create_goal(a_goal()).await
+        }));
+    let began = Instant::now();
+    while !host.asked.load(Ordering::SeqCst) {
+        assert!(
+            began.elapsed() < HANG_GUARD,
+            "the host is asked whose session the target is"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    caller.abort();
+    assert!(
+        observed
+            .runtime
+            .block_on(caller)
+            .is_err_and(|ended| ended.is_cancelled()),
+        "the caller is gone"
+    );
+    assert_eq!(owner.in_flight(), 0, "nothing of the call is left running");
+
+    // The host's answer comes now, to nobody.
+    host.answer.notify_one();
+    std::thread::sleep(SETTLE);
+    assert!(observed.items().is_empty(), "nothing was written");
+    let told = observed.recorder.taken();
+    assert!(told.is_empty(), "nothing was told: {told:?}");
 }

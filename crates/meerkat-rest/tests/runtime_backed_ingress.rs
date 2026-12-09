@@ -1177,7 +1177,7 @@ async fn rest_takes_a_prompt_nested_to_the_bound_at_the_door_and_at_the_admissio
         let uri = uri.clone();
         async move { post_text(&app, &uri, &at_the_bound).await }
     });
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
     loop {
         let admitted = !runtime_adapter
             .list_active_inputs(&parsed)

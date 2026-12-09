@@ -594,7 +594,7 @@ mod tests {
     fn the_bound_leaves_room_under_what_the_json_layer_reads() {
         assert!(serde_json::from_str::<Value>(&arrays(127)).is_ok());
         assert!(serde_json::from_str::<Value>(&arrays(128)).is_err());
-        assert!(MAX_JSON_NESTING + 12 + 8 <= 127);
+        const { assert!(MAX_JSON_NESTING + 12 + 8 <= 127) };
     }
 
     /// Provider tool content with such a key becomes the JSON text it is

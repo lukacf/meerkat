@@ -732,7 +732,7 @@ mod tests {
         for text in [
             format!("{open}{{\"a\":1,\"{TOKEN}\":1}}{close}"),
             format!("{open}{{\"a\":1}}{close}"),
-            open.clone(),
+            open,
         ] {
             assert_eq!(
                 json_text_entry_fault(&text),

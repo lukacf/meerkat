@@ -1027,8 +1027,10 @@ release's product does not depend on (`require_ci_green`):
   row that would select no test of its own. `scripts/affected-tests.mjs`
   prints the same part rows for a local run. A row of this lane
   whose packages name meerkat-meta
-  gets the unit jobs' steps for such a row: swap before the build, one
-  build job, the memory readings after it. In-crate documentation the
+  gets the unit jobs' steps for such a row: swap before the build, the
+  unit jobs' build-job count (one on a runner with less than 48 GiB of
+  memory, eight from there on), the memory readings after it. In-crate
+  documentation the
   crate compiles in (`include_str!` of
   its `skills/*/SKILL.md`) is a build input of that crate.
   The unit lanes run `--lib --bins` only; `closure-tests` runs the
@@ -1165,7 +1167,7 @@ release's product does not depend on (`require_ci_green`):
   300:
   caps sized from cold runs after a meerkat-core change or a release
   version bump, which recompiles every workspace crate, and the published
-  floor's from the first push after a Core release, when no cache holds the
+  floor's for the first push after a Core release, when no cache holds the
   registry copies of the new version yet.
 - `push: main` only (no budget): `main-unit` over the whole workspace (the
   unit lane's rows verbatim, then the rest of the workspace in packed

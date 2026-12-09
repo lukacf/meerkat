@@ -339,7 +339,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Removed once old: the live agent events this release names (text and
     reasoning, tool calls and results, runs and turns among them), the
     spawn and retirement of a temporary member, memory events, notices,
-    transcript rows, history snapshots, update markers and gap markers.
+    transcript rows, history snapshots, update markers and gap markers,
+    the frame that says why a console send was not delivered
+    (`message_delivery_failed`; the send's own record stays and says that
+    it was not delivered), and the start of an interaction where a log
+    holds one under the kind `interaction_started`.
     Kept however old: the record of every console send, every private
     reply, the agent lifecycle records (`identity_respawned`,
     `identity_retired`, `identity_reset`, `identity_deleted`), app locators

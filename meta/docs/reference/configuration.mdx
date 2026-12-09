@@ -2083,6 +2083,8 @@ as long as reading that much of the file.
 | Transcript rows the console reads from a session's history, a person's message among them | Removed once old | The session keeps its transcript. |
 | History snapshots (`runtime_notice_snapshot`, `assistant_history_snapshot`) | Removed once old | Each is replaced by the next, and the next read of the session's history writes the current one. |
 | Update markers (`frame_updated`) and gap markers (`replay_unavailable`) | Removed once old | They mark a moment that has passed. |
+| The frame that says why a console send was not delivered (`message_delivery_failed`) | Removed once old | The send's own record stays and says that it was not delivered; why it was not is no longer shown once this frame is old. |
+| The start of an interaction with its prompt (`interaction_started`), where a log holds one; this release's own stream writes none | Removed once old | The prompt is in the session's transcript. |
 
 Retention removes rows of the console log and nothing else. A session's
 transcript, the runtime store, the event log and agent memory are not

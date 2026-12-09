@@ -315,6 +315,86 @@ async fn a_store_told_that_it_serves_a_candidate_launch_changes_nothing_either()
     Ok(())
 }
 
+/// A store its host opened, and wrote through, before a launch told it
+/// what it serves holds connections that take writes. Told that it serves
+/// a candidate launch, it forgets them, and so does the store it made for
+/// a hosted mob: each realm is opened again at its next use, as a
+/// candidate's, and takes no write from then on.
+#[tokio::test]
+async fn a_store_told_after_it_opened_a_realm_takes_no_write_from_then_on()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let id = identity()?;
+
+    // The host's own open and use, before any launch: its writes land.
+    let store = SqliteAgentMemoryStore::open(root)?;
+    let kept = store
+        .remember(
+            "team",
+            &id,
+            new_memory("Desk hours", "The desk answers until six."),
+        )
+        .await?
+        .memory_id;
+    let of_the_mob = store.of_hosted_mob_in_tests(&meerkat_mob::MobId::from("second"))?;
+    let kept_by_the_mob = of_the_mob
+        .remember("mob.second", &id, new_memory("A fact", "Its body"))
+        .await?
+        .memory_id;
+    let realm_file = store.path_for_realm("team");
+    let realm_file_of_the_mob = of_the_mob.path_for_realm("mob.second");
+
+    store.serve_a_launch(false);
+    let tables_before = crate::test_store_dump::every_table_of(&realm_file)?;
+    let tables_of_the_mob_before = crate::test_store_dump::every_table_of(&realm_file_of_the_mob)?;
+    let files_before = files_under(root);
+
+    for (value, realm, held) in [
+        (&store, "team", &kept),
+        (&of_the_mob, "mob.second", &kept_by_the_mob),
+    ] {
+        let recalled: Vec<MemoryId> = value
+            .recall(recall_all(id.clone(), realm))
+            .await?
+            .into_iter()
+            .map(|record| record.memory_id)
+            .collect();
+        assert_eq!(
+            recalled,
+            [held.clone()],
+            "{realm}: the realm is read as it was"
+        );
+        let written = value
+            .remember(realm, &id, new_memory("Another fact", "Another body"))
+            .await;
+        assert!(
+            written.is_err(),
+            "{realm}: a write is refused in a realm the store opened before it was told that \
+             it serves a candidate launch: {written:?}"
+        );
+    }
+    drop(of_the_mob);
+    drop(store);
+
+    assert_eq!(
+        tables_before,
+        crate::test_store_dump::every_table_of(&realm_file)?,
+        "every row of every table of the launch's realm is as it was"
+    );
+    assert_eq!(
+        tables_of_the_mob_before,
+        crate::test_store_dump::every_table_of(&realm_file_of_the_mob)?,
+        "and of the hosted mob's realm"
+    );
+    assert!(
+        files_before == files_under(root),
+        "and no file was made or changed: {:?}",
+        names_under(root)
+    );
+    Ok(())
+}
+
 /// Review-by times under the store of a candidate launch. The times are a
 /// side table in the realm file, made by the first write of a time. A
 /// candidate's store reads them as every store does, so a record past its

@@ -1066,8 +1066,8 @@ impl SqliteAgentMemoryStore {
     /// [`Self::open`] for the store of a candidate launch, which runs on
     /// the directory of the authoritative launch and is to change nothing
     /// in it. The value is told at once that its launch does not speak for
-    /// the composition ([`Self::serve_a_launch`]), and, unlike [`Self::open`],
-    /// it makes no directory: a root that is not there stays so.
+    /// the composition, and, unlike [`Self::open`], it makes no directory:
+    /// a root that is not there stays so.
     ///
     /// Through such a value:
     ///
@@ -1082,11 +1082,17 @@ impl SqliteAgentMemoryStore {
     /// - Any other write is refused by the connection, whatever asks for
     ///   it.
     /// - What an earlier start's releases of hosted mobs' memory left is
-    ///   not removed ([`Self::finish_releases_of_hosted_mobs`]).
+    ///   not removed.
     ///
-    /// What was left to the authoritative launch is counted by kind
-    /// ([`LeftByACandidateLaunch`]) and said in the realm's
-    /// `candidate launch census` warning each time a count grows.
+    /// What was left to the authoritative launch is counted by kind and
+    /// said in the realm's `candidate launch census` warning each time a
+    /// count grows.
+    ///
+    /// A host that keeps a bundled store inside a memory provider of its own
+    /// type opens that store with this function for a candidate launch. The
+    /// library builder tells the bundled store which launch it serves where
+    /// it is given that store as the memory provider; a store inside a
+    /// provider of the host's own type is told nothing.
     pub fn open_for_candidate_launch(root: impl Into<PathBuf>) -> Result<Self, AgentMemoryError> {
         let store = Self::over(root.into())?;
         store.serve_a_launch(false);
@@ -1129,18 +1135,53 @@ impl SqliteAgentMemoryStore {
     /// A value told that its launch does not speak for the composition
     /// writes to no realm file from then on: what
     /// [`Self::open_for_candidate_launch`] says of a realm holds for every
-    /// realm it opens after this call.
+    /// realm it uses after this call. A realm it opened before it was told
+    /// has a connection that takes writes, so the value forgets the
+    /// connections it holds, and the ones of the stores it made for hosted
+    /// mobs ([`Self::forget_realm_connections`]): the next use of such a
+    /// realm opens it again, as a candidate's.
     ///
-    /// What composes the store over a launch says so before a realm is
-    /// opened through it: a realm this value opened earlier stays as that
-    /// open left it until a later value opens it. The answer is the
-    /// launch's own fact, and it holds for every clone of the value and for
-    /// the stores it makes for the mobs its launch hosts.
+    /// A value told that its launch speaks keeps a realm it opened earlier
+    /// as that open left it, until a later value opens it. The answer is
+    /// the launch's own fact, and it holds for every clone of the value and
+    /// for the stores it makes for the mobs its launch hosts.
     pub(crate) fn serve_a_launch(&self, speaks_for_composition: bool) {
         self.speaks_for_composition
             .store(speaks_for_composition, Ordering::SeqCst);
         self.serves_a_candidate
             .store(!speaks_for_composition, Ordering::SeqCst);
+        if !speaks_for_composition {
+            self.forget_realm_connections();
+        }
+    }
+
+    /// Forget the realm connections this value holds, and the ones the
+    /// stores it made for hosted mobs hold: the next use of a realm opens
+    /// it anew. An operation that is on such a connection now finishes on
+    /// it.
+    ///
+    /// The mark that the value serves a candidate launch is set before this
+    /// is called, and an open reads the mark under its cache's lock, which
+    /// is taken here. So a connection that was opened without the mark is
+    /// in its cache when the cache is emptied, and one that is opened
+    /// afterwards is opened with the mark.
+    fn forget_realm_connections(&self) {
+        self.connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let hosted = self
+            .hosted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for of_the_mob in hosted.by_dir.values() {
+            for cache in of_the_mob.connections.iter().filter_map(Weak::upgrade) {
+                cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+            }
+        }
     }
 
     /// Whether this value serves a candidate launch.

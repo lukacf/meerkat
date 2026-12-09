@@ -155,7 +155,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     construction and positional patterns keep their meaning. See
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
-
 - `meta/identity/launch_preview` previews what the next start of a mob
   would do with each agent of the launch's roster, without starting
   anything. For each agent it answers whether the start would create it,
@@ -192,6 +191,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `IdentityRuntime::launch_preview`.
   - See
     [`meta/identity/launch_preview`](docs/api/rpc.mdx#meta%2Fidentity%2Flaunch_preview).
+- Question sets and alerts: a reply that is at fault in one field can be
+  corrected without starting again. `meta/gating/decide` for an open
+  question set or alert still refuses such a request `-32602` with its
+  sentence, and now names the field as typed data:
+  `data.kind = "decision_field_invalid"`, `data.field` (an object tagged by
+  `name`: `decision`, `presented_digest`, `answers`, `answer` with the
+  `question_id` it answers, and on stdio `approver_id` and `reason`) and
+  `data.reason`, the rule the field breaks (`required`, `malformed`,
+  `not_accepted`, `no_answers`, `unknown_question`, `repeated_question`,
+  `unanswered_given`, `unknown_choice`, `free_text_not_allowed`,
+  `empty_free_text`, `free_text_too_long`). Nothing is recorded on the
+  decision for the attempt, the set or alert stays open as it was held,
+  the same `pending_id` takes the corrected request, and the agent is told
+  once, with the answers that were taken. The Console and stdio name the
+  same fields and rules, in the same order. As for every decision, they
+  differ in the decision words they take (the Console takes `deny` and
+  takes its words exactly as written; stdio trims the word, ignores its
+  case and has no `deny`) and in `approver_id`, which stdio requires and
+  the Console refuses with no data before it looks at the decision; the
+  reference lists what each answers.
+  - The Console marks the question whose answer the gateway named, says
+    what to correct under its prompt, keeps what the person picked and
+    wrote, puts the focus on the answer, and sends the corrected reply from
+    the same card, also when the person sends it at once, while the
+    Console is still reading the list again.
+  - Both SDKs raise `DecisionFieldInvalidError` (`field`, `question_id` or
+    `questionId`, `reason`) from the calls that answer, dismiss and
+    acknowledge; `DECISION_FIELD_NAMES` and `DECISION_FIELD_REASONS` are
+    the two closed vocabularies.
+  - A field or a rule that the Console or an SDK of this release does not
+    list reads as the refusal it was before fields were named: the SDKs'
+    plain `RpcError` with the gateway's data kept, the Console's "Not
+    accepted" with the gateway's sentence. Neither reads it as another
+    field or rule.
+  - What is not a field's fault names none: a set or alert that is no
+    longer open or past its deadline (`decision_refused`), a caller who is
+    no signed-in person or lacks `gating.decide`, a `pending_id` that is
+    not pending for the caller, and a candidate launch, which refuses the
+    method whole. A request at fault in a way the gateway cannot put to one
+    field keeps its sentence and carries no data.
+  - See [Correcting a field](docs/api/rpc.mdx#correcting-a-field).
+
+### Changed
+
+- An invalid request to a question set or an alert that is no longer open
+  now reads `not_open`: `meta/gating/decide` answers the decision's own
+  refusal before it reads any field of the request, where a request that
+  was also at fault (a missing `presented_digest`, a word that is no
+  decision, and on stdio an invalid answer or a missing `approver_id`) was
+  answered as plain invalid params, which read as something to correct.
+- A decide of an open question set or alert that is at fault in one field
+  was refused as invalid params with a sentence and no data; it now carries
+  data (see Added). The code is what it was, and so is the sentence, with
+  two exceptions: a `presented_digest` that is no string, and on the
+  Console a `decision` that is no string, now say that the field must be a
+  string, where they said it was required. A client that read the absence
+  of `data` as "the request was at fault" reads `data.kind` instead.
+- A host that embeds the Console's question set resource or its alert
+  resource (the `console-core` package of this repository) reads one more
+  refusal kind in both,
+  `field_invalid`: a refused reply that read `not_accepted` there now
+  reads `field_invalid` when the gateway names a field and a rule the
+  Console lists. On a question set it carries the `field` and the
+  `reason`, the card shows it at once, and a corrected reply is sent from
+  the same card. On an alert, whose acknowledgement holds nothing a person
+  corrects, it reads in the words `not_accepted` had and is shown after
+  the next read of the list, as `not_accepted` is.
+- An acknowledgement of an alert on another digest than the alert's is
+  answered `subject_changed` whatever else the request carries. On stdio
+  such a request with a `reason` too long for the decision's evidence was
+  refused as invalid params with no data; a question set already answered
+  `subject_changed` there.
 
 ### Changed
 

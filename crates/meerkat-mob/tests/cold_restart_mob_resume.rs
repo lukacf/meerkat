@@ -15969,14 +15969,14 @@ async fn wait_at_the_limit(what: &str, bound: Duration, mut reached: impl FnMut(
 /// Three members are built and run once, one after the other, on a service
 /// that admits two sessions with live work. Two of them then hold a turn
 /// each, so both places are taken, and the third is sent a turn of its own.
-/// The row prints what that third sender gets: whether the turn was
-/// admitted, and then its completion, or that none came within the bound.
-/// It requires what does not depend on that answer: the limit is met while
-/// the two turns are held, the held turns complete once they are released,
-/// the third member is not broken, and a turn sent to it after the release
-/// completes.
+/// That turn is admitted like any other. It is offered to the session
+/// service, finds no place each time, and ends: the sender that waits on it
+/// is answered an error that says the turn was abandoned and names the
+/// limit. The row prints each answer as it comes. The third member is not
+/// broken, the held turns complete once they are released, and a turn sent
+/// to the third member after the release completes.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_live_members_turn_past_the_session_limit_prints_what_its_sender_is_told() {
+async fn a_live_members_turn_past_the_session_limit_is_admitted_and_fails_for_its_sender() {
     const STEP: Duration = Duration::from_secs(30);
     let temp = tempfile::tempdir().expect("temp dir");
     let paths = Paths::new(temp.path());
@@ -16076,7 +16076,7 @@ async fn a_live_members_turn_past_the_session_limit_prints_what_its_sender_is_to
     // The third member is live and idle, and its turn finds no place.
     let third = &workers[2];
     let sent_at = Instant::now();
-    let admitted = handle
+    let turn = handle
         .member(third)
         .await
         .expect("member handle")
@@ -16086,31 +16086,29 @@ async fn a_live_members_turn_past_the_session_limit_prints_what_its_sender_is_to
             meerkat_mob::MemberTurnOptions::default(),
             None,
         )
-        .await;
-    match admitted {
-        Err(error) => eprintln!(
-            "SESSION-LIMIT the sender of a live member's turn past the limit: refused at \
-             admission after {:?}: {error:?}",
-            sent_at.elapsed()
-        ),
-        Ok(turn) => {
-            eprintln!(
-                "SESSION-LIMIT the sender of a live member's turn past the limit: admitted \
-                 after {:?}",
-                sent_at.elapsed()
-            );
-            match tokio::time::timeout(Duration::from_secs(20), turn.wait()).await {
-                Ok(completion) => eprintln!(
-                    "SESSION-LIMIT its completion came {:?} after the send: {completion:?}",
-                    sent_at.elapsed()
-                ),
-                Err(_) => eprintln!(
-                    "SESSION-LIMIT no completion came within 20 s of the send, with both \
-                     places still taken"
-                ),
-            }
-        }
-    }
+        .await
+        .unwrap_or_else(|error| {
+            panic!("the turn of a live member is admitted while every place is taken: {error:?}")
+        });
+    eprintln!(
+        "SESSION-LIMIT the sender of a live member's turn past the limit: admitted after {:?}",
+        sent_at.elapsed()
+    );
+    let completion = tokio::time::timeout(Duration::from_secs(20), turn.wait())
+        .await
+        .expect("the sender of a turn that found no place is answered while the places are taken");
+    eprintln!(
+        "SESSION-LIMIT its completion came {:?} after the send: {completion:?}",
+        sent_at.elapsed()
+    );
+    let failure = match completion {
+        Err(failure) => failure.to_string(),
+        Ok(completed) => panic!("a turn that found no place does not complete: {completed:?}"),
+    };
+    assert!(
+        failure.contains("turn abandoned") && failure.contains("Max sessions reached (2/2)"),
+        "the sender is told that its turn was abandoned for the limit: {failure}"
+    );
     let entry = member_entry(&handle, third.as_str()).await;
     eprintln!(
         "SESSION-LIMIT the third member afterwards: status {:?}, error {:?}",

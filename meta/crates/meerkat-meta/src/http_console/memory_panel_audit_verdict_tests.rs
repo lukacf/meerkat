@@ -2,15 +2,20 @@
 //! (`meta/memory/panel/audit_verdicts`) and records that were retired.
 //!
 //! The list is the queue of records somebody might want to correct. A
-//! record that was forgotten is no such record, so its verdict leaves the
-//! list. The verdict's row and the steward's words in it stay in the realm
-//! file until the record is purged, as the forgotten record's own text
-//! does; a purge blanks the words.
+//! rewrite or a forget settles the verdicts on the version it retires, so
+//! the list no longer holds them. A verdict that nothing settled can still
+//! stand open on a retired version: a release that settled none left such
+//! verdicts, and a store whose open settles none (a candidate launch's, a
+//! store its host opened for itself) reads them as they are. The list
+//! leaves out such a verdict when its record was forgotten or purged. The
+//! verdict's row and the steward's words in it stay in the realm file until
+//! the record is purged, as the forgotten record's own text does; a purge
+//! blanks the words.
 //!
-//! Two cases at the edge of that. A verdict on an earlier version of a
-//! forgotten record, one an update replaced, stays listed until a purge
-//! blanks that version too. And a verdict that a dream saves on a record
-//! after its purge is stored without its words, and is not listed.
+//! Two cases at the edge of that. An unsettled verdict on an earlier
+//! version of a forgotten record, one an update replaced, is listed until a
+//! purge blanks that version too. And a verdict that a dream saves on a
+//! record after its purge is stored without its words, and is not listed.
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -132,11 +137,26 @@ async fn records_listed(store: &SqliteAgentMemoryStore) -> RowResult<BTreeSet<St
         .collect())
 }
 
-/// A verdict on a record that was forgotten is no longer listed. The
-/// verdicts on a record that is still current stay listed, and so does the
-/// verdict on an earlier version an update replaced. Forgetting erases
-/// nothing: the forgotten record's text and the steward's words about it
-/// are still in the realm file.
+/// The one verdict on `record` stands open, whatever became of the record:
+/// as a release that settled no verdict left it, and as a store whose open
+/// settles none reads it.
+fn left_open(store: &SqliteAgentMemoryStore, record: &str) -> RowResult {
+    let conn = rusqlite::Connection::open(store.path_for_realm(REALM))?;
+    let changed = conn.execute(
+        "UPDATE dream_audit_verdicts SET resolved_at_ms = NULL, resolution = NULL \
+         WHERE record_id = ?1",
+        rusqlite::params![record],
+    )?;
+    assert_eq!(changed, 1, "one verdict stands on {record}");
+    Ok(())
+}
+
+/// A rewrite and a forget settle the verdicts on the version they retire,
+/// so the list no longer holds them. Where nothing settled such a verdict,
+/// the list still leaves out the one on a forgotten record, and holds the
+/// one on a version that an update replaced until it is settled. Forgetting
+/// erases nothing: the forgotten record's text and the steward's words
+/// about it are still in the realm file.
 #[tokio::test]
 async fn the_open_verdict_list_leaves_out_a_forgotten_record_and_its_row_keeps_the_words()
 -> RowResult {
@@ -152,6 +172,13 @@ async fn the_open_verdict_list_leaves_out_a_forgotten_record_and_its_row_keeps_t
         "No reply leaned on the key rack.",
     )
     .await?;
+    let gone = remembered(&store, "Side door", "The side door opens with 4711.").await?;
+    judged_dead_weight(&store, "dream-1", &gone, WORDS_ABOUT_THE_DOOR).await?;
+    assert_eq!(
+        records_listed(&store).await?,
+        BTreeSet::from([kept.clone(), draft.clone(), gone.clone()])
+    );
+
     store
         .supersede_authored(
             &porter(),
@@ -160,13 +187,6 @@ async fn the_open_verdict_list_leaves_out_a_forgotten_record_and_its_row_keeps_t
             by_the_porter(),
         )
         .await?;
-    let gone = remembered(&store, "Side door", "The side door opens with 4711.").await?;
-    judged_dead_weight(&store, "dream-1", &gone, WORDS_ABOUT_THE_DOOR).await?;
-    assert_eq!(
-        records_listed(&store).await?,
-        BTreeSet::from([kept.clone(), draft.clone(), gone.clone()])
-    );
-
     assert!(
         store
             .forget_authored(&porter(), &gone, by_the_porter())
@@ -176,8 +196,17 @@ async fn the_open_verdict_list_leaves_out_a_forgotten_record_and_its_row_keeps_t
 
     assert_eq!(
         records_listed(&store).await?,
+        BTreeSet::from([kept.clone()]),
+        "the rewrite and the forget settled the verdicts on the versions they retired"
+    );
+
+    left_open(&store, &draft)?;
+    left_open(&store, &gone)?;
+
+    assert_eq!(
+        records_listed(&store).await?,
         BTreeSet::from([kept, draft]),
-        "the verdict on the forgotten record is no longer listed"
+        "of the verdicts that nothing settled, the one on the forgotten record is not listed"
     );
     let holding = store.columns_holding_in_tests(REALM, DOOR_CODE)?;
     for column in ["records.body", "dream_audit_verdicts.rationale"] {
@@ -189,9 +218,9 @@ async fn the_open_verdict_list_leaves_out_a_forgotten_record_and_its_row_keeps_t
     Ok(())
 }
 
-/// A record that has a verdict is forgotten and purged: the list has no row
-/// for it, and no column of the realm file holds the steward's words about
-/// it.
+/// A record that has a verdict is forgotten and purged: no column of the
+/// realm file holds the steward's words about it, and the list has no row
+/// for it, also where nothing settled the verdict.
 #[tokio::test]
 async fn a_purged_records_verdict_is_not_listed_and_no_column_holds_its_words() -> RowResult {
     let dir = tempfile::tempdir()?;
@@ -211,6 +240,7 @@ async fn a_purged_records_verdict_is_not_listed_and_no_column_holds_its_words() 
             .await?
             .purged
     );
+    left_open(&store, &gone)?;
 
     let after = (
         listed(&store, None).await?,
@@ -225,9 +255,10 @@ async fn a_purged_records_verdict_is_not_listed_and_no_column_holds_its_words() 
     Ok(())
 }
 
-/// Verdicts on forgotten records take no place in the list: a list of two
-/// is the two newest verdicts on records that are still current, however
-/// many newer verdicts stand on records that were forgotten since.
+/// Open verdicts on forgotten records take no place in the list: a list of
+/// two is the two newest verdicts on records that are still current,
+/// however many newer verdicts stand open on records that were forgotten
+/// since.
 #[tokio::test]
 async fn verdicts_on_forgotten_records_take_no_place_in_the_open_verdict_list() -> RowResult {
     let dir = tempfile::tempdir()?;
@@ -256,6 +287,7 @@ async fn verdicts_on_forgotten_records_take_no_place_in_the_open_verdict_list() 
                 .await?
                 .deleted
         );
+        left_open(&store, &record)?;
     }
 
     let two: Vec<String> = listed(&store, Some(2))
@@ -272,14 +304,14 @@ async fn verdicts_on_forgotten_records_take_no_place_in_the_open_verdict_list() 
     Ok(())
 }
 
-/// A verdict on an earlier version of a record, one an update replaced,
-/// stays listed with its rationale after the current version was forgotten:
-/// the forget retires the current version only, and the earlier version
-/// still holds its text. A purge blanks that version too, and then its
-/// verdict leaves the list and no column of the realm file holds the
-/// steward's words about either version.
+/// Where nothing settled the verdicts, the one on an earlier version of a
+/// forgotten record, a version an update replaced, is listed with its
+/// rationale: that version was replaced, not forgotten, and still holds its
+/// text. A purge blanks that version too, and then its verdict leaves the
+/// list and no column of the realm file holds the steward's words about
+/// either version.
 #[tokio::test]
-async fn a_verdict_on_an_earlier_version_of_a_forgotten_record_stays_listed_until_a_purge_blanks_that_version()
+async fn an_unsettled_verdict_on_an_earlier_version_is_listed_until_a_purge_blanks_that_version()
 -> RowResult {
     let dir = tempfile::tempdir()?;
     let store = SqliteAgentMemoryStore::open(dir.path())?;
@@ -303,9 +335,9 @@ async fn a_verdict_on_an_earlier_version_of_a_forgotten_record_stays_listed_unti
     .await?;
     assert_eq!(
         records_listed(&store).await?,
-        BTreeSet::from([earlier.clone(), current.clone()])
+        BTreeSet::from([current.clone()]),
+        "the update settled the verdict on the version it replaced"
     );
-
     assert!(
         store
             .forget_authored(&porter(), &current, by_the_porter())
@@ -313,11 +345,14 @@ async fn a_verdict_on_an_earlier_version_of_a_forgotten_record_stays_listed_unti
             .deleted
     );
 
+    left_open(&store, &earlier)?;
+    left_open(&store, &current)?;
+
     assert_eq!(
         listed(&store, None).await?,
         vec![(earlier.clone(), WORDS_ABOUT_THE_DOOR.to_string())],
-        "after the forget the list holds the verdict on the earlier version, with its \
-         rationale, and not the verdict on the forgotten version"
+        "the list holds the verdict on the earlier version, with its rationale, and not the \
+         verdict on the forgotten version"
     );
 
     let purge = store

@@ -56,6 +56,7 @@ use super::staged::{
     validate_batch,
 };
 
+mod audit_verdicts;
 pub(crate) mod purge;
 mod set_aside;
 
@@ -953,6 +954,17 @@ pub struct SqliteAgentMemoryStore {
     /// §9.3 timeline sink for quarantined-write events. Shared across
     /// clones; absent, the tracing warn is the only surface.
     event_sink: Arc<Mutex<Option<Arc<dyn crate::memory::events::MemoryEventSink>>>>,
+    /// Set once a launch that speaks for its composition has told this
+    /// value that it serves it ([`Self::serve_a_launch`]). Only such a
+    /// value settles, at a realm's open, the usage-audit verdicts that were
+    /// left open on records retired before. Every other value counts them
+    /// and says how many it left: one that serves a candidate launch, which
+    /// certifies and leaves every change to the authoritative one, and one
+    /// that no launch told anything (a host's own open, the offline tools),
+    /// which does not know that it may change anything. Shared by the
+    /// clones of a value and by the stores it makes for the mobs its launch
+    /// hosts.
+    speaks_for_composition: Arc<AtomicBool>,
 }
 
 impl HostedStores {
@@ -1001,7 +1013,27 @@ impl SqliteAgentMemoryStore {
             llm_write_gate: Arc::new(Mutex::new(None)),
             evidence_resolver: Arc::new(Mutex::new(None)),
             event_sink: Arc::new(Mutex::new(None)),
+            speaks_for_composition: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Say which launch this store serves: one that speaks for its
+    /// composition (the authoritative launch), or one that does not (a
+    /// candidate launch, which certifies and leaves every change to the
+    /// authoritative one). Only a value told that its launch speaks for the
+    /// composition settles, when it opens a realm, the usage-audit verdicts
+    /// that were left open on records retired before. Every other value
+    /// counts them and says how many in one log line: a candidate launch's,
+    /// and one that nothing told (it is opened as that).
+    ///
+    /// What composes the store over a launch says so before a realm is
+    /// opened through it: a realm this value opened earlier stays as that
+    /// open left it until a later value opens it. The answer is the
+    /// launch's own fact, and it holds for every clone of the value and for
+    /// the stores it makes for the mobs its launch hosts.
+    pub(crate) fn serve_a_launch(&self, speaks_for_composition: bool) {
+        self.speaks_for_composition
+            .store(speaks_for_composition, Ordering::SeqCst);
     }
 
     fn gate(&self) -> Option<Arc<dyn LlmWriteGate>> {
@@ -1138,6 +1170,9 @@ impl SqliteAgentMemoryStore {
             llm_write_gate: Arc::new(Mutex::new(None)),
             evidence_resolver: Arc::new(Mutex::new(None)),
             event_sink: Arc::new(Mutex::new(None)),
+            // The mob is hosted by the launch this store serves: what that
+            // launch is holds for the mob's store too.
+            speaks_for_composition: Arc::clone(&self.speaks_for_composition),
         })
     }
 
@@ -1662,6 +1697,17 @@ impl SqliteAgentMemoryStore {
             params![(now.saturating_sub(STAGE_GC_MAX_AGE_MS)) as i64],
         )
         .map_err(sql_err)?;
+        // Open usage-audit verdicts on revisions that were superseded or
+        // tombstoned before (a writer that settled none left them) are
+        // settled from the record's status, a bounded number per open, by
+        // the store of the launch that speaks for the composition and by no
+        // other: a candidate launch's store, and a store no launch told
+        // what it serves, count them and leave them to that launch.
+        if self.speaks_for_composition.load(Ordering::SeqCst) {
+            audit_verdicts::settle_retired_at_open(&mut conn, realm)?;
+        } else {
+            audit_verdicts::leave_retired_at_open(&conn, realm)?;
+        }
         self.import_markdown_realm(&mut conn, realm)?;
         let shared = Arc::new(Mutex::new(conn));
         connections.insert(realm.to_string(), shared.clone());
@@ -3233,6 +3279,41 @@ impl AgentMemoryProvider for SqliteAgentMemoryStore {
         true
     }
 
+    async fn open_verdicts(
+        &self,
+        scope: &MemoryScope,
+        after: Option<crate::memory::verdicts::OpenVerdictCursor>,
+        limit: usize,
+    ) -> Result<crate::memory::verdicts::OpenVerdictsPage, AgentMemoryError> {
+        let store = self.clone();
+        let scope = scope.clone();
+        run_blocking(move || store.open_verdicts_blocking(&scope, after.as_ref(), limit)).await
+    }
+
+    async fn keep_record(
+        &self,
+        scope: &MemoryScope,
+        memory_id: &str,
+        reason: &str,
+        resolved_by: MemoryAuthor,
+    ) -> Result<Option<crate::memory::verdicts::VerdictKeepReceipt>, AgentMemoryError> {
+        let memory_id = memory_id.trim().to_string();
+        if memory_id.is_empty() {
+            return Err(AgentMemoryError::InvalidRecord(
+                "memory_id must not be empty".to_string(),
+            ));
+        }
+        let store = self.clone();
+        let scope = scope.clone();
+        let reason = reason.to_string();
+        run_blocking(move || store.keep_record_blocking(&scope, &memory_id, &reason, resolved_by))
+            .await
+    }
+
+    fn supports_verdict_review(&self) -> bool {
+        true
+    }
+
     fn as_taintable(&self) -> Option<Arc<dyn TaintableStore>> {
         Some(Arc::new(self.clone()))
     }
@@ -3934,26 +4015,53 @@ impl StewardStore for SqliteAgentMemoryStore {
         let now = now_ms();
         run_blocking(move || {
             store.with_realm_conn(&realm, |conn| {
+                // One transaction: a verdict of this run on a revision that
+                // was superseded or tombstoned before is settled with the
+                // write that queues it, so no reader is shown it open.
+                //
+                // A second save of a run's verdict on a revision says what
+                // the verdict is now (the verdict, its rationale, its time)
+                // and leaves what settled the first as it is: a kept
+                // verdict stays kept, by its keeper and at its time.
+                //
                 // The words about a purged record are not stored again: a
                 // verdict on a record that is purged at this moment is stored
-                // without its rationale (`purge::RATIONALE_UNLESS_PURGED_SQL`).
+                // without its rationale (`purge::RATIONALE_UNLESS_PURGED_SQL`),
+                // by a first save and by a second one.
                 let insert = format!(
-                    "INSERT OR REPLACE INTO dream_audit_verdicts \
+                    "INSERT INTO dream_audit_verdicts \
                      (run_id, record_id, verdict, rationale, created_at_ms) \
-                     VALUES (?1, ?2, ?3, {}, ?5)",
+                     VALUES (?1, ?2, ?3, {}, ?5) \
+                     ON CONFLICT(run_id, record_id) DO UPDATE SET \
+                     verdict = excluded.verdict, rationale = excluded.rationale, \
+                     created_at_ms = excluded.created_at_ms",
                     purge::RATIONALE_UNLESS_PURGED_SQL
                 );
+                let tx = conn.transaction().map_err(sql_err)?;
                 for (record_id, verdict, rationale) in &verdicts {
-                    conn.execute(
+                    tx.execute(
                         &insert,
                         rusqlite::params![run_id, record_id, verdict, rationale, now],
                     )
                     .map_err(sql_err)?;
                 }
+                audit_verdicts::settle_retired(&tx, Some(run_id.as_str()), verdicts.len())?;
+                tx.commit().map_err(sql_err)?;
                 Ok(())
             })
         })
         .await
+    }
+
+    async fn kept_revisions(
+        &self,
+        realm: &str,
+        revisions: &[String],
+    ) -> Result<std::collections::BTreeSet<String>, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        let revisions = revisions.to_vec();
+        run_blocking(move || store.kept_revisions_blocking(&realm, &revisions)).await
     }
 }
 
@@ -4242,10 +4350,12 @@ impl MemoryPanelStore for SqliteAgentMemoryStore {
             store.with_realm_conn(&realm, |conn| {
                 let mut stmt = conn
                     .prepare(
-                        // A verdict on a record that was forgotten or purged since is
+                        // An open verdict on a record that was forgotten or purged is
                         // left out here, in the query, so that `limit` counts the
-                        // records somebody might still correct. A verdict whose record
-                        // this file does not hold is listed as before.
+                        // records somebody might still correct. Such a verdict is open
+                        // only where nothing settled it: a release that settled none
+                        // left it, and this store's open settled none. A verdict whose
+                        // record this file does not hold is listed as before.
                         "SELECT v.run_id, v.record_id, v.verdict, v.rationale, v.created_at_ms, \
                          v.resolved_at_ms, v.resolution \
                          FROM dream_audit_verdicts AS v \
@@ -4277,6 +4387,16 @@ impl MemoryPanelStore for SqliteAgentMemoryStore {
             })
         })
         .await
+    }
+
+    async fn kept_dream_audit_verdicts(
+        &self,
+        realm: &str,
+        limit: usize,
+    ) -> Result<Vec<DreamAuditVerdict>, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        run_blocking(move || store.kept_verdicts_blocking(&realm, limit)).await
     }
 
     async fn dream_history(
@@ -4822,6 +4942,10 @@ fn apply_batch_in_tx(
     let mut memory_ids = Vec::with_capacity(batch.ops.len());
     for (op_index, op) in batch.ops.iter().enumerate() {
         let memory_id = apply_op(conn, batch, op, quarantine, now)?;
+        // An op that retires a revision settles the open usage-audit
+        // verdicts on it here, in the transaction that retires it, so every
+        // caller of a batch settles them and none has to.
+        audit_verdicts::settle_for_op(conn, batch, op, &memory_id, quarantine.is_some(), now)?;
         if let StagedOp::Create { scope, .. } = op {
             mark_identity_scope_kept_apart(conn, scope, now)?;
         }
@@ -6272,6 +6396,10 @@ fn mint_token(prefix: &str) -> String {
         .unwrap_or(0);
     format!("{prefix}-{nanos}-{:x}-{seq:x}", std::process::id())
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+mod verdict_settle_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]

@@ -2006,7 +2006,7 @@ fn exclusivity_census_rejects_missing_duplicate_unknown_and_stale_evidence() {
 fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
     for schema in canonical_machine_schemas() {
         let ceiling = match schema.machine.as_str() {
-            "MeerkatMachine" => 117,
+            "MeerkatMachine" => 114,
             "MobMachine" => 63,
             _ => 0,
         };
@@ -2399,7 +2399,8 @@ fn work_declared_release_tlc_controls() {
 
 /// A completed TLC search with either payload sample removed must fail the
 /// domain ratchet. Kickoff uses identity alone, so only that mutation must also
-/// fail the named-action gate and action ratchet.
+/// fail the named-action gate. This isolates the ordinary CI profile; the
+/// complete Mob sweep applies its tighter aggregate ratchet after supplements.
 #[cfg(feature = "machine-authority")]
 #[test]
 fn mob_kickoff_exclusivity_tlc_controls() {
@@ -2457,11 +2458,13 @@ fn mob_kickoff_exclusivity_tlc_controls() {
         if missing.is_none() {
             actions.expect("both kickoff actions generate successors");
             assert_eq!(domains.empty, 63);
-            assert_eq!(census.neither, 76);
             assert_eq!(census.both, 1);
             check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
                 .expect("domain gate");
-            check_exclusivity_action_ratchet(&schema, &census).expect("action gate");
+            assert_eq!(
+                census.neither, 64,
+                "ordinary CI profile, without supplements"
+            );
         } else {
             assert!(
                 check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains).is_err(),
@@ -2473,16 +2476,14 @@ fn mob_kickoff_exclusivity_tlc_controls() {
                     format!("{error:#}")
                         .contains("Mob kickoff did not generate a checked successor")
                 );
-                assert!(
-                    check_exclusivity_action_ratchet(&schema, &census).is_err(),
-                    "missing identity: {census:?}"
+                assert_eq!(
+                    census.neither, 65,
+                    "missing identity loses the kickoff pair"
                 );
             } else {
                 actions.expect("kickoff uses identity, not runtime identity");
-                assert_eq!(census.neither, 76);
                 assert_eq!(census.both, 1);
-                check_exclusivity_action_ratchet(&schema, &census)
-                    .expect("identity still reaches kickoff");
+                assert_eq!(census.neither, 64, "identity still reaches kickoff");
             }
         }
     }
@@ -2656,7 +2657,7 @@ fn meerkat_rotation_witness_tlc_controls() {
     let census = exclusivity_action_census(&schema, &baseline, &coverage);
     // Pin this witness's coverage, not the unrelated baseline pairs that
     // shrink as other guards are proved exclusive. Report those below.
-    assert_eq!(census.both, 78);
+    assert_eq!(census.both, 72);
     eprintln!("Meerkat rotation positive: {census:?}");
 
     let (witness, witness_config) =
@@ -2760,4 +2761,28 @@ fn meerkat_rotation_witness_tlc_controls() {
     eprintln!(
         "Meerkat rotation excluded ambiguous sibling: NoAmbiguousTransition violated as required"
     );
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn exclusivity_action_ratchet_checks_each_machine_boundary() {
+    for schema in canonical_machine_schemas() {
+        let ceiling = match schema.machine.as_str() {
+            "MeerkatMachine" => 12,
+            "MobMachine" => 7,
+            _ => 0,
+        };
+        let at_limit = ExclusivityActionCensus {
+            total: ceiling,
+            both: 0,
+            neither: ceiling,
+        };
+        assert!(check_exclusivity_action_ratchet(&schema, &at_limit).is_ok());
+        let above = ExclusivityActionCensus {
+            total: ceiling + 1,
+            both: 0,
+            neither: ceiling + 1,
+        };
+        assert!(check_exclusivity_action_ratchet(&schema, &above).is_err());
+    }
 }

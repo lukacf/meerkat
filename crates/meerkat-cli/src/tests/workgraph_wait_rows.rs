@@ -1380,6 +1380,105 @@ async fn rkats_mob_host_answers_the_holding_question_from_its_hydrated_state_and
     host.schedule_host.shutdown().await;
 }
 
+/// Which member of a mob a name names, at rkat's mob host. The question is
+/// put for a delivery, inside a fired occurrence, so rkat hydrates its mob
+/// state for it as a delivery does and passes the question on to the stock
+/// mob host over that state: a holder named by its name is woken on rkat.
+/// A mob state that cannot be hydrated now is no statement about the name:
+/// rkat answers that the mob's members cannot be read now, and keeps
+/// nothing. Over a state that holds the mob, the member is named by its
+/// name and a name the mob holds nothing for names no member; a mob the
+/// state never held is not rkat's to speak of.
+#[cfg(feature = "mob")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rkats_mob_host_hydrates_its_mob_state_to_say_which_member_a_name_names() {
+    use meerkat::surface::MobMemberNamed;
+
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "cli-wait-naming-form");
+    let host = the_wait_host_observing_at(&scope, Arc::new(chrono::Utc::now)).await;
+
+    // The realm's config document does not parse, so rkat's mob state
+    // cannot be hydrated.
+    let document =
+        meerkat_store::realm_paths_in(&scope.locator.state_root, scope.locator.realm.as_str())
+            .config_path;
+    let as_it_was = std::fs::read(&document).ok();
+    if let Some(directory) = document.parent() {
+        std::fs::create_dir_all(directory).expect("the realm's directory");
+    }
+    std::fs::write(&document, "this is [no config document").expect("write the document");
+    assert_eq!(
+        host.mob_host.member_named("crew-naming", "scout").await,
+        MobMemberNamed::NotNow,
+        "a mob state that cannot be hydrated is no statement about the name"
+    );
+    assert!(
+        !holds_a_hydrated_mob_state(&host.mob_state_cache).await,
+        "a hydration that failed keeps nothing"
+    );
+    match as_it_was {
+        Some(bytes) => std::fs::write(&document, bytes).expect("put the document back"),
+        None => std::fs::remove_file(&document).expect("remove the document"),
+    }
+
+    assert_eq!(
+        host.mob_host.member_named("never-made", "scout").await,
+        MobMemberNamed::CannotSay,
+        "a mob rkat's mob state never held is not its to speak of"
+    );
+    assert!(
+        holds_a_hydrated_mob_state(&host.mob_state_cache).await,
+        "the question hydrated rkat's mob state, as a delivery does"
+    );
+
+    let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+    let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
+        "id": "crew-naming",
+        "profiles": {
+            "worker": {
+                "model": "gpt-5.4",
+                "external_addressable": true,
+                "tools": {
+                    "comms": true
+                }
+            }
+        }
+    }))
+    .expect("the mob's definition decodes");
+    let mob_id = mob_state
+        .mob_create_definition(definition)
+        .await
+        .expect("the mob the hydrated state holds");
+    mob_state
+        .mob_spawn(
+            &mob_id,
+            meerkat_mob::ProfileName::from("worker"),
+            meerkat_mob::AgentIdentity::from("scout"),
+            Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+            None,
+            None,
+        )
+        .await
+        .expect("the member is seated");
+    *host.mob_state_cache.state.lock().await = Some(Arc::clone(&mob_state));
+    assert_eq!(
+        host.mob_host.member_named("crew-naming", "scout").await,
+        MobMemberNamed::Member {
+            member_id: "scout".to_string()
+        },
+        "over a hydrated state the answer is the stock mob host's: the member is named"
+    );
+    assert_eq!(
+        host.mob_host
+            .member_named("crew-naming", "nobody-of-that-name")
+            .await,
+        MobMemberNamed::NoMember,
+        "and a name the mob holds nothing for names no member"
+    );
+    host.schedule_host.shutdown().await;
+}
+
 /// The text of `rkat workgraph waits` says what a wait is for after its
 /// item, from the row's typed members: nothing for a wait for the close of
 /// the item itself, whose line is what it was, and the subject, the

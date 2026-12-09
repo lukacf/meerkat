@@ -205,6 +205,7 @@ pub fn start_meta_runtime_with_options(
         delivery_idempotency_by_delivery: BTreeMap::new(),
         delivery_rate_window_counts: BTreeMap::new(),
         gating_epoch: new_gating_epoch(),
+        gating_frozen: false,
         gating_sequence: 0,
         gating_pending: BTreeMap::new(),
         gating_pending_order: Vec::new(),

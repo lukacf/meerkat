@@ -44,13 +44,14 @@ from meerkat_meta.identity_first_models import (
 from .test_wire_cross_mob_real_gateways import (
     _GATEWAY_BIN,
     _MODEL,
+    _NO_GATEWAY,
     _FakeModel,
     _config_toml,
 )
 
 _needs_a_gateway = pytest.mark.skipif(
     not (_GATEWAY_BIN and os.path.isfile(_GATEWAY_BIN)),
-    reason="META_GATEWAY_BIN not set to a built rpc_gateway",
+    reason=_NO_GATEWAY,
 )
 
 _MOB_ID = "connector-key-pair"

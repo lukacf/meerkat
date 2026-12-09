@@ -37,44 +37,120 @@ them.
 
 ### Added
 
+- The exclusivity checker proves fifteen supervisor epoch pairs using known
+  optional payloads and strict-order irreflexivity. The baseline drops to 200
+  with no runtime guard or invariant change; premise-removal controls and an
+  independent finite oracle guard against assuming an absent option is present.
+- Machine verification exercises 88 placed-kickoff actions, including late
+  host outcomes after cancellation, with seven real TLC control runs. Native
+  checks attribute 25 replay pairs to existing custody and retained-binding
+  invariants while keeping undeclared phase exclusions explicit as unproven.
+
+- Machine verification exercises 43 placed-completion custody and replay
+  actions through the original lifecycle and recovery paths. One positive TLC run checks those paths. Six negative
+  controls detect missing replay/recovery coverage, broken partition or
+  sequence updates, and overlapping replay guards. Eleven remaining guard
+  pairs receive conditional proofs from the existing invariants, with native
+  assumption-removal controls and an independent finite oracle.
+
+- Remote-turn TLC coverage now requires 29 original actions across Running,
+  Stopped and Completed, with separate committed/resolved replay paths and
+  controls for missing coverage, broken custody partitions and guard overlap.
+  Eleven guard pairs are justified conditionally by the existing custody
+  partition invariant; they remain in the structural baseline. No runtime
+  guard, generated model or public API changes.
+
+- TLC now checks live-channel close custody and lost-response replay through
+  the original pending and activated channel paths in Idle, Attached and
+  Running. All 39 actions in the expanded context witness must execute;
+  separate receipt-form runs and controls for missing replay and overlapping
+  custody guards prevent a vacuous pass. The three close-custody pairs remain
+  structurally unproven, and no runtime guard or generated model changes.
+
+- Transition-exclusivity checks now justify twelve live-context deferral/replay
+  pairs using the existing channel-binding invariant, with controls that remove
+  each necessary assumption. The TLC witness reaches close and recovery
+  deferrals and delivered replay in all three phases, checks eighteen required
+  actions, and rejects missing coverage, a broken binding invariant and a
+  reachable close/replay overlap. These are conditional proofs and bounded
+  reachable paths; the structural baseline remains 218 pairs. The measured
+  Meerkat action-coverage limit tightens from 36 to 27 pairs with neither arm
+  executed; the original CI profile's 117 empty-domain pairs stay visible.
 - `meerkat-store-conformance`: the host store chapter's
   `an_acquire_dropped_part_way` row, after
   `reacquire_lists_another_writers_commits`. Once every lease lapsed, the
-  holder's exclusive acquire on its own handle is polled once and dropped,
-  as Core drops an acquire of its re-acquire at its timeout, and the holder
-  acquires again on that handle. The store says what the dropped call left
-  by how it answers a commit and a renew of the holder's own token: it
-  serves them, or answers `Unavailable` (an unfinished acquire stands above
-  the token, no higher token is granted, nothing of the batch was applied
-  and the renew gave its caller no lease), or answers `FencedOut` naming
-  the token it granted the dropped call, which must renew as the current
-  token does. After `Unavailable` a new process acquires exclusively, and
-  the unfinished acquire must not stand in its way: it must be granted, or
-  be held by a higher token the store granted meanwhile, so a lease is live
-  in every case; where the refused renew left a lease that other processes
-  count, it is first held by the holder's own token, and acquires again
-  once every lease lapsed again. The handle's next exclusive acquire must
-  then answer `Held` naming the live holder or a later one, never a grant,
-  and the takeover after it a token above every token the store named, with
-  the holder's remaining lease. A commit acknowledged while no higher token
-  was granted must stay visible to the end, and a refused one must show
-  nowhere. An acquire that answers at its first poll is not dropped, and the
-  row checks nothing more. A pass is necessary, not proof: Core's timeout
-  can drop an acquire at any of its waits, and the row drops it at the
-  first, so it sees what a handle keeps only as far as the acquire got by
-  then. The row can fail a store that passed the chapter before (see
-  Upgrade notes), and it calls `HostStoreFactory::lapse_fence_leases` once
-  more, four times in the chapter, and a fifth time for a store whose
-  refused renew left a lease, so a factory that waits leases out runs one
-  lease longer, or two. The crate's tests run the reference store behind a
-  handle whose acquire stops part way. Five shapes must pass: one for each
-  answer to the holder's own token, one that records the renew it refuses,
-  and one whose store grants the dropped call before the next process
-  acquires. The handles that must fail the row answer a later acquire from
-  what they kept of the dropped one (the grant it was given, the decision
-  that it may go on, the lease it read), or name a token nobody was
-  granted: in `FencedOut` to the holder's token, or as the holder in
-  `Held`.
+  holder's exclusive acquire on its own handle is dropped part way, as Core
+  drops an acquire of its re-acquire at its timeout, and the holder acquires
+  again on that handle. The row does this once at the acquire's first wait,
+  and once more at each further point the factory names:
+  `HostStoreFactory::further_acquire_drops`, a provided method that names
+  none by default, answers `AcquireDrop::AfterWakes(n)` (at the wait after
+  `n` wakes of the acquire) or `AcquireDrop::After(duration)` (after a time,
+  as Core's timeout drops it; native targets only). In each pass the store
+  says what the dropped call left by how it answers a commit and a renew of
+  the holder's own token: it serves them, or answers `Unavailable`
+  (nothing of the batch was applied and the renew gave its caller no
+  lease), or answers `FencedOut` naming a token above the holder's. A
+  token that was answered `FencedOut` must never be accepted again: a
+  renew after a commit that answered it must not succeed, and the same
+  commit sent again must not land. The row was not returned the token
+  such an answer names, so it never presents that token for a renew and
+  rests no step on it, and the commit and the renew may name different
+  tokens. After a renew that did not succeed a new process acquires
+  exclusively, and the unfinished acquire must not stand in its way: it
+  must be granted, or be
+  held by a token above the holder's, the dropped call's grant, and it
+  then takes the fence over, so the lease of a token a call was returned
+  is live in every case; where the refused renew left a lease that other
+  processes count, the new process is first held by the holder's own
+  token, and acquires again once every lease lapsed again. The handle's
+  next exclusive acquire must then answer `Held` naming that live holder
+  or a later one, never a grant, and the takeover after it a token above
+  every token the store named or returned, with the live holder's
+  remaining lease. A commit that carries a token the store named and no
+  call was returned must not land after that takeover. A commit
+  acknowledged while no higher token was granted must stay visible to the
+  end, and a refused one must show nowhere. An acquire that answers before
+  its drop point is not dropped, and that pass checks nothing more. The
+  leases a pass lets lapse may let through an acquire that an earlier pass
+  dropped: the pass's acquire is then held by that grant before its drop
+  point, the holder takes the fence over, every lease lapses again, and
+  the pass starts again at the same point. The row takes that answer for a
+  late grant only once it has dropped an acquire, and at most four times
+  in one pass, a bound of its own. Before it has dropped one, no call of
+  the row is unanswered, and an acquire held by a higher token fails, as it
+  does wherever the chapter acquires once every lease lapsed. The row does
+  not count the tokens a store names. A pass is necessary, not proof: Core's timeout can
+  drop an acquire at any of its waits, and each pass sees what a handle
+  keeps only as far as the acquire got by its drop point. Dropped at its
+  first wait, an acquire that first waits before it has read or written
+  anything shows nothing of it: a factory names the points where its
+  store's acquire stands between its store calls. The row tells the factory
+  each answer it took, one line each: `HostStoreFactory::row_note`, a
+  provided method that prints the line to standard error. The row can fail
+  a store that passed the chapter before (see Upgrade notes). Each pass
+  calls `HostStoreFactory::lapse_fence_leases` once, once more for a store
+  whose refused renew left a lease, and once more for each start after a
+  late grant: with no further drop point that
+  is four times in the chapter, or five, so a factory that waits leases out
+  runs one lease longer, or two. The crate's tests run the reference store
+  behind a handle whose acquire stops part way. Five shapes must pass: one
+  for each answer to the holder's own token, one that records the renew it
+  refuses, and one whose store grants the dropped call before the next
+  process acquires. The handles that must fail the row answer a later
+  acquire from what they kept of the dropped one (the grant it was given,
+  the decision that it may go on, the lease it read), name a token nobody
+  was granted (in `FencedOut` to the holder's token, or as the holder in
+  `Held`), accept a token again that was answered `FencedOut`, land a
+  commit that was refused or one under a token no call was returned, or
+  grant a token while no acquire of the row is unanswered. Handles that serve only the tokens their
+  own acquires returned must pass, and so must handles that void the
+  grant of an acquire their caller dropped, whenever they void it. Whether
+  a store may void such a grant is for the contract to say, not for the
+  row. Where the handle's acquire waits before its read, as an acquire
+  behind a network does, those handles pass at the first wait and fail at a
+  further drop point, and a drop after a time reaches the `Unavailable`
+  branch.
 
 - `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
   the mob it created when it fails after it wrote the mob's creation. The
@@ -85,6 +161,17 @@ them.
   storage still holds the mob. `MobBuilder::create` is unchanged for such a
   failure: it leaves the mob created and not started, and a retry is
   `MobBuilder::resume`.
+
+- The SQLite WorkGraph store says in the host's log when one of its calls
+  was slow. A call that took one second or longer writes one WARN line once
+  it has ended, `workgraph store call was slow`, with `call` (`read` or
+  `write`), `total_ms` and the time of its parts: `open_ms`,
+  `schema_check_ms` and `body_ms` (the transaction, with its wait for the
+  file's write lock), and `ended_in`, the part that was running when the
+  call ended. Before, such a wait was silent: the storage engine waits for
+  the write lock by itself, for up to a minute. One store writes at most one
+  such line in ten seconds, and `slow_calls_not_reported_before` says how
+  many it left out since the last one.
 
 - `meerkat-core`: the documentation of `HostStore::acquire_fence` and the
   host store reference say that a store whose acquire takes several store
@@ -107,6 +194,27 @@ them.
 
 ### Changed
 
+- Transition-exclusivity checking now connects strict and tolerant map reads
+  at known keys and carries equality through pure map reads and set membership.
+  This closes twelve Mob work-rejection proof gaps without changing runtime
+  guards or invariants. The maintained Mob TLC supplement requires checked
+  successors from all nine Running refusal classifications and exercises
+  missing-action and reachable-overlap controls.
+
+- The CI rows that build or check `meerkat-meta` for itself take their
+  build-job count from their runner's memory: the Clippy row over every
+  target, the unit rows, a reader row of the crate's library, and the
+  closure check of every target with every feature. Each ran one build job
+  on every runner, a rule written for hosted runners with 15 GiB, on which
+  the crate's library and its library test target must not be built side
+  by side. On push runners with 30 and 32 processors and 118 to 126 GiB the
+  rule made a row's units of the crate run one after another: 187 minutes
+  for the Clippy row's 258 units, with 16 GiB in use at the most, and 100
+  to 138 minutes for each of the three unit rows that also build the
+  crate's binaries. From 48 GiB of memory on such a row now runs eight
+  build jobs; below, one, as before. The commands are unchanged, and so are
+  their targets, features, lints and tests. CI only.
+
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
   (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to
@@ -120,9 +228,67 @@ them.
   directory's `.rs` files; the reader guard scans the sources in about half
   the time and memory, and its contract test runs two scans at a time; and
   the gate rows that run the TLC lane over a stand-in tlc start their
-  independent runs at once, in two groups
-  (`scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows`) that the path
-  classifier target runs side by side. CI only.
+  independent runs at once and are two groups
+  (`scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows`), one in the
+  path classifier job and one in a third job that runs on every event,
+  `TLC lane selftest` (`make tlc-lane-selftest`), which the `CI gate`
+  requires like the other two. `make ci` and `make ci-smoke` run the new
+  target as well. CI only.
+- **A call on the SQLite WorkGraph store no longer runs on the runtime
+  thread that makes it.** Each call (a WorkGraph tool, a service method, a
+  host's own read) opens the file and runs one transaction; that work is now
+  handed to a blocking thread and awaited, as the session, runtime and mob
+  stores do with theirs. A call that waits for the file's write lock, or
+  reads a large realm, no longer holds a worker thread of the runtime, so
+  the host's other tasks and other sessions go on, and it no longer holds
+  the tools beside it in its tool batch: the time recorded for such a tool
+  (`duration_ms` of `tool_execution_completed`) holds none of the WorkGraph
+  store work beside it. The WorkGraph tool calls of one session keep the
+  order of the response they came in, as before: each is made once the one
+  before it has its answer, reads included, so a write that names the
+  revision an earlier write of the same response leaves is admitted and a
+  read sees the writes before it. The session's adapter around its
+  WorkGraph tools keeps that order, and the time recorded for a WorkGraph
+  call, and its deadline, now run from the response's dispatch: they
+  include the call's wait for the WorkGraph calls before it. A call cut by
+  its deadline lets the next one start while its write may still complete
+  behind it. A host that hands the bare tool surface to an agent, with no
+  such adapter, gets no order: the store work of a response's calls then
+  runs at the same time. What changes for a caller: a deadline or an abort
+  can now end the caller while its transaction is still running; before,
+  such a call could not be cut and overran its deadline instead. The
+  transaction is not interrupted. It runs to its end and is one commit, so
+  the store holds the write whole or nothing of it, and the caller that was
+  cut holds no answer: a claim is held and an order step is recorded
+  although nobody read the answer, as after a crash right after a commit. A
+  tool call past its deadline is answered to the model as a timeout,
+  whether or not its write was made by then. A repeat meets what the first
+  write recorded, as it did before: a write that names the revision it read
+  (an update, a claim, a release, a close, added evidence) is refused as
+  stale, an order step repeated under its input key writes nothing and
+  answers the receipt recorded first, a create repeated under its key
+  writes nothing and answers the item the key admitted, and a create with
+  no key makes a second item. A host that drops such tasks can wait for
+  their store work with a store work owner
+  (`meerkat_core::store_work::with_store_work_owner`), which now counts
+  WorkGraph calls too, before it removes, restores or reopens the file.
+  When the runtime shuts down, a transaction that has begun runs to its end
+  where the runtime waits for its blocking threads; a call whose work no
+  blocking thread had begun is not run, and a caller still there is
+  answered `WorkGraphError::BackingStoreUnavailable`. Three kinds of tool
+  call still run their store work on the caller's thread, the wait for the
+  file's write lock included, and can still hold a runtime worker and the
+  other calls of their batch for that long. First, a work order input that
+  stands on an answer of the host, because its commit runs inside the
+  host's hold: on a host of mob members (the mob crate's work order host, a
+  Meerkat Meta gateway) that is every offer, accept, decline, withdrawal,
+  closure and sever between members or exchange counterparts. Second, the
+  responsibility register's tools (`workgraph_register_*`), whose store is
+  not handed over. Third, the short read by which `workgraph_wait` on a
+  checklist and `workgraph_wait_status` ask whether the store keeps named
+  audiences. A keyed create under a host's admission fence runs on the
+  caller's thread as before, and so does a call made with no tokio runtime;
+  the attention ledger is not handed over. Nothing stored changes.
 - The work order guidance (the built-in `work-orders` skill, now version 5)
   and the description of `workgraph_order_pending` say when an agent reads
   the offers made to it: once when its turn begins and when a party tells it
@@ -148,6 +314,14 @@ them.
   approval refusals, so no caller is answered differently. The fix removes
   six overlapping transition pairs across Idle, Attached and Running.
 
+- A push's `Published floor` job is no longer cancelled while it is still
+  building. After a Core release a product's floor compiles the registry
+  copies of the new version with a cold cache. Connect's floor, which
+  builds 39 published crates, did not finish inside the lane's 60 minutes
+  on such a run and was cancelled; the `CI gate` requires the lane, so a
+  cancelled floor fails the run whatever else passed. A push or a dispatch
+  now gives the job 180 minutes, and a pull request keeps 60. CI only.
+
 - Image terminal classification guards now select exactly one outcome when
   provider HTTP status and error code imply different failures. Existing
   dispatch priority is preserved: timeout precedes HTTP cancellation, which
@@ -161,7 +335,42 @@ them.
   a latent behavior of the public machine API; the runtime currently has no
   caller of this signal.
 
-- A mob create that answers an error leaves no mob behind. Through the
+- A durable host could stop making progress when many operations ended at
+  once. An operation's end waited for its durable write on a runtime worker
+  while it held the operations registry for writing, and every end and
+  reader behind it waited on a worker of its own; a mob also held its
+  binding table across such a wait. With enough of them at once, a burst of
+  member retirements larger than the worker count included, no worker was
+  left, and the host did not recover without a restart. Now the registry
+  stays readable while an end waits for its write, a mob's binding table is
+  not held while a registry is changed, and a worker that has to wait for a
+  durable write is handed back to the runtime for as long as it waits. An
+  operation's end is still shown to no reader before it is durable. The
+  hand-back happens on the runtimes Meerkat starts: the host binaries and
+  Meta's gateways. A host that builds its own tokio runtime calls
+  `meerkat_runtime::host_stack::mark_runtime_thread` from its thread-start
+  hook to get the same; without it such waits still keep their workers, and
+  Meerkat logs one warning the first time that happens. See
+  [Worker Threads](docs/guides/deploying.mdx#worker-threads). Earlier
+  releases are affected; until you upgrade, keep bursts of retirements
+  below the worker count (`RKAT_WORKER_THREADS` raises it) and restart a
+  host whose saves stop completing.
+
+- With the same change, an explicit-resume repoint no longer keeps the
+  mob's binding table for its whole length. It reserves the successor
+  session before it registers anything for it, and lets it go when it has
+  bound the session or given up. Two things a caller can meet that it
+  could not before: a call that binds that session while the repoint is in
+  progress is refused at once with an error that names the repoint ("is
+  the successor of an explicit-resume repoint in flight"), where it used
+  to wait for the repoint and then find the session bound; and a repoint
+  whose superseded binding another call changed before the repoint had
+  done anything fails with "changed during explicit-resume repoint" and
+  has changed nothing, where the other call used to wait behind the
+  repoint.
+
+- A failed hosted mob create now cleans up a written creation or, if that
+  cleanup fails, quarantines the retained store for this process. Through the
   hosted mob set (the mob tools, `mob/create`, mobpack creates, a
   session's delegation mob, temporary councils), a create that failed after
   it wrote the mob's creation record left that mob in its store: the next
@@ -209,6 +418,46 @@ them.
   them during replay.
   Once such an event is written, do not roll back to that reader or share the
   store with mixed pre-fix and fixed readers.
+- Finalizing compaction usually avoids rebuilding the whole session memory index. With a memory
+  store, a compaction's close took time that grew with the rows the
+  session's conversation had put into memory: finalizing the compaction
+  built the session's whole semantic memory index again from the database,
+  embedding and inserting every row the session had ever compacted, between
+  the run's commit and its settlement, where the session starts nothing
+  further. It now takes the time of the rows it adds. Measured with the
+  default ranking policy and a compaction of 20 entries, the close took
+  about 3 seconds at 1,000 memory rows, 95 seconds at 10,000 and 12 minutes
+  at 50,000, and `compaction_completed` arrived that long after the run had
+  ended. It now takes about 0.1, 0.25 and 0.35 seconds at those sizes for a
+  session whose index is loaded (about 1.8, 3.7 and 5.1 seconds for a
+  compaction of 300 entries), and about 10 milliseconds for a session whose
+  index is not loaded. A finalization adds its compaction's rows to an
+  index that is loaded and holds the session's rows, and does no index work
+  for a session whose index is not loaded. Everywhere else it does what it
+  did. An index that does not hold the session's rows (another process
+  wrote to the session's memory) and a poisoned one are built again from
+  the database in the call. So is the session's index, loaded or not, for
+  as long as the store holds a row that a release too old to write the
+  session column wrote and that the store has not repaired yet (it repairs
+  such rows when it opens and when it builds an index), and a loaded index
+  that such a repair by this process has passed since it was built.
+
+  The first memory search of a session after a process start still builds
+  that session's index from the database, once, inside that search: about
+  3 seconds, 90 seconds and 12 minutes at the three sizes above.
+
+  On the two fast paths (a session whose index is not loaded, and one whose
+  loaded index holds its rows) a finalization does not read the session's
+  earlier rows, so it does not meet a corrupt text row there; the next
+  search that would return the row, or the next build of the index, does.
+  One limit is known. Three things must come together on one
+  store: such an old release writes a row under the ID of a row that left
+  a loaded session's memory without the session being dropped, another
+  process of a current release repairs that row, and this process holds
+  the session's index loaded. This process's searches of that session can
+  then return stale results, repeatedly, until the session's index is next
+  built. Search results otherwise, and the stored format, are unchanged.
+
 - `meerkat-machine-kernels`, with the opt-in `test-oracle` feature:
   `KernelValue::None` now sorts before the one-entry map that represents
   `Some`, matching Rust `Option` ordering and generated TLA+ comparisons. This changes comparisons
@@ -221,6 +470,130 @@ them.
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+- A wait's deadline now wakes the holder of the item when the holder's claim
+  names it by its name alone. A member that claims an item as itself writes
+  an agent owner key that holds its name and no mob
+  (`{"kind": "agent", "id": "<its name>"}`), and the wake a timed-out wait
+  owes such a holder stayed owed with no end: nobody was woken, a restart
+  changed nothing, and the waiter was not told. The guide said so ("A bare
+  agent name does not tell the host which member to wake"); that sentence is
+  replaced, and a deployment now sees wakes for holders named by a name that
+  it did not get before. This applies without configuration.
+  - **Who is woken.** The members of a mob write to the WorkGraph realm of
+    their mob and to no other, so the host resolves such a key in the mob
+    whose realm the wait is in. That mob's host says which member the name
+    names: the member whose id it is, or whose id is the name written as a
+    member id, so a member named `team:alice`, seated as `mk--team_calice`,
+    is named by either spelling. Where exactly one member is named it is
+    woken once, inside the fired occurrence that carries the wake, exactly
+    as a member named by its member owner key
+    (`mob/<mob_id>/agent/<agent_identity>`) is. The member the claim names
+    is woken, not the member that made the call. A namesake in another mob
+    is not woken.
+  - **Where a holder is woken.** In a mob's realm a holder is woken only
+    when its key names a member of that mob: by its member owner key, or by
+    a name alone that is the member's roster id or its name. A holder named
+    by a member owner key is not woken in any other realm: the wait is told,
+    and the wake ends as undeliverable seven days after the deadline. A
+    holder that is a session is woken in every realm, as before.
+  - **Until when.** A holder named by a name alone is woken only if the host
+    can name it within seven days after the wait's deadline. A member of a
+    mob that is stopped, or cannot be read, keeps its wake owed and gets it
+    when the mob runs again within that time; after it the wake ends as
+    undeliverable and nobody is woken. A member named by its member owner
+    key has no such limit.
+  - **What the wake says.** The name decides who is woken and nothing of
+    what the wake says. On a store that keeps named audiences, the wake of
+    a member a name names is judged for the key the claim wrote, as every
+    wake is, and once more for that member under its member owner key, as
+    its own tool calls are bound: the member is told why the wait ended
+    only where the host gives the item to both, and otherwise only that a
+    wait on the item ended.
+  - **Wakes that are already owed.** A host that starts treats the wakes it
+    already owes to holders named by a name alone by the same rule, in its
+    first pass: where the wait's deadline is no more than seven days past,
+    the member the name names is woken once; an older wake ends as
+    undeliverable and wakes nobody. So an upgrade can deliver wakes for the
+    deadlines of the last seven days, and for no older ones. The end of such
+    an old wake is a write a host makes when it starts; it ends no other
+    wake then.
+  - **A name that wakes nobody has an end.** A name that names no member of
+    the realm's mob, or two; a name alone in a realm that is no mob's; a
+    name alone once the seven days have passed: the wait is told, and the
+    wake ends as undeliverable at the wait's deadline plus seven days.
+    `workgraph_wait_status` and `workgraph/waits` read it as `owed` until
+    then and as `undeliverable` from then on. A waiter that a raw call names
+    by a name alone is resolved, woken and ended as a holder is. An owner
+    of kind `principal`, `label` or `mob` is not woken, as before, and its
+    wake stays owed and listed.
+  - **For a host.** `SurfaceScheduleMobHost` has a new provided method,
+    `member_named`, answered with the new `MobMemberNamed`. A mob host that
+    wraps another forwards it; one that does not leaves a holder named by a
+    name owed until the seven days have passed, when its wake ends as
+    undeliverable. `meerkat-mob-mcp` exports `member_named_in`, the stock
+    answer over one mob's handle, for a host that serves a mob through a
+    lane of its own, and `meerkat-core` exports `mob_id_of_realm`, the
+    inverse of `mob_realm_id`. `WorkWaitHost` in `meerkat-workgraph` gains
+    `owed_wake_as_also_given_to`, which judges what an owed wake says for a
+    second reader and only ever withholds more. The description of the
+    `workgraph_wait` tool, the `workgraph-workflow` skill and the WorkGraph
+    guide and reference say which holders are woken.
+- The words of a wait's deadline wake say how the item stood when the
+  deadline passed. A wake is delivered after its deadline, sometimes long
+  after (a member of a stopped mob gets it when the mob runs again), and
+  nothing reads the item again then, so words in the present tense could be
+  untrue when they were read. A deadline wake now ends `its deadline passed
+  and the item was still open then` (it read `and the item is still open`),
+  and the holder's wake begins `A wait on work item <id>, which you held
+  then, ended:` (it read `which you hold`). The endings of a wait for
+  evidence and of a wait on a checklist follow: `the item had no new
+  evidence then`, `the checklist was not complete then`, `no entry had
+  gained evidence then`. The other endings, the wake's typed facts and what
+  ends a wait are unchanged. A host, a prompt or a test that matches the
+  earlier words needs the new ones; the reference says that a wake reports
+  the state at the deadline and that its reader reads the item before it
+  acts.
+
+- The deferred catalog notice, and the typed delta beside it, name only tools
+  offered to the model. A deferred-eligible tool whose audience leaves the
+  model out is not named, as it is in no model request, no search answer and
+  no accepted load.
+
+- The mobs guide, the built-in tools reference and the documentation of
+  `MobHandle::member_recorded_progress` said more than the mob does. They
+  said that the mob records a member's work in flight and health class when
+  the member's status is read. The mob records them when a status read
+  (`MobHandle::member_status`, `mob_check_member`) observes the member: the
+  member's session answers the read within the short time the read waits
+  for it. A member in a turn answers only when the turn ends, so a status
+  read that meets it in a turn longer than that wait is answered with the
+  run state the runtime reports and health `unknown`, and records nothing.
+  `member_recorded_progress` and the `mob_member_load` tool then answer the
+  facts of the last status read that observed the member, and no observed
+  fact for a member none has observed, however often its status was read.
+  The three places now say so. Behaviour is unchanged.
+
+- The description of the `mob_member_load` tool that a model reads said
+  that `in_flight` and `health` are as of the member's last status read.
+  They are as of the last status read that observed the member
+  (`mob_check_member` is one): a status read that meets the member in a
+  turn may answer without observing it, and the two facts then stay as they
+  were, or `never_observed` when no status read has observed the member.
+  The description now says so, and that a `mob_check_member` call's own
+  `progress.run_state` says whether a run is open. The tool's answers are
+  unchanged: an agent that is offered the tool reads different words.
+
+- The upgrade guide says what work orders add to the tools of a mob member
+  on a Meerkat Meta gateway. A member that has the WorkGraph tools is
+  offered the nine `workgraph_order_*` tools as well, and no note said so,
+  what they cost or how to leave them out. The guide now names the nine,
+  says that their definitions (about 19 KB as compact JSON) are part of
+  every model request of such a member and that the `work-orders` text is
+  provided according to the session and host, shows the `tools.deny` list that keeps them
+  from a profile's members (a denied tool is not sent to the model and its
+  calls are refused), and says that an earlier release refuses to build a
+  member whose deny list holds these names. The tools and their behaviour
+  are unchanged.
 
 - The WorkGraph reference and the stock `workgraph-workflow` skill say how a
   `blocked` item ends. It holds no claim and cannot take one, so it is closed
@@ -285,20 +658,24 @@ them.
   had got at that wait: the grant the dropped call was given, a decision
   made on what it read, or the lease it read. It fails a store whose handle
   cannot acquire again after a dropped acquire. It fails a store that
-  answers a commit or a renew of a lower token `FencedOut` naming a token
-  it has not granted: while its acquire above that token is unfinished,
-  such a store serves the call or answers `Unavailable`, and answers
-  `FencedOut` only once the higher token is granted. It fails a store whose
-  unfinished acquire stands in another process's way: once no lease is live
-  after such a renew answered `Unavailable`, that process's exclusive
-  acquire must be granted, or be held by a higher token the store granted
-  meanwhile, and an `Unavailable` there fails. And it fails a store that
+  accepts a token again after it answered that token `FencedOut`: the
+  renew after a commit that answered `FencedOut` must not succeed, and the
+  same commit sent again must not land. While its acquire above a token is
+  unfinished, a store serves that token or answers `Unavailable`, and
+  answers `FencedOut` only once a higher token is granted. It fails a store
+  whose grant is not above every token it named or returned before. It
+  fails a store whose unfinished acquire stands in
+  another process's way: once no lease is live after the holder's token
+  was refused, that process's exclusive acquire must be granted, or be
+  held by a token above the holder's, and an `Unavailable` there fails. And it fails a store that
   answers `Unavailable` or `FencedOut` to a commit it applied. A pass is
   necessary, not proof: Core's timeout can drop an acquire at any of its
-  waits, the row drops it at the first, and an acquire that first waits
-  before it has read or written anything is dropped with nothing kept. A
-  store whose acquire answers at its first poll is not dropped and is not
-  affected. Run the chapter against your store before you upgrade.
+  waits, the row drops it at the first unless your factory names further
+  points (`HostStoreFactory::further_acquire_drops`), and an acquire that
+  first waits before it has read or written anything is dropped there with
+  nothing kept. A store whose acquire answers at its first poll is not
+  dropped and is not affected. Run the chapter against your store before
+  you upgrade.
 
 ## [0.9.21] - 2026-12-07
 

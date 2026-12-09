@@ -4937,6 +4937,75 @@ async fn the_cached_indexes_never_weigh_more_than_the_budget() -> ConsoleLogResu
     Ok(())
 }
 
+/// What the cache counts for the cached observation of `session`: its index
+/// and what it keeps beside it.
+fn cached_weight(
+    aggregator: &MetaConsoleAggregator,
+    session: &SessionId,
+) -> ConsoleLogResult<usize> {
+    let cache = aggregator
+        .inner
+        .notice_observations
+        .lock()
+        .map_err(|_| std::io::Error::other("notice observation cache lock poisoned"))?;
+    let cached = cache
+        .entries
+        .get(&observation_key(session))
+        .ok_or("the session has no cached observation")?;
+    Ok(notice_observation_weight(cached))
+}
+
+/// The largest index goes first. While sixteen entries weigh more than the
+/// budget together, the largest of their indexes is above the earlier cut,
+/// less the few hundred bytes an entry keeps beside its index. So, to
+/// within those bytes, an index that goes is one the cut dropped too, and
+/// an index under the cut stays whatever the others weigh. The oldest, the
+/// newest or the lightest going first would take one the cut kept.
+///
+/// Fifteen entries weigh under the cut as the cache counts them, and one
+/// holds an index of 9 MiB; it is neither the first nor the last written.
+/// Together they are over the budget: that one index goes, and none of the
+/// fifteen.
+///
+/// Not red on the base, where the cut kept the fifteen and dropped the one:
+/// the row holds which index goes.
+#[tokio::test]
+async fn the_budget_takes_no_index_the_earlier_cut_kept() -> ConsoleLogResult<()> {
+    const MIB: usize = 1024 * 1024;
+    // More than an entry keeps beside its index.
+    const BESIDE: usize = 4096;
+    const ABOVE_THE_CUT: usize = 7;
+    let aggregator = MetaConsoleAggregator::in_memory();
+    let mut sessions = Vec::new();
+    for _ in 0..NOTICE_OBSERVATION_CACHE_LIMIT {
+        sessions.push(observed_session(&aggregator).await?);
+    }
+    for (written, session) in sessions.iter().enumerate() {
+        if written == ABOVE_THE_CUT {
+            weigh_cached_index(&aggregator, session, 9 * MIB)?;
+        } else {
+            weigh_cached_index(&aggregator, session, EARLIER_CUT - BESIDE)?;
+            assert!(
+                cached_weight(&aggregator, session)? <= EARLIER_CUT,
+                "precondition: the earlier cut kept the index written as number {written}"
+            );
+        }
+    }
+    let mut gone = Vec::new();
+    for (written, session) in sessions.iter().enumerate() {
+        if !cached_index_is_whole(&aggregator, session)? {
+            gone.push(written);
+        }
+    }
+    assert_eq!(
+        gone,
+        [ABOVE_THE_CUT],
+        "the sixteen weigh more than the budget together: the one index above the earlier \
+         cut goes, and none of the fifteen under it"
+    );
+    Ok(())
+}
+
 /// A session whose index left the cache has it built again by the next pass
 /// that finds its document changed, from the member's stored frames: once,
 /// and the gateway's log says so in one line at the debug level. The pass

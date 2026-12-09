@@ -746,21 +746,32 @@ async fn a_removed_cursor_is_not_given_out_again_and_a_reader_past_it_reads_on()
 /// writes down where each step was told to walk on from. With `removes`
 /// unset it keeps the provided forms: it cannot remove frames by age. A
 /// store told how long a step takes ([`Self::taking`]) waits that long, on
-/// the runtime's clock, before each step.
+/// the runtime's clock, before each step. It says when a step has returned
+/// ([`Self::stepped`]).
 struct WatchedStore {
-    inner: InMemoryConsoleLogStore,
+    inner: Arc<dyn ConsoleLogStore>,
     removes: bool,
     each_step: Option<Duration>,
     walked_on_after: std::sync::Mutex<Vec<Option<ConsoleCursor>>>,
+    stepped: tokio::sync::Notify,
 }
 
 impl WatchedStore {
     fn new(removes: bool) -> Self {
         Self {
-            inner: InMemoryConsoleLogStore::new(),
             removes,
+            ..Self::over(Arc::new(InMemoryConsoleLogStore::new()))
+        }
+    }
+
+    /// The watch over `inner`, a store that removes frames by age.
+    fn over(inner: Arc<dyn ConsoleLogStore>) -> Self {
+        Self {
+            inner,
+            removes: true,
             each_step: None,
             walked_on_after: std::sync::Mutex::new(Vec::new()),
+            stepped: tokio::sync::Notify::new(),
         }
     }
 
@@ -777,6 +788,11 @@ impl WatchedStore {
             .lock()
             .expect("the list of steps")
             .clone()
+    }
+
+    /// Ends once a step has returned since this was last awaited.
+    async fn stepped(&self) {
+        self.stepped.notified().await;
     }
 }
 
@@ -860,7 +876,9 @@ impl ConsoleLogStore for WatchedStore {
         if let Some(each_step) = self.each_step {
             tokio::time::sleep(each_step).await;
         }
-        self.inner.remove_frames_older_than(prune).await
+        let done = self.inner.remove_frames_older_than(prune).await;
+        self.stepped.notify_one();
+        done
     }
 }
 
@@ -1479,6 +1497,80 @@ fn a_run_in_flight_when_the_timeline_is_cleared_keeps_no_cursor() {
         "a run that begins after the clear keeps its cursor"
     );
     assert!(!state.next_walk_begins_at_the_old_end());
+}
+
+/// A run that a clear of the timeline overtakes writes nothing into the log
+/// that follows. The run's first step removes a thousand frames and the run
+/// pauses; the timeline is cleared, and as many old frames as before are
+/// stored again, under the cursors the log gives out again. The run's next
+/// step would walk on after a cursor of the log that is gone: it would take
+/// the one frame behind it and leave the run's record there, with a cursor
+/// that says the frames before it were walked. A console that starts over
+/// that log, as a gateway does after a restart, begins where the newest
+/// record says, and would never look at those frames. So the run ends
+/// before it touches the log again, and the console that starts over it
+/// walks from the old end and removes every old frame.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_a_clear_overtakes_writes_nothing_into_the_log_that_follows() -> TestResult {
+    const FRAMES: usize = 1_001;
+    for inner in both_stores()? {
+        let watched =
+            Arc::new(WatchedStore::over(inner.clone()).taking(Duration::from_millis(200)));
+        let store: Arc<dyn ConsoleLogStore> = watched.clone();
+        // One more old frame than a step removes.
+        for index in 0..FRAMES {
+            inner
+                .append_if_absent(event(&format!("before-the-clear-{index}"), OLD_MS))
+                .await?;
+        }
+        let aggregator = removing(&store)?;
+
+        let (run, overtaken) = tokio::join!(run_at(&aggregator, NOW_MS), async {
+            // The first step has returned, and the run pauses for as long
+            // as the step took.
+            watched.stepped().await;
+            aggregator.clear_timeline_frames().await?;
+            for index in 0..FRAMES {
+                inner
+                    .append_if_absent(event(&format!("after-the-clear-{index}"), OLD_MS))
+                    .await?;
+            }
+            Ok::<(), Failure>(())
+        });
+        overtaken?;
+        let run = run?;
+        let left = stored(inner.as_ref()).await?;
+        let records_left = records(&left).len();
+        let stored_since_the_clear = left
+            .iter()
+            .filter(|frame| frame.dedupe_key.starts_with("after-the-clear-"))
+            .count();
+
+        // A console that starts over the same log reads its newest record,
+        // as a restarted gateway does.
+        let restarted = removing(&inner)?;
+        run_at(&restarted, NOW_MS).await?;
+        let old_frames_left = keys_beside_the_records(inner.as_ref()).await?;
+        assert!(
+            old_frames_left.is_empty(),
+            "a console that starts over the log removes every old frame stored since the \
+             clear; {} are left",
+            old_frames_left.len()
+        );
+        assert_eq!(
+            records_left, 0,
+            "the run the clear overtook leaves no record in the log that follows"
+        );
+        assert_eq!(
+            stored_since_the_clear, FRAMES,
+            "and removed none of the frames stored since the clear"
+        );
+        assert_eq!(
+            run.removed, 1_000,
+            "it removed its first step's frames, before the clear, and no more"
+        );
+    }
+    Ok(())
 }
 
 /// A step over the SQLite log is handed to a blocking thread: while it

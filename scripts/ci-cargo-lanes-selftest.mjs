@@ -2658,6 +2658,22 @@ if (section()) {
       `${job}: ${timeout?.trim() ?? "no timeout-minutes"}, not 120 (a feature row that is cold after a version bump takes over 60 minutes, and a longer cap only delays a hung row)`,
     );
   }
+  // A product's rustdoc row documents the product's whole dependency graph,
+  // and that graph grows with the products. `Rustdoc (connect 1/2, 5 crates,
+  // all features)` took 55m57s on main push 48281723968 and was cancelled at
+  // the old 60-minute cap on the next one, 48319089466, with no finding
+  // printed: a row without a verdict, where the round's product evidence
+  // needs one. Its neighbour ended 107 seconds under that cap. The job runs
+  // on a push or a dispatch only and allows exactly 90 minutes: room for such
+  // a row, and no more, so a hung row still fails.
+  {
+    const timeout = jobLines(workflow, "rustdoc").find((line) => /^    timeout-minutes: /.test(line));
+    assert.equal(
+      timeout,
+      "    timeout-minutes: 90",
+      `rustdoc: ${timeout?.trim() ?? "no timeout-minutes"}, not 90 (a product's row that took 56 minutes one push was cancelled at 60 on the next, and a longer cap only delays a hung row)`,
+    );
+  }
   // The integration suites, the example web suites and the confinement lane
   // compile cold on the first push or dispatch of a tree that changes
   // meerkat-core: a pull request keeps its caps, a push or dispatch gets
@@ -3042,20 +3058,25 @@ if (section()) {
 
 // A job that sets up sccache through the repository's action names its
 // compiler wrapper itself, in a RUSTC_WRAPPER of the job: sccache, or, in the
-// two Clippy jobs, scripts/ci-clippy-sccache-wrapper. The action reads that
-// name when it has to leave a job without sccache (the release could not be
-// downloaded, or its server did not start): sccache becomes an empty wrapper,
-// and the Clippy jobs' wrapper stays, over a pass-through, because the lint
-// of meerkat-meta's library test target aborts without the dependency graph
+// jobs of ci.yml that run the planner's rows over its packages (the two
+// Clippy jobs and the six that build or check those rows),
+// scripts/ci-clippy-sccache-wrapper. The action reads that name when it has
+// to leave a job without sccache (the release could not be downloaded, or its
+// server did not start): sccache becomes an empty wrapper, and the other
+// wrapper stays, over a pass-through, because a lint, a build or a check of
+// meerkat-meta's library test target aborts without the dependency graph
 // that wrapper gives it (scripts/test-setup-sccache-ci.sh runs both). So a
-// third kind of wrapper fails here until the action's fallback knows it, the
-// two Clippy jobs must name the Clippy wrapper, and no step of a workflow
-// that uses the action may write a RUSTC_WRAPPER of its own. This row reads
-// lines, so such a workflow may name the variable in one spelling only,
-// `RUSTC_WRAPPER: <wrapper>` on a line of an `env`: a key in quotes, a flow
-// mapping or a line of a script that sets or unsets it would name or write a
-// wrapper that was never compared here, and fails for that. A line may read
-// the variable, in the forms `reads` lists: a read names no wrapper.
+// third kind of wrapper fails here until the action's fallback knows it,
+// those jobs must name that wrapper, and no step of a workflow that uses the
+// action may write a RUSTC_WRAPPER of its own. meta-ci.yml's three jobs that
+// build one part of the same target on a pull request keep sccache itself:
+// with the graph that compilation held 13.8 and 14.7 GiB on two hosts, too
+// much for their runner's 16 GiB. This row reads lines, so such a workflow
+// may name the variable in one spelling only, `RUSTC_WRAPPER: <wrapper>` on a
+// line of an `env`: a key in quotes, a flow mapping or a line of a script
+// that sets or unsets it would name or write a wrapper that was never
+// compared here, and fails for that. A line may read the variable, in the
+// forms `reads` lists: a read names no wrapper.
 if (section()) {
   const workflows = resolve(root, ".github/workflows");
   const clippyWrapper = "${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper";
@@ -3139,8 +3160,9 @@ if (section()) {
     const lines = jobLines(ci, job);
     assert.ok(lines.includes(`      RUSTC_WRAPPER: ${clippyWrapper}`), `${job}: the job's RUSTC_WRAPPER is the Clippy wrapper`);
     // Once, for the whole job: a step that named a wrapper of its own, were
-    // it sccache itself, would lint without the Clippy wrapper. Every line of
-    // the job that names the variable counts, whatever its spelling.
+    // it sccache itself, would lint, build or check without that wrapper.
+    // Every line of the job that names the variable counts, whatever its
+    // spelling.
     assert.deepEqual(
       lines.filter((line) => namesTheVariable(line)),
       [`      RUSTC_WRAPPER: ${clippyWrapper}`],

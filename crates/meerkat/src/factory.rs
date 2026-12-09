@@ -1196,6 +1196,15 @@ pub struct AgentBuildConfig {
     /// and rejects a deny name that no statically composed tool family
     /// provides. Recomputed by every build, never restored from metadata.
     pub declared_tool_restriction: Option<meerkat_core::ops::DeclaredToolRestriction>,
+    /// What the host of this build says about tool discovery: whether the
+    /// build's tools may wait behind the deferred tool catalog, and which of
+    /// them are sent with every request all the same. Set by host code only
+    /// (a mob's member build sets it from the member's profile): it has no
+    /// wire form, no tool sets it, and nothing a model writes reaches it.
+    /// The default states nothing, and a build then does what it did before
+    /// the field existed. Recomputed by every build, never restored from
+    /// metadata.
+    pub tool_discovery: meerkat_core::ToolDiscovery,
     /// Process-local authority awaited at the outermost actual dispatcher.
     /// It is not persisted; live delegation reconstructs it from generated
     /// operation admission when rematerialization is supported.
@@ -1478,6 +1487,7 @@ impl AgentBuildConfig {
             initial_tool_filter: None,
             tool_access_policy: None,
             declared_tool_restriction: None,
+            tool_discovery: meerkat_core::ToolDiscovery::default(),
             tool_dispatch_admission: None,
             grant_gated_tools: None,
             grant_gated_tools_where_mounted: None,
@@ -1630,6 +1640,7 @@ impl AgentBuildConfig {
         self.initial_tool_visibility_state = build.initial_tool_visibility_state.clone();
         self.tool_access_policy = build.tool_access_policy.clone();
         self.declared_tool_restriction = build.declared_tool_restriction.clone();
+        self.tool_discovery = build.tool_discovery.clone();
         self.tool_dispatch_admission = build.tool_dispatch_admission.clone();
         self.grant_gated_tools = build.grant_gated_tools.clone();
         self.grant_gated_tools_where_mounted = build.grant_gated_tools_where_mounted.clone();
@@ -1738,6 +1749,7 @@ impl AgentBuildConfig {
             initial_tool_visibility_state: self.initial_tool_visibility_state.clone(),
             tool_access_policy: self.tool_access_policy.clone(),
             declared_tool_restriction: self.declared_tool_restriction.clone(),
+            tool_discovery: self.tool_discovery.clone(),
             tool_dispatch_admission: self.tool_dispatch_admission.clone(),
             application_tool_policy: self.application_tool_policy.clone(),
             tool_consequence_policy_registry: self.tool_consequence_policy_registry.clone(),
@@ -9349,6 +9361,10 @@ impl AgentFactory {
             // `host_tools` is one more part composed BESIDE the build's
             // tools, whatever the base is: it adds and takes none away.
             host_tools: _,
+            // `tool_discovery` decides how tools the build already has are
+            // offered (with every request, or behind the deferred catalog):
+            // it adds none and takes none away.
+            tool_discovery: _,
             mob_tool_authority_context: _,
             mob_tools: _,
             session_store_override: _,
@@ -11505,6 +11521,7 @@ impl AgentFactory {
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::ParentOwned(
                     parent_tool_authority.clone(),
                 ),
+                tool_discovery: build_config.tool_discovery.clone(),
             };
             let mob_dispatcher = mob_factory
                 .build_mob_tools(mob_args)
@@ -11542,12 +11559,25 @@ impl AgentFactory {
             "tool composition: final dispatcher"
         );
 
+        // 9e. The host's tool discovery choice. A tool the choice keeps
+        // inline (every tool under mode `inline`, the pinned names
+        // otherwise) is sent with every request whatever source supplies
+        // it, so everything below reads the dispatcher with that tool's
+        // catalog entry as one that never waits: the deferred catalog's
+        // guidance and control tools, the declared deny list's check, the
+        // grant gate and the finished agent. A build whose host states
+        // neither keeps the dispatcher it has: no wrapper is on its path.
+        tools = crate::inline_by_choice::offered_by(tools, &build_config.tool_discovery);
+
         // The guidance is for the tools the finished construction shows: a
         // host that named the native tools it keeps is read through that set.
         let (compose_catalog_guidance, prompt_tool_defs) = {
             let kept = crate::kept_native_tools::as_kept_by(&tools, kept_native_tools.as_ref());
             (
-                CatalogControlDispatcher::should_compose_for(kept.as_ref()),
+                crate::inline_by_choice::composes_catalog_control_plane(
+                    &build_config.tool_discovery,
+                    kept.as_ref(),
+                ),
                 kept.tools(),
             )
         };
@@ -12652,7 +12682,10 @@ impl AgentFactory {
 
         let mut hoisted_control_visibility_provider: Option<Arc<CatalogControlVisibilityProvider>> =
             None;
-        if CatalogControlDispatcher::should_compose_for(tools.as_ref()) {
+        if crate::inline_by_choice::composes_catalog_control_plane(
+            &build_config.tool_discovery,
+            tools.as_ref(),
+        ) {
             let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
             let control_dispatcher = Arc::new(CatalogControlDispatcher::new(
                 Arc::clone(&tools),
@@ -28926,6 +28959,34 @@ auth_profile = "openai_key"
             round_tripped.prompt_context_fork_source,
             options.prompt_context_fork_source
         );
+    }
+
+    /// A build's tool discovery choice survives the deferred-session round
+    /// trip through `SessionBuildOptions`. Every member of a mob takes this
+    /// hop: its build reaches the factory as the build options of a session
+    /// request. A mode and a pinned name come back as they went in, and a
+    /// build that states nothing comes back stating nothing.
+    #[test]
+    fn a_tool_discovery_choice_survives_the_session_build_options_round_trip() {
+        let mut stated =
+            meerkat_core::ToolDiscovery::with_mode(Some(meerkat_core::ToolDiscoveryMode::Deferred));
+        stated.inline.insert("orders_lookup");
+        for choice in [stated, meerkat_core::ToolDiscovery::default()] {
+            let mut build = AgentBuildConfig::new("claude-sonnet-4-5");
+            build.tool_discovery = choice.clone();
+            let options = build.to_session_build_options();
+            assert_eq!(
+                options.tool_discovery, choice,
+                "the build options carry the build's choice"
+            );
+
+            let mut rebuilt = AgentBuildConfig::new("claude-sonnet-4-5");
+            rebuilt.apply_session_build_options(&options);
+            assert_eq!(
+                rebuilt.tool_discovery, choice,
+                "a build made from the build options carries the choice they hold"
+            );
+        }
     }
 
     #[test]

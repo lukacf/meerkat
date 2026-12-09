@@ -2343,7 +2343,7 @@ impl AgentMobToolSurface {
         // the helper this call seated.
         let bounds =
             meerkat_mob::DelegationRunBounds::new(wait.remaining(entered), wait.end_within)
-                .for_caller(caller.clone());
+                .for_caller(caller);
         let execution = match DelegationExecutionService::new(handle.clone())
             .execute_within(request, bounds)
             .await
@@ -2384,12 +2384,15 @@ impl AgentMobToolSurface {
         // it says that the helper's end is still under way, and what the
         // caller can do about the helper. No other result says anything of
         // the helper's end.
-        if execution.helper_retirement() == meerkat_mob::DelegationHelperRetirement::Pending {
+        let pending =
+            execution.helper_retirement() == meerkat_mob::DelegationHelperRetirement::Pending;
+        if pending {
             result["helper"] = json!(meerkat_mob::DelegationHelperEnd::EndPending.as_str());
-            let shown = handle
-                .members_hidden_from(caller.as_ref(), std::slice::from_ref(identity))
-                .await
-                .is_empty();
+            // What the mob's member tool audience said of the helper when
+            // it was seated, with the labels of its roster row. The helper
+            // may have left the roster by now, and the call's wait is over:
+            // nothing is asked again.
+            let shown = execution.helper_hidden_from_caller() != Some(true);
             notices.push(Self::delegate_result_end_pending_notice(
                 mob_id, identity, shown,
             ));
@@ -2398,10 +2401,66 @@ impl AgentMobToolSurface {
             result["system_notice"] = json!(notices.join(" "));
         }
 
-        self.record_successful_operator_action(&handle, call.name)
-            .await;
+        if pending {
+            // The call's wait is over, and the record of the call goes
+            // through the mob's actor, which a mob that is slow to retire a
+            // helper may be slow to answer: the call does not wait for it.
+            self.record_successful_operator_action_after_the_answer(&handle, call.name, identity);
+        } else {
+            self.record_successful_operator_action(&handle, call.name)
+                .await;
+        }
 
         Self::encode_result_with_effects(call, result, session_effects)
+    }
+
+    /// [`Self::record_successful_operator_action`] for a call that answers
+    /// without waiting for its record: the append runs to its end on a task
+    /// the state owns (a stand-down joins it), and one that fails is one
+    /// warning that names the member the call was about and the operation.
+    fn record_successful_operator_action_after_the_answer(
+        &self,
+        handle: &meerkat_mob::MobHandle,
+        tool_name: &str,
+        member: &AgentIdentity,
+    ) {
+        let authority_context = self.authority_context_snapshot();
+        let handle = handle.clone();
+        let mob_id = handle.definition().id.clone();
+        let operation = tool_name.to_string();
+        let member = member.clone();
+        let record = {
+            let (mob_id, operation, member) = (mob_id.clone(), operation.clone(), member.clone());
+            async move {
+                if let Err(error) = handle
+                    .record_operator_action_provenance(&operation, &authority_context)
+                    .await
+                {
+                    tracing::warn!(
+                        tool_name = %operation,
+                        mob_id = %mob_id,
+                        member = %member,
+                        error = %error,
+                        "agent mob operator provenance projection append failed after its \
+                         call was answered"
+                    );
+                }
+            }
+        };
+        let admitted = self.state.state_tasks.spawn(
+            crate::state_tasks::StateTaskKind::Owned,
+            "delegate operator provenance",
+            record,
+        );
+        if admitted.is_none() {
+            tracing::warn!(
+                tool_name = %operation,
+                mob_id = %mob_id,
+                member = %member,
+                "agent mob operator provenance projection was not appended: the state admits \
+                 no more work"
+            );
+        }
     }
 
     /// What a `delegate` result says about a helper whose retirement had not
@@ -11363,6 +11422,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -11392,6 +11452,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -11429,6 +11490,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -11486,6 +11548,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -11962,6 +12025,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");

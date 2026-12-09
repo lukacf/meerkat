@@ -9069,6 +9069,8 @@ struct FaultInjectedRuntimeMetadataStore {
     fail_reread_after_lost_supervisor_completion: AtomicBool,
     conflict_compare_supervisor_countdown: AtomicUsize,
     fail_put_host_authority: AtomicBool,
+    fail_load_host_authority: AtomicBool,
+    fail_compare_and_put_host_authority: AtomicBool,
     fail_list_overlays: AtomicBool,
     fail_upsert_overlay_countdown: AtomicUsize,
     fail_delete_overlay: AtomicBool,
@@ -9086,6 +9088,8 @@ impl FaultInjectedRuntimeMetadataStore {
             fail_reread_after_lost_supervisor_completion: AtomicBool::new(false),
             conflict_compare_supervisor_countdown: AtomicUsize::new(0),
             fail_put_host_authority: AtomicBool::new(false),
+            fail_load_host_authority: AtomicBool::new(false),
+            fail_compare_and_put_host_authority: AtomicBool::new(false),
             fail_list_overlays: AtomicBool::new(false),
             fail_upsert_overlay_countdown: AtomicUsize::new(0),
             fail_delete_overlay: AtomicBool::new(false),
@@ -9154,6 +9158,18 @@ impl FaultInjectedRuntimeMetadataStore {
 
     fn fail_next_put_host_authority(&self) {
         self.fail_put_host_authority.store(true, Ordering::Relaxed);
+    }
+
+    /// Fail every read of a host authority record while `fail` is set.
+    fn set_fail_load_host_authority(&self, fail: bool) {
+        self.fail_load_host_authority.store(fail, Ordering::Relaxed);
+    }
+
+    /// Fail the next compare-and-put of a host authority record: the write
+    /// of a host facts refresh over a record the store already holds.
+    fn fail_next_compare_and_put_host_authority(&self) {
+        self.fail_compare_and_put_host_authority
+            .store(true, Ordering::Relaxed);
     }
 
     fn maybe_fail_supervisor_write(&self) -> Result<(), MobStoreError> {
@@ -9523,6 +9539,11 @@ impl MobRuntimeMetadataStore for FaultInjectedRuntimeMetadataStore {
         mob_id: &MobId,
         host_id: &str,
     ) -> Result<Option<crate::store::MobHostAuthorityRecord>, MobStoreError> {
+        if self.fail_load_host_authority.load(Ordering::Relaxed) {
+            return Err(MobStoreError::ReadFailed(
+                "fault-injected host authority read failure".to_string(),
+            ));
+        }
         self.inner.load_mob_host_authority(mob_id, host_id).await
     }
 
@@ -9567,6 +9588,14 @@ impl MobRuntimeMetadataStore for FaultInjectedRuntimeMetadataStore {
         record: &crate::store::MobHostAuthorityRecord,
         authority: &crate::store::MobHostAuthorityPersistenceAuthority,
     ) -> Result<bool, MobStoreError> {
+        if self
+            .fail_compare_and_put_host_authority
+            .swap(false, Ordering::Relaxed)
+        {
+            return Err(MobStoreError::WriteFailed(
+                "fault-injected host authority compare-and-put failure".to_string(),
+            ));
+        }
         self.inner
             .compare_and_put_mob_host_authority(mob_id, expected, record, authority)
             .await
@@ -105076,6 +105105,9 @@ struct HostDaemonStub {
         Arc<RwLock<Option<super::bridge_protocol::BridgeRejectionCause>>>,
     reject_rebinds: Arc<AtomicBool>,
     bind_peer_id_override: Arc<RwLock<Option<String>>>,
+    /// The release name the stub declares in its capability record from now
+    /// on, in place of [`host_stub_capabilities`]' own.
+    declared_engine_version: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl HostDaemonStub {
@@ -105093,6 +105125,16 @@ impl HostDaemonStub {
             delegated_supervisor: None,
             live_endpoint: None,
         }
+    }
+
+    /// Declare another capability record from now on: the same host under
+    /// the same binding, as after an upgrade (the record holds the host's
+    /// release name).
+    fn declare_engine_version(&self, engine_version: &str) {
+        *self
+            .declared_engine_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(engine_version.to_string());
     }
 }
 
@@ -105117,6 +105159,22 @@ fn host_stub_capabilities() -> super::bridge_protocol::BridgeCapabilities {
     }
 }
 
+/// The stub's capability record as it declares it now: its own, under the
+/// release name a test told it to declare if one did.
+fn declared_host_stub_capabilities(
+    declared_engine_version: &std::sync::Mutex<Option<String>>,
+) -> super::bridge_protocol::BridgeCapabilities {
+    let mut capabilities = host_stub_capabilities();
+    if let Some(engine_version) = declared_engine_version
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        capabilities.engine_version = engine_version;
+    }
+    capabilities
+}
+
 async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> HostDaemonStub {
     let stub_name = format!("host-daemon-stub/{label}/{}", Uuid::new_v4().simple());
     let runtime =
@@ -105136,6 +105194,8 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
     let ambiguous_next_bind_rejection = Arc::new(RwLock::new(None));
     let reject_rebinds = Arc::new(AtomicBool::new(false));
     let bind_peer_id_override: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+    let declared_engine_version: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
 
     let responder_runtime = runtime.clone();
     let responder_address = address.clone();
@@ -105149,6 +105209,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
     let responder_ambiguous_next_bind_rejection = ambiguous_next_bind_rejection.clone();
     let responder_reject_rebinds = reject_rebinds.clone();
     let responder_bind_peer_id_override = bind_peer_id_override.clone();
+    let responder_declared_engine_version = declared_engine_version.clone();
     let task = tokio::spawn(async move {
         // Recorded (supervisor peer id, epoch) per mob: the host DSL binding
         // facts in miniature, driving the rebind ladder below.
@@ -105230,7 +105291,9 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                     host_peer_id,
                                     address: responder_address.clone(),
                                     binding_generation: payload.binding_generation,
-                                    capabilities: host_stub_capabilities(),
+                                    capabilities: declared_host_stub_capabilities(
+                                        &responder_declared_engine_version,
+                                    ),
                                     live_endpoint: responder_live_endpoint.clone(),
                                 },
                             ))
@@ -105273,7 +105336,9 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                         super::bridge_protocol::BridgeHostReboundResponse {
                                             host_peer_id: responder_peer_id.clone(),
                                             binding_generation: payload.binding_generation,
-                                            capabilities: host_stub_capabilities(),
+                                            capabilities: declared_host_stub_capabilities(
+                                        &responder_declared_engine_version,
+                                    ),
                                             live_endpoint: responder_live_endpoint.clone(),
                                         },
                                     )
@@ -105286,7 +105351,9 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                         super::bridge_protocol::BridgeHostReboundResponse {
                                             host_peer_id: responder_peer_id.clone(),
                                             binding_generation: payload.binding_generation,
-                                            capabilities: host_stub_capabilities(),
+                                            capabilities: declared_host_stub_capabilities(
+                                        &responder_declared_engine_version,
+                                    ),
                                             live_endpoint: responder_live_endpoint.clone(),
                                         },
                                     )
@@ -105376,7 +105443,9 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                             super::bridge_protocol::BridgeHostStatusResponse {
                                 runtime_incarnation: responder_runtime_incarnation,
                                 members: Vec::new(),
-                                capabilities: host_stub_capabilities(),
+                                capabilities: declared_host_stub_capabilities(
+                                    &responder_declared_engine_version,
+                                ),
                             },
                         ))
                         .expect("serialize host status reply")
@@ -105430,6 +105499,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
         ambiguous_next_bind_rejection,
         reject_rebinds,
         bind_peer_id_override,
+        declared_engine_version,
     }
 }
 

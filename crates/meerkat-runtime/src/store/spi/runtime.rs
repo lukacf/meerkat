@@ -83,6 +83,7 @@ use meerkat_core::lifecycle::{InputId, RunBoundaryReceipt, RunId};
 use tokio::sync::RwLock;
 
 use super::SpiError;
+use super::handoff::{GateShareWait, GateWholeWait, LockKey};
 use super::realm::{
     ArmedScopes, FoldedRows, ScopeCell, ScopeDelta, ScopeFamily, ScopeGuard, ScopeId, ScopeState,
     SpiRealm,
@@ -118,6 +119,14 @@ use crate::store::{
 /// How often a cross-scope read waiting outside the gate's queue for a slow
 /// settle tries the gate again ([`SpiRuntimeStore::exclusive_gate`]).
 const SLOW_SETTLE_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The step a call's wait for a share of the gate is reported as when it
+/// lasts ([`meerkat_core::slow_await::warn_if_slow`]).
+const GATE_SHARE_WAIT_STEP: &str = "host store: wait for a share of the runtime store's gate";
+
+/// The step a cross-scope read's wait for the gate whole is reported as
+/// when it lasts.
+const GATE_WHOLE_WAIT_STEP: &str = "host store: wait for the runtime store's gate, whole";
 
 /// One runtime: a session scope. Its head pins the catalog entry, the
 /// machine lifecycle, the delivery authority and the boot facts; its rows
@@ -578,7 +587,9 @@ struct RuntimeAtBoot {
 /// on it. Nothing goes to memory and the scope is not marked loaded, so a
 /// read that fails or is dropped leaves the scope as the listing left it.
 /// The scope stays locked across the host reads, as every call's does; no
-/// read here waits for another lock while it holds it. `None` for a
+/// read here waits for another lock while it holds it. The cell is locked
+/// directly and its guard is dropped where the open drops it: the store does
+/// not exist yet, so no call can be queued for the scope. `None` for a
 /// quarantined runtime: the open's listing quarantined it (the read is
 /// skipped), or a read here met a typed conflict and quarantined it; its
 /// calls refuse typed, and the open goes on.
@@ -670,6 +681,11 @@ impl SpiRuntimeStore {
     ) -> Result<Self, SpiError> {
         realm.check_realm()?;
         let memory = InMemoryRuntimeStore::new_journaled();
+        // The open locks the cells of the families it claims directly, here
+        // and in `read_runtime_at_boot`, and drops each guard where it
+        // stands. No call can name these scopes before the store exists, so
+        // none is queued for them and none of these drops hands a scope on
+        // (see `super::handoff`).
         for cell in realm.claim(KEY_BINDING_FAMILY)? {
             let mut state = cell.lock().await;
             let Some(pinned) = record_at_boot(&realm, &mut state).await? else {
@@ -870,11 +886,13 @@ impl SpiRuntimeStore {
     pub async fn sessions_holding_segments(&self) -> Result<SegmentedSessions, RuntimeStoreError> {
         self.realm.check_realm().map_err(SpiError::into_read)?;
         let (ids, unnamed) = self.session_scopes();
-        let mut answers: Vec<(String, SessionDocuments)> =
-            futures::stream::iter(ids.into_iter().map(|id| self.examine_session(id)))
-                .buffer_unordered(BOOT_LOAD_CONCURRENCY)
-                .try_collect()
-                .await?;
+        let mut answers: Vec<(String, SessionDocuments)> = futures::stream::iter(
+            ids.into_iter()
+                .map(|id| self.examine_session("sessions_holding_segments", id)),
+        )
+        .buffer_unordered(BOOT_LOAD_CONCURRENCY)
+        .try_collect()
+        .await?;
         answers.sort_by(|left, right| left.0.cmp(&right.0));
         let mut found = SegmentedSessions {
             unnamed,
@@ -953,11 +971,13 @@ impl SpiRuntimeStore {
             .into_write());
         }
         let (ids, unnamed) = self.session_scopes();
-        let mut answers: Vec<(String, SessionDocuments)> =
-            futures::stream::iter(ids.into_iter().map(|id| self.save_session_whole(id)))
-                .buffer_unordered(BOOT_LOAD_CONCURRENCY)
-                .try_collect()
-                .await?;
+        let mut answers: Vec<(String, SessionDocuments)> = futures::stream::iter(
+            ids.into_iter()
+                .map(|id| self.save_session_whole("save_session_documents_whole", id)),
+        )
+        .buffer_unordered(BOOT_LOAD_CONCURRENCY)
+        .try_collect()
+        .await?;
         answers.sort_by(|left, right| left.0.cmp(&right.0));
         let mut report = WholeDocumentsReport {
             unnamed,
@@ -999,13 +1019,18 @@ impl SpiRuntimeStore {
     /// Lock one session's scope for a call over every session, without
     /// loading its body. The inner `Err` is the cause the call names the
     /// session with: its scope refuses. The outer one fails the whole call:
-    /// the realm refuses, or the writer cannot write now.
+    /// the realm refuses, or the writer cannot write now. `name` is the
+    /// calling method's, as for [`Self::call`].
     async fn lock_session(
         &self,
+        name: &'static str,
         id: &ScopeId,
         mutate: bool,
     ) -> Result<Result<ArmedScopes, String>, RuntimeStoreError> {
-        match self.locked(std::slice::from_ref(id), mutate, false).await {
+        match self
+            .locked(name, std::slice::from_ref(id), mutate, false)
+            .await
+        {
             Ok(scopes) => Ok(Ok(scopes)),
             Err(error @ RuntimeStoreError::ScopeRefused { .. }) => Ok(Err(error.to_string())),
             Err(error) => Err(error),
@@ -1052,12 +1077,14 @@ impl SpiRuntimeStore {
     }
 
     /// One session of [`Self::sessions_holding_segments`]: what its scope
-    /// holds, with its runtime id.
+    /// holds, with its runtime id. `name` is the calling method's, as for
+    /// [`Self::call`].
     async fn examine_session(
         &self,
+        name: &'static str,
         id: ScopeId,
     ) -> Result<(String, SessionDocuments), RuntimeStoreError> {
-        let mut scopes = match self.lock_session(&id, false).await? {
+        let mut scopes = match self.lock_session(name, &id, false).await? {
             Ok(scopes) => scopes,
             Err(cause) => return Ok((id.key, SessionDocuments::Refused(cause))),
         };
@@ -1076,12 +1103,14 @@ impl SpiRuntimeStore {
 
     /// One session of [`Self::save_session_documents_whole`]: its documents
     /// saved whole when its scope holds an entry of the segmented layout,
-    /// with its runtime id.
+    /// with its runtime id. `name` is the calling method's, as for
+    /// [`Self::call`].
     async fn save_session_whole(
         &self,
+        name: &'static str,
         id: ScopeId,
     ) -> Result<(String, SessionDocuments), RuntimeStoreError> {
-        let mut scopes = match self.lock_session(&id, true).await? {
+        let mut scopes = match self.lock_session(name, &id, true).await? {
             Ok(scopes) => scopes,
             Err(cause) => return Ok((id.key, SessionDocuments::Refused(cause))),
         };
@@ -1185,9 +1214,11 @@ impl SpiRuntimeStore {
     /// change, again after the lock waits), the locks, the poison checks,
     /// and each scope's body loaded when `bodies` asks. The gate travels
     /// with the scopes. Nothing is armed yet: dropping this future, or its
-    /// answer, changes nothing.
+    /// answer, changes nothing. `holder` is the name a call that waits for
+    /// one of these scopes is told.
     async fn locked(
         &self,
+        holder: &'static str,
         ids: &[ScopeId],
         mutate: bool,
         bodies: bool,
@@ -1199,14 +1230,16 @@ impl SpiRuntimeStore {
                 error.into_read()
             }
         };
-        let gate = Arc::clone(&self.gate).read_owned().await;
+        let gate = self.shared_gate().await;
+        // The share is with the scopes from here on: a call dropped while it
+        // waits below lets it go as a call that ends does.
+        let mut scopes = ArmedScopes::new(Arc::clone(&self.realm), Vec::new()).hold(gate);
         if mutate {
             self.realm.ensure_lease().await.map_err(refuse)?;
         } else {
             self.realm.check_realm().map_err(refuse)?;
         }
-        let guards = self.realm.lock_scopes(ids).await;
-        let mut scopes = ArmedScopes::new(Arc::clone(&self.realm), guards).hold(gate);
+        scopes.lock_for(holder, ids).await;
         for guard in scopes.guards_mut() {
             self.realm.check_scope(guard).map_err(refuse)?;
             if bodies {
@@ -1221,38 +1254,80 @@ impl SpiRuntimeStore {
         Ok(scopes)
     }
 
+    /// Take the store's gate shared, as every call does: at once when no
+    /// cross-scope read holds it or waits for it, and otherwise counted in
+    /// the realm's hand-over record while this call is in the gate's queue
+    /// ([`super::handoff`]). A wait that lasts is reported, with the call
+    /// that has the gate whole or waits to have it.
+    async fn shared_gate(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        let taken = self.realm.handoff().try_or_queue(
+            || Arc::clone(&self.gate).try_read_owned().ok(),
+            || LockKey::gate(&self.gate),
+        );
+        match taken {
+            Ok(share) => share,
+            Err(queued) => {
+                let wait = GateShareWait::new(self.realm.handoff(), &self.gate);
+                meerkat_core::slow_await::warn_if_slow(
+                    &wait,
+                    GATE_SHARE_WAIT_STEP,
+                    Box::pin(async {
+                        let share = queued
+                            .wait(Box::pin(Arc::clone(&self.gate).read_owned()))
+                            .await;
+                        wait.finish();
+                        share
+                    }),
+                )
+                .await
+            }
+        }
+    }
+
     /// Run one reading in-memory method under its scopes. See the module
-    /// documentation.
+    /// documentation. `name` is the calling method's: a call that waits for
+    /// one of these scopes is told it.
     ///
     /// Cancel safety: a read is not expected to change memory, and
     /// dropping this future then changes nothing. One that did change
     /// memory is committed like a mutation: from that change until its
     /// commit is handed to a task that owns the scopes, dropping this future
     /// poisons them ([`ArmedScopes`]).
-    async fn call<T, F>(&self, mode: Mode, ids: Vec<ScopeId>, op: F) -> Result<T, RuntimeStoreError>
+    async fn call<T, F>(
+        &self,
+        name: &'static str,
+        mode: Mode,
+        ids: Vec<ScopeId>,
+        op: F,
+    ) -> Result<T, RuntimeStoreError>
     where
         F: std::future::Future<Output = Result<T, RuntimeStoreError>> + Send,
         T: Send,
     {
-        let scopes = self.locked(&ids, false, mode == Mode::Read).await?;
+        let scopes = self.locked(name, &ids, false, mode == Mode::Read).await?;
         self.settle(scopes, op).await
     }
 
     /// Run one in-memory method that changes memory under its scopes and
     /// commit what it changed before answering. See the module
-    /// documentation.
+    /// documentation. `name` is the calling method's, as for [`Self::call`].
     ///
     /// Cancel safety: the method and its commit run on a task that owns the
     /// scopes from the arm on. Dropping this future before the hand-off
     /// changes nothing; after it the task runs the method, lands the batch
     /// and adopts it (or poisons) whether or not anyone still waits. The
     /// method therefore owns what it works on.
-    async fn mutate<T, F>(&self, ids: Vec<ScopeId>, op: F) -> Result<T, RuntimeStoreError>
+    async fn mutate<T, F>(
+        &self,
+        name: &'static str,
+        ids: Vec<ScopeId>,
+        op: F,
+    ) -> Result<T, RuntimeStoreError>
     where
         F: std::future::Future<Output = Result<T, RuntimeStoreError>> + Send + 'static,
         T: Send + 'static,
     {
-        let scopes = self.locked(&ids, true, true).await?;
+        let scopes = self.locked(name, &ids, true, true).await?;
         #[cfg(any(test, feature = "test-support"))]
         let _armed_caller = ListedScopesForTest::enter(
             &self.armed_callers,
@@ -1358,43 +1433,97 @@ impl SpiRuntimeStore {
     /// on the realm does not hold this gate. The read still runs only with
     /// the gate exclusive: no call is between its change of memory and its
     /// settle, so it never reads a batch whose outcome is unknown.
-    async fn exclusive_gate(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
-        let mut slow = self.realm.slow_settles();
-        loop {
-            if let Ok(gate) = self.gate.try_write() {
-                return gate;
-            }
-            if *slow.borrow_and_update() == 0 {
-                tokio::select! {
-                    biased;
-                    gate = self.gate.write() => return gate,
-                    // A settle turned slow: leave the queue. The watch's
-                    // guard stays inside this future (it is not `Send`).
-                    gone = async { slow.wait_for(|count| *count > 0).await.is_err() } => {
-                        if gone {
-                            return self.gate.write().await;
+    ///
+    /// While it is in the gate's queue the read is counted in the realm's
+    /// hand-over record ([`super::handoff`]); leaving the queue drops that
+    /// wait, on the release thread when calls are queued behind it.
+    ///
+    /// `name` is the calling method's: the record keeps it as the call that
+    /// has the gate whole, or waits to have it, and a call that waits for a
+    /// share is told it. The read's own wait, in the queue and outside it,
+    /// is reported when it lasts, with the call inside the gate that has
+    /// held a scope longest.
+    async fn exclusive_gate(&self, name: &'static str) -> WholeGate {
+        let taken = self.realm.handoff().try_whole(&self.gate, name, || {
+            Arc::clone(&self.gate).try_write_owned().ok()
+        });
+        if let Some(gate) = taken {
+            return self.whole(gate);
+        }
+        let waited = async {
+            let mut slow = self.realm.slow_settles();
+            // Once the settle count can change no more, the gate is waited
+            // for in its queue.
+            let mut settles_gone = false;
+            loop {
+                let taken = self.realm.handoff().try_whole(&self.gate, name, || {
+                    Arc::clone(&self.gate).try_write_owned().ok()
+                });
+                if let Some(gate) = taken {
+                    return self.whole(gate);
+                }
+                if settles_gone || *slow.borrow_and_update() == 0 {
+                    let queued =
+                        match self
+                            .realm
+                            .handoff()
+                            .try_or_queue_whole(&self.gate, name, || {
+                                Arc::clone(&self.gate).try_write_owned().ok()
+                            }) {
+                            Ok(gate) => return self.whole(gate),
+                            Err(queued) => queued,
+                        };
+                    let mut wait = queued.wait(Box::pin(Arc::clone(&self.gate).write_owned()));
+                    if settles_gone {
+                        return self.whole(wait.await);
+                    }
+                    tokio::select! {
+                        biased;
+                        gate = &mut wait => return self.whole(gate),
+                        // A settle turned slow: leave the queue. The watch's
+                        // guard stays inside this future (it is not `Send`).
+                        gone = async { slow.wait_for(|count| *count > 0).await.is_err() } => {
+                            if gone {
+                                return self.whole(wait.await);
+                            }
                         }
                     }
-                }
-            } else {
-                tokio::select! {
-                    changed = slow.changed() => {
-                        if changed.is_err() {
-                            return self.gate.write().await;
-                        }
+                } else {
+                    tokio::select! {
+                        changed = slow.changed() => settles_gone = changed.is_err(),
+                        () = tokio::time::sleep(SLOW_SETTLE_RETRY) => {}
                     }
-                    () = tokio::time::sleep(SLOW_SETTLE_RETRY) => {}
                 }
             }
+        };
+        let wait = GateWholeWait::new(self.realm.handoff(), &self.gate);
+        meerkat_core::slow_await::warn_if_slow(
+            &wait,
+            GATE_WHOLE_WAIT_STEP,
+            Box::pin(async {
+                let whole = waited.await;
+                wait.finish();
+                whole
+            }),
+        )
+        .await
+    }
+
+    fn whole(&self, gate: tokio::sync::OwnedRwLockWriteGuard<()>) -> WholeGate {
+        WholeGate {
+            realm: Arc::clone(&self.realm),
+            gate: Some(gate),
         }
     }
 
     /// A cross-scope read of the memory of `families`: exclusive gate (no
     /// commit in flight), and refused typed while the realm, or a scope of
     /// one of those families, is poisoned or quarantined
-    /// ([`SpiRealm::check_cross_scope_read_of`]).
+    /// ([`SpiRealm::check_cross_scope_read_of`]). `name` is the calling
+    /// method's, as for [`Self::exclusive_gate`].
     async fn cross_scope_read<T, F>(
         &self,
+        name: &'static str,
         families: &[ScopeFamily],
         op: F,
     ) -> Result<T, RuntimeStoreError>
@@ -1402,7 +1531,7 @@ impl SpiRuntimeStore {
         F: std::future::Future<Output = Result<T, RuntimeStoreError>> + Send,
         T: Send,
     {
-        let _gate = self.exclusive_gate().await;
+        let _gate = self.exclusive_gate(name).await;
         self.realm
             .check_cross_scope_read_of(families)
             .map_err(SpiError::into_read)?;
@@ -1419,15 +1548,17 @@ impl SpiRuntimeStore {
     /// never left out. A quarantined runtime the realm cannot name by its id
     /// (its store name hashes the id, and no call named it yet) comes in the
     /// third part, by its scope's name: the read answers every other runtime.
+    /// `name` is the calling method's, as for [`Self::exclusive_gate`].
     async fn cross_scope_read_per_runtime<T, F>(
         &self,
+        name: &'static str,
         op: F,
     ) -> Result<(T, Vec<(ScopeId, RefusedScope)>, Vec<RefusedScope>), RuntimeStoreError>
     where
         F: std::future::Future<Output = Result<T, RuntimeStoreError>> + Send,
         T: Send,
     {
-        let _gate = self.exclusive_gate().await;
+        let _gate = self.exclusive_gate(name).await;
         self.realm.check_realm().map_err(SpiError::into_read)?;
         let (refused, unnamed) = self.realm.refused_scopes_of(RUNTIME_FAMILY);
         let answer = Self::read_memory(op).await?;
@@ -1534,12 +1665,24 @@ impl SpiRuntimeStore {
                     .join(", ")
             );
             for id in &stray {
-                match self.realm.cell(id).try_lock() {
+                let cell = self.realm.cell(id);
+                // Taken and let go through the realm's record, as every
+                // scope a call holds. The take is a try: this call does not
+                // wait for the scope, and a scope that is taken poisons the
+                // realm (the refused take is dropped at once, which takes it
+                // out of the record's count). The release hands the scope to
+                // a call that queued for it meanwhile where that call can
+                // run.
+                match self.realm.handoff().try_or_queue_scope(id, &cell, None) {
                     Ok(mut state) => {
                         self.realm
                             .poison_scope(&mut state, ScopePoisonCause::StrayTouch, &cause);
+                        self.realm.handoff().release(vec![state], None);
                     }
-                    Err(_) => return Err(self.realm.poison_all(cause)),
+                    Err(refused) => {
+                        drop(refused);
+                        return Err(self.realm.poison_all(cause));
+                    }
                 }
             }
             return Err(SpiError::Misuse(cause));
@@ -1592,9 +1735,11 @@ impl SpiRuntimeStore {
 
     /// Lock one mob's host record scopes: gate shared, self-fence (again
     /// after the locks for a change), locks, poison checks. The gate
-    /// travels with the scopes.
+    /// travels with the scopes. `name` is the calling method's, as for
+    /// [`Self::call`].
     async fn mob_host_scopes(
         &self,
+        name: &'static str,
         ids: &[ScopeId],
         mutate: bool,
     ) -> Result<ArmedScopes, RuntimeStoreError> {
@@ -1605,14 +1750,14 @@ impl SpiRuntimeStore {
                 error.into_read()
             }
         };
-        let gate = Arc::clone(&self.gate).read_owned().await;
+        let gate = self.shared_gate().await;
+        let mut scopes = ArmedScopes::new(Arc::clone(&self.realm), Vec::new()).hold(gate);
         if mutate {
             self.realm.ensure_lease().await.map_err(refuse)?;
         } else {
             self.realm.check_realm().map_err(refuse)?;
         }
-        let guards = self.realm.lock_scopes(ids).await;
-        let scopes = ArmedScopes::new(Arc::clone(&self.realm), guards).hold(gate);
+        scopes.lock_for(name, ids).await;
         for guard in scopes.guards() {
             self.realm.check_scope(guard).map_err(refuse)?;
         }
@@ -1794,10 +1939,68 @@ impl SpiRuntimeStore {
             .is_loaded()
     }
 
+    /// Hold the in-memory image's lock, as any in-memory step does while it
+    /// runs.
+    pub(crate) async fn hold_image_lock_for_test(&self) -> impl Drop + '_ {
+        self.memory.hold_state_lock_for_test().await
+    }
+
+    /// Lock `ids` as a reading call does, the gate shared and the scopes,
+    /// until the answer is dropped.
+    pub(crate) async fn locked_for_test(
+        &self,
+        ids: &[ScopeId],
+    ) -> Result<ArmedScopes, RuntimeStoreError> {
+        self.locked("locked_for_test", ids, false, false).await
+    }
+
+    /// Hold the gate whole, as a cross-scope read does while it runs.
+    pub(crate) async fn hold_whole_gate_for_test(&self) -> impl Drop + Send + '_ {
+        self.exclusive_gate("hold_whole_gate_for_test").await
+    }
+
+    /// What the commit of a call that holds `guards` answers when the call
+    /// changed the runtime `stray`, whose scope it did not lock. No call of
+    /// the store does that; the commit refuses it and poisons the scope.
+    pub(crate) async fn prepare_commit_of_a_stray_touch_for_test(
+        &self,
+        guards: &[ScopeGuard],
+        stray: &str,
+    ) -> Result<(), SpiError> {
+        let mut touches = Touches::default();
+        touches.whole.insert((
+            TouchScope::Runtime(stray.to_string()),
+            journal::Group::InputStates,
+        ));
+        self.prepare_commit(guards, &touches).await.map(|_| ())
+    }
+
+    /// The method that has the gate whole, and the method that has waited
+    /// longest to have it whole, as the realm's hand-over record keeps them.
+    pub(crate) fn whole_gate_calls_for_test(&self) -> (Option<&'static str>, Option<&'static str>) {
+        self.realm.handoff().whole_of_gate(&self.gate)
+    }
+
     /// Whether the adapter holds a record of the manifests a runtime's
     /// scope keeps.
     pub(crate) fn manifests_recorded_for_test(&self, runtime_id: &str) -> bool {
         self.documents.recorded_for_test(runtime_id)
+    }
+}
+
+/// The store's gate held whole. It is let go through the realm's hand-over
+/// record: in place when no call is queued for the gate, on the release
+/// thread otherwise ([`super::handoff`]).
+struct WholeGate {
+    realm: Arc<SpiRealm>,
+    gate: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+}
+
+impl Drop for WholeGate {
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            self.realm.handoff().release_whole(gate);
+        }
     }
 }
 
@@ -1806,7 +2009,7 @@ impl SpiRuntimeStore {
 /// a controller visits the runtimes.
 struct SpiControllerCustody<'a> {
     inner: Box<dyn crate::store::RuntimeStoreControllerCustody + 'a>,
-    _gate: tokio::sync::RwLockWriteGuard<'a, ()>,
+    _gate: WholeGate,
 }
 
 impl crate::store::RuntimeStoreControllerCustody for SpiControllerCustody<'_> {
@@ -1831,9 +2034,18 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         self.realm
             .check_cross_scope_read_of(&[RUNTIME_FAMILY])
             .map_err(SpiError::into_write)?;
-        let gate = self.gate.try_write().map_err(|_| {
-            RuntimeStoreError::WriteFailed("controller administration memory writer is busy".into())
-        })?;
+        let gate = self
+            .realm
+            .handoff()
+            .try_whole(&self.gate, "try_controller_mutation_custody", || {
+                Arc::clone(&self.gate).try_write_owned().ok()
+            })
+            .ok_or_else(|| {
+                RuntimeStoreError::WriteFailed(
+                    "controller administration memory writer is busy".into(),
+                )
+            })?;
+        let gate = self.whole(gate);
         let inner =
             <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::try_controller_mutation_custody(
                 &self.memory,
@@ -1873,7 +2085,8 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
                 <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::activate_head_canonical_runtime_authority(&memory, authority).await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("activate_head_canonical_runtime_authority", ids, step)
+            .await
     }
 
     async fn write_prepared_head_canonical_provisional_tail(
@@ -1889,7 +2102,8 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
                 <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::write_prepared_head_canonical_provisional_tail(&memory, &runtime_id, prepared).await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("write_prepared_head_canonical_provisional_tail", ids, step)
+            .await
     }
 
     async fn load_head_canonical_provisional_tail(
@@ -1897,7 +2111,7 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<meerkat_core::HeadCanonicalProvisionalTailAuthority>, RuntimeStoreError>
     {
-        self.call(Mode::Read, vec![runtime_id_scope(runtime_id)], <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_head_canonical_provisional_tail(&self.memory, runtime_id)).await
+        self.call("load_head_canonical_provisional_tail", Mode::Read, vec![runtime_id_scope(runtime_id)], <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_head_canonical_provisional_tail(&self.memory, runtime_id)).await
     }
 
     async fn discard_head_canonical_provisional_tail(
@@ -1914,7 +2128,8 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
                 <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::discard_head_canonical_provisional_tail(&memory, &runtime_id, &expected).await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("discard_head_canonical_provisional_tail", ids, step)
+            .await
     }
 
     async fn load_durable_tail_recovery_source(
@@ -1922,6 +2137,7 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<crate::store::PreparedDurableTailRecoverySource>, RuntimeStoreError> {
         self.call(
+            "load_durable_tail_recovery_source",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_durable_tail_recovery_source(
@@ -1945,7 +2161,8 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
                 <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::commit_prepared_session_boundary_execution(&memory, &runtime_id, execution).await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("commit_prepared_session_boundary_execution", ids, step)
+            .await
     }
 
     async fn load_durable_tail_recovery_receipts(
@@ -1953,7 +2170,7 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
         run_id: &RunId,
     ) -> Result<Vec<crate::store::PreparedRecoveryReceiptSource>, RuntimeStoreError> {
-        self.call(Mode::Read, vec![runtime_id_scope(runtime_id)], <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_durable_tail_recovery_receipts(&self.memory, runtime_id, run_id)).await
+        self.call("load_durable_tail_recovery_receipts", Mode::Read, vec![runtime_id_scope(runtime_id)], <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_durable_tail_recovery_receipts(&self.memory, runtime_id, run_id)).await
     }
 
     async fn load_committed_recovery_boundary(
@@ -1962,6 +2179,7 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         candidate_id: &str,
     ) -> Result<Option<crate::store::CommittedRecoveryBoundary>, RuntimeStoreError> {
         self.call(
+            "load_committed_recovery_boundary",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_committed_recovery_boundary(
@@ -1978,6 +2196,7 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<WholeBlobStoreAuthority>, RuntimeStoreError> {
         self.call(
+            "load_whole_blob_store_authority",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_whole_blob_store_authority(
@@ -1993,6 +2212,7 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<RuntimeSessionAuthority>, RuntimeStoreError> {
         self.call(
+            "load_session_boundary_authority",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_session_boundary_authority(
@@ -2008,6 +2228,7 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<RuntimeSessionResumeObservation, RuntimeStoreError> {
         self.call(
+            "load_session_resume_observation",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_session_resume_observation(
@@ -2030,14 +2251,15 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
                 <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::delete_runtime_session_catalog_entry(&memory, &runtime_id).await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("delete_runtime_session_catalog_entry", ids, step)
+            .await
     }
 
     async fn load_runtime_session_catalog_entry(
         &self,
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<crate::store::RuntimeSessionCatalogEntry>, RuntimeStoreError> {
-        self.call(Mode::ReadPinned, vec![runtime_id_scope(runtime_id)], <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_runtime_session_catalog_entry(&self.memory, runtime_id)).await
+        self.call("load_runtime_session_catalog_entry", Mode::ReadPinned, vec![runtime_id_scope(runtime_id)], <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_runtime_session_catalog_entry(&self.memory, runtime_id)).await
     }
 
     /// Answered from memory as a cross-scope read of the runtimes. A poisoned
@@ -2049,7 +2271,7 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         &self,
         filter: meerkat_core::SessionFilter,
     ) -> Result<Vec<crate::store::RuntimeSessionCatalogEntry>, RuntimeStoreError> {
-        self.cross_scope_read(&[RUNTIME_FAMILY], <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::list_runtime_session_catalog_entries(&self.memory, filter)).await
+        self.cross_scope_read("list_runtime_session_catalog_entries", &[RUNTIME_FAMILY], <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::list_runtime_session_catalog_entries(&self.memory, filter)).await
     }
 
     async fn load_committed_whole_blob_bytes(
@@ -2057,6 +2279,7 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<(Arc<Vec<u8>>, WholeBlobStoreAuthority)>, RuntimeStoreError> {
         self.call(
+            "load_committed_whole_blob_bytes",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_committed_whole_blob_bytes(
@@ -2071,7 +2294,7 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         &self,
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<CommittedWholeBlobSnapshot>, RuntimeStoreError> {
-        self.call(Mode::Read, vec![runtime_id_scope(runtime_id)], <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_committed_whole_blob_snapshot(&self.memory, runtime_id)).await
+        self.call("load_committed_whole_blob_snapshot", Mode::Read, vec![runtime_id_scope(runtime_id)], <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_committed_whole_blob_snapshot(&self.memory, runtime_id)).await
     }
 
     async fn commit_prepared_whole_blob_snapshot_cas(
@@ -2087,7 +2310,8 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
                 <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::commit_prepared_whole_blob_snapshot_cas(&memory, &runtime_id, prepared).await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("commit_prepared_whole_blob_snapshot_cas", ids, step)
+            .await
     }
 
     async fn write_prepared_whole_blob_provisional_tail(
@@ -2103,7 +2327,8 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
                 <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::write_prepared_whole_blob_provisional_tail(&memory, &runtime_id, prepared).await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("write_prepared_whole_blob_provisional_tail", ids, step)
+            .await
     }
 
     async fn load_whole_blob_provisional_tail(
@@ -2111,6 +2336,7 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<CommittedWholeBlobProvisionalTail>, RuntimeStoreError> {
         self.call(
+            "load_whole_blob_provisional_tail",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_whole_blob_provisional_tail(
@@ -2135,7 +2361,8 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
                 <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::discard_whole_blob_provisional_tail(&memory, &runtime_id, &expected).await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("discard_whole_blob_provisional_tail", ids, step)
+            .await
     }
 }
 
@@ -2210,7 +2437,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("commit_prepared_session_boundary_with_fence", ids, step)
+            .await
     }
 
     fn supports_compaction_projection_outbox(&self) -> bool {
@@ -2230,6 +2458,7 @@ impl RuntimeStore for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<RuntimeDeliveryAuthorityRecord>, RuntimeStoreError> {
         self.call(
+            "load_runtime_delivery_authority",
             Mode::ReadPinned,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::load_runtime_delivery_authority(
@@ -2246,6 +2475,7 @@ impl RuntimeStore for SpiRuntimeStore {
         delivery_id: &str,
     ) -> Result<Option<RuntimeDeliveryStoreRecord>, RuntimeStoreError> {
         self.call(
+            "load_runtime_delivery_record",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::load_runtime_delivery_record(
@@ -2279,7 +2509,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("compare_and_swap_runtime_delivery_authority", ids, step)
+            .await
     }
 
     async fn load_continuation_key_binding(
@@ -2288,6 +2519,7 @@ impl RuntimeStore for SpiRuntimeStore {
         key: &str,
     ) -> Result<Option<ContinuationKeyBinding>, RuntimeStoreError> {
         self.call(
+            "load_continuation_key_binding",
             Mode::ReadPinned,
             vec![key_binding_scope(owner, key)],
             <InMemoryRuntimeStore as RuntimeStore>::load_continuation_key_binding(
@@ -2305,6 +2537,7 @@ impl RuntimeStore for SpiRuntimeStore {
         delivery_id: &str,
     ) -> Result<Option<ContinuationAdmission>, RuntimeStoreError> {
         self.call(
+            "load_continuation_admission",
             Mode::Read,
             vec![runtime_id_scope(address)],
             <InMemoryRuntimeStore as RuntimeStore>::load_continuation_admission(
@@ -2337,7 +2570,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("transition_continuation_admission", ids, step)
+            .await
     }
 
     async fn compare_and_swap_runtime_delivery_authority_with_key_binding(
@@ -2359,7 +2593,12 @@ impl RuntimeStore for SpiRuntimeStore {
                 <InMemoryRuntimeStore as RuntimeStore>::compare_and_swap_runtime_delivery_authority_with_key_binding(&memory, &runtime_id, expected_revision, replacement, inserted_delivery, binding).await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate(
+            "compare_and_swap_runtime_delivery_authority_with_key_binding",
+            ids,
+            step,
+        )
+        .await
     }
 
     /// Answered from memory as a cross-scope read of the runtimes: refused
@@ -2371,6 +2610,7 @@ impl RuntimeStore for SpiRuntimeStore {
         &self,
     ) -> Result<Vec<(LogicalRuntimeId, RuntimeDeliveryAuthorityRecord)>, RuntimeStoreError> {
         self.cross_scope_read(
+            "list_runtime_delivery_authorities",
             &[RUNTIME_FAMILY],
             <InMemoryRuntimeStore as RuntimeStore>::list_runtime_delivery_authorities(&self.memory),
         )
@@ -2389,6 +2629,7 @@ impl RuntimeStore for SpiRuntimeStore {
     ) -> Result<RuntimeDeliveryAuthorityListing, RuntimeStoreError> {
         let (mut records, refused, unnamed) = self
             .cross_scope_read_per_runtime(
+                "list_runtime_delivery_authorities_or_unavailable",
                 <InMemoryRuntimeStore as RuntimeStore>::list_runtime_delivery_authorities(
                     &self.memory,
                 ),
@@ -2436,6 +2677,7 @@ impl RuntimeStore for SpiRuntimeStore {
     ) -> Result<Vec<LogicalRuntimeId>, RuntimeStoreError> {
         let (mut listed, refused, _unnamed) = self
             .cross_scope_read_per_runtime(
+                "list_runtimes_with_recovery_work",
                 <InMemoryRuntimeStore as RuntimeStore>::list_runtimes_with_recovery_work(
                     &self.memory,
                 ),
@@ -2463,6 +2705,7 @@ impl RuntimeStore for SpiRuntimeStore {
         limit: usize,
     ) -> Result<Vec<RuntimeDeliveryStoreRecord>, RuntimeStoreError> {
         self.call(
+            "list_runtime_delivery_records",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::list_runtime_delivery_records(
@@ -2517,7 +2760,7 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("commit_session_snapshot", ids, step).await
     }
 
     /// An import is one in-memory call, so it lands as one host batch
@@ -2543,7 +2786,7 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("import_whole_blob_session", ids, step).await
     }
 
     async fn commit_prepared_whole_blob_rewrite_boundary(
@@ -2564,7 +2807,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("commit_prepared_whole_blob_rewrite_boundary", ids, step)
+            .await
     }
 
     /// Forwarded with the re-base itself: the in-memory store implements it,
@@ -2595,7 +2839,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("commit_prepared_whole_blob_run_rebase", ids, step)
+            .await
     }
 
     async fn atomic_apply(
@@ -2622,7 +2867,7 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("atomic_apply", ids, step).await
     }
 
     async fn load_pending_compaction_projections(
@@ -2630,6 +2875,7 @@ impl RuntimeStore for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Vec<meerkat_core::CompactionProjectionIntent>, RuntimeStoreError> {
         self.call(
+            "load_pending_compaction_projections",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::load_pending_compaction_projections(
@@ -2659,7 +2905,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("mark_compaction_projection_finalized", ids, step)
+            .await
     }
 
     async fn atomic_apply_with_machine_lifecycle(
@@ -2688,7 +2935,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("atomic_apply_with_machine_lifecycle", ids, step)
+            .await
     }
 
     async fn load_input_states(
@@ -2696,6 +2944,7 @@ impl RuntimeStore for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Vec<InputStateRow>, RuntimeStoreError> {
         self.call(
+            "load_input_states",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::load_input_states(&self.memory, runtime_id),
@@ -2710,6 +2959,7 @@ impl RuntimeStore for SpiRuntimeStore {
         sequence: u64,
     ) -> Result<Option<RunBoundaryReceipt>, RuntimeStoreError> {
         self.call(
+            "load_boundary_receipt",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::load_boundary_receipt(
@@ -2728,6 +2978,7 @@ impl RuntimeStore for SpiRuntimeStore {
         run_id: &RunId,
     ) -> Result<Vec<RunBoundaryReceipt>, RuntimeStoreError> {
         self.call(
+            "load_committed_boundary_receipts",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::load_committed_boundary_receipts(
@@ -2744,6 +2995,7 @@ impl RuntimeStore for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<PreparedRecoveryInputSnapshot, RuntimeStoreError> {
         self.call(
+            "load_input_states_with_versions",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::load_input_states_with_versions(
@@ -2759,6 +3011,7 @@ impl RuntimeStore for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<Arc<Vec<u8>>>, RuntimeStoreError> {
         self.call(
+            "load_session_snapshot",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::load_session_snapshot(&self.memory, runtime_id),
@@ -2779,7 +3032,7 @@ impl RuntimeStore for SpiRuntimeStore {
                     .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("clear_session_snapshot", ids, step).await
     }
 
     async fn replace_session_snapshot_if_current(
@@ -2803,7 +3056,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("replace_session_snapshot_if_current", ids, step)
+            .await
     }
 
     async fn clear_session_snapshot_if_current(
@@ -2825,7 +3079,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("clear_session_snapshot_if_current", ids, step)
+            .await
     }
 
     async fn is_runtime_projection_quarantined(
@@ -2833,6 +3088,7 @@ impl RuntimeStore for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<bool, RuntimeStoreError> {
         self.call(
+            "is_runtime_projection_quarantined",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::is_runtime_projection_quarantined(
@@ -2862,7 +3118,7 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("persist_input_state", ids, step).await
     }
 
     async fn persist_input_states_atomically(
@@ -2884,7 +3140,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("persist_input_states_atomically", ids, step)
+            .await
     }
 
     async fn compare_and_swap_input_states_atomically(
@@ -2909,7 +3166,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("compare_and_swap_input_states_atomically", ids, step)
+            .await
     }
 
     async fn compare_and_swap_input_states_atomically_with_fence(
@@ -2929,7 +3187,12 @@ impl RuntimeStore for SpiRuntimeStore {
                 <InMemoryRuntimeStore as RuntimeStore>::compare_and_swap_input_states_atomically_with_fence(&memory, &runtime_id, &expected, &replacements, write_fence).await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate(
+            "compare_and_swap_input_states_atomically_with_fence",
+            ids,
+            step,
+        )
+        .await
     }
 
     async fn compare_and_swap_recovery_input_states_atomically(
@@ -2947,7 +3210,12 @@ impl RuntimeStore for SpiRuntimeStore {
                 <InMemoryRuntimeStore as RuntimeStore>::compare_and_swap_recovery_input_states_atomically(&memory, &runtime_id, expected_revision, &mutations).await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate(
+            "compare_and_swap_recovery_input_states_atomically",
+            ids,
+            step,
+        )
+        .await
     }
 
     async fn compare_and_swap_recovery_input_states_atomically_with_fence(
@@ -2966,7 +3234,12 @@ impl RuntimeStore for SpiRuntimeStore {
                 <InMemoryRuntimeStore as RuntimeStore>::compare_and_swap_recovery_input_states_atomically_with_fence(&memory, &runtime_id, expected_revision, &mutations, write_fence).await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate(
+            "compare_and_swap_recovery_input_states_atomically_with_fence",
+            ids,
+            step,
+        )
+        .await
     }
 
     async fn load_input_state(
@@ -2975,6 +3248,7 @@ impl RuntimeStore for SpiRuntimeStore {
         input_id: &InputId,
     ) -> Result<Option<StoredInputState>, RuntimeStoreError> {
         self.call(
+            "load_input_state",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::load_input_state(
@@ -2992,6 +3266,7 @@ impl RuntimeStore for SpiRuntimeStore {
         key: &IdempotencyKey,
     ) -> Result<Option<ExactInputStateObservation>, RuntimeStoreError> {
         self.call(
+            "load_input_state_by_idempotency_key",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::load_input_state_by_idempotency_key(
@@ -3009,6 +3284,7 @@ impl RuntimeStore for SpiRuntimeStore {
         input_ids: &[InputId],
     ) -> Result<Vec<Option<StoredInputState>>, RuntimeStoreError> {
         self.call(
+            "load_input_states_by_ids",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::load_input_states_by_ids(
@@ -3027,6 +3303,7 @@ impl RuntimeStore for SpiRuntimeStore {
         limit: usize,
     ) -> Result<Vec<InputId>, RuntimeStoreError> {
         self.call(
+            "load_pending_terminal_owner_ids_page",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::load_pending_terminal_owner_ids_page(
@@ -3044,6 +3321,7 @@ impl RuntimeStore for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<MachineLifecycleObservation, RuntimeStoreError> {
         self.call(
+            "observe_machine_lifecycle",
             Mode::ReadPinned,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::observe_machine_lifecycle(
@@ -3074,7 +3352,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("compare_and_swap_machine_lifecycle", ids, step)
+            .await
     }
 
     async fn compare_and_swap_machine_lifecycle_with_fence(
@@ -3092,7 +3371,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 <InMemoryRuntimeStore as RuntimeStore>::compare_and_swap_machine_lifecycle_with_fence(&memory, &runtime_id, expected, replacement, write_fence).await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("compare_and_swap_machine_lifecycle_with_fence", ids, step)
+            .await
     }
 
     async fn load_machine_lifecycle_record(
@@ -3100,6 +3380,7 @@ impl RuntimeStore for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<Vec<u8>>, RuntimeStoreError> {
         self.call(
+            "load_machine_lifecycle_record",
             Mode::ReadPinned,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::load_machine_lifecycle_record(
@@ -3131,7 +3412,7 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("commit_machine_lifecycle", ids, step).await
     }
 
     async fn commit_unregister_finalization(
@@ -3152,7 +3433,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("commit_unregister_finalization", ids, step)
+            .await
     }
 
     async fn persist_ops_lifecycle(
@@ -3174,7 +3456,7 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("persist_ops_lifecycle", ids, step).await
     }
 
     async fn initialize_ops_lifecycle_if_absent(
@@ -3196,7 +3478,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("initialize_ops_lifecycle_if_absent", ids, step)
+            .await
     }
 
     async fn load_ops_lifecycle(
@@ -3204,6 +3487,7 @@ impl RuntimeStore for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<PersistedOpsSnapshot>, RuntimeStoreError> {
         self.call(
+            "load_ops_lifecycle",
             Mode::Read,
             vec![runtime_id_scope(runtime_id)],
             <InMemoryRuntimeStore as RuntimeStore>::load_ops_lifecycle(&self.memory, runtime_id),
@@ -3224,7 +3508,7 @@ impl RuntimeStore for SpiRuntimeStore {
                     .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("delete_ops_lifecycle", ids, step).await
     }
 
     async fn admit_direct_member_incarnation_high_water(
@@ -3249,7 +3533,8 @@ impl RuntimeStore for SpiRuntimeStore {
                 .await
             }
         };
-        self.mutate(ids, step).await
+        self.mutate("admit_direct_member_incarnation_high_water", ids, step)
+            .await
     }
 
     // Mob host bindings and revocations: the adapter's own record
@@ -3264,7 +3549,11 @@ impl RuntimeStore for SpiRuntimeStore {
         mob_id: &str,
     ) -> Result<Option<Vec<u8>>, RuntimeStoreError> {
         let _scopes = self
-            .mob_host_scopes(&[mob_host_binding_scope(mob_id)], false)
+            .mob_host_scopes(
+                "load_mob_host_binding",
+                &[mob_host_binding_scope(mob_id)],
+                false,
+            )
             .await?;
         Ok(lock_records(&self.mob_host).bindings.get(mob_id).cloned())
     }
@@ -3273,7 +3562,7 @@ impl RuntimeStore for SpiRuntimeStore {
     /// refused typed only while a binding record scope is poisoned or
     /// quarantined.
     async fn list_mob_host_bindings(&self) -> Result<Vec<(String, Vec<u8>)>, RuntimeStoreError> {
-        let _gate = self.exclusive_gate().await;
+        let _gate = self.exclusive_gate("list_mob_host_bindings").await;
         self.realm
             .check_cross_scope_read_of(&[MOB_HOST_BINDING_FAMILY])
             .map_err(SpiError::into_read)?;
@@ -3292,7 +3581,11 @@ impl RuntimeStore for SpiRuntimeStore {
         let binding = mob_host_binding_scope(mob_id);
         let revocation = mob_host_revocation_scope(mob_id);
         let scopes = self
-            .mob_host_scopes(&[binding.clone(), revocation.clone()], true)
+            .mob_host_scopes(
+                "put_mob_host_binding_if_absent",
+                &[binding.clone(), revocation.clone()],
+                true,
+            )
             .await?;
         if lock_records(&self.mob_host).bindings.contains_key(mob_id) {
             return Ok(false);
@@ -3317,7 +3610,11 @@ impl RuntimeStore for SpiRuntimeStore {
     ) -> Result<bool, RuntimeStoreError> {
         let binding = mob_host_binding_scope(mob_id);
         let scopes = self
-            .mob_host_scopes(std::slice::from_ref(&binding), true)
+            .mob_host_scopes(
+                "compare_and_put_mob_host_binding",
+                std::slice::from_ref(&binding),
+                true,
+            )
             .await?;
         let matches = lock_records(&self.mob_host)
             .bindings
@@ -3343,7 +3640,11 @@ impl RuntimeStore for SpiRuntimeStore {
     ) -> Result<bool, RuntimeStoreError> {
         let binding = mob_host_binding_scope(mob_id);
         let scopes = self
-            .mob_host_scopes(std::slice::from_ref(&binding), true)
+            .mob_host_scopes(
+                "delete_mob_host_binding",
+                std::slice::from_ref(&binding),
+                true,
+            )
             .await?;
         let matches = lock_records(&self.mob_host)
             .bindings
@@ -3367,7 +3668,11 @@ impl RuntimeStore for SpiRuntimeStore {
         mob_id: &str,
     ) -> Result<Option<Vec<u8>>, RuntimeStoreError> {
         let _scopes = self
-            .mob_host_scopes(&[mob_host_revocation_scope(mob_id)], false)
+            .mob_host_scopes(
+                "load_mob_host_revocation",
+                &[mob_host_revocation_scope(mob_id)],
+                false,
+            )
             .await?;
         Ok(lock_records(&self.mob_host)
             .revocations
@@ -3379,7 +3684,7 @@ impl RuntimeStore for SpiRuntimeStore {
     /// exclusive: refused typed only while a revocation record scope is
     /// poisoned or quarantined.
     async fn list_mob_host_revocations(&self) -> Result<Vec<(String, Vec<u8>)>, RuntimeStoreError> {
-        let _gate = self.exclusive_gate().await;
+        let _gate = self.exclusive_gate("list_mob_host_revocations").await;
         self.realm
             .check_cross_scope_read_of(&[MOB_HOST_REVOCATION_FAMILY])
             .map_err(SpiError::into_read)?;
@@ -3399,7 +3704,11 @@ impl RuntimeStore for SpiRuntimeStore {
         let binding = mob_host_binding_scope(mob_id);
         let revocation = mob_host_revocation_scope(mob_id);
         let scopes = self
-            .mob_host_scopes(&[binding.clone(), revocation.clone()], true)
+            .mob_host_scopes(
+                "revoke_mob_host_binding",
+                &[binding.clone(), revocation.clone()],
+                true,
+            )
             .await?;
         let matches = lock_records(&self.mob_host)
             .bindings
@@ -3428,7 +3737,7 @@ impl RuntimeStore for SpiRuntimeStore {
 
     async fn load_tool_grant(&self, grant_id: &str) -> Result<Option<Vec<u8>>, RuntimeStoreError> {
         let _scopes = self
-            .mob_host_scopes(&[tool_grant_scope(grant_id)], false)
+            .mob_host_scopes("load_tool_grant", &[tool_grant_scope(grant_id)], false)
             .await?;
         Ok(lock_tool_grants(&self.tool_grants)
             .grants
@@ -3445,7 +3754,11 @@ impl RuntimeStore for SpiRuntimeStore {
         subject_key: &str,
     ) -> Result<Vec<(String, Vec<u8>)>, RuntimeStoreError> {
         let _scopes = self
-            .mob_host_scopes(&[tool_grant_audit_scope(subject_key)], false)
+            .mob_host_scopes(
+                "list_tool_grants",
+                &[tool_grant_audit_scope(subject_key)],
+                false,
+            )
             .await?;
         Ok(lock_tool_grants(&self.tool_grants)
             .grants
@@ -3474,7 +3787,11 @@ impl RuntimeStore for SpiRuntimeStore {
         let grant = tool_grant_scope(grant_id);
         let audit = tool_grant_audit_scope(subject_key);
         let mut scopes = self
-            .mob_host_scopes(&[grant.clone(), audit.clone()], true)
+            .mob_host_scopes(
+                "put_tool_grant_if_absent",
+                &[grant.clone(), audit.clone()],
+                true,
+            )
             .await?;
         if lock_tool_grants(&self.tool_grants)
             .grants
@@ -3535,7 +3852,11 @@ impl RuntimeStore for SpiRuntimeStore {
         let grant = tool_grant_scope(grant_id);
         let audit = tool_grant_audit_scope(subject_key);
         let mut scopes = self
-            .mob_host_scopes(&[grant.clone(), audit.clone()], true)
+            .mob_host_scopes(
+                "compare_and_put_tool_grant",
+                &[grant.clone(), audit.clone()],
+                true,
+            )
             .await?;
         let matches = lock_tool_grants(&self.tool_grants)
             .grants
@@ -3589,7 +3910,11 @@ impl RuntimeStore for SpiRuntimeStore {
         }
         let audit = tool_grant_audit_scope(subject_key);
         let mut scopes = self
-            .mob_host_scopes(std::slice::from_ref(&audit), true)
+            .mob_host_scopes(
+                "append_tool_grant_audit",
+                std::slice::from_ref(&audit),
+                true,
+            )
             .await?;
         self.ensure_tool_grant_audit_loaded(&mut scopes, subject_key, true)
             .await?;
@@ -3613,7 +3938,7 @@ impl RuntimeStore for SpiRuntimeStore {
     ) -> Result<Vec<(u64, Vec<u8>)>, RuntimeStoreError> {
         let audit = tool_grant_audit_scope(subject_key);
         let mut scopes = self
-            .mob_host_scopes(std::slice::from_ref(&audit), false)
+            .mob_host_scopes("read_tool_grant_audit", std::slice::from_ref(&audit), false)
             .await?;
         self.ensure_tool_grant_audit_loaded(&mut scopes, subject_key, false)
             .await?;

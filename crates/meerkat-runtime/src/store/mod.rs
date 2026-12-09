@@ -15,6 +15,7 @@ pub use execution_custody::{
 mod instruction_envelope_tests;
 pub mod memory;
 pub(crate) mod recovery_obligation;
+pub(crate) mod release_thread;
 pub mod spi;
 #[cfg(feature = "sqlite-store")]
 pub mod sqlite;

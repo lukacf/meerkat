@@ -13462,6 +13462,7 @@ impl MobBuilder {
                 external_peer_reciprocal_trust_targets: BTreeMap::new(),
                 host_binding_incarnations,
                 host_runtime_incarnations: BTreeMap::new(),
+                deferred_host_facts_refreshes: Default::default(),
                 next_peer_delivery_ticket: 0,
                 peer_delivery_tasks: tokio::task::JoinSet::new(),
                 peer_delivery_inflight: BTreeMap::new(),
@@ -14431,7 +14432,11 @@ pub(super) enum RetryableRestoreCause {
     /// durable provision whose session service could not serve it now: the
     /// session answered busy, or its store, its runtime authority, its
     /// external write authority or its provider credential could not be
-    /// had now, see [`retryable_durable_provision_failure`]):
+    /// had now, see [`retryable_durable_provision_failure`]; the session
+    /// actor that a release, a retirement or a stop of the member removed,
+    /// still ending at the bound of the restore's wait for it, see
+    /// [`previous_session_actor_still_ending`]; the session's identity still
+    /// held in the process with no live session of it):
     /// the member stays Dormant with its boot obligation owed, and its retry
     /// joins the work still in flight.
     RestoreUnavailable,
@@ -14670,6 +14675,60 @@ pub(super) fn session_error_is_retryable(error: &meerkat_core::service::SessionE
 #[cfg(feature = "runtime-adapter")]
 fn seat_create_failure_is_retryable(error: &MobError) -> bool {
     matches!(error, MobError::SessionError(error) if session_error_is_retryable(error))
+}
+
+/// Whether `rejection` is what a failed first create left of a seat's
+/// session: the store holds no session authority for it and no catalog
+/// entry of it, so no session document stands for it now, and what the
+/// store does hold is the lifecycle row of the session's runtime, in a
+/// state that is neither retired nor destroyed.
+///
+/// A seat's first create comes after the seat's runtime registration was
+/// prepared. When the create fails, for whatever cause, its rollback
+/// unregisters that registration, and the unregister writes the runtime's
+/// lifecycle row, which is never deleted. The session's owner then answers
+/// a resume verdict for the session with a contradiction: durable rows and
+/// no body.
+///
+/// This is read from the rejection's typed authority and runtime state,
+/// never from its kind alone and never from its text. The owner issues the
+/// same kind for a loaded body that disagrees with its lifecycle: a
+/// committed document has a session authority, and an archived one a
+/// catalog entry or a retired or destroyed runtime. A document the store
+/// never issued an authority for is not told apart from no document here;
+/// under a seat that is still unborn it can only be what this seat's own
+/// unfinished create wrote.
+///
+/// These rows cannot say that no document was ever committed: a committed
+/// snapshot can be removed again (a quarantine clears it). That is what
+/// MobMachine's record says, and only the restore of a seat it records as
+/// unborn asks. By that record no build has created the seat's session, so
+/// these rows are no lost session, and the seat's first create goes on over
+/// them. For a born session the same rows are a session whose body is gone,
+/// and its restore stays refused.
+#[cfg(feature = "runtime-adapter")]
+fn rejection_is_failed_first_create_leftover(
+    rejection: &super::session_service::SessionResumeRejection,
+) -> bool {
+    use super::session_service::ResumeRejectionKind;
+
+    rejection.kind == ResumeRejectionKind::ContradictoryDurableAuthority
+        && !matches!(
+            rejection.runtime_state,
+            Some(meerkat_runtime::RuntimeState::Retired | meerkat_runtime::RuntimeState::Destroyed)
+        )
+        && rejection
+            .authority
+            .observation
+            .as_ref()
+            .is_some_and(|observation| {
+                observation.session_authority().is_none()
+                    && observation.catalog_entry().is_none()
+                    && matches!(
+                        observation.lifecycle(),
+                        meerkat_runtime::store::MachineLifecycleObservation::Decoded { .. }
+                    )
+            })
 }
 
 #[cfg(feature = "runtime-adapter")]
@@ -15364,6 +15423,45 @@ async fn apply_member_restore_step(
     apply_member_restore_plan(ctx, commit, successors, &candidate.entry, plan).await
 }
 
+/// Join the exit of the session actor that a release, a retirement or a stop
+/// of the member removed in this process, before the member's durable
+/// session `bridge_session_id` is resumed. In a process that removed no
+/// actor of the session (a boot) the service retains none and the join
+/// returns at once, as it does on a service that retains no removed actor.
+///
+/// The join is bounded by a retirement's whole budget
+/// ([`super::provisioner::MEMBER_RETIRE_TOTAL_TIMEOUT`]), the time the
+/// removal itself was given. `Some(reason)` says the actor was still ending
+/// at the bound: the member's restore ends retryable
+/// ([`RetryableRestoreCause::RestoreUnavailable`]) with no resume verdict
+/// read and nothing provisioned, and the member's next wake joins the exit
+/// again. A wake holds its member's effect slot while it waits here, and
+/// nothing of the mob's actor. A start waits here in its restore pass: the
+/// member's plan keeps one of the pass's places
+/// ([`MobBuilder::with_resume_restore_concurrency`]) and the members after
+/// it in roster order are applied only after it, so the start answers later
+/// by up to one bound for each member that waits here; members that wait
+/// at the same time share it.
+#[cfg(feature = "runtime-adapter")]
+async fn previous_session_actor_still_ending(
+    session_service: &dyn MobSessionService,
+    bridge_session_id: &SessionId,
+) -> Option<String> {
+    let bound = super::provisioner::MEMBER_RETIRE_TOTAL_TIMEOUT;
+    tokio::time::timeout(
+        bound,
+        session_service.await_removed_actor_exit(bridge_session_id),
+    )
+    .await
+    .is_err()
+    .then(|| {
+        format!(
+            "the previous session actor of durable session '{bridge_session_id}' was still \
+             ending after {bound:?}; the session is resumed once it has ended"
+        )
+    })
+}
+
 /// Restore one member up to and including its provision, writing nothing
 /// another member's restore reads. Its MobMachine inputs are applied to its
 /// own fork of `base`; the plan says what its turn writes.
@@ -15824,15 +15922,34 @@ async fn restore_resumed_member_body(
         row_tool_overrides,
     };
 
-    let outcome = if matches!(entry.member_ref, MemberRef::Session { .. })
-        && session_service.supports_persistent_sessions()
-    {
+    let persistent_session = matches!(entry.member_ref, MemberRef::Session { .. })
+        && session_service.supports_persistent_sessions();
+    // A release, a retirement and a stop of the member answer once its
+    // registration is closed. The session actor they removed ends afterwards,
+    // and until its task has ended its agent still holds the session's
+    // identity claim: a restore that built the session in that stretch (the
+    // wake of a member released a moment earlier) was refused the identity
+    // with no live session to adopt. The restore joins that exit first, before
+    // it reads the session's resume verdict.
+    let previous_actor_still_ending = if persistent_session {
+        previous_session_actor_still_ending(session_service.as_ref(), &bridge_session_id).await
+    } else {
+        None
+    };
+    let outcome = if let Some(reason) = previous_actor_still_ending {
+        SeatedMemberRestoreOutcome::Retryable {
+            reason,
+            cause: RetryableRestoreCause::RestoreUnavailable,
+        }
+    } else if persistent_session {
         use super::session_service::ResumeRejectionKind;
 
         // Typed observation FIRST: Active and Revivable both flow into the
         // resumed provisioning/revival transaction below; only a genuinely
-        // ABSENT session may trigger the replacement search, or the create
-        // of a seat's unborn session;
+        // ABSENT session may trigger the replacement search, and only a
+        // seat's unborn session is created: where the session is absent, or
+        // where nothing stands for it but what a failed first create of the
+        // seat left;
         // archived-but-not-revivable is a typed refusal (the transcript is
         // intact on disk; rotating to a replacement session would silently
         // abandon it).
@@ -15928,19 +16045,17 @@ async fn restore_resumed_member_body(
                         cause: RetryableRestoreCause::ResumeAuthorityMoved,
                     };
                 }
+                // An unborn seat's session is created by the seat's first
+                // materialization, under the id the seat named. There is no
+                // session to resume: its owner answers that none exists, or
+                // that it holds only what a failed first create of the seat
+                // left ([`rejection_is_failed_first_create_leftover`]), which
+                // is no session either. A seat that finds a session an
+                // earlier create left is authorized above and adopts it.
                 super::session_service::SessionResumeVerdict::Rejected(rejection)
-                    if rejection.kind != ResumeRejectionKind::Absent =>
-                {
-                    let hold = rejection.durable_resume_hold();
-                    break SeatedMemberRestoreOutcome::Refused(
-                        super::handle::RestoreFailureDiagnostic {
-                            hold,
-                            ..member_restore_failure(&bridge_session_id, rejection.detail)
-                        },
-                    );
-                }
-                super::session_service::SessionResumeVerdict::Rejected(_)
-                    if seat_session_unborn =>
+                    if seat_session_unborn
+                        && (rejection.kind == ResumeRejectionKind::Absent
+                            || rejection_is_failed_first_create_leftover(&rejection)) =>
                 {
                     break SeatedMemberRestoreOutcome::Provision(Box::new(
                         provision_fresh_member_restore(
@@ -15953,6 +16068,17 @@ async fn restore_resumed_member_body(
                         )
                         .await?,
                     ));
+                }
+                super::session_service::SessionResumeVerdict::Rejected(rejection)
+                    if rejection.kind != ResumeRejectionKind::Absent =>
+                {
+                    let hold = rejection.durable_resume_hold();
+                    break SeatedMemberRestoreOutcome::Refused(
+                        super::handle::RestoreFailureDiagnostic {
+                            hold,
+                            ..member_restore_failure(&bridge_session_id, rejection.detail)
+                        },
+                    );
                 }
                 super::session_service::SessionResumeVerdict::Rejected(_) => {
                     break SeatedMemberRestoreOutcome::SuccessorNeeded {
@@ -16448,6 +16574,25 @@ async fn provision_durable_member_restore_body(
                     None => MemberRestoreProvisionOutcome::AlreadyLive {
                         bridge_session_id: bridge_session_id.clone(),
                     },
+                }
+            } else if identity_in_use {
+                // The build was refused this session's identity and no
+                // session of it is live to adopt: another holder in this
+                // process still has the identity, and the restore had nothing
+                // to wait for (a session actor that is still ending on a
+                // service that retains no removed actor, so the join before
+                // the resume verdict returned at once). Nothing was
+                // provisioned, and a holder that is ending gives the identity
+                // back: the member is not broken for it, and its next wake
+                // asks again. A holder that keeps the identity keeps the
+                // member Dormant; each wake is then refused with this cause
+                // and written as a warning that names the session.
+                MemberRestoreProvisionOutcome::Retryable {
+                    reason: format!(
+                        "the identity of durable session '{bridge_session_id}' is still held in \
+                         this process and the session is not live: {error}"
+                    ),
+                    cause: RetryableRestoreCause::RestoreUnavailable,
                 }
             } else if let Some(cause) = retryable_durable_provision_failure(&error) {
                 // Nothing was provisioned (the provision's own transaction

@@ -16020,7 +16020,11 @@ macro_rules! meerkat_catalog_machine_dsl {
             update {
                 self.model_routing_switch_terminal.insert(self.model_routing_turn_request_id.get("value"), RoutingSwitchTurnTerminal::ConsumedAndRestored);
                 self.model_routing_turn_override_id = None;
-                self.model_routing_turn_request_id = None;
+                // `model_routing_turn_request_id` stays: the restore effect
+                // below names the request it restored, and an effect reads
+                // the state these updates leave, so a cleared id would reach
+                // it absent. Nothing reads the kept id without a present
+                // turn override id, and the next activation replaces it.
                 self.model_routing_turn_target_model = None;
                 self.model_routing_turn_realtime = None;
                 self.model_routing_turn_remaining_turns = None;

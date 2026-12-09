@@ -726,7 +726,8 @@ pub(crate) enum HeldBy<'a> {
 }
 
 /// What the record says of the member that held a name at a moment, for a
-/// reader that decides a delivery by it ([`PrivateOwners::holder_then`]).
+/// reader that decides a delivery by it
+/// ([`PrivateOwners::holder_then_noting_private`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HolderThen {
     /// A member private to a person held the name then, and it has ended
@@ -753,6 +754,31 @@ pub(crate) enum HolderThen {
 pub(crate) enum HoldersBetween {
     NotReadYet,
     Said(HolderThen),
+}
+
+/// The members private to a person, among those that held a name at a
+/// moment or over an interval, of which the record has noted no end
+/// ([`PrivateOwners::holder_then_noting_private`],
+/// [`PrivateOwners::holders_between_noting_private`]). To a reader that
+/// decides a delivery, such a member has not ended
+/// ([`HolderThen::NoEndedPrivateMember`]). A reader that finds no member
+/// under the name asks for them as well: a private member the record has
+/// not seen end is then not a member that still holds the name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PrivateNotSeenToEnd {
+    /// An ephemeral member, which ends with its retirement: one the roster
+    /// does not hold has ended, or is being seated again.
+    pub(crate) ephemeral: bool,
+    /// A long-term agent, which ends with the end of its identity entry and
+    /// may stand without a member until then.
+    pub(crate) long_term: bool,
+}
+
+impl PrivateNotSeenToEnd {
+    /// Whether there is such a member of either kind.
+    pub(crate) fn any(self) -> bool {
+        self.ephemeral || self.long_term
+    }
 }
 
 /// How a read of a mob's journal on for a name ended
@@ -1067,6 +1093,50 @@ impl NameHolders {
         } else {
             HolderThen::NoEndedPrivateMember
         }
+    }
+
+    /// Note in `private` the member seated at `then`, where it is private
+    /// to a person and the record has noted no end of it: followed through
+    /// its own later seatings as [`Self::holder_since`] follows it, it has
+    /// not ended, and the name has not passed to another holder. Its kind
+    /// is that of its newest seating, the last one noted under the name.
+    fn note_private_not_seen_to_end(&self, then: usize, private: &mut PrivateNotSeenToEnd) {
+        if self.owner_of(then).is_none()
+            || self.holder_since(then) != HolderThen::NoEndedPrivateMember
+        {
+            return;
+        }
+        let newest = self
+            .0
+            .iter()
+            .rposition(|noted| matches!(noted.step, HolderStep::Seated { .. }));
+        match newest.and_then(|newest| self.seated(newest)) {
+            Some((_, true)) => private.ephemeral = true,
+            Some((_, false)) => private.long_term = true,
+            None => {}
+        }
+    }
+
+    /// The members private to a person that held the name at a moment of
+    /// the closed interval, of which the record has noted no end
+    /// ([`Self::note_private_not_seen_to_end`]): the member that held the
+    /// interval's first moment, and every member seated within it.
+    fn private_not_seen_to_end_in_interval(&self, first: u64, last: u64) -> PrivateNotSeenToEnd {
+        let mut private = PrivateNotSeenToEnd::default();
+        if first > last {
+            return private;
+        }
+        if let Some(then) = self.seating_at(first) {
+            self.note_private_not_seen_to_end(then, &mut private);
+        }
+        for (index, noted) in self.0.iter().enumerate() {
+            if matches!(noted.step, HolderStep::Seated { .. })
+                && (first..=last).contains(&noted.at_ms)
+            {
+                self.note_private_not_seen_to_end(index, &mut private);
+            }
+        }
+        private
     }
 
     /// Fold the point answers over the whole closed interval. A point's
@@ -1500,6 +1570,46 @@ struct Inner {
     /// it, after the mob set answered which mobs it manages.
     #[cfg(test)]
     seed_standstill_in_tests: SeedStandstill,
+    /// Test builds only: where one fire stands still, once a test asked for
+    /// it, after the guard of the fires addressed to a name read it and let
+    /// it through.
+    #[cfg(test)]
+    let_through_standstill_in_tests: LetThroughStandstill,
+    /// Test builds only: where one fire stands still, once a test asked for
+    /// it, after a delivery lane read it against the member it holds in
+    /// hand and before the lane submits it.
+    #[cfg(test)]
+    read_in_hand_standstill_in_tests: LetThroughStandstill,
+}
+
+/// Test builds only: a standstill of one fire between a read of it that let
+/// it through and the step that follows: the guard's read of the fires
+/// addressed to a name and the delivery asked for after it, or a delivery
+/// lane's read against the member it holds in hand and its submit. A test
+/// arms it, waits until a fire stands there, changes who holds the name,
+/// and ends it.
+#[cfg(test)]
+#[derive(Default)]
+struct LetThroughStandstill {
+    armed: std::sync::atomic::AtomicBool,
+    /// The fire that stood here: the correlation id of its delivery.
+    stood: std::sync::Mutex<Option<String>>,
+    reached: tokio::sync::Notify,
+    ended: tokio::sync::Notify,
+    /// The delivery asked for the fire that stood here was answered.
+    answered: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl LetThroughStandstill {
+    /// The fire `fire` stands here when a test armed the standstill, once.
+    async fn stand(&self, fire: String) {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            *self.stood.lock().unwrap_or_else(PoisonError::into_inner) = Some(fire);
+            self.reached.notify_one();
+            self.ended.notified().await;
+        }
+    }
 }
 
 /// Test builds only: a standstill of one seed right after the mob set
@@ -3402,6 +3512,168 @@ impl PrivateOwners {
     #[cfg(test)]
     pub(crate) fn end_the_seeds_standstill_in_tests(&self) {
         self.inner.seed_standstill_in_tests.ended.notify_one();
+    }
+
+    /// Test builds only: the next fire that the guard of the fires
+    /// addressed to a name reads and lets through stands still before its
+    /// delivery is asked for
+    /// ([`Self::a_fire_is_let_through_in_tests`]).
+    #[cfg(test)]
+    pub(crate) fn stand_the_next_fire_let_through_still_in_tests(&self) {
+        self.inner
+            .let_through_standstill_in_tests
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test builds only: the fire that stands still
+    /// ([`Self::stand_the_next_fire_let_through_still_in_tests`]), once one
+    /// does within `wait`: the correlation id of its delivery.
+    #[cfg(test)]
+    pub(crate) async fn a_fire_let_through_stands_still_in_tests(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<String> {
+        let standstill = &self.inner.let_through_standstill_in_tests;
+        tokio::time::timeout(wait, standstill.reached.notified())
+            .await
+            .ok()?;
+        standstill
+            .stood
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Test builds only: the fire that stands still goes on to its delivery.
+    #[cfg(test)]
+    pub(crate) fn end_the_fires_standstill_in_tests(&self) {
+        self.inner
+            .let_through_standstill_in_tests
+            .ended
+            .notify_one();
+    }
+
+    /// Test builds only: the delivery asked for the fire `fire` after the
+    /// guard let it through has been answered. A test that had that fire
+    /// stand still is told
+    /// ([`Self::the_fire_that_stood_still_is_answered_in_tests`]).
+    #[cfg(test)]
+    pub(crate) fn a_fire_let_through_is_answered_in_tests(&self, fire: &str) {
+        for standstill in [
+            &self.inner.let_through_standstill_in_tests,
+            &self.inner.read_in_hand_standstill_in_tests,
+        ] {
+            let stood_here = standstill
+                .stood
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_deref()
+                == Some(fire);
+            if stood_here {
+                standstill.answered.notify_one();
+            }
+        }
+    }
+
+    /// Test builds only: whether the delivery asked for the fire that stood
+    /// still before its lane's submit
+    /// ([`Self::stand_the_next_fire_read_in_hand_still_in_tests`]) is
+    /// answered within `wait`.
+    #[cfg(test)]
+    pub(crate) async fn the_fire_read_in_hand_is_answered_in_tests(
+        &self,
+        wait: std::time::Duration,
+    ) -> bool {
+        tokio::time::timeout(
+            wait,
+            self.inner
+                .read_in_hand_standstill_in_tests
+                .answered
+                .notified(),
+        )
+        .await
+        .is_ok()
+    }
+
+    /// Test builds only: whether the delivery asked for the fire that stood
+    /// still is answered within `wait`
+    /// ([`Self::a_fire_let_through_is_answered_in_tests`]).
+    #[cfg(test)]
+    pub(crate) async fn the_fire_that_stood_still_is_answered_in_tests(
+        &self,
+        wait: std::time::Duration,
+    ) -> bool {
+        tokio::time::timeout(
+            wait,
+            self.inner
+                .let_through_standstill_in_tests
+                .answered
+                .notified(),
+        )
+        .await
+        .is_ok()
+    }
+
+    /// Test builds only: the guard of the fires addressed to a name read
+    /// the fire `fire` and let it through. The fire stands here while a
+    /// test holds the next such fire
+    /// ([`Self::stand_the_next_fire_let_through_still_in_tests`]).
+    #[cfg(test)]
+    pub(crate) async fn a_fire_is_let_through_in_tests(&self, fire: String) {
+        self.inner.let_through_standstill_in_tests.stand(fire).await;
+    }
+
+    /// Test builds only: the next fire that a delivery lane reads against
+    /// the member it holds in hand, and lets through, stands still before
+    /// the lane submits it ([`Self::a_fire_is_read_in_hand_in_tests`]).
+    #[cfg(test)]
+    pub(crate) fn stand_the_next_fire_read_in_hand_still_in_tests(&self) {
+        self.inner
+            .read_in_hand_standstill_in_tests
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test builds only: the fire that stands still
+    /// ([`Self::stand_the_next_fire_read_in_hand_still_in_tests`]), once
+    /// one does within `wait`: the correlation id of its delivery.
+    #[cfg(test)]
+    pub(crate) async fn a_fire_read_in_hand_stands_still_in_tests(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<String> {
+        let standstill = &self.inner.read_in_hand_standstill_in_tests;
+        tokio::time::timeout(wait, standstill.reached.notified())
+            .await
+            .ok()?;
+        standstill
+            .stood
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Test builds only: the fire that stands still before its lane's
+    /// submit goes on to it.
+    #[cfg(test)]
+    pub(crate) fn end_the_standstill_of_the_fire_read_in_hand_in_tests(&self) {
+        self.inner
+            .read_in_hand_standstill_in_tests
+            .ended
+            .notify_one();
+    }
+
+    /// Test builds only: a delivery lane read the fire `fire` against the
+    /// member it holds in hand and let it through. The fire stands here
+    /// while a test holds the next such fire
+    /// ([`Self::stand_the_next_fire_read_in_hand_still_in_tests`]).
+    #[cfg(test)]
+    pub(crate) async fn a_fire_is_read_in_hand_in_tests(&self, fire: String) {
+        self.inner
+            .read_in_hand_standstill_in_tests
+            .stand(fire)
+            .await;
     }
 
     /// Seed in the background until the seed lands, waiting longer after
@@ -5650,6 +5922,13 @@ impl PrivateOwners {
         *reached = (*reached).max(cursor);
     }
 
+    /// Test builds only: what [`Self::holder_then_noting_private`] says
+    /// became of the member that held the name then.
+    #[cfg(test)]
+    pub(crate) fn holder_then(&self, mob_id: &str, name: &str, at_ms: u64) -> HolderThen {
+        self.holder_then_noting_private(mob_id, name, at_ms).0
+    }
+
     /// What the record says of the member that held `name` in the mob
     /// `mob_id` at `at_ms` ([`HolderThen`]), for a reader that must not
     /// hand what was made for an ended private member to a later holder of
@@ -5658,30 +5937,45 @@ impl PrivateOwners {
     /// [`Self::private_holder_ended`] reads, followed through its own later
     /// seatings (a respawn, a reset, a rebuild): it has ended when its
     /// newest seating has.
-    pub(crate) fn holder_then(&self, mob_id: &str, name: &str, at_ms: u64) -> HolderThen {
+    ///
+    /// With it, the member private to a person that held the name then
+    /// where the record has noted no end of it ([`PrivateNotSeenToEnd`]):
+    /// both from one read of the record, for a reader that finds no member
+    /// under the name now.
+    pub(crate) fn holder_then_noting_private(
+        &self,
+        mob_id: &str,
+        name: &str,
+        at_ms: u64,
+    ) -> (HolderThen, PrivateNotSeenToEnd) {
+        let none = PrivateNotSeenToEnd::default();
         if !self.reads_who_held_names_in(mob_id) {
-            return HolderThen::NotKnown;
+            return (HolderThen::NotKnown, none);
         }
         self.with_holders(mob_id, name, |holders| {
             // The journal is read, and it seats no member under the name.
             let Some(holders) = holders else {
-                return HolderThen::NoEndedPrivateMember;
+                return (HolderThen::NoEndedPrivateMember, none);
             };
             // The moment one person's member follows another's is neither's.
             if holders.seatings().held_at(at_ms) == HeldBy::HandedOver {
-                return HolderThen::NotKnown;
+                return (HolderThen::NotKnown, none);
             }
             // Before the name's first seating no member held it.
             match holders.seating_at(at_ms) {
-                Some(then) => holders.holder_since(then),
-                None => HolderThen::NoEndedPrivateMember,
+                Some(then) => {
+                    let mut private = none;
+                    holders.note_private_not_seen_to_end(then, &mut private);
+                    (holders.holder_since(then), private)
+                }
+                None => (HolderThen::NoEndedPrivateMember, none),
             }
         })
     }
 
-    /// Decide who held one name from `first` through `last` from one read
-    /// of its journal rows. Do not turn a first read or reload crossing
-    /// that snapshot into a final answer about the name.
+    /// Test builds only: what [`Self::holders_between_noting_private`] says
+    /// of the members that held the name in the interval.
+    #[cfg(test)]
     pub(crate) fn holders_between(
         &self,
         mob_id: &str,
@@ -5689,23 +5983,45 @@ impl PrivateOwners {
         first: u64,
         last: u64,
     ) -> HoldersBetween {
+        self.holders_between_noting_private(mob_id, name, first, last)
+            .0
+    }
+
+    /// Decide who held one name from `first` through `last` from one read
+    /// of its journal rows. Do not turn a first read or reload crossing
+    /// that snapshot into a final answer about the name.
+    ///
+    /// With it, the members private to a person that held the name in the
+    /// interval where the record has noted no end of them
+    /// ([`PrivateNotSeenToEnd`]), from the same read.
+    pub(crate) fn holders_between_noting_private(
+        &self,
+        mob_id: &str,
+        name: &str,
+        first: u64,
+        last: u64,
+    ) -> (HoldersBetween, PrivateNotSeenToEnd) {
+        let none = PrivateNotSeenToEnd::default();
         let first_reads = self.inner.first_reads.0.subscribe();
         let mob_reads = self.inner.mob_reads.0.subscribe();
         if !self.reads_who_held_names_in(mob_id) {
-            return HoldersBetween::NotReadYet;
+            return (HoldersBetween::NotReadYet, none);
         }
-        let answer = self.with_holders(mob_id, name, |holders| match holders {
-            _ if first > last => HolderThen::NotKnown,
-            Some(holders) => holders.holders_in_interval(first, last),
-            None => HolderThen::NoEndedPrivateMember,
+        let (answer, private) = self.with_holders(mob_id, name, |holders| match holders {
+            _ if first > last => (HolderThen::NotKnown, none),
+            Some(holders) => (
+                holders.holders_in_interval(first, last),
+                holders.private_not_seen_to_end_in_interval(first, last),
+            ),
+            None => (HolderThen::NoEndedPrivateMember, none),
         });
         if !matches!(first_reads.has_changed(), Ok(false))
             || !matches!(mob_reads.has_changed(), Ok(false))
             || !self.reads_who_held_names_in(mob_id)
         {
-            HoldersBetween::NotReadYet
+            (HoldersBetween::NotReadYet, none)
         } else {
-            HoldersBetween::Said(answer)
+            (HoldersBetween::Said(answer), private)
         }
     }
 
@@ -7698,6 +8014,87 @@ mod tests {
         }
         drop(owed);
         assert_eq!(owners.holder_then("mob", "side", 150), EndedPrivateMember);
+    }
+
+    /// With who held a name, the record names the members private to a
+    /// person that held it and that it has not seen end, each with its kind
+    /// (an ephemeral member, a long-term agent): what a reader that finds
+    /// no member under the name asks for. A member that has ended, a member
+    /// private to no one, and a member whose fate the record cannot say are
+    /// not named.
+    #[test]
+    fn a_private_member_not_seen_to_end_is_named_with_its_kind() {
+        use HolderThen::{EndedPrivateMember, NoEndedPrivateMember, NotKnown};
+        let row = |member: &str, cursor: u64, at_ms: u64, step: HolderStep| MemberJournalStep {
+            mob_id: "mob".to_string(),
+            member: member.to_string(),
+            cursor,
+            at_ms,
+            step,
+        };
+        let owners = PrivateOwners::default();
+        // An ephemeral private member, not seen to end.
+        owners.note_journal_step(&row("side", 1, 100, seated(Some("alice"), true)));
+        // A long-term agent private to a person: its retirement is no end.
+        owners.note_journal_step(&row("keeper", 2, 200, seated(Some("alice"), false)));
+        owners.note_journal_step(&row("keeper", 3, 250, HolderStep::Retired));
+        // A member private to no one.
+        owners.note_journal_step(&row("desk", 4, 300, seated(None, true)));
+        // An ephemeral private member that has ended.
+        owners.note_journal_step(&row("gone", 5, 400, seated(Some("alice"), true)));
+        owners.note_journal_step(&row("gone", 6, 450, HolderStep::Retired));
+        // A private member seated again: its newest seating says its kind.
+        owners.note_journal_step(&row("again", 7, 500, seated(Some("alice"), true)));
+        owners.note_journal_step(&row("again", 8, 600, seated(Some("alice"), false)));
+        // A name that passed to another person's member, with no end of the
+        // first in the journal.
+        owners.note_journal_step(&row("passed", 9, 700, seated(Some("alice"), true)));
+        owners.note_journal_step(&row("passed", 10, 800, seated(Some("bob"), true)));
+
+        let ephemeral = PrivateNotSeenToEnd {
+            ephemeral: true,
+            long_term: false,
+        };
+        let long_term = PrivateNotSeenToEnd {
+            ephemeral: false,
+            long_term: true,
+        };
+        let none = PrivateNotSeenToEnd::default();
+        assert!(ephemeral.any() && long_term.any() && !none.any());
+        for (name, at_ms, fate, private) in [
+            ("side", 150, NoEndedPrivateMember, ephemeral),
+            ("side", 50, NoEndedPrivateMember, none),
+            ("keeper", 300, NoEndedPrivateMember, long_term),
+            ("desk", 350, NoEndedPrivateMember, none),
+            ("gone", 420, EndedPrivateMember, none),
+            ("again", 550, NoEndedPrivateMember, long_term),
+            ("again", 650, NoEndedPrivateMember, long_term),
+            ("passed", 750, NotKnown, none),
+            ("passed", 850, NoEndedPrivateMember, ephemeral),
+            ("nobody", 150, NoEndedPrivateMember, none),
+        ] {
+            assert_eq!(
+                owners.holder_then_noting_private("mob", name, at_ms),
+                (fate, private),
+                "{name} at {at_ms}"
+            );
+        }
+        // Over an interval: the member that held its first moment, and
+        // every member seated within it.
+        for (name, first, last, fate, private) in [
+            ("side", 120, 180, NoEndedPrivateMember, ephemeral),
+            ("side", 50, 150, NoEndedPrivateMember, ephemeral),
+            ("side", 10, 50, NoEndedPrivateMember, none),
+            ("keeper", 210, 400, NoEndedPrivateMember, long_term),
+            ("desk", 310, 400, NoEndedPrivateMember, none),
+            ("gone", 410, 500, EndedPrivateMember, none),
+        ] {
+            assert_eq!(
+                owners.holders_between_noting_private("mob", name, first, last),
+                (HoldersBetween::Said(fate), private),
+                "{name} from {first} to {last}"
+            );
+        }
     }
 
     /// A runnable host that counts the occurrences it is asked to run.

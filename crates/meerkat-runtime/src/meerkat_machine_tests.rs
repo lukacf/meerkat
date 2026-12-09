@@ -16193,6 +16193,121 @@ async fn model_routing_status_proves_finite_turn_and_operation_precedence() {
     assert!(consumed.active_turn_override.is_none());
 }
 
+/// A consumed finite switch turn leaves its request id in the machine's
+/// State: the restore effect names the request it restored, and an effect
+/// reads the State the arm's updates leave. The routing status shows nothing
+/// of it. It reads the turn's request id only under a present turn override
+/// id, so after the restore it is the status of a session that was never
+/// switched.
+#[tokio::test]
+async fn model_routing_status_shows_no_request_after_a_consumed_finite_switch_turn() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    adapter
+        .register_session(session_id.clone())
+        .await
+        .expect("register session");
+    <MeerkatMachine as SessionServiceRuntimeExt>::configure_model_routing_baseline(
+        &adapter,
+        &session_id,
+        model("baseline"),
+        true,
+    )
+    .await
+    .expect("baseline should be configured");
+    let never_switched =
+        <MeerkatMachine as SessionServiceRuntimeExt>::session_model_routing_status(
+            &adapter,
+            &session_id,
+        )
+        .await
+        .expect("status should project");
+
+    let switch = finite_switch_request(
+        111,
+        "turn-target",
+        meerkat_core::image_generation::FiniteScopedTurnDuration::OneTurn,
+    );
+    let request_id = switch.request_id;
+    <MeerkatMachine as SessionServiceRuntimeExt>::request_switch_turn(
+        &adapter,
+        &session_id,
+        switch,
+    )
+    .await
+    .expect("finite switch_turn should be admitted");
+    <MeerkatMachine as SessionServiceRuntimeExt>::admit_model_routing_assistant_turn(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("assistant-turn boundary should activate the finite override");
+    let active = <MeerkatMachine as SessionServiceRuntimeExt>::session_model_routing_status(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("status should project");
+    let shown = active
+        .active_turn_override
+        .as_ref()
+        .map(|summary| &summary.kind);
+    assert!(
+        matches!(
+            shown,
+            Some(meerkat_core::image_generation::ScopedModelOverrideKind::FiniteSwitchTurn {
+                request_id: id,
+                ..
+            }) if *id == request_id
+        ),
+        "an active finite override shows its request: {shown:?}"
+    );
+
+    <MeerkatMachine as SessionServiceRuntimeExt>::admit_model_routing_assistant_turn(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("the next assistant turn should consume the one-turn override");
+    {
+        let authority = adapter
+            .session_dsl_authority(&session_id)
+            .await
+            .expect("a registered session has an authority");
+        let authority = authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = authority.state();
+        assert_eq!(
+            state.model_routing_turn_override_id, None,
+            "the consumed override is gone from the State"
+        );
+        assert_eq!(
+            state
+                .model_routing_turn_request_id
+                .as_deref()
+                .and_then(|key| uuid::Uuid::parse_str(key).ok()),
+            Some(request_id.0),
+            "the State keeps the id of the request its restore effect named"
+        );
+    }
+    let consumed = <MeerkatMachine as SessionServiceRuntimeExt>::session_model_routing_status(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("status should project");
+    assert_eq!(
+        consumed, never_switched,
+        "after the restore the status is that of a session that was never switched"
+    );
+    let text = serde_json::to_string(&consumed).expect("the status serializes");
+    assert!(
+        !text.contains(&request_id.0.to_string()),
+        "no field of the status carries the consumed request id: {text}"
+    );
+}
+
 #[tokio::test]
 async fn model_routing_denials_cover_approval_and_scoped_nesting_guards() {
     let adapter = Arc::new(MeerkatMachine::ephemeral());
@@ -59973,9 +60088,12 @@ async fn execute_runtime_parity_probe_inner(
     let mut before = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
     // The State is read with no await between the read and the call, and
     // again with none between the call's return and the read. The test runs
-    // on a current-thread runtime, so no other task runs in either gap: the
-    // two States are what the call started from and what it left. The fork
-    // is taken with the first read: the same State, as an authority.
+    // on a current-thread runtime, so no other task of this runtime runs in
+    // either gap. An attached session's loop and an admission's boundary
+    // work run on the process's own runtimes, on threads this runtime does
+    // not order; the hold below keeps them out of the second gap. The two
+    // States are what the call started from and what it left. The fork is
+    // taken with the first read: the same State, as an authority.
     let state_before = read_state();
     let fork = authority.as_ref().map(|authority| {
         authority
@@ -59983,12 +60101,45 @@ async fn execute_runtime_parity_probe_inner(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fork()
     });
+    // An accepted input's wake is not part of the call: the admission hands
+    // it to boundary work on the process's cleanup runtime, and an attached
+    // session's loop runs on the process's serving runtime. Left alone, the
+    // loop can run the accepted input before the State after the call is
+    // read, on a host busy enough to keep this thread waiting. The boundary
+    // work owns the session's mutation gate and the wake, so it is held from
+    // before the call until that read.
+    let boundary_work_release = matches!(
+        probe,
+        RuntimeParityProbeInput::Ingest
+            | RuntimeParityProbeInput::AcceptWithCompletion
+            | RuntimeParityProbeInput::AcceptWithoutWake
+    )
+    .then(|| {
+        let (entered, _) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        *fixture
+            .adapter
+            .test_accepted_boundary_work_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((entered, held));
+        release
+    });
     let result = tokio::time::timeout(
         RUNTIME_PARITY_PROBE_DEADLINE,
         runtime_parity_probed_call(&fixture, probe, prepared.command),
     )
     .await;
     let state_after = read_state();
+    // A refused admission started no boundary work: its hold is taken back.
+    drop(
+        fixture
+            .adapter
+            .test_accepted_boundary_work_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(),
+    );
+    drop(boundary_work_release);
     let mut after = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
     let fork = fork
         .zip(state_after.as_ref())
@@ -62779,7 +62930,10 @@ fn runtime_parity_verdict_fails_each_kind_of_row() {
 /// listed fields, eight cells that change one, all three numbers pinned).
 /// Such a row shows that the oracle fires the command's own arm from the
 /// State the call started in, and that the State the call left equals the
-/// oracle's in every other compared field.
+/// oracle's in every other compared field. What the call left is the State
+/// before the accepted input's boundary work runs: that work owns the wake
+/// of an attached session's loop, and the probe holds it until the State is
+/// read, so no such row shows the loop's run of the input.
 ///
 /// An agreeing row on an arm that changes nothing shows that the State is
 /// what the arm leaves, not that the input was staged. The arms of

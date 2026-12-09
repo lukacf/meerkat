@@ -2,14 +2,16 @@ import { describe, expect, it } from "vitest";
 
 import { agentWorkItems } from "../ConsoleApp";
 import type { WorkGraphSnapshotResult, WorkGraphWireItem } from "../types";
-import { workOrderHeldItems, workOrderItemTitles } from "./work-orders-door";
+import { workOrderItemTitles } from "./work-orders-door";
 import { readWorkGraphLedger, readWorkGraphPanel } from "./workgraph-read";
 
 // Two other parts of the Console read the work items the app holds: Agent
-// details (an agent's open work) and the Work orders panel (the items a
-// person holds and may hand over). Both want unfinished items. The app's
-// default read is now the working set, so both get every unfinished item,
-// where a page of every status could leave out the ones updated longest ago.
+// details (an agent's open work) and the Work orders panel (the titles of
+// the items its orders are about). The app's default read is now the
+// working set, so both get every unfinished item, where a page of every
+// status could leave out the ones updated longest ago. The Work orders
+// panel has no form to offer work any more, so it reads no list of the
+// items a person holds.
 
 const AT = "2026-11-18T09:00:00Z";
 const PERSON = "operator@example.test";
@@ -60,19 +62,12 @@ describe("the other readers of the work items the app holds", () => {
     expect(work.map((entry) => [entry.id, entry.title, entry.status])).toEqual([["agents-item", "Reconcile the ledger", "in_progress"]]);
   });
 
-  it("the Work orders panel is offered the items a person holds from the default read", async () => {
-    const ledger = ledgerOf(1000);
-    const page = await door(ledger)({ include_terminal: true, limit: 1000 });
-    expect(workOrderHeldItems(page.items, PERSON)).toEqual([]);
-    const held = workOrderHeldItems(await defaultRead(ledger), PERSON);
-    expect(held.map((entry) => [entry.id, entry.title, entry.revision])).toEqual([["persons-item", "Sign off the release", 5]]);
-  });
-
   it("titles an order's unfinished item from the default read, and a finished one only once finished items are read", async () => {
     const ledger = ledgerOf(3);
     const titles = workOrderItemTitles(await defaultRead(ledger));
     expect(titles("persons-item")).toBe("Sign off the release");
-    // The default read holds no finished row: such an item is named by its id.
+    // The default read holds no finished row: the app has no title for such
+    // an item, and the Work orders panel reads that one item by its id.
     expect(titles("done-0")).toBeUndefined();
     const withFinished = workOrderItemTitles((await readWorkGraphLedger(door(ledger), 1000)).items);
     expect(withFinished("done-0")).toBe("Finished 0");

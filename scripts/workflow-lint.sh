@@ -112,7 +112,9 @@
 # The binary: $ACTIONLINT when set, else the one the installer puts in its
 # default directory, else `actionlint` on PATH. It must report the pinned
 # version. With another version, or with none, nothing is checked and the
-# exit status is 2: the check never passes unrun.
+# exit status is 2: the check never passes unrun. The shell is Bash 4 or
+# newer, since the files are read with mapfile; one without it is refused the
+# same way.
 #
 # Exit status: 0 no finding; 1 findings, each printed as
 # `path:line:column: message [rule]`; 2 the check did not run.
@@ -128,6 +130,12 @@ refuse() {
   echo "workflow-lint: the workflow files were NOT checked" >&2
   exit 2
 }
+
+# The workflow files are read with mapfile, which Bash has had since 4.0
+# (macOS ships 3.2 as /bin/bash). Without it nothing is checked.
+if ! type mapfile > /dev/null 2>&1; then
+  refuse "this bash, ${BASH_VERSION:-of an unknown version}, has no mapfile: the lint needs Bash 4 or newer"
+fi
 
 version="$(sed -n 's/^ACTIONLINT_VERSION="\(.*\)"$/\1/p' "${installer}")"
 if [[ -z "${version}" ]]; then
@@ -418,15 +426,21 @@ exec 3>&-
 #   the braces would end it, and the linter fails such a file as YAML.)
 # One finding for each line of a value that holds `${{`.
 report_uses_expressions() {
-  local file="$1" line text number=0 indent=0 under=-1 holds
+  local file="$1" line text number indent=0 under=-1 holds
+  local -a lines
   local key="[\"']?uses[\"']?[[:space:]]*:"
   local double="\"([^\"\\\\]|\\\\.)*"
   local single="'([^']|'')*"
   local block_pattern="^(((-|[&!][^[:space:]]*)[[:space:]]+)*)${key}(.*)\$"
   local flow_pattern="[[{,][[:space:]]*${key}[[:space:]]*([&!][^[:space:]]*[[:space:]]+)*(${double}|${single})\\\$\\{\\{"
-  # shellcheck disable=SC2094  # report prints the file's name, it does not write the file
-  while IFS= read -r line || [[ -n "${line}" ]]; do
-    number=$((number + 1))
+  # The file is read once, and only a line that holds the word, or one after
+  # a key, is read further: a line can hold the key only with the word in
+  # it. Read line by line and character by character, the tree's 23,600
+  # workflow lines took 12 s, against half a second for the rest of the lint.
+  mapfile -t lines < "${file}"
+  for ((number = 1; number <= ${#lines[@]}; number++)); do
+    line="${lines[number - 1]}"
+    if ((under < 0)) && [[ "${line}" != *uses* ]]; then continue; fi
     text="${line#"${line%%[![:space:]]*}"}"
     if [[ -z "${text}" ]]; then continue; fi
     indent=$((${#line} - ${#text}))
@@ -437,7 +451,11 @@ report_uses_expressions() {
       if [[ "${text}" == *'${{'* ]]; then holds=true; fi
     else
       under=-1
-      uncommented "${text}"
+      # The comment is taken off a line that holds an expression. Without
+      # one the line can be no finding, and its comment changes nothing
+      # about where a key at its start stands.
+      # shellcheck disable=SC2016  # as above
+      if [[ "${text}" == *'${{'* ]]; then uncommented "${text}"; else bare="${text}"; fi
       if [[ "${bare}" =~ ${block_pattern} ]]; then
         under=$((indent + ${#BASH_REMATCH[1]}))
         # shellcheck disable=SC2016  # as above
@@ -449,7 +467,7 @@ report_uses_expressions() {
     if [[ "${holds}" == true ]]; then
       report "${file}" "${number}" "$((indent + 1))" "a \`uses\` may hold no expression: GitHub evaluates none there, and the linter looks no action up for such a step, so nothing checks it [uses-expression]"
     fi
-  done < "${file}"
+  done
 }
 
 # The event GitHub starts no workflow for here, and the one workflow of the

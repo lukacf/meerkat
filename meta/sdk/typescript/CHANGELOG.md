@@ -21,6 +21,12 @@
     counter above `Number.MAX_SAFE_INTEGER` does not fit: `JSON.parse` has
     already rounded it. The SDK computes nothing.
   - See the Meta changelog for what to add up and what not to.
+- `agentMemory({ distiller: {...}, steward: {...} })` takes `guidance` in
+  both blocks: a deployment's text, at most 4096 bytes of UTF-8, on what
+  belongs in agent memory and what belongs in another system. The builder
+  sends the value as written; the gateway checks it at init and refuses a
+  text that is longer, empty, no string or holds a marker of its own
+  section. See the Meta changelog.
 - A review-by time on an agent's memory records: the time after which a
   record is due for a second look. `rememberAgentMemory` takes
   `reviewByMs` (milliseconds since the Unix epoch). `updateAgentMemory`
@@ -36,7 +42,6 @@
   `storage_of_a_later_version`, `not_supported`, `refused` or `failed`; a
   token of a newer gateway is kept as it is). A gateway that keeps no
   review-by times ignores the member, and its answer names none of them.
-
 - `handle.listAgentMemoryVerdicts(identity, { realm?, cursor?, limit? })`
   reads the records of an identity that an open usage-audit verdict of the
   memory steward stands against (`meta/agent_memory/verdicts`). It resolves

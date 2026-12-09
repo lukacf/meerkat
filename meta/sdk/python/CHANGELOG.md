@@ -24,6 +24,12 @@ All notable changes to the Python SDK are documented here.
   - `usage` is the last field in each class, so existing positional
     arguments and positional patterns keep their meaning.
   - See the Meta changelog for what to add up and what not to.
+- `.agent_memory(distiller={...}, steward={...})` takes `guidance` in both
+  blocks: a deployment's text, at most 4096 bytes of UTF-8, on what belongs
+  in agent memory and what belongs in another system. The builder sends
+  the value as written; the gateway checks it at init and refuses a text
+  that is longer, empty, no string or holds a marker of its own section.
+  See the Meta changelog.
 - A review-by time on an agent's memory records: the time after which a
   record is due for a second look. `remember_agent_memory` takes
   `review_by_ms` (milliseconds since the Unix epoch).
@@ -41,7 +47,6 @@ All notable changes to the Python SDK are documented here.
   token of a newer gateway is kept as it is). A gateway that keeps no
   review-by times ignores the param, and its answer names none of these
   members.
-
 - `handle.list_agent_memory_verdicts(identity, *, realm=None, cursor=None, limit=None)`
   reads the records of an identity that an open usage-audit verdict of the
   memory steward stands against (`meta/agent_memory/verdicts`). It returns

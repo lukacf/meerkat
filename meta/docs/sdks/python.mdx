@@ -1632,6 +1632,10 @@ serializes them to the gateway wire contract. Automatic injection defaults to a
 write limit is `.agent_memory(steward={"enabled": True, "write_scopes": "identity"})`
 (`"all"`, `"identity"` or `"own_identity"`); see
 [Where the memory steward writes](/concepts/memory#where-the-memory-steward-writes).
+On main after 0.9.21, a deployment's guidance to a memory stage is
+`.agent_memory(distiller={"enabled": True, "guidance": "..."})`, and the same
+key in `steward`; see
+[Deployment guidance for the distiller and the steward](/concepts/memory#deployment-guidance-for-the-distiller-and-the-steward).
 On main after 0.9.21, who decides the steward's promotion gates and how long
 one stays open is
 `.agent_memory(steward={"promotion_gate": {"requested_approver": "archivist", "approval_timeout_ms": 1_800_000}})`;

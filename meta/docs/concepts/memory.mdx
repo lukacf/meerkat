@@ -539,6 +539,38 @@ A gateway that could not read its stored gating state settles nothing either: it
 
 **Reading what waits.** A gate's own text names the note's title, its target and its id, and no more. The host reads the rest with [`meta/agent_memory/pending_promotions`](/api/rpc#meta%2Fagent_memory%2Fpending_promotions) (`UnifiedRuntime::pending_agent_memory_promotions`, `handle.pending_agent_memory_promotions()`, `handle.pendingAgentMemoryPromotions()`): each promotion that waits, with the gate's id, the approver it names and its deadline, the steward's rationale and the source whole (its scope, the agent it belongs to, its kind, title, description and body, and why it was set aside). The Console's Memory panel lists the same queue for a signed-in person who may review quarantined records. The note's text and the rationale are untrusted content: they come from sessions that read untrusted material. A host that shows them to a member must do it through a path that marks that member's session, and must not paste them into an ordinary dispatch.
 
+## Deployment guidance for the distiller and the steward
+
+On main after Meta 0.9.21, a deployment can give the distiller and the
+memory steward guidance on what belongs in agent memory. The `guidance`
+key of the two stage blocks and the builder options that set it are not
+available in 0.9.21.
+
+The distiller and the memory steward decide what agent memory keeps with prompts that ship with Meta. A deployment that keeps some kinds of content in another system (delivery dates in an order system, product facts in a wiki, open tasks in a ticket tracker) can tell each stage so: `agent_memory.distiller.guidance` and `agent_memory.steward.guidance` each take a short text that says what belongs in agent memory in this deployment and what belongs elsewhere.
+
+```typescript
+Meta.builder().agentMemory({
+  distiller: {
+    enabled: true,
+    guidance: "Delivery dates belong in the order system, not in memory. Keep working preferences and corrections.",
+  },
+  steward: {
+    enabled: true,
+    guidance: "Delivery dates belong in the order system. Retire a record that only restates one.",
+  },
+})
+```
+
+- **Where it goes.** The text is the last section of the stage's prompt, under the heading "Deployment guidance" and between the marker lines `<deployment_guidance>` and `</deployment_guidance>`. The distiller sends it with every extraction. The steward sends it with the two prompts of a dream that decide what memory keeps: the consolidate prompt and each exit interview of a retired agent. Its gather, usage audit and operator proposal prompts do not carry it, and no repair prompt of either stage does. The section tells the model to follow the guidance where it and the stage's own instructions differ on what to keep, and that the reply format stays as the prompt describes it. The engines of every mob a gateway hosts run under the launch's guidance.
+- **It is host text.** The stage reads it as an instruction, unlike the transcript and the records in the same prompt, so only the host sets it: it is part of the launch configuration, and no agent, tool or Console call sets it. Where a stage has guidance, a `<deployment_guidance>` or `</deployment_guidance>` marker that a transcript or a record holds, in any letter case, is rewritten (`<defanged_deployment_guidance>`) before the section is added, and the section says that it alone is the deployment's guidance.
+- **It is bounded.** A guidance holds at most 4096 bytes of UTF-8, counted without the white space around the text. A longer one is refused whole at init (`-32602`); it is never cut. An empty text, a value that is no string and a text that holds one of the two markers are refused too, also for a stage that is switched off. A valid text for a stage that is switched off is accepted and not used. To give a stage no guidance, leave the key out.
+- **No guidance, no change.** A stage without the key sends its prompt unchanged, byte for byte, and its run detail has no `guidance` member.
+- **A run names what it ran under.** The version of a guidance is `sha256:` and the digest of its text in hex, so the same text has the same version on every host and after every restart, and any edit has a new one. A run names its guidance by that version and by the size of the text, never by the text. A completed dream keeps `guidance: { version, bytes }` in its run detail: in `meta/memory/panel/dream_runs` and in its `memory.dream.completed` event. A dream that fails keeps its failure text only. A distill run has no stored run detail; the log line of a completed distill run names the version, as the log line of a completed dream does.
+
+The platform places the text and records which text a run ran under. What a model then keeps or leaves out is the model's judgment.
+
+Rust hosts set the same with `MemoryEnginesOptions`: `UnifiedRuntimeBuilder::memory_engines_options` beside `persistent_agent_memory_stack`, or `memory_wiring::attach_memory_engines_with_options` over an already-open provider. `StageGuidance::new` is the one way to make a guidance, and it refuses what the gateway refuses.
+
 ## Usage-audit verdicts
 
 On main after Meta 0.9.21, eligible members can list and answer verdicts
@@ -702,7 +734,7 @@ When the bundled SQLite agent-memory store is wired, the console gains a **Memor
 | `meta/memory/panel/record` | One record with body and `content_hash`, its supersede chain (ancestors, committed successors, trailing uncommitted claimants), and its injection-ledger usage |
 | `meta/memory/panel/quarantine` | The quarantine queue plus pending gated promotions. Gated promotions are decided through the gating flow; quarantined records through `meta/memory/quarantine/decide` or the steward's dream |
 | `meta/memory/panel/dreams` | Steward dream-run summaries reconstructed from the audit rows (op counts and kinds, quarantined ops, sampled record ids and rationales), and `withheld_by_access` |
-| `meta/memory/panel/dream_runs` | Durable dream-run detail, including partition, timestamps, committed-op count, and saved detail, and `withheld_by_access` |
+| `meta/memory/panel/dream_runs` | Durable dream-run detail, including partition, timestamps, committed-op count, and saved detail (with `guidance: { version, bytes }` for a dream that ran under [deployment guidance](#deployment-guidance-for-the-distiller-and-the-steward)), and `withheld_by_access` |
 | `meta/memory/panel/audit_verdicts` | Open usage-audit verdicts awaiting operator action, with record/run ids and rationales (`verdicts`), and the kept verdicts of records that are still active, each with who kept it, when and for what reason (`kept`) |
 | `meta/memory/panel/overview` | Per-scope status counts and body bytes, with store floors and pressure indicators |
 | `meta/memory/panel/proposals` | Pending mob/operator proposal metadata and a propose-time taint flag; bodies are withheld |

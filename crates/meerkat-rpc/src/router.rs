@@ -18232,14 +18232,50 @@ mod tests {
                 )
                 .unwrap();
                 let capture = Capture::default();
-                let writer = capture.clone();
-                let subscriber = tracing_subscriber::fmt()
-                    .with_max_level(tracing::Level::TRACE)
-                    .with_ansi(false)
-                    .without_time()
-                    .with_writer(move || writer.clone())
-                    .finish();
-                let guard = tracing::subscriber::set_default(subscriber);
+                let subscriber = |writer: Capture| {
+                    tracing_subscriber::fmt()
+                        .with_max_level(tracing::Level::TRACE)
+                        .with_ansi(false)
+                        .without_time()
+                        .with_writer(move || writer.clone())
+                        .finish()
+                };
+                // Keep interest in the capture when another thread with no
+                // subscriber first registers one of these callsites.
+                let _anchor = tracing::Dispatch::new(subscriber(Capture::default()));
+                let guard = tracing::subscriber::set_default(subscriber(capture.clone()));
+
+                // While this capture is installed, another row can reach the
+                // handler's callsite first on a thread with no subscriber.
+                // A missing mob needs no actor on this row's parked runtime.
+                let uncaptured_state = Arc::clone(&state);
+                let uncaptured_runtime = Arc::clone(&router.runtime);
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let params = serde_json::value::RawValue::from_string(
+                        serde_json::json!({
+                            "member_ref": meerkat_contracts::WireMemberRef::encode(
+                                "uncaptured-missing-mob", "uncaptured-member",
+                            ),
+                            "job_id": "uncaptured-missing-job",
+                        })
+                        .to_string(),
+                    )
+                    .unwrap();
+                    let response = runtime.block_on(handlers::jobs::handle_member_job(
+                        Some(RpcId::Num(1)),
+                        Some(&params),
+                        &uncaptured_state,
+                        &uncaptured_runtime,
+                    ));
+                    assert!(response.error.is_some(), "the uncaptured call misses");
+                })
+                .join()
+                .expect("the uncaptured call finishes");
+
                 let response = handlers::jobs::handle_member_job(
                     Some(RpcId::Num(1)),
                     Some(&params),
@@ -18250,6 +18286,10 @@ mod tests {
                 drop(guard);
                 assert!(response.error.is_some(), "staging: the call misses");
                 let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+                assert!(
+                    text.contains("mob/member_job: not answered"),
+                    "the handler's line is captured after another thread reaches it first: {text}"
+                );
                 text.lines().map(str::to_string).collect::<Vec<String>>()
             }
         };

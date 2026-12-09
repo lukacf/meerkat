@@ -1468,6 +1468,75 @@ async fn a_delegate_whose_helper_is_retired_in_time_answers_what_it_always_answe
     rig.teardown().await;
 }
 
+/// A helper whose turn completed before the call's wait ended, and a
+/// terminal that reaches the run only after it. The terminal is held on its
+/// way to the run; the wait ends, and the run cancels and retires the
+/// helper. The terminal reaches the run afterwards, and the call is answered
+/// the helper's result, as any completed call is: no `helper` field, no
+/// retirement owed, the helper gone. It used to be answered
+/// `max_run_elapsed` with `cancelled_and_retired` and no result, because the
+/// run read the terminal for a quarter of a second after its cancel and
+/// never again.
+///
+/// The wait is 30 s (see [`HELD_RUN_WAIT_SECS`]): the helper's start and its
+/// whole turn have to fit in it. The row waits it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_completed_helper_whose_terminal_reaches_the_run_after_the_wait_is_answered_its_result() {
+    let rig = Rig::new().await;
+    let (reached, release) =
+        meerkat_mob::hold_delegation_terminal_for_test(AgentIdentity::from("late-terminal"));
+    let turn = rig
+        .parent_calls(&[delegate_call(
+            "call",
+            "say hello",
+            "late-terminal",
+            Some(HELD_RUN_WAIT_SECS),
+        )])
+        .await;
+    tokio::time::timeout(ROW_BOUND, reached)
+        .await
+        .expect("the helper's turn completes")
+        .expect("the turn's terminal is held on its way to the run");
+    let implicit = rig.implicit().await;
+    assert!(
+        is_member(&implicit, "late-terminal").await,
+        "the helper is seated while its terminal is held"
+    );
+    assert_call_still_waits(&rig, "call");
+
+    // The call's wait ends with the terminal still on its way: the run
+    // cancels and retires the helper.
+    wait_gone(&implicit, "late-terminal", "the call's wait ended").await;
+
+    // The terminal reaches the run only now.
+    let _ = release.send(());
+    let result = rig.result_of("call").await;
+    let payload: Value = serde_json::from_str(&result).expect("delegate answer JSON");
+    assert!(
+        payload.get("error").is_none(),
+        "a helper whose turn completed before the wait ended is answered its result once its \
+         terminal reaches the run: {result}"
+    );
+    assert_eq!(payload["output"], "quick answer", "{result}");
+    assert_eq!(payload["max_run_secs"], HELD_RUN_WAIT_SECS, "{result}");
+    assert_eq!(
+        answer_keys(&payload),
+        plain_result_keys_and(&["system_notice"]),
+        "a result of the session's first delegate, and nothing about the helper's end: {result}"
+    );
+    assert!(
+        payload["retirement_error"].is_null(),
+        "the helper was retired: {result}"
+    );
+    assert!(
+        !is_member(&implicit, "late-terminal").await,
+        "the helper is retired when the call answers"
+    );
+    finish(turn, "the calling turn").await;
+    wait_no_foreground_owner(&implicit, "the run ended its helper").await;
+    rig.teardown().await;
+}
+
 /// The owner lease of a bounded run, held and let go at the limit. While
 /// the run waits for its helper the session's implicit mob reads one
 /// foreground owner; once the run has ended at its limit and retired the

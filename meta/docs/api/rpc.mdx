@@ -660,7 +660,7 @@ holds none, the refusal is the `-32602` with
 | `-32044` | A mob announcement method on a gateway that did not enable mob announcements (see [Mob announcements](#mob-announcements-optional)). `MobAnnouncementsUnavailableError` in both SDKs. | `{kind: "mob_announcements_unavailable"}` |
 | `-32045` | Mob announcement conflict: a source key already bound to other content, a stale subscription or source revision, a collector step from a cursor version another step already moved, a reused operation id, a batch that moved. `AnnouncementConflictError` in both SDKs; a source's stale revision is `SourceStaleRevisionError` and a moved cursor `SourceVersionConflictError`, both carrying the source's current position. | `{kind: "announcement_conflict", existing}`, `{kind: "stale_revision", current_revision}` (a subscription), `{kind: "stale_revision", current_revision, current_version, generation, cursor}` (a source), `{kind: "source_version_conflict", current_version, cursor, state, revision}`, `{kind: "operation_reused"}` or `{kind: "batch_moved", current}` |
 | `-32046` | `meta/mob_announcements/subscriptions/put` start frontier outside a mob's announcements: older than what is retained, or beyond its head (a mob that has announced nothing yet is at head 0). `AnnouncementFrontierError` in both SDKs. | `{kind: "gap", mob_id, earliest_retained}` or `{kind: "frontier_beyond_head", mob_id, head}` |
-| `-32047` | Mob announcement typed refusal. `AnnouncementRefusedError` in both SDKs. | `{kind}`: `governed_runtime`, `unknown_member` (with `member`), `unusable_member`, `unusable_peer`, `subscription_cancelled`, `subscription_ended` (with `end`), `member_mismatch`, `unrelated_mob` (with `mob_id`; member tools only), `ambiguous_mob` (with `mob_id`, or `kept_route`), `child_member_limit` (with `limit`, and `mob_id` for the bound per mob), `native_unavailable`, `not_held` (with `batch_id`; see [Delivery handling](#delivery-handling)) or `candidate_launch` (a change on a candidate launch; see [Mob announcements](#mob-announcements-optional)). A candidate launch also answers `candidate_launch` for `meta/retire`, `meta/retire_member`, `meta/release_member`, `meta/respawn`, `meta/respawn_member`, `meta/reset`, `meta/reset_all`, `meta/delete_identity`, `meta/reconcile_identity`, `meta/rediscover`, `meta/cross_mob/wire`, `meta/cross_mob/unwire`, `meta/cross_mob/wire_local`, `meta/cross_mob/unwire_local` and `meta/topology/apply`, whose stored roster and wiring are the authoritative launch's to change (`meta/reconcile_edges` answers a dry run instead), for `meta/gating/decide`, whose decision resumes the authoritative launch's work, and `meta/gating/withdraw`, which settles a request the authoritative launch still waits on, for the methods that create a session (`meta/spawn_member`, `meta/ensure_member`, `meta/spawn_helper`, `meta/fork_helper`, `meta/attach_existing_session` and, on the Console, `meta/fork_member`), and for member input and member run control: `meta/send`, `meta/send_message`, `meta/interact`, `meta/dispatch`, `meta/delivery/send`, `meta/cross_mob/send`, `meta/run_flow`, `meta/reload_member`, `meta/identity/warm`, `meta/stop_member_run`, `meta/force_cancel_member`, `meta/compact_member`, `meta/bound_member_transcript`, `meta/prune_member_system_rows`, `meta/member_activate_instruction` and `meta/live/open`, and on the Console `meta/console/send`, `meta/console/voice/open`, `meta/console/recover_send` and the console schedule writes (`meta/schedule/create`, `meta/schedule/update`, `meta/schedule/pause`, `meta/schedule/resume` and `meta/schedule/delete`); for the member declaration mutations `mob/adopt_member_identity_declaration` and `mob/apply_member_tool_declaration`; and for the operator changes, each of which writes state the authoritative launch reads, runs a tool or a host process, or sends: the WorkGraph writes (every `meta/workgraph/*` method that changes the graph), the scoped tool grant writes (`meta/tool_grants/grant` and `meta/tool_grants/revoke`), the changes of the mob's long-term agents (from 0.9.15: `meta/identity/create`, `meta/identity/update`, `meta/identity/archive`, `meta/identity/unarchive`, `meta/identity/remove`, `meta/identity/adopt`, `meta/identity/withdraw` and `meta/identity/changes_hold`), the realm MCP writes (`meta/realm_mcp/install`, `meta/realm_mcp/set_secret` and `meta/realm_mcp/remove_secret`), the operator instruction writes (`meta/set_instruction` and `meta/revoke_instruction`), `meta/call_tool`, `meta/routing/routes/add`, `meta/routing/routes/delete`, `meta/memory/index`, `meta/memory/quarantine/decide`, `meta/agent_memory/remember`, `meta/agent_memory/update`, `meta/agent_memory/forget`, `meta/agent_memory/forget_in_scope`, `meta/agent_memory/purge`, `meta/agent_memory/keep`, `meta/mob_labels/set`, `meta/mob_labels/delete`, `meta/run_labels/set`, `meta/run_labels/delete`, `meta/access/set`, `meta/access/enable`, `meta/access/rules/upsert`, `meta/access/rules/delete`, `meta/access/groups/set`, `meta/access/groups/delete`, `meta/console/revoke_sessions`, `meta/console/sign_out`, `meta/console/attention/dismiss`, `meta/blob/upload`, `meta/cancel_flow`, `jobs/cancel`, `jobs/retry`, `monitors/start`, the live channel verbs (`meta/live/close`, `meta/live/refresh`, `meta/live/send_input`, `meta/live/commit_input`, `meta/live/interrupt`, `meta/live/truncate`, `meta/live/playback_complete`, `meta/live/replacement_required`, `meta/live/playback_owner/register`, `meta/live/playback_owner/revoke` and `live/webrtc/answer`), a `meta/mobpacks/deploy` with `execute`, a `meta/mobpacks/validate` with `rkat_validate`, a Flow Editor draft write (`meta/mobpacks/create`, `meta/mobpacks/save`, `meta/mobpacks/delete`, `meta/mobpacks/undo` and `meta/mobpacks/redo`) except to a `store_path` the caller names outside the state directory and the gateway home that is not the store `META_FLOW_EDITOR_DRAFT_STORE` names, a `meta/session_store/bigquery` row insert, a `meta/gating/evaluate` of an R3 action that names an approval route (`approval_recipient` and `approval_channel`), every call passed through to a loaded module, and `meta/reconcile`. It answers on the stdio gateway and on `POST /console/rpc`, before anything is read or written; `POST /console/send`, `POST /console/send/recover` and `POST /console/mcp-apps/call-tool` answer HTTP `409` `candidate_launch` (see `mob_composition` in [SDK and gateway runtime options](/reference/configuration#sdk-and-gateway-runtime-options)); for sources (see [Mob announcement sources](#mob-announcement-sources)) `source_paused`, `source_ended`, `principal_changed` (with `pinned_digest`, `offered_digest`), `baseline_required`, `stream_not_baselined` (with `streams`), `backfill_bound_exceeded` (with `remaining`, and `stream` for a stream's bound), `deletions_unobservable`, `topic_owned` and `topic_owned_by_source` (with `topic`, `source_id`), `source_identity_taken` (with `source_id`), `identity_immutable`, `principal_not_allowed` (with `principal_kind`), `audience_not_covered` and `no_direct_route` (with `source_id`, `topic`), `route_overlap` (with `source_id`, `member`), `route_conflict` (with `conflict: "conversation"`, `source_id`), `route_selector_unsupported` (with `selector`) or `source_limit` (with `limit`, and `mob_id`, `null` for the gateway's bound); for declarations (see [Mob announcement declarations](#mob-announcement-declarations)) `declaration_rollback` (with `applied`), `declaration_digest_conflict` (with `revision`), `role_template_limit` (with `limit`) or `subscription_id_taken` (with `subscription_id`) |
+| `-32047` | Mob announcement typed refusal. `AnnouncementRefusedError` in both SDKs. | `{kind}`: `governed_runtime`, `unknown_member` (with `member`), `unusable_member`, `unusable_peer`, `subscription_cancelled`, `subscription_ended` (with `end`), `member_mismatch`, `unrelated_mob` (with `mob_id`; member tools only), `ambiguous_mob` (with `mob_id`, or `kept_route`), `child_member_limit` (with `limit`, and `mob_id` for the bound per mob), `native_unavailable`, `not_held` (with `batch_id`; see [Delivery handling](#delivery-handling)) or `candidate_launch` (a change on a candidate launch; see [Mob announcements](#mob-announcements-optional)). A candidate launch also answers `candidate_launch` for `meta/retire`, `meta/retire_member`, `meta/release_member`, `meta/respawn`, `meta/respawn_member`, `meta/reset`, `meta/reset_all`, `meta/delete_identity`, `meta/reconcile_identity`, `meta/rediscover`, `meta/cross_mob/wire`, `meta/cross_mob/unwire`, `meta/cross_mob/wire_local`, `meta/cross_mob/unwire_local` and `meta/topology/apply`, whose stored roster and wiring are the authoritative launch's to change (`meta/reconcile_edges` answers a dry run instead), for `meta/gating/decide`, whose decision resumes the authoritative launch's work, and `meta/gating/withdraw`, which settles a request the authoritative launch still waits on, for the methods that create a session (`meta/spawn_member`, `meta/ensure_member`, `meta/spawn_helper`, `meta/fork_helper`, `meta/attach_existing_session` and, on the Console, `meta/fork_member`), and for member input and member run control: `meta/send`, `meta/send_message`, `meta/interact`, `meta/dispatch`, `meta/delivery/send`, `meta/cross_mob/send`, `meta/run_flow`, `meta/reload_member`, `meta/identity/warm`, `meta/stop_member_run`, `meta/force_cancel_member`, `meta/compact_member`, `meta/bound_member_transcript`, `meta/prune_member_system_rows`, `meta/member_activate_instruction` and `meta/live/open`, and on the Console `meta/console/send`, `meta/console/voice/open`, `meta/console/recover_send` and the console schedule writes (`meta/schedule/create`, `meta/schedule/update`, `meta/schedule/pause`, `meta/schedule/resume` and `meta/schedule/delete`); for the member declaration mutations `mob/adopt_member_identity_declaration` and `mob/apply_member_tool_declaration`; and for the operator changes, each of which writes state the authoritative launch reads, runs a tool or a host process, or sends: the WorkGraph writes (every `meta/workgraph/*` method that changes the graph), the scoped tool grant writes (`meta/tool_grants/grant` and `meta/tool_grants/revoke`), the changes of the mob's long-term agents (from 0.9.15: `meta/identity/create`, `meta/identity/update`, `meta/identity/archive`, `meta/identity/unarchive`, `meta/identity/remove`, `meta/identity/adopt`, `meta/identity/withdraw` and `meta/identity/changes_hold`), the realm MCP writes (`meta/realm_mcp/install`, `meta/realm_mcp/set_secret` and `meta/realm_mcp/remove_secret`), the member host changes (`meta/mob_hosts/bind` and `meta/mob_hosts/revoke`), the operator instruction writes (`meta/set_instruction` and `meta/revoke_instruction`), `meta/call_tool`, `meta/routing/routes/add`, `meta/routing/routes/delete`, `meta/memory/index`, `meta/memory/quarantine/decide`, `meta/agent_memory/remember`, `meta/agent_memory/update`, `meta/agent_memory/forget`, `meta/agent_memory/forget_in_scope`, `meta/agent_memory/purge`, `meta/agent_memory/keep`, `meta/mob_labels/set`, `meta/mob_labels/delete`, `meta/run_labels/set`, `meta/run_labels/delete`, `meta/access/set`, `meta/access/enable`, `meta/access/rules/upsert`, `meta/access/rules/delete`, `meta/access/groups/set`, `meta/access/groups/delete`, `meta/console/revoke_sessions`, `meta/console/sign_out`, `meta/console/attention/dismiss`, `meta/blob/upload`, `meta/cancel_flow`, `jobs/cancel`, `jobs/retry`, `monitors/start`, the live channel verbs (`meta/live/close`, `meta/live/refresh`, `meta/live/send_input`, `meta/live/commit_input`, `meta/live/interrupt`, `meta/live/truncate`, `meta/live/playback_complete`, `meta/live/replacement_required`, `meta/live/playback_owner/register`, `meta/live/playback_owner/revoke` and `live/webrtc/answer`), a `meta/mobpacks/deploy` with `execute`, a `meta/mobpacks/validate` with `rkat_validate`, a Flow Editor draft write (`meta/mobpacks/create`, `meta/mobpacks/save`, `meta/mobpacks/delete`, `meta/mobpacks/undo` and `meta/mobpacks/redo`) except to a `store_path` the caller names outside the state directory and the gateway home that is not the store `META_FLOW_EDITOR_DRAFT_STORE` names, a `meta/session_store/bigquery` row insert, a `meta/gating/evaluate` of an R3 action that names an approval route (`approval_recipient` and `approval_channel`), every call passed through to a loaded module, and `meta/reconcile`. It answers on the stdio gateway and on `POST /console/rpc`, before anything is read or written; `POST /console/send`, `POST /console/send/recover` and `POST /console/mcp-apps/call-tool` answer HTTP `409` `candidate_launch` (see `mob_composition` in [SDK and gateway runtime options](/reference/configuration#sdk-and-gateway-runtime-options)); for sources (see [Mob announcement sources](#mob-announcement-sources)) `source_paused`, `source_ended`, `principal_changed` (with `pinned_digest`, `offered_digest`), `baseline_required`, `stream_not_baselined` (with `streams`), `backfill_bound_exceeded` (with `remaining`, and `stream` for a stream's bound), `deletions_unobservable`, `topic_owned` and `topic_owned_by_source` (with `topic`, `source_id`), `source_identity_taken` (with `source_id`), `identity_immutable`, `principal_not_allowed` (with `principal_kind`), `audience_not_covered` and `no_direct_route` (with `source_id`, `topic`), `route_overlap` (with `source_id`, `member`), `route_conflict` (with `conflict: "conversation"`, `source_id`), `route_selector_unsupported` (with `selector`) or `source_limit` (with `limit`, and `mob_id`, `null` for the gateway's bound); for declarations (see [Mob announcement declarations](#mob-announcement-declarations)) `declaration_rollback` (with `applied`), `declaration_digest_conflict` (with `revision`), `role_template_limit` (with `limit`) or `subscription_id_taken` (with `subscription_id`) |
 | `-32048` | A mob announcement method names a subscription, delivery, source or mob that does not exist here. `AnnouncementNotFoundError` in both SDKs. | `{kind: "unknown_subscription"}`, `{kind: "unknown_delivery"}`, `{kind: "unknown_source"}` or `{kind: "unknown_mob", mobs}` |
 | `-32060` | A refusal of the work order exchange methods (`meta/workgraph/exchanges/apply` and `get`; see [Work order methods](#work-order-methods)). Every kind but `exchange_outcome_not_known` says that nothing changed. | `{kind, detail, ...}`; `kind` is `exchange_apply_refused` (with `refusal`: `older_revision`, `other_content`, `too_many_withdrawn` or `route_not_served`), `exchange_declaration_invalid`, `exchange_declaration_unreadable`, `exchange_candidate_launch`, `exchange_records_keep_nothing`, `exchange_not_recorded` or `exchange_outcome_not_known` (with `pending`) |
 | `-32061` | A work order refusal on `meta/workgraph/orders/*`: one code for every refusal, relayed from Core as it is. The refused input wrote nothing of its own. | `{kind, ...}`: `kind` is Core's refusal code (`authority_not_live`, `order_not_found`, `stale_order_version`, ...; see [Errors of the work order methods](#errors-of-the-work-order-methods)) and the other members are the refusal's own fields |
@@ -7391,6 +7391,139 @@ Typed outcomes, by `error.data.kind` (nothing written unless marked):
 | `-32030` | `{kind: "access_denied", refusal}` | The stdio connection closed (`not_authenticated`) |
 | `-32004` | `{kind: "realm_mcp_unavailable"}` | The document or the credential owner could not be held now (retry), or the launch's provider credential store did not open (the secret methods). `RealmMcpUnavailableError` |
 | `-32603` | `{kind: "realm_mcp_outcome_unknown"}` | Written or not: the write began and its result is not known. Read `servers` again after `install`; repeat the same `set_secret` or `remove_secret`, which settles it. `RealmMcpOutcomeUnknownError` |
+
+---
+
+## Member hosts of a mob (stdio gateway)
+
+A mob can place members on other machines: each runs a member host
+(`rkat mob host`) that the mob is bound to (see
+[Multi-Host Placement](https://docs.rkat.ai/guides/mobs#multi-host-placement)).
+The stdio gateway serves its SDK host three methods for the member hosts of
+the mob a request names (see [Addressing a mob](#addressing-a-mob)). Each is
+one call of that mob's own handle, on the running mob: the mob is not stopped,
+recreated or built again, and its members are left as they are. The Console
+never serves these methods (`-32601`), and no agent tool, mob tool or callback
+reaches them.
+
+| Method | Params | Answer |
+|--------|--------|--------|
+| `meta/mob_hosts/list` | `{}` | `{hosts}` |
+| `meta/mob_hosts/bind` | `{descriptor}` | `{host_id, capabilities, authority_epoch}` |
+| `meta/mob_hosts/revoke` | `{host_id}` | `{host_id, released_members}` |
+
+The answers are Meerkat's own wire types for the same verbs (`mob/hosts`,
+`mob/bind_host` and `mob/revoke_host`).
+
+- `list` answers one entry for each host a bind was started for. It reads the
+  mob's own record, asks no host anything and changes nothing. An entry has
+  `host_id`, `bind_phase` (`"bound"` or `"requested"`) and
+  `materialized_member_count` (the members the mob placed on the host). A
+  bound host also has `endpoint`, `authority_epoch` and `capabilities` (what
+  the host declared when it was bound) and, once the mob has observed it,
+  `control_reachability`, `last_seen_ms` and `freshness_reason`. A requested
+  host, whose bind is open, was refused or is unfinished, has none of them.
+  A mob no host was bound to answers `{"hosts": []}`.
+- `bind` takes the binding descriptor the member host wrote when it started
+  (`rkat mob host --descriptor-out`), as the object that file holds: `kind`
+  (`"host"`), `address`, `identity`, `bootstrap_token` and, for a host that
+  serves live channels, `live_endpoint`. The answer's `host_id` is the
+  `placement` of an agent to be placed on the host, and what `revoke` takes.
+  The host writes a new descriptor once a bind has used its token. A bind of
+  a host that is already bound to this mob answers the same binding.
+- `revoke` takes a host's `host_id`. A bound host is told first and ends the
+  members the mob placed on it; `released_members` names them. Their
+  placement stays recorded: the mob does not move them to another host. A
+  requested host is cleared without a word to any host. The mob's other
+  members are left as they are.
+- A binding is the mob's durable state: a gateway started again on the same
+  state directory lists the hosts the mob holds as it left them, a host bound
+  again after a revoke included.
+- The gateway waits for the member host before it answers: up to a minute
+  for a bind and up to two for a revoke. A caller whose own wait ends first
+  reads `list` to learn what the mob holds.
+- A candidate launch refuses `bind` and `revoke` (`-32047`
+  `candidate_launch`), before anything is read or written, and serves `list`.
+- The descriptor holds the member host's one-time bootstrap token. It appears
+  only in the `bind` request: no answer, error or log line carries it, the
+  gateway stores nothing of it, and the mob sends the member host a proof
+  made from it and never the token. A `bind` whose params do not read is
+  refused `-32602` without quoting its request.
+
+No access is added by these methods. They reach what the gateway's own
+connection may already do with the mob it serves, the same handle its other
+methods use, and what the mob answers is passed on as Meerkat's own RPC
+answers it for the same verb, with the same code, data and message.
+
+### When a bind or a revoke is refused
+
+A refusal changes nothing on the member host, and the mob keeps running:
+its members, their sessions and its other hosts are as they were.
+
+| Code | `data` | When | What the mob then holds |
+|------|--------|------|-------------------------|
+| `-32026` | `{host}` | The request made no connection to the host's address (nothing listens there, for one). Nothing was sent | After a `bind`: the host is listed `requested` until a `revoke` clears it or the gateway is started again. After a `revoke`: the host stays `bound` and the revoke stays owed (below) |
+| `-32602` | none | The host rejected the bind: the token is not the host's or an earlier bind used it (`InvalidBootstrapToken`), or another supervisor holds the host's binding for this mob id (`AlreadyBound`). The message names the host's reason | The host is listed `requested`; a `revoke` clears it |
+| `-32028` | `{}` | The host rejected the bind as naming a binding it has since ended (`StaleFence`): the mob's `requested` entry was made while another supervisor held the host, and that one has revoked | The entry stays; `revoke` it, then `bind` again |
+| `-32602` | none | A `bind` of a host whose revoke is still owed, a `revoke` of a host whose bind is unfinished (below), a descriptor whose identity is no key, a `host_id` the mob does not track | Unchanged |
+| `-32025` | `{required, presented}` | The mob's control scopes do not allow the change (`required` is `admin_host`) | Unchanged |
+
+A `bind` refused `-32026` reached no host and used no token. Bind again
+once the host listens there, with the descriptor it then holds, or with the
+descriptor that names the right address.
+
+A `revoke` refused `-32026` is owed: the host is down, and the mob ends a
+binding only with the host's answer. Until it has gone through, a `bind` of
+that host is refused. Send the same `revoke` again once the host listens at
+its address. A gateway that is started again sends the owed revoke itself,
+and tries again while the host does not answer.
+
+### When the outcome is not known
+
+One answer is not a refusal. When the host's address took a bind or a
+revoke and no usable answer came (the host does not answer within the wait,
+or the answer does not settle whether the host applied it), Meerkat does not
+guess. The request is answered `-32602` with the mob's data
+`{kind: "mob_host_command_outcome_uncertain", command, host_id, cause,
+cause_data, actor_stopped}`: `command` is `bind_host` or `revoke_host`,
+`cause` is the mob's text for what left it open, and `actor_stopped` is
+`true`. Both SDKs raise it as `MobHostOutcomeUncertainError`.
+
+The mob's actor has then stopped, as it does for every durable change whose
+outcome is not known:
+
+- `meta/status` reports the stop as `mob_failure`; `list`, the roster and an
+  identity's status still answer.
+- Sends, wakes, retires and host changes are refused until the gateway is
+  started again, and the gateway does not complete its own shutdown.
+
+After the gateway is started again the mob runs. What it then holds depends
+on the command.
+
+A revoke: the host stayed listed `bound` in the stopped process, since
+nothing said the binding ended. The gateway that is started again sends the
+revoke again itself; once the host has answered it the host is no longer
+listed, and it can be bound again.
+
+A bind: the host is listed `requested` and the bind is unfinished. A
+`revoke` of it is refused. What settles it is a `bind` of the same host at
+the same address, with the descriptor the host holds now:
+
+- The host took the first bind: the `bind` answers that binding, and the
+  host is `bound`.
+- The host did not take it and listens at that address: the `bind` commits.
+  While nothing listens there, it answers `-32026` and the mob keeps
+  running.
+- The descriptor's address was never the host's, and something else took the
+  request: a `bind` with the host's right descriptor is refused (`-32602`,
+  the unfinished bind names another address), and so is a `revoke`. The mob
+  works as before and binds other hosts, but this host cannot be bound to
+  it while the unfinished bind stands. It is settled only by a member host
+  of the same identity that listens at the recorded address: start the host
+  there once, with its own state and identity directories
+  (`--listen-tcp`, `--advertise-tcp`), `bind` with the descriptor it writes,
+  `revoke`, then start the host at its own address and `bind` its new
+  descriptor. Where that address cannot be listened on, the entry stays.
 
 ---
 

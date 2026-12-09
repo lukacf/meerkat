@@ -16,6 +16,7 @@ import {
   consoleWorkOrdersApi,
   consoleWorkOrdersOffer,
   workOrderCommandError,
+  workOrderItemReadRefused,
   workOrderItemTitles,
   workOrderOwnerTitle,
   workOrderTeamItems,
@@ -208,20 +209,35 @@ describe("the panel's api over the console's commands", () => {
     expect(calls).toEqual([{ command: CONSOLE_COMMAND_NAMES.workgraphGet, params: { id: "item-1", mob_id: "support" } }]);
   });
 
-  it("takes an answered refusal of an item, and a request that was not sent, as no item; an error without an answer stays an error", async () => {
+  it("takes the work graph's refusal of an item, the console's refusal of access and a request that was not sent as no item; any other error stays an error", async () => {
     const itemFrom = (error: unknown) => consoleWorkOrdersApi({ door: DOOR, run: async () => { throw error; } }).readItem?.("item-1").then((item) => ({ item }), (thrown: unknown) => ({ thrown }));
-    // The caller may not read the item, or the team has none of that id: the gateway answered. Which refusal it is
-    // is not read: the door's refusal of an item is its general one, with a text.
-    const hidden = Object.assign(new Error("workgraph error"), { rpcError: { code: -32602, message: "work item not found", data: { kind: "workgraph_error", detail: "work item not found" } } });
+    // The work graph holds no item of that id, or none this caller may read: one answer for both, the door's general
+    // refusal with a text. It is told by its code and kind; the text is not read.
+    const hidden = Object.assign(new Error("workgraph error"), { rpcError: { code: -32000, message: "work item item-1 not found in realm 'mob.ops' namespace 'default'", data: { kind: "workgraph_error", detail: "work item item-1 not found" } } });
     const denied = Object.assign(new Error("403"), { httpStatus: 403, responseRpcError: { code: -32030, message: "access denied: workgraph.view", data: { kind: "access_denied" } } });
     // The console sent nothing: the method is not listed for this caller.
     const notListed = new ConsoleCapabilityUnavailableError("meta/workgraph/get", { methods: [] });
-    for (const error of [hidden, denied, notListed]) expect(await itemFrom(error)).toEqual({ item: null });
-    // No answer: the item may be asked for again.
+    for (const error of [hidden, denied, notListed]) {
+      // The api reads the error as the command path's reading of it: that marks a request that was not sent.
+      expect(workOrderItemReadRefused(workOrderCommandError(error))).toBe(true);
+      expect(await itemFrom(error)).toEqual({ item: null });
+    }
+    // An answer that is about something else says nothing of the item: the team's mob is not served, the team has no
+    // work graph, the gateway failed, the request was malformed, a code under another kind.
+    const answeredOtherwise = [
+      { code: -32602, message: "the mob support is not served here", data: { kind: "foreign_mob_target", requested_mob_id: "support" } },
+      { code: -32041, message: "workgraph is not configured on this runtime", data: { kind: "workgraph_unavailable" } },
+      { code: -32603, message: "internal error" },
+      { code: -32000, message: "something else", data: { kind: "server_error" } },
+      { code: -32042, message: "workgraph conflict", data: { kind: "workgraph_error" } },
+    ].map((rpcError) => Object.assign(new Error(rpcError.message), { rpcError }));
+    // No answer at all.
     const lost = Object.assign(new Error("timed out"), { transportFailure: "timeout" });
-    expect(await itemFrom(lost)).toEqual({ thrown: lost });
     const failed = new Error("connection failed");
-    expect(await itemFrom(failed)).toEqual({ thrown: failed });
+    for (const error of [...answeredOtherwise, lost, failed, "text", null]) {
+      expect(workOrderItemReadRefused(workOrderCommandError(error))).toBe(false);
+      expect(await itemFrom(error)).toEqual({ thrown: error });
+    }
   });
 
   it("passes an answered error on unchanged, so the panel tells the refusal by its code", async () => {

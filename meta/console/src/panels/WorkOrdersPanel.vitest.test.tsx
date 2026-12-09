@@ -1223,14 +1223,19 @@ describe("mock: the title of an order's work item", () => {
     expect(detail.querySelector(".cc-tech")?.textContent).toContain("item-9");
   });
 
-  it("mock: asks again with the next read of the lists where a read of an item got no answer", async () => {
+  it("mock: asks again only with the next read of the lists where a read of an item got no answer: not when a filter changes, and not when the detail opens", async () => {
     const titles: Record<string, unknown> = { "item-9": { reject: new Error("no answer") } };
     const of = script({ offered: [about("item-9")], titles });
     const view = await shown(of);
     await waitFor(() => expect(of.titleReads).toEqual(["item-9"]));
     await quiet(view);
     expect(titleOf(rowOf(view, "offerer:order-1"))).toBe("A work item");
-    // Nothing asks again on its own.
+    // Nothing asks again on its own, and no act that reads no list does.
+    fireEvent.click(view.getByTestId("work-orders-filter:waiting"));
+    fireEvent.click(view.getByTestId("work-orders-filter:waiting"));
+    await detailOf(view, "offerer:order-1");
+    fireEvent.click(view.getByTestId("work-order-detail-close"));
+    await quiet(view);
     expect(of.titleReads).toEqual(["item-9"]);
 
     titles["item-9"] = "Count the vault";
@@ -1254,25 +1259,29 @@ describe("mock: the title of an order's work item", () => {
     expect(of.titleReads).toEqual(["item-9"]);
   });
 
-  it("mock: asks only for the items of the orders on screen", async () => {
+  it("mock: asks for the items of every listed order right behind a read of the lists, and for none when a filter changes or a detail opens", async () => {
     const of = script({ offered: [about("item-9")], titles: { "item-9": "Count the vault", "item-10": "Lock the door" } });
     const view = await shown(of);
     await waitFor(() => expect(titleOf(rowOf(view, "offerer:order-1"))).toBe("Count the vault"));
 
     // The list shows only what waits for an answer; an ended order about another item comes with the next read.
+    // Its item is read with that read, though the filter hides the order.
     fireEvent.click(view.getByTestId("work-orders-filter:waiting"));
     of.offered = [about("item-9"), about("item-10", { id: "order-2", state: "withdrawn", terminal_at: "2030-12-31T12:00:00Z" })];
     fireEvent.click(view.getByTestId("work-orders-reread"));
+    await waitFor(() => expect(of.titleReads).toEqual(["item-9", "item-10"]));
     await waitFor(() => expect(of.reads).toHaveLength(6));
     await quiet(view);
     expect(rowsOf(view)).toEqual(["work-order:offerer:order-1"]);
-    // The ended order is not on screen: nothing is read of its item.
-    expect(of.titleReads).toEqual(["item-9"]);
 
-    // Shown, its item is read.
+    // The filter comes off: the order is shown under its item's title, and nothing was asked for it.
     fireEvent.click(view.getByTestId("work-orders-filter:waiting"));
-    await waitFor(() => expect(titleOf(rowOf(view, "offerer:order-2"))).toBe("Lock the door"));
+    expect(titleOf(rowOf(view, "offerer:order-2"))).toBe("Lock the door");
+    // Its detail opens: nothing is asked either.
+    await detailOf(view, "offerer:order-2");
+    await quiet(view);
     expect(of.titleReads).toEqual(["item-9", "item-10"]);
+    expect(of.reads).toHaveLength(6);
   });
 
   it("mock: says what the work of an order about an item is in its detail: the item's description, read once when the detail opens, also where the console holds the item's title", async () => {

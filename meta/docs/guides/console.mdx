@@ -1511,11 +1511,12 @@ work orders, with their own tools: the panel has no form to offer work.
 - **The work's name.** An order about new work is named by the title its
   offer gave. An order about a work item is named by the item's title, and
   an order that was accepted is about the item its acceptance created. The
-  Console takes that title from the work items it already holds; for an
-  item it does not hold (in a page that never showed WorkGraph it holds
-  none; it never holds a finished item or an item of another team) the
-  panel asks the gateway for that one item (`meta/workgraph/get`), once in
-  the session of the page, for the orders in the list. Until the answer is
+  Console takes that title from the work items its WorkGraph view holds.
+  It holds none in a page that never showed WorkGraph, none of another
+  team, and not every finished one. For an item it does not hold the panel
+  asks the gateway for that one item (`meta/workgraph/get`), once in the
+  session of the page, for the orders it lists, right after it read them:
+  one read by id for each such item, four at a time. Until the answer is
   there, and where you may not read the item, the order reads "A work
   item", never the item's id.
 - **Filters.** **Waiting for an answer**, **In progress** and **Ended**

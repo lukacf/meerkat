@@ -4,14 +4,14 @@
 // An order about a work item is named by the item's title. The app titles
 // an item from its own WorkGraph read first (lib/work-orders-door.ts,
 // `workOrderItemTitles`). That read does not hold every item an order can
-// be about: no item at all in a page that never showed WorkGraph, no
-// finished item, and no item of a hosted team. An order that was accepted
+// be about: no item at all in a page that never showed WorkGraph, no item
+// of a hosted team, and not every finished item. An order that was accepted
 // is about an item, whatever it was offered about, so these are the orders
 // a person inspects. For such an order the panel asks the gateway for that
 // one item by its id (`meta/workgraph/get`), and what the gateway answered
 // is kept here for the session of the page, so that a panel that is closed
 // and opened again asks for no item twice. Items are read one by one, for
-// the orders on screen: the items of a team are never read as a set.
+// the orders the panel lists: the items of a team are never read as a set.
 //
 // One store is for one signed-in caller and one team: whether an item may
 // be read is the gateway's answer to that caller at that team's door.
@@ -24,8 +24,10 @@ export interface WorkOrderItemWords {
 }
 
 /** Reads one work item by its id. Resolves with its words, or with null
- * where the gateway answered and gave no item (the caller may not read
- * it, or the team has none of that id). Rejects where no answer came. */
+ * where the gateway has no such item for this caller (the caller may not
+ * read it, or the team has none of that id). Rejects where the read said
+ * nothing of the item: no answer came, or one that is about something
+ * else. */
 export type WorkOrderItemRead = (itemId: string) => Promise<WorkOrderItemWords | null>;
 
 /** How many items are read at once. An operator's list can hold a hundred

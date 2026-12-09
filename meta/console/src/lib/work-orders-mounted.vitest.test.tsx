@@ -908,10 +908,11 @@ describe("the Work orders panel in the mounted app", () => {
   }, 120_000);
 
   it("titles an order's item from the chosen team's own door: an item the app does not hold is read there by its id, once, and the launch team's items are not a hosted team's", async () => {
-    // The launch team's work graph holds an item the caller has claimed; an item id can be the same in both teams.
+    // Each team's work graph holds an item of the same id: an item id can be the same in both teams.
     const held = { id: "goal-1", title: "Ship the release", status: "in_progress", revision: 4, claim: { owner: { key: { kind: "principal", id: "operator@example.test" } } } };
+    const hostedHeld = { ...held, title: "Restock the support desk" };
     const handover = (mob: string) => ({ ...orderOf(mob, "unused"), kind: "transfer", subject: { item: { item_id: held.id, item_revision: held.revision } } });
-    const twoRoot = await startOnTwoTeams({ launch: [handover(LAUNCH_MOB)], hosted: [handover(HOSTED_MOB)] }, { workGraph: { launch: [held], hosted: [] } });
+    const twoRoot = await startOnTwoTeams({ launch: [handover(LAUNCH_MOB)], hosted: [handover(HOSTED_MOB)] }, { workGraph: { launch: [held], hosted: [hostedHeld] } });
     const ITEM_READ = "meta/workgraph/get";
     // The app has not read a work graph: it holds no title of the item. The panel reads that one item at the launch
     // team's door, by its id, and names the order by its title; the item's id is no name.
@@ -920,24 +921,78 @@ describe("the Work orders panel in the mounted app", () => {
     // No list of items was read for it.
     expect(sentTo(twoRoot, ["meta/workgraph/snapshot", "meta/workgraph/list"])).toEqual([]);
 
-    // The hosted team's order names an item of the same id. Its own door has no such item: the read there names the
-    // team's mob, is refused, and the order is not titled by the launch team's item.
+    // The hosted team's order names an item of the same id. The app never holds a hosted team's items: the read
+    // names the team's mob, and the order is titled by that team's item, not by the launch team's.
     chooseTeam(SUPPORT_TEAM);
-    await waitFor(() => expect(sentTo(twoRoot, [ITEM_READ])).toEqual([
+    await waitingShown("Restock the support desk");
+    expect(sentTo(twoRoot, [ITEM_READ])).toEqual([
       { method: ITEM_READ, params: { id: held.id } },
       { method: ITEM_READ, params: { id: held.id, mob_id: HOSTED_MOB } },
-    ]), PAGE);
-    await waitingShown("A work item");
+    ]);
     expect(screen.getByTestId("work-orders-panel").textContent?.includes("Ship the release")).toBe(false);
 
-    // Back on the launch team: what was read of its item is kept for the session of the page, and is not read again.
+    // Back on the launch team, and on the hosted team again: what was read of each team's item is kept for the
+    // session of the page, each for its own team, and is not read again.
     chooseTeam("");
     await waitingShown("Ship the release");
-    // The hosted team again: the refusal is kept too.
     chooseTeam(SUPPORT_TEAM);
-    await waitingShown("A work item");
+    await waitingShown("Restock the support desk");
     await waitFor(() => expect(screen.getByTestId("work-orders").getAttribute("aria-busy")).toBe("false"), PAGE);
     expect(sentTo(twoRoot, [ITEM_READ])).toHaveLength(2);
+  }, 120_000);
+
+  it("reads the items of every listed order right behind a read of the lists, so that a filter and an opened detail send nothing to a team that went to sleep while its orders are shown", async () => {
+    const held = { id: "goal-1", title: "Ship the release", status: "in_progress", revision: 4 };
+    const ended = {
+      ...orderOf(HOSTED_MOB, "unused"),
+      id: "order-2",
+      kind: "transfer",
+      state: "withdrawn",
+      terminal_at: "2030-12-31T12:00:00Z",
+      subject: { item: { item_id: held.id, item_revision: held.revision } },
+    };
+    const twoRoot = await startOnTwoTeams(
+      { launch: [orderOf(LAUNCH_MOB, LAUNCH_TITLE)], hosted: [orderOf(HOSTED_MOB, HOSTED_TITLE)] },
+      { sleepers: false, workGraph: { launch: [], hosted: [held] } },
+    );
+    const ITEM_READ = "meta/workgraph/get";
+    const readsOfHosted = () => sentTo(twoRoot, ORDER_READS).filter(({ params }) => params.mob_id === HOSTED_MOB);
+    const rowsNow = () => [...document.querySelectorAll("[data-testid^='work-order:']")].map((node) => node.getAttribute("data-testid"));
+    await waitingShown(LAUNCH_TITLE);
+    chooseTeam(SUPPORT_TEAM);
+    await waitingShown(HOSTED_TITLE);
+    await waitFor(() => expect(readsOfHosted()).toHaveLength(3), PAGE);
+
+    // The person narrows the list to what waits for an answer and reads the lists again: an ended order about a
+    // work item comes with that read, and the filter hides it. Its item is read right then, behind the person's
+    // own read, though the order is not shown.
+    fireEvent.click(screen.getByTestId("work-orders-filter:waiting"));
+    twoRoot.set({ workOrders: { launch: [orderOf(LAUNCH_MOB, LAUNCH_TITLE)], hosted: [orderOf(HOSTED_MOB, HOSTED_TITLE), ended] } });
+    fireEvent.click(screen.getByTestId("work-orders-reread"));
+    await waitFor(() => expect(readsOfHosted()).toHaveLength(6), PAGE);
+    await waitFor(() => expect(sentTo(twoRoot, [ITEM_READ])).toEqual([{ method: ITEM_READ, params: { id: held.id, mob_id: HOSTED_MOB } }]), PAGE);
+    await waitFor(() => expect(screen.getByTestId("work-orders").getAttribute("aria-busy")).toBe("false"), PAGE);
+    expect(rowsNow()).toEqual(["work-order:acceptor:order-1"]);
+
+    // The team goes to sleep while its orders are shown.
+    twoRoot.set({ hostedState: "dormant" });
+    await hostedListedAs(twoRoot, [SUPPORT_TEAM, `${TEAM_NAMES.hosted} (asleep)`]);
+    expect(screen.getByTestId("work-orders-team-note").textContent).toBe(SHOWN_TEAM_ASLEEP_NOTE);
+    expect(twoRoot.wakes()).toBe(0);
+    const sentToHosted = naming(twoRoot, HOSTED_MOB).length;
+
+    // The person takes the filter off: the ended order is shown, named by its item, and nothing was sent for it.
+    fireEvent.click(screen.getByTestId("work-orders-filter:waiting"));
+    await waitFor(() => expect(screen.queryByTestId("work-order:acceptor:order-2")?.querySelector(".work-orders__title")?.textContent).toBe("Ship the release"), PAGE);
+    // The person opens its detail: nothing is sent for that either.
+    fireEvent.click(screen.getByTestId("work-order:acceptor:order-2"));
+    await screen.findByTestId("work-order-detail:order-2", undefined, PAGE);
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 600)); });
+    // No request named the sleeping team's mob since it went to sleep: no order read, no item read, no wake.
+    expect(naming(twoRoot, HOSTED_MOB)).toHaveLength(sentToHosted);
+    expect(readsOfHosted()).toHaveLength(6);
+    expect(sentTo(twoRoot, [ITEM_READ])).toHaveLength(1);
+    expect(twoRoot.wakes()).toBe(0);
   }, 120_000);
 
   it("is offered on a shared console over several team runtimes: every request names the runtime of the chosen team", async () => {

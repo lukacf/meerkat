@@ -448,17 +448,23 @@ export function WorkOrdersPanel({
   // An order about a work item is named by the item's title: the
   // console's own title of it first. For an item the console has no title
   // for (it holds the items of its WorkGraph read, which a page that never
-  // showed WorkGraph has not made, and which holds no finished item and no
-  // item of another team) the panel asks the gateway for that one item,
-  // once in the session of the page, and names the order by a neutral word
-  // until the answer is there. The item of the order whose detail is open
-  // is asked for too, for its description. Only the items of the orders on
-  // screen are asked for.
+  // showed WorkGraph has not made, and which holds no item of another team
+  // and not every finished one) the panel asks the gateway for that one
+  // item, once in the session of the page, and names the order by a
+  // neutral word until the answer is there.
+  //
+  // The items of every listed order are asked for, right behind a read of
+  // the lists, whatever the filter shows: so nothing is sent when a filter
+  // is changed or a detail is opened on a team whose items the console
+  // does not hold, and a team that went to sleep while its orders are shown
+  // is woken by no such act. The item of the order whose detail is open is
+  // asked for too, for its description: it is one more read only where the
+  // console holds that item's title, which it does of no sleeping team.
   React.useSyncExternalStore(readTitles.subscribe, readTitles.version, readTitles.version);
   const titleOf = (itemId: string) => itemTitle(itemId) ?? readTitles.titleOf(itemId) ?? undefined;
   const openSubject = open?.order.subject;
   const openItem = openSubject?.kind === "item" ? openSubject.itemId : undefined;
-  const untitled = workOrderItemsWithoutTitle([...shownOrders, ...(open ? [open] : [])].map((listed) => listed.order), itemTitle);
+  const untitled = workOrderItemsWithoutTitle(orders.map((listed) => listed.order), itemTitle);
   const wanted = openItem && !untitled.includes(openItem) ? [...untitled, openItem] : untitled;
   const toRead = React.useRef(wanted);
   toRead.current = wanted;

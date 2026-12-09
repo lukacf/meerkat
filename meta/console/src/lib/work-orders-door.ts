@@ -417,11 +417,10 @@ export function workOrderCommandError(error: unknown): unknown {
  * - A write is the door's method of that name, with the params as given.
  * - One work item is the read of that item by its id
  *   (`meta/workgraph/get`), at the team's door like every other request:
- *   the panel takes its title and its description from it. An answered
- *   refusal (the caller may not read the item, or the team has none of
- *   that id) and a request the console did not send are answers that give
- *   no item; anything else got no answer, and rejects. A refusal is told
- *   by being answered, never by its code or its text.
+ *   the panel takes its title and its description from it. A refusal that
+ *   says the gateway has no such item for this caller
+ *   ({@link workOrderItemReadRefused}) is an answer that gives no item;
+ *   any other error rejects, and says nothing of the item.
  */
 export function consoleWorkOrdersApi(input: { door: WorkOrderDoor; run: RunWorkOrderCommand; team?: WorkOrderTeam | null }): WorkOrdersApi {
   const named = workOrderTeamParams(input.team);
@@ -441,12 +440,38 @@ export function consoleWorkOrdersApi(input: { door: WorkOrderDoor; run: RunWorkO
     readItem: (itemId: string) => call(CONSOLE_COMMAND_NAMES.workgraphGet, { id: itemId }).then(
       workOrderItemWordsIn,
       (error: unknown) => {
-        const failure = (error ?? {}) as { rpcError?: unknown; responseRpcError?: unknown; workOrderNotSent?: unknown };
-        if (failure.rpcError !== undefined || failure.responseRpcError !== undefined || failure.workOrderNotSent === true) return null;
+        if (workOrderItemReadRefused(error)) return null;
         throw error;
       },
     ),
   };
+}
+
+/** The work graph's own refusal of a read (`data.kind`, under its code). */
+const WORKGRAPH_REFUSED = { code: -32000, kind: "workgraph_error" } as const;
+/** The console's refusal of a caller's access. */
+const ACCESS_REFUSED_CODE = -32030;
+
+/**
+ * Whether an error of the read of one work item says that the gateway has
+ * no such item for this caller, so that asking again would be answered the
+ * same:
+ * - the work graph's own refusal of the read (it holds no item of that id,
+ *   or none this caller may read: one answer for both), told by its code
+ *   and kind and never by its text;
+ * - the console's refusal of the caller's access;
+ * - a request the console did not send.
+ * Any other error says nothing of the item (the team could not be reached,
+ * the gateway failed, no answer came): the read is not kept, and is made
+ * again with the next read of the lists.
+ */
+export function workOrderItemReadRefused(error: unknown): boolean {
+  const failure = (error ?? {}) as { rpcError?: unknown; responseRpcError?: unknown; workOrderNotSent?: unknown };
+  if (failure.workOrderNotSent === true) return true;
+  const answered = (failure.rpcError ?? failure.responseRpcError) as { code?: unknown; data?: unknown } | null | undefined;
+  if (!answered || typeof answered !== "object") return false;
+  const kind = (answered.data as { kind?: unknown } | null | undefined)?.kind;
+  return answered.code === ACCESS_REFUSED_CODE || (answered.code === WORKGRAPH_REFUSED.code && kind === WORKGRAPH_REFUSED.kind);
 }
 
 /** A title for an owner's id, where the roster has one: the directory's

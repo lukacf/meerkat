@@ -50,14 +50,16 @@ describe("WorkGraph Ready figure in the rendered panel", () => {
       .map((element) => element.getAttribute("data-item-id"));
     expect(readyValue(view)).toBe("1");
     expect(view.getByTestId("workgraph-glance:ready").getAttribute("title")).toBe(READY_TITLE);
-    fireEvent.click(view.getByTestId("workgraph-menu"));
-    const toggle = view.getByTestId("workgraph-menu:show-cancelled");
-    const wasShown = toggle.getAttribute("aria-checked") === "true";
+    const toggle = view.getByTestId("workgraph-show-finished");
+    const wasShown = toggle.getAttribute("aria-pressed") === "true";
     expect(visibleIds().includes("cancelled")).toBe(wasShown);
     fireEvent.click(toggle);
     expect(visibleIds().includes("cancelled")).toBe(!wasShown);
     expect(readyValue(view)).toBe("1");
     expect(view.getByTestId("workgraph-glance:ready").getAttribute("title")).toBe(READY_TITLE);
+    // The panel keeps its filters for the page: leave them as they were.
+    fireEvent.click(view.getByTestId("workgraph-show-finished"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
   });
 
   it("excludes a runtime-ready item with an unresolved blocker link in the snapshot", () => {
@@ -70,12 +72,14 @@ describe("WorkGraph Ready figure in the rendered panel", () => {
     expect(view.getByTestId("workgraph-glance:ready").getAttribute("title")).toBe(READY_TITLE);
   });
 
-  it("excludes a runtime-ready item with a positive stored blocker count", () => {
+  it("counts a runtime-ready item whatever blocker count it stores", () => {
+    // The stored count is what the runtime counted when it last checked the
+    // item; the ready ids are its word at this read.
     const view = panel(data({
-      items: [item("free"), item("waiting", { machine_state: { unresolved_blocker_count: 2 } })],
-      readyItemIds: ["free", "waiting"],
+      items: [item("free"), item("counted", { machine_state: { unresolved_blocker_count: 2 } })],
+      readyItemIds: ["free", "counted"],
     }));
-    expect(readyValue(view)).toBe("1");
+    expect(readyValue(view)).toBe("2");
     expect(view.getByTestId("workgraph-glance:ready").getAttribute("title")).toBe(READY_TITLE);
   });
 

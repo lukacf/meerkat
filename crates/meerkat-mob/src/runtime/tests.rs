@@ -4,6 +4,8 @@ mod before_activation;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod boot_obligation_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod candidate_identity_reconcile_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod council_source_restriction_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod create_refusal_rows;
@@ -72,6 +74,8 @@ mod retryable_restore_rows;
 mod rewind_fork_seam_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod rotation_intent_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod run_record_isolation;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod seat_build_inputs;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]

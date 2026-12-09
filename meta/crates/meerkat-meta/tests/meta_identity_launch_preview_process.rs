@@ -499,11 +499,7 @@ fn sqlite_content(path: &Path) -> Vec<String> {
         let mut statement = conn
             .prepare(&format!("SELECT * FROM \"{table}\""))
             .unwrap_or_else(|error| panic!("read {table} of {}: {error}", path.display()));
-        let names: Vec<String> = statement
-            .column_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
         let mut rows = statement.query([]).expect("rows");
         while let Some(row) = rows.next().expect("row") {
             let values = names

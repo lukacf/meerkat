@@ -13938,40 +13938,36 @@ RecoverHostBindingDestroyed(host_id, pubkey, endpoint, epoch, binding_generation
 RecoverHostBindingGenerationHighwaterRunning(host_id, binding_generation) ==
     /\ phase = "Running"
     /\ (binding_generation > 0)
-    /\ ((IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (host_id \in DOMAIN host_binding_generation_highwater)) /\ (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation >= (host_binding_generation_highwater)[host_id])))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
-    /\ host_binding_generation_highwater' = MapSet(host_binding_generation_highwater, host_id, binding_generation)
+    /\ host_binding_generation_highwater' = IF (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation > (IF "value" \in DOMAIN (IF (host_id \in DOMAIN host_binding_generation_highwater) THEN Some((IF host_id \in DOMAIN host_binding_generation_highwater THEN host_binding_generation_highwater[host_id] ELSE 0)) ELSE None) THEN (IF (host_id \in DOMAIN host_binding_generation_highwater) THEN Some((IF host_id \in DOMAIN host_binding_generation_highwater THEN host_binding_generation_highwater[host_id] ELSE 0)) ELSE None)["value"] ELSE None))) THEN MapSet(host_binding_generation_highwater, host_id, binding_generation) ELSE host_binding_generation_highwater
     /\ UnchangedFrame_4e7b3beeaf8a5558
 
 
 RecoverHostBindingGenerationHighwaterStopped(host_id, binding_generation) ==
     /\ phase = "Stopped"
     /\ (binding_generation > 0)
-    /\ ((IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (host_id \in DOMAIN host_binding_generation_highwater)) /\ (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation >= (host_binding_generation_highwater)[host_id])))
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
-    /\ host_binding_generation_highwater' = MapSet(host_binding_generation_highwater, host_id, binding_generation)
+    /\ host_binding_generation_highwater' = IF (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation > (IF "value" \in DOMAIN (IF (host_id \in DOMAIN host_binding_generation_highwater) THEN Some((IF host_id \in DOMAIN host_binding_generation_highwater THEN host_binding_generation_highwater[host_id] ELSE 0)) ELSE None) THEN (IF (host_id \in DOMAIN host_binding_generation_highwater) THEN Some((IF host_id \in DOMAIN host_binding_generation_highwater THEN host_binding_generation_highwater[host_id] ELSE 0)) ELSE None)["value"] ELSE None))) THEN MapSet(host_binding_generation_highwater, host_id, binding_generation) ELSE host_binding_generation_highwater
     /\ UnchangedFrame_4e7b3beeaf8a5558
 
 
 RecoverHostBindingGenerationHighwaterCompleted(host_id, binding_generation) ==
     /\ phase = "Completed"
     /\ (binding_generation > 0)
-    /\ ((IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (host_id \in DOMAIN host_binding_generation_highwater)) /\ (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation >= (host_binding_generation_highwater)[host_id])))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ host_binding_generation_highwater' = MapSet(host_binding_generation_highwater, host_id, binding_generation)
+    /\ host_binding_generation_highwater' = IF (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation > (IF "value" \in DOMAIN (IF (host_id \in DOMAIN host_binding_generation_highwater) THEN Some((IF host_id \in DOMAIN host_binding_generation_highwater THEN host_binding_generation_highwater[host_id] ELSE 0)) ELSE None) THEN (IF (host_id \in DOMAIN host_binding_generation_highwater) THEN Some((IF host_id \in DOMAIN host_binding_generation_highwater THEN host_binding_generation_highwater[host_id] ELSE 0)) ELSE None)["value"] ELSE None))) THEN MapSet(host_binding_generation_highwater, host_id, binding_generation) ELSE host_binding_generation_highwater
     /\ UnchangedFrame_4e7b3beeaf8a5558
 
 
 RecoverHostBindingGenerationHighwaterDestroyed(host_id, binding_generation) ==
     /\ phase = "Destroyed"
     /\ (binding_generation > 0)
-    /\ ((IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (host_id \in DOMAIN host_binding_generation_highwater)) /\ (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation >= (host_binding_generation_highwater)[host_id])))
     /\ phase' = "Destroyed"
     /\ model_step_count' = model_step_count + 1
-    /\ host_binding_generation_highwater' = MapSet(host_binding_generation_highwater, host_id, binding_generation)
+    /\ host_binding_generation_highwater' = IF (IF ((host_id \in DOMAIN host_binding_generation_highwater) = FALSE) THEN TRUE ELSE (binding_generation > (IF "value" \in DOMAIN (IF (host_id \in DOMAIN host_binding_generation_highwater) THEN Some((IF host_id \in DOMAIN host_binding_generation_highwater THEN host_binding_generation_highwater[host_id] ELSE 0)) ELSE None) THEN (IF (host_id \in DOMAIN host_binding_generation_highwater) THEN Some((IF host_id \in DOMAIN host_binding_generation_highwater THEN host_binding_generation_highwater[host_id] ELSE 0)) ELSE None)["value"] ELSE None))) THEN MapSet(host_binding_generation_highwater, host_id, binding_generation) ELSE host_binding_generation_highwater
     /\ UnchangedFrame_4e7b3beeaf8a5558
 
 

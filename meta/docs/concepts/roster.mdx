@@ -490,7 +490,11 @@ What to know:
   that fails or is not answered in time leaves the member owed: the mob
   tries again at once when the member is Live again and then on its own
   retry, at most 30 seconds after its previous attempt ended, and the entry
-  reaches the first run that starts after a write succeeded. A write an
+  reaches the first run that starts after a write succeeded. One case is on
+  no clock: a member that is not loaded and whose conversation answers that
+  it is not there (it stays archived until the member's wake) is asked
+  once, and again when the member is Live, is seated on another
+  conversation or is owed a later change. A write an
   owner refuses, or a session service that keeps no durable session
   document, blocks the member: the record is not tried again until a write
   selects the member again, the member is seated again, or the mob

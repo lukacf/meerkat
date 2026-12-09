@@ -1611,6 +1611,20 @@ pub fn tool_never_wider_than(name: &str) -> Option<&'static str> {
         .map(|(_, bound)| *bound)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread composed a scope's staged session filters:
+    /// what a row reads to tell how often a boundary composes them.
+    static STAGED_SESSION_FILTER_COMPOSITIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: the staged session filter compositions this thread has made.
+#[cfg(test)]
+pub(crate) fn staged_session_filter_compositions() -> usize {
+    STAGED_SESSION_FILTER_COMPOSITIONS.with(std::cell::Cell::get)
+}
+
 /// Composed filter representation using most-restrictive semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComposedToolFilter {
@@ -2531,12 +2545,16 @@ impl ToolScope {
         })
     }
 
-    /// Return whether the staged durable session filters would allow a session-plane tool name
-    /// to become visible after the next boundary.
-    pub fn staged_session_filters_allow_name(
-        &self,
-        name: &str,
-    ) -> Result<bool, ToolScopeApplyError> {
+    /// The staged durable session filters, composed: what decides whether a
+    /// session-plane tool name may become visible after the next boundary.
+    /// It is one read of the scope and of its visibility owner, whatever the
+    /// number of names the caller then asks the answer about
+    /// ([`ComposedToolFilter::allows`]): the capability base filter, the
+    /// inherited base filter, the policy base filter, the staged filter, and
+    /// the closed names of the tool grant gate.
+    pub fn staged_session_filters(&self) -> Result<ComposedToolFilter, ToolScopeApplyError> {
+        #[cfg(test)]
+        STAGED_SESSION_FILTER_COMPOSITIONS.with(|count| count.set(count.get() + 1));
         let state = self
             .state
             .read()
@@ -2573,7 +2591,18 @@ impl ToolScope {
         if let Some(closed) = Self::closed_grant_gate_filter(&state, &visibility_state) {
             filters.push(closed);
         }
-        Ok(Self::compose(&filters).allows(name))
+        Ok(Self::compose(&filters))
+    }
+
+    /// Return whether the staged durable session filters would allow a session-plane tool name
+    /// to become visible after the next boundary. A caller that asks about
+    /// several names at once composes the filters once with
+    /// [`Self::staged_session_filters`] and asks that.
+    pub fn staged_session_filters_allow_name(
+        &self,
+        name: &str,
+    ) -> Result<bool, ToolScopeApplyError> {
+        Ok(self.staged_session_filters()?.allows(name))
     }
 
     /// Replace this build's grant gate on the generated visibility owner:

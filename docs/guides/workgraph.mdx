@@ -301,6 +301,15 @@ that makes the call. `deadline_at` must be in the future, and the item must
 still be open. The answer is a receipt with the wait and the id of the
 schedule that fires its deadline.
 
+**Version note for bare agent names.** In 0.9.21 a deadline wake owed to
+an item holder named only by an agent name stayed `owed`, even after a
+restart. On main after 0.9.21, the host can resolve that name to one eligible
+member in the mob that owns the realm, within seven days of the deadline.
+A host without a name resolver cannot deliver it. On upgrade, the same rule
+applies to wakes already owed: a recent one can arrive late. Check the
+current item before acting. The seven-day limit for a bare name is not a
+blanket deadline for session wakes or fully qualified member keys.
+
 What you receive when the wait ends:
 
 - **The item closed first.** You get one turn that starts with `Your wait

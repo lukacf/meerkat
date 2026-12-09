@@ -570,6 +570,87 @@ Snapshots are single-namespace atomic observations containing captured store
 time, event high-water mark, bounded items, included edges/attention bindings,
 and machine-derived `ready_item_ids`.
 
+## The SQLite Store And The Runtime
+
+A call on the SQLite WorkGraph store opens the store's file, checks its
+schema and runs one transaction. The store hands that work to a blocking
+thread and the caller awaits the answer, as the session, runtime and mob
+stores do with theirs. A call that waits for the file's write lock, or reads
+many rows, therefore holds no worker thread of the runtime and none of the
+tools beside it in its tool batch: the time recorded for such a tool
+(`duration_ms` of `tool_execution_completed`) holds none of the WorkGraph
+store work beside it.
+
+The WorkGraph tool calls of one session keep the order of the response they
+came in. Each is made once the one before it has its answer, reads included:
+a write that names the revision an earlier write of the same response leaves
+is admitted, and a read sees the writes before it. The adapter a session's
+WorkGraph tools are wrapped in when the session is built
+(`CurrentSessionWorkGraphToolDispatcher`) keeps that order. The calls of
+another session do not wait for it, and neither do the other tools of the
+response. The time recorded for a WorkGraph call, and its deadline, run from
+the response's dispatch, so they include the call's wait for the WorkGraph
+calls before it. A call cut by its deadline lets the next one start while
+its write may still complete behind it. An agent that is handed the bare
+tool surface (`WorkGraphToolSurface`) without that adapter has the store
+work of a response's calls run at the same time.
+
+- A transaction is not interrupted. A caller that is dropped while its call
+  runs (a tool call past its deadline, an aborted task) does not stop it:
+  the transaction runs to its end on its blocking thread.
+- With no tokio runtime in its context, a call runs on the caller's thread.
+
+Some calls still run their store work on the caller's thread, the wait for
+the file's write lock included. Such a call can hold a runtime worker, and
+the other calls of its tool batch, for that long:
+
+- A work order input that stands on an answer of the host: its commit runs
+  inside the host's hold. On a host of mob members (the mob crate's work
+  order host, a Meerkat Meta gateway) that is every offer, accept, decline,
+  withdrawal, closure and sever between members or exchange counterparts.
+- A keyed create under an admission fence of the host.
+- The responsibility register's tools (`workgraph_register_*`): the
+  register's store is not handed over.
+- The read by which `workgraph_wait` on a checklist and
+  `workgraph_wait_status` ask whether the store keeps named audiences.
+- The attention ledger.
+
+What each side holds when the caller of a write is dropped while the write's
+transaction runs:
+
+- The store holds the write whole, or nothing of it. The transaction runs
+  to its end and is one commit: an item with its event, and for an order
+  step the order, its ledger entry and its item part.
+- The caller holds no answer, as after a crash right after a commit: a
+  claim is held and an order step is recorded although nobody read the
+  answer. A tool call past its deadline is answered to the model as a
+  timeout, whether or not its write was made by then.
+- A repeat meets what the first write recorded. A write that names the
+  revision it read (an update, a claim, a release, a close, added evidence)
+  is refused as stale. An order step repeated under its input key writes
+  nothing and answers the receipt recorded first. A create repeated under
+  its key writes nothing and answers the item the key admitted. A create
+  with no key makes a second item.
+- The host can wait for the write. The store work of a task is counted by
+  the store work owner the task chose
+  (`meerkat_core::store_work::with_store_work_owner`) until the transaction
+  has returned, so a host that dropped the task awaits the owner's
+  `settled()` before it removes, restores or reopens the file.
+- When the runtime shuts down, a transaction that has begun runs to its end
+  where the runtime waits for its blocking threads. A call whose work no
+  blocking thread had begun is not run, and a caller still there is answered
+  `WorkGraphError::BackingStoreUnavailable`.
+
+A call that took one second or longer writes one WARN line to the host's log
+once it has ended, `workgraph store call was slow`. It carries `call` (`read`
+or `write`), `total_ms`, and the time of the call's parts: `open_ms` (the
+connection, with the wait for a maintenance fence), `schema_check_ms`, and
+`body_ms` (the transaction, with its wait for the file's write lock, and the
+close of the connection). `ended_in` names the part that was running when
+the call ended. One store writes at most one such line in ten seconds, and
+`slow_calls_not_reported_before` says how many slow calls it left out since
+the last one.
+
 ## Waits
 
 A wait records that somebody wants to be told when an item reaches a

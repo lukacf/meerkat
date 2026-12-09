@@ -637,6 +637,48 @@ fn without_a_runtime_a_page_is_read_on_its_callers_thread() -> ConsoleLogResult<
     Ok(())
 }
 
+/// A runtime that has shut down takes no page for a blocking thread: the
+/// call answers an error, and the read never looks at the log. The page is
+/// not read on the caller's thread in its place.
+#[test]
+fn a_page_read_on_a_runtime_that_shut_down_answers_an_error_and_reads_nothing()
+-> ConsoleLogResult<()> {
+    let store = SqliteConsoleLogStore::in_memory()?;
+    futures::executor::block_on(store.append_if_absent(member_frame("page-only")))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let handle = runtime.handle().clone();
+    runtime.shutdown_background();
+    let in_the_runtime = handle.enter();
+    for read in PageRead::ALL {
+        let read_on = note_the_reading_thread();
+        let Err(refused) = futures::executor::block_on(read.of(&store)) else {
+            return Err(format!("{read:?} answered on a runtime that had shut down").into());
+        };
+        assert!(
+            refused.to_string().contains("was not run"),
+            "{read:?}: {refused}"
+        );
+        assert!(
+            read_on
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "{read:?} looked at the log"
+        );
+    }
+    drop(in_the_runtime);
+    // The log is what it was: with no runtime in the context of the call
+    // the page is read where it is called.
+    assert_eq!(
+        futures::executor::block_on(PageRead::Frames.of(&store))?.len(),
+        1
+    );
+    Ok(())
+}
+
 /// A caller that goes away while its page is read (a deadline, an aborted
 /// task) does not stop the read: it runs to its end on its thread, holding
 /// the connection until then, and the log is what it was. The read is of
@@ -714,6 +756,7 @@ async fn a_page_read_whose_caller_left_runs_to_its_end_and_changes_nothing() -> 
 /// is poisoned by it, as by any panic of an operation that holds the
 /// connection, so the log refuses what is asked of it next.
 #[tokio::test]
+#[allow(clippy::panic)]
 async fn a_panic_inside_a_page_read_is_its_callers_panic() -> ConsoleLogResult<()> {
     const PANIC: &str = "the page read's look at the log panics";
     let store = SqliteConsoleLogStore::in_memory()?;

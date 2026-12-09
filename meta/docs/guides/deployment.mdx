@@ -454,14 +454,21 @@ tool starts (a shell command, a background job, a monitor, a command hook)
 in a directory named `tool_process_custody`: the stdio gateway
 (`rpc_gateway`, the one the SDKs start) in its state directory, the HTTP
 gateway (`meta_gateway`) by default in the directory it is started in,
-beside its state directory. The command is started through `/bin/sh`, which
-holds it until the record is written, and the record is kept until the
-process has ended and the run that started it has ended. A start that finds
-a record left by a gateway process that has ended:
+beside its state directory. Each session has a directory of its own there
+with one file a process (`<session id>/<record id>.json`), and
+`.incarnations/<id>.lock` is the gateway process's own lock. The members of
+a mob that an agent created while the gateway ran keep their records in the
+same directory. The command is started through `/bin/sh`, which holds it
+until the record is written, and the record is kept until the process has
+ended and the run that started it has ended.
 
-- stops what that process left running (the command's whole process
-  group), before the member's agent is built again, and for a member that
-  is not started again too;
+A start that finds a record left by a gateway process that has ended:
+
+- stops what that process left running. Every process of the command's
+  group is killed with SIGKILL, with no earlier signal, so the command gets
+  no chance to clean up. The start does this for every session's records
+  under the directory, whether or not the member is built again, and in any
+  case before that member's agent is built;
 - does not run the command again;
 - answers the call to the member's model as interrupted: an
   `outcome_uncertain` tool error which says that a restart interrupted the
@@ -474,34 +481,59 @@ Through 0.9.21 the stdio gateway kept no such records: the start after a
 kill ran the command a second time and gave the model that second
 execution's output. The HTTP gateway already kept them.
 
-A record the start cannot settle stops the member's agent from being
-built, in place of building it beside a process the gateway cannot account
-for; the error names the record and the cause. The causes are a process
-group that does not end, a record file that cannot be read, a record whose
-gateway process still runs (a copy taken from a running gateway's
-directory), and a record written in another container of the same boot
-when the directory is on a network file system, where a file lock proves
-nothing about that container. End the process the error names and start
-the gateway again. Removing a record's file is the last resort for a file
-that cannot be read or proven: without its record the member's interrupted
-command is run again.
+### When a record cannot be settled
 
-What this does not cover:
+A member's agent is not built while one of that member's records cannot be
+settled: the gateway does not build it beside a process it cannot account
+for. Other members are built. The error names the record and the cause, and
+one record that cannot be settled holds back the member's later records
+too. Among the causes, each with its way out:
 
-- **Other systems.** The records are kept on Linux and macOS only.
-  Elsewhere the command is run again.
+- **The process group does not end**, or the gateway may not signal one of
+  its processes (one stuck in the kernel, one that changed its user). End
+  the group the error names (`kill -KILL -<pgid>`) and start the gateway
+  again.
+- **The record's file cannot be read.** Confirm that the process it named
+  is gone, remove the file, and start the gateway again.
+- **The record's gateway process still runs**: the directory is a copy
+  taken from a running gateway, or another container holds it. Stop that
+  process.
+- **The record was written in another container of the same boot and the
+  directory is on a network file system**, where a file lock proves nothing
+  about that container. Confirm that the container has stopped and remove
+  the record; a reboot of the host settles it too.
+- **The record has a format this build does not know** and is of the same
+  boot (a later release wrote it, and the deployment went back to this
+  one). Start the later release once to settle it, or confirm that the
+  process is gone and remove the file.
+- **The kernel gives no exit notification** (Linux before 5.3, or a
+  seccomp profile that blocks `pidfd_open`) and the command's group still
+  runs. Nothing is signalled. End the group by hand and remove the record,
+  or run the gateway where `pidfd_open` is allowed.
+- **The gateway's `/proc` is not of its own pid namespace** (a gateway
+  started with `unshare --pid --fork` and no `--mount-proc`). No member's
+  agent is built then, and no command is started. Give the gateway a
+  `/proc` of its own namespace.
+
+Removing a record's file is the last resort: without its record the
+member's interrupted command is run again.
+
+### What the records do not cover
+
+- **Windows and other systems.** The records are kept on Linux and macOS
+  only. Elsewhere the command is run again.
 - **A process that left the command's process group** (a daemon, `setsid`)
   is not stopped.
 - **A candidate launch keeps no records and settles none.** It stops no
-  process and leaves the directory as it finds it; the production launch
-  settles what it finds.
+  process and leaves the directory as it finds it, byte for byte; the
+  production launch settles what it finds.
 - **A launch without a state directory** keeps none: its sessions do not
   outlive the process, so no run of it is continued.
 - **A Rust program that embeds the library runtime** (`MobHandleRuntime`)
   keeps none yet: after a kill its members' interrupted shell commands are
   run again.
 - **Another boot or another host.** A record names processes of one boot
-  of one host. A start that finds a record of another boot stops nothing;
+  of one host. A start that finds a record of another boot signals nothing;
   it does not run the command again, and tells the model. If the directory
   was moved to another host while the first host still ran the command,
   the command keeps running there. A copy that leaves
@@ -511,6 +543,26 @@ What this does not cover:
   called again under the same call id and dedupe key: see
   [Tools that run again](https://docs.rkat.ai/guides/durable-runs#tools-that-run-again)
   in Meerkat's durable runs guide.
+
+### What else changes for a command
+
+- The command passes through `/bin/sh` once before the shell the tool
+  uses. Where `/bin/sh` is bash, the command's environment may gain `SHLVL`
+  and `_`.
+- A shell that cannot be executed ends the call with exit status 126 or
+  127, where it was an error of the tool before.
+- The record of a session that is never built again stays in the directory
+  after the start has settled it.
+
+### Going back to a release that keeps no records
+
+A 0.9.21 stdio gateway started over a state directory that holds
+`tool_process_custody` starts and serves as it did. It does not read the
+directory and leaves it as it is, byte for byte. It runs an interrupted
+command again, as it always did, and does not stop the first execution.
+The next start of a release that keeps the records settles what is still
+there: it stops the first execution if that still runs, and it tells the
+model nothing more about a call the earlier release already answered.
 
 ## Repairing a refused durable session
 

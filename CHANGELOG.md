@@ -48,6 +48,8 @@ them.
 
 - **Readers of `tool_catalog_search` results (behavior change):** `tool_catalog_search` answers permitted tools only. A tool the session's tool filters do not allow, or that a closed tool grant gate holds back, has no row in a search and is not counted in `total_matches`. Such a tool used to be returned with its name, its description and the status `blocked_by_filter`; that status is no longer produced, and neither the name nor the description of such a tool is in a search result (for a gated tool, the description could be read there before a grant and no longer can). The deferred-catalog notice and its typed delta do not offer a tool the filters do not allow: it is not announced as available, a tool that was never offered is never named, and a tool that was announced, is still deferred and is later disallowed is reported once as no longer available, as a tool its source dropped is. A search whose tool scope cannot be read names no entry: it returns no result and `temporarily_unavailable` as its `empty_result_status`, the same for every query, where it returned one row per deferrable entry. Tool load and call behaviour is unchanged: a load of such a tool is refused (`not_filterable`) and a call of it is refused by the session's tool policy, as before. The filters are the session's standing ones (the tools its model can use, an inherited ceiling, the launch tool policy, a staged filter). A single turn's overlay is not one of them, and neither the search, the notice nor the load consults it: in a turn whose overlay blocks a deferred tool, a search still finds the tool, the notice still offers it and a load made in that turn is accepted, while no request of that turn carries the tool's definition and a call of it in that turn answers `access_denied`. A reader of search results that looked for a `blocked_by_filter` row to learn that a tool is denied finds no row now; read a denial from the host's own tool policy.
 
+- **Rust hosts matching the MobMachine kernel's `TransitionId` exhaustively:** `meerkat_machine_kernels::generated::mob::TransitionId` gains `RevokeHostNotRunningStopped` and `RevokeHostNotRunningCompleted`, in that order, after the last variant already published, `ResolvePlacedMemberRetirementQuiesceStopped`. No published variant moves. Add arms for them, or a wildcard. They are the transitions a host's revoke takes in a stopped mob and, inside its destroy, in a completed mob (see Fixed).
+
 - **Rust hosts matching the MeerkatMachine kernel's `TransitionId` exhaustively:** `meerkat_machine_kernels::generated::meerkat::TransitionId` gains `DestroyUnbound`, after the last variant already published, `ResolveLiveContextAppendAmbiguousRevokedRunning`. No published variant moves. Add an arm for it, or a wildcard. It is the transition a destroy takes for a registration that holds no whole runtime binding (see Fixed).
 
 ### Added
@@ -1021,6 +1023,59 @@ them.
   (SQLite, in memory, external storage), so after such an interruption the
   create left nothing or everything. The stored events, their order and
   their cursors are unchanged.
+
+- A host of a stopped mob can be revoked, and a stopped or a completed mob
+  can be destroyed while it holds a bound host. A host's revoke is asked of
+  the host first, and the mob records it once the host has answered. The
+  mob recorded it only while it was running. In a stopped or completed mob
+  the host carried the revoke out, the mob then refused to record it, and
+  because the outcome was no longer certain the mob's actor stopped until a
+  restart. 0.9.21 behaves so, by runs on its published binaries. By source
+  the machine has taken a host's revoke only in a running mob since 0.9.0
+  (read at 0.9.0, 0.9.10, 0.9.19 and 0.9.21); no release before 0.9.21 was
+  run.
+  - `revoke_host` on a stopped mob answered that the revoke's outcome is
+    uncertain, and the mob's actor was gone. Every later start took the
+    unfinished revoke up again, the host answered it, and the mob's actor
+    ended again: the mob stayed stopped and could not be resumed while the
+    host was serving.
+  - `revoke_host` on a completed mob ended the mob's actor the same way and
+    left revoke records after the completion in the mob's journal, which
+    every later start refuses.
+  - A destroy of a stopped or completed mob with a bound host answered
+    incomplete, naming the host's revoke, and the mob's actor was gone. A
+    destroy revokes every bound host before it ends the mob. Later starts
+    took the destroy up again: a stopped mob was gone at the third start,
+    a completed mob was still listed, with no actor, after three.
+
+  A stopped mob now records a host's revoke as a running mob does. The
+  host is revoked, the mob holds no fact and no authority record of it,
+  the mob stays stopped, its actor keeps answering, and it resumes
+  afterwards. A start finishes a revoke it took up again before anyone
+  resumes the mob: a gateway whose own mob owes one starts with the host
+  serving and has revoked the host by the time the mob is resumed. With
+  the entry below that is also what becomes of a revoke whose host could
+  not be reached while the mob was running, when the mob was stopped in
+  between; before, such a gateway did not start while the host was
+  serving. A destroy of a stopped or of a completed mob revokes its hosts
+  and goes through in its one call. Members that were placed on the host
+  keep their placement, as after a revoke in a running mob.
+
+  A completed mob still takes no revoke of its own, and now says so before
+  anything happens: `revoke_host` on it is refused (`invalid state
+  transition: Completed -> Running`), no record is written, the host is
+  not asked, and the mob and its binding stay as they were. Free its host
+  by destroying the mob, or by resetting the mob and revoking the host
+  then. A mob whose journal already holds a revoke after its completion,
+  written by 0.9.21, is still refused at its start, and nothing here frees
+  it: its host quarantines that mob (`mob_quarantined`, class
+  `resume_refused`) and loads its other mobs, a Meta gateway whose own mob
+  it is does not start, and every call that names the mob, a destroy
+  included, is answered that refusal. Its host has carried the revoke out
+  already. What is left today is to remove that mob's store while no
+  process serves the realm. A first bind is not part of this: the bind of
+  a host the mob does not hold yet is refused in a mob that is not running
+  before anything is sent, as before.
 
 - `meerkat-mob`, `meerkat-comms`: binding a mob to a member host whose
   address takes no connection no longer stops the mob. When the descriptor

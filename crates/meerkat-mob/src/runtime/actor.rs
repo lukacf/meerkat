@@ -63920,10 +63920,28 @@ impl MobActor {
     /// Requested-only windows never reached a host binding and clear locally.
     /// Placed members keep `member_placement`; the §9 revival ladder owns
     /// re-placement.
+    ///
+    /// A stopped mob revokes as a running one does. A completed mob revokes
+    /// only inside its destroy: its history takes no revoke record after
+    /// `MobCompleted` unless `MobDestroying` stands before it
+    /// (`validate_host_authority_anchor_epoch_boundaries` refuses that
+    /// history at the next start), and a destroy journals `MobDestroying`
+    /// at its admission, before it revokes. MobMachine says the same: its
+    /// arm for a completed mob takes the revoke only once the destroy is
+    /// admitted. An operator's revoke of a completed mob is therefore
+    /// refused here, before a record is written and before anything is
+    /// sent, where the machine would refuse it after the host has answered.
+    /// The host is freed by the mob's destroy, or by a reset and a revoke
+    /// after it.
     async fn handle_revoke_host(
         &mut self,
         host_id_raw: &str,
     ) -> Result<super::handle::HostRevokeReport, MobError> {
+        // `state()` answers Destroyed from the destroy's admission on, so a
+        // destroy's own revokes of a completed mob pass this.
+        if self.state() == MobState::Completed {
+            return Err(self.invalid_transition_to(MobState::Running));
+        }
         let host_id = mob_dsl::HostId::from(host_id_raw.to_string());
         if let Some(anchor) = self
             .current_pending_host_bind_anchors()

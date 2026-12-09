@@ -20910,7 +20910,7 @@ mod candidate_tool_record_tests {
         candidate.mark_candidate_launch();
         // The report of a build, and the tools read from a member once its
         // customizer tools are published: the two doors a record is written
-        // through.
+        // through without an answer.
         candidate
             .record_built_tools(&identity, &session, vec!["lookup_other".to_string()], true)
             .await;
@@ -20923,6 +20923,18 @@ mod candidate_tool_record_tests {
                 read_at,
             )
             .await;
+        // What a warm calls with the tools it read from a live member: the
+        // answer is the record as it would be written.
+        let read_at = candidate.tools_read_mark(&identity);
+        let answered = candidate
+            .write_tools_read_at(
+                &identity,
+                &session,
+                vec!["lookup_other".to_string()],
+                read_at,
+            )
+            .await?;
+        assert_eq!(answered.tools, vec!["lookup_other".to_string()]);
         assert_eq!(
             store.identity_tool_record(MOB, identity.as_str()).await?,
             Some(written),

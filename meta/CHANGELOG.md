@@ -1425,12 +1425,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   told of every end: once the state that records them is written, where
   the launch keeps its gating state across restarts, and inside its
   registration where the launch keeps that state in memory only.
-- A candidate launch records no build of a member. A member's tool record
-  (`identity_tools/<identity>` in the metadata store) is written anew at
-  each build of the member, and stays as the authoritative launch's last
-  build wrote it. A candidate builds no member, so it wrote none before
-  either; the rule now holds for any report of a build that reaches a
-  candidate, and one `candidate launch census` warning names the identity.
+- A candidate launch writes no tool record of a member. A member's tool
+  record (`identity_tools/<identity>` in the metadata store) is written at
+  each build of the member, at the read of its tools once its customizer
+  tools are published, and by a warm; on a candidate it stays as the
+  authoritative launch last wrote it. A candidate builds no member and
+  refuses a warm at its doors, so it wrote none before either. The rule now
+  sits where the record is written: it holds for the report of a build, for
+  the read after a publication and for a host's own call of a warm through
+  the Rust API, which is answered the record as it would be written. One
+  `candidate launch census` warning names the identity.
 - A candidate launch's agent memory store makes nothing in the state
   directory and writes to no realm file.
   - Until now its first open of a realm deleted the staged batches older

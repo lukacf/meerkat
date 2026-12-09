@@ -643,6 +643,56 @@ mod tests {
         );
     }
 
+    /// Of several wrong declarations the first one is named, whichever
+    /// check refuses each.
+    #[test]
+    fn of_several_refused_declarations_the_first_is_named() {
+        // The second declaration is refused by the source when it is
+        // declared (one listed name for two files), the third by the
+        // document's own constructor (a plugin root that is not absolute).
+        let refused = refusal_of(&resources(
+            Vec::new(),
+            vec![
+                SharedSkillDocumentConfig::new(
+                    "/opt/plugins/team",
+                    "docs/conventions.md",
+                    [key(SOURCE, "alpha")],
+                ),
+                SharedSkillDocumentConfig::new(
+                    "/opt/plugins/other",
+                    "docs/conventions.md",
+                    [key(SOURCE, "alpha")],
+                ),
+                SharedSkillDocumentConfig::new(
+                    "plugins/team",
+                    "docs/glossary.md",
+                    [key(SOURCE, "alpha")],
+                ),
+            ],
+        ));
+        assert_eq!(refused.key(), "skills.resources.shared_documents[1]");
+        assert_eq!(
+            refused.reason(),
+            SkillResourceRefusalReason::ListingNameTaken
+        );
+
+        // The first declaration names no skill, the second has a plugin
+        // root that is not absolute.
+        let refused = refusal_of(&resources(
+            Vec::new(),
+            vec![
+                SharedSkillDocumentConfig::new("/opt/plugins/team", "docs/conventions.md", []),
+                SharedSkillDocumentConfig::new(
+                    "plugins/team",
+                    "docs/glossary.md",
+                    [key(SOURCE, "alpha")],
+                ),
+            ],
+        ));
+        assert_eq!(refused.key(), "skills.resources.shared_documents[0]");
+        assert_eq!(refused.reason(), SkillResourceRefusalReason::NoSkill);
+    }
+
     #[test]
     fn the_same_document_declared_twice_and_the_same_name_in_two_sources_are_accepted() {
         validate_skill_resources(&resources(

@@ -5394,6 +5394,7 @@ async fn the_schedule_tools_point_no_schedule_at_an_archived_agent() -> TestResu
         tool_schedule("again", identity_tool_target("scout")),
     )
     .await?;
+    drop((tools, service));
     agents.stop().await;
     Ok(())
 }
@@ -5477,6 +5478,7 @@ async fn an_archived_agent_out_of_an_agents_reach_answers_as_a_name_no_agent_hol
         "an update to an archived agent out of reach answers as one to a name no agent holds"
     );
     assert_eq!(service.list().await?, before, "nothing was written");
+    drop((tools, service));
     agents.stop().await;
     Ok(())
 }

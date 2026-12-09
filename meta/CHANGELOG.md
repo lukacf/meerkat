@@ -728,13 +728,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   words of a refusal that waits, and "Not confirmed", come as late as the
   read, and while another reply from the same page is on its way, as late
   as the end of that one: the Console applies no list meanwhile. Where
-  the read after the last of such replies fails, each card says what
-  became of its reply on the last list. Before, a reply the gateway did
-  not accept while another was on its way read as sending in that case,
-  with nothing on its way, until a later read succeeded. A host that
-  embeds the Console's question set or alert resource (the `console-core`
-  package of this repository) sees the decision's `phase` stay
-  `submitting` until then, and `refused` or `failed` after it.
+  the read after the last of such replies fails, no card is left reading
+  as sending: one whose answer was lost says "Not confirmed", and one
+  whose reply was refused says the list may be out of date until a read
+  succeeds. Before, a reply the gateway did not accept while another was
+  on its way read as sending in that case, with nothing on its way, until
+  a later read succeeded. A host that embeds the Console's question set or
+  alert resource (the `console-core` package of this repository) sees the
+  decision's `phase` stay `submitting` until then, and `refused` or
+  `failed` after it.
 
 - **A scheduled fire addressed to a member by name is read against the
   member that holds the name now.** A launch reads such a fire against its

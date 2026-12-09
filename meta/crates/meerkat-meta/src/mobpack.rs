@@ -29557,6 +29557,10 @@ message = "stale"
                 "model = \"definitely-not-a-real-model\"\nprovider = \"openai\"",
             )
         });
+        // The stored mob.toml is this document's source and now states a
+        // provider, a key the editor shows no control for: the member
+        // carries it, as a document's member does once it is loaded.
+        document.members[0]["otherProfileKeys"] = json!({ "provider": "openai" });
         let result = validate_document(&document);
 
         assert!(result.ok, "{:?}", result.diagnostics);

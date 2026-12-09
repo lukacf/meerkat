@@ -261,35 +261,13 @@ export function WorkOrdersPanel({
   clock.current = now ?? Date.now;
   const titles = React.useRef(readTitles);
   titles.current = readTitles;
-  // The orders the caller's own lists hold, as last shown, and whether the
-  // list of every order is held (it was answered, and is shown).
+  // The orders the caller's own lists hold, as last shown.
   const ownIds = React.useRef<ReadonlySet<string>>(new Set());
-  const everyHeld = React.useRef(false);
-  /** The panel learns, while it holds the list of every order, that the
-   * caller is no operator of the host any more: the gateway refused that
-   * list for access, whatever the door said when the page was drawn, or
-   * the door says so itself now. Nothing the panel held
-   * as one is kept. The list goes with its load (its orders and its cursor
-   * with it); the detail of an order that only that list held is closed
-   * and does not open again by itself; and what the panel read of work
-   * items is forgotten, so that the items of the caller's own orders are
-   * read again as the caller's. A refusal of a list the panel did not hold
-   * (a first read, or a read after one that was refused) has nothing to
-   * drop. */
-  const noOperatorAnyMore = React.useCallback(() => {
-    if (!everyHeld.current) return;
-    everyHeld.current = false;
-    titles.current.clear();
-    setSelected((id) => (id !== null && !ownIds.current.has(id) ? null : id));
-  }, []);
   // One read of each list at a time: an answer to an earlier question is dropped.
   const turn = React.useRef(0);
   const reload = React.useCallback(() => {
     const mine = (turn.current += 1);
     const reading = asked.current;
-    // The door says no longer that the caller is an operator: the list of every order is not asked, and nothing
-    // the panel held of it is kept.
-    if (!reading.some(({ key }) => key === "all")) noOperatorAnyMore();
     setInFlight(reading.length);
     setMore("idle");
     // What is shown stays shown while it is read again; a list that is asked no longer is dropped.
@@ -304,16 +282,17 @@ export function WorkOrdersPanel({
       void read.current(question).then(
         (answer) => {
           const page = parseWorkOrderListPage(answer);
+          // The caller is listed every order: what is read of items from now on can be of orders of others.
+          if (turn.current === mine && key === "all" && page) titles.current.markOperator();
           settle(page ? { kind: "page", page } : { kind: "unreadable" });
         },
         (error) => {
           const refusal = workOrderRefusalOf(error);
           settle(refusal ? { kind: "refused", refusal } : { kind: "unreadable" });
-          if (turn.current === mine && key === "all" && refusal && workOrdersAccessDeniedBy(refusal)) noOperatorAnyMore();
         },
       );
     }
-  }, [noOperatorAnyMore]);
+  }, []);
   // Read at the mount, and again where the door's word of the caller changes: the lists asked are others then.
   React.useEffect(() => { reload(); }, [reload, operator]);
 
@@ -322,7 +301,30 @@ export function WorkOrdersPanel({
     return load?.kind === "page" ? load.page : undefined;
   };
   ownIds.current = new Set(lists.flatMap(({ key }) => (key === "all" ? [] : (pageOf(key)?.orders ?? []).map((own) => own.order.id))));
-  everyHeld.current = loads.all?.kind === "page";
+
+  // The caller is no operator of the host, as far as this panel knows:
+  // the door does not say that it is one, or the gateway refused it the
+  // list of every order for access, whatever the door said when the page
+  // was drawn. Nothing read as an operator is kept then. The list is gone
+  // with its load (its orders and its cursor with it); the detail of an
+  // order that only that list held is closed and does not open again by
+  // itself; and the store of the words read of work items, which says
+  // itself whether it holds an operator's reads, forgets them all, so that
+  // the items of the caller's own orders are read again as the caller's.
+  // The mark is the store's and not this panel's: the store outlives the
+  // panel (a pane closed and opened, another team chosen and back), and a
+  // panel built later must not keep what an earlier one read. A store
+  // without the mark drops nothing, so a refusal that is read again and
+  // again reads no item twice. It follows what the panel shows, so the
+  // store is cleared only once the list is off the panel: no item of an
+  // order of others is asked for again in between.
+  const noOperator = !operator || (loads.all?.kind === "refused" && workOrdersAccessDeniedBy(loads.all.refusal));
+  React.useEffect(() => {
+    if (!noOperator) return;
+    readTitles.dropOperator();
+    setSelected((id) => (id !== null && !ownIds.current.has(id) ? null : id));
+  }, [noOperator, readTitles]);
+
   const withMore = lists.filter(({ key }) => pageOf(key)?.nextCursor);
 
   /** Read the next page of every list that has one, and add it to what is
@@ -354,12 +356,8 @@ export function WorkOrdersPanel({
         (error) => {
           if (turn.current !== mine) return;
           const refusal = workOrderRefusalOf(error);
-          if (refusal && workOrdersAccessDeniedBy(refusal)) {
-            setLoads((all) => ({ ...all, [key]: { kind: "refused", refusal } }));
-            if (key === "all") noOperatorAnyMore();
-          } else {
-            unread = true;
-          }
+          if (refusal && workOrdersAccessDeniedBy(refusal)) setLoads((all) => ({ ...all, [key]: { kind: "refused", refusal } }));
+          else unread = true;
           one();
         },
       );
@@ -519,13 +517,21 @@ export function WorkOrdersPanel({
   const readItem = React.useRef(api.readItem);
   readItem.current = api.readItem;
   const wantedKey = JSON.stringify(wanted);
+  // Whether this panel holds the list of every order: its reads of items can then be of orders of others.
+  const holdsEvery = React.useRef(everyOrderListed);
+  holdsEvery.current = everyOrderListed;
+  // The store was cleared (the caller is an operator no more): the items of the orders that are still listed
+  // are read again, right behind the read of the lists that told so. It is a count of the clearings and not
+  // of the reads that ended: a read that failed is not made again before the next read of the lists.
+  const clearings = readTitles.clearings();
   React.useEffect(() => {
     const read = readItem.current;
     // Asked once the lists are read. A read that got no answer keeps
     // nothing, and is made again after the next read of the lists.
     if (!read || refreshing || toRead.current.length === 0) return;
+    if (holdsEvery.current) readTitles.markOperator();
     readTitles.read(toRead.current, read);
-  }, [readTitles, refreshing, wantedKey]);
+  }, [readTitles, refreshing, wantedKey, clearings]);
 
   // What was said of an order that is no longer listed stays on the
   // screen: the sentence of an answer is never lost with its row.

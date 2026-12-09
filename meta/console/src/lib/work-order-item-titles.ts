@@ -51,8 +51,24 @@ export interface WorkOrderItemTitles {
   /** Forget everything that was read, and tell the listeners. What a
    * caller read under a right the gateway has since refused it is not
    * kept: the answer to a read that is under way is not kept either, and
-   * every item is asked for again by the next read that names it. */
+   * every item is asked for again by the next read that names it. The
+   * mark of an operator's reads goes too. */
   clear(): void;
+  /** Say that the caller is listed every order of the team: from now on
+   * the store can hold words that were read for orders of others. The
+   * store outlives a panel, so the mark is the store's: a panel that is
+   * built later finds what an earlier one read. */
+  markOperator(): void;
+  /** The caller is an operator no more (the gateway refused it the list
+   * of every order for access, or the door says so). A store that holds
+   * the mark forgets everything, as {@link clear} does, and the mark goes;
+   * a store without it holds nothing an operator read, and keeps what it
+   * holds. Returns whether it forgot. */
+  dropOperator(): boolean;
+  /** How many times the store was cleared. It changes with nothing else:
+   * a panel reads its items again after a clearing, and not after a read
+   * that merely ended. */
+  clearings(): number;
   /** Call `listener` after every read that ended and after a clearing.
    * Returns what ends it. */
   subscribe(listener: () => void): () => void;
@@ -74,10 +90,20 @@ export function createWorkOrderItemTitles(): WorkOrderItemTitles {
   let version = 0;
   // Counts the clearings: a read belongs to the time it was made in.
   let cleared = 0;
+  // The caller was listed every order of the team since the last clearing.
+  let operator = false;
 
   const tell = () => {
     version += 1;
     for (const listener of [...listeners]) listener();
+  };
+  const clear = () => {
+    cleared += 1;
+    operator = false;
+    kept.clear();
+    asked.clear();
+    waiting.length = 0;
+    tell();
   };
   const ended = (itemId: string, madeIn: number) => {
     // A read of before a clearing is asked for no more: its item may have been asked for anew.
@@ -122,13 +148,14 @@ export function createWorkOrderItemTitles(): WorkOrderItemTitles {
       }
       next();
     },
-    clear: () => {
-      cleared += 1;
-      kept.clear();
-      asked.clear();
-      waiting.length = 0;
-      tell();
+    clear,
+    markOperator: () => { operator = true; },
+    dropOperator: () => {
+      if (!operator) return false;
+      clear();
+      return true;
     },
+    clearings: () => cleared,
     subscribe: (listener) => {
       listeners.add(listener);
       return () => { listeners.delete(listener); };

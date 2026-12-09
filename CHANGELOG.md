@@ -80,6 +80,28 @@ them.
   reachable paths; the structural baseline remains 218 pairs. The measured
   Meerkat action-coverage limit tightens from 36 to 27 pairs with neither arm
   executed; the original CI profile's 117 empty-domain pairs stay visible.
+- `MobHandle::preview_declared_roster(roster)` (`meerkat-mob`) answers what
+  `apply_declared_roster` would decide for each identity a roster declares,
+  without applying it. Each identity is answered a `DeclaredEntryPreview`:
+  the verdict MobMachine gives its declaration (the closed
+  `DeclaredEntryVerdict`), a typed refusal or note, or `Undecided` when an
+  observation the verdict is decided by cannot be read. A stopped mob is
+  previewed as after its resume and stays stopped
+  (`DeclaredRosterPreview::decided_as_resumed`), so a host reads what its
+  roster's apply would decide at the mob's next start without starting it.
+  A candidate composition answers the same verdicts as an authoritative one.
+  For an identity no member holds it also names the session its seat would
+  resume and the role that session was last built under
+  (`DeclaredRosterPreview::resumes`, a `DeclaredResume`), as the apply
+  observes them before it decides.
+  The read needs the `List` scope, is refused to the agent lane, and writes
+  nothing: no journal row, no machine state, no open apply, no adoption of a
+  legacy member, no wake. It does not answer what a complete roster's seal
+  would unlist nor how a verdict would be realized (a session the store has
+  lost by then is not resumed), and it guarantees nothing of a later apply
+  or start, which decide again on the state they find. The new items are
+  additions: no released type changes.
+
 - `meerkat-store-conformance`: the host store chapter's
   `an_acquire_dropped_part_way` row, after
   `reacquire_lists_another_writers_commits`. Once every lease lapsed, the
@@ -542,12 +564,89 @@ them.
   and serialized set/map entry order for oracle values containing options;
   the value encoding is unchanged. The feature remains off by default.
 
+- A mob no longer asks a sleeping member's session on a timer for an
+  operator instruction record that session cannot take before the member
+  wakes. A member seated on a conversation that stays archived until its
+  wake (in Meta, an identity that was dropped from the roster and is named
+  in it again) is owed the mob's current snapshot from its seat, and its
+  session answers "session not found" to the write the mob makes without
+  waking it. The mob tried again 200 ms later, then at doubling intervals
+  up to 30 seconds, for as long as the member slept: each attempt read the
+  member's whole committed session, and the first one logged a warning
+  that the record had failed. Now the mob asks once and the record waits
+  for the member's wake, where it is tried again as it was before: by the
+  wake's own step when a delivery causes the wake, and at once when the
+  member is live. The wake only tries the write and does not guarantee it
+  before a run; the limits are in
+  [Operator instructions](docs/guides/mobs.mdx#operator-instructions) and
+  are unchanged. The mob also asks again when the member is bound to
+  another session and when it is owed a later generation. A live
+  member whose session answers that way is still retried on the back-off,
+  with the warning. The log has one INFO line that the record waits for
+  the member's wake and one when it has landed; `mob/instruction_status`
+  shows the member `owed` with a `last_failure` that says what the record
+  waits for. What the mob promises about when an instruction takes effect
+  is unchanged; an attempt that the timer happened to make between the
+  load of a member's conversation and the member going live is no longer
+  made. A session whose stored row is gone answers "session not found"
+  too, and the mob cannot tell the two apart: for such a member the line
+  is the INFO one until the member is woken.
+
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.
   Callers keep the existing answers: `MemberNotFound` for retirement and
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+- Comms: a listener that authenticates its peers checks a received frame
+  before it decodes it. Peer authentication is the default
+  (`require_peer_auth`), so a deployment that configures nothing has this
+  order.
+  - The frame's signature is checked over the frame as received; the
+    addressed identity's inbox then judges the sender as admission does (a
+    closed inbox, a full inbox, a sender it does not trust, in that order);
+    only a frame that passed is decoded and admitted. On a host's listener
+    an envelope kept while its sender's trust row is owed stays undecoded
+    until that row is in. A frame of a send status read is checked in the
+    same order, and so are the answers a sender reads (an acknowledgement,
+    a status answer): signature, the peer the frame was sent to, the
+    sender's own identity, then decode.
+  - One frame is still decoded for a sender the identity does not trust: a
+    signed request whose intent is exactly `supervisor.bridge`, which mob
+    control sends before the receiving identity holds the sender's trust
+    row (a first bind of a member or a host, a request to a host that
+    restarted or after a supervisor rotation, a member host's request to
+    its controlling host, a peer's wake ask); its signature proves only
+    that the sender holds the key it names.
+  - Before any frame is authenticated, it is read as a generic CBOR tree of
+    at most 1 MiB and 256 levels, and of that tree only the envelope id, the
+    two keys, the signature, the type of the kind and a request's intent
+    are read.
+  - The drop of an untrusted sender's frame is counted and recorded as
+    before. An envelope from a sender the identity does not trust is
+    refused by the receive judgement (as untrusted, or for the closed or
+    full inbox), whatever ingress classification would make of it; a frame
+    that is both badly signed and undecodable is refused for its signature;
+    a kind this build does not read is refused without a decode attempt.
+    For a frame of a send status read the order has the same effect: from a
+    key the identity does not answer, a frame whose body does not decode,
+    or that holds an answer where a question belongs, is refused as
+    untrusted.
+  - The type of the kind and a request's intent are read as plain text
+    under text keys, in a frame that is a CBOR map itself, which is how
+    every Meerkat encoder writes them. A frame that writes them another way
+    is refused without a decode attempt, whatever the typed decode would
+    make of it: a type written as a byte string, as the variant's position
+    or inside a tag is a kind this build does not read; a request whose
+    intent is written as a byte string or inside a tag is not the mob
+    control request, so from an untrusted key it is refused as untrusted;
+    and a frame whose map sits inside a tag is refused as undecodable.
+  - A listener without peer auth decodes each frame at once, as before.
+- REST: the webhook secret of `POST /sessions/{id}/external-events` and
+  `POST /sessions/{id}/peer-response-terminal` is checked before the request
+  body is read. A `POST` without the secret is answered `401` whatever its
+  body holds. A request to either route by another method is answered `405`
+  with `Allow: POST`, as before, whether or not it carries the secret.
 - A wait's deadline now wakes the holder of the item when the holder's claim
   names it by its name alone. A member that claims an item as itself writes
   an agent owner key that holds its name and no mob

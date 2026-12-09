@@ -2855,7 +2855,7 @@ async fn handle_unified_rpc_json_inner(
     // a method: each mob has the family of its own agents, and its arm
     // takes the family of the mob the request names.
     // `meta/identity/warm`, `meta/identity/guidance_status`,
-    // `meta/identity/resolved_tools` and
+    // `meta/identity/launch_preview`, `meta/identity/resolved_tools` and
     // `meta/identity/routing_status` are not of the family and are served
     // for the mob a request names too.
     // A request that names no mob, or the launch mob, never meets this.
@@ -3358,6 +3358,7 @@ async fn handle_unified_rpc_json_inner(
                     "meta/status_identity_bootstrap",
                     "meta/wait_identity_bootstrap",
                     "meta/identity/warm",
+                    "meta/identity/launch_preview",
                 ]);
             }
             if identity_ctx
@@ -6732,6 +6733,32 @@ async fn handle_unified_rpc_json_inner(
                 },
                 Err(e) => identity_error_response(response_id, &e),
             }
+        }
+        // What the next start of the mob would do with each agent this
+        // launch registered, and where each one's session stands: a read of
+        // the mob's identity runtime and of Core's records, served by a
+        // candidate launch too. It writes nothing and wakes no agent, and
+        // its answer promises nothing about a later start.
+        "meta/identity/launch_preview" => {
+            let mob = request_mob!();
+            let identity_ctx = request_identity!();
+            let identity_rt = match identity_ctx {
+                Some(ctx) => ctx.runtime.runtime(),
+                None => return maybe_identity_not_configured(is_notification, response_id),
+            };
+            with_read_deadline(
+                "meta/identity/launch_preview",
+                "Core's preview of the launch's roster and its records of the agents' sessions",
+                response_id.clone(),
+                identity_methods::handle_identity_launch_preview(
+                    &mob.mob_handle(),
+                    identity_rt,
+                    identity_methods::LaunchPreviewCaller::Host,
+                    response_id,
+                    &request.params,
+                ),
+            )
+            .await
         }
         "meta/status_identity_bootstrap" => {
             let identity_ctx = request_identity!();

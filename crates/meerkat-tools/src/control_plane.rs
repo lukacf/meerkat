@@ -165,13 +165,6 @@ impl CatalogControlVisibilityProvider {
         let scope = guard.as_ref().ok_or(NoToolScope)?;
         scope.staged_session_filters().map_err(|_| NoToolScope)
     }
-
-    /// Whether the bound scope's staged session filters allow one name: one
-    /// read of [`Self::staged_session_filters`], for the load path, which
-    /// answers each name it is asked for by itself.
-    fn staged_session_filters_allow_name(&self, name: &str) -> Result<bool, NoToolScope> {
-        Ok(self.staged_session_filters()?.allows(name))
-    }
 }
 
 pub struct CatalogControlDispatcher {
@@ -456,6 +449,13 @@ impl CatalogControlDispatcher {
         let mut accepted_authorities = BTreeMap::new();
         let mut noop_names = BTreeSet::new();
         let mut resolutions = Vec::new();
+        // The session's filters, composed at most once for the whole load:
+        // when the first name needs them, and not at all when no name does
+        // (a load of names that are unknown, inline or already asked for
+        // reads nothing). What that one read answered, an unreadable scope
+        // included, is what every name of this load is held against.
+        let mut session_filters: Option<Result<meerkat_core::ComposedToolFilter, NoToolScope>> =
+            None;
 
         for name in args.names {
             let Some(entry) = catalog
@@ -519,10 +519,11 @@ impl CatalogControlDispatcher {
                         });
                         continue;
                     }
-                    match self
-                        .visibility_provider
-                        .staged_session_filters_allow_name(&name)
-                    {
+                    let allowed = session_filters
+                        .get_or_insert_with(|| self.visibility_provider.staged_session_filters())
+                        .as_ref()
+                        .map(|filters| filters.allows(&name));
+                    match allowed {
                         Ok(true) => {}
                         Ok(false) => {
                             resolutions.push(ToolCatalogLoadResolution {
@@ -535,7 +536,7 @@ impl CatalogControlDispatcher {
                         }
                         // The scope authority could not project filter truth:
                         // fail closed, never compose a local fallback filter.
-                        Err(NoToolScope) => {
+                        Err(_) => {
                             resolutions.push(ToolCatalogLoadResolution {
                                 name,
                                 accepted: false,

@@ -25858,12 +25858,28 @@ mod tests {
         // one answer.
         let logged = |error: MobError, view: &DestroyMemberView| {
             let log = CapturedLog::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .with_writer(log.clone())
-                .finish();
-            let answered = tracing::subscriber::with_default(subscriber, || {
+            let subscriber = || {
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .with_writer(log.clone())
+                    .finish()
+            };
+            // Keep registration interested when another test thread without
+            // a subscriber reaches this callsite first.
+            let _callsite_anchor = tracing::Dispatch::new(subscriber());
+            let answered = tracing::subscriber::with_default(subscriber(), || {
+                // Register the real warning from an unsubscribed thread
+                // before this capture's call, as a parallel row can do.
+                std::thread::spawn(|| {
+                    let _ = destroy_refusal_for_caller(
+                        &MobId::from("unsubscribed-destroy"),
+                        MobError::Internal("another row's refusal".into()),
+                        &DestroyMemberView::of_agent(Vec::new(), BTreeSet::new()),
+                    );
+                })
+                .join()
+                .expect("the unsubscribed destroy refusal completes");
                 destroy_refusal_for_caller(&mob_id, error, view)
             });
             (answered, log.text())
@@ -39894,12 +39910,29 @@ mod tests {
         let temporary = MobId::from("council--seats-nobody");
         let logged = |error: &MobError| {
             let log = CapturedLog::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .with_writer(log.clone())
-                .finish();
-            let detail = tracing::subscriber::with_default(subscriber, || {
+            let subscriber = || {
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .with_writer(log.clone())
+                    .finish()
+            };
+            // Keep registration interested when another test thread without
+            // a subscriber reaches this callsite first.
+            let _callsite_anchor = tracing::Dispatch::new(subscriber());
+            let detail = tracing::subscriber::with_default(subscriber(), || {
+                // Use the same warning on another thread while this capture
+                // is installed, without sharing its subscriber or its log.
+                std::thread::spawn(|| {
+                    let _ = creation_detail(
+                        &MobId::from("unsubscribed-council"),
+                        &MobError::ProvenanceUnavailable {
+                            mob_id: Some(MobId::from("another-row")),
+                        },
+                    );
+                })
+                .join()
+                .expect("the unsubscribed creation refusal completes");
                 creation_detail(&temporary, error)
             });
             (detail, log.text())
@@ -40623,13 +40656,18 @@ mod tests {
         // refusal answered whole writes nothing.
         let logged = |has_audience: bool, error: MobError| {
             let log = CapturedLog::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .with_writer(log.clone())
-                .finish();
+            let subscriber = || {
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .with_writer(log.clone())
+                    .finish()
+            };
+            // Keep registration interested when another test thread without
+            // a subscriber reaches this callsite first.
+            let _callsite_anchor = tracing::Dispatch::new(subscriber());
             let answered =
-                tracing::subscriber::with_default(subscriber, || answer(has_audience, error));
+                tracing::subscriber::with_default(subscriber(), || answer(has_audience, error));
             (answered, log.text())
         };
         let free_text = || MobError::Internal("restore of member other-worker failed".into());

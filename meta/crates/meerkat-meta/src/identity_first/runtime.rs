@@ -4049,6 +4049,17 @@ pub struct IdentityRuntime {
     /// The records of [`Self::identity_records`] for a runtime without a
     /// durable store, and the rotation intents this process is driving.
     process_identity_records: Arc<crate::runtime::InMemoryMetadataStore>,
+    /// What this runtime remembers of the tool records it wrote for each
+    /// identity while a build preparer was bound to it, kept in this process
+    /// only: the record a warm answers at once for a member inside a run,
+    /// when it is of the member's session (`tool_record_of_session`), and
+    /// how often it was dropped because the member was built again or its
+    /// customizer tools were published (`forget_written_tools`). The store
+    /// is not read for that answer. Other processes over the same state
+    /// directory write it too (the launch before this one, a candidate
+    /// launch), and a record of theirs describes a member this process did
+    /// not build.
+    written_tools: StdMutex<BTreeMap<AgentIdentity, records::WrittenTools>>,
     /// Test seam: runs in a held bootstrap right after its freshness read.
     #[cfg(test)]
     held_after_freshness_hook: StdMutex<Option<HeldFreshnessHook>>,
@@ -5039,6 +5050,7 @@ impl IdentityRuntime {
             first_boot_status: StdMutex::new(Vec::new()),
             identity_records: StdRwLock::new(None),
             process_identity_records: Arc::new(crate::runtime::InMemoryMetadataStore::new()),
+            written_tools: StdMutex::new(BTreeMap::new()),
             #[cfg(test)]
             held_after_freshness_hook: StdMutex::new(None),
             #[cfg(test)]
@@ -6042,6 +6054,24 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         draft: &mut AgentBuildDraft,
     ) {
+        self.publish_customizer_tools_recording(identity, draft, None)
+            .await;
+    }
+
+    /// [`Self::publish_customizer_tools`] for a member Core built on
+    /// `held_session`: when Core holds the member for unpublished tools, what
+    /// the member offers now that they are published is written to its tool
+    /// record before the hold is released (the build preparer's
+    /// `record_live_tools`). A held member starts no run, so its session
+    /// takes that read; once released, its session takes no read until the
+    /// run the release let start has ended, so a read made after the release
+    /// could wait for that whole run.
+    async fn publish_customizer_tools_recording(
+        &self,
+        identity: &AgentIdentity,
+        draft: &mut AgentBuildDraft,
+        held_session: Option<&SessionId>,
+    ) {
         self.publish_customizer_tools_unreleased(identity, draft)
             .await;
         // A candidate launch releases nothing: its members' runs belong to
@@ -6076,6 +6106,15 @@ impl IdentityRuntime {
             }
         };
         if held && let Some(bridge) = self.bridge.as_ref() {
+            // Before the release: the member is held, so its session is not
+            // inside a run and answers the read.
+            if let Some(session_id) = held_session
+                && let Some(preparer) = self.member_build_preparer()
+            {
+                preparer
+                    .record_live_tools(self, identity, session_id.clone())
+                    .await;
+            }
             let member_id = crate::member_comms_id::mob_member_id(identity.as_str());
             if let Err(error) = bridge
                 .release_member_run_starts_for_published_tools(&member_id)
@@ -6100,7 +6139,10 @@ impl IdentityRuntime {
 
     /// [`Self::publish_customizer_tools`] without the release: for a build
     /// Core is about to perform, which starts with no hold. The publication
-    /// clears the identity's last customizer failure.
+    /// clears the identity's last customizer failure, and drops the tool
+    /// record this runtime remembered writing for the identity
+    /// ([`Self::forget_written_tools`]): what the member offers changed with
+    /// the publication.
     async fn publish_customizer_tools_unreleased(
         &self,
         identity: &AgentIdentity,
@@ -6110,6 +6152,7 @@ impl IdentityRuntime {
             return;
         };
         let entry = registry.publish(identity, draft.local_external_tools.dispatcher());
+        self.forget_written_tools(identity);
         draft.local_external_tools = super::types::LocalExternalToolOverlay::new(entry);
         self.customizer_failures
             .write()
@@ -6227,7 +6270,10 @@ impl IdentityRuntime {
     /// yet. Core holds its run starts until they are published, and nothing
     /// rebuilds a live member, so no build preparation reaches it: the next
     /// composition, its build's report, or its wake or delivery here,
-    /// publishes them. The publication releases the hold.
+    /// publishes them. The publication writes what the member then offers to
+    /// its tool record, when `session_id` names the member's session, and
+    /// releases the hold after that
+    /// ([`Self::publish_customizer_tools_recording`]).
     ///
     /// While they cannot be published the wake or delivery is refused, so
     /// nothing is admitted behind the hold: a refused build answers
@@ -6319,7 +6365,8 @@ impl IdentityRuntime {
         };
         match customize_result {
             Ok(()) => {
-                self.publish_customizer_tools(identity, &mut draft).await;
+                self.publish_customizer_tools_recording(identity, &mut draft, session_id)
+                    .await;
                 // A release that failed keeps the identity pending (and the
                 // member held): nothing is admitted behind it.
                 match self.customizer_tools_pending_for(identity) {

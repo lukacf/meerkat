@@ -526,7 +526,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     the signed-in person and shows nothing else. While finished items are
     shown, a goal whose every item is finished is listed by its card alone
     until it is opened, and is listed open while a filter is set, so that
-    a match under it is on screen.
+    a match under it is on screen. Items under no goal are never folded,
+    in either view.
   - Ready: the Ready mark, chip and figure follow the items the gateway
     calls ready at the read, less any that a link among the items read
     shows as still blocked. The panel no longer also leaves out an item

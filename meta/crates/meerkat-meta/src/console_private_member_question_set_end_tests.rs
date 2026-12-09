@@ -760,10 +760,10 @@ async fn hold_the_reader(launch: &Launch, earlier: &'static str) -> Arc<HeldRead
 /// What the rows on a notice the record is behind for start from. A private
 /// side chat asks the row's question set, the record has noted its seating,
 /// and its owner answers the set. Then the launch's reader of its mob's
-/// journal is held ([`hold_the_reader`]), the host retires the side chat,
-/// and a member private to another person is seated under its name: the
-/// record has been shown neither the side chat's end nor the later seating.
-/// The held reader, and the pending id of the set.
+/// journal is held ([`hold_the_reader`]) and the host retires the side
+/// chat: the record has not been shown the side chat's end, and is shown
+/// no row after it until the row releases the reader. The held reader, and
+/// the pending id of the set.
 async fn an_answered_set_whose_asker_ended_unseen(
     launch: &Launch,
     questions: &Questions,
@@ -791,9 +791,16 @@ async fn an_answered_set_whose_asker_ended_unseen(
         ends(launch, SIDE_NAME).await,
         "the side chat is retired, and the roster stops holding it",
     );
-    let seated = mob
+    (reader, of_the_side_chat)
+}
+
+/// The host seats a member private to another person under `name`
+/// ([`another_persons_member_spec`]).
+async fn another_person_takes_the_name(launch: &Launch, name: &str) {
+    let seated = launch
+        .mob()
         .handle()
-        .spawn_spec(another_persons_member_spec("planner", SIDE_NAME))
+        .spawn_spec(another_persons_member_spec("planner", name))
         .await;
     launch.expect(
         seated.is_ok(),
@@ -802,7 +809,21 @@ async fn an_answered_set_whose_asker_ended_unseen(
             seated.as_ref().err()
         ),
     );
-    (reader, of_the_side_chat)
+}
+
+/// What the notice's decision says of the set `pending_id`, asked under
+/// `asker`, now: whether the member that asked holds its name still, or
+/// nothing while that is not decided. On this launch, which has no identity
+/// runtime, a notice the decision lets through and a notice it does not
+/// decide yet both end as asked again: the rows read the decision beside
+/// the receipt.
+async fn decided(notices: &MemberKeyedNotices, pending_id: &str, asker: &str) -> Option<bool> {
+    notices
+        .asker_holds_its_name_in_tests(
+            &DecisionId::new(pending_id.to_string()).expect("decision id"),
+            asker,
+        )
+        .await
 }
 
 /// The notice an ended set owes is decided on what the mob's journal holds
@@ -810,12 +831,61 @@ async fn an_answered_set_whose_asker_ended_unseen(
 /// record so far. A private side chat asks and its owner answers; with the
 /// reader held, the side chat is retired and a member private to another
 /// person is seated under its name. The record has noted the side chat's
-/// seating and neither its end nor the later seating. The notice is settled
-/// as failed for good: it is not left owed to whoever holds the name.
+/// seating and neither its end nor the later seating. The decision is that
+/// the asker does not hold its name, and the notice is settled as failed
+/// for good: it is not left owed to whoever holds the name.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_notice_of_an_ended_private_members_set_is_owed_to_no_later_holder_the_record_was_not_shown()
  {
     let launch = boot("questions-notice-unread-end").await;
+    let mob = launch.mob();
+    let questions = serve_questions(mob);
+    let (reader, of_the_side_chat) =
+        an_answered_set_whose_asker_ended_unseen(&launch, &questions, "earlier").await;
+    another_person_takes_the_name(&launch, SIDE_NAME).await;
+    said_of_the_name(
+        &launch,
+        &questions,
+        &of_the_side_chat,
+        SIDE_NAME,
+        "before the notice is handed over",
+    )
+    .await;
+
+    let notices = MemberKeyedNotices::new(mob.clone());
+    let decision = decided(&notices, &of_the_side_chat, SIDE_NAME).await;
+    let receipt = notices
+        .deliver(&questions.notice(&of_the_side_chat, SIDE_NAME))
+        .await;
+    eprintln!(
+        "ROW: the notice of the ended side chat's set, handed over while the record had been \
+         shown neither its end nor the later seating: the decision was {decision:?}, and the \
+         notice was settled as: {receipt:?}"
+    );
+    launch.expect(
+        decision == Some(false),
+        format!("the decision is that the asker does not hold its name: {decision:?}"),
+    );
+    launch.expect(
+        matches!(receipt, Some(ApprovalConsentDeliveryState::Failed { .. })),
+        format!(
+            "the notice is settled as failed for good, and is not left owed to the name: \
+             {receipt:?}"
+        ),
+    );
+    reader.release(&launch, "notice-unread-end-mark").await;
+    launch.finish().await;
+}
+
+/// No member under the name. A private side chat asks and its owner
+/// answers; with the launch's reader held, the side chat is retired, and
+/// nobody is seated under its name. The record has noted the side chat's
+/// seating and not its end. The decision is that the asker does not hold
+/// its name, and the notice is settled as failed for good: it is not left
+/// owed to the name for a member that may be seated under it later.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_notice_of_an_ended_private_members_set_is_not_left_owed_to_a_name_no_member_holds() {
+    let launch = boot("questions-notice-unread-end-unheld").await;
     let mob = launch.mob();
     let questions = serve_questions(mob);
     let (reader, of_the_side_chat) =
@@ -830,12 +900,18 @@ async fn the_notice_of_an_ended_private_members_set_is_owed_to_no_later_holder_t
     .await;
 
     let notices = MemberKeyedNotices::new(mob.clone());
+    let decision = decided(&notices, &of_the_side_chat, SIDE_NAME).await;
     let receipt = notices
         .deliver(&questions.notice(&of_the_side_chat, SIDE_NAME))
         .await;
     eprintln!(
-        "ROW: the notice of the ended side chat's set, handed over while the record had been \
-         shown neither its end nor the later seating, was settled as: {receipt:?}"
+        "ROW: the notice of the ended side chat's set, handed over while no member held its \
+         name and the record had not been shown its end: the decision was {decision:?}, and \
+         the notice was settled as: {receipt:?}"
+    );
+    launch.expect(
+        decision == Some(false),
+        format!("the decision is that the asker does not hold its name: {decision:?}"),
     );
     launch.expect(
         matches!(receipt, Some(ApprovalConsentDeliveryState::Failed { .. })),
@@ -844,7 +920,9 @@ async fn the_notice_of_an_ended_private_members_set_is_owed_to_no_later_holder_t
              {receipt:?}"
         ),
     );
-    reader.release(&launch, "notice-unread-end-mark").await;
+    reader
+        .release(&launch, "notice-unread-end-unheld-mark")
+        .await;
     launch.finish().await;
 }
 
@@ -852,9 +930,11 @@ async fn the_notice_of_an_ended_private_members_set_is_owed_to_no_later_holder_t
 /// answers; with the launch's reader held, its member is retired and seated
 /// again under its name, as a rebuild that keeps the agent does. The record
 /// has noted the first seating and neither the retirement nor the seating
-/// after it. The member that asked holds its name still, so the notice
-/// stays owed to it (this launch has no identity runtime to send it
-/// through), before the record has read those rows and after.
+/// after it. The decision is that the agent that asked holds its name
+/// still, so the notice stays owed to it (this launch has no identity
+/// runtime to send it through); and the decision was made on what the
+/// journal holds of the name: after the hand-over the record has read the
+/// journal up to the member the roster holds.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_notice_of_a_shared_long_term_agents_set_stays_owed_to_it_across_a_rebuild_the_record_was_not_shown()
  {
@@ -916,12 +996,18 @@ async fn the_notice_of_a_shared_long_term_agents_set_stays_owed_to_it_across_a_r
     .await;
 
     let notices = MemberKeyedNotices::new(mob.clone());
+    let decision = decided(&notices, &of_the_agent, NAME).await;
     let receipt = notices
         .deliver(&questions.notice(&of_the_agent, NAME))
         .await;
     eprintln!(
         "ROW: the notice of the long-term agent's set, handed over while the record had been \
-         shown neither the retirement nor the seating after it, was settled as: {receipt:?}"
+         shown neither the retirement nor the seating after it: the decision was {decision:?}, \
+         and the notice was settled as: {receipt:?}"
+    );
+    launch.expect(
+        decision == Some(true),
+        format!("the decision is that the agent that asked holds its name still: {decision:?}"),
     );
     launch.expect(
         receipt.is_none(),
@@ -935,6 +1021,18 @@ async fn the_notice_of_a_shared_long_term_agents_set_stays_owed_to_it_across_a_r
         "after the notice was handed over",
     )
     .await;
+    // The decision was made on what the journal holds of the name: the
+    // record has read it up to the member the roster holds now.
+    let held_now = generation_of(&mob.handle(), &AgentIdentity::from(NAME)).await;
+    let read_up_to =
+        held_now.map(|generation| !owners.has_not_read_up_to(&questions.mob_id, NAME, generation));
+    launch.expect(
+        read_up_to == Some(true),
+        format!(
+            "after the notice was handed over the record has read the journal up to the member \
+             the roster holds under the name: {read_up_to:?}"
+        ),
+    );
     reader.release(&launch, "notice-unread-rebuild-mark").await;
     launch.finish().await;
 }
@@ -943,9 +1041,10 @@ async fn the_notice_of_a_shared_long_term_agents_set_stays_owed_to_it_across_a_r
 /// held, the host seats a member private to a person, the member asks, the
 /// host retires it, and a member private to another person is seated under
 /// its name. The record has been shown no row of the name at all. The
-/// notice of the set is settled as failed for good: it is not left owed to
-/// whoever holds the name. (The set is still open when the row hands its
-/// notice over: the row reads whom the notice goes to, not what it says.)
+/// decision is that the asker does not hold its name, and the notice of
+/// the set is settled as failed for good: it is not left owed to whoever
+/// holds the name. (The set is still open when the row hands its notice
+/// over: the row reads whom the notice goes to, not what it says.)
 #[tokio::test(flavor = "multi_thread")]
 async fn the_notice_of_a_private_members_set_is_owed_to_no_later_holder_of_a_name_the_record_noted_no_seating_under()
  {
@@ -965,17 +1064,7 @@ async fn the_notice_of_a_private_members_set_is_owed_to_no_later_holder_of_a_nam
         ends(&launch, NAME).await,
         "the private member is retired, and the roster stops holding it",
     );
-    let seated = mob
-        .handle()
-        .spawn_spec(another_persons_member_spec("planner", NAME))
-        .await;
-    launch.expect(
-        seated.is_ok(),
-        format!(
-            "a member private to another person is seated under the name: {:?}",
-            seated.as_ref().err()
-        ),
-    );
+    another_person_takes_the_name(&launch, NAME).await;
     said_of_the_name(
         &launch,
         &questions,
@@ -986,12 +1075,17 @@ async fn the_notice_of_a_private_members_set_is_owed_to_no_later_holder_of_a_nam
     .await;
 
     let notices = MemberKeyedNotices::new(mob.clone());
+    let decision = decided(&notices, &of_the_member, NAME).await;
     let receipt = notices
         .deliver(&questions.notice(&of_the_member, NAME))
         .await;
     eprintln!(
-        "ROW: the notice of the set of a member the record had been shown no row of was \
-         settled as: {receipt:?}"
+        "ROW: the notice of the set of a member the record had been shown no row of: the \
+         decision was {decision:?}, and the notice was settled as: {receipt:?}"
+    );
+    launch.expect(
+        decision == Some(false),
+        format!("the decision is that the asker does not hold its name: {decision:?}"),
     );
     launch.expect(
         matches!(receipt, Some(ApprovalConsentDeliveryState::Failed { .. })),
@@ -1006,8 +1100,11 @@ async fn the_notice_of_a_private_members_set_is_owed_to_no_later_holder_of_a_nam
 
 /// While the mob's journal cannot be read on, a notice is not decided: it
 /// is kept and asked again at a later pass, and decided then. The order is
-/// that of the row on an end the record was not shown; the first read of
-/// the journal on is set to fail.
+/// that of the row on an end the record was not shown. The first two reads
+/// of the journal on are set to fail, one for the row's read of the
+/// decision and one for the hand-over: at that pass the decision is none
+/// and the notice is kept. At the next pass the decision is that the asker
+/// does not hold its name, and the notice is settled as failed for good.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_notice_is_kept_while_the_journal_cannot_be_read_on_and_settled_at_the_next_pass() {
     let launch = boot("questions-notice-unread-journal").await;
@@ -1015,21 +1112,38 @@ async fn a_notice_is_kept_while_the_journal_cannot_be_read_on_and_settled_at_the
     let questions = serve_questions(mob);
     let (reader, of_the_side_chat) =
         an_answered_set_whose_asker_ended_unseen(&launch, &questions, "earlier").await;
-    mob.private_owners().fail_reads_on_in_tests(1);
+    another_person_takes_the_name(&launch, SIDE_NAME).await;
+    mob.private_owners().fail_reads_on_in_tests(2);
 
     let notices = MemberKeyedNotices::new(mob.clone());
     let notice = questions.notice(&of_the_side_chat, SIDE_NAME);
+    let first_decision = decided(&notices, &of_the_side_chat, SIDE_NAME).await;
     let first = notices.deliver(&notice).await;
     eprintln!(
-        "ROW: handed over while the mob's journal could not be read on, the notice was settled \
-         as: {first:?}"
+        "ROW: handed over while the mob's journal could not be read on: the decision was \
+         {first_decision:?}, and the notice was settled as: {first:?}"
+    );
+    launch.expect(
+        first_decision.is_none(),
+        format!("there is no decision while the journal cannot be read on: {first_decision:?}"),
     );
     launch.expect(
         first.is_none(),
         format!("the notice is kept while the journal cannot be read on: {first:?}"),
     );
+    let second_decision = decided(&notices, &of_the_side_chat, SIDE_NAME).await;
     let second = notices.deliver(&notice).await;
-    eprintln!("ROW: handed over again, the notice was settled as: {second:?}");
+    eprintln!(
+        "ROW: handed over again: the decision was {second_decision:?}, and the notice was \
+         settled as: {second:?}"
+    );
+    launch.expect(
+        second_decision == Some(false),
+        format!(
+            "at the next pass the decision is that the asker does not hold its name: \
+             {second_decision:?}"
+        ),
+    );
     launch.expect(
         matches!(second, Some(ApprovalConsentDeliveryState::Failed { .. })),
         format!(

@@ -716,6 +716,20 @@ impl MemberKeyedNotices {
             }
         }
     }
+
+    /// Test builds only: [`Self::asker_holds_its_name`], for a row that
+    /// reads the decision itself. On a launch with no identity runtime a
+    /// notice the decision lets through and a notice it does not decide yet
+    /// both end as asked again, so the receipt alone does not tell the two
+    /// apart.
+    #[cfg(test)]
+    pub(crate) async fn asker_holds_its_name_in_tests(
+        &self,
+        decision_id: &DecisionId,
+        asker: &str,
+    ) -> Option<bool> {
+        self.asker_holds_its_name(decision_id, asker)
+    }
 }
 
 #[async_trait]

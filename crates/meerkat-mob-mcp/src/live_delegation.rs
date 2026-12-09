@@ -111,8 +111,8 @@ const AWAITING_PEER_HISTORY_PAGE: usize = 200;
 
 use schedule::{
     LIVE_DELEGATION_CHANNEL_WORKER_CAP, VoiceWorkGraph, VoiceWorkItem, WorkItemCloseOutcome,
-    WorkItemClosePhase, WorkItemDisposition, completed_without_answer_result_text,
-    delegation_title_transcript, ended_without_answer_narration_text, fork_work_instructions,
+    WorkItemClosePhase, WorkItemDisposition, delegation_title_transcript,
+    ended_without_answer_narration_text, fork_work_instructions, host_sentence_for_missing_answer,
     narration_text, narration_title, post_close_merge_text, post_close_request,
     task_after_failed_blockers, task_with_waited_results,
 };
@@ -1492,10 +1492,15 @@ impl RetainedDelegation {
     }
 }
 
-/// One ownership-preserving handoff of an exact bounded executor result to
-/// the exact provider delegation that requested it. The carrier deliberately
-/// performs no normalization or interpretation: machine authorization binds
-/// the result before this mechanical dispatch seam.
+/// One ownership-preserving handoff of an exact bounded result to the exact
+/// provider delegation that requested it. The result is the executor's own
+/// bounded answer. In one case it is not the executor's text: a worker that
+/// closed its work item as completed and ended its turn without an answer
+/// gave none, and the host sentence that stands in for it is the result
+/// ([`WorkerTurnWithoutAnswer::HostSentenceStandsIn`]). The carrier
+/// deliberately performs no normalization or interpretation of either:
+/// machine authorization binds the result before this mechanical dispatch
+/// seam.
 struct ExactDelegationResultProjection<Authority> {
     authority: Authority,
     delegation: LiveSidebandDelegationRef,
@@ -1551,6 +1556,9 @@ struct RetainedDelegationResult {
     /// the result is released.
     unconfirmed_continuations: usize,
     reconciliation: Option<LiveHandoffReconciliationReceipt>,
+    /// The result to release: the worker's bounded answer, or the host
+    /// sentence that stands in for an answer the worker did not give
+    /// ([`WorkerTurnWithoutAnswer::HostSentenceStandsIn`]).
     result_text: Option<String>,
     /// The session the worker's completed turn ran in (see
     /// [`RealizedDelegationTerminal::worker_session`]).
@@ -8386,13 +8394,18 @@ async fn cleanup_started_execution_after_publication_failure(
 }
 
 struct RealizedDelegationTerminal {
+    /// The result of a completed terminal that may still be released: the
+    /// worker's bounded answer, or the host sentence that stands in for an
+    /// answer the worker did not give
+    /// ([`WorkerTurnWithoutAnswer::HostSentenceStandsIn`]).
     result_text: Option<String>,
     terminal_ineligible: bool,
     terminal: LiveDelegationWorkerTerminalKind,
     /// The terminal is Failed because the worker's turn completed without an
-    /// answer while its work item was not closed as completed (see
-    /// [`worker_turn_without_answer`]). Its Failed narration says that the
-    /// request ended without an answer, not that it could not be completed.
+    /// answer while its work item was not closed as completed
+    /// ([`WorkerTurnWithoutAnswer::EndsFailed`]). Its Failed narration says
+    /// that the request ended without an answer, not that it could not be
+    /// completed.
     ended_without_answer: bool,
     blockers: Vec<(meerkat::WorkItemId, String)>,
     explicit_block: bool,
@@ -8709,18 +8722,18 @@ async fn realize_terminal(
         worker_turn_without_answer(classified, mob_result_text.as_deref(), item_completed);
     let (terminal_kind, mob_result_text, deferred_close) = match without_answer {
         None => (classified, mob_result_text, deferred_close),
-        Some(WorkerTurnWithoutAnswer::ItemCompleted) => {
+        Some(WorkerTurnWithoutAnswer::HostSentenceStandsIn) => {
             tracing::warn!(
                 operation_id = %admission.operation().operation_id(),
-                "live delegation worker closed its work item as completed and ended without an answer; a host sentence is its result"
+                "live delegation worker closed its work item as completed and ended without an answer; a host sentence stands in as its result"
             );
             (
                 classified,
-                Some(completed_without_answer_result_text(&retained.title)),
+                Some(host_sentence_for_missing_answer(&retained.title)),
                 deferred_close,
             )
         }
-        Some(WorkerTurnWithoutAnswer::ItemNotCompleted) => {
+        Some(WorkerTurnWithoutAnswer::EndsFailed) => {
             tracing::warn!(
                 operation_id = %admission.operation().operation_id(),
                 "live delegation worker completed its turn without an answer; the delegation ends failed"
@@ -8736,7 +8749,7 @@ async fn realize_terminal(
             )
         }
     };
-    let ended_without_answer = without_answer == Some(WorkerTurnWithoutAnswer::ItemNotCompleted);
+    let ended_without_answer = without_answer == Some(WorkerTurnWithoutAnswer::EndsFailed);
     tracing::info!(
         operation_id = %admission.operation().operation_id(),
         elapsed_since_terminal_ms = retained.elapsed_since_terminal_ms(),
@@ -8901,16 +8914,18 @@ async fn realize_terminal_after_channel_close(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerTurnWithoutAnswer {
     /// The work item was closed as completed: the work was done. The
-    /// delegation stays Completed, and one host sentence stands in for the
-    /// missing answer as its result, for the voice and for the requests that
-    /// waited on it.
-    ItemCompleted,
+    /// delegation stays Completed, and one host-authored sentence stands in
+    /// for the answer the worker did not give
+    /// ([`host_sentence_for_missing_answer`]). It is the delegation's result
+    /// wherever a result goes: released to the voice, handed to the requests
+    /// that waited on it, merged into the source member after a close.
+    HostSentenceStandsIn,
     /// The work item was not closed as completed: it was left open, or the
     /// delegation has no item, or the item's state could not be read. The
     /// delegation ends Failed, so the machine authorizes the Failed
     /// narration, and an item left open closes Failed with it. Whether the
     /// worker acted before it ended is not known, and the narration says so.
-    ItemNotCompleted,
+    EndsFailed,
 }
 
 /// Only a Completed terminal whose answer holds no text is such a turn. Every
@@ -8927,9 +8942,9 @@ fn worker_turn_without_answer(
         return None;
     }
     Some(if item_completed {
-        WorkerTurnWithoutAnswer::ItemCompleted
+        WorkerTurnWithoutAnswer::HostSentenceStandsIn
     } else {
-        WorkerTurnWithoutAnswer::ItemNotCompleted
+        WorkerTurnWithoutAnswer::EndsFailed
     })
 }
 
@@ -10830,20 +10845,26 @@ mod tests {
 
     /// Only a completed worker turn without answer text is ruled on, and by
     /// its work item alone: closed as completed, the delegation stays
-    /// completed; otherwise it ends failed. A completed turn that carries an
-    /// answer and every other terminal, a blocked hand-back among them, keep
-    /// their class whatever their text and whatever the item.
+    /// completed and a host sentence stands in for the answer; otherwise it
+    /// ends failed. A completed turn that carries an answer and every other
+    /// terminal, a blocked hand-back among them, keep their class whatever
+    /// their text and whatever the item.
     #[test]
     fn worker_terminal_without_answer_follows_its_work_item() {
         use LiveDelegationWorkerTerminalKind as Kind;
-        use WorkerTurnWithoutAnswer::{ItemCompleted, ItemNotCompleted};
+        use WorkerTurnWithoutAnswer::{EndsFailed, HostSentenceStandsIn};
         for (terminal, text, item_completed, expected) in [
-            (Kind::Completed, Some(""), false, Some(ItemNotCompleted)),
-            (Kind::Completed, Some(" \n"), false, Some(ItemNotCompleted)),
-            (Kind::Completed, None, false, Some(ItemNotCompleted)),
-            (Kind::Completed, Some(""), true, Some(ItemCompleted)),
-            (Kind::Completed, Some(" \n"), true, Some(ItemCompleted)),
-            (Kind::Completed, None, true, Some(ItemCompleted)),
+            (Kind::Completed, Some(""), false, Some(EndsFailed)),
+            (Kind::Completed, Some(" \n"), false, Some(EndsFailed)),
+            (Kind::Completed, None, false, Some(EndsFailed)),
+            (Kind::Completed, Some(""), true, Some(HostSentenceStandsIn)),
+            (
+                Kind::Completed,
+                Some(" \n"),
+                true,
+                Some(HostSentenceStandsIn),
+            ),
+            (Kind::Completed, None, true, Some(HostSentenceStandsIn)),
             (Kind::Completed, Some("the answer"), false, None),
             (Kind::Completed, Some("the answer"), true, None),
             (Kind::Blocked, Some(""), false, None),

@@ -210,10 +210,11 @@ pub(super) fn ended_without_answer_narration_text(title: &str) -> String {
     format!("Voice request \"{title}\" ended without an answer; it may have acted before it ended.")
 }
 
-/// Stands in for the answer of a worker that ended its turn without one
-/// after its work item was closed as completed: the work was done, and this
-/// sentence is released as its result.
-pub(super) fn completed_without_answer_result_text(title: &str) -> String {
+/// The host-authored sentence that stands in for the answer a worker did not
+/// give: its work item was closed as completed and its turn ended without
+/// one. The work was done, and this sentence is released as the result. It is
+/// the one result that is not the worker's own text.
+pub(super) fn host_sentence_for_missing_answer(title: &str) -> String {
     format!("Voice request \"{title}\" was completed; the worker gave no further answer.")
 }
 
@@ -1254,7 +1255,7 @@ mod tests {
             "Voice request \"book the \"late\" flight\" ended without an answer; it may have acted before it ended."
         );
         assert_eq!(
-            completed_without_answer_result_text(title),
+            host_sentence_for_missing_answer(title),
             "Voice request \"book the \"late\" flight\" was completed; the worker gave no further answer."
         );
     }
@@ -1267,7 +1268,7 @@ mod tests {
         let title = "write the ode";
         for text in [
             ended_without_answer_narration_text(title),
-            completed_without_answer_result_text(title),
+            host_sentence_for_missing_answer(title),
         ] {
             assert!(!text.contains(RESULT_READ_BACK), "{text}");
             assert!(!text.contains('\n'), "stays one line: {text}");

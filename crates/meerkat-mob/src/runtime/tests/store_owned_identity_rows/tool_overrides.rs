@@ -3067,13 +3067,27 @@ impl FactoryMob {
 async fn a_reopened_member_gets_complete_order_guidance_only_on_its_first_fresh_turn() {
     tokio::time::timeout(
         Duration::from_mins(2),
-        Box::pin(check_reopened_order_guidance()),
+        Box::pin(check_reopened_order_guidance(false)),
     )
     .await
     .expect("stop, reopen and all three turns finish");
 }
 
-async fn check_reopened_order_guidance() {
+/// The same reopening for a member whose profile denies the nine order
+/// tools. Its model is sent none of them, so the member is not told how to
+/// use them: no fresh turn carries the guidance and its session records
+/// none. The other WorkGraph tools are sent as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reopened_member_whose_profile_denies_the_order_tools_gets_no_order_guidance() {
+    tokio::time::timeout(
+        Duration::from_mins(2),
+        Box::pin(check_reopened_order_guidance(true)),
+    )
+    .await
+    .expect("stop, reopen and all three turns finish");
+}
+
+async fn check_reopened_order_guidance(profile_denies_the_order_tools: bool) {
     use super::super::member_instruction_gates::ScriptedClient;
     use meerkat_core::service::SessionServiceGuidanceExt;
     use meerkat_core::types::{ContentBlock, Message};
@@ -3124,6 +3138,14 @@ async fn check_reopened_order_guidance() {
         let service = factory_service(&path, false, client.clone());
         let mut definition = factory_definition("order-guidance-reopen");
         profile_mut(&mut definition, "worker").tools.workgraph = true;
+        if profile_denies_the_order_tools {
+            // Names of the WorkGraph family: inert until the host offers
+            // the order tools, denied from then on.
+            profile_mut(&mut definition, "worker").tools.deny = meerkat::work_order_tool_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+        }
         let handle = Box::pin(
             host(
                 MobBuilder::new(
@@ -3208,6 +3230,55 @@ async fn check_reopened_order_guidance() {
         let requests = client.requests();
         assert_eq!(requests.len(), prior + 1);
         let request = &requests[prior];
+        if profile_denies_the_order_tools {
+            let order_tools = meerkat::work_order_tool_names();
+            assert!(
+                request
+                    .tools
+                    .iter()
+                    .all(|tool| order_tools.iter().all(|name| tool.name != *name)),
+                "the model is sent none of the nine order tools"
+            );
+            assert!(
+                request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == "workgraph_get"),
+                "the other WorkGraph tools are sent as before"
+            );
+            assert!(
+                request.messages.iter().all(|message| match message {
+                    Message::System(system) => {
+                        !system
+                            .content
+                            .contains("It applies when your tools include")
+                    }
+                    Message::User(user) => user.content.iter().all(|block| {
+                        !matches!(block,
+                            ContentBlock::SkillContext { skill_key, .. } if *skill_key == key)
+                    }),
+                    _ => true,
+                }),
+                "nothing the model is sent holds the order guidance"
+            );
+            assert!(
+                service
+                    .read_session_guidance(&session)
+                    .await
+                    .expect("committed guidance")
+                    .guidance
+                    .iter()
+                    .all(|row| row.guidance != guidance.name()),
+                "the session records no order guidance"
+            );
+            assert!(
+                request.messages.iter().any(|message| matches!(message,
+                    Message::User(user)
+                        if user.identity.interaction_id == Some(interaction))),
+                "the request is this turn's"
+            );
+            continue;
+        }
         assert!(meerkat::work_order_tools_composed(&request.tools));
         let mut inputs = request.messages.iter().filter_map(|message| match message {
             Message::User(user)

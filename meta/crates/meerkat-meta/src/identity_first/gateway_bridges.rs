@@ -689,6 +689,87 @@ pub fn callback_result_to_content(result: &Value) -> Vec<ContentBlock> {
 /// it strictly by kind and source id.
 pub(crate) const SDK_CALLBACK_SOURCE_ID: &str = "meta-callback:sdk-host";
 
+/// How an SDK callback tool is offered to a member's model, as the SDK host
+/// says with the optional `discovery` key of the tool's wire object, on
+/// either callback path (`callback/build_agent` or `customize_build`).
+///
+/// It decides how the tool's definition reaches the model and nothing about
+/// who may use the tool: the member's tool policy hides, refuses and filters
+/// a deferred tool exactly as it does an inline one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CallbackToolDiscovery {
+    /// The definition is sent with every request. The default, and what
+    /// every callback tool was before the key existed.
+    #[default]
+    Inline,
+    /// The tool may wait behind the member's deferred tool catalog: the
+    /// model finds it with `tool_catalog_search`, asks for it with
+    /// `tool_catalog_load`, and is sent its definition from then on.
+    Deferred,
+}
+
+impl CallbackToolDiscovery {
+    /// Read the `discovery` key of the wire object of the callback tool
+    /// `tool`. No key and `null` are the default. A value that is neither
+    /// `"inline"` nor `"deferred"` is an error that names the tool, never a
+    /// silent default: a host that asked for something this gateway does not
+    /// know is told so.
+    pub(crate) fn of_wire_tool(
+        tool: &str,
+        object: &serde_json::Map<String, Value>,
+    ) -> Result<Self, String> {
+        match object.get("discovery") {
+            None | Some(Value::Null) => Ok(Self::Inline),
+            Some(Value::String(said)) if said == "inline" => Ok(Self::Inline),
+            Some(Value::String(said)) if said == "deferred" => Ok(Self::Deferred),
+            Some(other) => Err(format!(
+                "tool '{tool}' discovery must be \"inline\" or \"deferred\", got: {other}"
+            )),
+        }
+    }
+
+    /// The catalog entry of `tool` under this discovery. A deferred entry is
+    /// owned by the tool's own provenance (the SDK host's callback source); a
+    /// tool that carries none stays inline.
+    pub(crate) fn catalog_entry(self, tool: Arc<ToolDef>) -> meerkat_core::ToolCatalogEntry {
+        match self {
+            Self::Deferred => match tool.provenance.clone() {
+                Some(provenance) => {
+                    meerkat_core::ToolCatalogEntry::session_deferred(tool, true, provenance)
+                }
+                None => meerkat_core::ToolCatalogEntry::session_inline(tool, true),
+            },
+            Self::Inline => meerkat_core::ToolCatalogEntry::session_inline(tool, true),
+        }
+    }
+}
+
+/// The `discovery` of each external tool of a `customize_build` answer, in
+/// the order of its `external_tools`.
+///
+/// It is read from the wire beside [`super::types::ExternalToolDef`], the
+/// released declaration of a customizer tool, which names no discovery. An
+/// answer whose `external_tools` is no array, or an entry that is no object,
+/// yields the default here and is refused by the typed read of the draft.
+fn external_tool_discoveries(answer: &Value) -> Result<Vec<CallbackToolDiscovery>, String> {
+    let Some(tools) = answer.get("external_tools").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    tools
+        .iter()
+        .map(|tool| match tool.as_object() {
+            Some(object) => CallbackToolDiscovery::of_wire_tool(
+                object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                object,
+            ),
+            None => Ok(CallbackToolDiscovery::default()),
+        })
+        .collect()
+}
+
 /// The params of one `callback/call_tool` request: the build's routing
 /// `scope_id`, the tool, its arguments, and `requester`, the original
 /// requester of the run the call serves, when the run has one. The requester
@@ -721,6 +802,9 @@ struct GatewayCallbackToolDispatcher {
     bridge: Arc<dyn CallbackBridge>,
     scope_id: String,
     tool_defs: Arc<[Arc<ToolDef>]>,
+    /// One entry per tool, in the order of `tool_defs`: inline unless
+    /// [`Self::with_discoveries`] said otherwise for it.
+    tool_catalog: Arc<[meerkat_core::ToolCatalogEntry]>,
 }
 
 impl GatewayCallbackToolDispatcher {
@@ -739,7 +823,7 @@ impl GatewayCallbackToolDispatcher {
         // source is the SDK host, not this build's routing scope, so a
         // child's own build of the same host tool matches its parent's
         // witness.
-        let tool_defs = external_tools
+        let tool_defs: Arc<[Arc<ToolDef>]> = external_tools
             .into_iter()
             .map(|tool| {
                 Arc::new(ToolDef {
@@ -758,11 +842,39 @@ impl GatewayCallbackToolDispatcher {
             })
             .collect::<Vec<_>>()
             .into();
+        let tool_catalog = Self::catalog_of(&tool_defs, &[]);
         Self {
             bridge,
             scope_id,
             tool_defs,
+            tool_catalog,
         }
+    }
+
+    /// Give each tool the discovery its wire object said: `discoveries` is in
+    /// the order of the tools this dispatcher was built from, and a tool
+    /// past its end keeps the default.
+    fn with_discoveries(mut self, discoveries: &[CallbackToolDiscovery]) -> Self {
+        self.tool_catalog = Self::catalog_of(&self.tool_defs, discoveries);
+        self
+    }
+
+    fn catalog_of(
+        tool_defs: &[Arc<ToolDef>],
+        discoveries: &[CallbackToolDiscovery],
+    ) -> Arc<[meerkat_core::ToolCatalogEntry]> {
+        tool_defs
+            .iter()
+            .enumerate()
+            .map(|(index, tool)| {
+                discoveries
+                    .get(index)
+                    .copied()
+                    .unwrap_or_default()
+                    .catalog_entry(Arc::clone(tool))
+            })
+            .collect::<Vec<_>>()
+            .into()
     }
 
     /// Send one `callback/call_tool` request for `call`, naming `requester`
@@ -805,6 +917,10 @@ impl AgentToolDispatcher for GatewayCallbackToolDispatcher {
 
     /// A fixed list of SDK-registered tools is its own exact registry: every
     /// advertised name dispatches through the callback and nothing else does.
+    /// The list is fixed for the build, so a tool that may wait behind the
+    /// deferred catalog is already an entry of it when the build decides
+    /// whether to compose the catalog's control tools; nothing here can come
+    /// to need them later.
     fn tool_catalog_capabilities(&self) -> meerkat_core::ToolCatalogCapabilities {
         meerkat_core::ToolCatalogCapabilities {
             exact_catalog: true,
@@ -813,11 +929,7 @@ impl AgentToolDispatcher for GatewayCallbackToolDispatcher {
     }
 
     fn tool_catalog(&self) -> Arc<[meerkat_core::ToolCatalogEntry]> {
-        self.tool_defs
-            .iter()
-            .map(|tool| meerkat_core::ToolCatalogEntry::session_inline(Arc::clone(tool), true))
-            .collect::<Vec<_>>()
-            .into()
+        Arc::clone(&self.tool_catalog)
     }
 
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
@@ -883,6 +995,12 @@ impl AgentCustomizer for GatewayAgentCustomizer {
             .await
             .map_err(CustomizerError::Io)?;
 
+        // Each external tool's `discovery`, read from the answer before the
+        // typed read of the draft takes it: the draft's tool declaration
+        // names none. An unknown discovery refuses the build like any other
+        // malformed part of the draft.
+        let discoveries = external_tool_discoveries(&result)
+            .map_err(|reason| CustomizerError::Io(format!("deserialize draft: {reason}")))?;
         // The SDK returns the mutated draft. Deserialize and apply.
         let mut returned_draft: AgentBuildDraft = serde_json::from_value(result)
             .map_err(|e| CustomizerError::Io(format!("deserialize draft: {e}")))?;
@@ -897,12 +1015,14 @@ impl AgentCustomizer for GatewayAgentCustomizer {
         )
         .map_err(|refusal| CustomizerError::ToolArtifactRefused(Box::new(refusal)))?;
         if !returned_draft.external_tools.is_empty() {
-            returned_draft.local_external_tools =
-                LocalExternalToolOverlay::new(Arc::new(GatewayCallbackToolDispatcher::new(
+            returned_draft.local_external_tools = LocalExternalToolOverlay::new(Arc::new(
+                GatewayCallbackToolDispatcher::new(
                     self.bridge.clone(),
                     scope_id,
                     returned_draft.external_tools.clone(),
-                )));
+                )
+                .with_discoveries(&discoveries),
+            ));
         }
         *draft = returned_draft;
         Ok(())
@@ -1931,6 +2051,147 @@ model = "gpt-5.5"
             );
             assert!(
                 draft.external_tools.is_empty(),
+                "nothing from a refused build is published"
+            );
+        }
+    }
+
+    /// One external tool as an SDK host writes it into the draft it returns.
+    fn wire_tool(name: &str) -> Value {
+        json!({
+            "name": name,
+            "description": format!("host tool {name}"),
+            "input_schema": {"type": "object"}
+        })
+    }
+
+    /// The answer of an SDK host whose `customize_build` returned `tools`,
+    /// wire objects, as its draft's external tools.
+    fn customize_answer(tools: Value) -> Value {
+        let (_, _, draft) = artifact_test_context();
+        let mut answer = serde_json::to_value(draft).unwrap();
+        answer["external_tools"] = tools;
+        answer
+    }
+
+    /// A customizer tool's `discovery` decides its entry in the catalog of
+    /// the tools its build publishes: `"deferred"` makes it an entry that may
+    /// wait behind the deferred catalog, owned by the SDK host's callback
+    /// source; no key, `null` and `"inline"` leave it the inline entry it
+    /// was. Every tool stays listed, in the draft and in the published
+    /// tools, and the catalog stays exact.
+    #[tokio::test]
+    async fn customize_build_publishes_a_tool_that_opts_into_discovery_as_a_deferred_entry() {
+        let with_discovery = |name: &str, discovery: Value| {
+            let mut tool = wire_tool(name);
+            tool["discovery"] = discovery;
+            tool
+        };
+        let mock = Arc::new(MockBridge::new());
+        mock.set_response(
+            "callback/agent_customizer/customize_build",
+            Ok(customize_answer(json!([
+                wire_tool("no_key"),
+                with_discovery("null_key", Value::Null),
+                with_discovery("said_inline", json!("inline")),
+                with_discovery("opted_in", json!("deferred")),
+            ]))),
+        )
+        .await;
+        let customizer = GatewayAgentCustomizer::new(mock.clone());
+        let (context, spec, mut draft) = artifact_test_context();
+        customizer
+            .customize_build(&context, &spec, &mut draft)
+            .await
+            .unwrap();
+        let names = ["no_key", "null_key", "said_inline", "opted_in"];
+        assert_eq!(
+            draft
+                .external_tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            names
+        );
+        let published = draft
+            .local_external_tools
+            .dispatcher()
+            .expect("the build's published tools");
+        assert_eq!(
+            published
+                .tools()
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>(),
+            names
+        );
+        let inline = meerkat_core::ToolCatalogDeferredEligibility::InlineOnly;
+        assert_eq!(
+            published
+                .tool_catalog()
+                .iter()
+                .map(|entry| (
+                    entry.tool.name.to_string(),
+                    entry.deferred_eligibility.clone()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("no_key".to_string(), inline.clone()),
+                ("null_key".to_string(), inline.clone()),
+                ("said_inline".to_string(), inline),
+                (
+                    "opted_in".to_string(),
+                    meerkat_core::ToolCatalogDeferredEligibility::DeferredEligible {
+                        provenance: meerkat_core::types::ToolProvenance {
+                            kind: meerkat_core::types::ToolSourceKind::Callback,
+                            source_id: SDK_CALLBACK_SOURCE_ID.into(),
+                            artifact: None,
+                        },
+                    }
+                ),
+            ]
+        );
+        assert!(
+            published.tool_catalog_capabilities().exact_catalog,
+            "a build's customizer tools are their own exact catalog"
+        );
+    }
+
+    /// A `discovery` that is neither `"inline"` nor `"deferred"` refuses the
+    /// build, and nothing of the refused answer is published.
+    #[tokio::test]
+    async fn customize_build_refuses_a_tool_with_an_unknown_discovery() {
+        for discovery in [
+            json!("lazy"),
+            json!("Deferred"),
+            json!(""),
+            json!(true),
+            json!(1),
+        ] {
+            let mut tool = wire_tool("weekly_report");
+            tool["discovery"] = discovery.clone();
+            let mock = Arc::new(MockBridge::new());
+            mock.set_response(
+                "callback/agent_customizer/customize_build",
+                Ok(customize_answer(json!([tool]))),
+            )
+            .await;
+            let customizer = GatewayAgentCustomizer::new(mock.clone());
+            let (context, spec, mut draft) = artifact_test_context();
+            let refusal = customizer
+                .customize_build(&context, &spec, &mut draft)
+                .await
+                .err()
+                .map(|error| error.to_string());
+            assert!(
+                refusal.as_deref().is_some_and(|reason| {
+                    reason.contains("weekly_report") && reason.contains("discovery")
+                }),
+                "discovery {discovery} is refused with a reason that names the tool and the \
+                 key: {refusal:?}"
+            );
+            assert!(
+                draft.external_tools.is_empty() && !draft.local_external_tools.is_some(),
                 "nothing from a refused build is published"
             );
         }

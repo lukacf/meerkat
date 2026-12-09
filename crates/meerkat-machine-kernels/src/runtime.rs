@@ -47,6 +47,7 @@ pub const KERNEL_NATIVE_HELPERS: &[(&str, usize)] = &[
     ("mob_machine_fresh_rotation_sessions", 2),
     ("mob_machine_placed_cleanup_absent_for_identity", 2),
     ("mob_machine_placed_cleanup_obligation", 7),
+    ("mob_machine_host_binding_generation_tombstone", 2),
     ("mob_machine_instruction_widest_snapshot_slots", 2),
     ("mob_machine_instruction_widest_snapshot_active_bytes", 4),
     ("mob_machine_instruction_write_snapshot_slots", 5),
@@ -146,23 +147,10 @@ pub const KERNEL_UNIMPLEMENTED_NATIVE_HELPERS: &[(&str, &str)] = &[
         "mob_machine_member_peer_overlay_peer_ids_unique",
         "AuthorizeMemberPeerOverlay guard behind identity_present",
     ),
-    (
-        "mob_machine_placed_carrier_binding_active",
-        "placed-member guard of SubmitWork, Retire, ForceCancel and the event subscription arms; \
-         the Mob parity probes place no member",
-    ),
-    (
-        "mob_machine_placed_carrier_binding_confirmed_revoked",
-        "placed-member Retire guard; the Mob parity probes place no member",
-    ),
     // No Mob parity probe triggers an arm that calls these.
     (
         "mob_machine_adaptive_run_custody_drained",
         "adaptive-run custody guard on runtime-internal adaptive inputs no Mob parity probe drives",
-    ),
-    (
-        "mob_machine_host_binding_generation_tombstone",
-        "placed-host binding tombstone on host-binding inputs; the Mob parity probes bind no host",
     ),
     ("mob_machine_remote_turn_custody_admits", PLACED_CUSTODY_GAP),
     (
@@ -1738,6 +1726,24 @@ impl GeneratedMachineKernel {
             }
             "mob_machine_placed_cleanup_absent_for_identity" => {
                 self.eval_mob_machine_placed_cleanup_absent_for_identity(args, transition_name)
+            }
+            "mob_machine_host_binding_generation_tombstone" => {
+                let [host_id, binding_generation]: [KernelValue; 2] =
+                    args.try_into().map_err(|_| {
+                        self.eval_error(
+                            transition_name,
+                            "mob_machine_host_binding_generation_tombstone expects two args",
+                        )
+                    })?;
+                let type_name = NamedTypeId::parse("HostBindingGenerationTombstone")
+                    .map_err(|error| self.eval_error(transition_name, error.to_string()))?;
+                Ok(KernelValue::Named {
+                    type_name,
+                    value: Box::new(KernelValue::Map(BTreeMap::from([
+                        (string_key("host_id"), host_id),
+                        (string_key("binding_generation"), binding_generation),
+                    ]))),
+                })
             }
             "mob_machine_placed_cleanup_obligation" => {
                 self.eval_mob_machine_placed_cleanup_obligation(args, transition_name)
@@ -5565,6 +5571,106 @@ mod tests {
     }
 
     #[allow(clippy::expect_used)]
+    #[test]
+    fn symbolic_binding_helpers_execute_in_the_kernel_with_typed_tombstones() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let state = kernel.initial_state().expect("state");
+        let identity = named_string("AgentIdentity", "member.a");
+        let host = named_string("HostId", "host.a");
+        let generations = [None, Some(0), Some(1), Some(2), Some(u64::MAX)];
+        let mut checked = 0;
+        for placed in [false, true] {
+            for generation in generations {
+                for host_generation in generations {
+                    for phase in [None, Some("Requested"), Some("Bound")] {
+                        for tombstone in generations {
+                            let map = |entry: Option<(KernelValue, KernelValue)>| {
+                                KernelValue::Map(entry.into_iter().collect())
+                            };
+                            let placement = map(placed.then(|| (identity.clone(), host.clone())));
+                            let current =
+                                map(generation
+                                    .map(|value| (identity.clone(), KernelValue::U64(value))));
+                            let host_generations = map(host_generation
+                                .map(|value| (host.clone(), KernelValue::U64(value))));
+                            let phases = map(phase.map(|variant| {
+                                (
+                                    host.clone(),
+                                    KernelValue::NamedVariant {
+                                        enum_name: EnumTypeId::parse("HostBindPhase")
+                                            .expect("enum type"),
+                                        variant: EnumVariantId::parse(variant)
+                                            .expect("enum variant"),
+                                    },
+                                )
+                            }));
+                            // Construct the expected record independently of the native
+                            // constructor exercised inside the symbolic revoked helper.
+                            let revocations = KernelValue::Set(
+                                tombstone
+                                    .map(|value| KernelValue::Named {
+                                        type_name: named_type_id("HostBindingGenerationTombstone"),
+                                        value: Box::new(KernelValue::Map(BTreeMap::from([
+                                            (super::string_key("host_id"), host.clone()),
+                                            (
+                                                super::string_key("binding_generation"),
+                                                KernelValue::U64(value),
+                                            ),
+                                        ]))),
+                                    })
+                                    .into_iter()
+                                    .collect(),
+                            );
+                            let mut args = BTreeMap::from([
+                                (field_id("member_placement"), placement),
+                                (field_id("current_binding_generations"), current),
+                                (field_id("host_bind_phase"), phases),
+                                (field_id("agent_identity"), identity.clone()),
+                            ]);
+                            args.insert(field_id("host_binding_generations"), host_generations);
+                            let active = kernel
+                                .evaluate_helper(
+                                    &state,
+                                    "mob_machine_placed_carrier_binding_active",
+                                    &args,
+                                )
+                                .expect("active helper");
+                            args.remove(&field_id("host_binding_generations"));
+                            args.insert(field_id("confirmed_revocations"), revocations);
+                            let revoked = kernel
+                                .evaluate_helper(
+                                    &state,
+                                    "mob_machine_placed_carrier_binding_confirmed_revoked",
+                                    &args,
+                                )
+                                .expect("revoked helper");
+                            let valid_generation =
+                                placed && generation.is_some_and(|value| value > 0);
+                            assert_eq!(
+                                active,
+                                KernelValue::Bool(
+                                    valid_generation
+                                        && phase == Some("Bound")
+                                        && host_generation == generation
+                                )
+                            );
+                            assert_eq!(
+                                revoked,
+                                KernelValue::Bool(
+                                    valid_generation
+                                        && phase != Some("Bound")
+                                        && tombstone == generation
+                                )
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 750);
+    }
+
     #[test]
     fn mob_wave_g2_native_helpers_execute() {
         let kernel = GeneratedMachineKernel::new(mob_machine());

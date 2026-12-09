@@ -761,16 +761,17 @@ pub enum ActivationHeadOrigin {
 // Product-guidance region typed vocabulary.
 //
 // Product guidance is a text of the product's own (a compiled-in skill) that
-// a session is given when its build's composed tools include the tools the
-// text is for. The machine holds, per session and per guidance (the skill's
-// name), the version and the digest of the text the session's status speaks
-// of, and that status. The shell recovers them from its durable projection
-// of this state, tells the machine what each build of the session observed,
-// tells it at a run start that the text is in the input of the run that
-// starts, and tells it when a compaction folded the text away. Whether the
-// session was given the text, is owed it or cannot be given it, and that an
-// existing session is given it only at a fresh run start, is decided here.
-// The text, its resolution and its rendering stay in the shell.
+// a session is given when its build matched the text: the rule of the match
+// is the product's, and the shell states its answer. The machine holds, per
+// session and per guidance (the skill's name), the version and the digest
+// of the text the session's status speaks of, and that status. The shell
+// recovers them from its durable projection of this state, tells the
+// machine what each build of the session observed, tells it at a run start
+// that the text is in the input of the run that starts, and tells it when
+// a compaction folded the text away. Whether the session was given the
+// text, is owed it or cannot be given it, and that an existing session is
+// given it only at a fresh run start, is decided here. The text, its
+// resolution and its rendering stay in the shell.
 // ---------------------------------------------------------------------------
 
 /// Where a session stands with one guidance. `GivenAtBirth`: the first
@@ -783,9 +784,9 @@ pub enum ActivationHeadOrigin {
 /// start, which is its birth, gives it on every road.
 /// `UnavailableGovernedHost`, `UnavailableSkillsUnavailable` and
 /// `UnavailableUnresolved`: the text is due and cannot be given, with the
-/// reason. `NotApplicable`: the latest build composed no tool the guidance
-/// is for. `UnavailableUnresolved` is the fail-closed Rust `Default`: no
-/// default ever reads as given.
+/// reason. `NotApplicable`: the guidance did not match the latest build,
+/// and the session was never given it. `UnavailableUnresolved` is the
+/// fail-closed Rust `Default`: no default ever reads as given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum GuidanceStatus {
     GivenAtBirth,
@@ -1506,12 +1507,12 @@ machine! {
                 rendering: Map<String, Option<String>>,
                 status: Map<String, Enum<GuidanceStatus>>,
             },
-            // A build of the session. `applicable`: the build's composed
-            // tools include the tools the guidance is for. `born_with`: the
-            // build creates the session and its first prompt holds the
-            // text. `road`: what the build says of the run-start road.
-            // `creates`: the build creates the session (it did not exist
-            // before), whether or not its first prompt holds the text.
+            // A build of the session. `applicable`: this build matched the
+            // guidance. `born_with`: the build creates the session and its
+            // first prompt holds the text. `road`: what the build says of
+            // the run-start road. `creates`: the build creates the session
+            // (it did not exist before), whether or not its first prompt
+            // holds the text.
             ObserveGuidanceAtBuild {
                 session_id: SessionId,
                 guidance: String,
@@ -7217,9 +7218,9 @@ machine! {
             emit GuidanceUnavailable
         }
 
-        // A build whose tools include no tool the guidance is for, of a
-        // session that has a record of it and was never given it: nothing
-        // is due. The version and the digest stay as recorded.
+        // A build that did not match the guidance, of a session that has a
+        // record of it and was never given it: nothing is due. The version
+        // and the digest stay as recorded.
         transition ObserveGuidanceAtBuildNotApplicable {
             on input ObserveGuidanceAtBuild {
                 session_id, guidance, version, digest, applicable, born_with, road, creates

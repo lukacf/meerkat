@@ -54,17 +54,21 @@
   height: 0;
   overflow: hidden;
 }
-/* The graph fills the body edge to edge; the outline scrolls. */
-.workgraph__body.is-graph {
+/* The graph fills the body edge to edge. The outline does too, beside its
+   drawer: it scrolls inside the body, and the drawer keeps its place. */
+.workgraph__body.is-graph,
+.workgraph__body.is-split {
   display: flex;
   flex-direction: column;
   overflow: hidden;
   padding-bottom: 0;
 }
-.workgraph__body.is-graph > .workgraph-graph {
+.workgraph__body.is-graph > .workgraph-graph,
+.workgraph__body.is-split > .workgraph__split {
   flex: 1 1 auto;
   min-height: 0;
 }
+.workgraph__body.is-split .workgraph__outline { padding-bottom: 24px; }
 /* A lone state (empty, no access, failed) sits a little above the middle. */
 .workgraph__body.is-state {
   display: flex;
@@ -82,6 +86,54 @@
   line-height: 1.45;
 }
 .workgraph__head.cc-panel-head--v2 .cc-panel-head__facts { flex-wrap: wrap; }
+
+/* === Filters ========================================================= */
+
+/* The filter row and the line under it: what is shown, how many finished
+   items are hidden, and the way to them. They scope the Outline and the
+   Graph alike. */
+.workgraph__filters {
+  flex: none;
+  border-bottom: 1px solid var(--_cc-border-soft);
+}
+.workgraph__filterbar.cc-filterbar {
+  padding-bottom: 6px;
+  border-bottom: 0;
+}
+.workgraph__scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+  min-height: 28px;
+  padding: 0 var(--_cc-panel-pad-x) 6px;
+  font-size: var(--_cc-panel-fs-meta);
+  color: var(--_cc-foreground-muted);
+  font-variant-numeric: tabular-nums;
+}
+.workgraph__scope-text { min-width: 0; }
+.workgraph__scope .cc-btn[aria-pressed="true"] { color: var(--_cc-foreground); }
+/* A holder or label menu's trigger is a filter chip with a caret. */
+.workgraph__facet .cc-filter-chip__label {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.workgraph__facet .cc-filter-chip__glyph { margin-right: -3px; }
+.workgraph__facet-entry {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  min-width: 0;
+}
+.workgraph__facet-name {
+  min-width: 0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 /* === Graph view ====================================================== */
 
@@ -161,6 +213,51 @@
   color: var(--_cc-warning-ink);
   font-variant-numeric: tabular-nums;
 }
+/* How the picture moves, and the links it leaves out: quiet words in the bar. */
+.workgraph-graph__hint,
+.workgraph-graph__links-note {
+  font-size: var(--_cc-panel-fs-meta);
+  color: var(--_cc-foreground-meta);
+  font-variant-numeric: tabular-nums;
+}
+.workgraph-graph__hint { margin-right: auto; }
+.workgraph-graph__links-note { cursor: help; }
+/* The focus on one item's dependencies: what is drawn, and the way back. */
+.workgraph-graph__focus {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 4px 12px;
+  min-height: 36px;
+  padding: 4px var(--_cc-panel-pad-x);
+  border-bottom: 1px solid var(--_cc-border-soft);
+  background: var(--_cc-member-surface);
+  font-size: var(--_cc-panel-fs-body, 13px);
+}
+.workgraph-graph__focus-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 8px;
+  min-width: 0;
+}
+.workgraph-graph__focus-label { color: var(--_cc-foreground-muted); }
+.workgraph-graph__focus-title {
+  min-width: 0;
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--_cc-foreground);
+}
+.workgraph-graph__focus-counts {
+  font-size: var(--_cc-panel-fs-meta);
+  color: var(--_cc-foreground-muted);
+  font-variant-numeric: tabular-nums;
+}
 
 /* Cards and headers are the kit's; these keep the pinned label contract
    (no inherited icon stroke on the text, the console's own font) and
@@ -180,6 +277,28 @@
   stroke-width: 1.25;
   stroke-dasharray: 2 2.5;
   pointer-events: none;
+}
+/* The count of a card's links to other goals, which are drawn while the
+   card is selected: a small plate on the card's top right corner. */
+.workgraph-graph__node-links { pointer-events: none; }
+.workgraph-graph__node-links rect {
+  fill: var(--_cc-surface-card);
+  stroke: var(--_cc-viz-edge-strong);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+}
+.workgraph-graph__node-links text {
+  fill: var(--_cc-foreground-muted);
+  stroke: none;
+  font-family: inherit;
+  font-size: 9.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+/* The item a focused picture is about. */
+.workgraph-graph__node.is-focus .cc-viz-card,
+.workgraph-graph__node.is-focus rect:first-of-type {
+  stroke-width: 1.75;
 }
 
 /* === Activity strip (under the canvas) =============================== */
@@ -265,6 +384,39 @@
   height: 22px;
   margin-left: -6px;
   padding: 0 6px;
+  font-size: 12px;
+}
+/* The activity is read on request: the offer to read it, and, once read,
+   when it was read and the way to read it again. */
+.workgraph-strip.is-unread .workgraph-strip__latest {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.workgraph-strip__latest .cc-btn,
+.workgraph__activity-offer .cc-btn {
+  height: 22px;
+  padding: 0 6px;
+  font-size: 12px;
+}
+.workgraph-strip__asof {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--_cc-foreground-meta);
+}
+.workgraph__activity-offer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 6px var(--_cc-panel-pad-x, 16px) 10px;
+  font-size: 12px;
+}
+.workgraph__activity-note {
+  margin: 0;
+  padding: 4px var(--_cc-panel-pad-x, 16px) 10px;
+  color: var(--_cc-foreground-meta);
   font-size: 12px;
 }
 
@@ -374,6 +526,7 @@ button.workgraph-drawer__link-title:focus-visible {
   gap: 10px;
 }
 .workgraph-drawer__more.cc-btn { margin-top: 2px; }
+.workgraph-drawer__focus { margin-top: 10px; }
 .workgraph-graph__metadata { margin-top: 20px; }
 .workgraph-graph__detail-facts { margin-top: 0; }
 .workgraph-graph__detail-id {
@@ -445,6 +598,29 @@ button.workgraph-drawer__link-title:focus-visible {
   line-height: 1.35;
   color: var(--_cc-foreground);
 }
+/* A goal's title opens the goal's drawer, as a row opens its item's. */
+.workgraph-goal__open {
+  display: block;
+  max-width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.workgraph-goal__open:hover { text-decoration: underline; text-underline-offset: 3px; }
+.workgraph-goal__open:focus-visible {
+  outline: 2px solid var(--_cc-focus-ring, var(--_cc-accent));
+  outline-offset: -2px;
+  border-radius: var(--_cc-radius-sm);
+}
+.workgraph-goal.is-selected { border-color: var(--_cc-border-strong); }
 .workgraph-goal__progress {
   display: inline-flex;
   align-items: center;
@@ -581,6 +757,21 @@ button.workgraph-drawer__link-title:focus-visible {
 .workgraph-row__priority { order: 1; }
 .workgraph-row__owner { order: 2; max-width: 180px; }
 .workgraph-row__unassigned { color: var(--_cc-foreground-meta); }
+/* The age closes the row, after the status word: a narrow column of figures. */
+.workgraph-row__age {
+  order: 4;
+  min-width: 2.6em;
+  text-align: right;
+  color: var(--_cc-foreground-meta);
+  font-variant-numeric: tabular-nums;
+}
+/* A row or goal kept only to place an item under it: quiet. */
+.workgraph-row.is-context .cc-row__title,
+.workgraph-goal.is-context .workgraph-goal__title { color: var(--_cc-foreground-muted); font-weight: 400; }
+.workgraph-row.is-context .cc-row__meta,
+.workgraph-goal.is-context .workgraph-goal__chips,
+.workgraph-goal.is-context .workgraph-goal__owner { opacity: 0.6; }
+.workgraph-goal.is-context { box-shadow: none; }
 .workgraph-row__bindings {
   display: flex;
   flex-direction: column;

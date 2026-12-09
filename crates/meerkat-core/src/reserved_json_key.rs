@@ -223,8 +223,9 @@ impl JsonEntryWalk {
 /// for it. The assistant blocks a tool appends beside its result are kept in
 /// the transcript, and two kinds of block hold a free value: provider tool
 /// content, and a tool use block with its raw arguments. The same holds for
-/// those. A tool that a host writes can hand over such data and such
-/// blocks.
+/// those, and a tool use block's arguments are written in the canonical form
+/// too, so arguments that have no such form cannot be written. A tool that a
+/// host writes can hand over such data and such blocks.
 /// The tool has run by the time its result is seen, so its call is answered
 /// with a tool error that says the result was not kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +242,9 @@ pub(crate) enum UnkeptToolResult {
     /// a reserved key or nests too deep: provider tool content, or the
     /// arguments of a tool use block, each counted alone.
     AppendedBlock(JsonEntryFault),
+    /// A tool use block its outcome appends holds arguments that cannot be
+    /// written in the canonical form.
+    AppendedBlockNotWritable,
 }
 
 impl UnkeptToolResult {
@@ -261,7 +265,7 @@ impl UnkeptToolResult {
         result: &crate::types::ToolResult,
         effects: &mut Vec<crate::ops::SessionEffect>,
     ) -> Option<Self> {
-        let in_a_block = appended_block_fault(effects);
+        let in_a_block = appended_block_unkept(effects);
         if in_a_block.is_some() {
             effects.retain(|effect| {
                 !matches!(
@@ -270,7 +274,7 @@ impl UnkeptToolResult {
                 )
             });
         }
-        Self::of(result).or(in_a_block.map(Self::AppendedBlock))
+        Self::of(result).or(in_a_block)
     }
 
     /// What keeps `result` from being kept, where something does.
@@ -338,15 +342,23 @@ impl fmt::Display for UnkeptToolResult {
                 "Tool result was not kept: an assistant block it appends uses {fault}. This \
                  does not undo any entered tool execution."
             ),
+            Self::AppendedBlockNotWritable => f.write_str(
+                "Tool result was not kept: an assistant block it appends holds arguments that \
+                 cannot be written as the JSON a session keeps. This does not undo any entered \
+                 tool execution.",
+            ),
         }
     }
 }
 
-/// The first fault among the free values of the assistant blocks `effects`
-/// append: the arguments of a tool use block, as the JSON text they are, and
-/// provider tool content, as the value it is, each counted alone, as in a
-/// provider's response. Every other block is typed.
-fn appended_block_fault(effects: &[crate::ops::SessionEffect]) -> Option<JsonEntryFault> {
+/// What keeps the assistant blocks `effects` append from being kept, where
+/// something does: the first among their free values. The arguments of a
+/// tool use block are JSON text: a fault in them, or text that cannot be
+/// written in the canonical form a session writes them in (a number the
+/// JSON layer cannot hold as a value is one case). Provider tool content is
+/// a value: a fault in it. Each is counted alone, as in a provider's
+/// response. Every other block is typed.
+fn appended_block_unkept(effects: &[crate::ops::SessionEffect]) -> Option<UnkeptToolResult> {
     use crate::ops::SessionEffect;
     use crate::types::AssistantBlock;
 
@@ -359,9 +371,15 @@ fn appended_block_fault(effects: &[crate::ops::SessionEffect]) -> Option<JsonEnt
         })
         .flatten()
         .find_map(|block| match block {
-            AssistantBlock::ToolUse { args, .. } => JsonEntryFault::in_json_text(args.get()),
+            AssistantBlock::ToolUse { args, .. } => JsonEntryFault::in_json_text(args.get())
+                .map(UnkeptToolResult::AppendedBlock)
+                .or_else(|| {
+                    crate::types::canonicalize_raw_json(args)
+                        .is_err()
+                        .then_some(UnkeptToolResult::AppendedBlockNotWritable)
+                }),
             AssistantBlock::ServerToolContent { content, .. } => {
-                JsonEntryFault::in_json_value(content)
+                JsonEntryFault::in_json_value(content).map(UnkeptToolResult::AppendedBlock)
             }
             AssistantBlock::Text { .. }
             | AssistantBlock::Transcript { .. }

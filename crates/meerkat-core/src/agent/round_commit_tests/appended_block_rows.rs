@@ -7,7 +7,10 @@
 //! block with its raw arguments. A block whose value uses a key the JSON
 //! layer reserves for itself is not read back as it was written, and one
 //! nested near the depth the JSON layer reads is written into a session
-//! that cannot be read back. A turn suspended for a callback keeps the
+//! that cannot be read back. A tool use block whose arguments cannot be
+//! written in the canonical form a session writes them in (a number the
+//! JSON layer cannot hold as a value) makes a session that cannot be
+//! written at all. A turn suspended for a callback keeps the
 //! effects of its round in the session document until the callback is
 //! answered.
 //!
@@ -149,6 +152,19 @@ fn appended_blocks() -> Vec<(String, AssistantBlock, Option<String>)> {
         ),
         Some(key),
     ));
+    // Arguments are raw JSON text, and a session writes them in a canonical
+    // form. A number that the JSON layer reads as text and cannot hold as a
+    // value has no such form: the block could not be written.
+    for (number, arguments) in [
+        ("a float past the largest", r#"{"n":1e999}"#),
+        ("a negative float past the largest", r#"{"n":-1E400}"#),
+    ] {
+        cases.push((
+            format!("an appended tool use block whose arguments hold {number}"),
+            tool_use("appended-1", "probe", arguments),
+            Some("cannot be written".to_string()),
+        ));
+    }
     cases.push((
         "an appended text block".to_string(),
         AssistantBlock::Text {
@@ -260,10 +276,12 @@ fn assert_says_the_blocks_were_not_kept(case: &str, said: &str, names: &str) {
 /// A round whose one call a host's own tool answers with a block to append.
 /// A block the session keeps is appended behind the round's results as the
 /// tool handed it over. A block whose free value uses a reserved key, or
-/// nests deeper than the bound, is not appended: the call is answered with
-/// a tool error that names the fault and holds nothing of the block. Either
-/// way the turn goes on to its end, and every commit, the session at the
-/// end, every message and every event are written and read back.
+/// nests deeper than the bound, and a tool use block whose arguments cannot
+/// be written as a session writes them, is not appended: the call is
+/// answered with a tool error that names the fault and holds nothing of the
+/// block. Either way the turn goes on to its end, and every commit, the
+/// session at the end, every message and every event are written and read
+/// back.
 #[tokio::test]
 async fn assistant_blocks_a_tool_appends_are_held_to_the_check_where_its_outcome_enters() {
     // First, of every case: is everything the round leaves written and

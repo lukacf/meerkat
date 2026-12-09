@@ -966,6 +966,32 @@ async fn an_answer_to_tool_discovery_that_is_not_decoded_fails_the_setup_as_a_pr
     );
 }
 
+/// Only this host's own error is classed so. A parse error that a server
+/// sends itself, with whatever text, is still a request the server rejected,
+/// and so is an error of another code with this host's text.
+#[test]
+fn an_error_of_the_servers_own_is_still_classed_as_a_rejection() {
+    for error in [
+        rmcp::ErrorData::parse_error("Parse error", None),
+        rmcp::ErrorData::internal_error(FIXED_TEXT, None),
+    ] {
+        let rejected = McpStdioSetupFailureClass::Rejected { code: error.code.0 };
+        assert_eq!(
+            classify_initialize_error(
+                &rmcp::service::ClientInitializeError::JsonRpcError(error.clone()),
+                None
+            ),
+            rejected,
+            "{error}"
+        );
+        assert_eq!(
+            classify_service_error(&rmcp::ServiceError::McpError(error.clone()), None),
+            rejected,
+            "{error}"
+        );
+    }
+}
+
 /// Tool calls over stdio whose answers this host did not decode, each with
 /// its failure: an answer that uses a reserved key over a text that is no
 /// JSON, one over a text that is JSON, and one with another cause. For the

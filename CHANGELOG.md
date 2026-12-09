@@ -398,12 +398,30 @@ them.
   and the model is told. Documentation only: no behaviour changes.
 
 - A durable mob member whose restore cannot finish now, for a cause that
-  clears on its own, is retried and is no longer recorded broken. Three
+  clears on its own, is retried and is no longer recorded broken. Six
   causes at the member's provision are read that way from this release: the
   member's stored session was written while the member was being resumed,
-  the session answered busy, and the session's store could not serve the
-  build now. A store failure of unknown kind (one whose source is no typed
+  the session answered busy, the session's store could not serve the
+  build now, runtime authority for the session could not be acquired now
+  for a reason that passes by itself, the session's external write
+  authority could not be checked without waiting, and the build could not
+  get the member's provider credential now (the credential's source or the
+  credential store could not answer, or a lookup of the credential was in
+  flight). A store failure of unknown kind (one whose source is no typed
   session store error) counts as a store that cannot serve now.
+  - Runtime authority is read by its reason at the provision. Retried: the
+    custody of the controller's credential is busy, the authority or the
+    policy changed since it was observed, an original's admission is not
+    settled yet, the session's turn boundary or the input's source is held,
+    what the host prepared names another incarnation, and a preparation of
+    the controller's credential that failed for one of the three credential
+    causes above. Every other reason is the member's recorded failure, as
+    before: a policy or an authority that is not there, an executor or a
+    scope that is not supported, a controller credential that needs a
+    refresh, a new sign-in or a key. So is a reason a later release adds,
+    until it is classed. A seat's first create, a restore that fails before
+    its provision and the lift of a stopped mob read runtime authority as
+    before: there every reason is retried.
   - The written session is the case that was met. A mob records an operator
     instruction in a dormant member's session without waking it. When such
     a record, or any other store-only write of the session, committed after
@@ -427,9 +445,11 @@ them.
     boot work again after 1 s, doubling up to once a minute
     (`MobBuilder::with_member_wake_retry_backoff`), and every delivery to
     the member wakes it too. A cause that never clears (a store that fails
-    for good with an error of unknown kind, for one) used to become the
-    member's recorded failure at its first wake. Now every wake of that
-    member is refused for a retry, and the member is never listed broken.
+    for good with an error of unknown kind, or a credential source the
+    host's own side keeps refusing, such as a token endpoint that answers
+    with a redirect, for two) used to become the member's recorded failure
+    at its first wake. Now every wake of that member is refused for a
+    retry, and the member is never listed broken.
   - Where the cause is shown: the host's log. Each restore that ends for a
     retry writes one WARN line with the member, the cause
     (`RestoreUnavailable`, `ResumeAuthorityMoved` or
@@ -441,9 +461,12 @@ them.
     One retry stays at INFO: the one the host itself asked for (a build
     preparation it answered with a retry).
   - Unchanged: a provision refused because another runtime owner hosts the
-    session breaks the member, and so do a store failure that does not
-    clear on its own (stored state that cannot be decoded, for one) and
-    every other resume refusal.
+    session, or because the session's hosting claim cannot be taken, breaks
+    the member, and so do a provider credential that needs an action (a
+    missing key, a refresh, a new sign-in), an external write authority
+    that was superseded, a store failure that does not clear on its own
+    (stored state that cannot be decoded, for one) and every other resume
+    refusal.
 
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event

@@ -12,7 +12,8 @@
 //!
 //! - mode `inline`: every tool of the server is in every request, no catalog
 //!   control tool is mounted, and while the server is still connecting the
-//!   model is told so in the same words as without the choice;
+//!   model is told so in the same words as without the choice, by both of
+//!   the notices a member without the choice is given;
 //! - a pinned name: that tool is in every request while the server's other
 //!   tools wait behind the catalog.
 
@@ -369,10 +370,13 @@ async fn turns_until(agent: &mut DynAgent, ready: impl Fn(&DynAgent) -> bool) ->
 
 /// Mode `inline` over a server that is still connecting when the first turn
 /// runs, on a runtime that owns the session. The model is told so in the
-/// same words as on a build without the choice, and once the server has
-/// connected its tools are in the next request, with no control tool before
-/// or after. The control build mounts the control tools while the server
-/// connects and keeps the server's tools behind the catalog afterwards.
+/// same words as on a build without the choice: by the notice of the
+/// runtime's MCP lifecycle, and by the notice of the turn boundary, which
+/// names the connecting source of the build's exact catalog. Once the server
+/// has connected its tools are in the next request, with no control tool
+/// before or after, and no tool is ever announced as waiting. The control
+/// build mounts the control tools while the server connects and keeps the
+/// server's tools behind the catalog afterwards.
 #[tokio::test]
 async fn mode_inline_tells_of_a_connecting_server_as_before_and_then_sends_its_tools() {
     let directory = tempfile::tempdir().expect("a directory for the gates");
@@ -414,7 +418,18 @@ async fn mode_inline_tells_of_a_connecting_server_as_before_and_then_sends_its_t
         "no request carries a control tool: {:?}",
         client.requests()
     );
-    assert_eq!(notices(&agent, DEFERRED_NOTICE), Vec::<String>::new());
+    let boundary_inline = notices(&agent, DEFERRED_NOTICE);
+    assert_eq!(
+        boundary_inline.len(),
+        1,
+        "the boundary tells once of the connecting source, and never of a tool that waits: \
+         {boundary_inline:?}"
+    );
+    assert!(
+        boundary_inline[0].contains("sources still connecting:"),
+        "{boundary_inline:?}"
+    );
+    assert_eq!(announced(&agent), Vec::<String>::new());
     assert_eq!(
         notices(&agent, "Servers connecting:"),
         Vec::<String>::new(),
@@ -440,6 +455,11 @@ async fn mode_inline_tells_of_a_connecting_server_as_before_and_then_sends_its_t
         notices(&agent, "Servers connecting:"),
         pending_inline,
         "the same words with and without the choice"
+    );
+    assert_eq!(
+        notices(&agent, DEFERRED_NOTICE),
+        boundary_inline,
+        "the boundary's words for the connecting source, with and without the choice"
     );
     std::fs::write(&gate, b"open").expect("open the gate");
     assert!(

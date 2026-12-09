@@ -1170,6 +1170,7 @@ test_suite(
         "//crates/meerkat:stock_host_supplied_stores_test",
         "//crates/meerkat:storage_provider_seam_test",
         "//crates/meerkat:structured_output_null_stored_rows_test",
+        "//crates/meerkat:tool_discovery_choice_exact_catalog_test",
         "//crates/meerkat:tool_discovery_choice_mcp_test",
         "//crates/meerkat:tool_discovery_facade_exports_test",
         "//crates/meerkat:tool_discovery_listing_cost_test",

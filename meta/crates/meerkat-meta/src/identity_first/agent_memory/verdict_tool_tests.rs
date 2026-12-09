@@ -331,6 +331,9 @@ async fn built_memory_def(
     memory_def(tools.as_ref())
 }
 
+/// The tool is the one the last release shipped, with the one argument
+/// every `memory` tool has gained since: `review_by`, a string. Without
+/// that argument the input schema is the released one, digest for digest.
 fn assert_is_the_released_tool(def: &meerkat_core::ToolDef) -> Result<(), Box<dyn Error>> {
     assert_eq!(def.name.as_ref(), "memory");
     assert_eq!(
@@ -338,10 +341,17 @@ fn assert_is_the_released_tool(def: &meerkat_core::ToolDef) -> Result<(), Box<dy
         RELEASED_DESCRIPTION_SHA256,
         "the description is the one the last release had"
     );
+    let mut schema = def.input_schema.clone();
+    let review_by = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|properties| properties.remove("review_by"))
+        .ok_or("the `memory` tool takes `review_by`")?;
+    assert_eq!(review_by["type"], "string");
     assert_eq!(
-        sha256_hex(canonical(&def.input_schema).as_bytes()),
+        sha256_hex(canonical(&schema).as_bytes()),
         RELEASED_SCHEMA_SHA256,
-        "the input schema is the one the last release had"
+        "without `review_by`, the input schema is the one the last release had"
     );
     let provenance = def
         .provenance
@@ -371,9 +381,11 @@ impl AgentMemoryProvider for KeepsNoVerdicts {
 }
 
 /// A composition that says nothing of the usage audit's verdicts builds the
-/// `memory` tool the last release built: the same name, description, input
-/// schema and provenance, and the two actions and their arguments are
-/// answered as a tool without them answers a name it does not know.
+/// `memory` tool the last release built: the same name, description and
+/// provenance, and the same input schema but for `review_by`, the argument
+/// every `memory` tool takes for review-by times. The two actions and their
+/// arguments are answered as a tool without them answers a name it does not
+/// know.
 #[tokio::test]
 async fn without_the_verdict_actions_the_memory_tool_is_the_released_tool()
 -> Result<(), Box<dyn Error>> {
@@ -533,7 +545,9 @@ async fn with_the_verdict_actions_the_memory_tool_gains_them_and_nothing_else()
             .remove(argument);
     }
     without["properties"]["action"]["enum"] = released_properties["action"]["enum"].clone();
-    for reworded in ["memory_id", "max_entries"] {
+    // `review_by` is reworded with them: where the tool has the verdicts,
+    // its words say that an update which names only a time settles none.
+    for reworded in ["memory_id", "max_entries", "review_by"] {
         assert_ne!(
             without["properties"][reworded]["description"],
             released_properties[reworded]["description"],

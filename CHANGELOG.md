@@ -80,6 +80,28 @@ them.
   reachable paths; the structural baseline remains 218 pairs. The measured
   Meerkat action-coverage limit tightens from 36 to 27 pairs with neither arm
   executed; the original CI profile's 117 empty-domain pairs stay visible.
+- `MobHandle::preview_declared_roster(roster)` (`meerkat-mob`) answers what
+  `apply_declared_roster` would decide for each identity a roster declares,
+  without applying it. Each identity is answered a `DeclaredEntryPreview`:
+  the verdict MobMachine gives its declaration (the closed
+  `DeclaredEntryVerdict`), a typed refusal or note, or `Undecided` when an
+  observation the verdict is decided by cannot be read. A stopped mob is
+  previewed as after its resume and stays stopped
+  (`DeclaredRosterPreview::decided_as_resumed`), so a host reads what its
+  roster's apply would decide at the mob's next start without starting it.
+  A candidate composition answers the same verdicts as an authoritative one.
+  For an identity no member holds it also names the session its seat would
+  resume and the role that session was last built under
+  (`DeclaredRosterPreview::resumes`, a `DeclaredResume`), as the apply
+  observes them before it decides.
+  The read needs the `List` scope, is refused to the agent lane, and writes
+  nothing: no journal row, no machine state, no open apply, no adoption of a
+  legacy member, no wake. It does not answer what a complete roster's seal
+  would unlist nor how a verdict would be realized (a session the store has
+  lost by then is not resumed), and it guarantees nothing of a later apply
+  or start, which decide again on the state they find. The new items are
+  additions: no released type changes.
+
 - `meerkat-store-conformance`: the host store chapter's
   `an_acquire_dropped_part_way` row, after
   `reacquire_lists_another_writers_commits`. Once every lease lapsed, the

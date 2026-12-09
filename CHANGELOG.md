@@ -35,6 +35,10 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Readers of `tool_catalog_search` results (behavior change, not measured by the gate):** `tool_catalog_search` answers permitted tools only. A tool the session's tool filters do not allow, or that a closed tool grant gate holds back, has no row in a search and is not counted in `total_matches`. Such a tool used to be returned with its name, its description and the status `blocked_by_filter`; that status is no longer produced, and neither the name nor the description of such a tool is in a search result (for a gated tool, the description could be read there before a grant and no longer can). The deferred-catalog notice and its typed delta do not offer a tool the filters do not allow: it is not announced as available, a tool that was never offered is never named, and a tool that was announced, is still deferred and is later disallowed is reported once as no longer available, as a tool its source dropped is. A search whose tool scope cannot be read names no entry: it returns no result and `temporarily_unavailable` as its `empty_result_status`, the same for every query, where it returned one row per deferrable entry. Tool load and call behaviour is unchanged: a load of such a tool is refused (`not_filterable`) and a call of it is refused by the session's tool policy, as before. The filters are the session's standing ones (the tools its model can use, an inherited ceiling, the launch tool policy, a staged filter). A single turn's overlay is not one of them, and neither the search, the notice nor the load consults it: in a turn whose overlay blocks a deferred tool, a search still finds the tool, the notice still offers it and a load made in that turn is accepted, while no request of that turn carries the tool's definition and a call of it in that turn answers `access_denied`. A reader of search results that looked for a `blocked_by_filter` row to learn that a tool is denied finds no row now; read a denial from the host's own tool policy.
+
 ### Added
 
 - The exclusivity checker proves fifteen supervisor epoch pairs using known
@@ -76,6 +80,28 @@ them.
   reachable paths; the structural baseline remains 218 pairs. The measured
   Meerkat action-coverage limit tightens from 36 to 27 pairs with neither arm
   executed; the original CI profile's 117 empty-domain pairs stay visible.
+- `MobHandle::preview_declared_roster(roster)` (`meerkat-mob`) answers what
+  `apply_declared_roster` would decide for each identity a roster declares,
+  without applying it. Each identity is answered a `DeclaredEntryPreview`:
+  the verdict MobMachine gives its declaration (the closed
+  `DeclaredEntryVerdict`), a typed refusal or note, or `Undecided` when an
+  observation the verdict is decided by cannot be read. A stopped mob is
+  previewed as after its resume and stays stopped
+  (`DeclaredRosterPreview::decided_as_resumed`), so a host reads what its
+  roster's apply would decide at the mob's next start without starting it.
+  A candidate composition answers the same verdicts as an authoritative one.
+  For an identity no member holds it also names the session its seat would
+  resume and the role that session was last built under
+  (`DeclaredRosterPreview::resumes`, a `DeclaredResume`), as the apply
+  observes them before it decides.
+  The read needs the `List` scope, is refused to the agent lane, and writes
+  nothing: no journal row, no machine state, no open apply, no adoption of a
+  legacy member, no wake. It does not answer what a complete roster's seal
+  would unlist nor how a verdict would be realized (a session the store has
+  lost by then is not resumed), and it guarantees nothing of a later apply
+  or start, which decide again on the state they find. The new items are
+  additions: no released type changes.
+
 - `meerkat-store-conformance`: the host store chapter's
   `an_acquire_dropped_part_way` row, after
   `reacquire_lists_another_writers_commits`. Once every lease lapsed, the
@@ -147,11 +173,13 @@ them.
   own acquires returned must pass, and so must handles that void the
   grant of an acquire their caller dropped, whenever they void it. Whether
   a store may void such a grant is for the contract to say, not for the
-  row. Where the handle's acquire waits before its read, as an acquire
+  row: it may, as the host store entry under Changed in this section
+  says. Where the handle's acquire waits before its read, as an acquire
   behind a network does, those handles pass at the first wait and fail at a
   further drop point, and a drop after a time reaches the `Unavailable`
   branch.
 
+- `tool_catalog_search` reads a query of several words. The query is split at whitespace and read without regard to case, and a deferred tool that holds at least one of the words in its name or description is found. A tool that holds the whole query as one phrase is listed first, then the tools that hold more of its words; tools that match alike keep catalog order. The limit is applied after that order, and `total_matches` counts every match. Until now the whole query was matched as one substring, so a query such as `calendar event` found a tool only where those two words stood next to each other. A query of one word answers what it answered before, in the same order. A query of several words separated by single spaces still lists first, in catalog order, the tools that hold it as one phrase, which are the rows it answered before; the tools that hold only some of its words follow. A query of whitespace alone lists every deferred tool, as an empty or absent query does; it used to match nothing. The search tool's description and the description of its `query` argument tell the model so. A session that mounts the mob tools (a mob member whose profile sets `mob = true`) has no deferred catalog and so nothing to search: it is sent every tool definition in every request, as before. For a Rust host, `ToolScope::staged_session_filters` (`meerkat-core`) is new: it returns the session's staged tool filters composed, for a caller that asks about several names, and `staged_session_filters_allow_name` asks it for one.
 - `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
   the mob it created when it fails after it wrote the mob's creation. The
   mob is resumed only to be torn down, with its destroy admitted before
@@ -185,14 +213,65 @@ them.
   first one is unfinished. This spells out what `Unavailable` and
   `FencedOut` already mean for such a store, and their own texts say it
   now: `FencedOut` names a token the store granted, and `Unavailable` means
-  that nothing of a batch was applied and that an acquire was granted no
-  token. A renew that answers `Unavailable` gives its caller no lease; a
+  that nothing of a batch was applied and that an acquire holds no token
+  (a grant its call had written is voided, as the host store entry under
+  Changed in this section says). A renew that answers `Unavailable` gives
+  its caller no lease; a
   lease the store recorded before it refused the renew may still count for
   other processes, for no longer than the declared lease.
   `HostStore::renew_fence` names the renews a store refuses in the same
   words.
 
 ### Changed
+
+- `meerkat-core`, host store implementers: statements about the fence that
+  the host store contract did not make before, in the documentation of
+  `HostStore::acquire_fence`, `HostStore::renew_fence`,
+  `HostStoreError::FencedOut`, `HostStoreError::Held` and
+  `FenceGrant::superseded_lease`, and in the host store reference.
+  - A grant that no call returned (its call was dropped, or answered an
+    error after the grant was written, or voided the grant itself and went
+    on to a higher token, as a takeover that meets a higher claim may) is
+    held by nobody, and a store may void it. A void takes back that one
+    grant: its token is never granted again and is named in no later
+    answer, every later grant is above it, no batch is applied and no lease
+    recorded under it, a lower token that was answered `FencedOut` stays
+    refused (`Unavailable` while no token above it is granted), and the
+    lease recorded for a lower token counts to its own end. A lower token
+    that was never answered `FencedOut` may be served again or stay
+    refused. A grant that a call returned is never voided.
+  - New, for a store that can leave a grant standing after an acquire that
+    answered an error: it voids that grant at once where it can, and
+    otherwise no later than that handle's next acquire, and a store that
+    cannot tell whether the grant was written treats it as written. Until
+    it is voided the grant stands, held by nobody, and other handles may
+    answer `Held` for it until its lease lapses or a higher grant
+    supersedes it. A stopped writer of Core acquires again on the handle
+    it was opened with, and takes a holder it does not know for another
+    writer unless an acquire of its own timed out.
+  - `FencedOut` and `Held` name the highest token whose grant stands when
+    the answer is made. They do not say that anyone holds it. A
+    `FencedOut` is final for the token it refused, whatever becomes of the
+    token it named: the store never again applies a batch under it or
+    gives its holder a lease.
+  - Relaxed: on a handle whose acquire did not return the token, a store
+    may refuse, as `Invalid`, a renew of the current token, and a commit
+    under any token, superseded or not. Releases up to 0.9.21 said, with
+    no word about handles, that a renew of the current token succeeds and
+    that a commit under a superseded token answers `FencedOut`. Core
+    presents a token only on the handle that was returned it. A renew of a
+    superseded token still answers `FencedOut` naming the current one on
+    every handle, and for a commit `FencedOut` binds on the handle that
+    was returned the batch's token.
+  - `FenceGrant::superseded_lease` on an exclusive grant is zero, with two
+    exceptions, each for a lease that nobody holds. Where the highest
+    granted token's own lease has lapsed and the store still counts a lease
+    for a token below it (a renew it wrote before it refused it), the grant
+    may carry what remains of that lease. And where the acquire voids a
+    grant that an earlier call on the same handle was not returned, the
+    grant may carry what remains of the voided grant's lease; the
+    dropped-acquire row of `meerkat-store-conformance` does not accept
+    that second answer yet. Core waits it out at an open.
 
 - Transition-exclusivity checking now connects strict and tolerant map reads
   at known keys and carries equality through pure map reads and set membership.
@@ -411,6 +490,17 @@ them.
   A create whose process ends before it answered may still have created
   the mob: the next start restores it, and a retry answers that it exists.
 
+- A mob created for an owner session is stored with its owner or not at
+  all. A create that binds its mob to an owner session (a session's own
+  mob, its delegation mob, a temporary council's mob) wrote the mob's
+  creation and that binding in two steps. A create that was interrupted
+  between the two (the host stopped, or the second write failed) left a
+  stored mob that had lost its owner: the next start restored it as a mob
+  no session owns. The two are now written in one step, in every store
+  (SQLite, in memory, external storage), so after such an interruption the
+  create left nothing or everything. The stored events, their order and
+  their cursors are unchanged.
+
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.
   **Store compatibility:** these accepted duplicate events are now persisted in
@@ -464,12 +554,89 @@ them.
   and serialized set/map entry order for oracle values containing options;
   the value encoding is unchanged. The feature remains off by default.
 
+- A mob no longer asks a sleeping member's session on a timer for an
+  operator instruction record that session cannot take before the member
+  wakes. A member seated on a conversation that stays archived until its
+  wake (in Meta, an identity that was dropped from the roster and is named
+  in it again) is owed the mob's current snapshot from its seat, and its
+  session answers "session not found" to the write the mob makes without
+  waking it. The mob tried again 200 ms later, then at doubling intervals
+  up to 30 seconds, for as long as the member slept: each attempt read the
+  member's whole committed session, and the first one logged a warning
+  that the record had failed. Now the mob asks once and the record waits
+  for the member's wake, where it is tried again as it was before: by the
+  wake's own step when a delivery causes the wake, and at once when the
+  member is live. The wake only tries the write and does not guarantee it
+  before a run; the limits are in
+  [Operator instructions](docs/guides/mobs.mdx#operator-instructions) and
+  are unchanged. The mob also asks again when the member is bound to
+  another session and when it is owed a later generation. A live
+  member whose session answers that way is still retried on the back-off,
+  with the warning. The log has one INFO line that the record waits for
+  the member's wake and one when it has landed; `mob/instruction_status`
+  shows the member `owed` with a `last_failure` that says what the record
+  waits for. What the mob promises about when an instruction takes effect
+  is unchanged; an attempt that the timer happened to make between the
+  load of a member's conversation and the member going live is no longer
+  made. A session whose stored row is gone answers "session not found"
+  too, and the mob cannot tell the two apart: for such a member the line
+  is the INFO one until the member is woken.
+
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.
   Callers keep the existing answers: `MemberNotFound` for retirement and
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+- Comms: a listener that authenticates its peers checks a received frame
+  before it decodes it. Peer authentication is the default
+  (`require_peer_auth`), so a deployment that configures nothing has this
+  order.
+  - The frame's signature is checked over the frame as received; the
+    addressed identity's inbox then judges the sender as admission does (a
+    closed inbox, a full inbox, a sender it does not trust, in that order);
+    only a frame that passed is decoded and admitted. On a host's listener
+    an envelope kept while its sender's trust row is owed stays undecoded
+    until that row is in. A frame of a send status read is checked in the
+    same order, and so are the answers a sender reads (an acknowledgement,
+    a status answer): signature, the peer the frame was sent to, the
+    sender's own identity, then decode.
+  - One frame is still decoded for a sender the identity does not trust: a
+    signed request whose intent is exactly `supervisor.bridge`, which mob
+    control sends before the receiving identity holds the sender's trust
+    row (a first bind of a member or a host, a request to a host that
+    restarted or after a supervisor rotation, a member host's request to
+    its controlling host, a peer's wake ask); its signature proves only
+    that the sender holds the key it names.
+  - Before any frame is authenticated, it is read as a generic CBOR tree of
+    at most 1 MiB and 256 levels, and of that tree only the envelope id, the
+    two keys, the signature, the type of the kind and a request's intent
+    are read.
+  - The drop of an untrusted sender's frame is counted and recorded as
+    before. An envelope from a sender the identity does not trust is
+    refused by the receive judgement (as untrusted, or for the closed or
+    full inbox), whatever ingress classification would make of it; a frame
+    that is both badly signed and undecodable is refused for its signature;
+    a kind this build does not read is refused without a decode attempt.
+    For a frame of a send status read the order has the same effect: from a
+    key the identity does not answer, a frame whose body does not decode,
+    or that holds an answer where a question belongs, is refused as
+    untrusted.
+  - The type of the kind and a request's intent are read as plain text
+    under text keys, in a frame that is a CBOR map itself, which is how
+    every Meerkat encoder writes them. A frame that writes them another way
+    is refused without a decode attempt, whatever the typed decode would
+    make of it: a type written as a byte string, as the variant's position
+    or inside a tag is a kind this build does not read; a request whose
+    intent is written as a byte string or inside a tag is not the mob
+    control request, so from an untrusted key it is refused as untrusted;
+    and a frame whose map sits inside a tag is refused as undecodable.
+  - A listener without peer auth decodes each frame at once, as before.
+- REST: the webhook secret of `POST /sessions/{id}/external-events` and
+  `POST /sessions/{id}/peer-response-terminal` is checked before the request
+  body is read. A `POST` without the secret is answered `401` whatever its
+  body holds. A request to either route by another method is answered `405`
+  with `Allow: POST`, as before, whether or not it carries the secret.
 - A wait's deadline now wakes the holder of the item when the holder's claim
   names it by its name alone. A member that claims an item as itself writes
   an agent owner key that holds its name and no mob

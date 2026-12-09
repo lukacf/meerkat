@@ -171,6 +171,27 @@ async fn schedule_for(
     every: u64,
     first_in: i64,
 ) -> String {
+    schedule_with(
+        launch,
+        name,
+        text,
+        every,
+        first_in,
+        meerkat::MisfirePolicy::default(),
+    )
+    .await
+}
+
+/// [`schedule_for`] under the misfire policy `misfire_policy`: a fire that
+/// is deferred is asked again while its misfire window is open.
+async fn schedule_with(
+    launch: &Launch,
+    name: &str,
+    text: &str,
+    every: u64,
+    first_in: i64,
+    misfire_policy: meerkat::MisfirePolicy,
+) -> String {
     let trigger: meerkat::TriggerSpec = serde_json::from_value(json!({
         "type": "interval",
         "start_at_utc": (chrono::Utc::now() + chrono::Duration::seconds(first_in)).to_rfc3339(),
@@ -192,7 +213,7 @@ async fn schedule_for(
                     render_metadata: None,
                 },
             })),
-            misfire_policy: meerkat::MisfirePolicy::default(),
+            misfire_policy,
             overlap_policy: meerkat::OverlapPolicy::default(),
             missing_target_policy: meerkat::MissingTargetPolicy::default(),
             labels: std::collections::BTreeMap::new(),
@@ -1465,3 +1486,8 @@ async fn a_read_of_the_journal_on_for_a_name_is_bounded_and_notes_that_name_alon
         "the next read for the name starts at the cursor the last one reached"
     );
 }
+
+/// The rows on what a fire addressed to a name reaches once the guard has
+/// read it and let it through, on this rig.
+#[path = "console_private_member_schedule_let_through_tests.rs"]
+mod let_through;

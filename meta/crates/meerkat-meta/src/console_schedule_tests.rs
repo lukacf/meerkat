@@ -1387,6 +1387,18 @@ async fn fire(
     schedule_id: &str,
     key: &str,
 ) -> Result<(), meerkat::HostRunnableError> {
+    fire_read_by(fixture, doors, schedule_id, key, None).await
+}
+
+/// [`fire`] through a runnable composed with `fires`, what the Console's
+/// send path has a fire read by against the member it sends to.
+async fn fire_read_by(
+    fixture: &Fixture,
+    doors: &ConsoleScheduleDoorSlot,
+    schedule_id: &str,
+    key: &str,
+    fires: Option<crate::schedule_wiring::LaneFires>,
+) -> Result<(), meerkat::HostRunnableError> {
     let stored = fixture
         .service
         .get(&ScheduleId::parse(schedule_id).expect("a schedule id"))
@@ -1395,7 +1407,7 @@ async fn fire(
     let meerkat::TargetBinding::HostRunnable(binding) = &stored.target else {
         panic!("a console schedule targets the console's runnable");
     };
-    let host = with_console_schedule_runnable(None, doors);
+    let host = with_console_schedule_runnable(None, doors, fires);
     host.run_occurrence(HostRunnableInvocation {
         occurrence_id: meerkat::OccurrenceId::new(),
         schedule_id: stored.schedule_id.clone(),
@@ -1926,6 +1938,92 @@ async fn a_fire_takes_the_identity_first_send_and_its_governance() -> TestResult
     );
     fixture.stop().await;
     Ok(())
+}
+
+/// What a fire is read by where the record of who held each name owes a
+/// first read: every read of it answers that the record cannot say yet, so
+/// a lane that has the fire read sends nothing. The owed read is handed
+/// back with it: it holds the record, which the read holds weakly, and the
+/// record owes the read until it is dropped.
+fn a_read_that_cannot_say(
+    fixture: &Fixture,
+) -> (
+    crate::private_owners::OwedFirstReadInTests,
+    crate::schedule_wiring::LaneFires,
+) {
+    let owners = crate::private_owners::PrivateOwners::default();
+    let fires = crate::schedule_wiring::LaneFires::new(
+        crate::schedule_wiring::EndedHolderFires::new(
+            &owners,
+            crate::member_key::DefaultMob::new(fixture.runtime.handle().mob_id().clone()),
+        ),
+        fixture.service.clone(),
+    );
+    (owners.owe_a_first_read_in_tests(), fires)
+}
+
+/// The Console's send path has a fire read against the member it found for
+/// the send, before it reserves or records anything for it: on the member
+/// lane and on the identity-first lane alike, a fire whose read does not
+/// let it through is refused with what the read said, and the Console
+/// holds no send for it. The same fire with no read is sent.
+async fn a_lane_sends_no_fire_its_read_does_not_let_through(fixture: Fixture) -> TestResult {
+    let schedule_id = create_as(&fixture, Caller::human(ERIN)).await?;
+    let open = doors(
+        &fixture,
+        open_decisions(false),
+        None,
+        crate::auth::session_fence::ConsoleSessionFences::detached(),
+        ungoverned(),
+    );
+    let (_owed, cannot_say) = a_read_that_cannot_say(&fixture);
+    let key = format!("schedule:{schedule_id}:occurrence:1");
+    let refused = fire_read_by(&fixture, &open, &schedule_id, &key, Some(cannot_say)).await;
+    refused_because(refused, "has not read the mob's journal yet");
+    let held = sends_under(&fixture, "alpha", &key).await;
+    assert!(
+        held.is_empty(),
+        "nothing is reserved or recorded for a fire its read did not let through: {held:#?}"
+    );
+
+    let other_key = format!("schedule:{schedule_id}:occurrence:2");
+    fire(&fixture, &open, &schedule_id, &other_key).await?;
+    assert_eq!(
+        sends_under(&fixture, "alpha", &other_key).await.len(),
+        1,
+        "the same fire with no read is sent"
+    );
+    fixture.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_member_lane_sends_no_fire_its_read_does_not_let_through() -> TestResult {
+    a_lane_sends_no_fire_its_read_does_not_let_through(
+        delivering_fixture("console-schedules-read-member-lane").await?,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_identity_first_lane_sends_no_fire_its_read_does_not_let_through() -> TestResult {
+    let fixture = identity_first_fixture("console-schedules-read-identity-first").await?;
+    let identity_runtime = fixture
+        .identity_runtime
+        .clone()
+        .ok_or("an identity-first fixture")?;
+    let alpha = crate::identity_first::AgentIdentity::parse("alpha")
+        .map_err(|error| format!("{error:?}"))?;
+    let status = identity_runtime
+        .status(&alpha)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    assert!(
+        status.agent_runtime_id.is_some() && status.generation.is_some(),
+        "Core holds a member for the identity, so the lane has one to read the fire against: \
+         {status:?}"
+    );
+    a_lane_sends_no_fire_its_read_does_not_let_through(fixture).await
 }
 
 /// An agent whose input became governed after its schedule was defined

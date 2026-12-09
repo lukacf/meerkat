@@ -4142,10 +4142,33 @@ impl WorkGraphService {
             ],
             stop_attention: true,
         };
-        let (_, items, edges) = self
-            .store()
-            .read_namespace_graph(&scope.realm_id, &scope.namespace)
-            .await?;
+        // The claim decides eligibility over what the item is joined to: the
+        // edges that end at it and the items they start from, its blockers
+        // and its children. They are read by the item's id and by theirs;
+        // no other item of the namespace is read.
+        let store = self.store();
+        let edges = store
+            .list_edges_touching(
+                &scope.realm_id,
+                &scope.namespace,
+                std::slice::from_ref(&released.id),
+            )
+            .await?
+            .into_iter()
+            .filter(|edge| edge.to_id == released.id)
+            .collect::<Vec<_>>();
+        let mut items: Vec<WorkItem> = Vec::new();
+        for edge in &edges {
+            if items.iter().any(|item| item.id == edge.from_id) {
+                continue;
+            }
+            if let Some(joined) = store
+                .get_item(&scope.realm_id, &scope.namespace, &edge.from_id)
+                .await?
+            {
+                items.push(joined);
+            }
+        }
         let child_join_satisfied = matches!(
             child_join_disposition_with_graph(&released, &items, &edges)?,
             ChildJoinDisposition::Satisfied

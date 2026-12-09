@@ -548,6 +548,124 @@ async fn a_joined_item_in_an_earlier_record_form_is_read_as_it_was() {
     );
 }
 
+/// What the store reads for a write of one item, edge by edge and item by
+/// item. For any write: the edges that end at the item, of every kind, and
+/// the items they start from. For a close also: the parent edges that start
+/// from the item, those parents, the edges that end at each of them and the
+/// items those start from. Each edge is there once, in the order of the
+/// namespace's edge list, and the written item is not among the items.
+/// Nothing else of the namespace is: an edge that starts from the item and
+/// is no parent edge, an edge between two other items, and what a parent is
+/// itself a child of.
+#[tokio::test]
+async fn what_a_write_is_joined_to_is_read_once_each_and_nothing_else() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let service = service_over(&path);
+    let mut titles = BTreeMap::new();
+    let mut item = async |title: &'static str| {
+        let item = created(&service, title).await;
+        titles.insert(item.id.clone(), title);
+        item
+    };
+    let written = item("written").await;
+    let blocker = item("blocker").await;
+    let child = item("child").await;
+    let near = item("related, ends at it").await;
+    let far = item("related, starts from it").await;
+    let first_parent = item("first parent").await;
+    let second_parent = item("second parent").await;
+    let sibling = item("sibling").await;
+    let parents_blocker = item("blocker of the first parent").await;
+    let grandparent = item("grandparent").await;
+    let apart = item("apart").await;
+    let apart_too = item("apart too").await;
+    linked(&service, "blocks", &blocker, &written).await;
+    linked(&service, "parent", &child, &written).await;
+    linked(&service, "related", &near, &written).await;
+    linked(&service, "related", &written, &far).await;
+    linked(&service, "parent", &written, &first_parent).await;
+    linked(&service, "parent", &written, &second_parent).await;
+    linked(&service, "parent", &sibling, &first_parent).await;
+    linked(&service, "blocks", &parents_blocker, &first_parent).await;
+    linked(&service, "parent", &first_parent, &grandparent).await;
+    linked(&service, "blocks", &apart, &apart_too).await;
+
+    let named = |edge: &crate::WorkEdge| {
+        format!(
+            "{:?} {} -> {}",
+            edge.kind, titles[&edge.from_id], titles[&edge.to_id]
+        )
+    };
+    let every_edge = service
+        .store()
+        .list_edges("realm", &WorkNamespace::default())
+        .await
+        .expect("every edge of the namespace");
+    let connection = rusqlite::Connection::open(&path).expect("the row's own connection");
+    for (closes, edges, items) in [
+        (
+            false,
+            vec![
+                "Blocks blocker -> written",
+                "Parent child -> written",
+                "Related related, ends at it -> written",
+            ],
+            vec!["blocker", "child", "related, ends at it"],
+        ),
+        (
+            true,
+            vec![
+                "Blocks blocker -> written",
+                "Blocks blocker of the first parent -> first parent",
+                "Parent child -> written",
+                "Parent sibling -> first parent",
+                "Parent written -> first parent",
+                "Parent written -> second parent",
+                "Related related, ends at it -> written",
+            ],
+            vec![
+                "blocker",
+                "blocker of the first parent",
+                "child",
+                "first parent",
+                "related, ends at it",
+                "second parent",
+                "sibling",
+            ],
+        ),
+    ] {
+        let joined = crate::store::sqlite_joined_to_a_write(
+            &connection,
+            "realm",
+            &WorkNamespace::default(),
+            &written.id,
+            closes,
+        )
+        .expect("what the write is joined to");
+        let mut read = joined.edges.iter().map(named).collect::<Vec<_>>();
+        // As the namespace's edge list orders them, each once.
+        assert_eq!(
+            joined.edges,
+            every_edge
+                .iter()
+                .filter(|edge| joined.edges.contains(edge))
+                .cloned()
+                .collect::<Vec<_>>(),
+            "closes: {closes}: {read:?}"
+        );
+        read.sort();
+        assert_eq!(read, edges, "the edges, closes: {closes}");
+        let mut read = joined
+            .items
+            .iter()
+            .map(|item| titles[&item.id])
+            .collect::<Vec<_>>();
+        read.sort_unstable();
+        assert_eq!(read, items, "the items, closes: {closes}");
+    }
+}
+
 /// The items of [`the_facts_of_a_script_of_writes`], by title.
 struct Scripted {
     service: WorkGraphService,

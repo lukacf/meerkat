@@ -220,15 +220,6 @@ test-group = 'downstream-cargo-canary'
 filter = 'binary(long_run_conformance)'
 slow-timeout = { period = "120s", terminate-after = 10 }
 
-[[profile.default.overrides]]
-# Meta's host tool call limit rows: two of them wait the gateway's real
-# two-minute limit between a gateway boot and a shutdown, so they take two to
-# three minutes, and a row's own bounds add up to more than a profile's kill.
-# Ten minutes for this one binary, so that a row that fails says what it
-# found. The default profile's overrides apply to every profile.
-filter = 'package(meerkat-meta) & binary(gateway_host_tool_call_limit)'
-slow-timeout = { period = "120s", terminate-after = 5 }
-
 [[profile.fast.overrides]]
 # Mirrors the default override above, as the cohort overrides below do.
 filter = 'binary(agent_builder_policy_canary) and test(/^downstream_/)'
@@ -562,6 +553,21 @@ threads-required = "num-cpus"
 [[profile.default.overrides]]
 filter = 'package(meerkat-meta) & binary(sdk_productization)'
 slow-timeout = { period = "60s", terminate-after = 30 }
+
+# Meta's host tool call limit rows (tests/gateway_host_tool_call_limit.rs).
+# Two of the six,
+# a_session_builder_tool_that_outlasts_the_limit_is_cut_logged_and_told and
+# an_agent_customizer_tool_that_outlasts_the_limit_is_cut_logged_and_told,
+# wait out the gateway's real host tool call time limit of 120 s: they pin
+# the limit of the shipped binary, which no setting shortens. The other four
+# rows are cut at a two-second tools.tool_timeouts entry or are answered at
+# once. A row of the two takes the limit plus a gateway launch, the model's
+# rounds and a shutdown, a little over two minutes on a quiet runner; ten
+# minutes for this one binary leave room for a loaded one. It stands before
+# Meta's general override for the reason given above.
+[[profile.default.overrides]]
+filter = 'package(meerkat-meta) & binary(gateway_host_tool_call_limit)'
+slow-timeout = { period = "120s", terminate-after = 5 }
 
 # Meta's tests size their own waits against a 300-second kill (one-minute
 # periods, five of them); a shorter profile bound would replace their

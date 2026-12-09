@@ -127,10 +127,21 @@ threads-required = "num-cpus"
 filter = 'package(meerkat-meta) & binary(sdk_productization)'
 slow-timeout = { period = "60s", terminate-after = 30 }
 
-# The host tool call limit rows: two of them wait the gateway's real
-# two-minute limit between a gateway boot and a shutdown, so they take two to
-# three minutes, and a row's own bounds add up to more than the 300-second
-# kill above. Ten minutes for this one binary, so that a row that fails says
+# The host tool call limit rows (tests/gateway_host_tool_call_limit.rs). Two
+# of the six,
+# a_session_builder_tool_that_outlasts_the_limit_is_cut_logged_and_told and
+# an_agent_customizer_tool_that_outlasts_the_limit_is_cut_logged_and_told,
+# wait out the gateway's real host tool call time limit of 120 seconds. They
+# pin the limit of the shipped binary, and the binary has no setting that
+# shortens it: a setting for the rows would be a second way to set the limit
+# the rows are there to pin. The other four rows need no such wait: two are
+# cut at a `tools.tool_timeouts` entry of two seconds, and two are answered
+# at once.
+#
+# A row of the two takes the limit, a gateway launch, the model's rounds and
+# a shutdown: a little over two minutes on a quiet runner, and its own
+# bounds add up to more than the 300-second kill above. Ten minutes for this
+# one binary leave room for a loaded runner and let a row that fails say
 # what it found.
 [[profile.default.overrides]]
 filter = 'package(meerkat-meta) & binary(gateway_host_tool_call_limit)'

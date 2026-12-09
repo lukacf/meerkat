@@ -17,6 +17,11 @@
 //! - the agent: an error tool result with the code `timeout`, and, when the
 //!   bound was the gateway's own limit, `data` that names it.
 //!
+//! The agent's event stream keeps the execution facts of a timed-out call:
+//! one `tool_execution_timed_out` with the call's id, the tool and the bound,
+//! and after it one `tool_execution_completed` that is an error. The rows
+//! read them from the stream the gateway serves over HTTP.
+//!
 //! The limit is also readable before it is reached: the `accepted` answer of
 //! `meta/init` advertises it, and every `callback/call_tool` says what the
 //! call has left.
@@ -144,6 +149,8 @@ struct Host {
     cuts: Vec<(Instant, Value)>,
     /// The `accepted` answer of `meta/init`.
     accepted: Value,
+    /// Where the gateway serves HTTP, from the init's settlement.
+    http_base_url: String,
 }
 
 impl Host {
@@ -209,6 +216,7 @@ impl Host {
             tool_calls: Vec::new(),
             cuts: Vec::new(),
             accepted: Value::Null,
+            http_base_url: String::new(),
         };
         host.init(scratch);
         host
@@ -225,7 +233,10 @@ impl Host {
             "has_roster_provider": true,
             "runtime_options": {
                 "meerkat_config_path": scratch.host_config,
-                "identity_bootstrap_mode": { "mode": "eager_materialize" }
+                "identity_bootstrap_mode": { "mode": "eager_materialize" },
+                // The rows read the member's event stream over HTTP with
+                // no sign-in.
+                "console_require_app_auth": false
             }
         });
         match self.registration {
@@ -256,6 +267,15 @@ impl Host {
             self.label,
             self.stderr_tail()
         );
+        self.http_base_url = settled["params"]["http_base_url"]
+            .as_str()
+            .unwrap_or_else(|| {
+                panic!(
+                    "[{}] the settlement names no HTTP address: {settled}",
+                    self.label
+                )
+            })
+            .to_string();
     }
 
     fn send(&mut self, value: &Value) {
@@ -530,6 +550,183 @@ impl Findings {
     }
 }
 
+/// The member's agent events, as the gateway's HTTP stream carries them. A
+/// thread reads the stream from its start, which replays the member's
+/// earlier events and then goes on live, and keeps every event.
+#[derive(Clone, Default)]
+struct AgentEvents {
+    events: Arc<Mutex<Vec<Value>>>,
+    /// How the stream opened: its status, or why it did not open.
+    opened: Arc<Mutex<String>>,
+}
+
+impl AgentEvents {
+    fn follow(host: &Host) -> Self {
+        let followed = Self::default();
+        let sink = followed.clone();
+        let url = format!("{}/agents/{MEMBER}/events", host.http_base_url);
+        thread::spawn(move || {
+            let response = reqwest::blocking::Client::builder()
+                // The stream stays open for the row's whole length.
+                .timeout(None::<Duration>)
+                .build()
+                .and_then(|client| client.get(&url).send());
+            let response = match response {
+                Ok(response) => {
+                    sink.note(format!("answered {} at {url}", response.status()));
+                    response
+                }
+                Err(error) => {
+                    sink.note(format!("did not open at {url}: {error}"));
+                    return;
+                }
+            };
+            for line in BufReader::new(response).lines() {
+                let Ok(line) = line else { break };
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let Ok(event) = serde_json::from_str::<Value>(data.trim()) else {
+                    continue;
+                };
+                let Ok(mut events) = sink.events.lock() else {
+                    break;
+                };
+                events.push(event);
+            }
+        });
+        followed
+    }
+
+    fn note(&self, opened: String) {
+        if let Ok(mut slot) = self.opened.lock() {
+            *slot = opened;
+        }
+    }
+
+    /// The events of `kind` about the host's tool, each with its place in
+    /// the stream, in order.
+    fn of_the_host_tool(&self, kind: &str) -> Vec<(usize, Value)> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event["type"] == kind && event["name"] == HOST_TOOL)
+            .map(|(place, event)| (place, event.clone()))
+            .collect()
+    }
+
+    /// What the stream held, for a finding: how it opened and the type of
+    /// every event it carried.
+    fn account(&self) -> String {
+        let kinds = self
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event["type"].as_str().unwrap_or("?").to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "the stream {}; its events: [{kinds}]",
+            self.opened.lock().unwrap()
+        )
+    }
+}
+
+/// The execution facts of a timed-out call on the member's event stream:
+/// one `tool_execution_timed_out` with the call's id, the tool and the
+/// bound, and after it one `tool_execution_completed` for the same call that
+/// is an error. What shows a timed-out call to a person and what exports a
+/// run's trajectory read the first.
+fn expect_the_timeout_on_the_event_stream(
+    findings: &mut Findings,
+    host: &mut Host,
+    events: &AgentEvents,
+    bound_ms: u64,
+) {
+    // Give the stream's reader the moment it needs to have read the round.
+    host.serve_until(Duration::from_secs(10), |_| {
+        !events
+            .of_the_host_tool("tool_execution_completed")
+            .is_empty()
+    });
+    let timed_out = events.of_the_host_tool("tool_execution_timed_out");
+    let completed = events.of_the_host_tool("tool_execution_completed");
+    findings.expect(timed_out.len() == 1, || {
+        format!(
+            "the event stream holds {} tool_execution_timed_out events for the tool, not one ({})",
+            timed_out.len(),
+            events.account()
+        )
+    });
+    findings.expect(completed.len() == 1, || {
+        format!(
+            "the event stream holds {} tool_execution_completed events for the tool, not one ({})",
+            completed.len(),
+            events.account()
+        )
+    });
+    let (Some((timed_out_at, timed_out)), Some((completed_at, completed))) =
+        (timed_out.first(), completed.first())
+    else {
+        return;
+    };
+    findings.expect(timed_out["timeout_ms"] == json!(bound_ms), || {
+        format!("tool_execution_timed_out does not name {bound_ms} ms: {timed_out}")
+    });
+    findings.expect(
+        timed_out["id"].as_str().is_some_and(|id| !id.is_empty())
+            && timed_out["id"] == completed["id"],
+        || {
+            format!(
+                "the two events name the calls {} and {}",
+                timed_out["id"], completed["id"]
+            )
+        },
+    );
+    findings.expect(completed["is_error"] == json!(true), || {
+        format!("tool_execution_completed is no error: {completed}")
+    });
+    findings.expect(timed_out_at < completed_at, || {
+        format!(
+            "tool_execution_timed_out is event {timed_out_at} of the stream and \
+             tool_execution_completed is event {completed_at}"
+        )
+    });
+}
+
+/// The execution facts of an answered call on the member's event stream: one
+/// `tool_execution_completed` that is no error, and no
+/// `tool_execution_timed_out`.
+fn expect_no_timeout_on_the_event_stream(
+    findings: &mut Findings,
+    host: &mut Host,
+    events: &AgentEvents,
+) {
+    host.serve_until(Duration::from_secs(10), |_| {
+        !events
+            .of_the_host_tool("tool_execution_completed")
+            .is_empty()
+    });
+    let timed_out = events.of_the_host_tool("tool_execution_timed_out");
+    let completed = events.of_the_host_tool("tool_execution_completed");
+    findings.expect(timed_out.is_empty(), || {
+        format!("an answered call raised tool_execution_timed_out: {timed_out:?}")
+    });
+    findings.expect(
+        completed.len() == 1 && completed[0].1["is_error"] == json!(false),
+        || {
+            format!(
+                "the event stream does not hold one tool_execution_completed that is no error \
+                 for the tool: {completed:?} ({})",
+                events.account()
+            )
+        },
+    );
+}
+
 /// The host's tool call and what the call said it has left, checked
 /// against `bound_ms`: the call names a time limit of at most the bound and
 /// of nearly all of it.
@@ -657,6 +854,7 @@ fn a_tool_that_outlasts_the_limit_is_cut_logged_and_told(
 ) {
     let scratch = scratch("");
     let mut host = Host::boot(label, registration, None, &scratch);
+    let events = AgentEvents::follow(&host);
     let mut findings = Findings::default();
     findings.expect(
         host.accepted["host_tool_call_time_limit_ms"] == json!(LIMIT_MS),
@@ -686,6 +884,8 @@ fn a_tool_that_outlasts_the_limit_is_cut_logged_and_told(
     expect_time_limit_on_the_call(&mut findings, &host, LIMIT_MS);
     expect_the_host_was_told(&mut findings, &host, REASON_GATEWAY_LIMIT, LIMIT_MS);
     expect_the_cut_was_logged(&mut findings, &host, REASON_GATEWAY_LIMIT, LIMIT_MS);
+    // The gateway's own cut keeps the execution facts of a tool timeout.
+    expect_the_timeout_on_the_event_stream(&mut findings, &mut host, &events, LIMIT_MS);
 
     // The agent: the code and the message of a tool timeout, and the typed
     // account of whose limit it was.
@@ -750,6 +950,7 @@ fn a_tool_cut_at_the_operators_tool_timeout_is_logged_and_told(
         OPERATOR_TIMEOUT_MS / 1_000
     ));
     let mut host = Host::boot(label, registration, None, &scratch);
+    let events = AgentEvents::follow(&host);
     let mut findings = Findings::default();
 
     let ticket = host.send_tool_calling_turn();
@@ -778,6 +979,7 @@ fn a_tool_cut_at_the_operators_tool_timeout_is_logged_and_told(
         REASON_TOOL_TIMEOUT,
         OPERATOR_TIMEOUT_MS,
     );
+    expect_the_timeout_on_the_event_stream(&mut findings, &mut host, &events, OPERATOR_TIMEOUT_MS);
 
     // The agent: the plain tool timeout of the configured bound, as before.
     let answers = tool_answers_given_to_the_model(&scratch.log);
@@ -829,6 +1031,7 @@ fn an_answered_call_names_its_time_limit_and_is_not_cut(
 ) {
     let scratch = scratch("");
     let mut host = Host::boot(label, registration, Some(HOST_ANSWER), &scratch);
+    let events = AgentEvents::follow(&host);
     let mut findings = Findings::default();
     findings.expect(
         host.accepted["host_tool_call_time_limit_ms"] == json!(LIMIT_MS),
@@ -851,7 +1054,7 @@ fn an_answered_call_names_its_time_limit_and_is_not_cut(
     findings.expect(answers == [HOST_ANSWER.to_string()], || {
         format!("the agent was given {answers:?}, not the host's answer")
     });
-    // Nothing is cut: no notification, no log line.
+    // Nothing is cut: no notification, no log line, no timeout event.
     host.serve_until(Duration::from_secs(1), |_| false);
     findings.expect(host.cuts.is_empty(), || {
         format!("an answered call was told of a cut: {:?}", host.cuts)
@@ -860,6 +1063,7 @@ fn an_answered_call_names_its_time_limit_and_is_not_cut(
     findings.expect(logged.is_empty(), || {
         format!("an answered call was logged as cut: {logged:?}")
     });
+    expect_no_timeout_on_the_event_stream(&mut findings, &mut host, &events);
     host.shutdown_and_reap();
     findings.assert_none(&host);
 }

@@ -1519,8 +1519,61 @@ fn the_store_gate_is_taken_exclusive_only_through_exclusive_gate() {
     }
 }
 
-/// Source reading for the gate guard: code with comments and literals
-/// blanked, the functions it defines, and the gate's exclusive takes.
+// A store call of the runtime adapter locks its scopes through `call`,
+// `mutate` or `mob_host_scopes`, or takes the gate whole through
+// `cross_scope_read`, `cross_scope_read_per_runtime` or `exclusive_gate`,
+// or, for a call over every session, locks each session's scope through
+// `examine_session` or `save_session_whole` (and their `lock_session`). It
+// gives the helper the name of its own method: a call that waits for one of
+// those scopes, or for the gate, is told that name (`handoff.rs`). A method
+// that passes another method's name, or none, fails here, and so does a
+// helper that calls another and does not pass its `name` on.
+//
+// The step by which a name reaches the record is read as well: `locked`
+// is in the list, so a helper that gives `locked` anything but its `name`
+// fails here too.
+#[test]
+fn every_store_call_names_its_own_method_to_the_scopes_it_locks() {
+    let source = include_str!("runtime.rs");
+    let code = source_guard::code_only(source);
+    let calls = source_guard::store_calls(&code);
+    let mut misnamed = Vec::new();
+    for &(arguments, _) in &calls {
+        let method = source_guard::enclosing_fn(&code, arguments);
+        let named = source_guard::first_string_argument(source, arguments);
+        let in_a_helper =
+            method.is_some_and(|method| source_guard::STORE_CALL_HELPERS.contains(&method));
+        let right = if in_a_helper {
+            source_guard::passes_its_name_on(source, arguments)
+        } else {
+            method.is_some() && named == method
+        };
+        if !right {
+            misnamed.push(format!(
+                "runtime.rs:{} in fn {} names {}",
+                source_guard::line(&code, arguments),
+                method.unwrap_or("<none>"),
+                named.map_or_else(|| "no method".to_owned(), |name| format!("{name:?}")),
+            ));
+        }
+    }
+    assert!(
+        misnamed.is_empty(),
+        "{} of {} store calls do not name their own method: {misnamed:?}",
+        misnamed.len(),
+        calls.len()
+    );
+    for helper in source_guard::STORE_CALL_HELPERS {
+        assert!(
+            calls.iter().any(|&(_, called)| called == helper),
+            "no store call goes through `{helper}` any more: update this guard with the code"
+        );
+    }
+}
+
+/// Source reading for the two guards above: code with comments and literals
+/// blanked, the functions it defines, the gate's exclusive takes, and the
+/// store calls with the name each gives.
 mod source_guard {
     /// Where the comment or the string or character literal starting at
     /// `at` ends (exclusive), or `None` when none starts there.
@@ -1655,6 +1708,71 @@ mod source_guard {
             })
             .map(|at| origin[at])
             .collect()
+    }
+
+    /// The helpers through which a store call locks its scopes or takes the
+    /// gate whole. A call over every session locks each session's scope
+    /// through `examine_session` or `save_session_whole`, which pass the
+    /// name on to `lock_session`. `locked` is the step by which `call`,
+    /// `mutate` and `lock_session` reach the scopes: each passes its name on
+    /// to it.
+    pub(super) const STORE_CALL_HELPERS: [&str; 10] = [
+        "call",
+        "mutate",
+        "mob_host_scopes",
+        "cross_scope_read",
+        "cross_scope_read_per_runtime",
+        "exclusive_gate",
+        "lock_session",
+        "examine_session",
+        "save_session_whole",
+        "locked",
+    ];
+
+    /// Every call of such a helper on `self` in `code` (`self.<helper>(`,
+    /// whitespace between the tokens allowed): where its arguments start,
+    /// and the helper.
+    pub(super) fn store_calls(code: &[u8]) -> Vec<(usize, &'static str)> {
+        let (compact, origin): (Vec<u8>, Vec<usize>) = code
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| !byte.is_ascii_whitespace())
+            .map(|(at, &byte)| (byte, at))
+            .unzip();
+        let patterns = STORE_CALL_HELPERS.map(|helper| (format!("self.{helper}("), helper));
+        let mut calls = Vec::new();
+        for at in 0..compact.len() {
+            // The byte before `self` in the code itself, not in its compact
+            // form: `myself.call(` is no call on `self`, and a call that
+            // follows a keyword (`match self.call(`) is one.
+            if origin[at] > 0 && is_identifier(code[origin[at] - 1]) {
+                continue;
+            }
+            for (pattern, helper) in &patterns {
+                if compact[at..].starts_with(pattern.as_bytes()) {
+                    calls.push((origin[at + pattern.len() - 1] + 1, *helper));
+                }
+            }
+        }
+        calls
+    }
+
+    /// The string literal that is the first argument of a call whose
+    /// arguments start at `arguments`. Read from the source itself: the
+    /// code has its literals blanked.
+    pub(super) fn first_string_argument(source: &str, arguments: usize) -> Option<&str> {
+        let literal = source.get(arguments..)?.trim_start().strip_prefix('"')?;
+        let (name, after) = literal.split_once('"')?;
+        after.trim_start().starts_with([',', ')']).then_some(name)
+    }
+
+    /// Whether the first argument of a call whose arguments start at
+    /// `arguments` is the caller's own `name`.
+    pub(super) fn passes_its_name_on(source: &str, arguments: usize) -> bool {
+        source
+            .get(arguments..)
+            .and_then(|rest| rest.trim_start().strip_prefix("name"))
+            .is_some_and(|after| after.trim_start().starts_with([',', ')']))
     }
 
     /// Just past the brace that closes the one at `open`.
@@ -4339,6 +4457,12 @@ mod concurrent_listing;
 /// One conflicted scope is contained: quarantined, refused typed, never
 /// left out of a listing, and kept through a re-acquire.
 mod containment;
+
+/// A lock let go by a task that then waits is served to another caller.
+mod lock_handoff;
+
+/// A call that waits for a scope says who holds it.
+mod slow_wait;
 
 /// A token is presented only on the handle whose acquire returned it.
 mod own_handle;

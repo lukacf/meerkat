@@ -4,7 +4,7 @@
 use super::*;
 
 const MEMBER: &str = "catalogue-worker";
-const STEP: Duration = Duration::from_secs(60);
+const STEP: Duration = Duration::from_mins(1);
 
 #[derive(Debug)]
 struct OperatorHandover {

@@ -159,9 +159,16 @@ const MODEL: &str = "claude-sonnet-4-5";
 const ENDPOINT: &str = "https://governed-host-job-end.invalid/messages";
 /// The tools the host's operation owner permits the agent.
 const PERMITTED_TOOLS: [&str; 2] = ["shell", "shell_job_status"];
-/// The job the chain row's stand-in starts from a durable record. It
-/// outlasts the turn that starts it, so its end finds the agent idle.
-const CHAINED_JOB: &str = "sleep 0.4; printf chained";
+/// The timeout of a job a chain row holds until a file exists: far past the
+/// row's own length. The shell's default for a background job is 30 seconds,
+/// which a slow run of the row outlasts: the held job then ends by its
+/// timeout, and that end is read as the end the row was waiting for.
+const HELD_JOB_TIMEOUT_SECS: u64 = 300;
+/// How long a chain row follows its chain: the bound the rows always had on
+/// it. A link of the chain is waited for until it shows, however long a
+/// loaded host takes over it; the bound costs time only when a link never
+/// comes.
+const CHAIN_BOUND: Duration = Duration::from_mins(3);
 
 type JobEndStatus = meerkat_core::event::BackgroundJobTerminalStatus;
 
@@ -621,9 +628,12 @@ struct StandIn {
     queue: Mutex<VecDeque<ScriptedCall>>,
     requests: Mutex<Vec<Vec<Message>>>,
     acted: Mutex<Vec<Acted>>,
-    /// With a durable record and nothing queued, start another background
-    /// job instead of reading the ended job's status (the chain row).
-    chains: AtomicBool,
+    /// While set, with a durable record and nothing queued, start another
+    /// background job instead of reading the ended job's status (the chain
+    /// rows). The job waits for a file of this directory, one per act
+    /// ([`Self::chained_job_release`]): a row lets it go once the run that
+    /// started it is over, so its end always finds the agent idle.
+    chains: Mutex<Option<std::path::PathBuf>>,
     /// While set, the next answer in words (the last request of a turn) is
     /// not sent until the row releases it: the turn stays open meanwhile.
     held_last_answer: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -636,10 +646,26 @@ impl StandIn {
             queue: Mutex::default(),
             requests: Mutex::default(),
             acted: Mutex::default(),
-            chains: AtomicBool::new(false),
+            chains: Mutex::default(),
             held_last_answer: Mutex::default(),
             unauthorized: AtomicUsize::new(0),
         })
+    }
+
+    /// From here on a job-end turn starts one more job, held on a file of
+    /// `dir` until the row lets it go.
+    fn chain_in(&self, dir: &Path) {
+        *self.chains.lock().expect("chains") = Some(dir.to_path_buf());
+    }
+
+    /// From here on a job-end turn reads its job's status again.
+    fn stop_chaining(&self) {
+        *self.chains.lock().expect("chains") = None;
+    }
+
+    /// The file the job of the stand-in's `act`-th act waits for.
+    fn chained_job_release(dir: &Path, act: usize) -> std::path::PathBuf {
+        dir.join(format!("CHAIN-GO-{act}"))
     }
 
     /// Hold the next answer in words until the returned sender is used.
@@ -705,18 +731,21 @@ impl StandIn {
                 .filter(|block| block.persisted)
                 .find(|block| acted.iter().all(|done| done.block.job_id != block.job_id))?;
             let call_id = format!("stand_in_act_{}", acted.len());
-            let call = if self.chains.load(Ordering::SeqCst) {
-                (
+            let chain_dir = self.chains.lock().expect("chains").clone();
+            let call = match chain_dir {
+                Some(dir) => (
                     call_id.clone(),
                     "shell",
-                    json!({ "command": CHAINED_JOB, "background": true }),
-                )
-            } else {
-                (
+                    held_background_job(&held_job(
+                        &Self::chained_job_release(&dir, acted.len()),
+                        "chained",
+                    )),
+                ),
+                None => (
                     call_id.clone(),
                     "shell_job_status",
                     json!({ "job_id": block.job_id }),
-                )
+                ),
             };
             acted.push(Acted {
                 request: index,
@@ -1427,12 +1456,14 @@ impl Governed {
     /// governed turn; the job's id from the call's answer as the model was
     /// sent it.
     async fn start_job(&self, call_id: &str, command: &str) -> String {
+        self.start_job_with(call_id, json!({ "command": command, "background": true }))
+            .await
+    }
+
+    /// [`Self::start_job`] with the whole `shell` call given.
+    async fn start_job_with(&self, call_id: &str, call: Value) -> String {
         let row = self.row;
-        self.stand_in.push(
-            call_id,
-            "shell",
-            json!({ "command": command, "background": true }),
-        );
+        self.stand_in.push(call_id, "shell", call);
         let outcome = self.prompt("start the job, then wait for it").await;
         assert_eq!(
             outcome, "completed",
@@ -1529,6 +1560,16 @@ fn held_job(release: &Path, token: &str) -> String {
         "while [ ! -f '{}' ]; do sleep 0.05; done; printf {token}",
         release.display()
     )
+}
+
+/// The `shell` call of a background job that a row holds until a file
+/// exists: `command` with a timeout the row cannot outlast.
+fn held_background_job(command: &str) -> Value {
+    json!({
+        "command": command,
+        "background": true,
+        "timeout_secs": HELD_JOB_TIMEOUT_SECS,
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1898,21 +1939,125 @@ impl Governed {
         }
     }
 
-    /// The runs started since `from`, read once their count has not moved
-    /// for twice the quiet window: a chain of job-end turns that stopped.
-    async fn runs_until_quiet(&self, from: u128) -> usize {
-        let mut runs = self.events.named("run_started", from);
-        let mut quiet_since = Instant::now();
-        let deadline = Instant::now() + Duration::from_mins(3);
-        while quiet_since.elapsed() < QUIET_WINDOW * 2 && Instant::now() < deadline {
+    /// Waits until no run of the session is in flight, by two facts: the
+    /// service reads the session as not running a turn, and no run that
+    /// started at or after `from_ms` is still open (as many runs are over,
+    /// completed or failed, as started). `false` when `deadline` passes
+    /// first.
+    async fn no_run_in_flight_by(&self, from_ms: u128, deadline: Instant) -> bool {
+        loop {
+            let started = self.events.named("run_started", from_ms);
+            let over = self.events.named("run_completed", from_ms)
+                + self.events.named("run_failed", from_ms);
+            if over >= started && self.is_active().await == Some(false) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
             tokio::time::sleep(SAMPLE).await;
-            let now = self.events.named("run_started", from);
-            if now != runs {
-                runs = now;
-                quiet_since = Instant::now();
+        }
+    }
+
+    /// Waits until the session's operation registry holds the end of
+    /// `job_id`: its completion feed is what a wake reads. `false` when
+    /// `deadline` passes first.
+    async fn end_in_the_registry_by(&self, job_id: &str, deadline: Instant) -> bool {
+        use meerkat_core::completion_feed::CompletionFeed as _;
+        let Some(registry) = self.machine.ops_lifecycle_registry(&self.session_id).await else {
+            return false;
+        };
+        let feed = registry.completion_feed_handle();
+        loop {
+            // An operation's display name holds its job's id.
+            let ended = feed
+                .list_since(0)
+                .entries
+                .iter()
+                .any(|entry| entry.display_name.contains(job_id));
+            if ended {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(SAMPLE).await;
+        }
+    }
+
+    /// Follows a chain of job-end turns to its stop; the runs started since
+    /// `from`. Read from facts, not from the clock (a loaded host stretches
+    /// every pause). A job of the chain ends only when the row lets it, and
+    /// the row lets it once the run that started it is over, so its end
+    /// always finds the agent idle and is never told inside that run.
+    ///
+    /// `first` (the job the chain starts from, where the row holds it) goes
+    /// once no run is in flight. Then, for each of the stand-in's next
+    /// `links` acts: wait for the act, for the answer that names the job it
+    /// started and for that run to be over, and let that job go. Each of
+    /// these shows when it happens and is waited for until it does, within
+    /// [`CHAIN_BOUND`] for the whole chain: a link that comes late is still
+    /// a link, and one that never comes ends the following there.
+    ///
+    /// The last job let go is the one whose end must start no turn. The row
+    /// waits until the session's registry holds that end with no run in
+    /// flight, and only then watches twice the quiet window, in which one
+    /// more job-end turn would show.
+    async fn follow_the_chain(&self, from: u128, first: Option<&Path>, links: usize) -> usize {
+        let row = self.row;
+        let deadline = Instant::now() + CHAIN_BOUND;
+        let first_act = self.stand_in.acted().len();
+        let mut followed = 0;
+        let mut last_job = None;
+        if self.no_run_in_flight_by(from, deadline).await {
+            if let Some(first) = first {
+                std::fs::write(first, b"go").expect("let the chain's first job go");
+            }
+            for act in first_act..first_act + links {
+                while self.stand_in.acted().len() <= act && Instant::now() < deadline {
+                    tokio::time::sleep(SAMPLE).await;
+                }
+                let Some(call_id) = self
+                    .stand_in
+                    .acted()
+                    .get(act)
+                    .map(|done| done.call_id.clone())
+                else {
+                    break;
+                };
+                let mut started = None;
+                while Instant::now() < deadline {
+                    started = self
+                        .stand_in
+                        .answer(&call_id)
+                        .and_then(|answer| job_id_in(&answer.text_content()));
+                    if started.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(SAMPLE).await;
+                }
+                if started.is_none() || !self.no_run_in_flight_by(from, deadline).await {
+                    break;
+                }
+                std::fs::write(StandIn::chained_job_release(self.dir(), act), b"go")
+                    .expect("let a job of the chain go");
+                followed += 1;
+                last_job = started;
             }
         }
-        runs
+        let last_end_in = match last_job.as_deref() {
+            Some(job_id) if followed == links => {
+                self.end_in_the_registry_by(job_id, deadline).await
+                    && self.no_run_in_flight_by(from, deadline).await
+            }
+            _ => false,
+        };
+        println!(
+            "OBS {row} the chain was followed for {followed} of {links} links by +{} ms; the last job let go: {last_job:?}; its end is in the session's registry with no run in flight: {last_end_in}",
+            self.now()
+        );
+        tokio::time::sleep(QUIET_WINDOW * 2).await;
+        self.events.named("run_started", from)
     }
 }
 
@@ -1921,13 +2066,21 @@ async fn a_governed_chain_of_job_end_turns_stops_at_eight_and_a_prompt_reopens_i
     let realm = Governed::open("A4").await;
     let row = realm.row;
     // Every job-end turn starts another job with the agent's own governed
-    // shell call: an agent that never stops by itself.
-    realm.stand_in.chains.store(true, Ordering::SeqCst);
+    // shell call: an agent that never stops by itself. Each job of the
+    // chain waits for the row.
+    realm.stand_in.chain_in(realm.dir());
     let from = realm.now();
-    let first_job = realm.start_job("a4_start", CHAINED_JOB).await;
+    let first_release = realm.dir().join("CHAIN-FIRST-GO");
+    let first_job = realm
+        .start_job_with(
+            "a4_start",
+            held_background_job(&held_job(&first_release, "chained")),
+        )
+        .await;
 
-    // The chain runs until an end starts no run.
-    let runs = realm.runs_until_quiet(from).await;
+    // The chain runs until an end starts no run: the first job's end, then
+    // the end of the job each of eight job-end turns starts.
+    let runs = realm.follow_the_chain(from, Some(&first_release), 8).await;
     let acted = realm.stand_in.acted();
     // The jobs in order: the first, then the one each job-end turn started.
     let mut jobs = vec![first_job];
@@ -1986,15 +2139,28 @@ async fn a_governed_chain_of_job_end_turns_stops_at_eight_and_a_prompt_reopens_i
 
     // The ninth end rides the next governed prompt as the ordinary notice;
     // that prompt lets a job end start a turn again.
-    realm.stand_in.chains.store(false, Ordering::SeqCst);
+    realm.stand_in.stop_chaining();
     realm
         .notice_rides_the_next_prompt(&jobs[8], "chained", false)
         .await;
     let again_from = realm.now();
+    let again_release = realm.dir().join("AGAIN-GO");
     let again = realm
-        .start_job("a4_again", "sleep 0.4; printf after-the-prompt")
+        .start_job_with(
+            "a4_again",
+            held_background_job(&held_job(&again_release, "after-the-prompt")),
+        )
         .await;
+    // The job ends once its start turn is over, so its end finds the agent
+    // idle and is not told inside that turn.
+    assert!(
+        realm
+            .no_run_in_flight_by(again_from, Instant::now() + TURN_BOUND)
+            .await,
+        "the start turn did not end while its job was held"
+    );
     let requests_idle = realm.stand_in.calls();
+    std::fs::write(&again_release, b"go").expect("let the job go");
     let woke_again = realm.request_after(requests_idle, JOB_END_BOUND).await;
     tokio::time::sleep(QUIET_WINDOW).await;
     let again_continuation = realm.job_end_continuation(&again).await;
@@ -2046,7 +2212,7 @@ async fn two_job_ends_in_one_wake_start_one_governed_turn_that_tells_both() {
         realm.stand_in.push(
             call,
             "shell",
-            json!({ "command": held_job(&release, token), "background": true }),
+            held_background_job(&held_job(&release, token)),
         );
     }
     let release_the_answer = realm.stand_in.hold_the_next_last_answer();
@@ -2104,8 +2270,9 @@ async fn two_job_ends_in_one_wake_start_one_governed_turn_that_tells_both() {
             runs_completed_with_both_ends_in: realm.events.named("run_completed", from),
             requests_with_both_ends_in: realm.stand_in.calls(),
         };
-        // From here on a job-end turn starts one more job: a chain.
-        realm.stand_in.chains.store(true, Ordering::SeqCst);
+        // From here on a job-end turn starts one more job: a chain, each
+        // job of which waits for the row.
+        realm.stand_in.chain_in(realm.dir());
         // The turn ends without another model request.
         assert!(
             release_the_answer.send(()).is_ok(),
@@ -2125,7 +2292,9 @@ async fn two_job_ends_in_one_wake_start_one_governed_turn_that_tells_both() {
         staged.ends_with_the_turn_open
     );
 
-    let runs = realm.runs_until_quiet(from).await;
+    // The chain runs until an end starts no run: the end of the job each of
+    // the eight job-end turns starts. The two jobs' ends are in already.
+    let runs = realm.follow_the_chain(from, None, 8).await;
     let acted = realm.stand_in.acted();
     let first_request = realm
         .stand_in

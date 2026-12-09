@@ -1170,17 +1170,25 @@ them.
   its blockers and its children, and a close also each parent of the item
   with that parent's own children and blockers. An item or an edge the
   write is not joined to is not read: it adds nothing to the write's cost,
-  and a record of it that cannot be decoded fails a read of it and a write
-  joined to it, and nothing else. The facts a write records (`item_ready`,
+  and a record of it that cannot be decoded fails a read of it, a write
+  joined to it, and the close that would end the work of its namespace,
+  and no other write. The facts a write records (`item_ready`,
   `lease_expired`, `namespace_terminal`) are the same. `namespace_terminal`
   needs the rest of the namespace and is asked only by a write that makes
-  its own item terminal: the store reads the items from the most recently
-  updated back until it finds one that is not terminal, so a close beside
-  open work reads a few, and a close that ends the work of its namespace
-  reads every item of it, as before. Two writes still read their whole
+  its own item terminal and is joined to no open item: a child closed under
+  a parent that is still open does not ask. The store then reads the items
+  from the most recently updated back until it finds one that is not
+  terminal, and passes over a record it cannot read. A close beside work
+  that is going on reads a few items; a close that ends the work of its
+  namespace reads every item of it, as before, and so does the close of an
+  item joined to nothing where every open item was last written before the
+  finished ones. What a write is joined to is still read whole: a write of
+  a parent reads each of its children, and the close of a child each child
+  of its parent, so such a write costs more with the children of that one
+  parent and not with the namespace. Two writes still read their whole
   namespace: a new link, and an order step that makes an item under a
   parent, which are judged by what can be reached from the link's ends. The
-  Memory store is unchanged, and nothing stored changes.
+  Memory store reads what it holds, as before, and nothing stored changes.
 - A wait's deadline now wakes the holder of the item when the holder's claim
   names it by its name alone. A member that claims an item as itself writes
   an agent owner key that holds its name and no mob

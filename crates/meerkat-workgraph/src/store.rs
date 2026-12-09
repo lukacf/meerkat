@@ -6285,7 +6285,8 @@ pub(crate) fn enrich_item_transition_facts<'a>(
 ///
 /// `every_other_item_is_terminal` answers whether every item of the
 /// namespace other than the written one is terminal. It is asked only where
-/// the write makes its own item terminal.
+/// the write makes its own item terminal and no item of `joined_items` is
+/// open: an open item among them is the answer.
 pub(crate) fn enrich_item_transition_facts_from_joined(
     previous: Option<&WorkItem>,
     current: &mut WorkItem,
@@ -6387,8 +6388,13 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
         .transpose()?
         .unwrap_or(current_terminal);
     // The written item is terminal where it is newly so: the namespace is
-    // done when every other item of it is terminal too.
-    if newly_terminal && every_other_item_is_terminal()? {
+    // done when every other item of it is terminal too. An open item among
+    // those the write is joined to already says that it is not, and the
+    // rest of the namespace is then not asked.
+    if newly_terminal
+        && !joined_to_an_open_item(&current.id, joined_items)
+        && every_other_item_is_terminal()?
+    {
         push_fact_once(
             event,
             WorkGraphFact::NamespaceTerminal {
@@ -6398,6 +6404,15 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
         );
     }
     Ok(())
+}
+
+/// Whether an item of `joined_items` other than `written` is open: one the
+/// item machine classes as not terminal. An item the machine cannot class
+/// answers nothing here.
+fn joined_to_an_open_item(written: &WorkItemId, joined_items: &[WorkItem]) -> bool {
+    joined_items.iter().any(|item| {
+        item.id != *written && matches!(WorkGraphMachine::classify_terminality(item), Ok(false))
+    })
 }
 
 /// What a write of one item is joined to in its namespace, as
@@ -6532,13 +6547,20 @@ fn sqlite_parent_edges_starting_from(
 
 /// Whether every item of the namespace other than `item_id` is terminal:
 /// the one question a write asks about the rest of its namespace, and only
-/// where it makes its own item terminal.
+/// where it makes its own item terminal and is joined to no open item.
 ///
 /// The items are read from the most recently updated back, and the read
 /// ends at the first one the item machine does not class terminal. Beside
 /// work that is going on that is a row or two. A write that ends the work
 /// of its namespace reads every item of it, and so does one beside open
 /// items that were all last written before everything that is finished.
+///
+/// A record whose terminality cannot be read (it does not decode, or the
+/// item machine cannot class it) is passed over, and the read goes on: an
+/// open item behind it answers that the namespace is not done, whatever
+/// that record holds. Where the read ends with no open item and passed such
+/// a record, the answer would stand on the record, and the store cannot
+/// give it: the write fails with what reading the first such record said.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn sqlite_every_other_item_is_terminal(
     conn: &Connection,
@@ -6556,18 +6578,27 @@ pub(crate) fn sqlite_every_other_item_is_terminal(
     let mut rows = stmt
         .query(params![realm_id, namespace.as_str(), item_id.as_str()])
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut not_read: Option<WorkGraphError> = None;
     while let Some(row) = rows
         .next()
         .map_err(|err| WorkGraphError::Store(err.to_string()))?
     {
         item_read_probe::item_row_decoded();
-        let item =
-            row_json::<WorkItem>(row, 0).map_err(|err| WorkGraphError::Store(err.to_string()))?;
-        if !WorkGraphMachine::classify_terminality(&item)? {
-            return Ok(false);
+        let terminal = row_json::<WorkItem>(row, 0)
+            .map_err(|err| WorkGraphError::Store(err.to_string()))
+            .and_then(|item| WorkGraphMachine::classify_terminality(&item));
+        match terminal {
+            Ok(false) => return Ok(false),
+            Ok(true) => {}
+            Err(error) => {
+                not_read.get_or_insert(error);
+            }
         }
     }
-    Ok(true)
+    match not_read {
+        Some(error) => Err(error),
+        None => Ok(true),
+    }
 }
 
 /// The derived facts of the write of `current` on the SQLite store, read

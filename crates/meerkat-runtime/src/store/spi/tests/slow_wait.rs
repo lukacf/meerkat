@@ -437,6 +437,57 @@ async fn a_scope_is_named_as_let_go_only_until_a_call_has_it_or_none_is_queued()
         .expect("the queued call has the scope");
 }
 
+// One of two calls queued for a scope gives its wait up after the scope was
+// let go. The scope is let go still, for the call that stayed, until that
+// call has it: a wait that is given up ends the mark only when it was the
+// last one counted. The row polls both queued calls itself, so no task
+// takes the scope between the leave and the look.
+#[tokio::test]
+async fn a_scope_stays_let_go_while_another_call_is_still_queued_for_it() {
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open(&host).await;
+    let scope = ScopeId::new(RUNTIME_FAMILY, "two-queued");
+    let cell = realm.cell(&scope);
+    let record = realm.handoff();
+    let wait = ScopeWait::new(record, &scope, &cell);
+    let queued_calls = || record.queued_for(&LockKey::Scope(scope.clone()));
+
+    let call = store
+        .locked_for_test(std::slice::from_ref(&scope))
+        .await
+        .expect("the scope locks");
+    let mut gives_up = Box::pin(store.locked_for_test(std::slice::from_ref(&scope)));
+    assert!(
+        futures::poll!(gives_up.as_mut()).is_pending(),
+        "the first queued call waits"
+    );
+    let mut stays = Box::pin(store.locked_for_test(std::slice::from_ref(&scope)));
+    assert!(
+        futures::poll!(stays.as_mut()).is_pending(),
+        "the second queued call waits"
+    );
+    assert_eq!(queued_calls(), 2);
+
+    drop(call);
+    assert!(
+        wait.to_string().contains(", let go "),
+        "a scope let go for two queued calls is not named as let go: {wait}"
+    );
+    drop(gives_up);
+    assert_eq!(queued_calls(), 1);
+    assert!(
+        wait.to_string().contains(", let go "),
+        "a scope another call is still queued for is named as let go no more: {wait}"
+    );
+    let stays = stays.await.expect("the call that stayed has the scope");
+    let held = wait.to_string();
+    assert!(
+        held.starts_with("rt:two-queued held by locked_for_test for "),
+        "the call that stayed is not named as the holder: {held}"
+    );
+    drop(stays);
+}
+
 // A call that changed a scope it did not lock poisons that scope under the
 // scope's lock. It takes that lock by a try and lets it go through the
 // realm's record, as every lock a call holds: the record, which names a

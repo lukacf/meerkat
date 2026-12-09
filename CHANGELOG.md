@@ -1185,10 +1185,13 @@ them.
   finished ones. What a write is joined to is still read whole: a write of
   a parent reads each of its children, and the close of a child each child
   of its parent, so such a write costs more with the children of that one
-  parent and not with the namespace. Two writes still read their whole
-  namespace: a new link, and an order step that makes an item under a
-  parent, which are judged by what can be reached from the link's ends. The
-  Memory store reads what it holds, as before, and nothing stored changes.
+  parent and not with the namespace (measured on one machine with records
+  of about 2 KB: 13 to 17 ms beside 500 finished children of one parent,
+  31 to 77 ms beside 2,000 and 105 to 223 ms beside 5,000). Two writes
+  still read their whole namespace: a new link, and an order step that
+  makes an item under a parent, which are judged by what can be reached
+  from the link's ends. The Memory store reads what it holds, as before,
+  and nothing stored changes.
 - A wait's deadline now wakes the holder of the item when the holder's claim
   names it by its name alone. A member that claims an item as itself writes
   an agent owner key that holds its name and no mob

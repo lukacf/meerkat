@@ -1251,6 +1251,176 @@ fn recovered_generation_highwater_forces_fresh_bind_to_advance() {
 }
 
 #[test]
+fn host_generation_recovery_takes_the_maximum_in_every_recovery_phase() {
+    for phase in [
+        MobPhase::Running,
+        MobPhase::Stopped,
+        MobPhase::Completed,
+        MobPhase::Destroyed,
+    ] {
+        for (logged, durable) in [(2, 1), (1, 2), (2, 2), (u64::MAX, 1)] {
+            let host = host_id("host-generation-recovery");
+            let other = host_id("independent-host");
+            let mut state = MobMachineAuthority::new().state().clone();
+            state.lifecycle_phase = phase;
+            state
+                .host_binding_generation_highwater
+                .insert(host.clone(), logged);
+            state
+                .host_binding_generation_highwater
+                .insert(other.clone(), 7);
+            let mut authority =
+                MobMachineAuthority::recover_from_state(state).expect("valid recovery state");
+            authority
+                .apply_signal(MobMachineSignal::RecoverHostBindingGenerationHighwater {
+                    host_id: host.clone(),
+                    binding_generation: durable,
+                })
+                .unwrap_or_else(|error| {
+                    panic!("phase {phase:?}, log {logged}, durable {durable}: {error}")
+                });
+            assert_eq!(
+                authority.state().host_binding_generation_highwater[&host],
+                logged.max(durable)
+            );
+            assert_eq!(
+                authority.state().host_binding_generation_highwater[&other],
+                7
+            );
+            assert!(
+                authority.state().host_bind_phase.is_empty(),
+                "a generation floor is not proof of an active binding"
+            );
+            assert!(
+                authority
+                    .state()
+                    .confirmed_host_binding_revocations
+                    .is_empty(),
+                "a generation floor is not an authenticated revoke terminal"
+            );
+        }
+    }
+}
+
+#[test]
+fn host_generation_recovery_still_refuses_zero() {
+    let mut authority = MobMachineAuthority::new();
+    let host = host_id("host-generation-zero");
+    assert!(
+        authority
+            .apply_signal(MobMachineSignal::RecoverHostBindingGenerationHighwater {
+                host_id: host.clone(),
+                binding_generation: 0,
+            })
+            .is_err()
+    );
+    assert!(
+        !authority
+            .state()
+            .host_binding_generation_highwater
+            .contains_key(&host)
+    );
+}
+
+#[test]
+fn host_generation_recovery_higher_durable_row_raises_an_existing_floor() {
+    let mut authority = MobMachineAuthority::new();
+    let host = host_id("host-generation-higher");
+    for binding_generation in [2, 5] {
+        authority
+            .apply_signal(MobMachineSignal::RecoverHostBindingGenerationHighwater {
+                host_id: host.clone(),
+                binding_generation,
+            })
+            .expect("positive higher floor is recoverable");
+        assert_eq!(
+            authority.state().host_binding_generation_highwater[&host],
+            binding_generation
+        );
+    }
+}
+
+#[test]
+fn host_generation_recovery_preserves_ordinary_and_replacement_request_generations() {
+    for replacement in [false, true] {
+        let mut authority = MobMachineAuthority::new();
+        let host = host_id("host-generation-request");
+        authority
+            .apply_signal(MobMachineSignal::RecoverHostBindRequest {
+                host_id: host.clone(),
+                expected_endpoint: PeerAddress("tcp://hosts/pending".into()),
+                binding_generation: 2,
+                replacement,
+            })
+            .expect("unfinished generation-two request recovers first");
+        authority
+            .apply_signal(MobMachineSignal::RecoverHostBindingGenerationHighwater {
+                host_id: host.clone(),
+                binding_generation: 1,
+            })
+            .expect("last revoked generation cannot refuse an unfinished later request");
+        assert_eq!(
+            authority.state().host_binding_generation_highwater[&host],
+            2
+        );
+        if replacement {
+            assert_eq!(
+                authority.state().replacement_host_binding_generations[&host],
+                2
+            );
+            assert!(!authority.state().host_bind_phase.contains_key(&host));
+        } else {
+            assert_eq!(authority.state().host_binding_generations[&host], 2);
+            assert_eq!(
+                authority.state().host_bind_phase[&host],
+                HostBindPhase::Requested
+            );
+        }
+        check_multi_host_invariants(authority.state());
+    }
+}
+
+#[test]
+fn host_generation_recovery_still_refuses_a_stale_bound_record() {
+    let mut authority = MobMachineAuthority::new();
+    let host = host_id("host-generation-stale-binding");
+    authority
+        .apply_signal(MobMachineSignal::RecoverHostBindingGenerationHighwater {
+            host_id: host.clone(),
+            binding_generation: 2,
+        })
+        .expect("generation two floor");
+    let result = authority.apply_signal(MobMachineSignal::RecoverHostBinding {
+        host_id: host.clone(),
+        pubkey: PeerSigningKey([9; 32]),
+        endpoint: PeerAddress("tcp://hosts/stale".into()),
+        epoch: 7,
+        binding_generation: 1,
+        protocol_min: 4,
+        protocol_max: 4,
+        engine_version: "test".into(),
+        durable_sessions: true,
+        autonomous_members: false,
+        hard_cancel_member: true,
+        tracked_input_cancel: true,
+        memory_store: true,
+        mcp: false,
+        resolvable_providers: BTreeSet::new(),
+        approval_forwarding: true,
+        live_endpoint: None,
+    });
+    assert!(
+        result.is_err(),
+        "a lower active binding is still corruption"
+    );
+    assert_eq!(
+        authority.state().host_binding_generation_highwater[&host],
+        2
+    );
+    assert!(authority.state().host_bind_phase.is_empty());
+}
+
+#[test]
 fn legacy_zero_generation_binding_recovers_revokes_and_reopens_at_one() {
     let mut authority = MobMachineAuthority::new();
     let host = host_id("host-legacy-zero");

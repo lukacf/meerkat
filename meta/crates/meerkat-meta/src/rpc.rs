@@ -3594,9 +3594,14 @@ async fn handle_unified_rpc_json_inner(
             // The gateway serves work orders for this mob (it has a
             // WorkGraph), and says whether its launch carries the applied
             // exchange declaration. A client checks for the first before it
-            // shows work orders.
+            // shows work orders. This door's caller is the host, an
+            // operator of itself: the door lists it every order of the mob,
+            // and names that too.
             if methods.contains(&"meta/workgraph/orders/list") {
-                let mut names = vec![work_order_methods::WORK_ORDERS_FEATURE];
+                let mut names = vec![
+                    work_order_methods::WORK_ORDERS_FEATURE,
+                    work_order_methods::WORK_ORDERS_ALL_FEATURE,
+                ];
                 if work_order_exchange_methods::launch_declaration_stands(runtime.work_order_host())
                     .await
                 {

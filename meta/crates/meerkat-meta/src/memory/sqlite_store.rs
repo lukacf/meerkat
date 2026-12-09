@@ -7487,6 +7487,7 @@ mod tests {
             // The store's own blocking call, on this thread, under a
             // subscriber of this thread that keeps every line at every level.
             let captured = CapturedLog::default();
+            let _anchor = crate::test_diagnostics::capture_anchor();
             let subscriber = tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::TRACE)
                 .with_ansi(false)

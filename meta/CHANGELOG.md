@@ -601,6 +601,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   then answers the facts of the last status read that observed the member,
   or `never_observed` when none has, however often the member's status was
   read. The API reference now says so. Behaviour is unchanged.
+- The agent event stream (`GET /agents/{agent_id}/events`) answers a
+  subscribe that made no connection as unavailable, not as an internal
+  error. When the stream's subscribe function failed because a member host
+  took no connection, or on a send that made no connection to its peer, the
+  route answered 500 `{"error":"internal_server_error"}`, although nothing
+  had been sent and the same request can be made again. It now answers 503
+  with Core's own names: `{"error":"host_unavailable","host":"<host id>"}`
+  for the host, and
+  `{"error":"peer_unreachable","reason":"transport_error","detail":"..."}`
+  for the peer. An ambiguous delivery keeps its answer (500
+  `delivery_outcome_ambiguous` with the envelope and `required_action`
+  `reconcile`). The stream route a gateway serves opens a stream without
+  contacting a member host, so a gateway answers neither body today: they
+  are for a Rust host that builds the route with `agent_events_sse_router`
+  or `agent_events_sse_router_with_access` over a subscribe function of its
+  own.
 - Operator instructions: the gateway no longer asks the archived
   conversation of a sleeping member on a timer for the instruction record
   the member is owed, and no longer logs that record as failed. An identity

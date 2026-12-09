@@ -469,6 +469,12 @@ If the target agent/member does not exist or a subscription request is malformed
 | `400` | Empty or invalid member ID / malformed body |
 | `404` | Member not found |
 | `500` | Internal server error |
+| `503` | The agent stream's subscribe made no connection: `{"error":"host_unavailable","host":"<host id>"}` for a member host, `{"error":"peer_unreachable","reason":"transport_error","detail":"..."}` for a peer |
+
+A `503` says that nothing was sent, so the same request can be made again once
+the host or the peer answers at its address. The agent stream a gateway serves
+opens without contacting a member host and does not answer it; a Rust host that
+builds the route over a subscribe function of its own can.
 
 ## See also
 

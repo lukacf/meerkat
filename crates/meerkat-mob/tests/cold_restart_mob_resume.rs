@@ -16536,3 +16536,187 @@ async fn a_live_members_turn_past_the_session_limit_is_admitted_and_fails_for_it
     later.expect("a turn sent once places are free completes");
     handle.shutdown().await.expect("shutdown mob");
 }
+
+// ---------------------------------------------------------------------------
+// The session limit, met by the first wake of a seat, on durable stores
+// ---------------------------------------------------------------------------
+
+/// A seat's first wake that meets the session limit, and the wake after it,
+/// on a persistent session service and a durable runtime store.
+///
+/// One member is built and holds a turn on a service that admits one session
+/// with live work, so the one place is taken. A second member is seated:
+/// nothing is built for it, and its session is unborn. A caller that wakes
+/// the seat is refused for a retry, and the seat is not broken. The refused
+/// create ran after the seat's runtime registration was prepared, and its
+/// rollback leaves durable rows for a session that has no body. Once the
+/// held turn is released the next wake creates the session under the seat's
+/// id, and a turn sent to the member completes: what the store holds of the
+/// refused create does not stand in the seat's way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seats_first_wake_past_the_session_limit_is_retried_and_its_next_wake_creates_the_session()
+ {
+    const STEP: Duration = Duration::from_secs(30);
+    let temp = tempfile::tempdir().expect("temp dir");
+    let paths = Paths::new(temp.path());
+    let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
+        meerkat_runtime::store::SqliteRuntimeStore::new_whole_blob(&paths.realm_db_path)
+            .expect("open the durable runtime store"),
+    );
+    let client = HeldAtTheLimitClient::new();
+    let (service, _store) =
+        persistent_service_with_client_and_limit(&paths, runtime_store, client.clone(), 1);
+    let mut definition = mob_definition(MobRuntimeMode::TurnDriven);
+    definition.orchestrator = None;
+    definition.wiring = WiringRules {
+        auto_wire_orchestrator: false,
+        role_wiring: vec![],
+    };
+    let handle = MobBuilder::new(
+        definition,
+        MobStorage::persistent(&paths.mob_db_path).expect("persistent mob storage"),
+    )
+    .with_session_service(service.clone())
+    .with_default_llm_client(client.clone())
+    .create()
+    .await
+    .expect("create persistent mob");
+
+    // The holder is built and runs once, so its place is free again.
+    let holder = AgentIdentity::from("w-holder");
+    handle
+        .spawn_spec(SpawnMemberSpec::new("worker", holder.clone()))
+        .await
+        .expect("spawn the holder");
+    let first = handle
+        .member(&holder)
+        .await
+        .expect("member handle")
+        .start_turn(
+            "FIRST_TURN_AT_THE_LIMIT w-holder".to_string(),
+            HandlingMode::Queue,
+            meerkat_mob::MemberTurnOptions::default(),
+            None,
+        )
+        .await
+        .expect("the holder's first turn is admitted");
+    tokio::time::timeout(STEP, first.wait())
+        .await
+        .expect("the holder's first turn answers")
+        .expect("the holder's first turn completes");
+    wait_at_the_limit(
+        "the holder's first turn never gave its place back",
+        STEP,
+        || service.ensure_active_capacity_available().is_ok(),
+    )
+    .await;
+
+    // The seat: nothing is built for it, so it takes no place.
+    let seat = AgentIdentity::from("w-seat");
+    let mut spec = SpawnMemberSpec::new("worker", seat.clone());
+    spec.runtime_mode = Some(MobRuntimeMode::TurnDriven);
+    let outcomes = handle
+        .seat_dormant_members(vec![spec])
+        .await
+        .expect("the seat batch answers");
+    let seat_session = match &outcomes[0] {
+        meerkat_mob::DormantSeatOutcome::Seated { session_id, .. } => session_id.clone(),
+        other => panic!("the fresh spec is seated: {other:?}"),
+    };
+
+    // The holder's held turn takes the one place.
+    let held = handle
+        .member(&holder)
+        .await
+        .expect("member handle")
+        .start_turn(
+            format!("{HELD_AT_THE_LIMIT_PROMPT} w-holder"),
+            HandlingMode::Queue,
+            meerkat_mob::MemberTurnOptions::default(),
+            None,
+        )
+        .await
+        .expect("the holder's held turn is admitted");
+    wait_at_the_limit("the held turn never reached the provider", STEP, || {
+        client.entered() > 0
+    })
+    .await;
+    service
+        .ensure_active_capacity_available()
+        .expect_err("the held turn takes the one place");
+
+    let refused = tokio::time::timeout(STEP, handle.ensure_member_live(&seat))
+        .await
+        .expect("the seat's first wake answers")
+        .expect_err("the seat's first wake meets the session limit");
+    let entry = member_entry(&handle, seat.as_str()).await;
+    eprintln!(
+        "SESSION-LIMIT the caller of a seat's first wake past the limit: {refused:?}; the seat \
+         afterwards: status {:?}, error {:?}",
+        entry.status, entry.error
+    );
+    assert!(
+        matches!(
+            &refused,
+            meerkat_mob::MobError::MemberWakeRefused {
+                refusal: meerkat_mob::MemberWakeRefusal::ResumeGateUnavailable,
+                ..
+            }
+        ) && entry.status != MobMemberStatus::Broken,
+        "a seat's first wake past the limit is refused for a retry and does not break the seat: \
+         the caller was answered {refused:?}, the seat is {:?} with error {:?}",
+        entry.status,
+        entry.error
+    );
+    let left =
+        MobSessionService::materialize_session_resume_verdict(service.as_ref(), &seat_session)
+            .await;
+    eprintln!(
+        "SESSION-LIMIT what the stores hold of the seat's session after the refused create: \
+         {left:?}"
+    );
+
+    client.release();
+    tokio::time::timeout(STEP, held.wait())
+        .await
+        .expect("the held turn answers once released")
+        .expect("the held turn completes");
+    wait_at_the_limit("no place came back after the release", STEP, || {
+        service.ensure_active_capacity_available().is_ok()
+    })
+    .await;
+
+    let woken = tokio::time::timeout(STEP, handle.ensure_member_live(&seat))
+        .await
+        .expect("the seat's next wake answers");
+    let entry = member_entry(&handle, seat.as_str()).await;
+    eprintln!(
+        "SESSION-LIMIT the seat's wake once a place is free: {woken:?}; the seat afterwards: \
+         status {:?}, error {:?}",
+        entry.status, entry.error
+    );
+    assert!(
+        woken.is_ok() && entry.status != MobMemberStatus::Broken,
+        "the wake after a place is free creates the seat's session: the caller was answered \
+         {woken:?}, the seat is {:?} with error {:?}",
+        entry.status,
+        entry.error
+    );
+    let turn = handle
+        .member(&seat)
+        .await
+        .expect("member handle")
+        .start_turn(
+            "AFTER_THE_LIMIT w-seat".to_string(),
+            HandlingMode::Queue,
+            meerkat_mob::MemberTurnOptions::default(),
+            None,
+        )
+        .await
+        .expect("a turn sent to the member once it is live is admitted");
+    tokio::time::timeout(STEP, turn.wait())
+        .await
+        .expect("the member's turn answers")
+        .expect("the member's turn completes");
+    handle.shutdown().await.expect("shutdown mob");
+}

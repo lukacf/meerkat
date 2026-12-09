@@ -297,7 +297,8 @@ async fn a_scope_whose_release_is_on_its_way_is_named_as_let_go() {
 // A scope is named as let go only until a call has it again, or no call is
 // queued for it any more: a call that gave no name and took it from the
 // queue, a call that took it at once while another was counted for it, and
-// a queued call that gave up all end it.
+// a queued call that gave up all end it. A scope let go in the same release
+// with no call queued for it is not named as let go at all.
 #[tokio::test]
 async fn a_scope_is_named_as_let_go_only_until_a_call_has_it_or_none_is_queued() {
     const NOT_ON_RECORD: &str = "rt:taken-again held by a call that is not on record";
@@ -396,6 +397,44 @@ async fn a_scope_is_named_as_let_go_only_until_a_call_has_it_or_none_is_queued()
     );
     // Free again: a call takes it at once.
     drop(named().await);
+
+    // Let go beside a scope that no call is queued for: only the scope with
+    // a queue is named as let go. The other is free once the release is
+    // made, and nothing is left to end a mark on it.
+    let beside = ScopeId::new(RUNTIME_FAMILY, "taken-again-beside");
+    let beside_cell = realm.cell(&beside);
+    let beside_wait = ScopeWait::new(record, &beside, &beside_cell);
+    let both = store
+        .locked_for_test(&[scope.clone(), beside.clone()])
+        .await
+        .expect("both scopes lock");
+    let queued = tokio::spawn({
+        let store = Arc::clone(&store);
+        let scope = scope.clone();
+        async move {
+            store
+                .locked_for_test(std::slice::from_ref(&scope))
+                .await
+                .map(|_| ())
+        }
+    });
+    while queued_calls() == 0 {
+        tokio::task::yield_now().await;
+    }
+    drop(both);
+    assert!(
+        wait.to_string().contains(", let go "),
+        "a scope handed to a queued call is let go until that call runs: {wait}"
+    );
+    assert_eq!(
+        beside_wait.to_string(),
+        "rt:taken-again-beside held by a call that is not on record",
+        "a scope that no call was queued for is named as let go"
+    );
+    queued
+        .await
+        .unwrap()
+        .expect("the queued call has the scope");
 }
 
 // The record names a scope's holder from the moment a named call has the

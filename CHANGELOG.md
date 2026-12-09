@@ -445,6 +445,25 @@ them.
     clear on its own (stored state that cannot be decoded, for one) and
     every other resume refusal.
 
+- **A tool's definition is built once, not at every listing of the
+  tools.** A session's tools are listed several times for each tool call
+  (to resolve the call's plan, to validate it and to route it) and once for
+  each model request. At every listing the definitions of the built-in
+  tools (the task, utility, file, shell, blob file, web search, model
+  switch and skill tools), of the schedule tools and of the WorkGraph wait
+  and its status read were built again, their argument schemas included.
+  Each is now built once and listed from then on: a built-in tool's at the
+  first listing after the tool was registered, and a schedule tool's and
+  the WorkGraph wait's for as long as the tools they are built from list
+  the same definition. What a listing returns is unchanged. A definition is
+  built again when what it is read from changes: a built-in tool that is
+  registered again (the model switch with another model list, the file
+  tools after a host declares its paths), a schedule service that gains or
+  loses its condition host, a WorkGraph store that a host starts serving.
+  The image generation tool's definition is still built at every listing:
+  its description states what the host's planner documents at that moment.
+  No public API, wire form or stored form changes (`meerkat-tools`,
+  `meerkat-schedule`, `meerkat-workgraph`).
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
   (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to

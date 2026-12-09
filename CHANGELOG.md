@@ -998,6 +998,21 @@ them.
   then return stale results, repeatedly, until the session's index is next
   built. Search results otherwise, and the stored format, are unchanged.
 
+- A finite switch turn that is consumed is named in the machine's restore
+  effect. `MeerkatMachine`'s `RestoreConsumedFiniteSwitchTurn` arm cleared
+  the turn's request id in its update and read it in its
+  `SwitchTurnFiniteOverrideRestored` effect, and an effect reads the state
+  the update leaves: the generated authority emitted the effect with an
+  empty request id, and `meerkat-machine-kernels` with the opt-in
+  `test-oracle` feature refused the input with an evaluation error. The arm
+  now leaves the id in place. After a consumed switch the machine's
+  in-memory state therefore holds the id of that request where it held
+  none. That state is not written to a store, the routing status reads the
+  id only while a turn override is active, and the next finite switch turn
+  replaces it, so what a session stores and reports is unchanged and no
+  other build, older or newer, reads the value. No code in this repository
+  reads the effect's request id.
+
 - `meerkat-machine-kernels`, with the opt-in `test-oracle` feature:
   `KernelValue::None` now sorts before the one-entry map that represents
   `Some`, matching Rust `Option` ordering and generated TLA+ comparisons. This changes comparisons

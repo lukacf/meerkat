@@ -752,6 +752,13 @@ them.
   Stores left in this state by earlier releases open again after the upgrade,
   without rewriting those records.
 
+- New durable session forks retain the source's committed inherited tool
+  ceiling. The ceiling and validated tool identities are written into the
+  child's visibility record in the fork commit and restored when the child is
+  built. An unprovable source restriction refuses the fork as an unsupported
+  request before a child session is written. Historical children and
+  already-committed planned children keep their existing records.
+
 - WebRTC and WebSocket token-admission guards now require a known token before
   selecting the consumed-token arm. This removes twenty guard overlaps while
   preserving the released 0.9.21 error priority, including for recovered states

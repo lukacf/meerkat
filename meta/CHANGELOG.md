@@ -333,9 +333,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     Kept however old: the record of every console send, every private
     reply, the agent lifecycle records (`identity_respawned`,
     `identity_retired`, `identity_reset`, `identity_deleted`), app locators
-    (`mcp_app`), the record of each run, and every frame of a kind this
-    release does not name as removable (a host module's own event, a kind
-    a later release writes). The newest frame of each mob a gateway hosts
+    (`mcp_app`), the record of each run, the marker of each launch
+    (`runtime_bootstrapped`), and every frame of a kind this release does
+    not name as removable (a frame a Rust host stored of its own, a kind a
+    later release writes). The newest frame of each mob a gateway hosts
     beside its own stays too, so a reader of that mob is not told to start
     over.
   - Only rows of the console log go. A session's transcript is not touched,
@@ -360,7 +361,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - A candidate launch removes nothing and starts no hourly run. It reads
     the old end of the log once and logs one `candidate launch census` line
     with the number of frames the first transaction of the authoritative
-    launch's run will remove.
+    launch's run will remove (1,000 at most) and whether further frames
+    would go after them.
   - `ConsoleLogStore` has two more provided methods,
     `remove_frames_older_than` and `supports_removal_by_age`. A custom
     store that keeps the provided forms compiles as before and removes

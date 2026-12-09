@@ -171,6 +171,12 @@ fn kept_kinds() -> Vec<(&'static str, ConsoleFrameSourceKind, ConsoleFrameStatus
             ConsoleFrameSourceKind::ConsoleEvent,
             ConsoleFrameStatus::Delivered,
         ),
+        // The marker a launch's console events open with.
+        (
+            "runtime_bootstrapped",
+            ConsoleFrameSourceKind::ConsoleEvent,
+            ConsoleFrameStatus::Delivered,
+        ),
         (
             "mcp_app",
             ConsoleFrameSourceKind::ToolApplication,
@@ -1734,6 +1740,99 @@ async fn a_frame_of_a_kind_this_release_does_not_name_stays_and_holds_nothing_ba
         }
     }
     Ok(())
+}
+
+/// Every kind this release writes into the console log is named: among the
+/// kinds a run removes, or among the kinds it keeps. A kind on neither list
+/// stays, as a kind of a later release does, and the log then grows by it
+/// without anyone having decided so. The agent event kinds and the memory
+/// event kinds are read from where they are declared: a new agent event is
+/// removable by that list, and a new memory event fails here until it is
+/// named. The kinds written by name elsewhere (the console's own, the
+/// lifecycle records, a launch's marker) are the two lists of these rows.
+#[test]
+fn every_kind_this_release_writes_is_named_removable_or_named_kept() {
+    let keeps = |kind: &str, source: &ConsoleFrameSourceKind| {
+        retention::retention_keeps_kind(kind, Some(source))
+    };
+
+    // The live stream's agent events, and the transcript rows that have an
+    // agent event's kind.
+    for kind in meerkat_contracts::KNOWN_AGENT_EVENT_TYPES {
+        for source in [
+            ConsoleFrameSourceKind::ConsoleEvent,
+            ConsoleFrameSourceKind::SessionHistory,
+        ] {
+            assert!(
+                !keeps(kind, &source),
+                "the agent event kind {kind} is removable"
+            );
+        }
+    }
+
+    // The memory events, read from the file that declares them.
+    let declared: std::collections::BTreeSet<&str> = include_str!("../memory/events.rs")
+        .split('"')
+        .filter(|word| {
+            word.strip_prefix("memory.").is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'.' || byte == b'_')
+            })
+        })
+        .collect();
+    for known in [
+        "memory.conflict.signal",
+        "memory.dream.started",
+        "memory.hygiene.skipped",
+    ] {
+        assert!(
+            declared.contains(known),
+            "the reading of the memory event kinds finds {known}"
+        );
+    }
+    for kind in &declared {
+        assert!(
+            !keeps(kind, &ConsoleFrameSourceKind::ConsoleEvent),
+            "the memory event kind {kind} is named on neither list: name it removable in the retention rule, or kept here and in the reference's table"
+        );
+    }
+
+    // The kinds written by name: what the console writes of its own and
+    // the transcript rows, then the frames a person looks back for.
+    let mut removable = removable_kinds();
+    removable.extend([
+        ("assistant_message", ConsoleFrameSourceKind::SessionHistory),
+        ("assistant_image", ConsoleFrameSourceKind::SessionHistory),
+        ("assistant_image", ConsoleFrameSourceKind::ConsoleEvent),
+        ("system_notice", ConsoleFrameSourceKind::SessionHistory),
+        ("user_input", ConsoleFrameSourceKind::ConsoleEvent),
+        ("interaction_started", ConsoleFrameSourceKind::ConsoleEvent),
+        ("message_delivery_failed", ConsoleFrameSourceKind::Synthetic),
+    ]);
+    for (kind, source) in &removable {
+        assert!(!keeps(kind, source), "{kind} is named removable");
+    }
+    let mut kept: Vec<(&str, ConsoleFrameSourceKind)> = kept_kinds()
+        .into_iter()
+        .map(|(kind, source, _)| (kind, source))
+        .collect();
+    kept.push((
+        CONSOLE_LOG_PRUNED_FRAME_KIND,
+        ConsoleFrameSourceKind::Synthetic,
+    ));
+    for (kind, source) in &kept {
+        assert!(keeps(kind, source), "{kind} is named kept");
+    }
+    // A send record and a transcript row share a kind and differ by what
+    // wrote them; no other kind is on both lists.
+    for (kind, _) in &kept {
+        assert!(
+            *kind == "user_input" || removable.iter().all(|(other, _)| other != kind),
+            "{kind} is on both lists"
+        );
+    }
 }
 
 /// The pause after a step of a run is as long as the step took, and never

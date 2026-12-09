@@ -273,18 +273,18 @@ async fn opening_again_and_reading_a_store_without_times_leaves_its_file_byte_fo
 
 /// The realm database of the release before review-by times, as its
 /// published stdio gateway wrote it: three records of one identity, the
-/// first of them edited once. This is the dump of that database (the form
-/// `sqlite3 .dump` gives), taken from a copy of the realm file and its
-/// write-ahead log. The file was in WAL mode with pages of 4096 bytes, and
-/// its user version, application id, auto-vacuum mode and encoding were
-/// SQLite's defaults.
+/// first of them edited once. This is the dump of that database in the form
+/// Python's `sqlite3` module gives (`Connection.iterdump()`), taken from a
+/// copy of the realm file and its write-ahead log. The file was in WAL mode
+/// with pages of 4096 bytes, and its user version, application id,
+/// auto-vacuum mode and encoding were SQLite's defaults.
 ///
 /// Provenance: the `rpc_gateway` binary of Meerkat Meta 0.9.21 for
 /// `x86_64-unknown-linux-gnu`
 /// (sha256 `e80deef8a5d66d54d1a2f72fa77c1d9962697736bd203b40869e0f4389af4dde`),
 /// started on an empty state directory and driven through the Python SDK:
 /// `remember_agent_memory` three times, then `update_agent_memory` on the
-/// first record. Dumped with SQLite 3.53.1.
+/// first record. Dumped by Python's `sqlite3` module over SQLite 3.53.1.
 const RELEASED_REALM_DUMP: &str = r#"
 BEGIN TRANSACTION;
 CREATE TABLE audit (
@@ -424,6 +424,11 @@ const RELEASED_IDENTITY: &str = "identity:harbour-desk";
 /// object and row of [`RELEASED_REALM_DUMP`], in WAL mode with its log
 /// merged, and the lock file that release keeps beside it. The pages are
 /// laid out by this build's SQLite; what they hold is the release's.
+///
+/// The release's gateway leaves its log beside the realm file when it shuts
+/// down: the file this dump was taken from stood at 4,096 bytes beside a
+/// log of 218,392. The fixture merges the log, so that a close cannot
+/// change the realm file by merging it.
 fn released_store_dir(dir: &Path) -> Result<std::path::PathBuf, Box<dyn Error>> {
     let realm_file = dir.join(format!("{RELEASED_REALM}.sqlite3"));
     {
@@ -442,10 +447,16 @@ fn released_store_dir(dir: &Path) -> Result<std::path::PathBuf, Box<dyn Error>> 
 /// release still runs from leaves that release its store.
 ///
 /// The store is not written by this build: it holds what the published
-/// gateway of that release wrote ([`RELEASED_REALM_DUMP`]). So a build
-/// whose open made the side storage, or changed anything else in the file,
-/// fails here. That the comparison sees the side storage is shown at the
-/// end: the first stored time makes it, and the file is then another.
+/// gateway of that release wrote ([`RELEASED_REALM_DUMP`]). So a build in
+/// which this open made the side storage, or changed anything else in the
+/// file, fails here. That the comparison sees the side storage is shown at
+/// the end: the first stored time makes it, and the file is then another.
+///
+/// The open is that of a store no launch has told what it serves, which is
+/// the open a candidate launch's store makes: it settles no usage-audit
+/// verdict as it opens. The store of the launch that speaks for its
+/// composition (`serve_a_launch(true)`) settles them at its open, and no
+/// row here opens a released store that way.
 #[tokio::test]
 async fn opening_and_reading_a_released_store_leaves_its_file_byte_for_byte()
 -> Result<(), Box<dyn Error>> {

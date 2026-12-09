@@ -396,6 +396,14 @@ fn writer_of(origin: &WorkGraphCommitOrigin) -> AttentionWriteAttribution {
 /// path of the write: an observer must not block and must not write. It is
 /// told identifiers; what it needs of the state it reads from the store,
 /// which holds the write by then.
+///
+/// The path of the write is its unit ([`WorkGraphService::unit`]): the
+/// caller's own task while the caller is there, and a task of the unit's
+/// own where the caller was dropped while the store call waited. A write
+/// that was made is told either way, so a notice can come after the call
+/// that made the write is gone. A panic in the observer is the caller's in
+/// the first case. In the second it ends that task and fails nobody, and
+/// the notices that would have followed it are not given.
 pub trait WorkGraphCommitObserver: Send + Sync {
     fn committed(&self, notice: WorkGraphCommitNotice);
 
@@ -407,7 +415,10 @@ pub trait WorkGraphCommitObserver: Send + Sync {
     /// write. A resolution the ledger refused is not told, and
     /// neither is a start that the start entry itself takes back
     /// after a refused hand-over. An observer that does not care
-    /// keeps the default, which does nothing.
+    /// keeps the default, which does nothing. This notice is given on
+    /// the caller's task only: the ledger of this crate's stores answers
+    /// within the caller's poll, so a caller cannot be dropped between
+    /// its answer and the notice.
     fn attention_turn_resolved(&self, _notice: AttentionTurnResolvedNotice) {}
 }
 

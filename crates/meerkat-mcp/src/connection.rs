@@ -7505,3 +7505,7 @@ mod service_secret_tests;
 #[cfg(test)]
 #[path = "stdio_cwd_tests.rs"]
 mod stdio_cwd_tests;
+
+#[cfg(test)]
+#[path = "undecodable_answer_tests.rs"]
+pub(crate) mod undecodable_answer_tests;

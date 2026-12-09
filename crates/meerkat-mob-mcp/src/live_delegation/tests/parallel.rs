@@ -1360,16 +1360,32 @@ async fn a_waiting_request_restarts_only_after_the_worker_it_waited_on_has_ended
         .await;
 
     // A new request arrives, which runs the schedule. It starts; the waiting
-    // request does not, although its item is ready now.
+    // request does not, although its item is ready now. Every model call
+    // that starts in the quiet window is read, in whatever order the two
+    // workers reach the model.
     let third = fx.delegate("third", third_request).await;
-    let started = fx.next_call().await;
+    let mut started = vec![fx.next_call().await];
+    while let Ok(Some(call)) = tokio::time::timeout(QUIET, fx.entered.recv()).await {
+        started.push(call);
+    }
+    let early = started
+        .iter()
+        .find(|call| call.task_text.contains(second_request));
     assert!(
-        started.user_text.contains(third_request),
-        "only the new request starts while the worker of the dependency is still running; \
-         the waiting request restarted without its dependency's result: {}",
-        started.user_text
+        early.is_none(),
+        "the waiting request restarted while the worker of its dependency was still running, \
+         without its dependency's result: {}",
+        early
+            .map(|call| call.task_text.as_str())
+            .unwrap_or_default()
     );
-    fx.expect_no_call().await;
+    assert_eq!(started.len(), 1, "only the new request starts");
+    let started = started.remove(0);
+    assert!(
+        started.task_text.contains(third_request),
+        "{}",
+        started.task_text
+    );
     assert_eq!(
         fx.schedule_state(&second).await,
         Some(State::Blocked),
@@ -1381,20 +1397,24 @@ async fn a_waiting_request_restarts_only_after_the_worker_it_waited_on_has_ended
     fx.client.release(first_call_index);
     let restarted = fx.next_call().await;
     assert!(
-        restarted
-            .user_text
-            .contains("Results of the voice requests this one waited for"),
+        restarted.task_text.contains(second_request),
         "{}",
-        restarted.user_text
+        restarted.task_text
     );
     assert!(
         restarted
-            .user_text
+            .task_text
+            .contains("Results of the voice requests this one waited for"),
+        "{}",
+        restarted.task_text
+    );
+    assert!(
+        restarted
+            .task_text
             .contains(&format!("completed:{first_call_index}")),
         "{}",
-        restarted.user_text
+        restarted.task_text
     );
-    assert!(restarted.user_text.contains(second_request));
     fx.client.release(started.index);
     fx.client.release(restarted.index);
     fx.wait_for_completed(&[first.clone(), second.clone(), third.clone()])

@@ -3599,6 +3599,9 @@ impl MetaConsoleAggregator {
             .as_deref()
             .unwrap_or(&self.inner);
         owner.last_activity.clear(owner.store.as_ref()).await?;
+        // No cursor a retention run kept names a frame of the log that
+        // follows: the next run walks from the old end.
+        owner.log_retention.log_cleared();
         owner
             .notice_observations
             .lock()

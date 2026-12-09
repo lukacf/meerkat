@@ -2051,7 +2051,10 @@ removes at most 1,000 frames in one transaction and lets the other readers
 and writers of the log in between two transactions. Of a frame that stays it
 reads the cursor, the time and the kind (and, for a frame of a send record's
 kind, what wrote it), never the payload, so a run's work follows what it
-removes, not the size of the log.
+removes, not the size of the log. The first run over a log that has grown
+for a long time removes the most: a run reads what it removes, so that run
+takes about as long as reading that much of the file, and the log is held
+for the length of each transaction.
 
 | Frame | Retention | Why |
 | --- | --- | --- |

@@ -38,7 +38,10 @@
 //! how many frames of which kind went, up to which time, and the cursor the
 //! next run walks on after. It is written in the transaction that removes,
 //! so its counts are exact. The next start reads the newest record and
-//! walks on from its cursor instead of from the old end.
+//! walks on from its cursor instead of from the old end. A clear of the
+//! timeline sends the next run back to the old end: a log may give its
+//! cursors out again after a clear, so the cursor a run kept names no frame
+//! of the log that follows.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -479,8 +482,9 @@ pub(super) fn walk_old_end<'a>(
     prune: &ConsoleLogPrune,
 ) -> Walk {
     let mut walk = Walk::default();
-    let mut walked = 0_usize;
-    for frame in frames {
+    // `walked` counts the frames looked at before this one: every frame the
+    // loop goes past is one of them.
+    for (walked, frame) in frames.enumerate() {
         if walked == prune.walk_limit() {
             walk.more = true;
             break;
@@ -501,7 +505,6 @@ pub(super) fn walk_old_end<'a>(
                 walk.remove.push((frame.seq, frame.kind.to_string()));
             }
         }
-        walked += 1;
         walk.walked_to = Some(frame.seq);
     }
     walk
@@ -570,6 +573,9 @@ enum WalkStart {
 pub(super) struct LogRetentionState {
     declared: std::sync::RwLock<Option<Declared>>,
     walk_start: std::sync::Mutex<WalkStart>,
+    /// How many times this console's timeline was cleared
+    /// ([`Self::log_cleared`]). Changed and read with `walk_start` held.
+    clears: std::sync::atomic::AtomicU64,
     /// One run at a time.
     run: tokio::sync::Mutex<()>,
     /// The runs of this console log were spawned
@@ -592,28 +598,39 @@ impl LogRetentionState {
             .clone()
     }
 
-    fn set_walk_start(&self, after: Option<ConsoleCursor>) {
-        *self
-            .walk_start
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = WalkStart::After(after);
-    }
-
     /// How many times this console's timeline was cleared: a run notes the
     /// count when it begins ([`Self::keep_walk_start`]).
     pub(super) fn clears(&self) -> u64 {
-        0
+        self.clears.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// The timeline was cleared. Declared for the rows: a clear changes
-    /// nothing here yet.
-    pub(super) fn log_cleared(&self) {}
+    /// The timeline was cleared. No cursor a run kept names a frame of the
+    /// log that follows (a log may give its cursors out again after a
+    /// clear), so the next run walks from the old end, and a run in flight
+    /// keeps nothing more ([`Self::keep_walk_start`]).
+    pub(super) fn log_cleared(&self) {
+        let mut walk_start = self
+            .walk_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.clears
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        *walk_start = WalkStart::After(None);
+    }
 
     /// Keep the cursor a run walked through, for a run that noted `clears`
-    /// when it began. Declared for the rows: every cursor is kept yet.
+    /// when it began. A run that began before a clear of the timeline keeps
+    /// nothing and is told to end (`false`): what it walked names no frame
+    /// of the log that follows, and the walk's start is the clear's.
     pub(super) fn keep_walk_start(&self, clears: u64, after: Option<ConsoleCursor>) -> bool {
-        let _ = clears;
-        self.set_walk_start(after);
+        let mut walk_start = self
+            .walk_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.clears() != clears {
+            return false;
+        }
+        *walk_start = WalkStart::After(after);
         true
     }
 
@@ -731,6 +748,9 @@ impl MetaConsoleAggregator {
         let _one_run = state.run.lock().await;
         let store = self.inner.store.as_ref();
         let cutoff_ms = declared.retention.cutoff_ms(now_ms);
+        // Noted before the walk's start is read: a clear of the timeline
+        // after this ends the run and keeps the walk's start for itself.
+        let clears = state.clears();
         let start = match state.walk_start() {
             WalkStart::After(after) => after,
             WalkStart::Recorded => recorded_walk(store).await,
@@ -778,7 +798,11 @@ impl MetaConsoleAggregator {
                 }
                 // A candidate's walk removes nothing, so what it walked
                 // through is not what a removing walk may begin after.
-                state.set_walk_start(done.walked_through.clone());
+                if !state.keep_walk_start(clears, done.walked_through.clone()) {
+                    // The timeline was cleared under the run: what it
+                    // walked names no frame of the log that follows.
+                    break;
+                }
             } else {
                 counted = counted.saturating_add(done.removed);
             }

@@ -2745,8 +2745,9 @@ struct SessionState {
     /// delegation arrives without any new user transcript in its window.
     last_request: Option<String>,
     /// Provider id of the client delegation created while a user turn was
-    /// open (mid-utterance): the next user turn to finish before another
-    /// client delegation continues that utterance.
+    /// open (mid-utterance): the next user turn with words to finish before
+    /// another client delegation continues that utterance. A user turn
+    /// without words in between is no part of it and leaves the mark.
     continuation_of: Option<String>,
     window: DelegationWindow,
     seen_delegation_ids: HashSet<String>,
@@ -4212,9 +4213,10 @@ impl SessionState {
         self.window.push(open.role, open.window_transcript());
         if open.role == GptLiveTurnRole::User {
             let wordless = transcript.trim().is_empty();
-            if let Some(delegation) = self.continuation_of.take()
-                && !wordless
-            {
+            // A user turn without words is no part of an utterance: it
+            // continues no delegation and leaves the mark for the next user
+            // turn that carries words.
+            if !wordless && let Some(delegation) = self.continuation_of.take() {
                 self.queued_observations.push_back(
                     GptLiveBrokerObservation::UserTurnContinuesDelegation {
                         turn: GptLiveTurnRef(open.provider_ref.clone()),

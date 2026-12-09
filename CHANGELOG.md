@@ -883,6 +883,17 @@ them.
   of its own. No wire type changes; `MobError` is non-exhaustive and gains
   two variants, and `MobHostCommand` is new.
 
+- The rest of a spoken request reaches the worker that started on its first
+  part when an empty piece of transcript comes in between. Where a voice
+  request is handed to a worker at a pause in the middle of a sentence, the
+  words the user speaks next are passed on to that worker as the rest of the
+  request. The voice provider can deliver a piece of input transcript
+  without words (a lone space) once the model has begun to answer, and that
+  piece is a user turn of its own. That turn used up the hand-over: the rest
+  of the sentence arrived as an ordinary turn, and the worker acted on the
+  first part alone. A user turn without words no longer counts as the rest
+  of a request.
+
 - A voice channel keeps working after the provider hands over a request on
   a user turn that holds no words. The voice provider opens a user turn for
   every piece of input transcript, also one without words (a lone space

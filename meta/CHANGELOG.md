@@ -1004,17 +1004,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   document and the member's status a second time. For a long session
   that was every append, however little the other sessions held.
   An index now goes only when the sixteen weigh more than 128 MiB
-  together, which is what they could weigh before, and then the heaviest
-  goes first. A session whose index went keeps its place in the log; the
-  pass that next finds its document changed builds the index again as
-  before, and the gateway's log says so in one line at the debug level.
+  together, which is what they could weigh before, and then the largest
+  goes first. That one is larger than about 8 MiB: the budget drops no
+  index the cut kept, to within a few hundred bytes. A session whose
+  index went keeps its place in the log; the pass that next finds its
+  document changed builds the index again as before, and the gateway's
+  log says so in one line at the debug level.
   What a pass holds while it runs is outside the budget, as it was
   outside the cut. A pass copies the index it loads: once when it ends
   early, up to four times when it reads its session and publishes. No
   copy was larger than 8 MiB under the cut, and a copy is now as large as
   the index: on the host this was measured on, the copies of one pass
   cost up to about 10 ms for an index of 8 MiB and up to about 0.2 s for
-  one at the top of the budget.
+  one at the top of the budget. Each copy is made while the cache is
+  held, so a pass of another session that reads or writes the cache
+  waits for it.
 
 - **`meta/identity/warm` no longer waits for a member's run to end.** A
   member's session answers a read of its live tools between two of its

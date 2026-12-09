@@ -107,9 +107,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     next build. Realtime sessions are not covered: a realtime session is
     offered the tools the member's text turns have made visible, a tool
     that waits is not among them, and asking for it from the realtime
-    session does not make it callable there (the load is refused, or waits
-    for the member's next text turn, depending on the realtime path). Keep
-    a tool inline if a realtime session must call it.
+    session does not make it callable there: the load waits for the
+    member's next text turn, and the realtime session is offered the tool
+    when its channel is refreshed or opened again. Keep a tool inline if a
+    realtime session must call it.
   - On the wire the choice is the tool object's optional `discovery` key,
     `"inline"` or `"deferred"`, in the answer to `callback/build_agent` and
     in the `external_tools` of a `customize_build` draft. Any other value

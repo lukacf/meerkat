@@ -242,9 +242,9 @@ the tool object's `discovery` key.
   wait, the catalog's two control tools and what a text turn has already
   loaded. A tool that waits behind the catalog is not among them, and
   asking for it from the realtime session does not make it callable there:
-  depending on the realtime path the load is refused, or it waits for the
-  member's next text turn. Keep a tool inline, which is the default, if a
-  realtime session must call it.
+  the load waits for the member's next text turn, and the realtime session
+  is offered the tool when its channel is refreshed or opened again. Keep a
+  tool inline, which is the default, if a realtime session must call it.
 - **An earlier gateway ignores `discovery`** and sends the tool with every
   request. A value other than `"inline"` or `"deferred"` raises `ValueError`
   here, and a gateway that reads the key refuses a build whose answer

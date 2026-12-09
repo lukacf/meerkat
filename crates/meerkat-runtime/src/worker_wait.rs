@@ -630,15 +630,22 @@ mod tests {
     impl LoggedLines {
         /// Take the warnings this thread logs from now on, until the guard
         /// answered here is dropped.
-        fn take_the_warnings_of_this_thread(&self) -> tracing::subscriber::DefaultGuard {
-            let lines = self.clone();
-            tracing::subscriber::set_default(
+        fn take_the_warnings_of_this_thread(
+            &self,
+        ) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+            let subscriber = |lines: Self| {
                 tracing_subscriber::fmt()
                     .with_max_level(tracing::Level::WARN)
                     .with_ansi(false)
                     .with_writer(move || lines.clone())
-                    .finish(),
-            )
+                    .finish()
+            };
+            // Keep both dispatches registered until capture ends, even if an
+            // unsubscribed thread reaches a callsite first. The factory gives
+            // both subscribers the same concrete type and separate buffers.
+            let anchor = tracing::Dispatch::new(subscriber(Self::default()));
+            let guard = tracing::subscriber::set_default(subscriber(self.clone()));
+            (guard, anchor)
         }
 
         fn text(&self) -> String {
@@ -663,6 +670,33 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn warning_capture_survives_registration_on_an_unsubscribed_thread() {
+        fn emit(origin: &str) {
+            tracing::warn!(origin, "worker wait capture control");
+        }
+
+        let lines = LoggedLines::default();
+        let _capture = lines.take_the_warnings_of_this_thread();
+        std::thread::spawn(|| {
+            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                emit("outside capture");
+                tracing::callsite::rebuild_interest_cache();
+            });
+        })
+        .join()
+        .expect("the unsubscribed emitter ends");
+        emit("inside capture");
+        let logged = lines.text();
+        assert_eq!(
+            logged.matches("worker wait capture control").count(),
+            1,
+            "{logged}"
+        );
+        assert!(logged.contains("inside capture"), "{logged}");
+        assert!(!logged.contains("outside capture"), "{logged}");
     }
 
     /// The rise of the parked waits to the threshold is logged, once. Here

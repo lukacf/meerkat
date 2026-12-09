@@ -379,6 +379,11 @@ export const REALM_MCP_REFUSAL_KINDS: ReadonlySet<string> = new Set([
 export const REALM_MCP_UNAVAILABLE_KIND = "realm_mcp_unavailable" as const;
 /** A realm MCP write began and its result is not known (`-32603`). */
 export const REALM_MCP_OUTCOME_UNKNOWN_KIND = "realm_mcp_outcome_unknown" as const;
+/**
+ * A command for a member host was sent and what the host did with it is not
+ * known; the mob's actor has stopped (`-32602`).
+ */
+export const MOB_HOST_OUTCOME_UNCERTAIN_KIND = "mob_host_command_outcome_uncertain" as const;
 /** The refusal kinds, a closed vocabulary: a new kind is a breaking change. */
 export const FLOW_ROLE_TARGET_REFUSAL_KINDS: ReadonlySet<string> = new Set([
   "role_not_in_flow",
@@ -1799,6 +1804,47 @@ export class RealmMcpOutcomeUnknownError extends RpcError {
   ) {
     super(-32603, message, requestId, method, data);
     this.name = "RealmMcpOutcomeUnknownError";
+  }
+}
+
+/**
+ * A bind or a revoke of a member host was sent and what the host did with it
+ * is not known.
+ *
+ * The host took the request and no answer the mob can settle on came back:
+ * none within the wait, or one that does not settle it. It is not a refusal:
+ * the host may have carried the command out. Meerkat does not guess, so the
+ * mob's actor has stopped and the mob takes no further change until the
+ * gateway is started again. `-32602` with data `kind`
+ * `"mob_host_command_outcome_uncertain"`; both must match, and any other
+ * `-32602` answer stays a plain `RpcError`.
+ *
+ * `command` is the command whose outcome is not known (`"bind_host"`,
+ * `"revoke_host"` or `"rebind_host"`; a word this SDK does not know is kept
+ * as it came) and `hostId` the host it was for, each `null` when the gateway
+ * sent none. `actorStopped` is true when the gateway said that the mob's
+ * actor stopped.
+ */
+export class MobHostOutcomeUncertainError extends RpcError {
+  readonly command: string | null;
+  readonly hostId: string | null;
+  readonly actorStopped: boolean;
+
+  constructor(
+    message: string,
+    requestId = "",
+    method = "",
+    data?: unknown,
+  ) {
+    super(-32602, message, requestId, method, data);
+    this.name = "MobHostOutcomeUncertainError";
+    const payload =
+      typeof data === "object" && data !== null && !Array.isArray(data)
+        ? (data as Record<string, unknown>)
+        : {};
+    this.command = typeof payload.command === "string" ? payload.command : null;
+    this.hostId = typeof payload.host_id === "string" ? payload.host_id : null;
+    this.actorStopped = payload.actor_stopped === true;
   }
 }
 

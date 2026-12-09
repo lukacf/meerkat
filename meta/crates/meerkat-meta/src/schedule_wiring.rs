@@ -2562,15 +2562,23 @@ impl crate::private_owners::PrivateMemberEndFollower for EndedPrivateMemberSched
 /// under the name ([`HeldNow::NoMember`]), or the fire's delivery lane has
 /// looked the name up and found none ([`ReadAgainst::NoMember`]): what goes
 /// on from there is delivered by name, to whichever member holds the name
-/// when it is sent. So a fire of a schedule made or last changed under a
-/// member private to a person, of which the record has noted no end, is
-/// kept then, as where the record cannot say, and is ended once the record
-/// has read that member's end. The guard's own read keeps such a fire for
-/// an ephemeral member only: a long-term agent may stand without a member,
-/// its own delivery seats it, and the fire is read again there against the
-/// member in hand. A delivery lane that finds no member has no such
-/// delivery left, and keeps the fire for either. Every other fire for a
-/// name no member holds goes on as before.
+/// when it is sent. The record then first reads the mob's journal on for
+/// the name to its end
+/// ([`crate::private_owners::PrivateOwners::read_on_to_the_end`]): a
+/// seating and an end that the journal holds and the record's own reader
+/// has not shown it yet are noted before the record is asked. So a fire of
+/// a schedule made or last changed under a member private to a person is
+/// ended at that ask where the journal holds the member's end. A journal
+/// that cannot be read to its end at that ask (the read fails, or more rows
+/// lie before the end than one read takes) keeps the fire, whatever its
+/// schedule. A fire of such a schedule whose member the record has still
+/// not seen end is kept as well, as where the record cannot say, and is
+/// ended once the record has read that member's end. The guard's own read
+/// keeps such a fire for an ephemeral member only: a long-term agent may
+/// stand without a member, its own delivery seats it, and the fire is read
+/// again there against the member in hand. A delivery lane that finds no
+/// member has no such delivery left, and keeps the fire for either. Every
+/// other fire for a name no member holds goes on as before.
 ///
 /// A Console caller's scheduled send is addressed to a name as well, and
 /// is read the same way before it is sent
@@ -2603,15 +2611,16 @@ impl crate::private_owners::PrivateMemberEndFollower for EndedPrivateMemberSched
 /// record as far as the journal has been shown to it, with one addition: a
 /// fire is delivered to the member the roster holds under the name now, so
 /// where the newest seating the record has noted under the name is older
-/// than that member, the guard first has the record read the mob's journal
-/// up to it ([`Self::held_now`],
+/// than that member, or the record has noted no seating under the name at
+/// all, the guard first has the record read the mob's journal up to it
+/// ([`Self::held_now`],
 /// [`crate::private_owners::PrivateOwners::read_on_up_to`]), once for the
-/// ask, and answers from the record as it stands then. A fire is kept for
-/// this only where those rows cannot be read at that ask, or are more than
-/// one read takes, or the mob does not say within [`HOLDER_READ_WAIT`]
-/// which member holds the name and what its journal holds; the read goes on
-/// at the next ask. A record that has
-/// noted no seating under the name is read as it stands, and a guard built
+/// ask, and answers from the record as it stands then. Where no member
+/// holds the name, it has the record read the journal on for the name to
+/// its end (above). A fire is kept for this only where those rows cannot
+/// be read at that ask, or are more than one read takes, or the mob does
+/// not say within [`HOLDER_READ_WAIT`] which member holds the name and
+/// what its journal holds; the read goes on at the next ask. A guard built
 /// without the resolver of the host's mobs reads no roster. A composition
 /// that
 /// spawns its schedule host without the guard
@@ -2649,13 +2658,20 @@ enum ReadUpTo {
     Read,
     /// The record can be asked, and no member holds the name: the roster
     /// holds none under it, or the delivery that asks has looked the name
-    /// up and found none. A private member the record has not seen end is
-    /// then not taken for one that still holds the name.
+    /// up and found none. The record has read the journal on for the name
+    /// to its end. A private member it has still not seen end is then not
+    /// taken for one that holds the name.
     NoHolder,
     /// More rows lie before that member than one read takes.
     More,
+    /// No member holds the name, and more rows lie before the journal's end
+    /// than one read takes.
+    EndNotReached,
     /// The mob's journal could not be read.
     JournalUnread,
+    /// No member holds the name, and the mob's journal could not be read on
+    /// to its end.
+    JournalUnreadToItsEnd,
     /// The member the roster holds under the name could not be read.
     HolderUnread,
 }
@@ -2762,7 +2778,7 @@ impl EndedHolderFires {
         }
         match handle.get_member(&roster_id).await {
             Ok(Some(entry)) => HeldNow::Member(entry.generation, Box::new(handle)),
-            Ok(None) => HeldNow::NoMember,
+            Ok(None) => HeldNow::NoMember(Box::new(handle)),
             Err(error) => {
                 tracing::debug!(
                     %error,
@@ -2779,9 +2795,14 @@ impl EndedHolderFires {
     /// delivery holds in hand
     /// ([`crate::private_owners::PrivateOwners::read_on_up_to`]). Whether a
     /// fire addressed to the name can be answered from the record then
-    /// ([`ReadUpTo`]). The caller bounds the wait for it. Where no member
-    /// holds the name (the roster holds none, or the delivery that asks
-    /// found none) nothing is read: the record is asked as it stands
+    /// ([`ReadUpTo`]). The caller bounds the wait for it.
+    ///
+    /// Where no member holds the name (the roster holds none, or the
+    /// delivery that asks found none) there is no member to read up to:
+    /// the record reads the journal on for the name to its end
+    /// ([`crate::private_owners::PrivateOwners::read_on_to_the_end`]), so
+    /// that what the journal says of the name past the newest row the
+    /// record has noted (a seating, an end) is read before it is asked
     /// ([`ReadUpTo::NoHolder`]).
     async fn read_up_to_the_holder(
         &self,
@@ -2790,10 +2811,13 @@ impl EndedHolderFires {
         member: &str,
         against: &ReadAgainst<'_>,
     ) -> ReadUpTo {
+        use crate::private_owners::ReadOn;
         let roster_holds;
+        // The generation of the member to read up to, or none where no
+        // member holds the name.
         let (generation, journal, admitted_before) = match against {
             ReadAgainst::InHand(in_hand) => (
-                in_hand.generation,
+                Some(in_hand.generation),
                 in_hand.journal,
                 in_hand
                     .admitted_before
@@ -2802,7 +2826,14 @@ impl EndedHolderFires {
             ),
             // The delivery looked the name up itself and found no member:
             // the roster is not asked again.
-            ReadAgainst::NoMember => return ReadUpTo::NoHolder,
+            ReadAgainst::NoMember(no_member) => (
+                None,
+                no_member.journal,
+                no_member
+                    .admitted_before
+                    .clone()
+                    .unwrap_or_else(|| owners.creates_admitted()),
+            ),
             ReadAgainst::TheRoster => {
                 // Before the roster is read: a mob created under the id from
                 // here on is not the mob whose member and journal this read
@@ -2811,26 +2842,44 @@ impl EndedHolderFires {
                 match self.held_now(mob_id, member).await {
                     HeldNow::Member(generation, journal) => {
                         roster_holds = journal;
-                        (generation, &*roster_holds, admitted_before)
+                        (Some(generation), &*roster_holds, admitted_before)
+                    }
+                    HeldNow::NoMember(journal) => {
+                        roster_holds = journal;
+                        (None, &*roster_holds, admitted_before)
                     }
                     HeldNow::Unread => return ReadUpTo::HolderUnread,
-                    HeldNow::NoMember => return ReadUpTo::NoHolder,
                     HeldNow::NoRoster => return ReadUpTo::Read,
                 }
             }
         };
-        match owners
-            .read_on_up_to(journal, mob_id, member, generation, &admitted_before)
-            .await
-        {
-            Ok(crate::private_owners::ReadOn::Read) => ReadUpTo::Read,
-            Ok(crate::private_owners::ReadOn::More) => ReadUpTo::More,
-            Err(error) => {
+        let read = match generation {
+            Some(generation) => {
+                owners
+                    .read_on_up_to(journal, mob_id, member, generation, &admitted_before)
+                    .await
+            }
+            None => {
+                owners
+                    .read_on_to_the_end(journal, mob_id, member, &admitted_before)
+                    .await
+            }
+        };
+        match (read, generation) {
+            (Ok(ReadOn::Read), Some(_)) => ReadUpTo::Read,
+            (Ok(ReadOn::Read), None) => ReadUpTo::NoHolder,
+            (Ok(ReadOn::More), Some(_)) => ReadUpTo::More,
+            (Ok(ReadOn::More), None) => ReadUpTo::EndNotReached,
+            (Err(error), holder) => {
                 tracing::debug!(
                     %error,
                     "a mob's journal could not be read on for a fire addressed to a name"
                 );
-                ReadUpTo::JournalUnread
+                if holder.is_some() {
+                    ReadUpTo::JournalUnread
+                } else {
+                    ReadUpTo::JournalUnreadToItsEnd
+                }
             }
         }
     }
@@ -2994,19 +3043,22 @@ impl EndedHolderFires {
     /// member to deliver to under a runtime id and a fence: what it hands
     /// on from here is delivered by name, to whichever member holds the
     /// name when it is sent. So the fire is read once more, against no
-    /// member: one whose schedule was made or last changed under a member
-    /// private to a person is ended where the record has noted that
-    /// member's end, and kept where it has not; every other fire is let
-    /// through, to be handed on as before.
+    /// member, after the record has read the mob's journal on for the name
+    /// to its end: one whose schedule the record then shows was made or
+    /// last changed under a member private to a person is ended where the
+    /// record has noted that member's end, and kept where it has not; a
+    /// journal that cannot be read to its end keeps the fire; every other
+    /// fire is let through, to be handed on as before.
     async fn read_with_no_member_in_hand(
         &self,
+        no_member: NoMemberInHand<'_>,
         fire: &FireOfALane<'_>,
         schedules: &ScheduleService,
         mob_id: &str,
         member: &str,
     ) -> FireRead {
         self.read_against(
-            &ReadAgainst::NoMember,
+            &ReadAgainst::NoMember(no_member),
             fire.attempt,
             schedules,
             fire.schedule_id,
@@ -3117,6 +3169,18 @@ impl EndedHolderFires {
                      member that holds the name now",
                 );
             }
+            Ok(ReadUpTo::EndNotReached) => {
+                return kept(
+                    "no member holds the name now, and the record of who held it is still \
+                     reading the mob's journal to its end",
+                );
+            }
+            Ok(ReadUpTo::JournalUnreadToItsEnd) => {
+                return kept(
+                    "no member holds the name now, and the record of who held it could not read \
+                     the mob's journal to its end",
+                );
+            }
             Ok(ReadUpTo::HolderUnread) => {
                 return kept("the member that holds the name now could not be read");
             }
@@ -3136,7 +3200,7 @@ impl EndedHolderFires {
         let keeps_unheld = |private: crate::private_owners::PrivateNotSeenToEnd| {
             no_holder
                 && match against {
-                    ReadAgainst::NoMember => private.any(),
+                    ReadAgainst::NoMember(_) => private.any(),
                     ReadAgainst::TheRoster | ReadAgainst::InHand(_) => private.ephemeral,
                 }
         };
@@ -3352,8 +3416,9 @@ enum HeldNow {
     /// whose journal the record reads on. The handle is boxed: it is far
     /// larger than the other answers, which carry nothing.
     Member(meerkat_mob::Generation, Box<meerkat_mob::MobHandle>),
-    /// No member.
-    NoMember,
+    /// No member, with the handle of the mob, whose journal the record
+    /// reads on to its end.
+    NoMember(Box<meerkat_mob::MobHandle>),
     /// No roster is read: the reader was built without the resolver of the
     /// host's mobs.
     NoRoster,
@@ -3372,7 +3437,18 @@ enum ReadAgainst<'a> {
     /// No member: a delivery looked the name up in its mob's roster and
     /// found none under it
     /// ([`EndedHolderFires::read_with_no_member_in_hand`]).
-    NoMember,
+    NoMember(NoMemberInHand<'a>),
+}
+
+/// What a delivery that found no member under a name hands the read of its
+/// fire ([`EndedHolderFires::read_with_no_member_in_hand`]).
+struct NoMemberInHand<'a> {
+    /// The handle of the mob whose roster held no member under the name:
+    /// the record reads that mob's journal on for the name to its end.
+    journal: &'a meerkat_mob::MobHandle,
+    /// What the record's admission had admitted before the delivery looked
+    /// the name up ([`EndedHolderFires::before_a_member_is_read`]).
+    admitted_before: Option<crate::private_owners::CreatesAdmitted>,
 }
 
 /// The member a delivery holds in hand when it has a fire read
@@ -5635,9 +5711,10 @@ impl InternalDeliveryScheduleMobHost {
     /// none to bind the delivery to, and what it answers `None` for is
     /// delivered by the wrapped host by name. A lane that has its fires
     /// read has the fire read once more first, against no member
-    /// ([`EndedHolderFires::read_with_no_member_in_hand`]): a fire whose
-    /// schedule was made or last changed under a member private to a person
-    /// is ended or kept there and is not handed on.
+    /// ([`EndedHolderFires::read_with_no_member_in_hand`]): the record
+    /// reads the mob's journal on for the name to its end, and a fire whose
+    /// schedule it then shows was made or last changed under a member
+    /// private to a person is ended or kept there and is not handed on.
     async fn deliver_on_internal_lane(
         &self,
         fire: &FireOfALane<'_>,
@@ -5904,10 +5981,16 @@ impl InternalDeliveryScheduleMobHost {
                 // under a runtime id and a fence: what it hands on from
                 // here the wrapped host delivers by name, to whichever
                 // member holds the name when that host sends. So the fire
-                // is read once more, against no member, and one made for a
-                // member private to a person is not handed on.
+                // is read once more, against no member, once the record
+                // has read this mob's journal on for the name to its end,
+                // and one the record then shows was made for a member
+                // private to a person is not handed on.
                 if let Some(read) = lane.fires.as_ref() {
                     match Box::pin(read.fires.read_with_no_member_in_hand(
+                        NoMemberInHand {
+                            journal: &lane.handle,
+                            admitted_before,
+                        },
                         fire,
                         &read.schedules,
                         mob_id,
@@ -6480,8 +6563,10 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
 /// and no roster entry for is handed to the wrapped host's delivery after
 /// the lookup, and its late unproven redelivery keeps the provided answer.
 /// The wrapped host delivers by name. A lane that has its fires read hands
-/// on no such fire of a schedule made or last changed under a member
-/// private to a person ([`EndedHolderFires::read_with_no_member_in_hand`]).
+/// on no such fire of a schedule that the launch's record, once it has read
+/// the mob's journal on for the name to its end, shows was made or last
+/// changed under a member private to a person
+/// ([`EndedHolderFires::read_with_no_member_in_hand`]).
 struct HostMobsInternalDelivery {
     /// What a fire takes that names no mob of the host, and what a mob's
     /// lane falls back to.

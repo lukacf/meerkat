@@ -279,6 +279,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     dispatcher declares its catalog entries itself, as before. See
     [Callback tools behind discovery](docs/sdks/python.mdx#callback-tools-behind-discovery).
 
+- A mob profile states how its members' tools are offered, and a held
+  identity request shows it. The sub-table `tools.discovery` under a
+  profile of the mob definition holds `mode` (`"inline"`: every tool with
+  every request and no catalog tool; `"deferred"`: the profile asks for
+  Meerkat's deferred tool catalog) and `inline` (tools sent with every
+  request; the rest that may wait are left to the catalog); see the
+  `discovery` row of
+  [Mob profile tools](docs/reference/configuration.mdx#mob-profile-tools).
+  The rendering of a held identity request shows the mode as
+  `Tool discovery` and the pinned tools as `Inline tools`, sorted, after
+  the denied tools, each only when the profile states it, and the
+  profile's digest covers the sub-table. A profile without it is rendered
+  and digested as it was.
+  - It grants no access: the profile's deny list, its read-only switch,
+    the grant gate and a spawn's tool policy apply as before.
+  - It is the profile's as the definition holds it: every build of a
+    member, a resume included, reads it from the member's profile in the
+    definition as it stands then, also for a member whose build draft
+    gave it a profile of its own and for the member of an adopted
+    identity, as for the deny list.
+  - Turning it on is a definition change: on a store that holds the mob, a
+    launch whose `mob_config` gained the sub-table is refused as
+    `divergent` until the host declares the change with
+    `runtime_options.declare_spec_update`, as for a changed deny list.
+  - `mode = "deferred"` changes nothing by itself: a member whose profile
+    sets `mob = true` is sent every tool with every request, with or
+    without it.
+  - The SDKs' profile types and the profile input of the mob create call
+    carry no sub-table. The Console's pack editor shows no control for it
+    and carries it unshown, so a pack that states it keeps it through an
+    export or a deploy; a draft made from a running mob's flow or profile
+    does not carry it.
+
 - Python and TypeScript SDKs: token usage is typed on the two completion
   events. `usage` on `run_completed` is the session's total to date, not
   this run's share, and `usage` on `turn_completed` is one model call's
@@ -407,6 +440,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `IdentityRuntime::launch_preview`.
   - See
     [`meta/identity/launch_preview`](docs/api/rpc.mdx#meta%2Fidentity%2Flaunch_preview).
+- Member hosts on a running mob, from the SDKs: a host binds, lists and
+  revokes the member hosts (`rkat mob host`) of a mob while the mob runs.
+  The mob is not recreated and its agents keep their sessions. Python:
+  `MobHandle.hosts()`, `bind_host(descriptor)` and `revoke_host(host_id)`.
+  TypeScript: `MobHandle.hosts()`, `bindHost(descriptor)` and
+  `revokeHost(hostId)`. Both work on the handle of the launch's mob and on
+  the handle of a named mob, and return typed results (`MobHostStatus`,
+  `MobBindHostResult`, `MobRevokeHostResult`). The stdio gateway serves
+  them as `meta/mob_hosts/list`, `meta/mob_hosts/bind` and
+  `meta/mob_hosts/revoke`: each is one call of the mob's own handle, and
+  the answers are Meerkat's wire types for the same verbs.
+  - No access is added. The methods reach what the gateway's own
+    connection may already do with the mob, and what the mob answers is
+    passed on with the code, data and message Meerkat's own RPC gives it.
+    The Console does not serve them (`-32601`) and no agent tool reaches
+    them. A candidate launch refuses the bind and the revoke (`-32047`
+    `candidate_launch`) and answers the listing.
+  - The binding descriptor holds the member host's one-time bootstrap
+    token. The SDK sends it once, in the bind request, and keeps nothing of
+    it. The gateway stores nothing of it, and no answer, error or log line
+    carries it. A bind whose params do not read is refused without quoting
+    them.
+  - A refusal changes nothing on the host, and the mob keeps running: a
+    host whose address takes no connection (`-32026` with the host named;
+    nothing was sent), a host that rejects the token or that another mob of
+    the same id holds (`-32602`), a host that has since ended the binding
+    the mob's entry names (`-32028`). After a refused bind the host is
+    listed as `requested` and a revoke clears it. A revoke of a bound host
+    that is down is refused the same way (`-32026`): the host stays bound
+    and the revoke stays owed, also after the gateway is started again
+    while the host is down. The same revoke goes through once the host
+    serves again, and a gateway that is started again sends it itself.
+  - An outcome that is not known is not a refusal. When the host's address
+    took a bind or a revoke and no usable answer came, the answer is
+    `-32602` with the mob's data `kind`
+    `mob_host_command_outcome_uncertain` (`MobHostOutcomeUncertainError` in
+    both SDKs), and the mob's actor has stopped until the gateway is
+    started again. A bind of the same host at the same address then
+    settles a bind. A revoke is sent again by the gateway that is started
+    again; while the host still takes connections and does not answer,
+    the mob does not run.
+  - A binding is the mob's durable state: a gateway started again on the
+    same state directory lists the hosts as the mob left them.
+  - The SDK transports wait at least 90 seconds for the answer of a bind
+    and 150 for that of a revoke, because the gateway waits for the member
+    host first. While it waits the mob takes no other command: a send to
+    one of its members is answered when the bind or the revoke has ended,
+    and the listing of hosts, the roster and the status still answer.
+  - A deployment that calls none of the three methods is unchanged. See
+    [Member hosts of a mob](docs/api/rpc.mdx#member-hosts-of-a-mob-stdio-gateway).
 
 - Validation of a pack names, for each profile, the keys it holds that the
   pack editor shows no control for. One diagnostic of severity `info` per
@@ -1008,20 +1091,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   journal. Where that record has not yet read the journal up to the member
   that holds the name now, it reads those rows first, and the fire is then
   delivered or ended as before, instead of being decided from the earlier
-  state. Where the journal cannot be read at that moment, or holds more
-  rows than one read takes (2,048), or the mob does not answer within five
-  seconds, the fire is kept and asked again, as where the record has not
-  read the journal at all; a Console caller's scheduled send that comes due
-  then is not sent for that occurrence. On a long journal a member seated
-  long ago and seated again just now can be thousands of rows from the row
-  the read starts at, so more than one ask is usual there; where the
-  launch's own reader of the journal stays behind for the whole misfire
-  window and more than about 12,000 rows are to be read, the fire ends as
-  misfired, with a warning, and the read goes on at the schedule's next
-  fire. Where two asks for one name overlap, the next read goes on from the
-  one that got further. The follower of a private member's end leaves a
-  schedule created after the retirement began as it is while the record has
-  not read up to the member that holds the name, and its fire is read anew.
+  state. A record that has noted no seating at all under the name has not
+  read that far either: the member the roster holds was seated by a row it
+  has not read. Where no member holds the name, the record reads the
+  journal on for the name to the journal's end before it is asked, so that
+  a seating and an end which the launch's own reader of the journal has not
+  shown it yet are noted first. Where the journal cannot be read at that
+  moment, or holds more rows than one read takes (2,048), or the mob does
+  not answer within five seconds, the fire is kept and asked again, as
+  where the record has not read the journal at all, and so is every fire
+  for a name that no member holds; a Console caller's scheduled send that
+  comes due then is not sent for that occurrence. The read starts no
+  earlier than the row up to which the launch's own reader has shown the
+  record the journal, so it takes at most what that reader is behind by:
+  one page that holds no row where the reader is current, which a fire for
+  a name no member holds now asks for each time. Where that reader stays
+  behind for the whole misfire window and more than about 12,000 rows are
+  to be read, the fire ends as misfired, with a warning, and the read goes
+  on at the schedule's next fire. Where two asks for one name overlap, the
+  next read goes on from the one that got further. The follower of a
+  private member's end leaves a schedule created after the retirement
+  began as it is while the record has not read up to the member that holds
+  the name, and its fire is read anew.
 
 - **A scheduled fire addressed to a member by name reaches the member it
   was read against, or no member.** A launch reads such a fire against its
@@ -1089,9 +1180,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   delivery: a fire the read then ends or keeps has seated that identity's
   own member, which runs its kickoff turn where it owes one, and nothing
   of the fire reaches it. What stays by name: every other fire for a name
-  that no member holds goes on as before, and where that is to Meerkat's
-  own mob host, that host delivers it to whichever member holds the name
-  when it sends.
+  that no member holds goes on as before once the record has read the
+  journal to its end, and where that is to Meerkat's own mob host, that
+  host delivers it to whichever member holds the name when it sends.
 
 - Console: a gateway's processor use, and with it the time its members'
   tool rounds take, grew with every message or notice delivered to a member

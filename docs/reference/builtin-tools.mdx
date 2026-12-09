@@ -276,6 +276,18 @@ operator tools or the agent mob tools (`delegate`, `fork_off`, `council`,
 `mob_*`), is sent every tool definition in every request and has no control
 tools. Nothing in this section changes what such a session is sent.
 
+A mob profile states how its members' tools are offered in its
+`tools.discovery` sub-table. `mode = "inline"` sends every tool a member
+may use with every request and mounts no control tool, whatever its tool
+sources report. `inline = [...]` names tools that are sent with every
+request: a pinned tool counts as a tool that never waits, so the selector
+above judges only what is left. `mode = "deferred"` is
+the profile's request for the deferred catalog: a member whose tool sources
+all report an exact catalog has one without it, and a member that mounts the
+mob tools is still sent every tool definition in every request. None of the
+three changes who may use a tool. See
+[Tool discovery per profile](/guides/mobs#tool-discovery-per-profile).
+
 A Rust host can read this projection for a live session without a model
 request: `EphemeralSessionService::tool_catalog_view` and
 `PersistentSessionService::tool_catalog_view` (and the
@@ -3546,6 +3558,16 @@ a skill the skill listing shows, the call fails with an error that says the
 skill is listed and that no source returned a resource listing for it, not
 with `skill not found` and not with an empty list. `skill_read_resource` adds
 a required `path` and returns that artifact's content.
+
+For a filesystem skill the listing holds what was declared on the source
+when it was built: the skill's own `references/<name>.md` files, then each
+shared document of its plugin declared for the skill, as
+`shared/<path inside the plugin root>`. A read takes exactly a listed path.
+A declared shared document that is not served (missing, not a regular file,
+behind a link, the skill outside the plugin root) is left out of the
+listing, and a read of its path fails with an error that names the cause.
+See
+[Filesystem skill resources](/guides/skills#filesystem-skill-resources).
 
 `skill_invoke_function` takes `source_uuid`, `skill_name`, `function_name`, and
 optional JSON-object `arguments`. Its success response echoes the canonical

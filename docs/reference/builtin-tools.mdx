@@ -276,6 +276,18 @@ operator tools or the agent mob tools (`delegate`, `fork_off`, `council`,
 `mob_*`), is sent every tool definition in every request and has no control
 tools. Nothing in this section changes what such a session is sent.
 
+A mob profile states how its members' tools are offered in its
+`tools.discovery` sub-table. `mode = "inline"` sends every tool a member
+may use with every request and mounts no control tool, whatever its tool
+sources report. `inline = [...]` names tools that are sent with every
+request: a pinned tool counts as a tool that never waits, so the selector
+above judges only what is left. `mode = "deferred"` is
+the profile's request for the deferred catalog: a member whose tool sources
+all report an exact catalog has one without it, and a member that mounts the
+mob tools is still sent every tool definition in every request. None of the
+three changes who may use a tool. See
+[Tool discovery per profile](/guides/mobs#tool-discovery-per-profile).
+
 A Rust host can read this projection for a live session without a model
 request: `EphemeralSessionService::tool_catalog_view` and
 `PersistentSessionService::tool_catalog_view` (and the

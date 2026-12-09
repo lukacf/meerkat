@@ -1892,6 +1892,14 @@ pub struct SessionBuildOptions {
     /// and recomputed on every build rather than persisted into the launch
     /// policy. Process-local like the build request itself.
     pub declared_tool_restriction: Option<crate::ops::DeclaredToolRestriction>,
+    /// What the host of this build says about tool discovery: whether the
+    /// build's tools may wait behind the deferred tool catalog, and which of
+    /// them are sent with every request all the same. Set by host code only
+    /// (a mob's member build sets it from the member's profile): it has no
+    /// wire form, no tool sets it, and nothing a model writes reaches it.
+    /// The default states nothing, and a build then does what it did before
+    /// the field existed. Recomputed on every build rather than persisted.
+    pub tool_discovery: crate::ToolDiscovery,
     /// Process-local authority awaited at the outermost actual tool-dispatch
     /// boundary. This carrier is intentionally absent from serialized
     /// contracts and durable metadata; its owner must reconstruct it from
@@ -2773,6 +2781,11 @@ pub struct MobToolsBuildArgs {
     pub comms_runtime: Option<Arc<dyn crate::agent::CommsRuntime>>,
     /// Context for capturing a snapshot of the parent agent's visible tools.
     pub snapshot_context: MobToolSnapshotContext,
+    /// What the owning agent's build says about tool discovery
+    /// ([`SessionBuildOptions::tool_discovery`]), so that a mob tool surface
+    /// built for the agent reads the same choice as the rest of its build.
+    /// Host-set, like the build's own value.
+    pub tool_discovery: crate::ToolDiscovery,
 }
 
 /// Factory trait for late-binding mob tool construction.
@@ -2971,6 +2984,7 @@ impl Default for SessionBuildOptions {
             initial_tool_visibility_state: None,
             tool_access_policy: None,
             declared_tool_restriction: None,
+            tool_discovery: crate::ToolDiscovery::default(),
             tool_dispatch_admission: None,
             grant_gated_tools: None,
             grant_gated_tools_where_mounted: None,

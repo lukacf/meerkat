@@ -185,6 +185,9 @@ fn decode_profile(input: MobProfileInput) -> Result<Profile, String> {
             web_search: input.tools.web_search,
             read_only: input.tools.read_only,
             deny: input.tools.deny,
+            // The public profile input states no discovery choice: that is
+            // a host's declaration, and nothing an agent writes sets it.
+            discovery: Default::default(),
             mcp: input.tools.mcp,
             mcp_servers: vec![],
             rust_bundles: Vec::new(),
@@ -627,6 +630,30 @@ mod tests {
             "tools": tools
         }))
         .expect("profile input")
+    }
+
+    /// The public profile input carries no tool discovery choice: that is a
+    /// host's declaration. A `discovery` key under its tools is refused as
+    /// an unknown field, and a decoded profile states no choice.
+    #[test]
+    fn the_public_profile_input_refuses_a_tool_discovery_choice() {
+        for discovery in [
+            serde_json::json!({ "mode": "deferred" }),
+            serde_json::json!({ "inline": ["orders_lookup"] }),
+        ] {
+            let error = serde_json::from_value::<MobProfileInput>(serde_json::json!({
+                "model": "claude-sonnet-4-6",
+                "tools": { "comms": true, "discovery": discovery }
+            }))
+            .expect_err("a discovery key is no field of the public input");
+            assert!(
+                error.to_string().contains("unknown field `discovery`"),
+                "{error}"
+            );
+        }
+        let decoded = decode_public_profile(profile_input(serde_json::json!({ "comms": true })))
+            .expect("decodes");
+        assert!(decoded.tools.discovery.is_unset());
     }
 
     /// A child mob's inline profile carries its opt-in into the definition,

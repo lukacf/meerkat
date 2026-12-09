@@ -506,3 +506,178 @@ fn a_registration_change_builds_the_definitions_again_once() {
         }
     }
 }
+
+/// A host that declares its paths replaces the file tools, a registration
+/// change of its own. On a composite with blob file tools the declaration
+/// registers those again, and that advances the generation as well; this
+/// composite has none, so nothing else advances it: the generation still
+/// advances and the definitions are built again, once.
+#[test]
+fn declared_host_paths_alone_advance_the_registration_generation() {
+    let temp = tempfile::tempdir().expect("a directory for the file tools");
+    let root = temp.path().to_path_buf();
+    let builds = Arc::new(AtomicUsize::new(0));
+    let mut dispatcher = CompositeDispatcher::new(
+        Arc::new(MemoryTaskStore::new()),
+        &BuiltinToolConfig::default(),
+        Some(root.clone()),
+        None,
+        None,
+        None,
+    )
+    .expect("composite dispatcher");
+    dispatcher
+        .builtin_tools
+        .push(Arc::new(CountedDefinition(Arc::clone(&builds))));
+    dispatcher.allowed_tools.insert(COUNTED.to_string());
+    assert!(
+        dispatcher.blob_tools.is_none(),
+        "the composite of this row has no blob file tools"
+    );
+
+    drop(listings(&dispatcher));
+    assert_eq!(
+        builds.load(Ordering::SeqCst),
+        1,
+        "listed {LISTINGS} times each way before the declaration"
+    );
+    let before = dispatcher.tool_catalog();
+    let generation = dispatcher.builtin_registration_epoch;
+
+    dispatcher.protect_host_paths([root.join("kept-by-the-host")]);
+
+    assert!(
+        dispatcher.builtin_registration_epoch > generation,
+        "the declaration replaces the file tools: the registration generation advances"
+    );
+    drop(listings(&dispatcher));
+    assert_eq!(
+        builds.load(Ordering::SeqCst),
+        2,
+        "the definitions are built again, once"
+    );
+    let after = dispatcher.tool_catalog();
+    for name in ["apply_patch", "view_image", COUNTED] {
+        let earlier = listed(&before, name);
+        let later = listed(&after, name);
+        assert!(
+            !Arc::ptr_eq(&earlier, &later),
+            "{name} is listed with a definition built after the declaration"
+        );
+        assert_eq!(as_json(&earlier), as_json(&later), "{name}");
+    }
+}
+
+/// The builtins whose definition is read from constants and from what the
+/// tool was built with: the composite builds it once for a registration.
+const BUILT_ONCE: &[&str] = &[
+    "ApplyPatchTool",
+    "BlobInspectTool",
+    "BlobLoadFileTool",
+    "BlobSaveFileTool",
+    "BrainSwapTool",
+    "BrowseSkillsTool",
+    "DateTimeTool",
+    "LoadSkillTool",
+    "MonitorStartTool",
+    "NoActionTool",
+    "ShellJobCancelTool",
+    "ShellJobStatusTool",
+    "ShellJobsListTool",
+    "ShellTool",
+    "SkillInvokeFunctionTool",
+    "SkillListResourcesTool",
+    "SkillReadResourceTool",
+    "TaskCreateTool",
+    "TaskGetTool",
+    "TaskListTool",
+    "TaskUpdateTool",
+    "ViewImageTool",
+    "WebSearchTool",
+];
+
+/// The builtins whose definition reads something that changes while the
+/// tool is registered: the composite builds it at every listing, and leaves
+/// the tool out of its kept definitions by name
+/// (`the_image_tool_definition_follows_its_planner_at_every_listing`).
+const BUILT_AT_EVERY_LISTING: &[&str] = &["GenerateImageTool"];
+
+/// The tools tests of this crate define for themselves.
+const OF_A_TEST: &[&str] = &[
+    "CountedDefinition",
+    "Lookalike",
+    "RefusingLocalTool",
+    "TwiceRegistered",
+];
+
+/// The self type of every `BuiltinTool` implementation in the sources under
+/// `dir`: what follows `BuiltinTool for` on a line that opens an `impl`.
+fn builtin_implementors(dir: &std::path::Path, implementors: &mut BTreeSet<String>) {
+    for entry in std::fs::read_dir(dir).expect("a source directory is listed") {
+        let path = entry.expect("a directory entry is read").path();
+        if path.is_dir() {
+            builtin_implementors(&path, implementors);
+            continue;
+        }
+        if path.extension().is_none_or(|extension| extension != "rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("a source file is read");
+        for line in source.lines() {
+            let line = line.trim_start();
+            if !line.starts_with("impl") {
+                continue;
+            }
+            if let Some((_, implementor)) = line.split_once("BuiltinTool for ") {
+                implementors.insert(implementor.trim_end_matches('{').trim().to_string());
+            }
+        }
+    }
+}
+
+/// A builtin's definition is built once for a registration, so it must not
+/// change while the tool stays registered. Whether it can is not something
+/// a listing can see: this row makes every implementation of `BuiltinTool`
+/// in the crate say so, in one of the three lists above. A new builtin is
+/// in none of them and fails here until it is read and listed.
+#[test]
+fn every_builtin_says_how_its_definition_is_listed() {
+    // This crate's directory is read when the test runs: cargo, nextest
+    // (also from an archive) and the Bazel test rule set CARGO_MANIFEST_DIR
+    // for the test process, so an archived test binary never carries the
+    // builder's path.
+    let sources = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set for test processes"),
+    )
+    .join("src");
+    let mut implementors = BTreeSet::new();
+    builtin_implementors(&sources, &mut implementors);
+    let listed_here: Vec<&str> = BUILT_ONCE
+        .iter()
+        .chain(BUILT_AT_EVERY_LISTING)
+        .chain(OF_A_TEST)
+        .copied()
+        .collect();
+    let classified: BTreeSet<String> = listed_here.iter().map(|name| (*name).to_string()).collect();
+    assert_eq!(
+        classified.len(),
+        listed_here.len(),
+        "a type is in one of the three lists, once"
+    );
+
+    let unclassified: Vec<&String> = implementors.difference(&classified).collect();
+    assert!(
+        unclassified.is_empty(),
+        "these implementations of BuiltinTool are in none of the three lists: {unclassified:?}. \
+         Read the tool's `def`: one that reads only constants and what the tool was built with \
+         goes into BUILT_ONCE; one that reads anything that changes while the tool is \
+         registered must be left out of the composite's kept definitions by name, as the image \
+         tool is, and goes into BUILT_AT_EVERY_LISTING; a test's own tool goes into OF_A_TEST"
+    );
+    let gone: Vec<&String> = classified.difference(&implementors).collect();
+    assert!(
+        gone.is_empty(),
+        "these types are listed and implement BuiltinTool nowhere in the crate: {gone:?}"
+    );
+}

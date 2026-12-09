@@ -892,7 +892,9 @@ fn inspect_profile_keys(
         // The `tools` sub-table of an inline profile has its own closed field
         // set; a typo there (`comm = true`) silently leaves the category off.
         // The grant gate inside it is closed the same way: a typo there
-        // (`famlies`) would silently leave the gate narrower.
+        // (`famlies`) would silently leave the gate narrower. And so is the
+        // discovery sub-table: a typo there (`modes`) would silently leave
+        // the profile without its choice.
         if binding.as_inline().is_some() {
             if let Some(raw_tools) = raw_profile.get("tools").and_then(toml::Value::as_table) {
                 keys.extend(
@@ -911,6 +913,19 @@ fn inspect_profile_keys(
                                     .contains(&key.as_str())
                             })
                             .map(|key| format!("tools.grant_gated.{key}")),
+                    );
+                }
+                if let Some(raw_discovery) =
+                    raw_tools.get("discovery").and_then(toml::Value::as_table)
+                {
+                    keys.extend(
+                        raw_discovery
+                            .keys()
+                            .filter(|key| {
+                                !crate::profile::ToolDiscoveryConfig::FIELD_NAMES
+                                    .contains(&key.as_str())
+                            })
+                            .map(|key| format!("tools.discovery.{key}")),
                     );
                 }
             }
@@ -1534,6 +1549,177 @@ grant_gated = { families = ["shell"], famlies = ["memory"] }
             serde_json::to_value(&worker.tools).expect("tools serialize")["grant_gated"],
             serde_json::json!({"families": ["shell"]}),
             "the gate's known keys are kept"
+        );
+    }
+
+    /// `tools.discovery` is a sub-table the tools table declares: its mode
+    /// and its pinned names are read and written back, in TOML and in the
+    /// JSON a store keeps; a typo inside it is reported with its location
+    /// instead of silently leaving the profile without its choice; and a
+    /// profile without it serializes as it did.
+    #[test]
+    fn parse_toml_reads_tool_discovery_and_warns_on_its_unknown_keys() {
+        let content = r#"
+[mob]
+id = "discovering"
+
+[profiles.worker]
+model = "claude-sonnet-4-5"
+
+[profiles.worker.tools]
+comms = true
+
+[profiles.worker.tools.discovery]
+mode = "deferred"
+inline = ["orders_lookup"]
+modes = "inline"
+
+[profiles.plain]
+model = "claude-sonnet-4-5"
+
+[profiles.plain.tools]
+comms = true
+"#;
+        let parsed =
+            MobDefinition::parse_toml(content).expect("a discovery typo warns, not refuses");
+        assert_eq!(
+            parsed.unknown_profile_keys,
+            vec![UnknownProfileKeys {
+                profile: ProfileName::from("worker"),
+                keys: vec!["tools.discovery.modes".to_string()],
+            }]
+        );
+        let worker = parsed.definition.profiles[&ProfileName::from("worker")]
+            .as_inline()
+            .expect("inline profile");
+        assert_eq!(
+            worker.tools.discovery.mode,
+            Some(meerkat_core::ToolDiscoveryMode::Deferred)
+        );
+        assert_eq!(worker.tools.discovery.inline, vec!["orders_lookup"]);
+        let reparsed: ToolConfig =
+            toml::from_str(&toml::to_string(&worker.tools).expect("tools serialize"))
+                .expect("tools reparse");
+        assert_eq!(reparsed, worker.tools);
+        assert_eq!(
+            serde_json::to_value(&worker.tools).expect("tools serialize")["discovery"],
+            serde_json::json!({"mode": "deferred", "inline": ["orders_lookup"]}),
+        );
+        let stored: MobDefinition = serde_json::from_str(
+            &serde_json::to_string(&parsed.definition).expect("definition serializes"),
+        )
+        .expect("definition reads back");
+        assert_eq!(stored, parsed.definition);
+
+        // A profile that states nothing keeps its serialized form: no key.
+        let plain = parsed.definition.profiles[&ProfileName::from("plain")]
+            .as_inline()
+            .expect("inline profile");
+        assert!(plain.tools.discovery.is_unset());
+        for written in [
+            toml::to_string(&plain.tools).expect("tools serialize"),
+            serde_json::to_string(&plain.tools).expect("tools serialize"),
+        ] {
+            assert!(!written.contains("discovery"), "{written}");
+        }
+    }
+
+    /// A discovery mode this release does not know refuses the definition:
+    /// it is never read as no choice.
+    #[test]
+    fn from_toml_refuses_an_unknown_tool_discovery_mode() {
+        let known = r#"
+[mob]
+id = "discovering"
+
+[profiles.worker]
+model = "claude-sonnet-4-5"
+
+[profiles.worker.tools]
+comms = true
+
+[profiles.worker.tools.discovery]
+mode = "inline"
+"#;
+        let definition = MobDefinition::from_toml(known).expect("a known mode is read");
+        assert_eq!(
+            definition.profiles[&ProfileName::from("worker")]
+                .as_inline()
+                .expect("inline profile")
+                .tools
+                .discovery
+                .mode,
+            Some(meerkat_core::ToolDiscoveryMode::Inline)
+        );
+        let unknown = known.replace("mode = \"inline\"", "mode = \"lazy\"");
+        assert_ne!(unknown, known);
+        assert!(
+            MobDefinition::from_toml(&unknown).is_err(),
+            "a mode outside the two words is refused"
+        );
+    }
+
+    /// A `discovery` that is not a table is refused, in TOML and in the JSON
+    /// form a pack or a stored definition holds: a word in the sub-table's
+    /// place is never read as a choice or as none.
+    #[test]
+    fn a_tool_discovery_that_is_not_a_table_refuses_the_definition() {
+        let table = r#"
+[mob]
+id = "discovering"
+
+[profiles.worker]
+model = "claude-sonnet-4-5"
+
+[profiles.worker.tools]
+comms = true
+discovery = { mode = "deferred" }
+"#;
+        MobDefinition::from_toml(table).expect("the sub-table is read written inline too");
+        let word = table.replace(
+            "discovery = { mode = \"deferred\" }",
+            "discovery = \"deferred\"",
+        );
+        assert_ne!(word, table);
+        assert!(
+            MobDefinition::from_toml(&word).is_err(),
+            "a word in the sub-table's place refuses the definition"
+        );
+
+        let as_json = |discovery: serde_json::Value| {
+            serde_json::from_value::<crate::profile::Profile>(serde_json::json!({
+                "model": "claude-sonnet-4-5",
+                "tools": { "comms": true, "discovery": discovery },
+            }))
+        };
+        as_json(serde_json::json!({ "mode": "deferred" })).expect("the sub-table is read");
+        assert!(
+            as_json(serde_json::json!("deferred")).is_err(),
+            "a word in the sub-table's place refuses a JSON profile"
+        );
+    }
+
+    /// An unknown key of the sub-table in a JSON carrier (a pack's
+    /// `definition.json`, a stored definition, a realm profile) is ignored
+    /// without a word, like every unknown key of a JSON profile, and the
+    /// choice beside it is read. Only a TOML definition reports it.
+    #[test]
+    fn a_json_profile_ignores_an_unknown_tool_discovery_sub_key() {
+        let profile: crate::profile::Profile = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "tools": {
+                "comms": true,
+                "discovery": { "mode": "deferred", "inlined": ["orders_lookup"] },
+            },
+        }))
+        .expect("the unknown sub-key does not refuse the profile");
+        assert_eq!(
+            profile.tools.discovery.mode,
+            Some(meerkat_core::ToolDiscoveryMode::Deferred)
+        );
+        assert!(
+            profile.tools.discovery.inline.is_empty(),
+            "the misspelt key pins nothing"
         );
     }
 

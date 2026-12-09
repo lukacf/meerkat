@@ -295,6 +295,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - It promises nothing about a later start, which decides again on the
     state it finds, and it names the listed agents only: a stored agent the
     roster no longer lists is not in the answer.
+  - An agent that a pending first-boot row of the launch resumes on a
+    session of the row's own, of which the session store holds no durable
+    copy, is answered `refused` with `first_boot_row_refused`, as a start
+    refuses it: no fresh life is started in that session's place. Where the
+    stored mob archived that session for the agent, the entry is that of
+    any owed seat whose session cannot be continued (`keep` or
+    `change_role`, on an `unrestorable` session), and a start seats the
+    agent on a fresh session. Where the stored mob's record of the agent
+    does not tell which of the two the session is, the entry is `unknown`.
   - It takes no parameter: the roster previewed is the launch's own, and a
     request that carries a roster is refused (`-32602`).
   - On the Console (`agent.view`, for the launch mob) a caller is answered

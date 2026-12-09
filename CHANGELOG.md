@@ -1611,30 +1611,28 @@ them.
   the namespace the JSON layer keeps for itself, or whose arrays and
   objects nest more than 96 deep (`meerkat_core::MAX_JSON_NESTING`), is
   not decoded at all and ends its call the same way. An answer to the
-  handshake or to tool
-  discovery that this host does not decode fails the setup at once, and
-  the setup failure of a stdio server reports it as a protocol error. A
-  line that names no request this host can end (a line that is no JSON, a
-  request id that is neither an integer nor a string, a request or a
-  notification of the server's own) is refused with a parse error as
-  before and ends no call. The first such line of a connection is now
-  logged as a warning with the server's name and the line's size, and
+  handshake or to tool discovery that this host does not decode fails the
+  setup at once, and the setup failure of a stdio server reports it as a
+  protocol error. A line that names no request this host can end (a line
+  that is no JSON, a request id that is neither an integer nor a string, a
+  request or a notification of the server's own) is refused with a parse
+  error as before and ends no call. The first such line of a connection is
+  now logged as a warning with the server's name and the line's size, and
   nothing of the line; later ones are logged at debug, as all of them were.
   Over streamable HTTP and SSE the same holds. An answer with such a key
   or such nesting ends its call at once with the same text. So does any
-  other answer this
-  host cannot decode where it decodes the answer itself: a streamable HTTP
-  JSON body, which until now failed its call with the transport's own
-  text, and an SSE message event, which was dropped while its call waited.
-  On a streamable HTTP event stream, an event without such a key or such
-  nesting that cannot be decoded for another reason is still dropped, and
-  its call ends at its time limit. An event that names no request ends no
-  call and is
-  logged as such a line is; a JSON body that names no request, or another
-  request than the one it answers, fails its call as before. The check the
-  transports ask is `ReservedJsonKey::in_request_bytes` (`meerkat-core`),
-  of the bytes of JSON text before the text is parsed; `ReservedJsonKey`
-  is a second name of `JsonEntryFault` (see Added).
+  other answer this host cannot decode where it decodes the answer itself:
+  a streamable HTTP JSON body, which until now failed its call with the
+  transport's own text, and an SSE message event, which was dropped while
+  its call waited. On a streamable HTTP event stream, an event without
+  such a key or such nesting that cannot be decoded for another reason is
+  still dropped, and its call ends at its time limit. An event that names
+  no request ends no call and is logged as such a line is; a JSON body
+  that names no request, or another request than the one it answers,
+  fails its call as before. The check the transports ask is
+  `ReservedJsonKey::in_request_bytes` (`meerkat-core`), of the bytes of
+  JSON text before the text is parsed; `ReservedJsonKey` is a second name
+  of `JsonEntryFault` (see Added).
 
 - Destroying a session whose runtime registration holds no runtime binding
   no longer announces a destroyed runtime. `MeerkatMachine` answered
@@ -1715,7 +1713,9 @@ them.
   with such a key is an invalid output, and the model is asked again
   (`docs/guides/structured-output.mdx`). A flow step's JSON output with one
   is the step's malformed-output fault (`docs/guides/mobs.mdx`). The host
-  data of an MCP app result with one is a tool error. A key that only
+  data of an MCP app result with one is a tool error that says the result
+  was not kept, and a call to an app tool whose arguments would put one
+  into that host data is refused before the tool is called. A key that only
   resembles the namespace (a shorter prefix, another case, the text inside a
   string value) is taken as before.
 - Provider tool content (the content of a tool a provider runs itself, and
@@ -1741,15 +1741,16 @@ them.
   tool error, and the stored session never holds it. So are the assistant
   blocks a tool appends beside its result, as a session effect of its
   outcome: a block of provider tool content, or a tool use block's
-  arguments, with such a key or such nesting was appended to the
+  arguments, with such a key or such nesting, and a tool use block whose
+  arguments cannot be written in that canonical form, was appended to the
   transcript as it was handed over, and a turn suspended for a callback
-  kept it in the session document. The blocks are now checked where the
-  tool's outcome enters; with such a fault the blocks that call appends
-  are dropped and the call is answered with that tool error. A tool that
-  a host writes can hand over such data and such blocks; no tool of this
-  workspace appends a block that holds a free value. The runtime's
-  admission refuses an input that cannot be written as JSON, which a
-  content block with such data makes it.
+  kept it in the session document. The blocks are now checked for these
+  three things where the tool's outcome enters; where one is found the
+  blocks that call appends are dropped and the call is answered with that
+  tool error. A tool that a host writes can hand over such data and such
+  blocks; no tool of this workspace appends a block that holds a free
+  value. The runtime's admission refuses an input that cannot be written
+  as JSON, which a content block with such data makes it.
 - Hooks: the payload a hook hands over with a denial was carried as it
   was, into the `hook_denied` event and, for a denial in front of a tool
   call, into the feedback the model is given for the call. A payload in
@@ -1776,11 +1777,13 @@ them.
   document that is checked: a request body or a line at a surface, an
   input as the runtime's admission writes it, the arguments of a tool
   call, a tool result's structured data, its host data, the free value
-  of a block a tool appends, the payload of a hook's denial. The count is of
-  that whole document, so the deepest value a door takes is the bound
+  of a block a tool appends, the payload of a hook's denial. The count is
+  of that whole document, so the deepest value a door takes is the bound
   less the levels its document puts around the value: a parameter of a
-  JSON-RPC request may nest 94 deep, the arguments of a tool call 96.
-  Deeper JSON is
+  JSON-RPC request may nest 94 deep, the arguments of a tool call 96. The
+  arguments of a call to an MCP app tool are also kept with its result, two
+  levels down in the result's host data, and are held to the bound there
+  before the tool is called: they may nest 94 deep. Deeper JSON is
   refused where a reserved key is refused, with the same answers
   (`-32600`, `400`, `-32602`, a validation failure at the admission, an
   invalid-arguments tool error for a tool call) and a text that names the

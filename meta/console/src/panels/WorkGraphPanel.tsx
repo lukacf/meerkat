@@ -13,6 +13,7 @@ import {
   buildWorkGraphModel,
   isWorkGraphTerminal,
   workGraphActivityDays,
+  workGraphAge,
   workGraphBindingStateText,
   workGraphBindingStatusLabel,
   workGraphBindingTarget,
@@ -25,22 +26,41 @@ import {
   workGraphEventSentence,
   workGraphGoalRevisionOf,
   workGraphItemOwner,
+  workGraphProgressOpen,
+  WORKGRAPH_WAITS_UNSEEN_TEXT,
   workGraphItemOwnerLabel,
   workGraphModeWord,
   workGraphStatusWord,
 } from "../lib/workgraph-layout";
 import type { WorkGraphActivityDay, WorkGraphModel } from "../lib/workgraph-layout";
+import {
+  WORKGRAPH_DEFAULT_FILTER,
+  WORKGRAPH_NOBODY,
+  applyWorkGraphFilter,
+  workGraphFilterCleared,
+  workGraphFilterNarrows,
+  workGraphFilterShowFinished,
+  workGraphFilterToggle,
+  workGraphOutlineRows,
+  workGraphScopeText,
+} from "../lib/workgraph-filter";
+import type { WorkGraphFacet, WorkGraphFilter, WorkGraphStatusChip } from "../lib/workgraph-filter";
+import { workGraphEventsParams, workGraphLedgerNotice } from "../lib/workgraph-read";
+import type { WorkGraphFinishedCounts } from "../lib/workgraph-read";
 import { formatWorkGraphTimestamp } from "../lib/workgraph-time";
 import { useNavigationFocus } from "../lib/navigation-focus";
 import {
   Button,
   Chip,
+  DrawerLayout,
   EmptyState,
   FigureTile,
+  FilterBar,
   GlanceStrip,
   ListRow,
   LoadingState,
   Notice,
+  OverflowMenu,
   PanelBody,
   PanelHeader,
   PanelSection,
@@ -55,6 +75,8 @@ import {
   IconButton,
   KitGlyph,
   cx,
+  drawerLayoutCoversMain,
+  formatAbsoluteTime,
   humanizeEnum,
   plural,
   priorityTone,
@@ -69,6 +91,7 @@ import type {
   MenuEntry,
   SummaryFact,
   TechnicalDetail,
+  Tone,
 } from "../../../packages/console-components/src/panel-kit";
 import { StatusSquare } from "../../../packages/console-components/src/viz";
 import type { VizRelation } from "../../../packages/console-components/src/viz";
@@ -76,6 +99,7 @@ import {
   WorkGraphActivityList,
   WorkGraphAttentionRow,
   WorkGraphGraphView,
+  WorkGraphItemDrawer,
   WorkGraphPerson,
   workGraphItemActions,
 } from "./WorkGraphGraphView";
@@ -88,11 +112,12 @@ export type WorkGraphViewMode = "tree" | "graph";
 // Module-level so view choices survive dock remounts (same trick as the
 // conversation card's expansion registries - dock panels are torn down and
 // rebuilt on focus changes). A null view or critical path follows the
-// default rule until the person chooses.
+// default rule until the person chooses. The filters, and whether finished
+// items are shown, are kept the same way: for as long as the page lives.
 let workGraphViewModeMemory: WorkGraphViewMode | null = null;
 let workGraphCriticalPathMemory: boolean | null = null;
-let workGraphShowDoneMemory = false;
-let workGraphShowCancelledMemory = false;
+let workGraphFilterMemory: WorkGraphFilter = WORKGRAPH_DEFAULT_FILTER;
+let workGraphAllLinksMemory = false;
 let workGraphHiddenRelationsMemory: readonly VizRelation[] = [];
 
 /// The graph's link kinds in the order the menu lists them, with the words
@@ -103,7 +128,42 @@ const WORKGRAPH_LINK_TOGGLES: ReadonlyArray<{ relation: VizRelation; label: stri
   { relation: "parent", label: "Show also-under links" },
 ];
 
-/// Snapshot-backed panel state assembled by ConsoleApp. `denied` is a -32030
+/// The tone each status chip's mark carries.
+const WORKGRAPH_CHIP_TONES: Record<WorkGraphStatusChip, Tone | undefined> = {
+  in_progress: "live",
+  blocked: "warn",
+  ready: "ok",
+  completed: undefined,
+  cancelled: undefined,
+  failed: "crit",
+};
+
+/// The activity of a host that hands the events over with the items: what
+/// it handed over is all there is to show, as before.
+const HOST_READ_ACTIVITY: WorkGraphActivityState = { state: "read", cut: false, readAt: null, fromStart: true };
+/// An item opened within this long of a read of the events shows that read.
+const WORKGRAPH_ACTIVITY_FRESH_MS = 30_000;
+
+/// How the read of the ledger's events stands. The events are read when a
+/// person asks for the activity or opens an item, never with the items.
+export interface WorkGraphActivityState {
+  /// "unread": not read yet. "reading": a read is under way (`events` holds
+  /// what an earlier read gave). "read": `events` is what was read.
+  /// "failed": the last read failed.
+  state: "unread" | "reading" | "read" | "failed";
+  /// The read is not the whole recent window (lib/workgraph-read): newer
+  /// events may exist than the ones in `events`.
+  cut: boolean;
+  /// When the events were last read (epoch ms); null before a read.
+  readAt: number | null;
+  /// The read began at the start of the ledger, so it holds every event
+  /// there is unless it was cut. Absent or false: it began some way behind
+  /// the ledger's newest event, and an empty answer says only that the
+  /// recent window holds none.
+  fromStart?: boolean;
+}
+
+/// Panel state assembled by ConsoleApp from its reads. `denied` is a -32030
 /// access outcome (rendered as "no access", never as an empty store);
 /// `unavailable` means no WorkGraph service is configured on the runtime.
 export interface WorkGraphPanelData {
@@ -115,10 +175,29 @@ export interface WorkGraphPanelData {
   /// The snapshot's ready_item_ids; null or absent on runtimes that do not
   /// send them (the panel then derives readiness itself).
   readyItemIds?: string[] | null;
-  /// The snapshot filled the requested limit: more items may exist.
+  /// The read was cut: more items exist than `items` holds.
   truncated?: boolean;
-  /// Items matching before the limit, when the runtime reports it.
+  /// Items of every status matching before the limit, when finished rows
+  /// were read and the runtime reports it.
   total?: number | null;
+  /// Unfinished items the runtime holds, when it says.
+  liveTotal?: number | null;
+  /// Every unfinished item is held (lib/workgraph-read). Absent: not known
+  /// to be.
+  liveComplete?: boolean;
+  /// Whether `items` includes finished ones. False: the working set alone
+  /// was read, and `finishedCounts` says how many finished items the
+  /// runtime holds. Absent: `items` is everything the host read.
+  finishedHeld?: boolean;
+  /// The runtime's counts of finished items while `finishedHeld` is false;
+  /// null when it gave none.
+  finishedCounts?: WorkGraphFinishedCounts | null;
+  /// Items a pane asked its host to keep (`onKeepItem`) that the runtime did
+  /// not give by id: a pane that has one of them open closes it.
+  unreadableItemIds?: string[];
+  /// How the read of `events` stands. Absent: `events` is what the host
+  /// read, and the panel asks for no other.
+  activity?: WorkGraphActivityState;
   unavailable: boolean;
   denied: boolean;
   error: string | null;
@@ -131,6 +210,18 @@ interface WorkGraphPanelProps extends WorkGraphActionHandlers {
   data: WorkGraphPanelData;
   canManage: boolean;
   onRefresh: () => void;
+  /** Called when a person starts or stops asking for finished items (all of
+   * them, or one goal's): the host reads their rows while it is true for
+   * any pane. `pane` names the panel that asks; a pane that closes says
+   * false. */
+  onWantFinished?: (want: boolean, pane: string) => void;
+  /** Called with the item a person has open in this pane (null: none): the
+   * host keeps that item among the items whatever its status, reading it
+   * by its id when its read of the items does not hold it. */
+  onKeepItem?: (itemId: string | null, pane: string) => void;
+  /** Called when a person asks for the activity or opens an item: the host
+   * reads the ledger's events. */
+  onReadActivity?: () => void;
 }
 
 export interface WorkGraphPanelTreeRow {
@@ -216,20 +307,9 @@ export function workGraphOwnerLabelOf(item: WorkGraphWireItem): string {
   return workGraphItemOwnerLabel(item);
 }
 
-/// `meta/workgraph/events` params for the panel's recent-events tail.
-/// Upstream returns events ASCENDING truncated to `limit`, so a bare
-/// `{limit}` query pins the OLDEST window forever once the ledger outgrows
-/// it. Page from the snapshot's `event_high_water_mark` instead; a null/
-/// absent mark (fresh store or older runtime) falls back to the bare query.
-export function workGraphEventsParams(
-  eventHighWaterMark: number | null | undefined,
-  limit: number,
-): { limit: number; after_seq?: number } {
-  if (typeof eventHighWaterMark === "number" && Number.isFinite(eventHighWaterMark)) {
-    return { limit, after_seq: Math.max(0, Math.floor(eventHighWaterMark) - limit) };
-  }
-  return { limit };
-}
+/// `meta/workgraph/events` params for the recent-events window; kept under
+/// the panel's historical export name (lib/workgraph-read holds it).
+export { workGraphEventsParams };
 
 /// The panel renders the tail newest-first; upstream delivers ascending.
 export function workGraphEventsNewestFirst(events: WorkGraphWireEvent[]): WorkGraphWireEvent[] {
@@ -382,6 +462,15 @@ export const __workGraphPanelTest = {
   groupWorkGraphTree,
   workGraphBlockersOf,
   workGraphEventSentence,
+  /// The choices the panel keeps for the page, put back to their defaults:
+  /// a row starts as a page that was just opened does.
+  resetPageMemory(): void {
+    workGraphViewModeMemory = null;
+    workGraphCriticalPathMemory = null;
+    workGraphFilterMemory = WORKGRAPH_DEFAULT_FILTER;
+    workGraphAllLinksMemory = false;
+    workGraphHiddenRelationsMemory = [];
+  },
 };
 
 // ── Rendering ────────────────────────────────────────────────────────────
@@ -399,9 +488,17 @@ function PriorityChip({ priority, className }: { priority: string | undefined; c
 /// Tree guides and indentation stop deepening past this depth.
 const MAX_INDENT_DEPTH = 8;
 
+/// One row of the Outline, as a person reads it: the title, what the item
+/// waits on, then its status, priority, holder and age. A click opens the
+/// item's drawer. A context row (kept only to place a row under it) is
+/// quiet and offers no action.
 function ItemRow({
   row,
+  context,
+  selected,
+  onOpen,
   blockers,
+  waitsUnseen,
   bindings,
   canManage,
   handlers,
@@ -409,7 +506,12 @@ function ItemRow({
   goalRevisionOf,
 }: {
   row: WorkGraphPanelTreeRow;
+  context?: boolean;
+  selected?: boolean;
+  onOpen?: (itemId: string) => void;
   blockers?: string[];
+  /// The runtime says the item waits, on an item the panel does not hold.
+  waitsUnseen?: boolean;
   bindings: WorkGraphWireBinding[];
   canManage: boolean;
   handlers: WorkGraphItemHandlers;
@@ -417,20 +519,30 @@ function ItemRow({
   goalRevisionOf: (binding: WorkGraphWireBinding) => number | undefined;
 }) {
   const directory = useAgentDirectory();
+  const now = useNow();
   const { item, itemId, depth } = row;
   const status = item.status || "open";
   const owner = workGraphItemOwner(item, directory);
-  const actions = workGraphItemActions(item, itemId, canManage, handlers);
+  const actions = context ? null : workGraphItemActions(item, itemId, canManage, handlers);
+  const age = workGraphAge(item.created_at, Math.floor(now / 60_000) * 60_000);
   return (
     <ListRow
       dense
-      className="workgraph-row"
+      className={cx("workgraph-row", context && "is-context")}
       testId={`workgraph-panel-item:${itemId}`}
-      dataAttributes={{ "data-status": status, "data-depth": String(Math.min(depth, MAX_INDENT_DEPTH)) }}
+      dataAttributes={{
+        "data-status": status,
+        "data-depth": String(Math.min(depth, MAX_INDENT_DEPTH)),
+        "data-context": context ? "true" : undefined,
+      }}
+      onActivate={onOpen ? () => onOpen(itemId) : undefined}
+      selected={selected}
       lead={<StatusSquare status={status} size={12} />}
       title={item.title || "Untitled work item"}
       titleAttr={item.description || item.title || undefined}
-      subtitle={blockers?.length && !isWorkGraphTerminal(status) ? workGraphBlockedByText(blockers) : undefined}
+      subtitle={isWorkGraphTerminal(status)
+        ? undefined
+        : blockers?.length ? workGraphBlockedByText(blockers) : waitsUnseen ? WORKGRAPH_WAITS_UNSEEN_TEXT : undefined}
       meta={(
         <>
           {/* The status word comes first so a narrow pane, which keeps only
@@ -442,6 +554,11 @@ function ItemRow({
           ) : isWorkGraphTerminal(status) ? null : (
             <span className="workgraph-row__owner workgraph-row__unassigned">Unassigned</span>
           )}
+          {age ? (
+            <span className="workgraph-row__age" title={item.created_at ? `Created ${formatAbsoluteTime(item.created_at)}` : undefined}>
+              {age}
+            </span>
+          ) : null}
         </>
       )}
       actions={actions ?? undefined}
@@ -463,28 +580,47 @@ function ItemRow({
   );
 }
 
+/// What a goal card offers for the finished items under it: how many are
+/// not listed (null while the finished rows are not held and so not
+/// counted), and whether the goal's own are opened.
+interface GoalFinished {
+  hidden: number | null;
+  opened: boolean;
+  onToggle: () => void;
+}
+
 function GoalCard({
   group,
   model,
+  context,
+  isContext,
+  selectedId,
+  onOpen,
   bindings,
   bindingsOf,
   blockers,
   canManage,
-  collapsed,
-  onToggle,
+  finished,
   handlers,
   bindingHandlers,
   goalRevisionOf,
 }: {
   group: WorkGraphGoalGroup;
   model: WorkGraphModel;
+  /// The goal is listed only to place an item under it.
+  context: boolean;
+  isContext: (itemId: string) => boolean;
+  /// The item whose drawer is open, if any.
+  selectedId: string | null;
+  /// Opens an item's drawer.
+  onOpen: (itemId: string) => void;
   bindings: WorkGraphWireBinding[];
   bindingsOf: (itemId: string) => WorkGraphWireBinding[];
   blockers: Map<string, string[]>;
   canManage: boolean;
-  /// A goal whose every item is finished shows its header only.
-  collapsed: boolean;
-  onToggle: () => void;
+  /// Offered when finished items under the goal are not listed, or are
+  /// listed because the goal was opened.
+  finished: GoalFinished | null;
   handlers: WorkGraphItemHandlers;
   bindingHandlers: WorkGraphBindingHandlers;
   goalRevisionOf: (binding: WorkGraphWireBinding) => number | undefined;
@@ -493,7 +629,7 @@ function GoalCard({
   const { item, itemId } = group.root;
   const status = item.status || "open";
   const owner = workGraphItemOwner(item, directory);
-  const actions = workGraphItemActions(item, itemId, canManage, handlers);
+  const actions = context ? null : workGraphItemActions(item, itemId, canManage, handlers);
   const goalBlockers = blockers.get(itemId);
   const frame = model.frames.find((candidate) => candidate.id === itemId);
   // The graph's frame counts the same items (cancelled ones are not part of
@@ -505,24 +641,44 @@ function GoalCard({
     if (binding.target?.session_id) technical.push({ label: "Session ID", value: binding.target.session_id });
   }
   return (
-    <article className="workgraph-goal" data-testid={`workgraph-panel-item:${itemId}`} data-status={status} data-state={frame?.state}>
+    <article
+      className={cx("workgraph-goal", context && "is-context", selectedId === itemId && "is-selected")}
+      data-testid={`workgraph-panel-item:${itemId}`}
+      data-status={status}
+      data-state={frame?.state}
+      data-context={context ? "true" : undefined}
+    >
       <div className="workgraph-goal__head">
         <div className="workgraph-goal__name">
           <KitGlyph name="flag" className="workgraph-goal__flag" />
           <h3 className="workgraph-goal__title" title={item.description || item.title || undefined}>
-            {item.title || "Untitled work item"}
+            <button
+              type="button"
+              className="workgraph-goal__open"
+              aria-current={selectedId === itemId ? "true" : undefined}
+              data-testid={`workgraph-goal-open:${itemId}`}
+              onClick={() => onOpen(itemId)}
+            >
+              {item.title || "Untitled work item"}
+            </button>
           </h3>
         </div>
         {progress.total > 0 ? (
           <span className="workgraph-goal__progress">
-            <ProgressRing
-              done={progress.completed}
-              inProgress={progress.inProgress}
-              blocked={progress.blocked}
-              total={progress.total}
-              size={16}
-            />
-            {`${progress.completed} of ${progress.total} done`}
+            {/* How much of a goal is done is known only with its finished
+                items held: without them the card counts its open ones. */}
+            {model.finishedHeld ? (
+              <ProgressRing
+                done={progress.completed}
+                inProgress={progress.inProgress}
+                blocked={progress.blocked}
+                total={progress.total}
+                size={16}
+              />
+            ) : null}
+            {model.finishedHeld
+              ? `${progress.completed} of ${progress.total} done`
+              : `${workGraphProgressOpen(progress)} open`}
           </span>
         ) : null}
         <span className="workgraph-goal__chips">
@@ -534,6 +690,8 @@ function GoalCard({
       </div>
       {goalBlockers?.length && !isWorkGraphTerminal(status) ? (
         <p className="workgraph-goal__blocked">{workGraphBlockedByText(goalBlockers)}</p>
+      ) : model.items.get(itemId)?.waitsUnseen ? (
+        <p className="workgraph-goal__blocked">{WORKGRAPH_WAITS_UNSEEN_TEXT}</p>
       ) : null}
       {bindings.length ? (
         <div className="workgraph-goal__bindings">
@@ -548,13 +706,17 @@ function GoalCard({
           ))}
         </div>
       ) : null}
-      {group.children.length && !collapsed ? (
+      {group.children.length ? (
         <RowList className="workgraph-goal__items">
           {group.children.map((row) => (
             <ItemRow
               key={row.itemId}
               row={row}
+              context={isContext(row.itemId)}
+              selected={selectedId === row.itemId}
+              onOpen={onOpen}
               blockers={blockers.get(row.itemId)}
+              waitsUnseen={model.items.get(row.itemId)?.waitsUnseen}
               bindings={bindingsOf(row.itemId)}
               canManage={canManage}
               handlers={handlers}
@@ -564,10 +726,18 @@ function GoalCard({
           ))}
         </RowList>
       ) : null}
-      {group.children.length && (collapsed || frame?.state === "done") ? (
+      {finished ? (
         <div className="workgraph-goal__fold">
-          <Button size="sm" variant="ghost" aria-expanded={!collapsed} onClick={onToggle}>
-            {collapsed ? `Show ${plural(group.children.length, "finished item")}` : "Fold finished items"}
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-expanded={finished.opened}
+            data-testid={`workgraph-goal-finished:${itemId}`}
+            onClick={finished.onToggle}
+          >
+            {finished.opened
+              ? "Hide finished items"
+              : finished.hidden === null ? "Show finished items" : `Show ${plural(finished.hidden, "finished item")}`}
           </Button>
         </div>
       ) : null}
@@ -619,15 +789,53 @@ function ActivityBars({ days }: { days: readonly WorkGraphActivityDay[] }) {
   );
 }
 
+/// What the activity shows before the ledger's events were read: the offer
+/// to read them, the read under way, or its failure. Null once a read gave
+/// an answer to show.
+function activityOffer(activity: WorkGraphActivityState, onRead: (() => void) | undefined): React.ReactNode {
+  if (activity.state === "read" || activity.readAt !== null) return null;
+  if (activity.state === "reading") {
+    return <span className="workgraph-strip__none" data-testid="workgraph-activity-reading">Reading activity…</span>;
+  }
+  return (
+    <>
+      <span className="workgraph-strip__none">
+        {activity.state === "failed" ? "Activity could not be read." : "Not read yet."}
+      </span>
+      {onRead ? (
+        <Button size="sm" variant="ghost" data-testid="workgraph-activity-read" onClick={onRead}>
+          {activity.state === "failed" ? "Try again" : "Show activity"}
+        </Button>
+      ) : null}
+    </>
+  );
+}
+
+/// What a read of the events that gave none says. A read that was cut did
+/// not reach the end: never "no activity". A read that began behind the
+/// ledger's newest event says only that the recent window holds none (the
+/// ledger's mark also counts events that are not shown, so the window can
+/// be empty on a ledger with a history). Only a read from the start of the
+/// ledger says that nothing happened yet.
+function noActivityText(activity: WorkGraphActivityState): string {
+  if (activity.cut) return "Activity was not read in full.";
+  return activity.fromStart ? "No activity yet" : "No activity in the recent window.";
+}
+
 /// The strip under the graph: a week of created and closed items, the
-/// latest two events, and the way to the full activity.
+/// latest two events, and the way to the full activity. The ledger's events
+/// are read when a person asks, so until then the strip offers the read.
 function ActivityStrip({
   events,
+  activity,
+  onRead,
   titleOf,
   onShowAll,
   showingAll,
 }: {
   events: readonly WorkGraphWireEvent[];
+  activity: WorkGraphActivityState;
+  onRead?: () => void;
   titleOf: (itemId: string) => string | undefined;
   onShowAll: () => void;
   showingAll: boolean;
@@ -637,6 +845,17 @@ function ActivityStrip({
   const minute = Math.floor(now / 60_000);
   const days = React.useMemo(() => workGraphActivityDays(events, minute * 60_000, 7), [events, minute]);
   const latest = events.slice(0, 2);
+  const offer = activityOffer(activity, onRead);
+  if (offer) {
+    return (
+      <div className="workgraph-strip is-unread" data-testid="workgraph-activity-strip">
+        <div className="workgraph-strip__chart">
+          <span className="workgraph-strip__label">Activity</span>
+        </div>
+        <div className="workgraph-strip__latest">{offer}</div>
+      </div>
+    );
+  }
   return (
     <div className="workgraph-strip" data-testid="workgraph-activity-strip">
       <div className="workgraph-strip__chart">
@@ -648,7 +867,7 @@ function ActivityStrip({
         </span>
       </div>
       <div className="workgraph-strip__latest">
-        {latest.length === 0 ? <span className="workgraph-strip__none">No activity yet</span> : latest.map((event, index) => (
+        {latest.length === 0 ? <span className="workgraph-strip__none">{noActivityText(activity)}</span> : latest.map((event, index) => (
           <span key={`${event.seq ?? index}`} className="workgraph-strip__event">
             <span className="workgraph-strip__sentence">{workGraphEventSentence(event, { titleOf, directory })}</span>
             {" · "}
@@ -659,6 +878,20 @@ function ActivityStrip({
           <Button size="sm" variant="ghost" className="workgraph-strip__all" aria-pressed={showingAll} data-testid="workgraph-activity-all" onClick={onShowAll}>
             {showingAll ? "Hide activity" : `Show all activity (${events.length})`}
           </Button>
+        ) : null}
+        {onRead ? (
+          <span className="workgraph-strip__asof">
+            {activity.readAt !== null ? <>read <RelativeTime value={new Date(activity.readAt).toISOString()} />{" · "}</> : null}
+            <Button
+              size="sm"
+              variant="ghost"
+              data-testid="workgraph-activity-reread"
+              disabled={activity.state === "reading"}
+              onClick={onRead}
+            >
+              {activity.state === "reading" ? "Reading…" : "Read again"}
+            </Button>
+          </span>
         ) : null}
       </div>
     </div>
@@ -699,6 +932,9 @@ export function WorkGraphPanel({
   data,
   canManage,
   onRefresh,
+  onWantFinished,
+  onKeepItem,
+  onReadActivity,
   onClaim,
   onClose,
   onRelease,
@@ -713,13 +949,20 @@ export function WorkGraphPanel({
   const now = useNow();
   const [density, setDensity] = usePanelDensity("workgraph");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("workgraph");
+  // Whether the items include finished ones. A host that reads the working
+  // set alone says so, with the runtime's counts of the finished items.
+  const finishedHeld = data.finishedHeld !== false;
   const model = React.useMemo(
-    () => buildWorkGraphModel({ items: data.items, edges: data.edges, attention: data.attention, readyItemIds: data.readyItemIds }),
-    [data.items, data.edges, data.attention, data.readyItemIds],
-  );
-  const rows = React.useMemo(
-    () => buildWorkGraphPanelTree(data.items, data.edges),
-    [data.items, data.edges],
+    () => buildWorkGraphModel({
+      items: data.items,
+      edges: data.edges,
+      attention: data.attention,
+      readyItemIds: data.readyItemIds,
+      capturedAt: data.capturedAt,
+      finishedHeld,
+      liveComplete: data.liveComplete !== false,
+    }),
+    [data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld, data.liveComplete],
   );
   const blockers = React.useMemo(
     () => workGraphBlockersOf(data.items, data.edges),
@@ -727,8 +970,33 @@ export function WorkGraphPanel({
   );
   const measureRef = React.useRef<HTMLDivElement | null>(null);
   const width = useMeasuredWidth(measureRef);
+  // What is shown: open work unless the person asks for finished items too,
+  // narrowed by their filters. Both views draw from the same set.
+  const [filter, setFilterState] = React.useState<WorkGraphFilter>(workGraphFilterMemory);
+  const setFilter = (next: WorkGraphFilter) => {
+    workGraphFilterMemory = next;
+    setFilterState(next);
+  };
   const [viewChoice, setViewChoice] = React.useState<WorkGraphViewMode | null>(workGraphViewModeMemory);
-  const viewMode: WorkGraphViewMode = viewChoice ?? workGraphDefaultView(width, model.items.size);
+  const [selectedId, setSelectedId] = React.useState<string | null>(null);
+  // A selection that left the snapshot closes its drawer.
+  const selected = selectedId && model.items.has(selectedId) ? selectedId : null;
+  // The selected item stays in the Graph whatever the filters hide (a link
+  // from another panel can open a finished item).
+  const keptId = viewChoice === "tree" ? null : selected;
+  // The finished items the model does not hold: the runtime's counts of
+  // them (null: it gave none). Undefined while the model holds them.
+  const unheld = finishedHeld ? undefined : data.finishedCounts ?? null;
+  const shownView = React.useMemo(
+    () => applyWorkGraphFilter(model, filter, { directory, keep: keptId ? [keptId] : [], unheld }),
+    [model, filter, directory, keptId, unheld],
+  );
+  const outline = React.useMemo(() => workGraphOutlineRows(model, shownView), [model, shownView]);
+  const rows = React.useMemo<WorkGraphPanelTreeRow[]>(
+    () => outline.map((row) => ({ item: model.items.get(row.id)!.item, itemId: row.id, depth: row.depth })),
+    [outline, model],
+  );
+  const viewMode: WorkGraphViewMode = viewChoice ?? workGraphDefaultView(width, shownView.shown.size);
   const setViewMode = (mode: WorkGraphViewMode) => {
     workGraphViewModeMemory = mode;
     setViewChoice(mode);
@@ -740,17 +1008,8 @@ export function WorkGraphPanel({
     workGraphCriticalPathMemory = on;
     setCriticalChoice(on);
   };
-  const [showDone, setShowDoneState] = React.useState(workGraphShowDoneMemory);
-  const setShowDone = (on: boolean) => {
-    workGraphShowDoneMemory = on;
-    setShowDoneState(on);
-  };
-  const [showCancelled, setShowCancelledState] = React.useState(workGraphShowCancelledMemory);
-  const setShowCancelled = (on: boolean) => {
-    workGraphShowCancelledMemory = on;
-    setShowCancelledState(on);
-  };
-  // The graph's legend, in the header menu: which link kinds are drawn.
+  // The graph's legend, in the header menu: which link kinds are drawn, and
+  // whether links between goals are drawn for every item or the selected one.
   const [hiddenRelations, setHiddenRelationsState] = React.useState<readonly VizRelation[]>(workGraphHiddenRelationsMemory);
   const showRelation = (relation: VizRelation, shown: boolean) => {
     const next = shown
@@ -759,25 +1018,102 @@ export function WorkGraphPanel({
     workGraphHiddenRelationsMemory = next;
     setHiddenRelationsState(next);
   };
-  const [selectedId, setSelectedId] = React.useState<string | null>(null);
+  const [allLinks, setAllLinksState] = React.useState(workGraphAllLinksMemory);
+  const setAllLinks = (on: boolean) => {
+    workGraphAllLinksMemory = on;
+    setAllLinksState(on);
+  };
   const [activityOpen, setActivityOpen] = React.useState(false);
-  const [unfolded, setUnfolded] = React.useState<ReadonlySet<string>>(() => new Set());
   const [allRows, setAllRows] = React.useState(false);
-  // A selection that left the snapshot closes its drawer.
-  const selected = selectedId && model.items.has(selectedId) ? selectedId : null;
+  // The Graph focused on one item's dependencies; an item that left the
+  // snapshot ends the focus.
+  const [focusChoice, setFocusChoice] = React.useState<string | null>(null);
+  const focusId = focusChoice && model.items.has(focusChoice) ? focusChoice : null;
   const select = (itemId: string | null) => {
     setSelectedId(itemId);
     if (itemId) setActivityOpen(false);
+  };
+  // An item's dependencies, opened from its drawer. They are a picture, so
+  // the drawer gives way where it does not sit beside the picture: on a pane
+  // too narrow for both the drawer lies over the picture's right, or over
+  // all of it. Where there is room the drawer stays beside it. A card of the
+  // picture opens its item's drawer again.
+  const showDependencies = (itemId: string | null) => {
+    if (itemId !== null && drawerLayoutCoversMain(measureRef.current?.closest(".workgraph"))) select(null);
+    setFocusChoice(itemId);
   };
   // A link elsewhere opened an item (spec A4.7): the Graph shows it selected,
   // with its drawer, and pans it into view.
   const [revealRequest, setRevealRequest] = React.useState<{ id: string } | null>(null);
   const focusWorkItem = (itemId: string) => {
     setViewMode("graph");
+    setFocusChoice(null);
     select(itemId);
     setRevealRequest({ id: itemId });
   };
   useNavigationFocus("work-item", focusWorkItem);
+  // This pane's name for its host, which may hold several panes' wishes.
+  const pane = React.useId();
+  // The item a person has open, whether or not the read holds it. The host
+  // keeps it among the items by reading it by its id when they lack it (it
+  // finished while it was open, or a link named a finished item), so its
+  // drawer stays open and no finished row is read for it.
+  const toldKeep = React.useRef<string | null | undefined>(undefined);
+  React.useEffect(() => {
+    if (toldKeep.current === selectedId) return;
+    toldKeep.current = selectedId;
+    onKeepItem?.(selectedId, pane);
+  }, [selectedId, onKeepItem, pane]);
+  // A goal whose finished items were opened and that the ledger no longer
+  // holds (another team's ledger, a goal that is gone) is dropped: nothing
+  // on screen could close it, and it would keep finished rows being read.
+  const loadedOnce = Boolean(data.capturedAt);
+  const openedHeld = React.useMemo(
+    () => filter.openedGoals.filter((id) => model.items.has(id)),
+    [filter.openedGoals, model],
+  );
+  React.useEffect(() => {
+    if (!loadedOnce || openedHeld.length === filter.openedGoals.length) return;
+    setFilter({ ...filter, openedGoals: openedHeld });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadedOnce, openedHeld, filter]);
+  // The host reads finished rows while a person asks for them: all of them,
+  // or one goal's.
+  const wantFinished = filter.showFinished || openedHeld.length > 0;
+  const toldWantFinished = React.useRef<boolean | null>(null);
+  React.useEffect(() => {
+    if (toldWantFinished.current === wantFinished) return;
+    toldWantFinished.current = wantFinished;
+    onWantFinished?.(wantFinished, pane);
+  }, [wantFinished, onWantFinished, pane]);
+  // A pane that closes takes its wishes with it.
+  const hostCalls = React.useRef({ onWantFinished, onKeepItem });
+  hostCalls.current = { onWantFinished, onKeepItem };
+  React.useEffect(() => () => {
+    hostCalls.current.onWantFinished?.(false, pane);
+    hostCalls.current.onKeepItem?.(null, pane);
+  }, [pane]);
+  // An item the host could not read by its id is not there for this person:
+  // the pane lets go of it, and the host stops asking.
+  const unreadable = data.unreadableItemIds;
+  React.useEffect(() => {
+    if (selectedId && unreadable?.includes(selectedId)) setSelectedId(null);
+  }, [selectedId, unreadable]);
+  // The ledger's events: read when a person asks for the activity or opens
+  // an item, never with the items. A host that hands events over itself
+  // (no `activity`) is asked for nothing.
+  const activity = data.activity ?? HOST_READ_ACTIVITY;
+  const readActivity = data.activity && onReadActivity ? onReadActivity : undefined;
+  React.useEffect(() => {
+    if (!selected || !readActivity || activity.state === "reading") return;
+    if (activity.readAt !== null && Date.now() - activity.readAt < WORKGRAPH_ACTIVITY_FRESH_MS) return;
+    readActivity();
+    // Once for each item a person opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected]);
+  const visibleSet = shownView.shown;
+  const contextSet = shownView.context;
+  const openedGoals = React.useMemo(() => new Set(filter.openedGoals), [filter.openedGoals]);
 
   const shellProps = {
     className: "workgraph",
@@ -820,10 +1156,32 @@ export function WorkGraphPanel({
   // (and nothing failed) the panel is loading.
   const loaded = Boolean(data.capturedAt);
   const loading = !loaded && !data.error && !data.denied
-    && rows.length === 0 && data.attention.length === 0 && data.events.length === 0;
+    && model.items.size === 0 && data.attention.length === 0 && data.events.length === 0;
   const capturedLabel = formatWorkGraphTimestamp(data.capturedAt, { date: true, seconds: true });
   const counts = model.counts;
-  const showFigures = !data.denied && !loading && model.items.size > 0;
+  // The finished items of the ledger: the model's own while it holds their
+  // rows; otherwise the runtime's counts, which say how many finished and
+  // how many of those failed (`known` false: it gave none).
+  const finishedFigures = finishedHeld
+    ? { total: counts.completed + counts.cancelled + counts.failed, failed: counts.failed, known: true }
+    : data.finishedCounts
+      ? { ...data.finishedCounts, known: true }
+      : { total: 0, failed: 0, known: false };
+  const finishedTotal = finishedFigures.total;
+  // The unfinished items held. (While finished rows are not held the model
+  // may still hold a finished item: the one a person has open.)
+  const liveCount = counts.total - counts.completed - counts.cancelled - counts.failed;
+  const ledgerTotal = finishedHeld ? counts.total : liveCount + finishedTotal;
+  /// The ledger holds something: an item here, or finished ones not held
+  /// (which may exist when the runtime did not count them).
+  const ledgerHasItems = model.items.size > 0 || finishedTotal > 0 || (loaded && !finishedFigures.known);
+  /// Finished rows were asked for and are not held yet.
+  const finishedPending = wantFinished && !finishedHeld;
+  const showFigures = !data.denied && !loading && ledgerHasItems;
+  const narrowed = workGraphFilterNarrows(filter);
+  const nothingShown = shownView.shown.size === 0;
+  /// The body shows items (a view of them), not a state on its own.
+  const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;
 
   // ── Outline: goals as cards, plain roots in Other work ────────────────
   const visibleCount = allRows ? rows.length : Math.min(rows.length, WORKGRAPH_OUTLINE_ROW_CAP);
@@ -837,19 +1195,47 @@ export function WorkGraphPanel({
   }
   const bindingsOf = (itemId: string) => bindingsByItem.get(itemId) || [];
   const renderedIds = new Set(rows.slice(0, visibleCount).map((row) => row.itemId));
+  // Agents on goals the Outline has no card for: a goal outside the read, or
+  // one past the row cap. The agents of a goal the filters hide are not
+  // listed here: they are on its card when the goal is shown.
   const otherAttention = data.attention.filter((binding) => {
     const itemId = binding.work_ref?.item_id;
-    return !itemId || !renderedIds.has(itemId);
+    if (!itemId || !model.items.has(itemId)) return true;
+    return visibleSet.has(itemId) && !renderedIds.has(itemId);
   });
   // A root with descendants or attention is a goal and gets a card; other
   // roots are plain work items in one list.
   const isGoal = (group: WorkGraphGoalGroup) =>
-    group.progress.total > 0 || group.children.length > 0 || bindingsByItem.has(group.root.itemId);
+    model.items.get(group.root.itemId)?.isGoal === true
+    || group.children.length > 0
+    || bindingsByItem.has(group.root.itemId);
   const goals = groups.filter(isGoal);
   const looseItems = groups.filter((group) => !isGoal(group));
-  const goalDone = (group: WorkGraphGoalGroup) =>
-    isWorkGraphTerminal(group.root.item.status || "open")
-    && group.children.every((row) => isWorkGraphTerminal(row.item.status || "open"));
+  const frameById = new Map(model.frames.map((frame) => [frame.id, frame]));
+  const isContext = (itemId: string) => contextSet.has(itemId);
+  /// A finished goal is listed by its card alone, also once finished items
+  /// are shown, until the person opens it.
+  const goalFolded = (goalId: string) =>
+    filter.showFinished && frameById.get(goalId)?.state === "done" && !openedGoals.has(goalId);
+  /// What a goal's card offers for the finished items under it: nothing
+  /// while a filter narrows the list (they would not match it anyway).
+  /// `hidden` is null while the finished rows are not held: the card then
+  /// offers to read them, without a count.
+  const goalFinished = (goalId: string): { hidden: number | null; opened: boolean; onToggle: () => void } | null => {
+    if (narrowed) return null;
+    const frame = frameById.get(goalId);
+    if (!frame) return null;
+    const opened = openedGoals.has(goalId);
+    const onToggle = () => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !opened));
+    if (!finishedHeld) {
+      // No finished item anywhere: nothing to offer.
+      if (finishedFigures.known && finishedTotal === 0) return null;
+      return { hidden: null, opened, onToggle };
+    }
+    const finished = frame.allItemIds.filter((id) => isWorkGraphTerminal(model.items.get(id)?.status ?? "open")).length;
+    if (finished === 0 || (filter.showFinished && frame.state !== "done")) return null;
+    return { hidden: finished, opened, onToggle };
+  };
   const bindingSubject = (binding: WorkGraphWireBinding): React.ReactNode => {
     const itemId = binding.work_ref?.item_id;
     if (!itemId) return undefined;
@@ -879,6 +1265,19 @@ export function WorkGraphPanel({
       testId="workgraph-activity"
     />
   );
+  // The activity as a list: the offer to read the ledger's events until a
+  // read answered, then the events, or what a read that gave none says.
+  const activityUnread = activityOffer(activity, readActivity);
+  const activityBody = activityUnread
+    ? <p className="workgraph__activity-offer">{activityUnread}</p>
+    : (
+      <>
+        {data.events.length ? activityList : <EmptyState inline title={noActivityText(activity)} />}
+        {data.events.length && activity.cut ? (
+          <p className="workgraph__activity-note">Newer activity may exist than was read.</p>
+        ) : null}
+      </>
+    );
 
   let content: React.ReactNode;
   if (data.denied) {
@@ -894,7 +1293,7 @@ export function WorkGraphPanel({
     content = viewChoice === "graph"
       ? <LoadingState variant="graph" label="Loading work items" />
       : <LoadingState variant="cards" rows={3} label="Loading work items" />;
-  } else if (!loaded && data.error && rows.length === 0) {
+  } else if (!loaded && data.error && model.items.size === 0) {
     content = (
       <EmptyState
         kind="error"
@@ -903,7 +1302,7 @@ export function WorkGraphPanel({
         details={[{ label: "Error", value: data.error, plain: true }]}
       />
     );
-  } else if (model.items.size === 0) {
+  } else if (!ledgerHasItems) {
     content = (
       <>
         <EmptyState
@@ -919,6 +1318,32 @@ export function WorkGraphPanel({
         ) : null}
       </>
     );
+  } else if (nothingShown && finishedPending) {
+    // Finished items were asked for and their rows are on the way.
+    content = <LoadingState variant="cards" rows={3} label="Reading finished items" />;
+  } else if (nothingShown) {
+    // The ledger holds items and none is shown: say why, and how to see them.
+    content = narrowed ? (
+      <EmptyState
+        kind="filtered"
+        illustration="search"
+        testId="workgraph-nothing-shown"
+        title="No work items match these filters"
+        action={<Button size="sm" onClick={() => setFilter(workGraphFilterCleared(filter))}>Clear filters</Button>}
+      />
+    ) : (
+      <EmptyState
+        illustration="work"
+        testId="workgraph-nothing-shown"
+        title="No open work"
+        body={shownView.hidden.total > 0
+          ? `Every item here is finished: ${plural(shownView.hidden.total, "finished item")} hidden.`
+          : "Finished items are hidden."}
+        action={(
+          <Button size="sm" onClick={() => setFilter(workGraphFilterShowFinished(filter, true))}>Show finished items</Button>
+        )}
+      />
+    );
   } else if (viewMode === "graph") {
     content = (
       <WorkGraphGraphView
@@ -926,12 +1351,18 @@ export function WorkGraphPanel({
         edges={data.edges}
         attention={data.attention}
         events={data.events}
+        activity={data.activity}
         readyItemIds={data.readyItemIds}
         model={model}
         selectedId={selected ?? undefined}
         onSelect={select}
-        showDone={showDone}
-        showCancelled={showCancelled}
+        visible={visibleSet}
+        context={contextSet}
+        openedGoals={openedGoals}
+        onToggleGoal={(goalId) => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !openedGoals.has(goalId)))}
+        focusId={focusId}
+        onFocus={showDependencies}
+        crossFrameLinks={allLinks ? "all" : "selected"}
         highlightCriticalPath={highlightCriticalPath}
         // Narrow panes draw compact cards (168 x 36) whatever the density.
         density={density === "compact" || (width !== null && width < 600) ? "compact" : "comfortable"}
@@ -944,6 +1375,8 @@ export function WorkGraphPanel({
         footer={(
           <ActivityStrip
             events={data.events}
+            activity={activity}
+            onRead={readActivity}
             titleOf={titleOf}
             showingAll={activityOpen && !selected}
             onShowAll={() => {
@@ -956,34 +1389,34 @@ export function WorkGraphPanel({
           title: "Activity",
           testId: "workgraph-activity-drawer",
           onClose: () => setActivityOpen(false),
-          content: data.events.length ? activityList : <EmptyState inline title="No activity yet" />,
+          content: activityBody,
         } : null}
       />
     );
   } else {
-    content = (
+    const openItem = (itemId: string) => select(selected === itemId ? null : itemId);
+    const outlineList = (
       <div className="workgraph__outline">
         {goals.length ? (
           <div className="workgraph__goals">
             {goals.map((group) => {
-              const done = goalDone(group);
-              const collapsed = done && !showDone && !unfolded.has(group.root.itemId);
+              const goalId = group.root.itemId;
+              // A finished goal keeps its items folded until it is opened.
+              const listed = goalFolded(goalId) ? { ...group, children: [] } : group;
               return (
                 <GoalCard
-                  key={group.root.itemId}
-                  group={group}
+                  key={goalId}
+                  group={listed}
                   model={model}
-                  bindings={bindingsOf(group.root.itemId)}
+                  context={isContext(goalId)}
+                  isContext={isContext}
+                  selectedId={selected}
+                  onOpen={openItem}
+                  bindings={bindingsOf(goalId)}
                   bindingsOf={bindingsOf}
                   blockers={blockers}
                   canManage={canManage}
-                  collapsed={collapsed}
-                  onToggle={() => setUnfolded((current) => {
-                    const next = new Set(current);
-                    if (next.has(group.root.itemId)) next.delete(group.root.itemId);
-                    else next.add(group.root.itemId);
-                    return next;
-                  })}
+                  finished={goalFinished(goalId)}
                   handlers={handlers}
                   bindingHandlers={handlers}
                   goalRevisionOf={goalRevisionOf}
@@ -999,7 +1432,11 @@ export function WorkGraphPanel({
                 <ItemRow
                   key={group.root.itemId}
                   row={group.root}
+                  context={isContext(group.root.itemId)}
+                  selected={selected === group.root.itemId}
+                  onOpen={openItem}
                   blockers={blockers.get(group.root.itemId)}
+                  waitsUnseen={model.items.get(group.root.itemId)?.waitsUnseen}
                   bindings={[]}
                   canManage={canManage}
                   handlers={handlers}
@@ -1022,10 +1459,56 @@ export function WorkGraphPanel({
             {attentionList(otherAttention)}
           </PanelSection>
         ) : null}
-        <PanelSection label="Activity" count={data.events.length || null} className="workgraph__activity">
-          {data.events.length === 0 ? <EmptyState inline title="No activity yet" /> : activityList}
+        <PanelSection
+          label="Activity"
+          count={activityUnread ? null : data.events.length || null}
+          className="workgraph__activity"
+          action={!activityUnread && readActivity ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              data-testid="workgraph-activity-reread"
+              disabled={activity.state === "reading"}
+              onClick={readActivity}
+            >
+              {activity.state === "reading" ? "Reading…" : "Read again"}
+            </Button>
+          ) : undefined}
+        >
+          {activityBody}
         </PanelSection>
       </div>
+    );
+    // A row or a goal's title opens the item's drawer beside the list, the
+    // one the Graph opens: its description, what blocks it, what it
+    // unblocks, timing, evidence and actions.
+    content = (
+      <DrawerLayout
+        className="workgraph__split"
+        main={outlineList}
+        drawer={selected ? (
+          <WorkGraphItemDrawer
+            model={model}
+            itemId={selected}
+            items={data.items}
+            events={data.events}
+            activity={data.activity}
+            canManage={canManage}
+            handlers={handlers}
+            onSelect={select}
+            // The dependencies are a picture: the Graph draws them.
+            onFocus={(itemId) => {
+              showDependencies(itemId);
+              setViewMode("graph");
+            }}
+          />
+        ) : null}
+        open={Boolean(selected)}
+        onClose={() => select(null)}
+        persistKey="workgraph"
+        backLabel="Back to the outline"
+        testId="workgraph-outline-layout"
+      />
     );
   }
 
@@ -1035,10 +1518,10 @@ export function WorkGraphPanel({
     : loading
       ? [{ key: "loading", text: "Loading work items", announce: false }]
       : [
-        { key: "items", text: plural(counts.total, "item") },
+        { key: "items", text: finishedFigures.known ? plural(ledgerTotal, "item") : plural(liveCount, "open item") },
         counts.inProgress ? { key: "in-progress", text: `${counts.inProgress} in progress`, tone: "live" } : null,
         counts.blocked ? { key: "blocked", text: `${counts.blocked} blocked`, tone: "warn" } : null,
-        counts.failed ? { key: "failed", text: `${counts.failed} failed`, tone: "crit" } : null,
+        finishedFigures.failed ? { key: "failed", text: `${finishedFigures.failed} failed`, tone: "crit" } : null,
         counts.ready ? { key: "ready", text: `${counts.ready} ready`, tone: "ok" } : null,
         // Under 480 px the strip folds to four figures: TO FINISH moves here.
         width !== null && width < 480 && chainLength > 0
@@ -1046,22 +1529,6 @@ export function WorkGraphPanel({
           : null,
       ];
   const viewOptions: MenuEntry[] = [
-    {
-      kind: "checkbox",
-      id: "show-done",
-      label: "Show done goals",
-      checked: showDone,
-      onChange: setShowDone,
-      testId: "workgraph-menu:show-done",
-    },
-    {
-      kind: "checkbox",
-      id: "show-cancelled",
-      label: "Show cancelled",
-      checked: showCancelled,
-      onChange: setShowCancelled,
-      testId: "workgraph-menu:show-cancelled",
-    },
     {
       kind: "checkbox",
       id: "critical-path",
@@ -1073,7 +1540,8 @@ export function WorkGraphPanel({
     },
   ];
   // The legend's work, without a chip on the picture: the Graph's link kinds
-  // (the ones it has) can be hidden and shown again here.
+  // (the ones it has) can be hidden and shown again here, and the links
+  // between goals drawn for every item instead of the selected one.
   if (viewMode === "graph") {
     const present = new Set<VizRelation>(model.links.map((link) => link.relation));
     const toggles = WORKGRAPH_LINK_TOGGLES.filter((toggle) => present.has(toggle.relation));
@@ -1089,8 +1557,82 @@ export function WorkGraphPanel({
           testId: `workgraph-menu:links-${toggle.relation}`,
         });
       }
+      viewOptions.push({
+        kind: "checkbox",
+        id: "links-between-goals",
+        label: "Draw every link between goals",
+        checked: allLinks,
+        onChange: setAllLinks,
+        testId: "workgraph-menu:links-between-goals",
+      });
     }
   }
+  // ── Filters ──────────────────────────────────────────────────────────
+  const showFilters = !data.denied && !loading && ledgerHasItems;
+  const ledgerNotice = data.denied
+    ? null
+    : workGraphLedgerNotice(
+      {
+        truncated: data.truncated === true,
+        total: data.total ?? null,
+        liveTotal: data.liveTotal ?? null,
+        liveComplete: data.liveComplete === true,
+        finishedHeld,
+      },
+      data.items.length,
+      counts.completed + counts.cancelled + counts.failed,
+    );
+  const facetMenu = (
+    kind: "holder" | "label",
+    word: string,
+    facets: readonly WorkGraphFacet[],
+    chosen: readonly string[],
+  ): React.ReactNode => {
+    // A chosen value the ledger no longer offers stays in the menu, so it
+    // can be unticked.
+    const listed = [...facets, ...chosen.filter((id) => !facets.some((facet) => facet.id === id)).map((id) => ({
+      id,
+      label: id === WORKGRAPH_NOBODY ? "Unassigned" : id,
+      count: 0,
+    }))];
+    if (listed.length === 0) return null;
+    const names = chosen.map((id) => listed.find((facet) => facet.id === id)?.label ?? id);
+    const key = kind === "holder" ? "holders" : "labels";
+    return (
+      <OverflowMenu
+        label={`Filter by ${word.toLowerCase()}`}
+        placement="bottom-start"
+        testId={`workgraph-filter-${kind}-menu`}
+        items={listed.map((facet) => ({
+          kind: "checkbox" as const,
+          id: `${kind}:${facet.id}`,
+          label: (
+            <span className="workgraph__facet-entry">
+              <span className="workgraph__facet-name">{facet.label}</span>
+              <span className="cc-count">{facet.count}</span>
+            </span>
+          ),
+          textValue: facet.label,
+          checked: chosen.includes(facet.id),
+          onChange: (on: boolean) => setFilter(workGraphFilterToggle(filter, key, facet.id, on)),
+          testId: `workgraph-filter-${kind}:${facet.id === WORKGRAPH_NOBODY ? "unassigned" : facet.id}`,
+        }))}
+        renderTrigger={(props) => (
+          <button
+            type="button"
+            {...props}
+            className={cx("cc-filter-chip", "workgraph__facet", chosen.length > 0 && "is-pressed")}
+            data-testid={`workgraph-filter-${kind}`}
+          >
+            <span className="cc-filter-chip__label">
+              {chosen.length === 0 ? word : `${word}: ${names[0]}${names.length > 1 ? ` +${names.length - 1}` : ""}`}
+            </span>
+            <KitGlyph name="chevron" className="cc-filter-chip__glyph" />
+          </button>
+        )}
+      />
+    );
+  };
   const doneToday = (() => {
     const start = startOfToday(now);
     let count = 0;
@@ -1157,23 +1699,54 @@ export function WorkGraphPanel({
       />
       {showFigures ? (
         <GlanceStrip ariaLabel="Work at a glance" testId="workgraph-glance" className="workgraph__glance">
-          <FigureTile
-            hero
-            label="Done"
-            value={counts.completed}
-            of={counts.total}
-            meter={(
-              <ProgressRing
-                done={counts.completed}
-                inProgress={counts.inProgress}
-                blocked={counts.blocked}
-                total={counts.total}
-                size={24}
-              />
-            )}
-            foot={doneToday ? `+${doneToday} today` : "none today"}
-            testId="workgraph-glance:done"
-          />
+          {finishedHeld ? (
+            <FigureTile
+              hero
+              label="Done"
+              value={counts.completed}
+              of={ledgerTotal}
+              meter={(
+                <ProgressRing
+                  done={counts.completed}
+                  inProgress={counts.inProgress}
+                  blocked={counts.blocked}
+                  total={ledgerTotal}
+                  size={24}
+                />
+              )}
+              foot={doneToday ? `+${doneToday} today` : "none today"}
+              testId="workgraph-glance:done"
+            />
+          ) : finishedFigures.known ? (
+            // The finished rows are not held: the runtime says how many items
+            // finished and how many of those failed, not how each one ended.
+            <FigureTile
+              hero
+              label="Finished"
+              value={finishedTotal}
+              of={ledgerTotal}
+              meter={(
+                <ProgressRing
+                  done={finishedTotal - finishedFigures.failed}
+                  inProgress={counts.inProgress}
+                  blocked={counts.blocked}
+                  total={ledgerTotal}
+                  size={24}
+                />
+              )}
+              foot={finishedFigures.failed ? `${finishedFigures.failed} failed` : "none failed"}
+              testId="workgraph-glance:done"
+            />
+          ) : (
+            // The runtime did not count the finished items: the open ones lead.
+            <FigureTile
+              hero
+              label="Open"
+              value={liveCount}
+              foot="finished items are not counted"
+              testId="workgraph-glance:done"
+            />
+          )}
           <FigureTile
             label="In progress"
             tone="live"
@@ -1229,12 +1802,64 @@ export function WorkGraphPanel({
           />
         </GlanceStrip>
       ) : null}
-      {data.truncated && !data.denied ? (
+      {ledgerNotice ? (
         <Notice tone="warn" flush testId="workgraph-truncated">
-          {typeof data.total === "number" && data.total > data.items.length
-            ? `Showing ${data.items.length} of ${data.total} items. The figures count the ones shown.`
-            : `Showing the first ${data.items.length} items; the runtime holds more. The figures count the ones shown.`}
+          {ledgerNotice}
         </Notice>
+      ) : null}
+      {showFilters ? (
+        <div className="workgraph__filters">
+          <FilterBar
+            testId="workgraph-filters"
+            ariaLabel="Filter work items"
+            className="workgraph__filterbar"
+            search={{
+              label: "Search work items",
+              value: filter.text,
+              onChange: (text) => setFilter({ ...filter, text }),
+              placeholder: "Search work items",
+              testId: "workgraph-search",
+            }}
+            chips={shownView.statuses.map((chip) => ({
+              key: chip.id,
+              label: chip.label,
+              count: chip.count,
+              pressed: filter.statuses.includes(chip.id),
+              tone: WORKGRAPH_CHIP_TONES[chip.id],
+              onToggle: (on: boolean) => setFilter(workGraphFilterToggle(filter, "statuses", chip.id, on)),
+              testId: `workgraph-filter:${chip.id}`,
+            }))}
+            modified={narrowed}
+            onClear={() => setFilter(workGraphFilterCleared(filter))}
+            clearTestId="workgraph-filters-clear"
+          >
+            {facetMenu("holder", "Holder", shownView.holders, filter.holders)}
+            {facetMenu("label", "Label", shownView.labels, filter.labels)}
+          </FilterBar>
+          <div className="workgraph__scope">
+            <span className="workgraph__scope-text" data-testid="workgraph-scope" aria-live="polite">
+              {/* Finished items asked for, their rows not here yet: no
+                  count of them stands until the read answers. */}
+              {finishedPending && filter.showFinished
+                ? `${plural(shownView.inScope, "open item")} · reading finished items…`
+                : workGraphScopeText(shownView, filter)}
+            </span>
+            {shownView.finished > 0 || shownView.hidden.unknown || filter.showFinished ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-pressed={filter.showFinished}
+                title={filter.showFinished
+                  ? "Hide completed, cancelled and failed items again"
+                  : "Show completed, cancelled and failed items too"}
+                data-testid="workgraph-show-finished"
+                onClick={() => setFilter(workGraphFilterShowFinished(filter, !filter.showFinished))}
+              >
+                {filter.showFinished ? "Hide finished" : "Show finished"}
+              </Button>
+            ) : null}
+          </div>
+        </div>
       ) : null}
       {/* A failed refresh keeps the last items on screen; its error is a
           toast over the body, so it never moves the header controls or the
@@ -1249,9 +1874,15 @@ export function WorkGraphPanel({
       <PanelBody
         className={cx(
           "workgraph__body",
-          viewMode === "graph" && model.items.size > 0 && !data.denied && !loading && "is-graph",
-          // A state on its own (no access, failed, nothing yet) sits mid-pane.
-          (data.denied || (!loading && model.items.size === 0 && data.attention.length === 0)) && "is-state",
+          // The Graph, and the Outline beside its drawer, fill the body and
+          // scroll inside it.
+          showsItems && viewMode === "graph" && "is-graph",
+          showsItems && viewMode !== "graph" && "is-split",
+          // A state on its own (no access, failed, nothing yet, nothing
+          // shown) sits mid-pane.
+          (data.denied
+            || (!loading && model.items.size === 0 && (ledgerHasItems || data.attention.length === 0))
+            || (!loading && model.items.size > 0 && nothingShown)) && "is-state",
         )}
       >
         <div ref={measureRef} className="workgraph__measure" aria-hidden="true" />

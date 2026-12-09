@@ -594,6 +594,11 @@ It lints the library test target of each crate in its
 lane's `CARGO_INCREMENTAL` says: without its dependency graph rustc numbers
 every task of that compilation afresh, and Clippy over that target passes a
 32-bit limit about an hour in (`assertion failed: value <= 0xFFFF_FF00`).
+So the wrapper stays when a Clippy job is left without sccache (the release
+could not be downloaded, or its server did not start): the setup action
+empties `RUSTC_WRAPPER` only for a job whose wrapper is sccache itself, and
+gives a job with a wrapper of its own a pass-through at `SCCACHE_PATH` that
+runs each compiler command.
 
 Reader rows. Some tests read files that belong to no crate: the rkat
 doc-example test walks `docs/`, the machine-authority docs alignment test

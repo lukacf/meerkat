@@ -132,6 +132,20 @@ describe("AlertCard", () => {
     expect(button(view).disabled).toBe(false);
   });
 
+  it("offers no button in Not confirmed while the list is out of date: nothing is sent on such a list", () => {
+    // The read after the lost answer failed too, or no list was read for a
+    // while: the card still says that the acknowledgement is not confirmed,
+    // and it offers nothing whose press would do nothing.
+    for (const readFailed of [true, false]) {
+      const { view, card } = show({ decision: { phase: "failed", error: "network down" }, resourceStatus: "stale", readFailed });
+      expect(card.dataset.state).toBe("failed");
+      expect(view.getByRole("status").textContent).toBe("Not confirmed");
+      expect(sentence(view)).toBe("The Console could not confirm that your acknowledgement arrived. If this alert is still listed after the next refresh, acknowledge it again.");
+      expect(button(view).disabled).toBe(true);
+      cleanup();
+    }
+  });
+
   it("shows the gateway's refusal in the alert's words, with the gateway's own sentence behind Details", () => {
     const refusal = { kind: "not_accepted" as const, words: ALERT_REFUSAL_WORDS.not_accepted, detail: "gating decision failed" };
     const { view, card } = show({ decision: { phase: "refused", refusal, error: refusal.words } });

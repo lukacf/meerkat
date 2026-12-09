@@ -1131,6 +1131,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `placed_completion_lifecycle_intent_matches_quiesce`
 - `placed_completion_lifecycle_intent_owns_no_adaptive_custody`
 - `placed_completion_custody_is_input_and_sequence_injective`
+- `kickoff_starting_excludes_pending_and_cancelled`
 - `placed_kickoff_custody_sets_are_disjoint`
 - `placed_kickoff_custody_is_identity_and_input_injective`
 - `retained_placed_kickoff_correlations_are_injective_and_live`

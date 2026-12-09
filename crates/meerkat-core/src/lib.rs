@@ -201,6 +201,7 @@ pub mod structured_output;
 pub mod surface_metadata;
 pub mod time_compat;
 pub mod tool_application;
+mod tool_arguments_refusal;
 pub mod tool_bundle;
 pub mod tool_catalog;
 pub mod tool_consequence_policy;
@@ -748,6 +749,7 @@ pub use tool_application::{
     ToolApplicationIngress, ToolApplicationObservation, ToolApplicationObservationReader,
     ToolApplicationOperation, ToolApplicationRequest, ToolApplicationSettlement,
 };
+pub use tool_arguments_refusal::{RefusedToolArguments, ToolArgumentsRefusal};
 pub use tool_bundle::RegisteredToolBundleDispatcher;
 pub use tool_catalog::{
     ToolCallability, ToolCatalogCapabilities, ToolCatalogDeferredEligibility, ToolCatalogEntry,

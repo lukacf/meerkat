@@ -37,11 +37,20 @@ them.
 
 ### Breaking
 
+- **Custom callers of `MobMachineAuthority::recover_from_state` (behavior
+  change, not measured by the gate):** recovery now rejects an in-memory
+  `MobMachineState` that marks the same identity as Starting and also Pending
+  or Cancelled, with `RecoveredStateInvariantRejected`. Generated debug
+  validation checks the same invariant. Such a caller must reconstruct a valid
+  state before retrying. Normal mob resume rebuilds these phase sets from
+  journal events; the generated state has no Serde representation, and no
+  durable-store migration is needed for this check.
+
 - **Readers of `tool_catalog_search` results (behavior change, not measured by the gate):** `tool_catalog_search` answers permitted tools only. A tool the session's tool filters do not allow, or that a closed tool grant gate holds back, has no row in a search and is not counted in `total_matches`. Such a tool used to be returned with its name, its description and the status `blocked_by_filter`; that status is no longer produced, and neither the name nor the description of such a tool is in a search result (for a gated tool, the description could be read there before a grant and no longer can). The deferred-catalog notice and its typed delta do not offer a tool the filters do not allow: it is not announced as available, a tool that was never offered is never named, and a tool that was announced, is still deferred and is later disallowed is reported once as no longer available, as a tool its source dropped is. A search whose tool scope cannot be read names no entry: it returns no result and `temporarily_unavailable` as its `empty_result_status`, the same for every query, where it returned one row per deferrable entry. Tool load and call behaviour is unchanged: a load of such a tool is refused (`not_filterable`) and a call of it is refused by the session's tool policy, as before. The filters are the session's standing ones (the tools its model can use, an inherited ceiling, the launch tool policy, a staged filter). A single turn's overlay is not one of them, and neither the search, the notice nor the load consults it: in a turn whose overlay blocks a deferred tool, a search still finds the tool, the notice still offers it and a load made in that turn is accepted, while no request of that turn carries the tool's definition and a call of it in that turn answers `access_denied`. A reader of search results that looked for a `blocked_by_filter` row to learn that a tool is denied finds no row now; read a denial from the host's own tool policy.
 
 - **Rust hosts that write `SessionBuildOptions`, `AgentBuildConfig` or `MobToolsBuildArgs` in full:** `meerkat_core::service::SessionBuildOptions`, `meerkat::AgentBuildConfig` and `meerkat_core::service::MobToolsBuildArgs` each gain the public field `tool_discovery`, a `meerkat_core::ToolDiscovery`: what the host of a build says about tool discovery (whether the build's tools may wait behind the deferred tool catalog, and which of them are sent with every request all the same). A struct literal that names every field of one of the three no longer compiles until it names the new field (`tool_discovery: Default::default()` states nothing) or, for `SessionBuildOptions`, ends in `..Default::default()`; `AgentBuildConfig::new` sets the field and is unchanged for its callers. The value is set by host code only: it has no wire form, no tool sets it and nothing a model writes reaches it. Its default states nothing, and a build then does what it did.
 
-- **Rust hosts that write a mob profile's `ToolConfig` in full, or match it field by field:** `meerkat_mob::ToolConfig` gains the public field `discovery`, a `meerkat_mob::ToolDiscoveryConfig`: the profile's `[profiles.<name>.tools.discovery]` sub-table, with `mode` (`"deferred"` or `"inline"`, absent when the profile makes no choice) and `inline` (tool names). A struct literal that names every field no longer compiles until it names the new one (`discovery: Default::default()` states nothing) or ends in `..Default::default()`, and a pattern that names every field needs the new one or `..`. `ToolConfig::FIELD_NAMES` gains `"discovery"`. A profile without the sub-table serializes as it did, so a stored definition and a mobpack keep their bytes; a `mode` other than the two words refuses the definition. The mob's member build hands the sub-table to every build, a resume included, as its `tool_discovery`.
+- **Rust hosts that write a mob profile's `ToolConfig` in full, or match it field by field:** `meerkat_mob::ToolConfig` gains the public field `discovery`, a `meerkat_mob::ToolDiscoveryConfig`: the profile's `[profiles.<name>.tools.discovery]` sub-table, with `mode` (`"deferred"` or `"inline"`, absent when the profile makes no choice) and `inline` (tool names). A struct literal that names every field no longer compiles until it names the new one (`discovery: Default::default()` states nothing) or ends in `..Default::default()`, and a pattern that names every field needs the new one or `..`. `ToolConfig::FIELD_NAMES` gains `"discovery"`. A profile without the sub-table serializes as it did, so a stored definition and a mobpack keep their bytes; a `mode` other than the two words refuses the definition. The mob's member build hands every build of a member, a resume included, the sub-table of the member's profile in the definition as it stands then, as the build's `tool_discovery`. What the sub-table does is under Added.
 
 - **Rust hosts matching the MeerkatMachine kernel's `TransitionId` exhaustively:** `meerkat_machine_kernels::generated::meerkat::TransitionId` gains `DestroyUnbound`, after the last variant already published, `ResolveLiveContextAppendAmbiguousRevokedRunning`. No published variant moves. Add an arm for it, or a wildcard. It is the transition a destroy takes for a registration that holds no whole runtime binding (see Fixed).
 
@@ -196,7 +205,23 @@ them.
   further drop point, and a drop after a time reaches the `Unavailable`
   branch.
 
+- `meerkat-core`: `ToolArgumentsRefusal` and `RefusedToolArguments`, for a
+  tool call whose arguments are refused where they enter a session.
+  `ToolArgumentsRefusal` is the reason (`ReservedKey`, `NotJson`; the enum
+  is `#[non_exhaustive]`), and its text is what the model reads in the tool
+  error. `RefusedToolArguments` is one refused call: its id, the reason and
+  the size of its arguments in bytes; it holds nothing of the arguments. An
+  `AgentLlmClient` reports such calls with its response through
+  `LlmStreamResult::with_refused_tool_arguments`, and
+  `LlmStreamResult::refused_tool_arguments` reads the report; the stream
+  adapter of `meerkat-llm-core` reports the calls whose arguments it cannot
+  carry this way. The agent loop answers each reported call with an
+  invalid-arguments tool error in place of dispatching it. A consumer of an
+  `LlmStreamResult` that ignores the report gets, for such a call, a block
+  whose arguments are not an object and cannot be dispatched.
+
 - `tool_catalog_search` reads a query of several words. The query is split at whitespace and read without regard to case, and a deferred tool that holds at least one of the words in its name or description is found. A tool that holds the whole query as one phrase is listed first, then the tools that hold more of its words; tools that match alike keep catalog order. The limit is applied after that order, and `total_matches` counts every match. Until now the whole query was matched as one substring, so a query such as `calendar event` found a tool only where those two words stood next to each other. A query of one word answers what it answered before, in the same order. A query of several words separated by single spaces still lists first, in catalog order, the tools that hold it as one phrase, which are the rows it answered before; the tools that hold only some of its words follow. A query of whitespace alone lists every deferred tool, as an empty or absent query does; it used to match nothing. The search tool's description and the description of its `query` argument tell the model so. A mob member whose profile sets `mob = true` has no deferred catalog unless its `[profiles.<name>.tools.discovery]` section sets `mode = "deferred"`. Marking a callback tool deferred does not opt the member in. With the profile setting, eligible MCP tools and callbacks can wait under the existing thresholds while permitted mob and comms tools stay inline. Without it, the member is sent its previous tool definitions in every request. Meta announcement and remote/upcall tool compositions remain unsupported for deferred discovery. For a Rust host, `ToolScope::staged_session_filters` (`meerkat-core`) is new: it returns the session's staged tool filters composed, for a caller that asks about several names, and `staged_session_filters_allow_name` asks it for one.
+- **A mob profile states how its members' tools are offered.** The sub-table `[profiles.<name>.tools.discovery]` holds `mode` and `inline`. `mode = "inline"` sends every tool a member may use with every request and mounts no catalog control tool, whatever its tool sources report; while an MCP server is still connecting the member is told so in the same words as before, and the server's tools are in the request that follows its connection. `inline = [...]` names tools that are sent with every request although their source lets them wait behind the deferred tool catalog (an MCP server's tools, a host's own tools that it declares as deferrable); the rest of the member's tools that may wait still wait by the catalog's own rule (a single very small tool left over is sent with every request too), and a profile that pins every such tool leaves nothing behind the catalog. `mode = "deferred"` opts supported locally hosted mob members into deferred discovery: eligible MCP and host tools may wait when every composed source reports an exact catalog, while permitted mob and comms tools stay inline. Without that mode, members that mount mob tools keep their previous offering; Meta announcement and remote/upcall tool compositions remain unsupported for deferred discovery. The sub-table decides how a tool is offered and nothing about who may use it: `deny`, `read_only`, the grant gate and a spawn's tool policy apply as without it, and a tool the member may not use is in no request, in no search answer and refused at load. A name that no tool of the member carries pins nothing and is no error; a `mode` other than the two words refuses the definition; an unknown key of the sub-table is reported as an ignored key in a TOML definition and ignored without a report in JSON. The choice is the profile's as the mob definition holds it: every build of a member, a resume included, reads it from the member's profile in the definition as it stands then, whatever profile the member itself was built from (a spawn with a profile of its own, a profile recorded for the member, the portable form an adopted identity is sealed in), as for the deny list; only a member whose profile is not in the definition keeps what the profile it was built from says. A profile that states nothing is stored without the key. It is a host's declaration. These carry it: a TOML definition handed to a Meta gateway; a mobpack's `definition.json`, which carries what its author wrote, and whoever installs the pack reads it; a profile stored with `mob/profile/create` or `mob/profile/update`, and a tooling source that names a realm profile carries what the host stored; a definition a Rust host builds; the definition JSON handed to the browser runtime's `mob_create` (a host's call, not a model's). No agent can write it: the profile an agent hands to the mob tools refuses the key as an unknown field, as do the MCP mob tools, a definition sent as an object to `mob/create` and a profile handed to `mob/spawn`, and an adaptive layer decision whose inline profile carries the sub-table is refused (`AdaptiveError::InvalidAdaptiveIdentity`, field `inline profile tools.discovery`), while a profile template of the host keeps its sub-table. The wire view of a profile does not show it (a limit of this release), so a client that reads a realm profile with `mob/profile/get` and writes back what it read stores the profile without the choice, and an agent's `mob_profile_update` replaces the stored profile with the one the agent wrote, so it removes a choice the host stored, as it removes the host's servers and bundles. A definition written by the Console's pack editor does not carry it, and in 0.9.22 a member placed on another host is built without the choice, because that host's definition is made from the portable form of the profile, which does not carry the key. A Rust host that builds sessions itself states the same choice with `SessionBuildOptions::tool_discovery` or `AgentBuildConfig::tool_discovery` (see Breaking); the facade exports `ToolDiscovery` and `ToolDiscoveryMode`, and `meerkat_mob` exports `ToolDiscoveryMode` beside its `ToolDiscoveryConfig`. See [Tool discovery per profile](docs/guides/mobs.mdx#tool-discovery-per-profile).
 - `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
   the mob it created when it fails after it wrote the mob's creation. The
   mob is resumed only to be torn down, with its destroy admitted before
@@ -336,6 +361,8 @@ them.
     dropped-acquire row of `meerkat-store-conformance` takes that answer
     once it has dropped an acquire). Core waits it out at an open.
 
+- `tool_catalog_load` composes the session's tool filters at most once for a load, when the first name needs them, and holds every name of that load against the one read. It composed them once for each name. Each name is answered as before.
+
 - Transition-exclusivity checking now connects strict and tolerant map reads
   at known keys and carries equality through pure map reads and set membership.
   This closes twelve Mob work-rejection proof gaps without changing runtime
@@ -378,12 +405,30 @@ them.
   and the model is told. Documentation only: no behaviour changes.
 
 - A durable mob member whose restore cannot finish now, for a cause that
-  clears on its own, is retried and is no longer recorded broken. Three
+  clears on its own, is retried and is no longer recorded broken. Six
   causes at the member's provision are read that way from this release: the
   member's stored session was written while the member was being resumed,
-  the session answered busy, and the session's store could not serve the
-  build now. A store failure of unknown kind (one whose source is no typed
+  the session answered busy, the session's store could not serve the
+  build now, runtime authority for the session could not be acquired now
+  for a reason that passes by itself, the session's external write
+  authority could not be checked without waiting, and the build could not
+  get the member's provider credential now (the credential's source or the
+  credential store could not answer, or a lookup of the credential was in
+  flight). A store failure of unknown kind (one whose source is no typed
   session store error) counts as a store that cannot serve now.
+  - Runtime authority is read by its reason at the provision. Retried: the
+    custody of the controller's credential is busy, the authority or the
+    policy changed since it was observed, an original's admission is not
+    settled yet, the session's turn boundary or the input's source is held,
+    what the host prepared names another incarnation, and a preparation of
+    the controller's credential that failed for one of the three credential
+    causes above. Every other reason is the member's recorded failure, as
+    before: a policy or an authority that is not there, an executor or a
+    scope that is not supported, a controller credential that needs a
+    refresh, a new sign-in or a key. So is a reason a later release adds,
+    until it is classed. A seat's first create, a restore that fails before
+    its provision and the lift of a stopped mob read runtime authority as
+    before: there every reason is retried.
   - The written session is the case that was met. A mob records an operator
     instruction in a dormant member's session without waking it. When such
     a record, or any other store-only write of the session, committed after
@@ -407,19 +452,28 @@ them.
     boot work again after 1 s, doubling up to once a minute
     (`MobBuilder::with_member_wake_retry_backoff`), and every delivery to
     the member wakes it too. A cause that never clears (a store that fails
-    for good with an error of unknown kind, for one) used to become the
-    member's recorded failure at its first wake. Now every wake of that
-    member is refused for a retry, and the member is never listed broken.
+    for good with an error of unknown kind, or a credential source the
+    host's own side keeps refusing, such as a token endpoint that answers
+    with a redirect, for two) used to become the member's recorded failure
+    at its first wake. Now every wake of that member is refused for a
+    retry, and the member is never listed broken.
   - Where the cause is shown: the host's log. Each restore that ends for a
     retry writes one WARN line with the member, the cause
     (`RestoreUnavailable`, `ResumeAuthorityMoved` or
     `SeatCreateUnavailable`) and the error's text; these lines were INFO.
+    That includes a wake refused only because work is still in flight on
+    the member's session (the takeover of its attachment, past the caller's
+    budget), which the member's retry joins: such a wake ended for a retry
+    before this release too, and its line was INFO.
     One retry stays at INFO: the one the host itself asked for (a build
     preparation it answered with a retry).
   - Unchanged: a provision refused because another runtime owner hosts the
-    session breaks the member, and so do a store failure that does not
-    clear on its own (stored state that cannot be decoded, for one) and
-    every other resume refusal.
+    session, or because the session's hosting claim cannot be taken, breaks
+    the member, and so do a provider credential that needs an action (a
+    missing key, a refresh, a new sign-in), an external write authority
+    that was superseded, a store failure that does not clear on its own
+    (stored state that cannot be decoded, for one) and every other resume
+    refusal.
 
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
@@ -500,6 +554,25 @@ them.
   audiences. A keyed create under a host's admission fence runs on the
   caller's thread as before, and so does a call made with no tokio runtime;
   the attention ledger is not handed over. Nothing stored changes.
+- SQLite realms: opening a stored session reads less of it. A load checks
+  the session's stored head against its rows, and that check read some of
+  the session's compaction records twice: the ones made since the head's
+  lineage was last re-based, which is every record the store keeps for a
+  session of up to four compactions under the default retention, and
+  between none and all of them for an older session. It reads each record
+  once now. The check also fetched rows of the transcript more than once.
+  Where no compaction was made since the head's lineage was last re-based,
+  it now fetches each row once: that is a session that never compacted and
+  has grown since it was first stored, whose rows were each fetched twice,
+  and a session whose latest compaction re-based the lineage, where the
+  rows that compaction left were fetched twice and the rows added since
+  three times. A session with a compaction made since then gains less: the
+  rows added after its latest compaction are fetched once less often, and
+  the rest of its transcript is fetched as often as before. A resume with a
+  run in flight checked the session's committed boundary twice and checks
+  it once. Every check is made as before and nothing stored changes; what a
+  caller can see is time, at a session's first use after a restart, where
+  several such loads follow each other, and right after a compaction.
 - The work order guidance (the built-in `work-orders` skill, now version 5)
   and the description of `workgraph_order_pending` say when an agent reads
   the offers made to it: once when its turn begins and when a party tells it
@@ -546,6 +619,21 @@ them.
   transition pairs across Idle, Attached and Running without changing the
   terminal outcomes returned by ordinary dispatch.
 
+- Supervisor rotation submission guards no longer overlap for a replay that
+  arrives after the supervisor was revoked. A rotation that ended keeps its
+  receipt, and a revoke of the supervisor, or a later bind of another one,
+  keeps it too. A replay of the same submission from the receipt's own
+  supervisor then matched two arms: the one that answers from the receipt,
+  and the one that refuses a sender who is not the bound supervisor. The
+  refusal now leaves such a replay to the receipt. Ordinary dispatch already
+  took the receipt's arm first, so the machine's answer is unchanged: the
+  replay is answered as the terminal operation it is, and a submission that
+  only shares the operation id, with another target, is still refused as a
+  sender mismatch. This removes twelve overlapping transition pairs across
+  the six phases. `meerkat-machine-kernels` with the opt-in `test-oracle`
+  feature refused such a replay as ambiguous and now gives the generated
+  authority's answer.
+
 - A `delegate` whose helper finished its turn no longer loses the result
   when the helper's retirement is slow. The call waits for that retirement
   only as long as its own wait allows (its wait, plus the time it gives a
@@ -572,6 +660,27 @@ them.
   helper (`DelegationHelperRetirement::Retired`, `Failed` or `Pending`; the
   serialized outcome gains `retirement_pending: true` in the `Pending` case
   only).
+
+- A `delegate` whose helper finished its turn as the call's wait ended is
+  answered the result whenever the call learns of it while it still waits.
+  When its wait ended, the call cancelled the helper and then looked for a
+  finished turn for a quarter of a second only. A turn whose end reached the
+  call later than that (its last commit was slow, the host was busy) was
+  answered `delegate_helper_ended` with `reason: max_run_elapsed` and no
+  result, although the helper had finished and the call was still waiting
+  for the helper's retirement. The call now cancels and retires the helper
+  and goes on waiting for the turn's end beside that; once the helper is
+  gone it waits for as long as it waits for any helper's end. A turn that
+  had finished is answered as a result, as any completed turn is, and a call
+  whose own wait ends first answers the error it always answered, saying
+  what became of the helper. A deployment that configures nothing sees a
+  different answer only where a finished result was thrown away: a helper
+  that was cancelled in a model call or a tool call is answered what it was
+  answered before, and so is a helper that could not be retired or whose mob
+  no longer runs. One answer can come later than before: when the helper is
+  gone before the cancelled turn's end has reached the call, the call answers
+  when that end is delivered or when its own wait ends, where before it gave
+  up on that end a quarter of a second after the helper was gone.
 
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
   complete member state and topology epoch unchanged. The first recovery
@@ -803,6 +912,33 @@ them.
   them during replay.
   Once such an event is written, do not roll back to that reader or share the
   store with mixed pre-fix and fixed readers.
+- A CI Clippy job that is left without sccache keeps its compiler wrapper.
+  When the sccache release cannot be downloaded, or its server does not
+  start, the setup action lets the job compile without sccache by writing an
+  empty `RUSTC_WRAPPER`. In the two Clippy jobs that also removed
+  `scripts/ci-clippy-sccache-wrapper`, which gives the lint of
+  `meerkat-meta`'s library test target the dependency graph without which
+  the compiler aborts about an hour in, so a missing cache could end as a
+  failed lint. For a job whose wrapper is not sccache itself the action now
+  leaves the wrapper in place and points `SCCACHE_PATH` at a pass-through
+  that runs the compiler command; a job whose wrapper is sccache gets the
+  empty wrapper as before. CI only.
+
+- **A journal read that one row stops names the row.** When a mob's journal
+  holds a row the running build cannot decode (a later build wrote an event
+  kind this one does not know, and the deployment went back to this one),
+  the SQLite mob store fails the read, as before, and its error now ends
+  with the row's cursor: `... (journal row at cursor 41)`. The decode's own
+  text still comes first, so a reader of the start of the text reads what
+  it read. This holds for the replay a mob's load makes, for `poll`, and
+  for the store's reads of the whole journal with no running mob (the
+  definition read, the owner read and the member binding history read).
+  The scans of the journal inside the store's own writes still give the
+  decode's text without the cursor. A start that fails on a journal, or
+  keeps a hosted mob aside for it, carries that text as its cause, so the
+  row is found without reading the journal by hand. Nothing else changes:
+  the row is not skipped, and the mob does not start.
+
 - Finalizing compaction usually avoids rebuilding the whole session memory index. With a memory
   store, a compaction's close took time that grew with the rows the
   session's conversation had put into memory: finalizing the compaction
@@ -849,6 +985,62 @@ them.
   and serialized set/map entry order for oracle values containing options;
   the value encoding is unchanged. The feature remains off by default.
 
+- A `workgraph_events` call with `labels` or `exclude_own` reads a bounded
+  stretch of the event history. Such a call read the history on until its
+  page was full or the history ended, so a filter that keeps few events (a
+  label that few items carry, `exclude_own` for a member that wrote most of
+  the events itself) read and decoded the whole history for one page, on
+  every call, and an item event holds the whole item. One call now examines
+  at most 1,024 events, counted as the events the caller is given: an event
+  an audience hides from the caller is passed over and is not counted. On
+  the SQLite store a call also ends at 32 MiB of those events as the store
+  holds them, a soft bound: the call ends with the event that reaches it.
+  The memory store, and a store of your own that keeps the provided bounded
+  read, report no size and are bounded by the 1,024 events alone. Where a
+  call ends at its bound with its page not full, it answers the events it
+  kept with `truncated: true` and, as `next_after_seq`, the last event it
+  examined; the call with that value as `after_seq` reads on where this one
+  ended. A page of such a call that says `truncated: true`
+  can therefore hold fewer events than `limit`, or none: read on until
+  `truncated` is false, and no event of the feed is missed. A call with
+  neither argument is unchanged, and so are the `workgraph/events` method
+  of the host surfaces (JSON-RPC, REST, `rkat workgraph events`), the SDK
+  calls that read it and the Console, which take no feed filter: their page
+  is cut only when it is full, and its `next_after_seq` is its last event.
+
+  Three more reads of the event history cost less with the same change:
+
+  - In a store that never held an item with an audience, `workgraph_ready`,
+    `workgraph_snapshot` and `workgraph_events` (and the service reads
+    behind them) are read as the item list already was: the newest sequence
+    of the namespace as their mark, and for events one read of the page and
+    one event past it. Before, every reader but one of every audience paid
+    there what a reader pays in a store that has something to hide: a mark
+    found by reading and judging the newest events, and events read in
+    batches of 256 and judged one by one. Such a store hides nothing, so
+    each of those reads answers what it answered a reader of every
+    audience; an event the judged read could not decide (an event of an
+    item whose row the namespace no longer holds) was withheld and is
+    answered now.
+  - In a store that holds audiences, a reader's mark and its page of events
+    no longer read the payload of an event of an item the reader is not
+    given: the SQLite store reads the item an event's row is filed under
+    first, and the payload only of an event that may be given, one event at
+    a time. A reader that is given little of a long history read most of it
+    for every list, ready, snapshot and events call. What it is given is
+    unchanged, with two exceptions for rows the store does not write: a
+    payload that cannot be read, on an event of an item the reader is not
+    given, no longer fails that reader's call, and a row filed under an
+    item the reader is not given is withheld whatever its payload names.
+  - A store read of event records is bounded in bytes as well as in events,
+    so a batch of large events is not held at once. For a store of your own
+    that has an attributed face: `WorkGraphAttributedStore` has a provided
+    `read_public_event_records_for_reader`, which answers a
+    `WorkGraphEventRecordsRead`; a store that does not override it is read
+    by its limit as before. The `meerkat` facade re-exports
+    `WorkGraphEventRecordsRead` beside the trait, so a store written
+    against the facade can name it and override the read.
+
 - The `Meta row memory` warning of the CI rows that build `meerkat-meta` no
   longer fires on a runner with 48 GiB of memory or more. The step after
   such a row's tests or lint warns when more than 14 GiB were in use, a
@@ -858,6 +1050,31 @@ them.
   already fired there with one job, at 15.72 GiB of 125.78. The line "Most
   memory in use" is printed on every runner as before, and on a runner with
   less than 48 GiB the warning is unchanged. CI only.
+
+- A candidate launch of a mob (a composition that does not speak for it,
+  `MobCompositionAuthority::NonAuthoritative`) no longer reconciles the mob's
+  identity intents. From 0.9.7, where candidate compositions arrived, through
+  0.9.21, its actor read the intent rows at its start and on its safety
+  scan's cadence and acted on them as a speaking launch does. For a
+  host-adopted identity it claimed the identity's reconcile lease under its
+  own incarnation, for 30 seconds at each pass, and rewrote the identity's
+  convergence status under that lease. For an intent row it could not read
+  it wrote a `repair_blocked` status.
+  - What a deployment could see: with a candidate running over a state
+    directory in use, the production launch that owns the identity found
+    the lease held by another live incarnation when it next reconciled the
+    identity (for a host's changed declaration, a member to replace or a
+    retry). It recorded `await_lease` and waited for the candidate's lease
+    to expire, up to 30 seconds, before it could act, and a claim it tried
+    meanwhile was answered as held by another. In between, the identity's
+    status row showed the candidate's lease epoch. After the candidate
+    ended its lease stayed held until it expired, unless the next launch
+    could prove that the candidate's process had ended.
+  - A candidate certifies a launch without acting. It now claims no identity
+    lease and writes no convergence status, and the launch that follows it
+    finds each identity's lease as the last speaking launch left it. Its
+    log says once per start that it holds a reconcile back, and once that
+    it holds a status back. A speaking launch reconciles as before.
 
 - A mob no longer asks a sleeping member's session on a timer for an
   operator instruction record that session cannot take before the member
@@ -905,12 +1122,60 @@ them.
   feature refused a destroy in these states with an evaluation error and
   now gives the generated authority's answer.
 
+- Tool calls: arguments in which an object uses a key that begins with
+  `$serde_json::private::`, a namespace the JSON layer keeps for itself, are
+  refused where they enter a session. In a model response the call is
+  answered with an invalid-arguments tool error that names the namespace,
+  its tool does not run, and the other calls of the round run as usual. The
+  transcript keeps the call with an empty argument object, and one warning
+  is logged with the size of the arguments and nothing of them. A call the
+  host dispatches outside a round, which is how the tool calls of a live
+  session arrive, is answered the same way, and a call a tool application
+  makes is refused with that error before any hook is handed it. A run
+  resumed at a round's first commit checks the round's staged calls too. A
+  staged call with such a key is not dispatched again and is answered with
+  an `outcome_uncertain` tool error that names the namespace, whatever its
+  tool, also where the process custody record says that its process never
+  started: only a release without this check stages such a call, and the
+  run that staged it may have run it, so the model is told that the call
+  may have taken effect and decides
+  (`docs/guides/durable-runs.mdx`, Calls Answered As Interrupted). A round
+  with such a call takes only its second round commit, so a crash during its
+  tools asks the model again for that round
+  (`docs/guides/durable-runs.mdx`, What A Round Commits). Arguments in which
+  the first key of an object is the layer's own key for raw values,
+  `$serde_json::private::RawValue`, are not carried at all: the provider
+  response that holds them fails with a stream parse error, as arguments
+  that are not JSON do, at every provider.
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.
   Callers keep the existing answers: `MemberNotFound` for retirement and
   `NotExternallyAddressable` for missing external or peer-only internal
   delivery, with `StaleSessionBinding` reserved for the remaining stale-session
   cases.
+- One tool call, and the building of an agent, no longer cost more with
+  every tool surface a member carries. Since 0.9.20, and in 0.9.21, when
+  one of an agent's tool sources did not declare its catalogue exact, the
+  work for one tool call (builtin or external) and for building the agent
+  doubled with every tool surface composed above that source (comms,
+  schedule, WorkGraph, memory, mob and host tools). Every member with the
+  mob tools was such a member, because the mob operator tools do not
+  declare an exact catalogue. A host with its own `AgentToolDispatcher`
+  that builds its list on each request saw that list built many thousands
+  of times for one call. Each source is now listed once per listing, so the
+  work grows by a fixed amount per surface, and the builtin tool set lists
+  its external tools once per catalogue instead of once per external tool
+  name. What is listed, which source wins a name and every refusal are
+  unchanged.
+- A tool under the builtin tool set keeps the execution contract its owner
+  states also when the builtin tool set's external tools hold a source that
+  does not declare its catalogue exact. Such a tool was listed with the
+  default contract: a tool that runs detached was refused at the plan check
+  ("requested tool execution mode Detached is not supported"), and a tool
+  that owns its deadline was cut by the default one. The contract is taken
+  from the owner's own catalogue entry of that name, as the other composed
+  levels already did; nothing else of that entry changes how the tool is
+  listed.
 - Comms: a listener that authenticates its peers checks a received frame
   before it decodes it. Peer authentication is the default
   (`require_peer_auth`), so a deployment that configures nothing has this
@@ -1062,6 +1327,37 @@ them.
   the state at the deadline and that its reader reads the item before it
   acts.
 
+- A run record that cannot be read fails only its own mob's run list. The
+  SQLite run store decoded every record of its run table before it kept
+  the records of the mob that asked. Where a host gives one SQLite run
+  store to the storage of several mobs (`MobStorage::custom` takes any run
+  store), one record that could not be decoded therefore failed the run
+  list of each of those mobs, and after a restart none of them was built.
+  The list now reads which mob a record belongs to first and decodes only
+  that mob's records. The stock surfaces keep every persistent mob in a
+  database of its own, and there nothing changes but an error's text: the
+  run list of a mob with such a record failed before and fails now, and
+  the mob's build with it, as a store that cannot be read, and the error
+  now names the record and the mob. A record that does not say which mob
+  it belongs to fails every list of its table as before, since it may be
+  a run of the mob that asks, and is named. No stored form changes.
+
+- A voice request whose worker ends without an answer is no longer dropped
+  without a word. A worker's turn can end with an empty last reply once one
+  of its tool calls succeeded. The request then had no result to hand over:
+  nothing was released and nothing was said, so the user heard the request
+  acknowledged and then nothing, while the request was recorded as completed
+  with a result still to deliver. What follows now depends on the request's
+  work item. Where the worker closed it as completed, the work was done and
+  the request stays completed: the voice announces it as finished and gets
+  `Voice request "<title>" was completed; the worker gave no further
+  answer.` as its result, and so does a request that waited on it. In every
+  other case the request ends as failed: the voice is told `Voice request
+  "<title>" ended without an answer; it may have acted before it ended.`, a
+  work item the worker left open is closed as failed, and requests that
+  waited on it are told it ended without a result. A worker that hands its
+  request back as blocked, or whose answer has text, is treated as before.
+
 - The deferred catalog notice, and the typed delta beside it, name only tools
   offered to the model. A deferred-eligible tool whose audience leaves the
   model out is not named, as it is in no model request, no search answer and
@@ -1124,6 +1420,14 @@ them.
   the text was due, it reads `unavailable` with `governed_host`. A tool
   grant gate, a filter staged for the session and a read-only declaration do
   not change the match.
+
+- The platform skill, which `rkat help` answers from, says when the product
+  gives the `work-orders` text as the WorkGraph reference does: to a build
+  that mounts the eight tools the text names (seven of the nine order tools
+  and `workgraph_add_evidence`) and shows the model at least one of the
+  nine, and to no session that is shown none of them. It said the text is
+  matched to a build whose tools include `workgraph_order_offer`. Nothing
+  but that text changes.
 
 - The WorkGraph reference and the stock `workgraph-workflow` skill say how a
   `blocked` item ends. It holds no claim and cannot take one, so it is closed

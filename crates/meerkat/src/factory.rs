@@ -11560,6 +11560,16 @@ impl AgentFactory {
             "tool composition: final dispatcher"
         );
 
+        // 9e. The host's tool discovery choice. A tool the choice keeps
+        // inline (every tool under mode `inline`, the pinned names
+        // otherwise) is sent with every request whatever source supplies
+        // it, so everything below reads the dispatcher with that tool's
+        // catalog entry as one that never waits: the deferred catalog's
+        // guidance and control tools, the declared deny list's check, the
+        // grant gate and the finished agent. A build whose host states
+        // neither keeps the dispatcher it has: no wrapper is on its path.
+        tools = crate::inline_by_choice::offered_by(tools, &build_config.tool_discovery);
+
         // The guidance is for the tools the finished construction shows: a
         // host that named the native tools it keeps is read through that set.
         let (compose_catalog_guidance, prompt_tool_defs) = {

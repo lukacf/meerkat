@@ -4,6 +4,8 @@ mod before_activation;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod boot_obligation_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod candidate_identity_reconcile_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod council_source_restriction_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod create_refusal_rows;
@@ -71,6 +73,8 @@ mod rewind_fork_seam_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod rotation_intent_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod run_record_isolation;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod seat_build_inputs;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod seat_comms_key;
@@ -90,6 +94,8 @@ mod store_owned_identity_rows;
 /// before and after that session's end, as this tree behaves today.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod survivor_dispatch_doors_today;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod tool_discovery_carry_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod unborn_seat_wake;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
@@ -1908,6 +1914,8 @@ struct CreateSessionRecord {
     /// The build's mob operator authority, once the member build hook has
     /// run.
     mob_tool_authority_context: Option<meerkat_core::service::MobToolAuthorityContext>,
+    /// The build's tool discovery choice.
+    tool_discovery: meerkat_core::ToolDiscovery,
 }
 
 /// A host's member build hook: it edits a create request before the session
@@ -5189,6 +5197,11 @@ impl MockSessionService {
                     .build
                     .as_ref()
                     .and_then(|build| build.mob_tool_authority_context.clone()),
+                tool_discovery: req
+                    .build
+                    .as_ref()
+                    .map(|build| build.tool_discovery.clone())
+                    .unwrap_or_default(),
             });
 
         let mcp_server_names: Vec<String> = req

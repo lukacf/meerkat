@@ -165,13 +165,6 @@ impl CatalogControlVisibilityProvider {
         let scope = guard.as_ref().ok_or(NoToolScope)?;
         scope.staged_session_filters().map_err(|_| NoToolScope)
     }
-
-    /// Whether the bound scope's staged session filters allow one name: one
-    /// read of [`Self::staged_session_filters`], for the load path, which
-    /// answers each name it is asked for by itself.
-    fn staged_session_filters_allow_name(&self, name: &str) -> Result<bool, NoToolScope> {
-        Ok(self.staged_session_filters()?.allows(name))
-    }
 }
 
 pub struct CatalogControlDispatcher {
@@ -456,6 +449,13 @@ impl CatalogControlDispatcher {
         let mut accepted_authorities = BTreeMap::new();
         let mut noop_names = BTreeSet::new();
         let mut resolutions = Vec::new();
+        // The session's filters, composed at most once for the whole load:
+        // when the first name needs them, and not at all when no name does
+        // (a load of names that are unknown, inline or already asked for
+        // reads nothing). What that one read answered, an unreadable scope
+        // included, is what every name of this load is held against.
+        let mut session_filters: Option<Result<meerkat_core::ComposedToolFilter, NoToolScope>> =
+            None;
 
         for name in args.names {
             let Some(entry) = catalog
@@ -519,10 +519,11 @@ impl CatalogControlDispatcher {
                         });
                         continue;
                     }
-                    match self
-                        .visibility_provider
-                        .staged_session_filters_allow_name(&name)
-                    {
+                    let allowed = session_filters
+                        .get_or_insert_with(|| self.visibility_provider.staged_session_filters())
+                        .as_ref()
+                        .map(|filters| filters.allows(&name));
+                    match allowed {
                         Ok(true) => {}
                         Ok(false) => {
                             resolutions.push(ToolCatalogLoadResolution {
@@ -535,7 +536,7 @@ impl CatalogControlDispatcher {
                         }
                         // The scope authority could not project filter truth:
                         // fail closed, never compose a local fallback filter.
-                        Err(NoToolScope) => {
+                        Err(_) => {
                             resolutions.push(ToolCatalogLoadResolution {
                                 name,
                                 accepted: false,
@@ -2139,6 +2140,52 @@ mod tests {
             (response.total_matches, response.empty_result_status),
             (0, Some(SearchVisibilityStatus::TemporarilyUnavailable)),
             "the next search reads the filters again: {answer}"
+        );
+    }
+
+    /// A load reads the session's filters once, however many names it is
+    /// asked for. With one read allowed, a load of all three deferred tools
+    /// accepts all three; the next load needs a read of its own and gets
+    /// none, so its name is refused as temporarily unavailable.
+    #[tokio::test]
+    async fn load_reads_the_session_filters_once() {
+        let (control, visibility_provider) = control_over_three_deferred();
+        visibility_provider.fail_filter_reads_after_for_test(1);
+        let names = [
+            "first_deferred_tool",
+            "second_deferred_tool",
+            "third_deferred_tool",
+        ];
+
+        let outcome = control
+            .dispatch(search_call(LOAD_TOOL_NAME, json!({ "names": names })))
+            .await
+            .unwrap();
+        let answer = outcome.result.text_content();
+        let response: LoadResponse = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            response.accepted_names, names,
+            "one read of the filters serves the whole load: {answer}"
+        );
+
+        let outcome = control
+            .dispatch(search_call(
+                LOAD_TOOL_NAME,
+                json!({ "names": ["first_deferred_tool"] }),
+            ))
+            .await
+            .unwrap();
+        let answer = outcome.result.text_content();
+        let response: LoadResponse = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            response.resolutions,
+            vec![ToolCatalogLoadResolution {
+                name: "first_deferred_tool".to_string(),
+                accepted: false,
+                accepted_noop: false,
+                rejected_reason: Some(ToolCatalogLoadRejectedReason::TemporarilyUnavailable),
+            }],
+            "the next load reads the filters again: {answer}"
         );
     }
 

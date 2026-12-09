@@ -197,6 +197,9 @@ pub use meerkat_core::{
     // Tool category override (tri-state for resume upgrade semantics)
     ToolCategoryOverride,
     ToolDef,
+    // What the host of a build says about tool discovery
+    ToolDiscovery,
+    ToolDiscoveryMode,
     ToolGateway,
     ToolGatewayBuilder,
     // Canonical typed tool identity (K8a fold)
@@ -513,9 +516,12 @@ pub use meerkat_workgraph::{
     AttentionReconciliationScope, AttentionRecordAwaitingReconciliation,
 };
 // The WorkGraph event feed: an event as its store recorded it, the feed's
-// page and filters, and the store face that records who wrote an event.
+// page and filters, the store face that records who wrote an event, and
+// what that face's bounded read answers, so that a store written against
+// this crate can name it and override the read.
 pub use meerkat_workgraph::{
-    WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
+    WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphEventRecordsRead, WorkGraphFeedFilter,
+    WorkGraphFeedPage,
 };
 
 // Work orders. The order service is on `WorkGraphService`: a host binds the
@@ -658,6 +664,7 @@ pub mod controller_route;
 mod factory;
 #[cfg(not(target_arch = "wasm32"))]
 mod host_auth;
+mod inline_by_choice;
 mod kept_native_tools;
 #[cfg(not(target_arch = "wasm32"))]
 mod mcp_service_secrets;

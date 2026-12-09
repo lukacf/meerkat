@@ -8,8 +8,10 @@ description: >-
   identity is unavailable (pull requests from forks have no id-token, or the
   variables are unset) run with a local disk cache only, with no remote cache,
   instead of failing the lane. When the sccache release cannot be downloaded,
-  run without sccache (an empty RUSTC_WRAPPER) instead of failing the lane; a
-  download whose sha256 does not match the pin still fails it.
+  or its server does not start, run without sccache instead of failing the
+  lane: an empty RUSTC_WRAPPER for a job whose wrapper is sccache itself, and
+  for a job with a wrapper of its own that wrapper over a pass-through. A
+  download whose sha256 does not match the pin still fails the lane.
 
 inputs:
   bucket:
@@ -53,7 +55,15 @@ runs:
     # lanes downloaded it. The token is unset before anything else runs. A
     # download that fails both ways leaves the lane without sccache instead of
     # failing it: an empty RUSTC_WRAPPER, which Cargo reads as no wrapper,
-    # replaces the job's sccache wrapper, and the steps below are skipped. An
+    # replaces the job's sccache wrapper, and the steps below are skipped. A
+    # job whose RUSTC_WRAPPER is not sccache itself keeps it, because such a
+    # wrapper does more than cache: the Clippy lanes'
+    # scripts/ci-clippy-sccache-wrapper gives the lint of meerkat-meta's
+    # library test target its dependency graph, and without it the compiler
+    # aborts about an hour in. Such a wrapper hands each compiler command to
+    # the program SCCACHE_PATH names, so there SCCACHE_PATH becomes a
+    # pass-through that runs the command (the lanes self-test holds every job
+    # that uses this action to one of the two wrappers). An
     # archive from either path is used only once its sha256 matches; a
     # mismatch still fails the lane, so no unverified binary ever reaches PATH
     # or runs.
@@ -101,7 +111,13 @@ runs:
           cause="gh ${gh_cause}; curl exit ${status}: ${curl_cause:-no message}"
           cause="${cause//%/%25}"
           echo "::warning::sccache ${SCCACHE_VERSION} download failed (${cause}); this job compiles without sccache"
-          echo "RUSTC_WRAPPER=" >> "${GITHUB_ENV}"
+          if [[ "${RUSTC_WRAPPER:-sccache}" == "sccache" ]]; then
+            echo "RUSTC_WRAPPER=" >> "${GITHUB_ENV}"
+          else
+            printf '#!/usr/bin/env bash\nexec "$@"\n' > "${dir}/bin/no-sccache"
+            chmod +x "${dir}/bin/no-sccache"
+            echo "SCCACHE_PATH=${dir}/bin/no-sccache" >> "${GITHUB_ENV}"
+          fi
           echo "installed=false" >> "${GITHUB_OUTPUT}"
           exit 0
         fi
@@ -218,7 +234,16 @@ runs:
           cause="$(printf '%s\n' "${start_output}" | tail -n 1)"
           cause="${cause//%/%25}"
           echo "::warning::the sccache server did not start (${cause:-no message}); this job compiles without sccache"
-          echo "RUSTC_WRAPPER=" >> "${GITHUB_ENV}"
+          # As in the install step: sccache as the job's wrapper is emptied,
+          # a wrapper of the job's own stays over a pass-through.
+          if [[ "${RUSTC_WRAPPER:-sccache}" == "sccache" ]]; then
+            echo "RUSTC_WRAPPER=" >> "${GITHUB_ENV}"
+          else
+            pass="${RUNNER_TEMP}/sccache-install/bin/no-sccache"
+            printf '#!/usr/bin/env bash\nexec "$@"\n' > "${pass}"
+            chmod +x "${pass}"
+            echo "SCCACHE_PATH=${pass}" >> "${GITHUB_ENV}"
+          fi
           exit 0
         fi
         sccache --show-stats | grep -E 'Cache location|Compile requests' || true

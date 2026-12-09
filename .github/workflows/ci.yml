@@ -1347,6 +1347,12 @@ jobs:
       # --no-deps, every crate but the lane's own packages) to sccache as the
       # plain rustc invocation clippy-driver would run; the lane's packages
       # still go through clippy-driver.
+      # The wrapper is needed for more than the cache: it gives the lint of
+      # meerkat-meta's library test target its dependency graph, without
+      # which the compiler aborts (see the script). So the sccache action
+      # leaves it in place when the job has to run without sccache, and
+      # points SCCACHE_PATH at a pass-through; the lanes self-test holds
+      # both Clippy jobs to this wrapper.
       RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
     steps:
       - name: Checkout

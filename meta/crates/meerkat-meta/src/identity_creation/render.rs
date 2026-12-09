@@ -206,6 +206,13 @@ pub mod labels {
     pub const READ_ONLY: &str = "Read only";
     /// The tools a profile denies.
     pub const DENIED_TOOLS: &str = "Denied tools";
+    /// A profile's tool discovery mode (`deferred` or `inline`), shown only
+    /// when the profile states one: how its agents' tools are offered,
+    /// never who may use them.
+    pub const TOOL_DISCOVERY: &str = "Tool discovery";
+    /// The tools a profile pins inline, shown only when the profile pins
+    /// one.
+    pub const INLINE_TOOLS: &str = "Inline tools";
     /// The MCP servers of the host a profile's agents reach: the ones it
     /// names, or every one the host offers.
     pub const HOST_MCP_SERVERS: &str = "Host MCP servers";
@@ -845,6 +852,8 @@ pub struct ProfileTools {
     web_search: Option<bool>,
     read_only: bool,
     denied: Vec<String>,
+    discovery_mode: Option<&'static str>,
+    inline_pinned: Vec<String>,
     host_mcp_servers: Vec<String>,
     profile_mcp_servers: Vec<String>,
     bundles: Vec<String>,
@@ -943,9 +952,7 @@ impl ProfileTools {
             web_search,
             read_only,
             deny,
-            // Named so that this compiles; the rendering shows a profile's
-            // discovery choice from the change that gives it an effect.
-            discovery: _,
+            discovery,
             mcp,
             mcp_servers,
             rust_bundles,
@@ -996,6 +1003,8 @@ impl ProfileTools {
             web_search: *web_search,
             read_only: *read_only,
             denied: sorted(deny.clone()),
+            discovery_mode: discovery.mode.map(meerkat_core::ToolDiscoveryMode::as_str),
+            inline_pinned: sorted(discovery.inline.clone()),
             host_mcp_servers: sorted(mcp.clone()),
             profile_mcp_servers: sorted(
                 mcp_servers
@@ -1173,6 +1182,14 @@ fn profile_blocks(text: &mut Text, tools: Option<&ToolConfigurations>) {
             if profile.read_only { "yes" } else { "no" },
         );
         text.list(labels::DENIED_TOOLS, &quoted_names(&profile.denied));
+        // Shown only when the profile states them: a profile without a
+        // discovery choice keeps the rendering it had.
+        if let Some(mode) = profile.discovery_mode {
+            text.field(labels::TOOL_DISCOVERY, mode);
+        }
+        if !profile.inline_pinned.is_empty() {
+            text.list(labels::INLINE_TOOLS, &quoted_names(&profile.inline_pinned));
+        }
         // A profile that names no server of the host narrows nothing: its
         // agents reach every MCP server the host offers.
         if profile.host_mcp_servers.is_empty() {

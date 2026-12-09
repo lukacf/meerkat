@@ -281,13 +281,24 @@ the thresholds above. This applies to locally hosted mob members; Meta
 announcement and remote/upcall tool compositions remain unsupported for
 deferred discovery. Custom host session hooks that rewrite the discovery
 choice after member composition are also outside this support: local operator
-tools retain the role profile's choice. Permitted mob and comms tools stay inline; search
+tools retain the role profile's choice, while the factory honors a final
+`inline` choice. Permitted mob and comms tools stay inline; search
 finds only deferred-eligible tools the member may use. See the Meta SDK
 guides for [Python](/meta/sdks/python) and [TypeScript](/meta/sdks/typescript).
 
 In 0.9.22, a fork child starts without the deferred tools its source loaded.
 The child's tool notice lists the removals; it can search and load tools
 from its own permitted catalog.
+
+A mob profile states how its members' tools are offered in its
+`tools.discovery` sub-table. `mode = "inline"` sends every tool a member
+may use with every request and mounts no control tool, whatever its tool
+sources report. `inline = [...]` names tools that are sent with every
+request: a pinned tool counts as a tool that never waits, so the selector
+above judges only what is left. `mode = "deferred"` opts supported locally
+hosted mob members into the deferred catalog described above. None of these
+choices changes who may use a tool. See
+[Tool discovery per profile](/guides/mobs#tool-discovery-per-profile).
 
 A Rust host can read this projection for a live session without a model
 request: `EphemeralSessionService::tool_catalog_view` and
@@ -538,7 +549,10 @@ bounded result, and retires the helper. The tool owns its wait:
   exact member the call seated: the caller's other work, the helper of another
   call, and a later member under the same member id are not touched. A helper
   whose turn completed before the cancel reached it is answered as a completed
-  call.
+  call, whenever the call learns of it while it still waits: the call goes on
+  waiting for the turn's end beside the cleanup, and once the helper is gone
+  for as long as it waits for a helper's end. A call whose own wait ends
+  first answers the typed error with what became of the helper.
 - **A slow retirement does not cost a completed turn.** Once the helper's
   turn has completed, the call returns its result, whatever the helper's
   retirement then does. The call waits for that retirement as long as it

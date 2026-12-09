@@ -37,6 +37,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - A member can read and answer the memory steward's usage-audit verdicts on its own records. Where the steward is enabled, the `memory` tool has two more actions: `verdicts` lists, in pages, the member's own records that an open `dead_weight` verdict stands against, each whole with its usage figures, and `keep` with a `reason` settles the open verdicts of one record with that reason and the member's name. Both act on the scope the host bound the tool to, so a member reads and settles nothing of another member, and the steward's own rationale is not shown to it. The usage audit does not judge a kept revision again until the record is rewritten, and a purge blanks the reason of a keep with the record it is about. A keep is the member's own judgment of its record and follows the rule of its memory writes: while they are held for review (its session read untrusted content, or `llm_writes` is `"quarantined"`), the keep is not applied, the member is told so and why, and the verdict stays open on the list a person reads. Where `llm_writes` is `"quarantined"`, that is every member's keep: no member's keep is applied there, and a verdict is answered by the application's keep or by a rewrite or a forget of the record. Without a steward the tool's name, description and input schema are unchanged. See [Usage-audit verdicts](docs/concepts/memory.mdx#usage-audit-verdicts).
+- Agent memory: a record can hold a review-by time, the time after which it
+  is due for a second look. A record whose time has passed is still stored,
+  recalled, injected and listed. It is placed after the records whose time
+  has not passed and the records that hold none: in a recall, and so in the
+  records injected when an agent is built and on each turn, in the manifest,
+  and in the memory index an agent is given. Where a bound leaves no room
+  for every record, the ones past their time are the first left out.
+  Nothing is deleted, withdrawn or hidden by a time, and a store in which
+  no record holds one orders and answers exactly as before.
+  - An agent sets, moves and clears the time of its own records with the
+    `memory` tool: `review_by` on `remember` and `update`, an RFC 3339
+    date-time or date (a date stands for the end of that day in UTC), and
+    `"none"` in an `update` to clear it. An `update` may name `review_by`
+    alone, which writes no revision and so settles no open verdict of the
+    usage audit. `recall` shows `review_by` on a record that holds a time.
+    Every other action refuses a call that names `review_by` and does
+    nothing. A deployment that configures nothing sees its agents' tool
+    definitions change once: the input schema of the `memory` tool gains
+    this one optional argument. The tool's name and description are the
+    released ones.
+  - A host does it with `review_by_ms` on `meta/agent_memory/remember` and
+    `meta/agent_memory/update`, on the stdio gateway and on the Console's
+    RPC: milliseconds since the Unix epoch set or move the time, `null`
+    clears it, and a request without the member keeps it. The answer
+    carries `review_by_ms`, and a manifest row and a recalled record carry
+    it where the record holds a time. Python: `review_by_ms` and
+    `clear_review_by`; TypeScript: `reviewByMs`.
+  - The record is written first and its time second. Where the time cannot
+    be stored, the record write stands and the answer says so:
+    `review_by_not_stored` with the reason and `review_by_not_stored_kind`
+    with its token, and the tool says it in its answer.
+  - A session whose memory writes are held for review (it has read
+    untrusted content, or `llm_writes` is `"quarantined"`) sets, moves and
+    clears no time: a time changes which records a reader is shown first,
+    and it has no held form that a review could release. This is decided
+    from the gateway's own record of the session and the write posture,
+    never from what the call says. A call that names only a time is refused
+    with a typed tool error (`data.kind` is `review_by_held`) that names the
+    gate's reason and nothing of the record. A host's call is not held.
+  - The time is the record's: it stays with the record across updates, and
+    forgetting or purging the record drops it.
+  - The bundled SQLite store keeps the times in storage of their own in the
+    realm's memory database, which the first stored time creates. Opening a
+    store and reading from it create nothing, also on a candidate launch,
+    so a database in which no time was set is the file it was. An earlier
+    release opens a database that holds times and shows none of them.
+    `meta/storage/doctor` lists the new storage among a realm database's
+    schema domains and has no finding about it, and `meta_gateway
+    storage-migrate` reports it without changing it.
+  - A step back to this release from a later one that changed the storage
+    of the times leaves memory working without times: this release reads
+    no time from storage of a later version, orders records as before
+    review-by times, refuses to set, move or clear a time there (typed,
+    with both versions named), logs one warning for each such realm
+    database it opens, and reports it in `meta/storage/doctor`
+    (`memory-review-by-later-version`). The stored times are not touched.
+  - For an embedder: `AgentMemoryProvider` has two new provided methods,
+    `set_review_by` (refused as unsupported by default) and `review_by_of`
+    (no times by default), so an existing provider compiles unchanged and
+    keeps no times. `ReviewByOutcome` and `RecordReviewBy` are their types.
+  - Not included: the Console's Memory panel does not show the time, and
+    neither does the tool's `verdicts` action on the records it lists. The
+    memory steward and the distiller set no time and are shown none; the
+    manifest they read lists the records past their time after the others,
+    as every manifest does.
+  - See [Review-by times](docs/concepts/memory.mdx#review-by-times).
 - Rust: `AgentMemoryProvider::open_verdicts`, `keep_record` and `supports_verdict_review`, `StewardStore::kept_revisions` and `MemoryPanelStore::kept_dream_audit_verdicts` are provided methods (the bundled SQLite store implements them), with the types of `memory::verdicts` (`VerdictResolution`, `ReadResolution`, `OpenVerdictsPage`, `RecordUnderVerdict`, `OpenVerdictCursor`, `VerdictKeepReceipt`, `KeepNotApplied`). A custom provider, steward store or panel store compiles unchanged and offers none of it.
 - Hosts read and answer the same verdicts for an identity they name: `meta/agent_memory/verdicts` lists its records under an open usage-audit verdict in pages, each whole with its usage figures and each verdict's rationale, and `meta/agent_memory/keep` answers that a record is kept, recorded as the application's or, with `resolver: "member"`, as the identity's. A keep recorded as the identity's follows the rule of that identity's own memory writes: while they are held for review it is not applied, and the answer says so (`kept: false`, `settled: 0`, and `not_applied` with `kind: "writes_held"` and the reason). The application's keep is always applied. The stdio gateway serves both and the Console neither; they are advertised in `meta/capabilities` when the provider keeps such verdicts, and a candidate launch refuses the keep. TypeScript `handle.listAgentMemoryVerdicts` and `handle.keepAgentMemory`; Python `handle.list_agent_memory_verdicts` and `handle.keep_agent_memory`. A rationale is model-written text over transcripts that can include untrusted content: treat it as untrusted where it is shown to an agent. See [`meta/agent_memory/verdicts`](docs/api/rpc.mdx#metaagent_memoryverdicts).
 - The Console's list of usage-audit verdicts, `meta/memory/panel/audit_verdicts`, answers the kept verdicts beside the open ones: `kept` lists the verdicts a keep settled on records that are still active, the newest keep first, each with who kept it (`kept_by`), when (`kept_at_ms`), the keeper's `reason` and the steward's rationale, under the same per-record read rule as `verdicts`. A verdict that a rewrite or a forget of its record settled is in neither list. The Console's memory panel does not show the second list yet.
@@ -174,6 +240,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     meaning; the Rust `ExternalToolDef` is unchanged, and a Rust host's own
     dispatcher declares its catalog entries itself, as before. See
     [Callback tools behind discovery](docs/sdks/python.mdx#callback-tools-behind-discovery).
+
+- A mob profile states how its members' tools are offered, and a held
+  identity request shows it. The sub-table `tools.discovery` under a
+  profile of the mob definition holds `mode` (`"inline"`: every tool with
+  every request and no catalog tool; `"deferred"`: the profile asks for
+  Meerkat's deferred tool catalog) and `inline` (tools sent with every
+  request; the rest that may wait are left to the catalog); see the
+  `discovery` row of
+  [Mob profile tools](docs/reference/configuration.mdx#mob-profile-tools).
+  The rendering of a held identity request shows the mode as
+  `Tool discovery` and the pinned tools as `Inline tools`, sorted, after
+  the denied tools, each only when the profile states it, and the
+  profile's digest covers the sub-table. A profile without it is rendered
+  and digested as it was.
+  - It grants no access: the profile's deny list, its read-only switch,
+    the grant gate and a spawn's tool policy apply as before.
+  - It is the profile's as the definition holds it: every build of a
+    member, a resume included, reads it from the member's profile in the
+    definition as it stands then, also for a member whose build draft
+    gave it a profile of its own and for the member of an adopted
+    identity, as for the deny list.
+  - Turning it on is a definition change: on a store that holds the mob, a
+    launch whose `mob_config` gained the sub-table is refused as
+    `divergent` until the host declares the change with
+    `runtime_options.declare_spec_update`, as for a changed deny list.
+  - `mode = "deferred"` lets supported locally hosted mob members defer
+    eligible MCP and host tools when every source reports an exact catalog;
+    permitted mob and comms tools stay inline. Without it, mob members keep
+    their previous offering. Meta announcement and remote/upcall compositions
+    remain unsupported for deferred discovery.
+  - The SDKs' profile types and the profile input of the mob create call
+    carry no sub-table, and a definition written by the Console's pack
+    editor does not keep it.
 
 - Python and TypeScript SDKs: token usage is typed on the two completion
   events. `usage` on `run_completed` is the session's total to date, not
@@ -322,7 +421,134 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   refused as invalid params with no data; a question set already answered
   `subject_changed` there.
 
-### Changed
+- Console, WorkGraph panel: the panel opens on open work, both views can be
+  filtered, the Graph is laid out and moved differently, and the panel asks
+  the gateway for less, less often. This changes what the panel shows and
+  what it reads by default.
+  - Default: items that are open, in progress or blocked are shown, in the
+    Outline and in the Graph alike. Completed, cancelled and failed items
+    are hidden and are no longer read by default: the gateway counts them,
+    the line under the filters says how many finished items are hidden and
+    how many of those failed ("7 finished items hidden (1 failed)"), and
+    "Show finished" reads and shows them, then counted by status. Before,
+    every item was read and listed, and a finished goal was shown folded.
+    The choice holds while the page is open. "Show finished items" on a
+    goal's card reads the finished items and opens that goal's in place,
+    and a finished ancestor of an unfinished item stays as a quiet context
+    row while finished items are read. The figures (in progress, blocked,
+    ready, to finish) still count the whole ledger; the first figure reads
+    "Finished N of M" while finished items are hidden (the gateway says how
+    many finished, not how each one ended) and "Done N of M" with them
+    shown. While finished items are hidden a goal says how many of
+    its items are open ("3 open") where it said how many were done; "done
+    today" is shown with finished items. The menu entries "Show done goals"
+    and "Show cancelled" are gone.
+  - What the default no longer shows, because the panel holds no finished
+    item then: an open item that waits on a failed or cancelled item (which
+    still holds it back) no longer names it, and says "Waits on an item
+    that is not shown" in its row, card and drawer. The panel says so for
+    an open item the gateway did not call ready when nothing it holds says
+    why (no blocker among the items, every child done, its time window
+    open at the time of the read), and not for an item in progress
+    or one whose own status is blocked. The item it waits on may also be
+    one the person is not shown, or one beyond a read that was cut; the
+    drawer names a failed or cancelled item as the likely cause, not as
+    the fact. An unfinished item
+    under a finished goal is listed without that goal; "To finish" counts
+    unfinished steps only, where a failed item on the way counted as a
+    step; and the Blocked figure's "waiting on N items" counts the blockers
+    held. "Show finished" brings these back. The item a person has open
+    stays in its drawer when it finishes, and a link from another panel to
+    a finished item opens it: the panel reads that one item by its ID.
+  - Filters over both views: text (title, description, label, holder name,
+    item ID), status chips with counts (In progress, Blocked and Ready, and
+    the finished statuses once those are shown), holder by name with
+    Unassigned, and label. A filter narrows what the gateway answered for
+    the signed-in person and shows nothing else.
+  - Ready: the Ready mark, chip and figure follow the items the gateway
+    calls ready at the read, less any that a link among the items read
+    shows as still blocked. The panel no longer also leaves out an item
+    that stores a blocker count above zero. The runtime writes that count
+    when it checks the item (inside a claim, or when a host calls the
+    WorkGraph's readiness observation) and judges its ready items from the
+    links at each read, so on a host that sweeps readiness an item whose
+    blocker completed after the sweep was shown as plain open until the
+    next sweep. A stock gateway makes no such sweep and stores no count
+    above zero: nothing changes there.
+  - Outline: goals in progress come first, then blocked, open and finished
+    ones (they were listed oldest first). A goal's items are listed by
+    status and then age, and a row reads title, what the item waits on,
+    priority, holder, status and age. A row, or a goal's title, opens the
+    item's drawer beside the list (the drawer the Graph opens); before,
+    only the Graph had it.
+  - Graph: items with no dependency wrap in rows across the pane, where
+    each goal was one column of cards. A link that skips a step no longer
+    runs through the card between. A link between items of two goals is
+    drawn only while one of them is selected and is counted on both cards
+    until then; "Draw every link between goals" in the panel menu draws
+    them all, as before. "Show its dependencies" in an item's drawer draws
+    that item alone with everything that blocks it and everything it
+    blocks, across goals. The picture opens as Fit shows it. On a pane too
+    narrow to hold the drawer beside the picture (under 900 px) the drawer
+    closes as the picture opens. "Back to all work" returns, with the item
+    brought back into view. The keyboard focus follows each way: to the
+    item's card, or to the drawer where one opens with the picture. A click
+    on a card, or Enter on it, opens that item's drawer again. Fit shows the
+    whole picture down to a quarter of full size, and the top of a picture
+    that is taller than that. The wheel scrolls
+    the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed
+    before. When more items are shown than the 300 cards the Graph draws,
+    the most pressing are drawn first and the rest are counted.
+  - Activity: the ledger's events are read on request and no longer with
+    every refresh. "Show activity" reads the newest 200 events (the week's
+    chart, the latest events, the full list), "Read again" reads them anew,
+    and opening an item reads them for its drawer unless they were read in
+    the last 30 seconds. A page of events that the gateway cut is followed
+    for up to four pages; a read that stayed cut says that newer activity
+    may exist and is never shown as "No activity yet". A read that found no
+    event says "No activity in the recent window." unless it began at the
+    start of the ledger.
+  - Reads: by default the panel reads the unfinished items (up to 1,000)
+    and, in two reads that return no item, the number of all items and of
+    failed ones. The counts are read again in three cases: when an item
+    joined or left the unfinished ones; for a person's own refresh (the
+    refresh button, a change they make in the panel, docking the panel);
+    and, while signals that the ledger changed keep coming, once the last
+    count is a minute old. The third is for an item that is created and
+    finished between two reads: it never joins the unfinished ones as the
+    panel sees them, so nothing else says to count it.
+    Before,
+    each refresh read the 1,000 most recently updated items of every
+    status, which left out open items updated longer ago on a ledger with
+    a long history, and the newest 200 events with their payloads. With
+    finished items shown the panel reads that page of every status, and the
+    unfinished items in a second read when the page is cut; hiding them
+    again, or closing the last WorkGraph pane, reads nothing (the rows that
+    are held are hidden, and the next refresh reads the unfinished items).
+    An item a
+    person has open that the read does not hold is read by its ID
+    (`meta/workgraph/get`), one item at each refresh while it is open. When
+    the WorkGraph answers that read with its own error the drawer closes:
+    the gateway answers an ID no item holds, an item the person is not
+    shown and a fault of the WorkGraph's store alike. When the read fails
+    without the WorkGraph's answer, the item stays as an earlier read by
+    its ID gave it; where no such read was made yet (the item finished
+    while it was open) the drawer closes until a read gives the item, and
+    then opens again by itself. When
+    more than 1,000 items are open the panel says that it shows a part of
+    them. Agent
+    details and the Work orders panel read the same items: they now get
+    every unfinished item, and a finished item's title only while finished
+    items are shown. No gateway method and no wire type changes.
+  - Refresh: while the panel is docked, a change of the ledger still reads
+    the items again a quarter of a second later, now with at least 2
+    seconds between two such reads, or four times as long as the last read
+    took, and with at most one read under way and one owed. Other activity
+    (a turn that starts, a tool that runs) read the items after every
+    event; it now owes the panel a read at most every 15 seconds. The
+    refresh button and a person's own change read at once.
+  - See the WorkGraph panel section of the
+    [Console guide](docs/guides/console.mdx).
 
 - Storage doctor: the finding for a registered backup
   (`*.pre-<version>-<timestamp>`) or a quarantined file
@@ -529,7 +755,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   while it waits for the log's connection and reads its rows: the page is
   read on a blocking thread, so a pass over a member with tens of thousands
   of frames, which held one worker from its first page to its last, now
-  leaves the workers to tool rounds and other work at every page.
+  leaves the workers to tool rounds and other work at every page. The
+  lookup of a console send by its interaction and the read of members'
+  last activity are read the same way. A read whose caller went away while
+  it waited for the connection (a deadline, a dropped request) runs no
+  statement when its turn comes.
+
+- Console: after some refusals of a reply to a question set, or of the
+  acknowledgement of an alert, a press on Send, Dismiss or Acknowledge did
+  nothing and said nothing until the list had been read again. They are
+  the refusals that do not say the decision stands as it was shown: the
+  questions or the alert changed (`subject_changed`), the person is not one
+  of those who can decide it (`not_eligible`), a refusal of the decision
+  the Console does not know by name, the caller's two refusals
+  (`caller_changed`, `caller_not_current`) and a request that was not
+  sent. The card showed such a refusal at once and offered its buttons,
+  while the Console sends nothing more for the decision before the list
+  has said what it is now. The card now reads as sending until the list
+  has been read again and the refused reply is over, and then, if the set
+  or the alert is still listed, shows the refusal with its buttons
+  working. A reply the gateway did not accept already waited for that
+  read; where a refresh was asked for during it (the page became visible
+  again, or a host asked), its refusal was shown while the list was read
+  once more, with the same dead buttons, and that is repaired with it.
+  The same is repaired for a reply whose answer was lost, and for a retry
+  of it that was not sent: the card read "Not confirmed" at once, with
+  buttons that did nothing until the list had been read again, and it now
+  reads as sending until then. Where that read fails too, as it often does
+  when an answer is lost, the list is out of date and nothing is sent on
+  it: a card that says "Not confirmed" then offers no button until a read
+  succeeds, where it offered buttons that did nothing. On a slow read the
+  words of a refusal that waits, and "Not confirmed", come as late as the
+  read, and while another reply from the same page is on its way, as late
+  as the end of that one: the Console applies no list meanwhile. Where
+  the read after the last of such replies fails, no card is left reading
+  as sending: one whose answer was lost says "Not confirmed", and one
+  whose reply was refused says the list may be out of date until a read
+  succeeds. Before, a reply the gateway did not accept while another was
+  on its way read as sending in that case, with nothing on its way, until
+  a later read succeeded. A host that embeds the Console's question set or
+  alert resource (the `console-core` package of this repository) sees the
+  decision's `phase` stay `submitting` until then, and `refused` or
+  `failed` after it.
 
 - **A scheduled fire addressed to a member by name is read against the
   member that holds the name now.** A launch reads such a fire against its
@@ -551,6 +818,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   one that got further. The follower of a private member's end leaves a
   schedule created after the retirement began as it is while the record has
   not read up to the member that holds the name, and its fire is read anew.
+
+- **A scheduled fire addressed to a member by name reaches the member it
+  was read against, or no member.** A launch reads such a fire against its
+  record of who held the name before anything delivers it, and the
+  delivery then looked the member up by name once more. Where the member
+  ended and another was seated under the name between the two, the fire
+  reached the later member although it had been read against the earlier
+  one: a schedule made for a member private to a person could be delivered
+  once to the next holder of its name. It took the end of the one member
+  and the seating of the other to fall between the read and the delivery
+  of one fire. Each delivery now has the fire read again against the
+  member it is about to deliver to, and is bound to that member:
+  - A fire, and the wake that tells of a schedule's expiry, for a member
+    of a mob the gateway serves: the fire is read against the roster entry
+    the delivery holds and submitted under that entry's runtime id and
+    fence, which Core refuses once the member has ended. An identity's fire
+    is read against the member Core holds for the identity, under the
+    identity's lifecycle lock, and dispatched to that member.
+  - A Console caller's scheduled send: the Console's send path has the
+    fire read against the member it found for the send, before it records
+    anything for it, and then sends bound to that member's runtime id.
+
+  A fire that read ends is not delivered and its schedule is deleted, as
+  by the read before the delivery; one it cannot decide yet is kept and
+  asked again (a Console send that comes due then is not sent for that
+  occurrence, as before). Where Core refuses a submit because its member
+  has ended, the fire is deferred and read again against the member that
+  holds the name then; until now that refusal ended the occurrence as
+  failed. Read before the delivery only, as until now: a fire the gateway
+  hands to Meerkat's own mob host (a flow, a helper, a prompt that brings a
+  system prompt, skills or instructions of its own, a member of a mob the
+  gateway does not serve); a Console send whose name the Console resolves
+  to a member of another roster name, or to a member of a mob inside the
+  mob; a Console send to an identity Core holds no member for at that
+  moment, which the send itself seats; a Console send whose member's name
+  passes to an identity between the read and the send's dispatch (for a
+  member of the mob the dispatch follows the recorded send, and it then
+  takes the identity's door by name); a Console send to a member of the
+  mob that holds no runtime id and fence when the send finds it (it is not
+  read, and the send's own submit refuses a member without them, so
+  nothing is delivered, unless the name is an identity's by then, whose
+  door the dispatch takes); and a fire for an identity whose member Core
+  binds to no session, which is read against the member the roster holds
+  and carries no fence. On the identity runtime's dispatch an identity
+  Core holds no member for is seated before its fire is read, as for any
+  delivery: a fire the read then ends or keeps has seated that identity's
+  own member, which runs its kickoff turn where it owes one, and nothing
+  of the fire reaches it.
 
 - Console: a gateway's processor use, and with it the time its members'
   tool rounds take, grew with every message or notice delivered to a member
@@ -604,6 +919,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   later read that could not answer (a degraded session, a failed store
   read, a governed input whose result may no longer be disclosed) used to
   turn it provisional again.
+- **`meta/identity/warm` no longer waits for a member's run to end.** A
+  member's session answers a read of its live tools between two of its
+  commands, and a run is one command from its start to its terminal. A warm
+  of a member that was inside a run (one a delivery started, or one a start
+  continued after a stop or a crash) therefore answered only when the whole
+  run had ended, however many rounds that took, and it had no deadline. What
+  a caller meets now:
+  - **An answer within about 10 seconds, whatever the member is doing.** A
+    member inside a run answers at once with the tool record this process
+    last wrote for the identity, in the same result shape
+    (`{identity, session_id, tools, record_revision, published_at_ms}`),
+    when that record is of the member's session. It reads neither the
+    member's session nor the store, builds nothing and writes nothing; the
+    first warm that finds the member idle writes the record again. For any
+    other member the read of its live tools is given 10 seconds. An idle or
+    an unmaterialized member answers and is recorded as before.
+  - **Only a record this process wrote answers for a member in a run, and
+    only while it is of the member as it was last built.** A record another
+    process wrote is never answered: a restart keeps a member's session, so
+    the store holds the earlier process's record of that very session, and
+    a second process over the same state directory writes there too, while
+    the member this process built may offer other tools. A record written
+    before the member was last built, or before its customizer tools were
+    last published, is not answered either. And a runtime that no build
+    preparer reports to answers no record for a member in a run, since
+    nothing tells it when a member is built again: that is a Rust host that
+    composes with `UnifiedRuntime::bootstrap`, declares no agent customizer
+    and installs none, and not the gateways or a `UnifiedRuntimeBuilder`
+    composition. In each of these cases the member is read like one for
+    which no record is written.
+  - **A retryable refusal where the call used to wait.** A warm of a live
+    member whose session did not answer within those 10 seconds, and for
+    which no such record answers, is refused `-32052` with `data.kind`
+    `identity_wake_retryable` and `data.retryable` true. No tool record is
+    written; a member the warm itself built stays built. There are two
+    cases, and the refusal's text says which one was met. The member is in
+    a run that lasts longer, and no record answers for it: a build's record
+    is written once the member's session has answered, and a run that
+    reaches the session first (a kickoff, the input of the delivery that
+    woke the member, a run a start continued where nothing holds the member
+    for its tools) delays it to the end of that run. Such a warm used to
+    wait for the whole run and then answer. Or the runtime reports no open
+    run and the session is busy, settling a run that just ended, for one.
+    In both cases ask again: the warm answers once the run has ended or the
+    record is written. Both SDKs raise the refusal as
+    `IdentityHistoryUnavailableError`, whose `retryable` is true; neither
+    treats it as final.
+  - A run that opens while a warm is reading costs that warm the 10 seconds
+    once; the record then answers.
+  - **A warm no longer holds a graceful shutdown.** A warm that waited
+    behind a run was an open identity operation for as long as the run
+    lasted: a shutdown drain that met it was cut
+    (`identity_foreground_busy`), and the shutdown that followed waited for
+    it too. A warm that is waiting for a member's session now ends at once
+    when a drain or a shutdown begins.
+  - `meta/identity/resolved_tools` is unchanged: for a member inside a run
+    it still gives up after its read budget with `-32017`. The reference now
+    says that the read queues behind the member's whole run, not behind the
+    round in progress.
+- **A start no longer reads a member's tools behind the run it lets
+  start.** A member a start restores (it owes work, such as a run a stop
+  left open) is built before the host's agent customizer can publish its
+  tools, and starts no run until they are published. The roster pass
+  published them, let the member's runs start, and only then read what the
+  member offers to write its tool record. When the run it had just let
+  start reached the member's session first, that read, and with it the
+  start, waited for the whole run. The record is now asked for before the
+  member's runs may start: the member's session, which takes a read while
+  it is held, is given 10 seconds, and what it answers is written. So a
+  start never waits for a member's run, and that record lists the tools the
+  member's runs are offered. When the read does not answer in time or
+  fails, or the write fails, the runs start all the same and the record
+  stays as the build's report wrote it, without the published tools, until
+  the next write; a warm of the member in a run then answers no record. A
+  wake or a delivery that publishes a held member's tools asks the same
+  way, and a publication that knows no session of the member writes no
+  record.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made
@@ -879,6 +1271,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `unreadable_identities_error` replaces the list when the read of the
     mob's identity entries is refused: whether the mob holds such an agent
     is then not known.
+  - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
+
+- A stdio gateway's start says which trust it is missing. A start that found
+  no signing key in a state directory that was already in use minted a new
+  one without a word, although every gateway and runtime host that had
+  pinned the old key refuses the new one. A file of paired runtime hosts
+  that did not load was refused whole, as it should be, and the refusal was
+  kept where nobody read it until a placement failed. A recorded link to
+  another gateway that this build cannot read was passed over with a warning
+  that named the mob and no link. The `meta/init` result and `meta/status`
+  now carry `missing_trust`, one entry for each: the minted key by its path,
+  the pairing file with the load's own error and each record of it that does
+  not decode by its host key, and each unreadable link by its document's
+  key, with its mob, member and peer. The gateway logs one warning at ready
+  with each kind and its count.
+  - It is a report. No start is refused for an entry, and nothing is
+    repaired, paired or sent again because of one. The pairing file is
+    still refused whole and kept as it is: honouring the records of it
+    that do read is not part of this change.
+  - It is the stdio gateway's (`rpc_gateway`) report. `meta_gateway` makes
+    none, at its start or in `meta/status`: there the field's absence says
+    nothing.
+  - A start that is missing nothing reports exactly what it reported
+    before: the field is absent.
+  - The minted key is reported by the one start that minted it. The next
+    start finds that key and reports nothing, and `meta/status` answers the
+    entry for that process alone: keep the report before the gateway is
+    started again. The pairing file and an unreadable link are reported by
+    every start that finds them.
+  - A candidate launch reports the pairing file and an unreadable link as
+    the authoritative launch does.
+  - The field is in the JSON the gateway answers to the process that
+    launched it and to a caller of its own `meta/status`. The Console's
+    `meta/status` does not carry it, and the Python and TypeScript SDKs'
+    typed readers of the init result and of the status do not carry it
+    yet.
+  - `missing_trust_error` is present, beside whatever entries were
+    established, when the store refused the list of the recorded links or
+    one of its documents: whether a link that was not read does not read in
+    this build is then not known, which is not the same as none.
   - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
 
 - **Memory stage prompts are made in one pass, and a distill call sends its

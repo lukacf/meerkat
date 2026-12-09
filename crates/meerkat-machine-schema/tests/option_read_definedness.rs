@@ -27,7 +27,8 @@
 //!   defines is read as its body with the arguments substituted.
 //! * Updates apply in order to one state. `self.x = Some(..)` makes `x`
 //!   present, `self.x = None` clears it, `self.x = self.y` copies what is
-//!   known of `y`, and any other assignment leaves `x` unknown.
+//!   known of `y`, and any other assignment leaves `x` unknown, as does an
+//!   update of another kind that names `x`.
 //! * `if c { .. } else { .. }` in an update list runs its then side with
 //!   what `c` establishes and its else side with what `!c` establishes, and
 //!   leaves the cases of both sides. Inside one expression `&&`, `||` and
@@ -41,6 +42,9 @@
 //!   the body with the caller's knowledge. A native helper (typed Rust
 //!   beside the definition) takes its arguments as values and holds no
 //!   lenient read: only its arguments are judged.
+//! * The value of a conditional, or of the result of a helper the schema
+//!   defines, can be one state option or another. A read of it is a read of
+//!   each, with what the condition establishes on its side.
 //! * An effect payload reads the state the updates leave. It is judged
 //!   against that state, never against the guards alone.
 //!
@@ -62,10 +66,14 @@
 //! for each reason. The baseline can only shrink: a read it does not list
 //! fails, and so does an entry whose read is proved, gone, or renamed.
 //!
-//! Outside this test: value reads of map lookups in updates and effects
-//! (`self.m.get_cloned(k).get("value")`), reads of option-typed input
-//! bindings, and reads inside invariants. The test also does not make the
-//! executors agree on an absent read; it keeps absent reads out.
+//! Outside this test: value reads of what can be no state option. The walk
+//! counts them by what they read (an input, loop or quantifier binding; a
+//! member of a record; a map lookup such as
+//! `self.m.get_cloned(k).get("value")`; a helper's result; a literal
+//! option), and the printer shows the counts. A value read of any other
+//! shape is refused: nothing says it reads no state option. Reads inside
+//! invariants are not walked. The test also does not make the executors
+//! agree on an absent read; it keeps absent reads out.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -244,6 +252,21 @@ struct Walker<'a> {
     /// (wrong argument count, or nesting past `MAX_INLINE_DEPTH`): a read
     /// inside them would go unseen, so the contract refuses them.
     opaque_calls: BTreeSet<String>,
+    /// The value reads of anything that cannot be a state option, by what
+    /// they read. The contract does not judge them.
+    outside: BTreeMap<&'static str, usize>,
+    /// Value reads of a shape the walk does not know. Whether such a read
+    /// can be of a state option is not known, so the contract refuses it.
+    unknown_shapes: BTreeSet<String>,
+}
+
+/// What a value read that is outside this contract reads.
+mod outside {
+    pub(super) const BINDING: &str = "an input, loop or quantifier binding";
+    pub(super) const MEMBER: &str = "a member of a record";
+    pub(super) const LOOKUP: &str = "a map lookup";
+    pub(super) const HELPER_RESULT: &str = "a helper's result";
+    pub(super) const LITERAL: &str = "a literal option";
 }
 
 impl<'a> Walker<'a> {
@@ -260,6 +283,8 @@ impl<'a> Walker<'a> {
             reads: Vec::new(),
             reads_in_a_body: 0,
             opaque_calls: BTreeSet::new(),
+            outside: BTreeMap::new(),
+            unknown_shapes: BTreeSet::new(),
         }
     }
 
@@ -270,15 +295,92 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// The option whose value `expr` reads, when it is such a read.
-    fn value_read<'e>(&self, expr: &'e Expr) -> Option<&'e str> {
+    /// The expression whose value `expr` reads, when `expr` is a value read:
+    /// `subject.get("value")`.
+    fn value_subject(expr: &Expr) -> Option<&Expr> {
         let Expr::MapGet { map, key } = expr else {
             return None;
         };
         match &**key {
-            Expr::String(name) if name == OPTION_PAYLOAD_KEY => self.option_field(map),
+            Expr::String(name) if name == OPTION_PAYLOAD_KEY => Some(map),
             _ => None,
         }
+    }
+
+    /// Records a read for every state option the value of `subject` can be:
+    /// the option itself, a side of a conditional (read with what the
+    /// condition establishes on that side), or the body of a helper the
+    /// schema defines. Says whether there was one.
+    fn judge(&mut self, subject: &Expr, known: &Known, section: Section, depth: usize) -> bool {
+        match subject {
+            Expr::Field(field) if self.options.contains(field.as_str()) => {
+                let field = field.as_str();
+                let verdict = if known.proves(field) {
+                    Verdict::Proved
+                } else if known.cleared.contains(field) {
+                    Verdict::Cleared
+                } else {
+                    Verdict::Unproved
+                };
+                self.reads_in_a_body += usize::from(known.in_a_body);
+                self.reads.push(Read {
+                    section,
+                    field: field.to_owned(),
+                    verdict,
+                });
+                true
+            }
+            Expr::IfElse {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                let then_known = known.with(&self.established(condition, true, depth));
+                let else_known = known.with(&self.established(condition, false, depth));
+                let on_the_then_side = self.judge(then_expr, &then_known, section, depth);
+                let on_the_else_side = self.judge(else_expr, &else_known, section, depth);
+                on_the_then_side || on_the_else_side
+            }
+            Expr::Call { helper, args } => match self.inline(helper, args, depth) {
+                Some(body) => self.judge(&body, known, section, depth + 1),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Counts a value read of `subject`, which can be no state option, under
+    /// what it reads.
+    fn note_outside(&mut self, subject: &Expr) {
+        let reads = match subject {
+            Expr::Binding(_) => outside::BINDING,
+            Expr::FieldAccess { .. } => outside::MEMBER,
+            // `m.get(k)`, and the key `value` of a state map.
+            Expr::MapGet { .. } | Expr::MapValue { .. } | Expr::Field(_) => outside::LOOKUP,
+            // `m.get_cloned(k)` lowers to this conditional.
+            Expr::IfElse {
+                condition,
+                then_expr,
+                else_expr,
+            } if matches!(**condition, Expr::MapContainsKey { .. })
+                && matches!(**then_expr, Expr::Some(_))
+                && matches!(**else_expr, Expr::None) =>
+            {
+                outside::LOOKUP
+            }
+            Expr::Call { .. } => outside::HELPER_RESULT,
+            Expr::Some(_) | Expr::None => outside::LITERAL,
+            other => {
+                let rendered = format!("{other:?}");
+                let shape: String = rendered
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric())
+                    .collect();
+                self.unknown_shapes.insert(shape);
+                return;
+            }
+        };
+        *self.outside.entry(reads).or_default() += 1;
     }
 
     fn inline(&self, helper: &str, args: &[Expr], depth: usize) -> Option<Expr> {
@@ -420,22 +522,14 @@ impl<'a> Walker<'a> {
     /// Records every read `expr` evaluates, each with what is known where it
     /// is evaluated.
     fn scan(&mut self, expr: &Expr, known: &Known, section: Section, depth: usize) {
-        if let Some(field) = self.value_read(expr) {
-            let verdict = if known.proves(field) {
-                Verdict::Proved
-            } else if known.cleared.contains(field) {
-                Verdict::Cleared
-            } else {
-                Verdict::Unproved
-            };
-            self.reads_in_a_body += usize::from(known.in_a_body);
-            self.reads.push(Read {
-                section,
-                field: field.to_owned(),
-                verdict,
-            });
-            return;
+        if let Some(subject) = Self::value_subject(expr)
+            && !self.judge(subject, known, section, depth)
+        {
+            self.note_outside(subject);
         }
+        // What the subject of a value read evaluates on its way (a
+        // condition, a helper's arguments, a lookup's key) is scanned below
+        // as part of the expression.
         match expr {
             Expr::And(terms) | Expr::Or(terms) => {
                 // A later term is evaluated only where every earlier one was
@@ -575,6 +669,16 @@ impl<'a> Walker<'a> {
                     known.cleared.extend(body.cleared);
                 }
             }
+            // An update of another kind says nothing of presence the walk
+            // can use: an option it names is unknown after it.
+            if let Some(field) = written_in_place(update)
+                && self.options.contains(field.as_str())
+            {
+                for case in &mut known.cases {
+                    case.forget(field.as_str());
+                }
+                known.cleared.remove(field.as_str());
+            }
         }
     }
 
@@ -593,13 +697,31 @@ impl<'a> Walker<'a> {
     }
 }
 
-/// The state options `updates` assign, on any path.
+/// The state field an update writes in place, when it is no assignment.
+fn written_in_place(update: &Update) -> Option<&FieldId> {
+    match update {
+        Update::Increment { field, .. }
+        | Update::Decrement { field, .. }
+        | Update::MapInsert { field, .. }
+        | Update::MapIncrement { field, .. }
+        | Update::MapDecrement { field, .. }
+        | Update::MapRemove { field, .. }
+        | Update::SetInsert { field, .. }
+        | Update::SetRemove { field, .. }
+        | Update::SeqAppend { field, .. }
+        | Update::SeqPrepend { field, .. }
+        | Update::SeqPopFront { field }
+        | Update::SeqRemoveValue { field, .. }
+        | Update::SeqRemoveAll { field, .. } => Some(field),
+        Update::Assign { .. } | Update::Conditional { .. } | Update::ForEach { .. } => None,
+    }
+}
+
+/// The state options `updates` write, on any path.
 fn assigned_options(updates: &[Update], options: &BTreeSet<&str>, out: &mut BTreeSet<String>) {
     for update in updates {
-        match update {
-            Update::Assign { field, .. } if options.contains(field.as_str()) => {
-                out.insert(field.as_str().to_owned());
-            }
+        let written = match update {
+            Update::Assign { field, .. } => Some(field),
             Update::Conditional {
                 then_updates,
                 else_updates,
@@ -607,9 +729,18 @@ fn assigned_options(updates: &[Update], options: &BTreeSet<&str>, out: &mut BTre
             } => {
                 assigned_options(then_updates, options, out);
                 assigned_options(else_updates, options, out);
+                None
             }
-            Update::ForEach { updates, .. } => assigned_options(updates, options, out),
-            _ => {}
+            Update::ForEach { updates, .. } => {
+                assigned_options(updates, options, out);
+                None
+            }
+            in_place => written_in_place(in_place),
+        };
+        if let Some(field) = written
+            && options.contains(field.as_str())
+        {
+            out.insert(field.as_str().to_owned());
         }
     }
 }
@@ -910,10 +1041,11 @@ impl std::fmt::Display for OpenRead {
     }
 }
 
-/// The value reads of state options in the canonical machines.
+/// The value reads the walk meets in the canonical machines.
 #[derive(Debug, Default)]
 struct Census {
-    /// Every such read, in any section, counted once per transition.
+    /// The reads of a state option's value, in any section: one for each
+    /// option a read can be of, and a helper's read once at each call.
     reads: usize,
     proved: usize,
     /// How many of them stand inside a loop or quantifier body.
@@ -924,6 +1056,11 @@ struct Census {
     cleared: BTreeSet<OpenRead>,
     /// Helper calls the walk could not read, as `machine transition helper`.
     opaque: BTreeSet<String>,
+    /// The value reads of what can be no state option, by what they read.
+    outside: BTreeMap<&'static str, usize>,
+    /// Value reads of a shape the walk does not know, as
+    /// `machine transition shape`.
+    unknown_shapes: BTreeSet<String>,
 }
 
 fn census(machines: &[MachineSchema]) -> Census {
@@ -953,8 +1090,16 @@ fn census(machines: &[MachineSchema]) -> Census {
                     .opaque
                     .insert(format!("{} {} {helper}", machine.machine, transition.name));
             }
+            for shape in std::mem::take(&mut walker.unknown_shapes) {
+                census
+                    .unknown_shapes
+                    .insert(format!("{} {} {shape}", machine.machine, transition.name));
+            }
         }
         census.in_a_body += walker.reads_in_a_body;
+        for (reads, count) in walker.outside {
+            *census.outside.entry(reads).or_default() += count;
+        }
     }
     census
 }
@@ -1059,6 +1204,8 @@ struct Drift {
     cleared: Vec<String>,
     /// Helper calls the walk could not read.
     opaque: Vec<String>,
+    /// Value reads of a shape the walk does not know.
+    unknown_shapes: Vec<String>,
 }
 
 fn definedness_drift(machines: &[MachineSchema], baseline: &str) -> Drift {
@@ -1074,6 +1221,7 @@ fn definedness_drift(machines: &[MachineSchema], baseline: &str) -> Drift {
             .collect(),
         cleared: census.cleared.iter().map(ToString::to_string).collect(),
         opaque: census.opaque.iter().cloned().collect(),
+        unknown_shapes: census.unknown_shapes.iter().cloned().collect(),
         ..Drift::default()
     };
     for (read, reason) in &entries {
@@ -1143,6 +1291,12 @@ fn print_definedness_baseline() {
     for call in &total.opaque {
         eprintln!("# unreadable: {call}");
     }
+    for shape in &total.unknown_shapes {
+        eprintln!("# unknown shape: {shape}");
+    }
+    for (reads, count) in &total.outside {
+        eprintln!("# outside the contract: {count} value reads of {reads}");
+    }
     // One line for each transition and reason, its options in name order.
     let mut lines: BTreeMap<(&str, &str, &str), Vec<&str>> = BTreeMap::new();
     for read in &total.open {
@@ -1190,11 +1344,16 @@ fn field(name: &str) -> Expr {
     Expr::Field(FieldId::parse(name).expect("field id"))
 }
 
-fn value_of(name: &str) -> Expr {
+/// `subject.get("value")`.
+fn value(subject: Expr) -> Expr {
     Expr::MapGet {
-        map: Box::new(field(name)),
+        map: Box::new(subject),
         key: Box::new(Expr::String(OPTION_PAYLOAD_KEY.into())),
     }
+}
+
+fn value_of(name: &str) -> Expr {
+    value(field(name))
 }
 
 fn is_present(name: &str) -> Expr {
@@ -1505,6 +1664,41 @@ fn updates_apply_in_order() {
     assert_eq!(verdicts[&(Section::Effect, TURNS)], Verdict::Proved);
 }
 
+/// An update of another kind that names an option leaves it unknown,
+/// whatever was known before it: neither present nor cleared.
+#[test]
+fn an_update_in_place_leaves_its_option_unknown() {
+    let in_place = |update: Update, before: Vec<Update>| {
+        let mut updates = before;
+        updates.push(update);
+        updates.push(assign(TARGET, some(value_of(PENDING))));
+        verdicts(vec![is_present(PENDING)], updates)
+    };
+    let removed_in_place = in_place(
+        Update::MapRemove {
+            field: FieldId::parse(PENDING).expect("field id"),
+            key: text(OPTION_PAYLOAD_KEY),
+        },
+        Vec::new(),
+    );
+    assert_eq!(
+        removed_in_place[&(Section::Update, PENDING)],
+        Verdict::Unproved
+    );
+    let cleared_then_inserted_in_place = in_place(
+        Update::MapInsert {
+            field: FieldId::parse(PENDING).expect("field id"),
+            key: text(OPTION_PAYLOAD_KEY),
+            value: text("x"),
+        },
+        vec![assign(PENDING, Expr::None)],
+    );
+    assert_eq!(
+        cleared_then_inserted_in_place[&(Section::Update, PENDING)],
+        Verdict::Unproved
+    );
+}
+
 #[test]
 fn a_conditional_update_keeps_what_holds_on_both_sides() {
     // The shape of RunFailed: set where absent, known present otherwise.
@@ -1768,6 +1962,152 @@ fn a_helper_is_read_at_each_call_site() {
         helpers(),
     );
     assert_eq!(opaque, BTreeSet::from(["row_payload".to_owned()]));
+}
+
+/// The value of a conditional, or of the result of a helper the schema
+/// defines, can be one state option or another. A read of it is a read of
+/// each, with what the condition establishes on its side.
+#[test]
+fn a_read_through_a_conditional_or_a_helper_result_reads_each_option_it_can_be() {
+    use meerkat_machine_schema::{FieldDisclosure, FieldSchema, TypeRef};
+    let request_or_pending = || Expr::IfElse {
+        condition: Box::new(is_present(REQUEST)),
+        then_expr: Box::new(field(REQUEST)),
+        else_expr: Box::new(field(PENDING)),
+    };
+    let unguarded = verdicts_of_guard(equals(value(request_or_pending()), text("x")));
+    assert_eq!(unguarded[&(Section::Guard, REQUEST)], Verdict::Proved);
+    assert_eq!(unguarded[&(Section::Guard, PENDING)], Verdict::Unproved);
+    let guarded = verdicts(
+        vec![
+            is_present(PENDING),
+            equals(value(request_or_pending()), text("x")),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(guarded[&(Section::Guard, REQUEST)], Verdict::Proved);
+    assert_eq!(guarded[&(Section::Guard, PENDING)], Verdict::Proved);
+
+    // The same choice made by a helper that returns one of its parameters.
+    let parameter = |name: &str| FieldSchema {
+        name: FieldId::parse(name).expect("parameter"),
+        ty: TypeRef::Option(Box::new(TypeRef::String)),
+        disclosure: FieldDisclosure::Visible,
+    };
+    let first_present = || HelperSchema {
+        name: "row_first_present".into(),
+        params: vec![parameter("first"), parameter("second")],
+        returns: TypeRef::Option(Box::new(TypeRef::String)),
+        body: Expr::IfElse {
+            condition: Box::new(Expr::Neq(
+                Box::new(Expr::Binding("first".into())),
+                Box::new(Expr::None),
+            )),
+            then_expr: Box::new(Expr::Binding("first".into())),
+            else_expr: Box::new(Expr::Binding("second".into())),
+        },
+    };
+    let result = || Expr::Call {
+        helper: "row_first_present".into(),
+        args: vec![field(REQUEST), field(PENDING)],
+    };
+    let (unguarded, opaque) = verdicts_with_helpers(
+        vec![equals(value(result()), text("x"))],
+        Vec::new(),
+        vec![first_present()],
+    );
+    assert!(opaque.is_empty());
+    assert_eq!(unguarded[&(Section::Guard, REQUEST)], Verdict::Proved);
+    assert_eq!(unguarded[&(Section::Guard, PENDING)], Verdict::Unproved);
+    let (guarded, _) = verdicts_with_helpers(
+        vec![is_present(PENDING), equals(value(result()), text("x"))],
+        Vec::new(),
+        vec![first_present()],
+    );
+    assert_eq!(guarded[&(Section::Guard, PENDING)], Verdict::Proved);
+}
+
+/// What the walk notes of the value reads in one guard of the host arm that
+/// are of no state option: the count for each thing read, and the shapes it
+/// does not know.
+fn outside_of_guard(expr: Expr) -> (BTreeMap<&'static str, usize>, BTreeSet<String>) {
+    let mut machines = canonical_machine_schemas();
+    let meerkat = machine(&mut machines, MEERKAT);
+    let mut transition = arm(meerkat, HOST_ARM).clone();
+    transition.guards = vec![guard(expr)];
+    transition.updates = Vec::new();
+    transition.emit = Vec::new();
+    let mut walker = Walker::new(meerkat);
+    walker.walk(&transition);
+    assert!(walker.reads.is_empty(), "the guard reads no state option");
+    (walker.outside, walker.unknown_shapes)
+}
+
+/// A value read of what can be no state option is counted, not judged. One
+/// of a shape the walk does not know is refused: nothing says it reads no
+/// state option.
+#[test]
+fn a_value_read_of_no_state_option_is_counted_and_an_unknown_shape_is_refused() {
+    let lookup = || Expr::MapGet {
+        map: Box::new(Expr::Binding("table".into())),
+        key: Box::new(Expr::Binding("key".into())),
+    };
+    let cloned_lookup = || Expr::IfElse {
+        condition: Box::new(Expr::MapContainsKey {
+            map: Box::new(Expr::Binding("table".into())),
+            key: Box::new(Expr::Binding("key".into())),
+        }),
+        then_expr: Box::new(some(lookup())),
+        else_expr: Box::new(Expr::None),
+    };
+    let (counted, unknown) = outside_of_guard(Expr::And(vec![
+        equals(value(Expr::Binding("input".into())), text("x")),
+        equals(
+            value(Expr::FieldAccess {
+                base: Box::new(Expr::Binding("record".into())),
+                field: FieldId::parse("approval").expect("member"),
+            }),
+            text("x"),
+        ),
+        equals(value(lookup()), text("x")),
+        equals(value(cloned_lookup()), text("x")),
+        equals(
+            value(Expr::Call {
+                helper: "row_not_declared".into(),
+                args: Vec::new(),
+            }),
+            text("x"),
+        ),
+        equals(value(some(text("x"))), text("x")),
+    ]));
+    assert!(unknown.is_empty());
+    assert_eq!(
+        counted,
+        BTreeMap::from([
+            (outside::BINDING, 1),
+            (outside::MEMBER, 1),
+            (outside::LOOKUP, 2),
+            (outside::HELPER_RESULT, 1),
+            (outside::LITERAL, 1),
+        ])
+    );
+
+    let head_of_a_list = || value(Expr::Head(Box::new(Expr::Binding("items".into()))));
+    let (counted, unknown) = outside_of_guard(equals(head_of_a_list(), text("x")));
+    assert!(counted.is_empty());
+    assert_eq!(unknown, BTreeSet::from(["Head".to_owned()]));
+
+    let mut machines = canonical_machine_schemas();
+    arm(machine(&mut machines, MEERKAT), HOST_ARM)
+        .guards
+        .push(guard(equals(head_of_a_list(), text("x"))));
+    assert_eq!(
+        definedness_drift(&machines, BASELINE),
+        Drift {
+            unknown_shapes: vec![format!("{MEERKAT} {HOST_ARM} Head")],
+            ..Drift::default()
+        }
+    );
 }
 
 fn assigns(update: &Update, name: &str) -> bool {

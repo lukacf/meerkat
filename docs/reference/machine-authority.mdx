@@ -1710,10 +1710,10 @@ transition and reason: `invariant:<name>` for an invariant the machine
 declares and that mentions the option, or `unproven`. The baseline can only
 shrink: a read it does not list fails the test, and so does an entry whose
 read is proved or gone. A read of an option that an update of the same
-transition has cleared is refused outright; no baseline line accepts it. The
-ways to take an entry off the baseline are a guard that tests the option, an
-option-typed payload field in place of the read, or a declared invariant for
-the line to name.
+transition has cleared is refused outright; no baseline line accepts it. A
+guard that tests the option, or an option-typed payload field in place of the
+read, takes an entry off the baseline; a declared invariant gives an
+`unproven` line its reason.
 
 Print the current entries and counts with:
 
@@ -1723,9 +1723,13 @@ Print the current entries and counts with:
   -- --ignored --nocapture print_definedness_baseline
 ```
 
-The test covers state options only. Value reads of map lookups in updates and
-effects, reads of option-typed input bindings and reads inside invariants are
-outside it, and it does not make the executors agree on an absent read.
+The test covers state options, read directly, through a conditional, or
+through the result of a helper the definition declares. Value reads of
+anything else (input, loop and quantifier bindings, members of records, map
+lookups, helper results that can be no state option, literal options) are
+counted by the print command and not judged, and a value read of a shape the
+test does not know fails it. Reads inside invariants are not walked, and the
+test does not make the executors agree on an absent read.
 
 ### What the models do not check
 

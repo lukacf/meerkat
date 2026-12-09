@@ -192,16 +192,30 @@ opt-level = 1
 codegen-units = 16
 strip = "symbols"
 
-# Meta's gateways keep
-# the release profile Meta shipped with: its own workspace's [profile.release]
-# was opt-level 1, with opt-level 0 for the mega crates (and its candidate
-# legs appended opt-level 0 for meerkat-core, meerkat-runtime, meerkat-mob and
-# meerkat-live). One workspace has one [profile.release], which stays Core's,
-# so Meta's settings become this named profile; meta-release.yml builds the
-# gateways with `--profile release-meta` (output under target/<triple>/release-meta/).
-# Evidence for keeping it: Meta's 0.9.5 x86_64-apple-darwin leg built all three
-# gateways (Core's runtime and mob inside) in 43.7 min on macos-15, against
-# 81-106 min per Core binary at opt-level 3 on the same label.
+# Meta's gateways build with this named profile: meta-release.yml passes
+# `--profile release-meta` (output under target/<triple>/release-meta/). It
+# carries what Meta's releases were built with in Meta's own workspace: a
+# [profile.release] of opt-level 1 with opt-level 0 for the mega crates, and
+# opt-level 0 that its candidate legs appended for meerkat-core,
+# meerkat-runtime, meerkat-mob and meerkat-live. One workspace has one
+# [profile.release], which stays Core's, so Meta's settings live here.
+#
+# What the levels cost, measured on main at 2d3dac42d7 (December 2026) for
+# x86_64-unknown-linux-gnu with the release job's own command (the three
+# gateway binaries, --features openai-live, a cold build, 16 build jobs; CPU
+# is user plus system time):
+# - with all five crates below at 0 the build takes 112.6 CPU minutes, 62.5
+#   of them meerkat-meta's own library, whose rustc peaks at 14.6 GiB;
+# - meerkat-core at 3 takes its rustc 306 CPU seconds instead of 69 and the
+#   whole build 4 to 14% more, and the gateway process then needs about 30%
+#   less CPU for the same scripted tool-call work: generic code that
+#   meerkat-core instantiates, such as SHA-256 and JSON serialisation, was
+#   compiled unoptimised before. Core's own release binaries build it at 3;
+# - the other four stay at 0. At 1 the machine catalog takes 1,187 CPU
+#   seconds instead of 155 and is not on a run path, the runtime 835 instead
+#   of 163, the mob 1,428 instead of 696 in a 13.4 GiB rustc; all five at 1
+#   make the build 1.5 times as costly and take 36% off the gateway's CPU,
+#   seven points more than meerkat-core alone.
 [profile.release-meta]
 inherits = "release"
 opt-level = 1
@@ -210,7 +224,7 @@ opt-level = 1
 opt-level = 0
 
 [profile.release-meta.package.meerkat-core]
-opt-level = 0
+opt-level = 3
 
 [profile.release-meta.package.meerkat-runtime]
 opt-level = 0

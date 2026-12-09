@@ -52,6 +52,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
 
+### Changed
+
+- The published gateway binaries (`meta_gateway`, `rpc_gateway`,
+  `meta_repair`) compile `meerkat-core` at opt-level 3, the level Core's own
+  release binaries use; before, it was compiled unoptimised. Nothing changes
+  in an API, on the wire or in behaviour. A gateway process needs less CPU
+  for the same work: about 30% less on a scripted workload of tool-call
+  rounds, measured on x86_64 Linux. The other crates the release profile
+  names keep their levels.
+
 ### Fixed
 
 - A member that holds a work item under its own name is now woken when a

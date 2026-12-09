@@ -12312,7 +12312,9 @@ impl MobBuilder {
         // Recreate the sessions of the boot set: each member's reads and
         // provision running alongside other members' (at most
         // `restore_concurrency` at a time) and every write applied in roster
-        // order. See `restore_resumed_members`.
+        // order. See `restore_resumed_members`. The members with a born
+        // session are restored and applied first, the seats that built
+        // nothing after them: see `unborn_seats_after_born_members`.
         let restore_set = resume_restore_set(
             &roster_entries,
             roster,
@@ -12320,6 +12322,8 @@ impl MobBuilder {
             &definition.id,
             &boot_plan.materialize,
         );
+        let (restore_set, unborn_seats) =
+            unborn_seats_after_born_members(restore_set, dsl_authority.state());
         // The host's build preparer reads through this restore's own handle,
         // the launch's owner authority, as every wake's preparation does.
         let host_read_handle = tool_handle.read_handle();
@@ -12380,6 +12384,21 @@ impl MobBuilder {
             )
         })
         .await?;
+        if !unborn_seats.is_empty() {
+            // Every member with a born session is applied: its session is
+            // built, with its comms listener held. Only now is a seat's
+            // session created. The same pass, in a frame of its own again.
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                restore_resumed_members(
+                    &restore_context,
+                    unborn_seats,
+                    restore_concurrency,
+                    &mut restore_commit,
+                    &mut successor_search,
+                )
+            })
+            .await?;
+        }
         // `on_demand_verified`: one read-only durable verdict for each member
         // the plan leaves Dormant, before the mob reports ready. A member whose
         // durable session cannot be resumed is Broken through the machine, as
@@ -14044,6 +14063,50 @@ fn resume_restore_set(
             })
         })
         .collect()
+}
+
+/// Split a start's restore set into the members restored first and the
+/// seats restored after them, each in the set's order.
+///
+/// A seat whose session is unborn is restored after every member of the boot
+/// set that has a born session was restored and applied. Its first build
+/// creates its session at once, and so could take a place (a comms key, an
+/// address) that a member holds by its record before that member is
+/// restored. The lift of a stopped mob holds such a seat back for the same
+/// reason (`boot_lift`).
+///
+/// A member bound to the session such a seat is bound to goes with the seat:
+/// it is restored in its own turn after the seat, as before, and the two
+/// share one session, so neither takes a place from the other. No other
+/// member waits. A fork-derived member with a born session is not held back
+/// for its source. It follows its source's overlay only while the source is
+/// still bound to the session it was forked from: a source that was seated
+/// again on a session no build has created is not, and a source the start
+/// has not restored yet gives no overlay to follow, so the member is
+/// restored with the overlay for its own identity, as a fork whose source is
+/// not rebuilt always was. A start whose boot set holds no unborn seat
+/// restores the one set it restored before.
+#[cfg(feature = "runtime-adapter")]
+fn unborn_seats_after_born_members(
+    restore_set: Vec<ResumeRestoreCandidate>,
+    machine_state: &crate::machines::mob_machine::MobMachineState,
+) -> (Vec<ResumeRestoreCandidate>, Vec<ResumeRestoreCandidate>) {
+    let mut first = Vec::with_capacity(restore_set.len());
+    let mut after = Vec::new();
+    let mut after_sessions = BTreeSet::new();
+    for candidate in restore_set {
+        let unborn = super::boot_plan::domain_member_seat_session_unborn(
+            machine_state,
+            &candidate.entry.agent_identity,
+        );
+        if unborn || after_sessions.contains(&candidate.machine_session_id.0) {
+            after_sessions.insert(candidate.machine_session_id.0.clone());
+            after.push(candidate);
+        } else {
+            first.push(candidate);
+        }
+    }
+    (first, after)
 }
 
 /// The `on_demand_verified` pass of one start: the read-only durable verdict

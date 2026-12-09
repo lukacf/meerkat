@@ -423,7 +423,7 @@ ci-lanes-selftest-evidence:
 	@node scripts/ci-release-projection-selftest.mjs
 	@echo "$(GREEN)Checking that the CI gate requires exactly the lanes the job conditions run...$(NC)"
 	@node scripts/ci-gate-consistency-selftest.mjs
-	@echo "$(GREEN)Checking that every lane that runs the SDK suites builds and requires their WorkGraph named audiences rows...$(NC)"
+	@echo "$(GREEN)Checking that every lane that runs the SDK suites builds and requires their WorkGraph named audiences rows and their skill resources rows...$(NC)"
 	@node scripts/ci-sdk-workgraph-audience-rows-selftest.mjs
 	@echo "$(GREEN)Self-testing the product-scoped CI evidence the release gates read...$(NC)"
 	@node scripts/ci-product-evidence-selftest.mjs

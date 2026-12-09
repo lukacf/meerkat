@@ -267,6 +267,17 @@ AuditAdmissionRuntimeMatchesPhase ==
     audit_admission = None
     \/ audit_admission.running = (audit_admission.phase = "Running")
 
+\* The safety search identifies states by the complete generated machine
+\* state and the receipt's phase check. No action reads the previous receipt:
+\* every action replaces it or clears it. All other checked properties and
+\* the step bound read only vars. Equal views therefore have equal projected
+\* successors and equal checked properties, without restricting any argument,
+\* action or bound. Keep the boolean: a kernel-refused runtime/phase pair must
+\* remain distinguishable from a valid receipt for the same machine state.
+\* Witness configurations do not select this view; their full receipts are
+\* still checked against each actual predecessor by audit_admission_trace.py.
+AuditSafetyView == <<vars, AuditAdmissionRuntimeMatchesPhase>>
+
 AuditStateConstraint == model_step_count <= AuditMaxSteps
 
 AuditKeyOf(input) ==

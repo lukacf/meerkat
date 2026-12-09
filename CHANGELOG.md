@@ -430,9 +430,8 @@ them.
   them a holder named by a member owner key is woken, deferred or ended
   exactly as before. A host that wraps a mob host that defines the method
   forwards it.
-- `meerkat-core`: `JsonEntryFault` (`ReservedJsonKey` is a second name for
-  it), `RESERVED_JSON_KEY_NAMESPACE` and `MAX_JSON_NESTING`, the one check
-  of JSON that comes from outside: for an
+- `meerkat-core`: `JsonEntryFault`, `RESERVED_JSON_KEY_NAMESPACE` and
+  `MAX_JSON_NESTING`, the one check of JSON that comes from outside: for an
   object key that begins with `$serde_json::private::`, a namespace the
   JSON layer keeps for itself, and for arrays and objects nested more than
   `MAX_JSON_NESTING` (96) deep. It reads request bytes
@@ -1006,6 +1005,8 @@ them.
 
 ### Fixed
 
+- TLA model generation preserves structural enum domains whose variants share field names with different payload types, including terminal-operation receipts. Distinct variant markers prevent TLC comparison errors without dropping samples; Rust kernels and stored formats are unchanged.
+
 - Finite model-switch approval refusals retain their existing priority over scoped conflicts, with explicit disjoint guards and native and bounded model-check regression controls.
 - Reject lossy phase/data guard lowering and align the admission and archive models with existing Rust behavior.
 - A mob can resume after a host is revoked and bound again, or after any later
@@ -1040,6 +1041,19 @@ them.
   on such a run and was cancelled; the `CI gate` requires the lane, so a
   cancelled floor fails the run whatever else passed. A push or a dispatch
   now gives the job 180 minutes, and a pull request keeps 60. CI only.
+
+- Six jobs of Meta CI are no longer cancelled while they are still building.
+  `rust-voice`, `console-backends`, `rust-examples`, `rust-extension-state`,
+  `flow-editor` and `console-fixtures` each build Meta's library before
+  their own tests, and on a push that moved Core that build, most of it one
+  compiler thread, is nearly all of the job's time. It had grown to within
+  minutes of the jobs' 90-minute limit: on two consecutive such pushes the
+  six took 76 to 88.5 minutes, and in the second `rust-voice` was cancelled
+  at 90 minutes in its build step. No test was cut: none had started. The
+  gate requires the job, so the cut failed the run. The six jobs now have
+  150 minutes, and the build step of `flow-editor`, whose own limit sits
+  five minutes under its job's so that the compiler cache's counters still
+  print after a cut build, has 145 (was 85). CI only.
 
 - A push's `Rustdoc` job is no longer cancelled while a product's row is
   still documenting. Such a row compiles the product's whole dependency
@@ -1834,22 +1848,32 @@ them.
   and is never passed to a call that is not running. A controller custody
   keeps calls out as before, and all of them go on when it ends.
 
-- A stopped mob that is lifted restores its members with a born session
-  before it builds a seat that built nothing. A seat's first build creates
-  its session at once, so it could take a place (a comms key, an address)
-  that a member holds by its record before that member was restored; on a
-  host whose local members load one comms key, both members could then end
-  broken after a restart. The lift's plan now applies nothing to a seat whose
-  session is unborn while a member with a born session is still queued, being
-  prepared or open. A seat does not wait for a seat, and a plan without such
-  a seat is dispatched as before. A woken member with no recorded endpoint
-  whose comms key another member holds is now refused before anything of its
-  wake is recorded: the session the wake created is rolled back, no born row
-  is written, and the member is broken with the reason of a held key. Two
-  limits remain. Two members woken outside a lift at one instant, a seat that
-  built nothing and a dormant member with a record, can still meet such a
-  place in the wrong order. And at a start, the first build of a seat that
-  built nothing can wait a born member's whole wake bound.
+- A mob restores its members with a born session before it builds a seat
+  that built nothing, at the lift of a stopped mob and at a start after its
+  process was killed. A seat's first build creates its session at once, so
+  it could take a place (a comms key, an address) that a member holds by its
+  record before that member was restored; on a host whose local members load
+  one comms key, both members could then end broken after a restart. The
+  lift's plan now applies nothing to a seat whose session is unborn while a
+  member with a born session is still queued, being prepared or open, and a
+  start restores and applies the members of its boot set that have a born
+  session before it starts the restore of such a seat. A seat does not wait
+  for a seat, and a plan or a boot set without such a seat is handled as
+  before. A woken member with no recorded endpoint whose comms key another
+  member holds is now refused before anything of its wake is recorded: the
+  session the wake created is rolled back, no born row is written, and the
+  member is broken with the reason of a held key. Three limits remain. A wake
+  that is not the lift's own is outside this order: a delivery to a seat the
+  lift is holding back wakes that seat at once, and two members woken at one
+  instant while no lift is running, a seat that built nothing and a dormant
+  member with a record, can still meet such a place in the wrong order. The
+  first build of a seat that built nothing can wait: at a lift for a born
+  member's whole wake bound, at a start until every member of the boot set
+  with a born session is restored. And at a start, of two members that come
+  up on one comms key with no recorded endpoint, the first in the roster
+  keeps the key: a member with a born session whose endpoint was never
+  recorded can so lose its key to a seat ahead of it in the roster, which at
+  a lift it cannot.
 
 - A host store call that waits for a runtime's scope, and a call that waits
   for the store's gate, are no longer left behind a task that let the lock go
@@ -2054,9 +2078,8 @@ them.
   no request ends no call and is logged as such a line is; a JSON body
   that names no request, or another request than the one it answers,
   fails its call as before. The check the transports ask is
-  `ReservedJsonKey::in_request_bytes` (`meerkat-core`), of the bytes of
-  JSON text before the text is parsed; `ReservedJsonKey` is a second name
-  of `JsonEntryFault` (see Added).
+  `JsonEntryFault::in_request_bytes` (`meerkat-core`, see Added), of the
+  bytes of JSON text before the text is parsed.
 
 - Destroying a session whose runtime registration holds no runtime binding
   no longer announces a destroyed runtime. `MeerkatMachine` answered

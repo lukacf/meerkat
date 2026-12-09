@@ -33,22 +33,24 @@ grep -q "^$invariant ==" "$spec_dir/model.tla"
 sha256sum "$spec_dir/model.tla" "$spec_dir/ci.cfg" "$spec_dir/finite_admission_audit.tla" "$spec_dir/finite_admission_audit.sh" > "$work_dir/source-sha256.txt"
 
 write_cfg() {
-  local name="$1" phase="${2:-Idle}" remaining="${3:-1}" witness="${4:-false}"
-  python3 - "$spec_dir/ci.cfg" "$work_dir/$name.cfg" "$max_steps" "$phase" "$remaining" "$witness" <<'PY'
+  local name="$1" phase="${2:-Idle}" remaining="${3:-1}" witness="${4:-false}" kind="${5:-Complete}"
+  python3 - "$spec_dir/ci.cfg" "$work_dir/$name.cfg" "$max_steps" "$phase" "$remaining" "$witness" "$kind" <<'PY'
 import pathlib, sys
-src, dst, steps, phase, remaining, witness = sys.argv[1:]
+src, dst, steps, phase, remaining, witness, kind = sys.argv[1:]
 s=pathlib.Path(src).read_text()
 def replace(old,new):
     global s
     assert s.count(old)==1, (old,s.count(old))
     s=s.replace(old,new)
 replace('SPECIFICATION Spec\n','SPECIFICATION AuditSpec\n')
-replace('CONSTANTS\n',f'CONSTANTS\n  AuditMaxSteps = {steps}\n  AuditWitnessPhase = "{phase}"\n  AuditWitnessRemaining = {remaining}\n')
-for field, value in [('AgentRuntimeIdValues','{"runtime"}'),('SessionIdValues','{"session"}'),('RunIdValues','{"run"}'),('StringValues','{"finite", "persistent", "baseline", "finite-target", "persistent-target"}')]:
+replace('CONSTANTS\n',f'CONSTANTS\n  AuditMaxSteps = {steps}\n  AuditWitnessPhase = "{phase}"\n  AuditWitnessRemaining = {remaining}\n  AuditWitnessKind = "{kind}"\n')
+for field, value in [('AgentRuntimeIdValues','{"runtime"}'),('SessionIdValues','{"session"}'),('RunIdValues','{"run"}'),('StringValues','{"finite", "persistent", "foreign", "baseline", "finite-target", "persistent-target"}')]:
     replace(f'  {field} = {{}}\n',f'  {field} = {value}\n')
 replace('  NatValues = {1}\n','  NatValues = {1, 2}\n')
 replace('  CiStateConstraint\n','  AuditStateConstraint\n')
 if witness=='true': replace('INVARIANTS\n','INVARIANTS\n  NotAuditCoexistence\n')
+s+='PROPERTIES\n  AuditTerminalContract\n'
+if witness=='terminal': s+='  NotAuditTerminalSettlement\n'
 s+='CHECK_DEADLOCK FALSE\n'
 pathlib.Path(dst).write_text(s)
 PY
@@ -66,10 +68,18 @@ run() {
   local name="$1" dir="$2"
   shift 2
   local previous_dir="$PWD" status=0
-  cd "$dir"
+  # Execute immutable copies of the model, every local import and the config.
+  # Hash them before starting TLC, including each negative control's model.
+  local inputs="$work_dir/$name-inputs"
+  mkdir "$inputs"
+  cp "$dir"/*.tla "$inputs/"
+  cp "$work_dir/$name.cfg" "$inputs/audit.cfg"
+  sha256sum "$inputs"/*.tla "$inputs/audit.cfg" > "$work_dir/$name-input-sha256.txt"
+  cd "$inputs"
   tlc_run_capped finite_admission_audit "$name" "$work_dir/$name.log" \
     -workers "${TLC_WORKERS:-4}" -metadir "$work_dir/$name-states" -noGenerateSpecTE \
-    -config "$work_dir/$name.cfg" "$@" finite_admission_audit.tla || status=$?
+    -config "$inputs/audit.cfg" "$@" finite_admission_audit.tla || status=$?
+  printf '%s\n' "$status" > "$work_dir/$name.exit"
   cd "$previous_dir"
   return "$status"
 }
@@ -93,6 +103,24 @@ for phase in Idle Attached Running; do
       exit 1
     fi
     echo "coexistence reached: $phase remaining=$remaining ($(grep -cE '^State [0-9]+:' "$work_dir/$name.log") states)"
+  done
+done
+# Each witness ends with the actual generated terminal settlement action,
+# preserving an active finite override at both supported remaining counts.
+for phase in Retired Stopped; do
+  for kind in Complete Abort; do
+    for remaining in 1 2; do
+      name="terminal-$kind-$phase-$remaining"
+      write_cfg "$name" "$phase" "$remaining" terminal "$kind"
+      status=0
+      run "$name" "$spec_dir" "$@" || status=$?
+      if [[ "$status" != 13 ]] || ! grep -q '^Error: Action property NotAuditTerminalSettlement is violated' "$work_dir/$name.log"; then
+        cat "$work_dir/$name.log"
+        echo "error: terminal action witness missing for $kind $phase remaining=$remaining (exit $status)" >&2
+        exit 1
+      fi
+      echo "terminal action reached: $kind $phase remaining=$remaining ($(grep -cE '^State [0-9]+:' "$work_dir/$name.log") states)"
+    done
   done
 done
 if [[ "$mutants" == true ]]; then
@@ -135,6 +163,45 @@ PY
       exit 1
     fi
     echo "mutant $mutation refused by $invariant"
+  done
+  # Isolate each terminal arm: one guard mutation and one effect mutation.
+  # The independent action contract must reject the resulting actual edge.
+  for phase in Retired Stopped; do
+    for kind in Complete Abort; do
+      for mutation in foreign_request wrong_effect; do
+        name="mutant-terminal-$kind-$phase-$mutation"
+        dir="$work_dir/$name"
+        mkdir "$dir"
+        cp "$spec_dir"/*.tla "$dir/"
+        python3 - "$dir/model.tla" "$phase" "$kind" "$mutation" <<'PY'
+import pathlib, re, sys
+p=pathlib.Path(sys.argv[1]); phase, kind, mutation=sys.argv[2:]
+s=p.read_text(); name=kind+'UntilChangedSwitchTurnReconfigure'+phase
+pat=r'^'+name+r'\(request_id\) ==\n.*?(?=\n\n)'
+found=list(re.finditer(pat,s,re.M|re.S)); assert len(found)==1, name
+m=found[0]; body=m.group()
+if mutation=='foreign_request':
+    old='(model_routing_pending_switch_request_id = Some(request_id))'; new='TRUE'
+elif kind=='Complete':
+    old='model_routing_baseline_model\' = Some((IF "value" \\in DOMAIN model_routing_pending_switch_target_model THEN model_routing_pending_switch_target_model["value"] ELSE None))'
+    new="model_routing_baseline_model' = model_routing_baseline_model"
+else:
+    old="model_routing_pending_switch_request_id' = None"
+    new="model_routing_pending_switch_request_id' = model_routing_pending_switch_request_id"
+assert body.count(old)==1, (name,old)
+p.write_text(s[:m.start()]+body.replace(old,new)+s[m.end():])
+PY
+        write_cfg "$name"
+        status=0
+        run "$name" "$dir" "$@" || status=$?
+        if [[ "$status" != 13 ]] || ! grep -q '^Error: Action property AuditTerminalContract is violated' "$work_dir/$name.log"; then
+          cat "$work_dir/$name.log"
+          echo "error: $name did not violate the terminal action contract (exit $status)" >&2
+          exit 1
+        fi
+        echo "mutant $kind $phase $mutation refused by AuditTerminalContract"
+      done
+    done
   done
 fi
 sha256sum "$work_dir"/*.cfg "$work_dir"/*.log > "$work_dir/result-sha256.txt"

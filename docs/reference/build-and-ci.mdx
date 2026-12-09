@@ -803,7 +803,11 @@ audiences rows take the two binaries by those names only and are skipped
 where one is not named; with the switch they fail instead, so such a lane
 cannot pass without running them. The names are the rows' own: a lane never
 sets `MEERKAT_BIN_PATH` for a whole suite, because the client under test
-reads it in every row that gives it no binary. Each lane's job and steps run
+reads it in every row that gives it no binary. The suites' skill resources
+rows drive the same `rkat-rpc` with a scripted model and need no fixture: the
+same step names the binary to them (`MEERKAT_SKILL_RESOURCES_RPC`) and sets
+their switch (`MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS=1`), and the self-test
+holds the lanes to both. Each lane's job and steps run
 on the conditions the self-test writes down, and the job does not continue on
 an error. The release workflow's validation job runs the suites without those
 rows, and the self-test names it with the reason. A new job that runs a suite

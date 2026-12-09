@@ -592,7 +592,7 @@ pub use reasoning_effort::{
     supported_reasoning_levels,
 };
 pub use reserved_json_key::{
-    JsonEntryFault, JsonEntryWalk, MAX_JSON_NESTING, RESERVED_JSON_KEY_NAMESPACE, ReservedJsonKey,
+    JsonEntryFault, JsonEntryWalk, MAX_JSON_NESTING, RESERVED_JSON_KEY_NAMESPACE,
 };
 pub use retry::{
     DEFAULT_STREAM_INACTIVITY_TIMEOUT, LlmRetryFailure, LlmRetryFailureKind, LlmRetryPlan,

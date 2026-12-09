@@ -137,7 +137,7 @@ impl ProtectedMetadataState {
             return Err(invalid_frame());
         }
         let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-        if meerkat_core::ReservedJsonKey::in_request_bytes(bytes).is_some() {
+        if meerkat_core::JsonEntryFault::in_request_bytes(bytes).is_some() {
             return Err(invalid_frame());
         }
         let mut value: Value = serde_json::from_slice(bytes).map_err(|_| invalid_frame())?;
@@ -639,7 +639,7 @@ impl ProtectedInputCodec {
         // nest deeper than the bound on nesting: what it carries would be
         // kept inside documents that nest it deeper than the JSON layer
         // reads.
-        if meerkat_core::ReservedJsonKey::in_request_bytes(bytes).is_some() {
+        if meerkat_core::JsonEntryFault::in_request_bytes(bytes).is_some() {
             return Some(InputFrame::undecoded(bytes));
         }
         let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else {
@@ -985,7 +985,7 @@ fn carries_a_message(event: &sse_stream::Sse) -> bool {
 /// arrays and objects nest deeper than [`meerkat_core::MAX_JSON_NESTING`].
 fn is_refused_before_it_is_decoded(event: &sse_stream::Sse) -> bool {
     event.data.as_deref().is_some_and(|data| {
-        meerkat_core::ReservedJsonKey::in_request_bytes(data.as_bytes()).is_some()
+        meerkat_core::JsonEntryFault::in_request_bytes(data.as_bytes()).is_some()
     })
 }
 

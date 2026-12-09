@@ -929,6 +929,9 @@ jobs:
       # add 30 minutes for setup, then reserve at least 1.3x that whole figure
       # (rounded up to five minutes). SessionDocument includes 145 seconds
       # for the generic semantic and OOM controls; they run only in that group.
+      # Structural enum normalization adds two TLC cases (4.74 s measured locally).
+      # Reserve 10 more local seconds: (864.41 * 2.13 + 1800) * 1.3
+      # = 4733.55 seconds, within the unchanged 80-minute group budget.
       # Local model seconds: Meerkat 19.85, Mob 19.25, WorkGraph 889.06,
       # SessionDocument 709.41, remaining 25 machines 2012.59.
       # Mob reserves 100 more local seconds for its sampled-profile sweep
@@ -1254,15 +1257,19 @@ jobs:
 
       # The rows take both binaries by name only; the switch fails a row
       # that would otherwise be skipped
-      # (scripts/ci-sdk-workgraph-audience-rows-selftest.mjs).
+      # (scripts/ci-sdk-workgraph-audience-rows-selftest.mjs). The suites'
+      # skill resources rows take the same rkat-rpc under a name of their own
+      # and have a switch of their own.
       - name: Python + TypeScript SDK tests
         env:
           MEERKAT_REQUIRE_WORKGRAPH_AUDIENCE_ROWS: "1"
+          MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS: "1"
         run: |
           target_dir="$(./scripts/repo-cargo --print-env | sed -n 's/^CARGO_TARGET_DIR=//p')"
           [[ -n "${target_dir}" ]] || { echo "::error::the Cargo wrapper printed no target directory for the SDK suites' binaries"; exit 1; }
           export MEERKAT_WORKGRAPH_AUDIENCE_RPC="${target_dir}/debug/rkat-rpc"
           export MEERKAT_WORKGRAPH_AUDIENCE_SCENE="${target_dir}/debug/workgraph_audience_scene"
+          export MEERKAT_SKILL_RESOURCES_RPC="${MEERKAT_WORKGRAPH_AUDIENCE_RPC}"
           for binary in "${MEERKAT_WORKGRAPH_AUDIENCE_RPC}" "${MEERKAT_WORKGRAPH_AUDIENCE_SCENE}"; do
             [[ -x "${binary}" ]] || { echo "::error::the SDK suites' WorkGraph named audiences rows need ${binary}, which the build step did not leave"; exit 1; }
           done

@@ -586,11 +586,11 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # AuditLateNeverBesideJoinedEarly, AuditLateNeverQueued twice,
 # AuditNeverBothLost, AuditChainNeverAllLost and
 # AuditLateNeverTakenBesideWaitingEarly four times) violated, and with
-# --mutants each of its thirteen seeded defects' invariant or action property
+# --mutants each of its fourteen seeded defects' invariant or action property
 # violated (AuditPlanOnlyForUnreadTracked, AuditNoPlanForTracked,
 # AuditTakenNeverSuperseded, AuditSupersedeOnlyPlanned,
 # AuditJoinedNeverSuperseded, AuditSupersededOnlyAtAccept,
-# AuditGhostNeverTracked, AuditNothingSuperseded).
+# AuditGhostNeverTracked, AuditNothingSuperseded, AuditAdmissionRuntimeMatchesPhase).
 # operator_notice_audit.sh requires the success line for its safety run, its
 # eight witnesses violated, and with --mutants one violation for each of its
 # eight seeded defects: AuditNoticeOrigin (a notice admitted whatever its
@@ -633,9 +633,12 @@ printf '%s\n' \
   '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \
   '  printf "%s\n" "$JAVA_TOOL_OPTIONS" > "$TLC_JAVA_OPTIONS_CAPTURE"' \
   '  printf "%s\n" "$JDK_JAVA_OPTIONS" > "$TLC_JDK_JAVA_OPTIONS_CAPTURE"' \
+  '  case "$cfg" in */*-inputs/audit.cfg) cfg="${cfg%/audit.cfg}"; cfg="${cfg%-inputs}.cfg" ;; esac' \
   '  case "$cfg" in' \
   '    */safety.cfg) echo "Model checking completed. No error has been found."; exit 0 ;;' \
   '    */witness-*.cfg) echo "Error: Invariant NotAuditCoexistence is violated."; exit 12 ;;' \
+  '    */terminal-*.cfg) echo "Error: Action property NotAuditTerminalSettlement is violated."; exit 13 ;;' \
+  '    */mutant-terminal-*.cfg) echo "Error: Action property AuditTerminalContract is violated."; exit 13 ;;' \
   '    */mutant-*.cfg) echo "Error: Invariant finite_pending_switch_excludes_active_turn is violated."; exit 12 ;;' \
   '    *) echo "stand-in tlc: unknown finite admission config $cfg" >&2; exit 2 ;;' \
   '  esac ;;' \
@@ -703,6 +706,7 @@ printf '%s\n' \
   'echo "Error: Action property AuditSupersededOnlyAtAccept is violated."' \
   'echo "Error: Invariant AuditGhostNeverTracked is violated."' \
   'echo "Error: Invariant AuditNothingSuperseded is violated."' \
+  'echo "Error: Invariant AuditAdmissionRuntimeMatchesPhase is violated."' \
   'echo "Error: Invariant AuditNeverReopensAfterFailedRealization is violated."' \
   'echo "Error: Invariant NotGoalDeliveredConfirmed is violated."' \
   'echo "Error: Invariant NotGoalNotDelivered is violated."' \

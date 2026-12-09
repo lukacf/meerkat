@@ -3364,6 +3364,11 @@ fn spawn_many_failure_observation(error: &MobError) -> mob_dsl::MobSpawnManyFail
         MobError::AdmissionClosed { .. } => mob_dsl::MobSpawnManyFailureObservationKind::Internal,
         // The close's answer, not the cause's.
         MobError::DurabilityFailStop { .. } => mob_dsl::MobSpawnManyFailureObservationKind::Internal,
+        // A host command whose outcome stayed uncertain: the internal class
+        // it carried as the text it was.
+        MobError::HostCommandOutcomeUncertain { .. } => {
+            mob_dsl::MobSpawnManyFailureObservationKind::Internal
+        }
         // So does a shutting-down one.
         MobError::ShutdownInProgress { .. } => {
             mob_dsl::MobSpawnManyFailureObservationKind::Internal
@@ -18075,10 +18080,13 @@ impl MobHandle {
     /// listens there, the host does not answer within the send's wait, or
     /// the address is one that is never dialled) is refused with
     /// [`MobError::HostUnreachable`]: nothing was sent, the window stays
-    /// `Requested` and the mob keeps running. A bind that the host's address
-    /// took and that got no usable answer has an uncertain outcome: the
-    /// mob's actor stops until a cold restart, after which the same bind is
-    /// retried.
+    /// `Requested` and the mob keeps running. So does a first bind the host
+    /// refuses without changing anything (a wrong token, a host already
+    /// bound for this mob id by another supervisor): the answer is the
+    /// host's rejection, [`MobError::BridgeCommandRejected`]. A bind that the
+    /// host's address took and that got no usable answer has an uncertain
+    /// outcome, [`MobError::HostCommandOutcomeUncertain`]: the mob's actor
+    /// stops until a cold restart, after which the same bind is retried.
     pub async fn bind_host(&self, request: HostBindRequest) -> Result<HostBindReport, MobError> {
         self.send_actor_command(|reply_tx| MobCommand::BindHost {
             request: Box::new(request),
@@ -18127,7 +18135,10 @@ impl MobHandle {
     /// A revoke whose send made no connection to the host's address (the
     /// host is down) is refused with [`MobError::HostUnreachable`]: nothing
     /// was sent, the host stays bound and the mob keeps running, and the
-    /// same revoke goes through once the host answers at its address.
+    /// same revoke goes through once the host answers at its address. A
+    /// revoke that the host's address took and that got no usable answer has
+    /// an uncertain outcome, [`MobError::HostCommandOutcomeUncertain`]: the
+    /// mob's actor stops until a cold restart.
     /// `host_id` is the canonical peer id from [`HostBindReport::host_id`].
     /// Returns the typed [`HostRevokeReport`] naming placements affected on
     /// the controlling side.

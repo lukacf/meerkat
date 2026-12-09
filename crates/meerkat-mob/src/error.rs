@@ -189,6 +189,75 @@ pub enum MobFailureClass {
     MobRejected,
 }
 
+/// A command the controlling mob sends a member host about the host's own
+/// binding to the mob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MobHostCommand {
+    /// Bind the host to the mob.
+    BindHost,
+    /// End the host's binding to the mob.
+    RevokeHost,
+    /// Move a bound host to the supervisor authority `epoch`.
+    RebindHost { epoch: u64 },
+}
+
+impl MobHostCommand {
+    /// The command's name in structured data: `bind_host`, `revoke_host` or
+    /// `rebind_host`.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::BindHost => "bind_host",
+            Self::RevokeHost => "revoke_host",
+            Self::RebindHost { .. } => "rebind_host",
+        }
+    }
+}
+
+/// The text of [`MobError::HostCommandOutcomeUncertain`]: each command's own
+/// sentence around what left its outcome uncertain.
+struct HostCommandOutcomeUncertainText<'a> {
+    command: &'a MobHostCommand,
+    host_id: &'a str,
+    cause: &'a MobError,
+}
+
+impl std::fmt::Display for HostCommandOutcomeUncertainText<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            command,
+            host_id,
+            cause,
+        } = self;
+        match command {
+            MobHostCommand::BindHost => write!(
+                f,
+                "BindHost outcome for host '{host_id}' is uncertain after request send: {cause}; recipient trust and pending obligation retained for exact replay"
+            ),
+            MobHostCommand::RevokeHost => write!(
+                f,
+                "RevokeHost outcome for host '{host_id}' is uncertain after remote delivery or terminal acceptance: {cause}; Started anchor retained for cold exact replay"
+            ),
+            MobHostCommand::RebindHost { epoch } => write!(
+                f,
+                "RebindHost outcome for host '{host_id}' epoch {epoch} is uncertain after request delivery: {cause}; actor is fail-stopping for cold exact convergence"
+            ),
+        }
+    }
+}
+
+fn host_command_outcome_uncertain_text<'a>(
+    command: &'a MobHostCommand,
+    host_id: &'a str,
+    cause: &'a MobError,
+) -> HostCommandOutcomeUncertainText<'a> {
+    HostCommandOutcomeUncertainText {
+        command,
+        host_id,
+        cause,
+    }
+}
+
 /// Typed reason a durable definition authority and its spec projection cannot converge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MobDefinitionProjectionMismatchKind {
@@ -1011,6 +1080,31 @@ pub enum MobError {
         address: String,
         /// What ended the send before any connection was made.
         detail: String,
+    },
+
+    /// The outcome of a command for a member host stayed uncertain: the
+    /// command was handed to the host's address, or the host answered it,
+    /// and nothing settles whether the host applied it. `cause` is what left
+    /// it so: the failed send, or the host's answer.
+    ///
+    /// The mob's actor fail-stops on it (the mob's own record of that is
+    /// [`Self::DurabilityFailStop`]) and admits no command until the process
+    /// is restarted. The same command, sent again after the restart, is
+    /// answered by the host from what it recorded, and that settles it.
+    ///
+    /// Structured data: `kind` `mob_host_command_outcome_uncertain`,
+    /// `command` ([`MobHostCommand::as_str`]), `host_id`, `cause`,
+    /// `cause_data` (the cause's own structured data, when it has some) and
+    /// `actor_stopped`, which is `true`. It has no wire code of its own and
+    /// classifies as [`MobFailureClass::Internal`].
+    #[error("{}", host_command_outcome_uncertain_text(.command, .host_id, .cause))]
+    HostCommandOutcomeUncertain {
+        /// The command whose outcome is uncertain.
+        command: MobHostCommand,
+        /// The host the command was for.
+        host_id: String,
+        /// What left the outcome uncertain.
+        cause: Arc<MobError>,
     },
 
     /// The member failed to restore durable session state and is broken until repaired.
@@ -2894,6 +2988,10 @@ impl MobError {
     /// Structured-data `kind` of [`Self::MobAlreadyExists`].
     pub const MOB_ALREADY_EXISTS_KIND: &'static str = "mob_already_exists";
 
+    /// Structured-data `kind` of [`Self::HostCommandOutcomeUncertain`].
+    pub const HOST_COMMAND_OUTCOME_UNCERTAIN_KIND: &'static str =
+        "mob_host_command_outcome_uncertain";
+
     /// The quarantine class of a persisted mob whose restore failed with
     /// this error ([`MobQuarantineClass`]): a store that could not serve a
     /// read now (a typed store read classed unavailable, the mob's own store
@@ -3192,6 +3290,21 @@ impl MobError {
                 "kind": "mob_durability_fail_stop",
                 "mob_id": mob_id.as_str(),
                 "reason": "durability_fail_stop",
+                "cause": cause.to_string(),
+                "cause_data": cause.structured_data(),
+                "actor_stopped": true,
+            })),
+            // The command and the host are this variant's own facts; what
+            // left the outcome uncertain keeps its structured data under
+            // "cause_data". The actor that hit it has stopped.
+            Self::HostCommandOutcomeUncertain {
+                command,
+                host_id,
+                cause,
+            } => Some(serde_json::json!({
+                "kind": Self::HOST_COMMAND_OUTCOME_UNCERTAIN_KIND,
+                "command": command.as_str(),
+                "host_id": host_id,
                 "cause": cause.to_string(),
                 "cause_data": cause.structured_data(),
                 "actor_stopped": true,
@@ -3933,6 +4046,9 @@ impl MobError {
             | Self::MemberOperationOwnerEnded
             | Self::WorkInputCompletionUnavailable { .. }
             | Self::ExternalMemberCleanupUncertain { .. }
+            // The reply this was carried the internal class, and a consumer
+            // that maps the class keeps recording it as one.
+            | Self::HostCommandOutcomeUncertain { .. }
             // The store disagrees with itself, as
             // `ContradictoryDurableAuthority` above.
             | Self::IncarnationInconsistent { .. } => MobFailureClass::Internal,
@@ -5244,6 +5360,11 @@ mod tests {
                 address: "tcp://198.51.100.7:4300".to_string(),
                 detail: "no connection was made".to_string(),
             },
+            MobError::HostCommandOutcomeUncertain {
+                command: MobHostCommand::BindHost,
+                host_id: "host".to_string(),
+                cause: Arc::new(MobError::Internal("no answer".to_string())),
+            },
             MobError::MemberRestoreFailed {
                 member_id: AgentIdentity::from("m"),
                 session_id: Some(meerkat_core::types::SessionId::new()),
@@ -5791,6 +5912,79 @@ mod tests {
                 && text.contains("nothing was sent"),
             "{text}"
         );
+    }
+
+    /// A host command whose outcome stayed uncertain says which command, for
+    /// which host, and that the actor stopped, in its data. It has no wire
+    /// code, keeps the internal class, and its text is the command's own
+    /// sentence around the cause. The shared reply of the fail-stop carries
+    /// the same data.
+    #[test]
+    fn host_command_outcome_uncertain_names_the_command_the_host_and_the_stop() {
+        let cause = || {
+            Arc::new(MobError::BridgeCommandRejected {
+                cause: BridgeRejectionCause::Internal,
+                reason: "bind host failed".to_string(),
+            })
+        };
+        for (command, name, words) in [
+            (
+                MobHostCommand::BindHost,
+                "bind_host",
+                "BindHost outcome for host 'host-west' is uncertain after request send: ",
+            ),
+            (
+                MobHostCommand::RevokeHost,
+                "revoke_host",
+                "RevokeHost outcome for host 'host-west' is uncertain after remote delivery or terminal acceptance: ",
+            ),
+            (
+                MobHostCommand::RebindHost { epoch: 7 },
+                "rebind_host",
+                "RebindHost outcome for host 'host-west' epoch 7 is uncertain after request delivery: ",
+            ),
+        ] {
+            let err = MobError::HostCommandOutcomeUncertain {
+                command,
+                host_id: "host-west".to_string(),
+                cause: cause(),
+            };
+            assert_eq!(command.as_str(), name);
+            let data = err
+                .structured_data()
+                .expect("an uncertain outcome has data");
+            assert_eq!(
+                data,
+                serde_json::json!({
+                    "kind": "mob_host_command_outcome_uncertain",
+                    "command": name,
+                    "host_id": "host-west",
+                    "cause": "bridge command rejected (Internal): bind host failed",
+                    "cause_data": null,
+                    "actor_stopped": true,
+                }),
+            );
+            assert_eq!(data["kind"], MobError::HOST_COMMAND_OUTCOME_UNCERTAIN_KIND);
+            assert!(err.wire_detail().is_none(), "{name} has no wire detail");
+            assert!(err.wire_error_code().is_none(), "{name} has no wire code");
+            assert!(
+                err.bridge_rejection_cause().is_none(),
+                "{name}: an uncertain outcome is not read as the host's rejection"
+            );
+            assert!(err.durable_resume_hold().is_none());
+            assert_eq!(err.failure_class(), MobFailureClass::Internal);
+            let text = err.to_string();
+            assert!(
+                text.starts_with(words)
+                    && text.contains("bridge command rejected (Internal): bind host failed"),
+                "{text}"
+            );
+
+            let shared = MobError::SharedLifecycleFailure(Arc::new(err));
+            assert_eq!(shared.structured_data(), Some(data));
+            assert_eq!(shared.failure_class(), MobFailureClass::Internal);
+            assert_eq!(shared.to_string(), text);
+        }
     }
 
     #[test]

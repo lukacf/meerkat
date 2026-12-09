@@ -12559,10 +12559,12 @@ impl MobActor {
             error = %error,
             "BindHost outcome is uncertain after request send; retaining trust and pending obligation for exact replay"
         );
-        self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
-            "BindHost outcome for host '{}' is uncertain after request send: {error}; recipient trust and pending obligation retained for exact replay",
-            peer.peer_id
-        )))
+        self.durable_uncertainty_fail_stop
+            .record(MobError::HostCommandOutcomeUncertain {
+                command: crate::error::MobHostCommand::BindHost,
+                host_id: peer.peer_id.to_string(),
+                cause: Arc::new(error),
+            })
     }
 
     fn quarantine_uncertain_host_revoke(
@@ -12575,10 +12577,12 @@ impl MobActor {
             error = %error,
             "RevokeHost outcome crossed the remote terminal boundary; retaining the Started anchor for cold exact replay"
         );
-        self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
-            "RevokeHost outcome for host '{}' is uncertain after remote delivery or terminal acceptance: {error}; Started anchor retained for cold exact replay",
-            host_id.as_str()
-        )))
+        self.durable_uncertainty_fail_stop
+            .record(MobError::HostCommandOutcomeUncertain {
+                command: crate::error::MobHostCommand::RevokeHost,
+                host_id: host_id.as_str().to_string(),
+                cause: Arc::new(error),
+            })
     }
 
     fn quarantine_uncertain_host_rebind(
@@ -12593,10 +12597,12 @@ impl MobActor {
             error = %error,
             "RebindHost may have advanced the host authority; fail-stopping until cold exact convergence"
         );
-        self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
-            "RebindHost outcome for host '{}' epoch {epoch} is uncertain after request delivery: {error}; actor is fail-stopping for cold exact convergence",
-            host_id.as_str()
-        )))
+        self.durable_uncertainty_fail_stop
+            .record(MobError::HostCommandOutcomeUncertain {
+                command: crate::error::MobHostCommand::RebindHost { epoch },
+                host_id: host_id.as_str().to_string(),
+                cause: Arc::new(error),
+            })
     }
 
     // -----------------------------------------------------------------------

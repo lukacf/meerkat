@@ -2093,6 +2093,21 @@ async fn bind_host_whose_frame_was_taken_and_not_answered_still_stops_the_actor(
         error.to_string().contains("uncertain after request send"),
         "a bind whose frame was taken and not answered has an uncertain outcome: {error}"
     );
+    let data = error.structured_data();
+    assert_eq!(
+        data.as_ref()
+            .and_then(|data| data.get("kind"))
+            .and_then(serde_json::Value::as_str),
+        Some("mob_host_command_outcome_uncertain"),
+        "the reply of an uncertain bind says so in its data: {data:?}"
+    );
+    assert_eq!(
+        data.as_ref()
+            .and_then(|data| data.get("actor_stopped"))
+            .and_then(serde_json::Value::as_bool),
+        Some(true),
+        "the reply of an uncertain bind says that the actor stopped: {data:?}"
+    );
     assert_eq!(taker.frames_taken(), 1, "the bind's frame was taken whole");
 
     let status = controlling.handle.status().await;

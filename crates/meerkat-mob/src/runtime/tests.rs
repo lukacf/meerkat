@@ -99713,6 +99713,9 @@ fn summarize_mob_runtime_error(error: &MobError) -> String {
         MobError::SpawnMemberAdmissionDenied { .. } => "spawn_member_admission_denied".to_string(),
         MobError::BridgeRequestTimedOut { .. } => "bridge_request_timed_out".to_string(),
         MobError::HostUnreachable { .. } => "host_unreachable".to_string(),
+        MobError::HostCommandOutcomeUncertain { command, .. } => {
+            format!("host_command_outcome_uncertain:{}", command.as_str())
+        }
         MobError::ForkSourceUnavailable { .. } => "fork_source_unavailable".to_string(),
         MobError::ResumeSessionBoundToAnotherMember { .. } => {
             "resume_session_bound_to_another_member".to_string()

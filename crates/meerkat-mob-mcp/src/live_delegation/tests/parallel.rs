@@ -3786,10 +3786,12 @@ async fn failed_worker_is_narrated_as_failed_and_releases_no_result() {
 }
 
 /// A worker can end its turn without an answer: the agent loop accepts an
-/// empty last reply once a tool call of the run succeeded. Such a delegation
-/// has no result to release, so it ends as a request that could not be
-/// completed and the voice is told so. Dropped without a word, the user
-/// heard the request acknowledged and then nothing.
+/// empty last reply once a tool call of the run succeeded. When the worker
+/// also left its work item open, nothing says the work was done, and the
+/// delegation has no result to release: it ends Failed and the voice is told
+/// that the request ended without an answer and may have acted before it
+/// ended, which is true whether or not it did. Dropped without a word, the
+/// user heard the request acknowledged and then nothing.
 #[tokio::test]
 async fn a_worker_that_ends_without_an_answer_is_narrated_as_failed() {
     use meerkat_runtime::live_execution::LiveDelegationScheduleState as State;
@@ -3824,7 +3826,10 @@ async fn a_worker_that_ends_without_an_answer_is_narrated_as_failed() {
     );
     assert_eq!(
         narrations[1].1,
-        format!("Voice request \"{request}\" could not be completed.")
+        format!(
+            "Voice request \"{request}\" ended without an answer; it may have acted before it ended."
+        ),
+        "the sentence does not say the request could not be completed: the worker may have acted"
     );
     assert!(
         fx.control.releases.lock().await.is_empty(),
@@ -3839,6 +3844,137 @@ async fn a_worker_that_ends_without_an_answer_is_narrated_as_failed() {
         fx.voice_item_titled(request).await.status == meerkat::WorkStatus::Failed
     })
     .await;
+    fx.assert_nothing_cancelled();
+    fx.close().await;
+}
+
+/// A worker that closed its own work item as completed and then ended its
+/// turn without an answer did the work. Its delegation stays completed, and
+/// one host sentence stands in for the missing answer: it is released as the
+/// result behind the usual finished sentence, so the voice does not say that
+/// finished work could not be done. A request that waited on it restarts
+/// with that result and is not told its dependency ended without one.
+#[tokio::test]
+async fn a_worker_that_completed_its_item_without_an_answer_releases_a_host_sentence() {
+    use meerkat_runtime::live_execution::LiveDelegationScheduleState as State;
+    let mut fx = fixture(true).await;
+    let first_request = "collect the quarterly numbers";
+    let second_request = "write the summary from the numbers";
+    let sentence = format!(
+        "Voice request \"{first_request}\" was completed; the worker gave no further answer."
+    );
+    let first = fx.delegate("first", first_request).await;
+    let second = fx.delegate("second", second_request).await;
+    let first_call = fx.next_call().await;
+    let second_call = fx.next_call().await;
+    let first_call_index = if first_call.task_text.contains("quarterly") {
+        first_call.index
+    } else {
+        second_call.index
+    };
+    let second_call_index = 1 - first_call_index;
+
+    // The second worker declares its dependency on the first request the way
+    // its briefing says, and hands back.
+    let workgraph = fx.workgraph.clone().expect("workgraph");
+    let first_item = fx.voice_item_titled(first_request).await;
+    let second_item = fx.voice_item_titled(second_request).await;
+    workgraph
+        .link(meerkat::LinkWorkItemsRequest {
+            realm_id: None,
+            namespace: None,
+            kind: meerkat::WorkEdgeKind::Blocks,
+            from_id: first_item.id.clone(),
+            to_id: second_item.id.clone(),
+        })
+        .await
+        .expect("blocks edge");
+    let second_item = fx.voice_item_titled(second_request).await;
+    workgraph
+        .release(meerkat::ReleaseWorkItemRequest {
+            id: second_item.id.clone(),
+            realm_id: None,
+            namespace: None,
+            expected_revision: second_item.revision,
+        })
+        .await
+        .expect("release behind the blocker");
+    fx.client.release(second_call_index);
+    fx.wait_for_schedule_state(&second, State::Blocked).await;
+
+    // The first worker makes a tool call that succeeds, closes its own item
+    // as completed, and ends its turn without any text.
+    fx.client
+        .answer_with_tool_call(first_call_index, "workgraph_list");
+    fx.client.release(first_call_index);
+    let last = fx.next_call().await;
+    assert_eq!(last.index, 2, "{last:?}");
+    fx.client.answer_without_text(2);
+    fx.close_item_as(first_request, meerkat::WorkStatus::Completed)
+        .await;
+    fx.client.release(2);
+
+    // The request that waited restarts with the host sentence as the result
+    // of its dependency.
+    let restarted = fx.next_call().await;
+    assert_eq!(restarted.index, 3, "{restarted:?}");
+    assert!(
+        restarted
+            .user_text
+            .contains("Results of the voice requests this one waited for"),
+        "the waiting request is given its dependency's result: {}",
+        restarted.user_text
+    );
+    assert!(
+        restarted.user_text.contains(&sentence),
+        "{}",
+        restarted.user_text
+    );
+    assert!(
+        !restarted.user_text.contains("ended without a result"),
+        "a completed dependency is not reported as ended without a result: {}",
+        restarted.user_text
+    );
+    fx.client.release(3);
+    fx.wait_for_completed(&[first.clone(), second.clone()])
+        .await;
+
+    // The voice gets the finished sentence and, as the result, the host
+    // sentence; nothing says the request could not be completed.
+    wait_until(WAIT, || async {
+        fx.control
+            .releases
+            .lock()
+            .await
+            .iter()
+            .any(|(key, _)| key == "first-delegation")
+    })
+    .await;
+    let releases = fx.control.releases.lock().await.clone();
+    assert!(
+        releases
+            .iter()
+            .any(|(key, text)| key == "first-delegation" && text == &sentence),
+        "{releases:?}"
+    );
+    let first_narrations = fx
+        .narrations()
+        .await
+        .into_iter()
+        .filter(|(_, text)| text.contains(first_request) && !text.contains(second_request))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds(&first_narrations),
+        vec![
+            LiveDelegationNarrationKind::Claimed,
+            LiveDelegationNarrationKind::Completed,
+        ],
+        "{first_narrations:?}"
+    );
+    assert_eq!(
+        fx.voice_item_titled(first_request).await.status,
+        meerkat::WorkStatus::Completed
+    );
     fx.assert_nothing_cancelled();
     fx.close().await;
 }

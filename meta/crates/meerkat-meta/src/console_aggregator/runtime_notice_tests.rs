@@ -3828,9 +3828,9 @@ async fn pass_started(
 /// The pass a slot runs again waits a share of its wait more, fixed by its
 /// session's id (the id's last hexadecimal digit, in sixteenths of the
 /// wait), so the sessions whose passes failed together are not run again
-/// together. After two failures in a row the wait is half a second: a
-/// session whose id ends in 8 runs its pass again a quarter of a second
-/// later than one whose id ends in 0.
+/// together. After three failures in a row the wait is a second: a session
+/// whose id ends in 8 runs its pass again half a second later than one
+/// whose id ends in 0.
 #[tokio::test]
 async fn passes_that_fail_together_are_run_again_apart() -> ConsoleLogResult<()> {
     let mut gaps = Vec::new();
@@ -3838,17 +3838,17 @@ async fn passes_that_fail_together_are_run_again_apart() -> ConsoleLogResult<()>
         "0199f3c2-0000-7000-8000-0000000000a0",
         "0199f3c2-0000-7000-8000-0000000000a8",
     ] {
-        let (fixture, started_before, slot) = failing_slot(session_id, 2).await?;
-        let second_failed = pass_started(&fixture, started_before, 2).await?;
-        let run_again = pass_started(&fixture, started_before, 3).await?;
+        let (fixture, started_before, slot) = failing_slot(session_id, 3).await?;
+        let third_failed = pass_started(&fixture, started_before, 3).await?;
+        let run_again = pass_started(&fixture, started_before, 4).await?;
         targeted_pass_ended(slot).await?;
         fixture.runtime.mob_handle().stop().await?;
-        gaps.push(run_again.duration_since(second_failed));
+        gaps.push(run_again.duration_since(third_failed));
     }
     assert!(
-        gaps[1] >= Duration::from_millis(750),
-        "the session whose id ends in 8 waits half of its half second more before its pass is \
-         run again: {gaps:?}"
+        gaps[1] >= Duration::from_millis(1_500),
+        "the session whose id ends in 8 waits half of its second more before its pass is run \
+         again: {gaps:?}"
     );
     assert!(
         gaps[0] < gaps[1],
@@ -3858,18 +3858,20 @@ async fn passes_that_fail_together_are_run_again_apart() -> ConsoleLogResult<()>
 }
 
 /// The session's own part of the wait holds nothing a person waits on: a
-/// forced request that arrives in it starts its pass at once. After three
-/// failures in a row the slot waits a second, and fifteen sixteenths of a
-/// second more for a session whose id ends in f.
+/// forced request that arrives in it starts its pass at once. After four
+/// failures in a row the slot waits two seconds, and fifteen sixteenths of
+/// two seconds more for a session whose id ends in f: the request is made
+/// three tenths of a second into that part, with more than a second and a
+/// half of it left.
 #[tokio::test]
 async fn a_forced_request_ends_the_sessions_own_part_of_the_wait() -> ConsoleLogResult<()> {
     let (fixture, started_before, slot) =
-        failing_slot("0199f3c2-0000-7000-8000-0000000000af", 3).await?;
-    let third_failed = pass_started(&fixture, started_before, 3).await?;
-    tokio::time::sleep_until(third_failed + Duration::from_millis(1_250)).await;
+        failing_slot("0199f3c2-0000-7000-8000-0000000000af", 4).await?;
+    let fourth_failed = pass_started(&fixture, started_before, 4).await?;
+    tokio::time::sleep_until(fourth_failed + Duration::from_millis(2_300)).await;
     assert_eq!(
         fixture.store.pass_starts().len() - started_before,
-        3,
+        4,
         "the slot is in the session's own part of its wait: the pass is not run again yet"
     );
     let asked = tokio::time::Instant::now();
@@ -3879,10 +3881,10 @@ async fn a_forced_request_ends_the_sessions_own_part_of_the_wait() -> ConsoleLog
         true,
     )
     .await?;
-    let started = pass_started(&fixture, started_before, 4).await?;
+    let started = pass_started(&fixture, started_before, 5).await?;
     let waited = started.duration_since(asked);
     assert!(
-        waited <= Duration::from_millis(300),
+        waited <= Duration::from_millis(800),
         "the forced request started its pass {waited:?} after it was asked"
     );
     targeted_pass_ended(slot).await?;
@@ -3895,22 +3897,22 @@ async fn a_forced_request_ends_the_sessions_own_part_of_the_wait() -> ConsoleLog
 #[tokio::test]
 async fn a_request_owed_when_the_first_part_of_the_wait_ends_runs_then() -> ConsoleLogResult<()> {
     let (fixture, started_before, slot) =
-        failing_slot("0199f3c2-0000-7000-8000-0000000000af", 3).await?;
-    let third_failed = pass_started(&fixture, started_before, 3).await?;
-    tokio::time::sleep_until(third_failed + Duration::from_millis(300)).await;
+        failing_slot("0199f3c2-0000-7000-8000-0000000000af", 4).await?;
+    let fourth_failed = pass_started(&fixture, started_before, 4).await?;
+    tokio::time::sleep_until(fourth_failed + Duration::from_millis(500)).await;
     run_targeted_session_history_backfill(
         fixture.aggregator.inner.clone(),
         fixture.target.clone(),
         true,
     )
     .await?;
-    let started = pass_started(&fixture, started_before, 4).await?;
-    let waited = started.duration_since(third_failed);
+    let started = pass_started(&fixture, started_before, 5).await?;
+    let waited = started.duration_since(fourth_failed);
     assert!(
-        waited >= Duration::from_millis(950) && waited <= Duration::from_millis(1_500),
-        "the owed pass started {waited:?} after the third failed pass: at the end of the first \
-         part of the wait (a second), not after the session's own part (fifteen sixteenths \
-         of a second more)"
+        waited >= Duration::from_millis(1_950) && waited <= Duration::from_millis(3_000),
+        "the owed pass started {waited:?} after the fourth failed pass: at the end of the first \
+         part of the wait (two seconds), not after the session's own part (fifteen sixteenths \
+         of two seconds more)"
     );
     targeted_pass_ended(slot).await?;
     fixture.runtime.mob_handle().stop().await?;

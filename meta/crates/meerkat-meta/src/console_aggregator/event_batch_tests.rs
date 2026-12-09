@@ -812,3 +812,152 @@ async fn a_store_with_no_form_of_its_own_appends_each_frame_and_then_records_the
         "the watermark is recorded after the frames"
     );
 }
+
+/// The watermark of a commit is the cursor of the last event that was
+/// prepared. When the log refuses that event's own frame, the watermark
+/// stands on the event, and a replay from a watermark starts with the event
+/// it names: handed over again once the log takes the frame, the event is
+/// stored and shown, and the one before it is neither stored nor shown a
+/// second time.
+#[tokio::test]
+async fn the_watermark_stands_on_a_refused_last_frame_and_the_event_is_offered_again() {
+    let fixture = Fixture::registered().await;
+    let mut stream = fixture.aggregator.subscribe();
+    fixture.on_the_log(
+        "CREATE TRIGGER refuse_one_frame BEFORE INSERT ON console_frames \
+         WHEN NEW.id = 'refused' \
+         BEGIN SELECT RAISE(ABORT, 'the row refuses this frame'); END;",
+    );
+    let list = vec![
+        event("before", "alpha", "run_started"),
+        event("refused", "beta", "run_started"),
+    ];
+    let error = fixture
+        .aggregator
+        .project_runtime_events(RUNTIME, list.clone())
+        .await
+        .expect_err("the refused frame is answered");
+    assert!(
+        error.to_string().contains("the row refuses this frame"),
+        "{error}"
+    );
+    assert_eq!(fixture.stored(), ["before"]);
+    assert_eq!(shown(&mut stream), ["before"]);
+    assert_eq!(
+        fixture.watermark().await.as_deref(),
+        Some("refused"),
+        "the watermark stands on the event whose frame the log refused"
+    );
+
+    fixture.on_the_log("DROP TRIGGER refuse_one_frame;");
+    fixture
+        .aggregator
+        .project_runtime_events(RUNTIME, list)
+        .await
+        .expect("projected once the log takes the frame");
+    assert_eq!(fixture.stored(), ["before", "refused"]);
+    assert_eq!(shown(&mut stream), ["refused"]);
+    assert_eq!(fixture.watermark().await.as_deref(), Some("refused"));
+    fixture.stop().await;
+}
+
+/// A recovery after a lag replays the retained events from the watermark
+/// commit by commit and ends at a failure, after the commit that holds it:
+/// the other events of that commit are stored, the watermark passes the
+/// failed one, and no event of a later commit is stored.
+#[tokio::test]
+async fn a_lag_recovery_ends_after_the_commit_that_holds_a_failed_event() {
+    let fixture = Fixture::registered().await;
+    // The events the recovery replays are held by an event store of the
+    // row's own, so the registration's live projection takes none of them.
+    let lagged = ConsoleEventStore::new();
+    let events: Vec<_> = (0..70)
+        .map(|index| event(&format!("lagged-{index}"), "alpha", "tool_call_requested"))
+        .collect();
+    for envelope in &events {
+        lagged.append_envelope(envelope.clone()).await;
+    }
+    // The watermark names the first of them: the recovery replays from it.
+    fixture
+        .aggregator
+        .project_runtime_events(RUNTIME, vec![events[0].clone()])
+        .await
+        .expect("the first event");
+    fixture.on_the_log(
+        "CREATE TRIGGER refuse_one_frame BEFORE INSERT ON console_frames \
+         WHEN NEW.id = 'lagged-5' \
+         BEGIN SELECT RAISE(ABORT, 'the row refuses this frame'); END;",
+    );
+    let error = recover_lagged_source_events(fixture.aggregator.inner.clone(), RUNTIME, &lagged)
+        .await
+        .expect_err("the recovery ends at the refused frame");
+    assert!(
+        error.to_string().contains("the row refuses this frame"),
+        "{error}"
+    );
+    let mut first_commit = ids(&events[..64]);
+    first_commit.retain(|id| id != "lagged-5");
+    assert_eq!(
+        fixture.stored(),
+        first_commit,
+        "the other events of the first commit are stored, and no event of the next"
+    );
+    assert_eq!(
+        fixture.watermark().await.as_deref(),
+        Some("lagged-63"),
+        "the watermark passes the failed event"
+    );
+    fixture.stop().await;
+}
+
+/// A commit of several events that the log does not store is offered again
+/// one event at a time before any new event is taken, so an event that
+/// cannot be written costs that one event: the others are stored and shown
+/// in their order, each by a commit of its own, and the watermark is the
+/// last event's.
+#[tokio::test]
+async fn a_commit_the_log_does_not_store_is_offered_again_one_event_at_a_time() {
+    let fixture = Fixture::registered().await;
+    let mut stream = fixture.aggregator.subscribe();
+    // The frame of one event ends the log's transaction: the commit that
+    // holds it stores nothing.
+    fixture.on_the_log(
+        "CREATE TRIGGER end_the_transaction BEFORE INSERT ON console_frames \
+         WHEN NEW.id = 'ends-it' \
+         BEGIN SELECT RAISE(ROLLBACK, 'the row ends the transaction'); END;",
+    );
+    let list = vec![
+        event("before", "alpha", "run_started"),
+        event("ends-it", "beta", "run_started"),
+        event("after", "alpha", "tool_call_requested"),
+    ];
+    let before = fixture.commits();
+    let results = project_console_events(fixture.aggregator.inner.clone(), RUNTIME, list).await;
+    let not_written: Vec<(usize, String)> = results
+        .iter()
+        .enumerate()
+        .filter_map(|(at, result)| result.as_ref().err().map(|error| (at, error.to_string())))
+        .collect();
+    assert_eq!(
+        not_written.len(),
+        1,
+        "one event was not written: {not_written:?}"
+    );
+    assert_eq!(
+        not_written[0].0, 1,
+        "the event whose frame ends the transaction"
+    );
+    assert!(
+        not_written[0].1.contains("the row ends the transaction"),
+        "{not_written:?}"
+    );
+    assert_eq!(fixture.stored(), ["before", "after"]);
+    assert_eq!(shown(&mut stream), ["before", "after"]);
+    assert_eq!(fixture.watermark().await.as_deref(), Some("after"));
+    assert_eq!(
+        fixture.commits() - before,
+        2,
+        "one commit for each of the two events that were written alone"
+    );
+    fixture.stop().await;
+}

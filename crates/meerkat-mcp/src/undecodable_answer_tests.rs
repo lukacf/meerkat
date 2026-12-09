@@ -193,8 +193,11 @@ fn other_undecodable_answers(id: &Value) -> Vec<(&'static str, Line)> {
 }
 
 /// Lines this host does not decode that are no answer with a readable id,
-/// each with its name. `id` is the id of a request that is waiting. All but
-/// the first use a reserved key, so none of them is decoded.
+/// each with its name. `id` is the id of a request that is waiting. The
+/// first is no JSON; those that follow are JSON objects that use a reserved
+/// key, so none of them is decoded; the last six are JSON and no object, the
+/// waiting request's id among them, alone and as the first element of an
+/// array.
 fn lines_that_end_no_request(id: &Value) -> Vec<(&'static str, Line)> {
     let keyed = format!("{{\"{RESERVED_KEY}\":{}}}", Member::NoJson.text());
     let result = format!("\"result\":{{\"content\":[],\"structuredContent\":{keyed}}}");
@@ -248,6 +251,15 @@ fn lines_that_end_no_request(id: &Value) -> Vec<(&'static str, Line)> {
                 "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{{\"level\":\"info\",\"data\":{keyed}}}}}"
             )),
         ),
+        ("array_of_the_id", line(format!("[{id}]"))),
+        ("array_of_the_id_and_null", line(format!("[{id},null]"))),
+        (
+            "array_of_an_object_with_the_id",
+            line(format!("[{{\"id\":{id}}}]")),
+        ),
+        ("empty_array", line("[]".to_string())),
+        ("the_id_alone", line(format!("{id}"))),
+        ("null_alone", line("null".to_string())),
     ]
 }
 
@@ -585,14 +597,22 @@ async fn an_answer_that_cannot_be_decoded_for_another_reason_ends_its_request() 
 /// line that is no JSON, for an id that is no integer and no string (an
 /// object, also one under a reserved key whose text is a waiting request's
 /// id, null, a fraction, an array), for two ids, for no id, for a `method`
-/// member whatever it holds, and for a request or a notification of the
-/// server's.
+/// member whatever it holds, for a request or a notification of the
+/// server's, and for a line that is JSON and no object, also an array whose
+/// first element is a waiting request's id. Each for a waiting request
+/// whose id is an integer and for one whose id is a string.
 #[tokio::test(start_paused = true)]
 async fn a_line_that_is_no_answer_with_a_readable_id_ends_no_request_and_is_refused_as_before() {
     let next = plain_answer(&json!(99), "next");
     let next_as_json: Value = serde_json::from_slice(&next).unwrap();
     let mut wrong = Vec::new();
-    for (name, line) in lines_that_end_no_request(&json!(7)) {
+    let lines = [json!(7), json!("seven")].into_iter().flat_map(|id| {
+        lines_that_end_no_request(&id)
+            .into_iter()
+            .map(move |(name, line)| (format!("{name}, id {id}"), line))
+    });
+    for (name, line) in lines {
+        let name = name.as_str();
         let logged = Logged::from(tracing::Level::TRACE);
         let outcome = through_the_stdio_transport(&[line.clone(), next.clone()]).await;
         if outcome.handed_on != vec![next_as_json.clone()] {
@@ -1121,11 +1141,11 @@ async fn a_parse_error_of_the_servers_own_keeps_the_rejected_class_in_both_setup
 }
 
 /// Only this host's own error is classed so. A parse error that a server
-/// sends itself, with whatever text, is still a request the server rejected,
-/// and so is an error of another code with this host's text. The class is
-/// told by the code together with the fixed text, so the one error it cannot
-/// tell from this host's own is a parse error that a server sends with
-/// exactly that text.
+/// sends itself with a text of its own is still a request the server
+/// rejected, and so is an error of another code with this host's text. The
+/// class is told by the code together with the fixed text, so the one error
+/// it cannot tell from this host's own is a parse error that a server sends
+/// with exactly that text.
 #[test]
 fn an_error_of_the_servers_own_is_still_classed_as_a_rejection() {
     use rmcp::service::ClientInitializeError;

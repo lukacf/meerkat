@@ -464,18 +464,96 @@ pub(crate) fn answer_for_undecoded(message: &[u8]) -> Option<ServerJsonRpcMessag
 /// is skipped unread, and the id is taken by a visitor of its own, because
 /// the protocol library's id type reads its id through a JSON value.
 fn answered_request(line: &[u8]) -> Option<RequestId> {
-    #[derive(serde::Deserialize)]
-    struct Head {
-        #[serde(default)]
-        id: Option<AnswerId>,
-        #[serde(default)]
-        method: Present,
-    }
-    let head: Head = serde_json::from_slice(line).ok()?;
-    if head.method.0 {
+    let head: AnswerHead = serde_json::from_slice(line).ok()?;
+    if head.method {
         return None;
     }
-    head.id.map(|id| id.0)
+    head.id
+}
+
+/// The two members of a line that tell whether it is an answer, and to which
+/// request. It is read from a JSON object and from nothing else: a derived
+/// reader would take an array too, its elements by position.
+struct AnswerHead {
+    id: Option<RequestId>,
+    method: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for AnswerHead {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AnObject;
+
+        impl<'de> serde::de::Visitor<'de> for AnObject {
+            type Value = AnswerHead;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut members: A,
+            ) -> Result<AnswerHead, A::Error> {
+                let mut head = AnswerHead {
+                    id: None,
+                    method: false,
+                };
+                let mut has_id = false;
+                while let Some(member) = members.next_key::<MemberName>()? {
+                    match member {
+                        MemberName::Id if has_id => {
+                            return Err(serde::de::Error::duplicate_field("id"));
+                        }
+                        MemberName::Id => {
+                            has_id = true;
+                            head.id = members.next_value::<Option<AnswerId>>()?.map(|id| id.0);
+                        }
+                        MemberName::Method => {
+                            members.next_value::<serde::de::IgnoredAny>()?;
+                            head.method = true;
+                        }
+                        MemberName::Other => {
+                            members.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(head)
+            }
+        }
+
+        deserializer.deserialize_map(AnObject)
+    }
+}
+
+/// The name of a member of a line, as far as [`AnswerHead`] reads it.
+enum MemberName {
+    Id,
+    Method,
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for MemberName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Name;
+
+        impl serde::de::Visitor<'_> for Name {
+            type Value = MemberName;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a member name")
+            }
+
+            fn visit_str<E>(self, name: &str) -> Result<MemberName, E> {
+                Ok(match name {
+                    "id" => MemberName::Id,
+                    "method" => MemberName::Method,
+                    _ => MemberName::Other,
+                })
+            }
+        }
+
+        deserializer.deserialize_identifier(Name)
+    }
 }
 
 /// A request id as the protocol has it, an integer or a string, taken by a
@@ -509,16 +587,6 @@ impl<'de> serde::Deserialize<'de> for AnswerId {
         }
 
         deserializer.deserialize_any(IntegerOrString)
-    }
-}
-
-/// Whether a member is there, whatever it holds.
-#[derive(Default)]
-struct Present(bool);
-
-impl<'de> serde::Deserialize<'de> for Present {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer).map(|_| Self(true))
     }
 }
 

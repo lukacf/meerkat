@@ -396,7 +396,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     same state directory lists the hosts as the mob left them.
   - The SDK transports wait at least 90 seconds for the answer of a bind
     and 150 for that of a revoke, because the gateway waits for the member
-    host first.
+    host first. While it waits the mob takes no other command: a send to
+    one of its members is answered when the bind or the revoke has ended,
+    and the listing of hosts, the roster and the status still answer.
   - A deployment that calls none of the three methods is unchanged. See
     [Member hosts of a mob](docs/api/rpc.mdx#member-hosts-of-a-mob-stdio-gateway).
 - Question sets and alerts: a reply that is at fault in one field can be

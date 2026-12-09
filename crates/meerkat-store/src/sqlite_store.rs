@@ -13855,6 +13855,93 @@ mod tests {
         }
     }
 
+    /// Append `turns` ordinary turns to a stored session, each persisted by
+    /// its own mutation.
+    async fn append_ordinary_turns(
+        store: &SqliteSessionStore,
+        session: &mut Session,
+        turns: usize,
+    ) {
+        let incremental = incremental(store);
+        let mut observed_head = incremental
+            .load_head(session.id())
+            .await
+            .expect("load head")
+            .expect("head");
+        for turn in 0..turns {
+            session.push(user(&format!("appended turn {turn}")));
+            let mutation = PreparedHeadCanonicalMutation::prepare_intra_turn(
+                session,
+                &observed_head,
+                observed_head.clone(),
+            )
+            .expect("prepare ordinary turn");
+            incremental
+                .apply_prepared_head_canonical_mutation(&mutation)
+                .await
+                .expect("persist ordinary turn");
+            mutation
+                .acknowledge_session(session, mutation.successor_head_token())
+                .expect("acknowledge ordinary turn");
+            observed_head = mutation.successor_head().clone();
+        }
+    }
+
+    // Where no rewrite follows the head's row-lineage anchor, one verification
+    // fetches each row of the transcript once: a session that never
+    // compacted, and a session whose last compaction re-minted the anchor,
+    // each with turns appended since. The head's rows are the anchor's rows
+    // and the tail after them, which the replay has read: the tail is not
+    // read once for the rewrite history and once for the row lineage, and the
+    // head's strand is not resolved a second time. Where rewrites follow the
+    // anchor, the lineage replay still reads their parent rows and resolves
+    // the head's strand besides.
+    #[tokio::test]
+    async fn a_verification_fetches_each_transcript_row_once_where_no_rewrite_follows_the_anchor() {
+        let (_dir, store) = temp_store();
+        let mut session = compaction_cycles_keeping_half(&store, 0, 0, None).await;
+        append_ordinary_turns(&store, &mut session, 24).await;
+        let (head, tally) = one_verification_reads(&store, session.id()).await;
+        assert_eq!(head.rewrite_count, 0, "the session never compacted");
+        assert_eq!(head.message_count, 25);
+        assert_eq!(
+            tally.strand_rows, head.message_count,
+            "a session that never compacted: each of its rows is fetched once"
+        );
+        let loaded = store
+            .load(session.id())
+            .await
+            .expect("cold load")
+            .expect("session present");
+        assert_eq!(loaded.messages(), session.messages());
+
+        let (_dir, store) = temp_store();
+        let retention = meerkat_core::TranscriptHistoryRetention::from_count(4).expect("retention");
+        let mut session = compaction_cycles_keeping_half(&store, 5, 8, Some(retention)).await;
+        append_ordinary_turns(&store, &mut session, 24).await;
+        let (head, tally) = one_verification_reads(&store, session.id()).await;
+        let anchor = head.row_lineage_anchor.as_ref().expect("anchor");
+        assert_eq!(
+            anchor.rewrite_count(),
+            head.rewrite_count,
+            "the last compaction re-minted the anchor"
+        );
+        assert!(
+            anchor.message_count() + 24 <= head.message_count,
+            "the appended turns follow the anchor"
+        );
+        assert_eq!(
+            tally.strand_rows, head.message_count,
+            "no rewrite after the anchor: each row of the transcript is fetched once"
+        );
+        let loaded = store
+            .load(session.id())
+            .await
+            .expect("cold load")
+            .expect("session present");
+        assert_eq!(loaded.messages(), session.messages());
+    }
+
     // A resume with a run in flight verifies the runtime boundary and then
     // the physical head that runs ahead of it. The second step takes the
     // first one's result, so the boundary is verified once and the physical

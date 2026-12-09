@@ -32,6 +32,17 @@ pub enum ToolDiscoveryMode {
     Deferred,
 }
 
+impl ToolDiscoveryMode {
+    /// The word a profile writes for the mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inline => "inline",
+            Self::Deferred => "deferred",
+        }
+    }
+}
+
 /// What the host of a build says about tool discovery.
 ///
 /// Set by host code only: it has no wire form, no tool sets it, and nothing
@@ -113,5 +124,12 @@ mod tests {
             ToolDiscoveryMode::Deferred
         );
         assert!(serde_json::from_str::<ToolDiscoveryMode>("\"sometimes\"").is_err());
+        for mode in [ToolDiscoveryMode::Inline, ToolDiscoveryMode::Deferred] {
+            assert_eq!(
+                serde_json::to_value(mode).unwrap(),
+                serde_json::json!(mode.as_str()),
+                "`as_str` is the word the mode is written as"
+            );
+        }
     }
 }

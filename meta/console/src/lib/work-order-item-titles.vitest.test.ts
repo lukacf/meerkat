@@ -67,6 +67,42 @@ describe("what a Work orders panel reads for itself of work items", () => {
     expect([titles.titleOf("item-2"), titles.descriptionOf("item-2")]).toEqual(["Another", null]);
   });
 
+  it("forgets everything when it is cleared: a kept answer is gone and is asked for again, and an answer to a read made before the clearing is not kept", async () => {
+    const titles = createWorkOrderItemTitles();
+    const { calls, read } = heldRead();
+    let told = 0;
+    titles.subscribe(() => { told += 1; });
+    titles.read(["kept", "under-way"], read);
+    calls[0].answer(titled("Count the vault", "Before the audit."));
+    await settled();
+    expect(titles.titleOf("kept")).toBe("Count the vault");
+    expect(told).toBe(1);
+
+    const before = titles.version();
+    titles.clear();
+    // What was kept is gone, and the listeners are told.
+    expect([titles.titleOf("kept"), titles.descriptionOf("kept")]).toEqual([undefined, undefined]);
+    expect(titles.version()).not.toBe(before);
+    expect(told).toBe(2);
+
+    // The read that was under way answers after the clearing: its answer is of before, and is not kept.
+    calls[1].answer(titled("Ship the fix"));
+    await settled();
+    expect(titles.titleOf("under-way")).toBeUndefined();
+
+    // Both are asked for again by the next read, each once.
+    titles.read(["kept", "under-way"], read);
+    expect(calls.map((call) => call.itemId)).toEqual(["kept", "under-way", "kept", "under-way"]);
+    calls[2].answer(titled("Count the vault"));
+    calls[3].answer(titled("Ship the fix"));
+    await settled();
+    expect([titles.titleOf("kept"), titles.titleOf("under-way")]).toEqual(["Count the vault", "Ship the fix"]);
+    // A cleared store reads no more at once than before.
+    titles.clear();
+    titles.read(Array.from({ length: ITEM_READS_AT_ONCE + 2 }, (_, index) => `more-${index}`), read);
+    expect(calls).toHaveLength(4 + ITEM_READS_AT_ONCE);
+  });
+
   it("keeps that the gateway gave no item or no words, and does not ask again", async () => {
     const titles = createWorkOrderItemTitles();
     const { calls, read } = heldRead();

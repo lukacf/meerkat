@@ -655,6 +655,97 @@ describe("mock: the pages of the list", () => {
     }
   });
 
+  /** An order of two members about a work item, as the list of every order carries it. */
+  const others = () => foreign({ subject: { item: { item_id: "item-9", item_revision: 2 } } });
+  const ITEM_WORDS = { "item-9": { title: "Ship the fix", description: "Before the freeze." } };
+
+  it("mock: drops what the list of every order held when its next page is refused for access, as a first read that is refused so holds nothing: the orders of others, the open detail of one and what was read of its item go, and the caller's own orders stay", async () => {
+    const DENIED = gatewayError(-32030, "access_denied", "access denied: runtime.admin");
+    const of = script({
+      door: OPERATOR,
+      pending: [wireOrder()],
+      // The first page is served to an operator. By the next page the caller is one no more: the gateway judges every request.
+      every: (cursor?: string) => {
+        if (cursor === undefined) return { orders: [others()], next_cursor: "c-2" };
+        throw DENIED;
+      },
+      titles: ITEM_WORDS,
+    });
+    const view = await shown(of);
+    expect(rowsOf(view).sort()).toEqual(["work-order:acceptor:order-1", "work-order:operator:order-77"]);
+    await waitFor(() => expect(titleOf(rowOf(view, "operator:order-77"))).toBe("Ship the fix"));
+    expect(of.titleReads).toEqual(["item-9"]);
+    const detail = await detailOf(view, "operator:order-77");
+    expect(sectionLines(detail, "work-order-detail-work")).toEqual(["Before the freeze."]);
+
+    fireEvent.click(view.getByTestId("work-orders-more"));
+    await waitFor(() => expect(of.cursors.filter((cursor) => cursor !== undefined)).toEqual(["c-2"]));
+    // The orders of others go with their list, and the detail of one with them; the caller's own order stays.
+    await waitFor(() => expect(rowsOf(view)).toEqual(["work-order:acceptor:order-1"]));
+    expect(view.queryByTestId("work-order-detail:order-77")).toBeNull();
+    // As where a first read is refused so: no way to a next page, no "Mine" filter, and nothing is said of access.
+    expect(view.queryByTestId("work-orders-more")).toBeNull();
+    expect(view.queryByTestId("work-orders-more-unread")).toBeNull();
+    expect(view.queryByTestId("work-orders-filter:mine")).toBeNull();
+    expect(view.queryByTestId("work-orders-partial")).toBeNull();
+    expect(view.container.textContent).not.toContain("access");
+    expect(view.container.textContent).not.toContain("Ship the fix");
+    expect(view.container.textContent).not.toContain("Before the freeze.");
+
+    // What was read of that order's item went with it: when the gateway serves the list again, the item is read
+    // again, and the detail that was closed does not open by itself.
+    of.every = [others()];
+    fireEvent.click(view.getByTestId("work-orders-reread"));
+    await waitFor(() => expect(view.queryByTestId("work-order:operator:order-77")).toBeTruthy());
+    await waitFor(() => expect(of.titleReads).toEqual(["item-9", "item-9"]));
+    await waitFor(() => expect(titleOf(rowOf(view, "operator:order-77"))).toBe("Ship the fix"));
+    expect(view.queryByTestId("work-order-detail:order-77")).toBeNull();
+  });
+
+  it("mock: keeps the list of every order as it is shown when its next page gets no answer: its rows, the open detail and what was read of an item stay, and the next page is offered again", async () => {
+    let lost = true;
+    const of = script({
+      door: OPERATOR,
+      pending: [wireOrder()],
+      every: (cursor?: string) => {
+        if (cursor === undefined) return { orders: [others()], next_cursor: "c-2" };
+        if (lost) throw new Error("timed out");
+        return { orders: [foreign({ id: "order-78" })], next_cursor: null };
+      },
+      titles: ITEM_WORDS,
+    });
+    const view = await shown(of);
+    await waitFor(() => expect(titleOf(rowOf(view, "operator:order-77"))).toBe("Ship the fix"));
+    await detailOf(view, "operator:order-77");
+    fireEvent.click(view.getByTestId("work-orders-more"));
+    expect((await view.findByTestId("work-orders-more-unread")).textContent).toBe("The next work orders could not be read.");
+    // Nothing that was shown is taken away for a read that got no answer.
+    expect(rowsOf(view).sort()).toEqual(["work-order:acceptor:order-1", "work-order:operator:order-77"]);
+    expect(view.queryByTestId("work-order-detail:order-77")).toBeTruthy();
+    expect(titleOf(rowOf(view, "operator:order-77"))).toBe("Ship the fix");
+    expect(view.queryByTestId("work-orders-filter:mine")).toBeTruthy();
+    // The way to the next page stays, from the same cursor, and the page is added once it is read.
+    lost = false;
+    fireEvent.click(view.getByTestId("work-orders-more"));
+    await waitFor(() => expect(view.queryByTestId("work-order:operator:order-78")).toBeTruthy());
+    expect(of.cursors.filter((cursor) => cursor !== undefined)).toEqual(["c-2", "c-2"]);
+    expect(view.queryByTestId("work-order-detail:order-77")).toBeTruthy();
+    expect(of.titleReads).toEqual(["item-9"]);
+  });
+
+  it("mock: says a next page of one of the caller's own lists that is refused for access as a first read's refusal: what that list showed is gone, and the panel says the list may be incomplete", async () => {
+    const DENIED = gatewayError(-32030, "access_denied", "access denied: workgraph.view");
+    const of = script({ pending: [wireOrder()], taken: twoPages(() => { throw DENIED; }) });
+    const view = await shown(of);
+    expect(rowsOf(view).sort()).toEqual(["work-order:acceptor:order-1", "work-order:acceptor:order-5"]);
+    fireEvent.click(view.getByTestId("work-orders-more"));
+    await waitFor(() => expect(rowsOf(view)).toEqual(["work-order:acceptor:order-1"]));
+    expect(view.getByTestId("work-orders-partial-text").textContent)
+      .toBe("Some work orders could not be read, so this list may be incomplete. The host's access settings do not let you see these work orders.");
+    expect(view.queryByTestId("work-orders-more")).toBeNull();
+    expect(view.queryByTestId("work-orders-more-unread")).toBeNull();
+  });
+
   it("mock: shows an order that two answers carry as its newest read", async () => {
     const of = script({ door: OPERATOR, taken: [wireOrder({ state: "accepted", version: 4 })], every: [wireOrder({ state: "closed", version: 5, closure: { outcome: "failed", evidence: [] } })] });
     const view = await shown(of);

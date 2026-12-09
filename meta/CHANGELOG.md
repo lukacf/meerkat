@@ -610,7 +610,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   stopped, and a restart replays nothing, because a runtime's event store
   is in memory. A shutdown now hands over every event the Console log
   does not hold yet, within the event drain window it already has
-  (`drain_timeout`), by the same commits of up to 64 events.
+  (`drain_timeout`), by the same commits of up to 64 events. Storing them
+  takes time: such a shutdown used to spend none on its backlog, and now
+  takes as long as the hand-over does, up to that window (thirty seconds
+  by default, counted from the shutdown's start).
   When the window ends first, or the log refuses events, the gateway's
   log says in a warning which of the two it was and how many events were
   left; when more events waited than the event store retains (its latest

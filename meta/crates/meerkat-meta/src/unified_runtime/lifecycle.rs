@@ -171,6 +171,9 @@ struct ConsoleHandOver {
     /// Events left the event store's retained window before the log held
     /// them: how many is not known.
     lost_before_retained: bool,
+    /// Whether events were left is not known: the window ended before the
+    /// hand-over read its events, and the log could not say what it holds.
+    not_known: bool,
 }
 
 impl ConsoleHandOver {
@@ -184,16 +187,17 @@ impl ConsoleHandOver {
     /// behind, the position it records is behind the hand-over's. Each
     /// count is an upper bound of what was left, so the smaller one is
     /// taken. A hand-over that never read its events knows the log's
-    /// position alone.
+    /// position alone, and one that has neither count does not know
+    /// whether it left events: it says so and is not complete.
     fn cut_short(&mut self, behind: Option<usize>) {
         let unanswered = self
             .listed
             .map(|listed| listed.saturating_sub(self.answered));
-        self.unreached = match (unanswered, behind) {
-            (Some(unanswered), Some(behind)) => unanswered.min(behind),
-            (Some(count), None) | (None, Some(count)) => count,
-            (None, None) => 0,
-        };
+        match (unanswered, behind) {
+            (Some(unanswered), Some(behind)) => self.unreached = unanswered.min(behind),
+            (Some(count), None) | (None, Some(count)) => self.unreached = count,
+            (None, None) => self.not_known = true,
+        }
     }
 
     /// How many console events the shutdown left unwritten, as far as it
@@ -202,9 +206,10 @@ impl ConsoleHandOver {
         self.refused + self.unreached
     }
 
-    /// Whether the shutdown left console events unwritten.
+    /// Whether the shutdown left console events unwritten, or cannot say
+    /// that it left none.
     fn left_events(&self) -> bool {
-        self.left() > 0 || self.lost_before_retained
+        self.left() > 0 || self.lost_before_retained || self.not_known
     }
 }
 
@@ -782,6 +787,13 @@ impl UnifiedRuntime {
                 retained = super::console_events::ALL_EVENTS_REPLAY_CAP,
                 "shutdown could not write the console events that left the retained window \
                  before the console log held them"
+            );
+        }
+        if hand_over.not_known {
+            tracing::warn!(
+                "shutdown cannot say whether it left console events unwritten: its event drain \
+                 window ended before it read them, and the console log could not say what it \
+                 holds"
             );
         }
         hand_over
@@ -1619,6 +1631,47 @@ mod shutdown_horizon_tests {
              shrinking it below that strands every embedder that sized their \
              wait on the advertised figure"
         );
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+mod console_hand_over_tests {
+    use super::ConsoleHandOver;
+
+    /// What a hand-over counts as left when its window cut it short: the
+    /// smaller of the events it listed and the log did not answer for and
+    /// the events after the log's position, either one alone where the
+    /// other is not known, and "not known" where neither is. A hand-over
+    /// that does not know is not complete either.
+    #[test]
+    fn a_hand_over_cut_short_counts_the_smaller_of_what_it_knows() {
+        let cut = |listed: Option<usize>, answered: usize, behind: Option<usize>| {
+            let mut hand_over = ConsoleHandOver {
+                listed,
+                answered,
+                ..ConsoleHandOver::default()
+            };
+            hand_over.cut_short(behind);
+            (
+                hand_over.left(),
+                hand_over.not_known,
+                hand_over.left_events(),
+            )
+        };
+        // The hand-over is ahead of the live projection: what it did not
+        // hand over.
+        assert_eq!(cut(Some(101), 64, Some(100)), (37, false, true));
+        // The live projection is ahead: the events after the log's position.
+        assert_eq!(cut(Some(101), 0, Some(40)), (40, false, true));
+        // The window ended before the hand-over read its events.
+        assert_eq!(cut(None, 0, Some(12)), (12, false, true));
+        // The log could not say what it holds.
+        assert_eq!(cut(Some(10), 4, None), (6, false, true));
+        // Neither is known: not complete, with no count.
+        assert_eq!(cut(None, 0, None), (0, true, true));
+        // Everything was answered and the log holds the newest event.
+        assert_eq!(cut(Some(5), 5, Some(0)), (0, false, false));
     }
 }
 

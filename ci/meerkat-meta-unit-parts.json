@@ -457,6 +457,7 @@
       "unified_runtime::cross_mob::control_member_verbs_tests",
       "unified_runtime::hosted_delivery_identity_tests",
       "unified_runtime::in_flight_drain_tests",
+      "unified_runtime::lifecycle::console_hand_over_tests",
       "unified_runtime::lifecycle::shutdown_horizon_tests",
       "unified_runtime::lifecycle_effect_restart_tests",
       "unified_runtime::mob_console_log_tests",

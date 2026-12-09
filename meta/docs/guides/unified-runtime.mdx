@@ -819,7 +819,11 @@ events are left unstored at the stop (the window ended first, the log
 refused events, or more events waited than the runtime retains)
 `report.drain.timed_out` is set and the cleanup is not complete. The
 gateway's log says which of these it was, and how many events were left
-where it can count them.
+where it can count them. Storing what waited takes time: where a shutdown
+used to drop a backlog without spending time on it, it now takes as long
+as the hand-over does, up to the event drain window (thirty seconds by
+default, counted from the start of the shutdown). A supervisor that bounds
+the stop should count that window in.
 
 A runtime whose launch declares its mob to its mob set
 (`MobBootstrapSpec::declared`) is ended by `shutdown()`. In this release

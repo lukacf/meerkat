@@ -495,9 +495,12 @@ export function createAlertResource(input: {
           // none, someone else acknowledged it or it was withdrawn.
           const timedOut = refusal.kind === "not_open" && alert.deadlineAtMs !== undefined && env.now() >= alert.deadlineAtMs;
           remove(pendingId, timedOut ? "expired" : refusal.kind);
-        } else if (refusal.kind === "not_accepted") {
+        } else if (refusal.kind === "not_accepted" || refusal.kind === "field_invalid") {
           // The alert reads as sending until a read has said whether it is
-          // still listed; it is never shown as refused before that.
+          // still listed; it is never shown as refused before that. A field
+          // the gateway named waits like a refusal that names no reason: an
+          // acknowledgement holds nothing a person corrects, so its card
+          // has nothing to offer before the read.
           unsettled.set(pendingId, { phase: "refused", refusal, error: refusal.words });
         } else if (refusal.kind === "not_sent" && previous?.phase === "failed") {
           // A retry that never reached the gateway's decide says nothing

@@ -28438,7 +28438,7 @@ function questionSetRefusal(error48) {
     if (typeof token === "string" && DECISION_REFUSALS.has(token)) return refusal(token);
     return refusal("not_taken", typeof token === "string" && KIND_WORD.test(token) ? "The gateway's refusal: ".concat(token) : void 0);
   }
-  if (kind === "decision_field_invalid") {
+  if (kind === "decision_field_invalid" && code4 === -32602) {
     const field = refusedField(data?.field);
     const reason = typeof data?.reason === "string" && FIELD_REASONS.has(data.reason) ? data.reason : void 0;
     if (field && reason) return { ...refusal("field_invalid", message), field, reason };
@@ -28709,6 +28709,7 @@ function createQuestionSetResource(input) {
           if (refusal.kind === "access_denied") hold = { reason: "no_permission", reads: 1 };
           else if (refusal.kind === "approver_unauthenticated") hold = { reason: "sign_in", reads: 1 };
           if (hold) publish(access());
+          if (refusal.kind === "field_invalid") decisionJobs.delete(pendingId);
           setDecision(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
         }
       } finally {
@@ -28720,7 +28721,7 @@ function createQuestionSetResource(input) {
           unsettled.delete(pendingId);
           setDecision(pendingId, waiting);
         }
-        decisionJobs.delete(pendingId);
+        if (decisionJobs.get(pendingId) === job) decisionJobs.delete(pendingId);
       }
     })();
     decisionJobs.set(pendingId, job);
@@ -29069,7 +29070,7 @@ function createAlertResource(input) {
         } else if (refusal.kind === "not_open" || refusal.kind === "expired") {
           const timedOut = refusal.kind === "not_open" && alert.deadlineAtMs !== void 0 && env2.now() >= alert.deadlineAtMs;
           remove(pendingId, timedOut ? "expired" : refusal.kind);
-        } else if (refusal.kind === "not_accepted") {
+        } else if (refusal.kind === "not_accepted" || refusal.kind === "field_invalid") {
           unsettled.set(pendingId, { phase: "refused", refusal, error: refusal.words });
         } else if (refusal.kind === "not_sent" && previous3?.phase === "failed") {
           setDecision(pendingId, previous3);
@@ -100735,7 +100736,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "448a4e5b9cdd".trim() : "";
+  const named = true ? "1ba313f6f1be".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -451,7 +451,10 @@ export function questionSetRefusal(error: unknown): QuestionSetRefusal | null {
   // still open as it was. A field or a rule this console does not know by
   // name (one a later gateway writes) is never read as another: such a
   // refusal reads below as the plain one it was before fields were named.
-  if (kind === "decision_field_invalid") {
+  // A field is read under invalid params alone, the code the gateway
+  // refuses such a reply with: under any other code the data says nothing
+  // this console reads.
+  if (kind === "decision_field_invalid" && code === -32602) {
     const field = refusedField(data?.field);
     const reason = typeof data?.reason === "string" && FIELD_REASONS.has(data.reason) ? data.reason as QuestionSetFieldReason : undefined;
     if (field && reason) return { ...refusal("field_invalid", message), field, reason };
@@ -733,7 +736,7 @@ export function createQuestionSetResource(input: {
     ++decisionGeneration;
     ++deciding;
     setDecision(pendingId, { phase: "submitting", action, ...sent });
-    const job = (async () => {
+    const job: Promise<void> = (async () => {
       try {
         const params = action === "answer" ? questionSetAnswerParams(set, answers!) : questionSetDismissParams(set);
         const result = record(await Promise.resolve().then(() => input.decide(params, lifetime.signal)));
@@ -791,6 +794,12 @@ export function createQuestionSetResource(input: {
           if (refusal.kind === "access_denied") hold = { reason: "no_permission", reads: 1 };
           else if (refusal.kind === "approver_unauthenticated") hold = { reason: "sign_in", reads: 1 };
           if (hold) publish(access());
+          // A reply at fault in one field is shown at once and its card
+          // offers Send at once: the gateway said the set is still open.
+          // This reply is over then, so a corrected reply the person sends
+          // while the list is read again below is a reply of its own, and
+          // is not handed this one's job.
+          if (refusal.kind === "field_invalid") decisionJobs.delete(pendingId);
           setDecision(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
         }
       } finally {
@@ -806,7 +815,8 @@ export function createQuestionSetResource(input: {
           unsettled.delete(pendingId);
           setDecision(pendingId, waiting);
         }
-        decisionJobs.delete(pendingId);
+        // A later reply to the same set may hold the registration by now.
+        if (decisionJobs.get(pendingId) === job) decisionJobs.delete(pendingId);
       }
     })();
     decisionJobs.set(pendingId, job);

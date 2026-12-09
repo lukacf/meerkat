@@ -688,7 +688,7 @@ effect that the dedupe key does not catch.
 **Process custody records are not kept on every host.** Core records the
 processes a session's shell calls start on Linux and macOS, when the agent
 factory has a runtime root (`AgentFactory::runtime_root`; the CLI, the RPC,
-REST and MCP servers and Meerkat Meta's HTTP gateway set one). On Windows, and
+REST and MCP servers and Meerkat Meta's gateways set one). On Windows, and
 in a Rust embedding whose factory has no runtime root, Core holds no record
 that a call's process may have run. A foreground shell call of the
 interrupted round is then dispatched again like any other call, under the

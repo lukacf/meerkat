@@ -556,8 +556,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     know, a digest that does not match, the wrong mob or key), and a row
     stored in the wrong storage class, whatever it holds. A row stored as it
     should be that is no longer JSON, or that has lost its schema version,
-    is not recognised as an agent's record: it is not named, and the start
-    says nothing of it.
+    is not recognised as an agent's record: it is not named. A start
+    records one thing for it, readable by name only: the convergence status
+    of the name it is stored under reads `repair_blocked`, with
+    `malformed identity intent row <digest>: <detail>` as its detail.
   - A start that reads every record reports exactly what it reported
     before: the fields are absent, and `/healthz` answers as it did.
   - A readiness check that requires `ok` in the `/healthz` JSON summary

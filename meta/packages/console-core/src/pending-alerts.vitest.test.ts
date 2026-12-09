@@ -418,6 +418,33 @@ describe("createAlertResource", () => {
     resource.dispose();
   });
 
+  it.each([
+    ["access_denied", () => rpcError(-32030, "access_denied"), "no_permission"],
+    ["approver_unauthenticated", () => rpcError(-32057, "approver_unauthenticated"), "sign_in"],
+  ] as const)("shows what the gateway said of the person (%s) at once, before the read that follows has ended, and locks every card", async (kind, refuse, reason) => {
+    // Unlike the refusals that wait for their read, this one says what
+    // holds now, for every card: it is not held back.
+    let release: (() => void) | undefined;
+    const held = resourceOver({
+      list: [wire(), wire(OTHER_ID)],
+      decide: () => { throw refuse(); },
+      load: async () => {
+        if (held.state.loads === 2) await new Promise<void>((resolve) => { release = resolve; });
+        return { alerts: held.state.list };
+      },
+    });
+    await tick();
+    const refused = held.resource.acknowledge(PENDING_ID);
+    await tick();
+    expect(held.state.loads).toBe(2);
+    expect(held.resource.getSnapshot()).toMatchObject({ readOnly: true, readOnlyReason: reason });
+    expect(held.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind } });
+    release?.(); await refused;
+    expect(held.resource.getSnapshot()).toMatchObject({ readOnly: true, readOnlyReason: reason });
+    expect(held.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "refused", refusal: { kind } });
+    held.resource.dispose();
+  });
+
   it("leaves an uncertain send as not confirmed, and says so when the alert then leaves the list", async () => {
     const { resource, state, time } = resourceOver({ decide: () => { throw new Error("network down"); } });
     await tick();

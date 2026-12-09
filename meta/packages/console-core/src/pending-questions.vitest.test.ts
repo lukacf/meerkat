@@ -1284,6 +1284,58 @@ describe("createQuestionSetResource", () => {
     resource.dispose();
   });
 
+  it("leaves a refusal that waits for its read to the reply it refused: after a reply at fault in one field, the end of that first reply does not show the corrected reply's refusal while the corrected reply is still registered", async () => {
+    const c = clock(); const sent: unknown[] = [];
+    let reads = 0; let release: (() => void) | undefined;
+    const resource = createQuestionSetResource({
+      scopeKey: "a", environment: c.environment,
+      // The read that follows the first refused reply is held; the gateway
+      // lists the set until it took a reply.
+      load: async () => {
+        reads++;
+        if (reads === 2) await new Promise<void>((resolve) => { release = resolve; });
+        return { question_sets: sent.length < 3 ? [wire()] : [] };
+      },
+      // The first reply is at fault in one field, the corrected one meets a
+      // set that changed, the third is taken.
+      decide: async (params) => {
+        sent.push(params);
+        if (sent.length === 1) throw fieldError({ name: "answer", question_id: "q1" }, "unknown_choice");
+        if (sent.length === 2) throw refusedError("subject_changed");
+        return accepted("answered");
+      },
+    });
+    const first = { q1: { kind: "choice", choiceId: "eu" } } as const;
+    const corrected = { q1: { kind: "choice", choiceId: "us" } } as const;
+    // The person presses Send in the very moment the card shows that the
+    // set changed.
+    let pressed: Promise<void> | undefined;
+    resource.subscribe(() => {
+      const decision = resource.getSnapshot().decisions[PENDING_ID];
+      if (pressed || decision?.phase !== "refused" || decision.refusal?.kind !== "subject_changed") return;
+      pressed = resource.answer(PENDING_ID, corrected);
+    });
+    await tick();
+    const refusedReply = resource.answer(PENDING_ID, first);
+    await tick();
+    expect(reads).toBe(2);
+    const correctedReply = resource.answer(PENDING_ID, corrected);
+    await tick();
+    expect(sent).toHaveLength(2);
+    // Both replies wait for the held read. The first one is over when it
+    // ends; the corrected one waits for the read that follows, and its
+    // refusal is its own to show.
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "submitting" });
+    expect(pressed).toBeUndefined();
+    release?.(); await refusedReply; await correctedReply;
+    await tick(); await tick(); await tick();
+    expect(pressed).toBeDefined();
+    await pressed;
+    expect(sent).toHaveLength(3);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "answered" });
+    resource.dispose();
+  });
+
   it("shows a reply a later gateway refused by a rule this console does not know as not accepted, as it did before fields were named", async () => {
     const c = clock(); const sent: unknown[] = [];
     const resource = createQuestionSetResource({

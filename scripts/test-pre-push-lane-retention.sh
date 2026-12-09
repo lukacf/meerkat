@@ -152,9 +152,8 @@ mkdir -p "$WORKTREES" "$TOOLCHAIN_OLD" "$TOOLCHAIN_NEW" "$OUTSIDE_ROOT"
 # process on the host names, by its path or by its bare lane id, so two runs
 # that named their lanes alike (two pushes at once on one host) would keep
 # each other's. The first twelve hex digits of an id are this run's own; the
-# last four tell the run's lanes apart. (The lane-shaped names below that are
-# no lanes, a file, a symlink and rename residue, are the same in every run:
-# the pruner asks no process about them.)
+# last four tell the run's lanes apart. No lane id is written out in this
+# file, the lane-shaped names that are no lanes included.
 RUN_ID="$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 [[ "$RUN_ID" =~ ^[0-9a-f]{12}$ ]] ||
   fail "could not draw twelve hex digits for this run's lane ids" "drawn: ${RUN_ID}"
@@ -171,6 +170,11 @@ LANE_E="$(lane_id eeee)" # oldest of all, but its dispatcher lock is live
 LANE_F="$(lane_id ffff)" # old stamp, but a build artifact changed 1 min ago
 LANE_G="$(lane_id 1111)" # old, unlocked, but a live process names it
 LANE_H="$(lane_id 2222)" # old, unlocked, but a live process has cwd inside
+# Lane-shaped names that are no lanes.
+SHAPED_FILE="$(lane_id 3333)"     # a file
+SHAPED_LINK="$(lane_id 4444)"     # a symlink
+RESIDUE_OF_DEAD="$(lane_id 5555)" # with .pruning.<pid>: left by a pruner that is gone
+RESIDUE_OF_LIVE="$(lane_id 6666)" # with .pruning.<pid>: staged by a live pruner
 
 # Targets: two toolchain generations under one repo; retention ranks across
 # both so a toolchain bump still bounds the total.
@@ -196,8 +200,8 @@ for untouchable in "${UNTOUCHABLES[@]}"; do
   touch_at 9000 "${TOOLCHAIN_NEW}/${untouchable}" "${WORKTREES}/${untouchable}"
 done
 # A lane-shaped file (not a directory) and a lane-shaped symlink are not lanes.
-: > "${TOOLCHAIN_NEW}/pre-push-3333333333333333"
-ln -s "${TOOLCHAIN_NEW}/${LANE_C}" "${TOOLCHAIN_NEW}/pre-push-4444444444444444"
+: > "${TOOLCHAIN_NEW}/${SHAPED_FILE}"
+ln -s "${TOOLCHAIN_NEW}/${LANE_C}" "${TOOLCHAIN_NEW}/${SHAPED_LINK}"
 # Lane-shaped directories outside the given roots are somebody else's.
 mkdir -p "${OUTSIDE_ROOT}/${LANE_A}"
 touch_at 9000 "${OUTSIDE_ROOT}/${LANE_A}"
@@ -236,8 +240,8 @@ sleep 0.2
 
 # Abandoned rename residue from a pruner that died mid-delete must be swept;
 # residue owned by a live pruner must not.
-mkdir -p "${TOOLCHAIN_NEW}/pre-push-5555555555555555.pruning.999999999"
-mkdir -p "${TOOLCHAIN_NEW}/pre-push-6666666666666666.pruning.${LOCK_HOLDER_PID}"
+mkdir -p "${TOOLCHAIN_NEW}/${RESIDUE_OF_DEAD}.pruning.999999999"
+mkdir -p "${TOOLCHAIN_NEW}/${RESIDUE_OF_LIVE}.pruning.${LOCK_HOLDER_PID}"
 
 run_pruner() {
   LAST_LOG="${TEST_ROOT}/last-pruner.log"
@@ -259,7 +263,7 @@ for lane in "$LANE_A" "$LANE_B" "$LANE_C" "$LANE_D" "$LANE_E"; do
   assert_present "${WORKTREES}/${lane}" "dry run removed a worktree"
 done
 assert_present "${TOOLCHAIN_OLD}/${LANE_A}" "dry run removed a target"
-assert_present "${TOOLCHAIN_NEW}/pre-push-5555555555555555.pruning.999999999" \
+assert_present "${TOOLCHAIN_NEW}/${RESIDUE_OF_DEAD}.pruning.999999999" \
   "dry run removed abandoned residue"
 
 # 2. Budget 3: current lane D and live-locked lane E are exempt and count
@@ -311,12 +315,12 @@ for untouchable in "${UNTOUCHABLES[@]}"; do
   assert_present "${TOOLCHAIN_NEW}/${untouchable}" "non-lane target name was removed"
   assert_present "${WORKTREES}/${untouchable}" "non-lane worktree name was removed"
 done
-[[ -f "${TOOLCHAIN_NEW}/pre-push-3333333333333333" ]] || fail "lane-shaped file was removed"
-[[ -L "${TOOLCHAIN_NEW}/pre-push-4444444444444444" ]] || fail "lane-shaped symlink was removed"
+[[ -f "${TOOLCHAIN_NEW}/${SHAPED_FILE}" ]] || fail "lane-shaped file was removed"
+[[ -L "${TOOLCHAIN_NEW}/${SHAPED_LINK}" ]] || fail "lane-shaped symlink was removed"
 assert_present "${OUTSIDE_ROOT}/${LANE_A}" "a lane outside the given roots was removed"
-assert_absent "${TOOLCHAIN_NEW}/pre-push-5555555555555555.pruning.999999999" \
+assert_absent "${TOOLCHAIN_NEW}/${RESIDUE_OF_DEAD}.pruning.999999999" \
   "abandoned prune residue survived"
-assert_present "${TOOLCHAIN_NEW}/pre-push-6666666666666666.pruning.${LOCK_HOLDER_PID}" \
+assert_present "${TOOLCHAIN_NEW}/${RESIDUE_OF_LIVE}.pruning.${LOCK_HOLDER_PID}" \
   "a live pruner's staged directory was removed"
 for own_residue in "${TOOLCHAIN_OLD}"/*.pruning.* "${TOOLCHAIN_NEW}"/*.pruning.* "${WORKTREES}"/*.pruning.*; do
   [[ -e "$own_residue" ]] || continue

@@ -1381,6 +1381,15 @@ them.
   waited on it are told it ended without a result. A worker that hands its
   request back as blocked, or whose answer has text, is treated as before.
 
+- A voice request that waited on another gets that request's result when it
+  restarts. A worker closes its own work item as completed before it gives
+  its last answer. From that moment the request that waited on it counted as
+  ready, and anything that made the schedule look again before the worker's
+  turn had ended (the waiting request's own hand-back, a new request, another
+  worker finishing) restarted it without the result it had waited for and
+  without a word that the result was missing. It now restarts when the
+  worker it waited on has ended.
+
 - The deferred catalog notice, and the typed delta beside it, name only tools
   offered to the model. A deferred-eligible tool whose audience leaves the
   model out is not named, as it is in no model request, no search answer and

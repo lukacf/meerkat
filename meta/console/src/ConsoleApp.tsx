@@ -5358,7 +5358,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
   }, [accessScope]);
 
-  const refreshPanelData = React.useCallback(async ({ access = true, afterEvents = false }: { access?: boolean; afterEvents?: boolean } = {}) => {
+  const refreshPanelData = React.useCallback(async ({ access = true, afterEvents = false, workGraph = "person" }: { access?: boolean; afterEvents?: boolean; workGraph?: "person" | "owed" } = {}) => {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(
       (t): t is Extract<MetaDockTarget, { kind: "identity-inspect" }> =>
@@ -5384,7 +5384,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       // a second, and the ledger may not have changed at all. They owe the
       // panel a refresh through its schedule, at most every fifteen seconds.
       if (afterEvents) workGraphRefreshScheduleRef.current?.signal("activity");
-      else refreshes.push(refreshWorkGraphData());
+      else refreshes.push(refreshWorkGraphData(workGraph));
     }
     if (openPanels.some((t) => t.kind === "topology")) refreshes.push(refreshTopologyData());
     if (
@@ -5401,9 +5401,32 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   refreshPanelDataRef.current = refreshPanelData;
   // Refresh visible panels when their layout or access owner changes.
   const visiblePanelKey = JSON.stringify(visiblePanelTargets);
+  // What the last such refresh was made for. When only the layout changed
+  // since, and the WorkGraph panel was on screen before and stays there,
+  // its refresh is an owed one: signals kept it current, so the finished
+  // items are counted again only when an item joined or left the working
+  // set. A panel that is docked anew, another reader or another runtime
+  // counts them anew.
+  const canAdministerAccess = experience?.access?.can_administer;
+  const workGraphOnScreen = visiblePanelTargets.some((target) => target.kind === "workgraph");
+  const panelRefreshMadeForRef = React.useRef<{
+    accessScope: string; panelRuntimeKey: string; emptyPanelRegistry: boolean; canAdminister: unknown; workGraphOnScreen: boolean;
+  } | null>(null);
   React.useEffect(() => {
-    void refreshPanelDataRef.current().catch(() => {});
-  }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry, experience?.access?.can_administer]);
+    const before = panelRefreshMadeForRef.current;
+    const layoutOnly = before !== null
+      && before.accessScope === accessScope
+      && before.panelRuntimeKey === panelRuntimeKey
+      && before.emptyPanelRegistry === emptyPanelRegistry
+      && before.canAdminister === canAdministerAccess;
+    panelRefreshMadeForRef.current = {
+      accessScope, panelRuntimeKey, emptyPanelRegistry, canAdminister: canAdministerAccess, workGraphOnScreen,
+    };
+    void refreshPanelDataRef.current({
+      workGraph: layoutOnly && before.workGraphOnScreen && workGraphOnScreen ? "owed" : "person",
+    }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry, canAdministerAccess]);
 
   const scheduleExperienceRefresh = React.useCallback(() => {
     if (experienceTimerRef.current !== null) return;

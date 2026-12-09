@@ -620,12 +620,15 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
         </DrawerSection>
       ) : null}
       {entry?.waitsUnseen ? (
-        // The runtime says the item waits, on nothing the panel holds.
+        // The runtime says the item waits, on nothing the panel holds. Over
+        // the working set a failed or cancelled item is the likely cause,
+        // named as likely and not as the fact: an item this person is not
+        // shown, and one beyond a cut read, bring the same state.
         <DrawerSection label="Waits on" testId="workgraph-drawer:waits-unseen">
           <p className="workgraph-drawer__empty">
-            {model.finishedHeld
+            {model.finishedHeld || !model.liveComplete
               ? "An item that is not shown here."
-              : "An item that is not shown: one that failed or was cancelled still holds this item back, and is hidden with the finished items."}
+              : "An item that is not shown here. Most often one that failed or was cancelled: it still holds this item back and is hidden with the finished items."}
           </p>
         </DrawerSection>
       ) : null}

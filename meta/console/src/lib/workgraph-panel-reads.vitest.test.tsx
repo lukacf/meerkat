@@ -217,11 +217,11 @@ describe("what the docked WorkGraph panel reads", () => {
   }, 20_000);
 });
 
-describe("what a WorkGraph pane that closes or is rebuilt reads, with finished items shown", () => {
+describe("what a WorkGraph pane that closes, is built anew or is docked again reads", () => {
   /// What each request for items asked for.
   const asked = (gateway: TwoRootGateway) => snapshots(gateway).map((read) => [read.include_terminal, read.limit]);
 
-  it("asks the gateway for nothing when the pane closes", async () => {
+  it("asks the gateway for nothing when the pane closes with finished items shown", async () => {
     const gateway = gatewayWithLedger();
     await dockWorkGraph(gateway);
     await showFinished();
@@ -303,6 +303,34 @@ describe("what a WorkGraph pane that closes or is rebuilt reads, with finished i
     expect(countReads(gateway).length).toBe(2);
     expect(within(first).getByTestId("workgraph-scope").textContent).toContain("2 finished items hidden");
   }, 40_000);
+
+  it("reads the working set once, and counts nothing, when only the layout changed", async () => {
+    const gateway = gatewayWithLedger();
+    await dockWorkGraph(gateway);
+    gateway.clear();
+
+    // A split with finished items hidden: the panel stays on screen, so the
+    // refresh a change of layout owes it reads what a signal's would. No
+    // item joined or left the working set: the finished items are not
+    // counted again.
+    await act(async () => { fireEvent.click(screen.getByTestId(`pane-split-right:${workGraphPanes()[0]}`)); });
+    await settle(1500);
+    expect(screen.getAllByTestId("workgraph-panel").length).toBe(2);
+    expect(asked(gateway)).toEqual([[undefined, 1000]]);
+
+    // Both panes close, and the panel is docked anew: nothing was read
+    // while it was away, so this read counts the finished items again.
+    await act(async () => { fireEvent.click(screen.getByTestId(`pane-close:${workGraphPanes()[1]}`)); });
+    await settle(1200);
+    await act(async () => { fireEvent.click(screen.getByTestId(`pane-close:${workGraphPanes()[0]}`)); });
+    await settle(1200);
+    expect(screen.queryByTestId("workgraph-panel")).toBeNull();
+    gateway.clear();
+    await act(async () => { fireEvent.click(await screen.findByTestId("nav:workgraph")); });
+    await screen.findByTestId("workgraph-scope");
+    await settle(1200);
+    expect(asked(gateway)).toEqual([[undefined, 1000], [true, 0], [true, 0]]);
+  }, 40_000);
 });
 
 describe("an item that finished while its drawer is open", () => {
@@ -357,4 +385,38 @@ describe("an item that finished while its drawer is open", () => {
     await settle(400);
     expect(byId()).toBe(4);
   }, 90_000);
+
+  it("is gone while the first read of it fails, and comes back by itself when a read gives it", async () => {
+    const gateway = gatewayWithLedger();
+    await dockWorkGraph(gateway);
+    await act(async () => { fireEvent.click(screen.getByTestId("workgraph-panel-item:work-moving")); });
+    await screen.findByTestId("workgraph-drawer");
+    const byId = () => gateway.calls("meta/workgraph/get").length;
+    const signal = async (turn: string) => {
+      await settle(2200);
+      await act(async () => { pushSignals(gateway, turn, 3); });
+    };
+
+    // The item is completed, and the first read of it by its id fails: no
+    // read by id ever gave a copy, and the row the working set held said
+    // "in progress", which is no longer so. The drawer closes.
+    gateway.set({
+      workGraph: {
+        launch: LEDGER.map((item) => (item.id === "work-moving" ? { ...item, status: "completed", revision: 4 } : { ...item })),
+        hosted: [],
+      },
+      workGraphItemReadFault: { code: -32000, message: "internal error" },
+    });
+    await signal("turn-first-failure");
+    await waitFor(() => expect(byId()).toBe(1), { timeout: 8000 });
+    await waitFor(() => expect(screen.queryByTestId("workgraph-drawer")).toBeNull());
+    expect(screen.queryByTestId("workgraph-panel-item:work-moving")).toBeNull();
+
+    // The pane still has the item open: the next refresh reads it again,
+    // and its drawer is back without a click.
+    gateway.set({ workGraphItemReadFault: null });
+    await signal("turn-answered");
+    await waitFor(() => expect(byId()).toBe(2), { timeout: 8000 });
+    await waitFor(() => expect(screen.getByTestId("workgraph-drawer").textContent).toContain("Completed"));
+  }, 60_000);
 });

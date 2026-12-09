@@ -79,7 +79,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     an open item the gateway did not call ready when nothing it holds says
     why (no blocker among the items, every child done, its time window
     open at the time of the read), and not for an item in progress
-    or one whose own status is blocked. An unfinished item
+    or one whose own status is blocked. The item it waits on may also be
+    one the person is not shown, or one beyond a read that was cut; the
+    drawer names a failed or cancelled item as the likely cause, not as
+    the fact. An unfinished item
     under a finished goal is listed without that goal; "To finish" counts
     unfinished steps only, where a failed item on the way counted as a
     step; and the Blocked figure's "waiting on N items" counts the blockers
@@ -104,7 +107,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     until then; "Draw every link between goals" in the panel menu draws
     them all, as before. "Show its dependencies" in an item's drawer draws
     that item alone with everything that blocks it and everything it
-    blocks, across goals. Fit shows the whole picture. The wheel scrolls
+    blocks, across goals. Fit shows the whole picture down to a quarter of
+    full size, and the top of a picture that is taller than that. The wheel scrolls
     the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed
     before. When more items are shown than the 300 cards the Graph draws,
     the most pressing are drawn first and the rest are counted.
@@ -121,19 +125,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     and, in two reads that return no item, the number of all items and of
     failed ones; the counts are read again only when an item
     joined or left the unfinished ones, or for a person's own refresh (the
-    refresh button, a change they make in the panel, a change of the
-    layout). Before,
+    refresh button, a change they make in the panel, docking the panel).
+    Before,
     each refresh read the 1,000 most recently updated items of every
     status, which left out open items updated longer ago on a ledger with
     a long history, and the newest 200 events with their payloads. With
     finished items shown the panel reads that page of every status, and the
     unfinished items in a second read when the page is cut; hiding them
-    again, or closing the pane, reads nothing (the rows that are held are
-    hidden, and the next refresh reads the unfinished items). An item a
+    again, or closing the last WorkGraph pane, reads nothing (the rows that
+    are held are hidden, and the next refresh reads the unfinished items).
+    An item a
     person has open that the read does not hold is read by its ID
-    (`meta/workgraph/get`), one item at each refresh while it is open: the
-    WorkGraph's refusal of that read closes the drawer, and a read that
-    failed for another reason leaves the item as it was last read. When
+    (`meta/workgraph/get`), one item at each refresh while it is open. When
+    the WorkGraph answers that read with its own error the drawer closes:
+    the gateway answers an ID no item holds, an item the person is not
+    shown and a fault of the WorkGraph's store alike. When the read fails
+    without the WorkGraph's answer, the item stays as an earlier read by
+    its ID gave it; where no such read was made yet (the item finished
+    while it was open) the drawer closes until a read gives the item, and
+    then opens again by itself. When
     more than 1,000 items are open the panel says that it shows a part of
     them. Agent
     details and the Work orders panel read the same items: they now get

@@ -959,8 +959,9 @@ export function WorkGraphPanel({
       readyItemIds: data.readyItemIds,
       capturedAt: data.capturedAt,
       finishedHeld,
+      liveComplete: data.liveComplete !== false,
     }),
-    [data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld],
+    [data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld, data.liveComplete],
   );
   const blockers = React.useMemo(
     () => workGraphBlockersOf(data.items, data.edges),

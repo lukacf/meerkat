@@ -210,15 +210,18 @@ export interface WorkGraphPanelRead {
 /// reader has no such item. Rejects when the read itself failed.
 export type WorkGraphItemReader = (itemId: string) => Promise<WorkGraphWireItem | null>;
 
-/// Whether a failed read of one item (`meta/workgraph/get`) is the
+/// Whether a failed read of one item (`meta/workgraph/get`) is taken as the
 /// runtime's word that the item is not there for this caller. The door
 /// answers an id no item holds and an item the caller is not shown alike,
 /// with the WorkGraph's own refusal (`-32000`, `data.kind`
 /// `workgraph_error`); a caller with no access to the WorkGraph is answered
-/// `-32030`. Every other answered error (the WorkGraph unavailable, a
-/// gateway fault, which shares the code `-32000`) and a failure without an
-/// answer say nothing about the item: the read failed. The answer's kind is
-/// read, never its text.
+/// `-32030`. The door gives every other failure of the WorkGraph service
+/// that same code and kind (a store fault among them), and nothing but the
+/// answer's text tells them apart, which is not read: such a fault on this
+/// read is taken for the refusal too, and the item is let go. Every other
+/// answered error (the WorkGraph unavailable, a gateway fault, which shares
+/// the code `-32000` under another kind or none) and a failure without an
+/// answer say nothing about the item: the read failed.
 export function workGraphItemReadRefused(error: unknown): boolean {
   const rpc = (error as { rpcError?: { code?: unknown; data?: { kind?: unknown } | null } | null } | null | undefined)?.rpcError;
   if (!rpc) return false;
@@ -277,8 +280,11 @@ async function keepItems(
     try {
       item = await options.readItem(id);
     } catch {
-      // A read that failed says nothing about the item: the copy an earlier
-      // read by id gave stays, and the item is read again next time.
+      // A read that failed says nothing about the item. The copy an earlier
+      // read by id gave stays, and the item is read again next time. Without
+      // such a copy (the item was among the items until now, and this is the
+      // first read of it by id) it is not among the items this time: the row
+      // the items held is of a state that no longer holds.
       const copy = options.previous?.keptItems?.get(id);
       if (copy) {
         extra.push(copy);

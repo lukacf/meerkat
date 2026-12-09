@@ -298,6 +298,9 @@ export interface WorkGraphModel {
   /// was read, so no count here holds a finished item and a goal's progress
   /// says how many of its items are open, not how many are done.
   finishedHeld: boolean;
+  /// Whether every unfinished item is among the items. False: more are open
+  /// than the read returned.
+  liveComplete: boolean;
 }
 
 export interface WorkGraphModelInput {
@@ -315,6 +318,9 @@ export interface WorkGraphModelInput {
   /// False when `items` is the working set alone; absent: they are every
   /// item that was read, finished ones included.
   finishedHeld?: boolean;
+  /// False when more items are unfinished than the read returned; absent:
+  /// every unfinished item is among `items`.
+  liveComplete?: boolean;
 }
 
 function linkId(kind: string, from: string, to: string): string {
@@ -794,6 +800,7 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
     readySource: readySet ? "server" : "client",
     invalidCount,
     finishedHeld: input.finishedHeld !== false,
+    liveComplete: input.liveComplete !== false,
   };
 }
 

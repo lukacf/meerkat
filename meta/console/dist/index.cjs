@@ -58840,7 +58840,8 @@ function buildWorkGraphModel(input) {
     counts,
     readySource: readySet ? "server" : "client",
     invalidCount,
-    finishedHeld: input.finishedHeld !== false
+    finishedHeld: input.finishedHeld !== false,
+    liveComplete: input.liveComplete !== false
   };
 }
 function workGraphBlockedFoot(model) {
@@ -90145,8 +90146,11 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity, items, doneB
           return blocker ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(ItemLinkRow, { entry: blocker, meta: linkMeta(blocker, directory), onSelect: select }, id) : /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("li", { className: "workgraph-drawer__link is-missing", children: "An item outside this view" }, id);
         }) }) }) : null,
         entry?.waitsUnseen ? (
-          // The runtime says the item waits, on nothing the panel holds.
-          /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(DrawerSection, { label: "Waits on", testId: "workgraph-drawer:waits-unseen", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: model.finishedHeld ? "An item that is not shown here." : "An item that is not shown: one that failed or was cancelled still holds this item back, and is hidden with the finished items." }) })
+          // The runtime says the item waits, on nothing the panel holds. Over
+          // the working set a failed or cancelled item is the likely cause,
+          // named as likely and not as the fact: an item this person is not
+          // shown, and one beyond a cut read, bring the same state.
+          /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(DrawerSection, { label: "Waits on", testId: "workgraph-drawer:waits-unseen", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: model.finishedHeld || !model.liveComplete ? "An item that is not shown here." : "An item that is not shown here. Most often one that failed or was cancelled: it still holds this item back and is hidden with the finished items." }) })
         ) : null,
         dependents.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(DrawerSection, { label: "Unblocks", count: dependents.length, testId: "workgraph-drawer:unblocks", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("ul", { className: "workgraph-drawer__links", children: dependents.map((dependent) => /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(ItemLinkRow, { entry: dependent, meta: linkMeta(dependent, directory), onSelect: select }, dependent.id)) }) }) : null,
         onFocus && entry && (blockers.some((id) => model.items.has(id)) || dependents.length > 0) ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("div", { className: "workgraph-drawer__focus", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
@@ -90986,9 +90990,10 @@ function WorkGraphPanel({
       attention: data.attention,
       readyItemIds: data.readyItemIds,
       capturedAt: data.capturedAt,
-      finishedHeld
+      finishedHeld,
+      liveComplete: data.liveComplete !== false
     }),
-    [data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld]
+    [data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld, data.liveComplete]
   );
   const blockers = import_react94.default.useMemo(
     () => workGraphBlockersOf(data.items, data.edges),
@@ -101871,7 +101876,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "f3dd3839c133".trim() : "";
+  const named = true ? "e00445e5fe6e".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -107376,7 +107381,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setRoutingData({ routes: [], deliveries: [] });
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
   }, [accessScope]);
-  const refreshPanelData = import_react111.default.useCallback(async ({ access = true, afterEvents = false } = {}) => {
+  const refreshPanelData = import_react111.default.useCallback(async ({ access = true, afterEvents = false, workGraph = "person" } = {}) => {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(
       (t) => t.kind === "identity-inspect"
@@ -107393,7 +107398,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (openPanels.some((t) => t.kind === "memory")) refreshes.push(refreshMemoryData());
     if (openPanels.some((t) => t.kind === "workgraph")) {
       if (afterEvents) workGraphRefreshScheduleRef.current?.signal("activity");
-      else refreshes.push(refreshWorkGraphData());
+      else refreshes.push(refreshWorkGraphData(workGraph));
     }
     if (openPanels.some((t) => t.kind === "topology")) refreshes.push(refreshTopologyData());
     if (hasMobControlSurface && openPanels.some((t) => t.kind === "gating" || t.kind === "gates")) {
@@ -107405,10 +107410,24 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const refreshPanelDataRef = import_react111.default.useRef(refreshPanelData);
   refreshPanelDataRef.current = refreshPanelData;
   const visiblePanelKey = JSON.stringify(visiblePanelTargets);
+  const canAdministerAccess = experience?.access?.can_administer;
+  const workGraphOnScreen = visiblePanelTargets.some((target) => target.kind === "workgraph");
+  const panelRefreshMadeForRef = import_react111.default.useRef(null);
   import_react111.default.useEffect(() => {
-    void refreshPanelDataRef.current().catch(() => {
+    const before = panelRefreshMadeForRef.current;
+    const layoutOnly = before !== null && before.accessScope === accessScope && before.panelRuntimeKey === panelRuntimeKey && before.emptyPanelRegistry === emptyPanelRegistry && before.canAdminister === canAdministerAccess;
+    panelRefreshMadeForRef.current = {
+      accessScope,
+      panelRuntimeKey,
+      emptyPanelRegistry,
+      canAdminister: canAdministerAccess,
+      workGraphOnScreen
+    };
+    void refreshPanelDataRef.current({
+      workGraph: layoutOnly && before.workGraphOnScreen && workGraphOnScreen ? "owed" : "person"
+    }).catch(() => {
     });
-  }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry, experience?.access?.can_administer]);
+  }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry, canAdministerAccess]);
   const scheduleExperienceRefresh = import_react111.default.useCallback(() => {
     if (experienceTimerRef.current !== null) return;
     experienceTimerRef.current = window.setTimeout(() => {

@@ -1505,7 +1505,10 @@ its row, card and drawer say "Waits on an item that is not shown". The panel
 says so for an open item the gateway did not call ready when nothing it holds
 says why (no blocker among the items, every child done, its time window open
 at the time of the read); it does not say it for an item in
-progress or one whose own status is blocked. An unfinished
+progress or one whose own status is blocked. The item it waits on is most
+often a failed or cancelled one, and may also be one the signed-in person is
+not shown, or one beyond a read that was cut: the drawer names the likely
+cause as likely. An unfinished
 item under a finished goal is listed without that goal, among the other
 work. And "To finish" counts unfinished steps only, where a failed item on
 the way counted as a step. **Show finished** brings all three back. The item
@@ -1542,7 +1545,8 @@ dependencies** in the drawer (from either view) redraws the picture as that
 one item with everything that blocks it and everything it blocks, across
 goals, and **Back to all work** returns. The wheel scrolls the picture, Ctrl
 or Cmd with the wheel zooms, dragging the background pans, and Fit shows the
-whole picture. The Graph draws at most 300 cards: when more are shown it
+whole picture down to a quarter of full size (of a picture taller than that,
+its top). The Graph draws at most 300 cards: when more are shown it
 draws the most pressing first (in progress, blocked, the critical path,
 ready) and says how many it left out, and the filters bring the rest within
 reach.
@@ -1551,8 +1555,8 @@ reach.
 **Show activity** (under the Graph, and in the Outline's Activity section)
 reads the newest 200 events and shows a week of created and closed items,
 the latest events and the full list; **Read again** reads them anew, and so
-does a person's own refresh (the refresh button, a change made in the panel, a
-change of the layout) once activity was asked for. Opening an item
+does a person's own refresh (the refresh button, a change made in the panel,
+docking the panel) once activity was asked for. Opening an item
 reads them for its drawer, unless they were read in the last 30 seconds. When
 the gateway cuts a page of events, the panel follows it for up to four pages
 and otherwise says that newer activity may exist; a read that was cut is
@@ -1567,17 +1571,22 @@ failed ones in two reads that return no item (each read is a pass over the
 ledger on the gateway, which is why there are two and not one for each
 status). The counts
 are read again when an item joined or left the unfinished ones, and for a
-person's own refresh: the refresh button, a change they make in the panel, a
-change of the layout. With finished items shown: the 1,000 most recently updated
+person's own refresh: the refresh button, a change they make in the panel,
+docking the panel. A change of the layout while the panel stays on screen
+reads the unfinished items once. With finished items shown: the 1,000 most recently updated
 items of every status and, when the ledger holds more, the unfinished items
 in a second read, so that open work is never left out for a long history; a
 notice then says which finished items the panel holds. Hiding finished items
-again, or closing the pane, reads nothing: the rows that are held are hidden,
-and the next refresh reads the unfinished items. An item a person has
+again, or closing the last WorkGraph pane, reads nothing: the rows that are
+held are hidden, and the next refresh reads the unfinished items. An item a person has
 open that the read does not hold is read by its ID (`meta/workgraph/get`) at
-each refresh while it is open. When the WorkGraph refuses that read (it holds
-no such item for the signed-in person) the drawer closes; when the read fails
-for another reason the item stays as it was last read. When more than 1,000
+each refresh while it is open. When the WorkGraph answers that read with its
+own error the drawer closes: the gateway answers an ID no item holds, an item
+the signed-in person is not shown and a fault of the WorkGraph's store alike.
+When the read fails without the WorkGraph's answer, the item stays as an
+earlier read by its ID gave it; where no such read was made yet (the item
+finished while it was open) the drawer closes until a read gives the item,
+and then opens again by itself. When more than 1,000
 items are open the panel says that it shows a part of them. While the panel
 is docked, a change of the ledger (a WorkGraph frame, a completed WorkGraph
 tool call) reads the items again a quarter of a second later, with at most

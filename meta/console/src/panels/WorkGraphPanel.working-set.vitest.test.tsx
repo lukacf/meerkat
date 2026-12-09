@@ -322,10 +322,24 @@ describe("WorkGraph panel, an item that waits on an item the panel does not hold
     expect(rowText(view, "build")).not.toContain("Waits on");
     expect(rowText(view, "sign")).toContain("Blocked by Build the binaries");
     expect(rowText(view, "sign")).not.toContain("Waits on");
-    // The drawer says what kind of item that can be while finished items
-    // are hidden.
+    // The drawer says so too, and names the likely cause while finished
+    // items are hidden without asserting it: a blocker the person is not
+    // shown brings the same state.
     fireEvent.click(view.getByTestId("workgraph-panel-item:tag"));
-    expect(text(view, "workgraph-drawer:waits-unseen")).toContain("one that failed or was cancelled still holds this item back");
+    const waits = text(view, "workgraph-drawer:waits-unseen");
+    expect(waits).toContain("An item that is not shown here.");
+    expect(waits).toContain("Most often one that failed or was cancelled: it still holds this item back and is hidden with the finished items.");
+  });
+
+  it("names no likely cause when the read did not reach every open item", () => {
+    // More items are open than one read returns: the item it waits on may
+    // as well be an open one beyond the cut.
+    const { view } = mount(workingSet({ readyItemIds: ["triage"], truncated: true, liveComplete: false, liveTotal: 1200 }));
+    expect(rowText(view, "tag")).toContain("Waits on an item that is not shown");
+    fireEvent.click(view.getByTestId("workgraph-panel-item:tag"));
+    const waits = text(view, "workgraph-drawer:waits-unseen");
+    expect(waits).toContain("An item that is not shown here.");
+    expect(waits).not.toContain("Most often");
   });
 
   it("says nothing of the kind on a blocker count the item stores", () => {

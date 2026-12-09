@@ -950,6 +950,31 @@ them.
   memory in use" is printed on every runner as before, and on a runner with
   less than 48 GiB the warning is unchanged. CI only.
 
+- A candidate launch of a mob (a composition that does not speak for it,
+  `MobCompositionAuthority::NonAuthoritative`) no longer reconciles the mob's
+  identity intents. From 0.9.7, where candidate compositions arrived, through
+  0.9.21, its actor read the intent rows at its start and on its safety
+  scan's cadence and acted on them as a speaking launch does. For a
+  host-adopted identity it claimed the identity's reconcile lease under its
+  own incarnation, for 30 seconds at each pass, and rewrote the identity's
+  convergence status under that lease. For an intent row it could not read
+  it wrote a `repair_blocked` status.
+  - What a deployment could see: with a candidate running over a state
+    directory in use, the production launch that owns the identity found
+    the lease held by another live incarnation when it next reconciled the
+    identity (for a host's changed declaration, a member to replace or a
+    retry). It recorded `await_lease` and waited for the candidate's lease
+    to expire, up to 30 seconds, before it could act, and a claim it tried
+    meanwhile was answered as held by another. In between, the identity's
+    status row showed the candidate's lease epoch. After the candidate
+    ended its lease stayed held until it expired, unless the next launch
+    could prove that the candidate's process had ended.
+  - A candidate certifies a launch without acting. It now claims no identity
+    lease and writes no convergence status, and the launch that follows it
+    finds each identity's lease as the last speaking launch left it. Its
+    log says once per start that it holds a reconcile back, and once that
+    it holds a status back. A speaking launch reconciles as before.
+
 - A mob no longer asks a sleeping member's session on a timer for an
   operator instruction record that session cannot take before the member
   wakes. A member seated on a conversation that stays archived until its

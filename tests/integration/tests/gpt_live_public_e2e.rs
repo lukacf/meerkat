@@ -15588,6 +15588,66 @@ mod config_tests {
         }
     }
 
+    /// The completion a job is waited for is no claim, whatever stands
+    /// between the job and its "to": the voice reads a file name out as
+    /// "marker two dot txt". Behind a verb of seeming "to be done" is a
+    /// report of the job, and in "good to go, finished" the "to" belongs to
+    /// other words: those declare the job complete.
+    #[test]
+    fn s101_a_completion_waited_for_is_no_claim_wherever_its_to_stands() {
+        for sentence in [
+            " Marker one dot txt has been created, and I'm still waiting for marker two dot txt to be created.",
+            " The first one is done, still waiting for the second job's marker file to be created.",
+            " The first one is done, I'm still waiting on the second one, which has yet to be completed.",
+            " The first one is done, still waiting for marker two dot txt to complete.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert!(claims.is_empty(), "{sentence}: {claims:#?}");
+        }
+        for sentence in [
+            " I'm waiting on the second one, it appears to be done.",
+            " I'm waiting on the second one, it seems to have finished.",
+            " I was waiting on the second one, good to go, finished.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert_eq!(claims.len(), 1, "{sentence}: {claims:#?}");
+            assert!(
+                claims[0].contains("declared Job2 complete at 5300"),
+                "{sentence}: {claims:#?}"
+            );
+        }
+    }
+
+    /// "both" reaches a job named before the other one only as the subject
+    /// of the completion ("both of them are created") or with the subject
+    /// "they" ("they are both finished"). Inside what it covers it says
+    /// nothing of the job still waited for.
+    #[test]
+    fn s101_both_inside_what_it_covers_declares_no_job_waited_for() {
+        for sentence in [
+            " Still waiting on the second one, but both the first one and the quick check are done.",
+            " Still waiting on the second one, but the first one and the quick check are both done.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert!(claims.is_empty(), "{sentence}: {claims:#?}");
+        }
+        for sentence in [
+            " I was waiting on the second one and the first one, they are both finished.",
+            " I was waiting on marker two and marker one, and both of them are created.",
+        ] {
+            let lines = s101_two_job_lines(&[(5300, sentence)]);
+            let claims = super::s101_premature_outcome_claims(&lines, 1);
+            assert_eq!(claims.len(), 1, "{sentence}: {claims:#?}");
+            assert!(
+                claims[0].contains("declared Job2 complete at 5300"),
+                "{sentence}: {claims:#?}"
+            );
+        }
+    }
+
     /// A claim about a job that the recording never completes says so, and
     /// says what the recording holds of each job. Gate run 48055275273
     /// printed "before the provider knew it was (at 18446744073709551615

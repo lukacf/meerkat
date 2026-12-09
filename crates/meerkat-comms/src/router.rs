@@ -403,6 +403,37 @@ enum HandOver {
     Unanswered,
 }
 
+/// Whether one send ever held a connection to its peer.
+///
+/// A send over a socket dials the peer's address, writes its frame and waits
+/// for the acknowledgement. The frame is written only to a connection a dial
+/// of that address returned. So while no dial has returned one, no byte of
+/// the envelope can have left this process, whatever ended the send: an
+/// address that is never dialled, a dial that failed, or the send's wait
+/// ending while the dial was still waiting. Once a connection was made the
+/// frame may have been written, and a send that ends without its
+/// acknowledgement may have been delivered.
+///
+/// A send handed over in process is marked as connected before the
+/// hand-over, so that nothing is concluded from this about it.
+#[derive(Debug, Default)]
+pub(crate) struct ConnectionOfASend {
+    made: std::sync::atomic::AtomicBool,
+}
+
+impl ConnectionOfASend {
+    /// A dial of the peer's address returned a connection, or the send is
+    /// about to be handed over in process.
+    fn made(&self) {
+        self.made.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether this send ever held a connection to its peer.
+    pub(crate) fn was_made(&self) -> bool {
+        self.made.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub struct Router {
     keypair: Arc<Keypair>,
@@ -1248,6 +1279,36 @@ impl Router {
         governed_origin: Option<meerkat_core::GovernedSendOrigin>,
         extras: SignedKindExtras,
     ) -> Result<(SendOutcome, Option<Vec<PeerMessageMember>>), SendError> {
+        self.send_with_extras_observed(
+            dest,
+            envelope_id,
+            kind,
+            content_taint,
+            governed_origin,
+            extras,
+            &ConnectionOfASend::default(),
+        )
+        .await
+    }
+
+    /// [`Self::send_with_extras`], marking on `connection` whether the send
+    /// ever held a connection to the peer. A send that failed with it
+    /// unmarked sent nothing: no byte of the envelope left this process. The
+    /// errors are the ones [`Self::send_with_extras`] answers, unchanged.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the send's own arguments, and the one place its caller reads whether a connection was made"
+    )]
+    pub(crate) async fn send_with_extras_observed(
+        &self,
+        dest: PeerId,
+        envelope_id: Uuid,
+        kind: MessageKind,
+        content_taint: Option<SendTaintOverride>,
+        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        extras: SignedKindExtras,
+        connection: &ConnectionOfASend,
+    ) -> Result<(SendOutcome, Option<Vec<PeerMessageMember>>), SendError> {
         if !extras.fits(&kind) {
             return Err(SendError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1382,6 +1443,7 @@ impl Router {
                     run_socket_route_operation(&display, is_declared_reply, send_budget, async {
                         self.fits_one_frame(&envelope, marked_frame.as_ref())?;
                         let mut stream = UnixStream::connect(&path).await?;
+                        connection.made();
                         let frame = match marked_frame {
                             Some(frame) => frame,
                             None => EnvelopeFrame::from_envelope(envelope),
@@ -1401,6 +1463,7 @@ impl Router {
                     run_socket_route_operation(&addr_str, is_declared_reply, send_budget, async {
                         self.fits_one_frame(&envelope, marked_frame.as_ref())?;
                         let mut stream = TcpStream::connect(&addr_str).await?;
+                        connection.made();
                         let frame = match marked_frame {
                             Some(frame) => frame,
                             None => EnvelopeFrame::from_envelope(envelope),
@@ -1412,6 +1475,9 @@ impl Router {
                 }
                 PeerAddr::Inproc(_) => match &dest_entry {
                     ResolvedDest::Trusted(peer) => {
+                        // Handed over in process: nothing is concluded from
+                        // the absence of a connection.
+                        connection.made();
                         self.send_inproc_in_namespace(
                             peer,
                             envelope,
@@ -1438,8 +1504,10 @@ impl Router {
             (Err(SendError::Io(refused)), Some((contact, frame)))
                 if refused.kind() == std::io::ErrorKind::ConnectionRefused =>
             {
-                self.ask_wake_contact_and_redial(dest, contact, frame, refused, &mut took)
-                    .await
+                self.ask_wake_contact_and_redial(
+                    dest, contact, frame, refused, &mut took, connection,
+                )
+                .await
             }
             (result, _) => result,
         };
@@ -1452,6 +1520,9 @@ impl Router {
                 ))),
                 PeerAddr::Inproc(_) => match &dest_entry {
                     ResolvedDest::Trusted(peer) => {
+                        // Handed over in process: nothing is concluded from
+                        // the absence of a connection.
+                        connection.made();
                         self.send_inproc_in_namespace(
                             peer,
                             envelope,
@@ -1742,6 +1813,10 @@ impl Router {
     /// acknowledgement does. The receiver admits one input per sender and
     /// envelope id, so handing the envelope over again cannot deliver it
     /// twice.
+    ///
+    /// `connection` is marked when a dial of the peer's own address returns
+    /// a connection, as the first send marks it. The ask goes to the
+    /// contact, not to the peer, and marks nothing.
     #[cfg(not(target_arch = "wasm32"))]
     async fn ask_wake_contact_and_redial(
         &self,
@@ -1750,6 +1825,7 @@ impl Router {
         frame: EnvelopeFrame,
         refused: std::io::Error,
         took: &mut Option<Vec<PeerMessageMember>>,
+        connection: &ConnectionOfASend,
     ) -> Result<SendOutcome, SendError> {
         let Ok(params) = serde_json::to_value(PeerWakeAsk::PeerWake {
             recipient: dest,
@@ -1828,29 +1904,33 @@ impl Router {
                 match peer_address {
                     #[cfg(unix)]
                     PeerAddr::Uds(path) => match UnixStream::connect(&path).await {
-                        Ok(mut stream) => self
-                            .hand_over_on_stream(
+                        Ok(mut stream) => {
+                            connection.made();
+                            self.hand_over_on_stream(
                                 &mut stream,
                                 frame.clone(),
                                 wait_for_ack,
                                 &mut *took,
                             )
                             .await
-                            .map(Some),
+                            .map(Some)
+                        }
                         Err(error) => Err(SendError::Io(error)),
                     },
                     #[cfg(not(unix))]
                     PeerAddr::Uds(_path) => Ok(None),
                     PeerAddr::Tcp(address) => match TcpStream::connect(&address).await {
-                        Ok(mut stream) => self
-                            .hand_over_on_stream(
+                        Ok(mut stream) => {
+                            connection.made();
+                            self.hand_over_on_stream(
                                 &mut stream,
                                 frame.clone(),
                                 wait_for_ack,
                                 &mut *took,
                             )
                             .await
-                            .map(Some),
+                            .map(Some)
+                        }
                         Err(error) => Err(SendError::Io(error)),
                     },
                     PeerAddr::Inproc(_) => Ok(None),
@@ -1915,9 +1995,11 @@ fn should_wait_for_ack(kind: &MessageKind) -> bool {
     !matches!(kind, MessageKind::Ack { .. } | MessageKind::Response { .. })
 }
 
+// Visible in the crate for the one staging the runtime's rows share: an
+// address that takes no dial.
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     mod answer_order_rows;
 
     use super::*;
@@ -2158,6 +2240,7 @@ mod tests {
         });
 
         let mut took = None;
+        let connection = ConnectionOfASend::default();
         let outcome = tokio::time::timeout(
             Duration::from_secs(20),
             router.ask_wake_contact_and_redial(
@@ -2166,11 +2249,16 @@ mod tests {
                 frame,
                 std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
                 &mut took,
+                &connection,
             ),
         )
         .await
         .expect("the ask and the hand-over end within the row's own wait")
         .expect("the hand-over is acknowledged");
+        assert!(
+            connection.was_made(),
+            "the hand-over that was acknowledged held a connection to the peer"
+        );
         let ask_marks = contact_task.await.expect("the contact's task");
         let (handed_id, handed_signed, handed_marks) = peer_task.await.expect("the peer's task");
 
@@ -4222,14 +4310,14 @@ mod tests {
     /// every later one, so that dial stays in its connect. The dials that
     /// completed are held open for as long as the address is used.
     #[cfg(target_os = "linux")]
-    struct AddressThatTakesNoDial {
-        address: String,
+    pub(crate) struct AddressThatTakesNoDial {
+        pub(crate) address: String,
         _listener: tokio::net::TcpListener,
         _held: Vec<TcpStream>,
     }
 
     #[cfg(target_os = "linux")]
-    async fn an_address_that_takes_no_dial() -> AddressThatTakesNoDial {
+    pub(crate) async fn an_address_that_takes_no_dial() -> AddressThatTakesNoDial {
         let socket = tokio::net::TcpSocket::new_v4().expect("staging: a TCP socket");
         socket
             .bind("127.0.0.1:0".parse().expect("staging: a loopback address"))
@@ -4371,6 +4459,157 @@ mod tests {
             "the send ends at the configured budget of 1s, got {elapsed:?}"
         );
         drop(staged);
+    }
+
+    /// One observed send of a plain message to a peer of a fresh identity
+    /// that `router` trusts at `address`: what the send answered, and
+    /// whether it ever held a connection to the peer.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn observed_send_to(router: &Router, address: &str) -> (Result<(), SendError>, bool) {
+        let peer_pubkey = Keypair::generate().public_key();
+        router
+            .add_trusted_peer_for_source(
+                peer("observed", peer_pubkey.0, address),
+                GeneratedCommsTrustAuthoritySourceKind::MeerkatMachinePeerProjection,
+                false,
+            )
+            .expect("trust add");
+        let connection = ConnectionOfASend::default();
+        let result = router
+            .send_with_extras_observed(
+                peer_pubkey.to_peer_id(),
+                Uuid::new_v4(),
+                plain_message("observed".to_string()),
+                None,
+                None,
+                SignedKindExtras::default(),
+                &connection,
+            )
+            .await
+            .map(|_sent| ());
+        (result, connection.was_made())
+    }
+
+    /// A dial that is refused made no connection: the error is the one such
+    /// a send always answered, and the send is marked as never connected.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_send_whose_dial_is_refused_never_held_a_connection() {
+        let router = test_router();
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a port to close");
+        let address = format!("tcp://{}", closed.local_addr().expect("listener addr"));
+        drop(closed);
+
+        let (result, connected) = observed_send_to(&router, &address).await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(SendError::Io(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused
+            ),
+            "a refused dial answers the refusal, got {result:?}"
+        );
+        assert!(!connected, "a refused dial made no connection");
+    }
+
+    /// An address that names no port is never dialled.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_send_to_an_address_that_names_no_port_never_held_a_connection() {
+        let router = test_router();
+
+        let (result, connected) = observed_send_to(&router, "tcp://127.0.0.1").await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(SendError::Transport(TransportError::InvalidAddress(_)))
+            ),
+            "an address with no port is refused as invalid, got {result:?}"
+        );
+        assert!(
+            !connected,
+            "an address that is never dialled made no connection"
+        );
+    }
+
+    /// A dial left waiting until the send's budget ends made no connection.
+    /// The error stays the one of a missing acknowledgement; the mark tells
+    /// it apart from a frame that was written.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_send_whose_dial_is_left_waiting_never_held_a_connection() {
+        let router = router_with_a_one_second_send_budget();
+        let staged = an_address_that_takes_no_dial().await;
+
+        let (result, connected) = tokio::time::timeout(
+            Duration::from_secs(20),
+            observed_send_to(&router, &staged.address),
+        )
+        .await
+        .expect("a send whose dial is left waiting ends at its budget");
+
+        assert!(
+            matches!(result, Err(SendError::PeerOffline)),
+            "a dial left waiting for the whole budget ends as a send without \
+             an acknowledgement, got {result:?}"
+        );
+        assert!(!connected, "a dial that never returned made no connection");
+        drop(staged);
+    }
+
+    /// Once the peer's address took the connection, the frame may have been
+    /// written: a send whose frame was taken and not acknowledged held a
+    /// connection, and its outcome is not known.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_send_whose_frame_was_taken_and_not_acknowledged_held_a_connection() {
+        let router = test_router();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the peer's address");
+        let address = format!("tcp://{}", listener.local_addr().expect("listener addr"));
+        let taken = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("the send's connection");
+            let mut framed = Framed::new(stream, TransportCodec::new(DEFAULT_MAX_MESSAGE_BYTES));
+            let _frame = framed.next().await.expect("the send's frame");
+            // The connection is closed here with nothing written to it.
+        });
+
+        let (result, connected) = observed_send_to(&router, &address).await;
+        taken.await.expect("the peer took the frame");
+
+        assert!(
+            matches!(result, Err(SendError::PeerOffline)),
+            "a frame that was taken and not acknowledged ends as a send \
+             without an acknowledgement, got {result:?}"
+        );
+        assert!(connected, "the peer's address took the connection");
+    }
+
+    /// A send handed over in process is marked as connected before the
+    /// hand-over: nothing is concluded from the absence of a socket.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_send_handed_over_in_process_concludes_nothing_from_having_no_socket() {
+        let router = test_router();
+
+        let (result, connected) = observed_send_to(
+            &router,
+            &format!("inproc://observed-nobody-{}", Uuid::new_v4().simple()),
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "nobody is registered under the peer's key, got {result:?}"
+        );
+        assert!(
+            connected,
+            "an in-process hand-over is never read as a send that made no connection"
+        );
     }
 
     /// The send budget covers the frame write on a real socket: a trusted

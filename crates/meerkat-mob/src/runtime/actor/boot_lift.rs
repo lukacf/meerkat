@@ -1192,7 +1192,12 @@ impl MobActor {
                 // the host asked for no retry of its own, so none is
                 // recorded.
                 Err(ExplicitResumeBootMemberUnprepared::HostUnanswered(reason)) => {
-                    self.end_explicit_resume_boot_member_retryable(&identity, attempt, &reason);
+                    self.end_explicit_resume_boot_member_retryable(
+                        &identity,
+                        attempt,
+                        "RestoreUnavailable",
+                        &reason,
+                    );
                 }
                 Err(ExplicitResumeBootMemberUnprepared::HostRefused(reason)) => {
                     let reason =
@@ -1481,10 +1486,16 @@ impl MobActor {
     /// cannot serve it now, a host that did not answer its build preparation
     /// in time): the member is Dormant with its boot obligation owed and its
     /// retry armed. That is the member's own outcome.
+    ///
+    /// The member is not recorded broken for such a cause, so the line
+    /// written here is where its host reads it: a warning each time, with
+    /// the member, the cause's name (`cause_name`, as a wake and a start
+    /// write it) and the error's text.
     fn end_explicit_resume_boot_member_retryable(
         &mut self,
         identity: &AgentIdentity,
         attempt: u64,
+        cause_name: &'static str,
         cause: &dyn std::fmt::Display,
     ) {
         match self.apply_dsl_signal_collect_transition(
@@ -1496,11 +1507,14 @@ impl MobActor {
             "resolve_retryable_explicit_resume_boot_member",
         ) {
             Ok(_) => {
-                tracing::info!(
+                tracing::warn!(
                     mob_id = %self.definition.id,
                     agent_identity = %identity,
+                    cause = cause_name,
                     error = %cause,
-                    "a planned member's rebuild waits on work in flight, an unavailable store or its host; its owed retry is armed"
+                    "a planned member's rebuild could not finish now (work in flight, an \
+                     unavailable store or its host): its owed retry is armed and the member \
+                     stays dormant, not broken"
                 );
                 self.schedule_owed_member_wake_retry(identity);
             }
@@ -1525,7 +1539,12 @@ impl MobActor {
         error: MobError,
     ) {
         if crate::runtime::builder::restore_error_is_retryable(&error) {
-            self.end_explicit_resume_boot_member_retryable(identity, attempt, &error);
+            self.end_explicit_resume_boot_member_retryable(
+                identity,
+                attempt,
+                crate::runtime::builder::retryable_restore_cause_name(&error),
+                &error,
+            );
             return;
         }
         let registration_refusal = match &error {

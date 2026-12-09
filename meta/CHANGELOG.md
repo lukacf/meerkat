@@ -85,6 +85,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the default, which makes the two calls the steward made before, the
   discard of the staged batch and then the promotion's settlement, and
   cannot tell an applied batch apart.
+- A deployment can tell the distiller and the memory steward what belongs in
+  agent memory and what belongs in another system it has.
+  `agent_memory.distiller.guidance` and `agent_memory.steward.guidance` each
+  take a text of at most 4096 bytes of UTF-8. The stage places it as the last
+  section of its prompt, between `<deployment_guidance>` marker lines: the
+  distiller with every extraction, the steward with the consolidate prompt
+  and each exit interview of a dream, in the launch mob and in every mob the
+  launch hosts. The section tells the model to follow the text where it and
+  the stage's own instructions differ on what to keep. The text is a host
+  declaration: the launch configuration sets it, and no agent, tool or
+  Console call does. A longer text is refused whole at init (`-32602`) and
+  never cut; an empty one, one that is no string and one that holds a
+  section marker are refused too, also for a stage that is switched off. A
+  stage without the key sends its prompt unchanged, byte for byte. A run
+  names the guidance it ran under by a `sha256:` version of the text, never
+  by the text: a completed dream keeps `guidance: { version, bytes }` in its
+  run detail (`meta/memory/panel/dream_runs` and the
+  `memory.dream.completed` event), and the log line of a completed distill
+  run or dream names the version. A distill run has no stored run detail.
+  The Python and TypeScript builders take the key in both blocks. What a
+  model then keeps or leaves out is the model's judgment. See
+  [Deployment guidance for the distiller and the steward](docs/concepts/memory.mdx#deployment-guidance-for-the-distiller-and-the-steward).
+- Rust API of `meerkat-meta`, memory engines: `StageGuidance` (one fallible
+  constructor), `StageGuidanceError`, `MAX_STAGE_GUIDANCE_BYTES`,
+  `DistillerOptions`, `StewardOptions` and `MemoryEnginesOptions`; the
+  option types and the error are non-exhaustive. One new entry per door:
+  `UnifiedRuntimeBuilder::memory_engines_options`,
+  `HostMobEngines::with_options`,
+  `memory_wiring::attach_memory_engines_with_options`,
+  `DistillerEngine::with_options` and `StewardEngine::with_options`, with
+  `guidance()` on both engines. `DistillerConfig`, `StewardConfig` and
+  `MemoryEnginesConfig` keep their members.
+- Host store realms: a host whose store declared segmented session documents
+  (Core's `HostStore::session_document_layout`) can save them whole again
+  before it goes back to a release that cannot read them.
+  `HostStoreMetaStorageProvider::save_session_documents_whole` and
+  `HostStoreMetaStorageProvider::sessions_holding_segments`, also on
+  `HostStoreRealm`, call Core's runtime store of the realm; the module
+  re-exports their answers (`WholeDocumentsReport`, `SegmentedSessions`,
+  `SessionDocumentsRefusal`). The save is refused while the store declares
+  the segmented layout, it is never called at an open, and it works with or
+  without a runtime built over the realm. Without it an archived session, or
+  the session of a retired or destroyed member, keeps its segments for good,
+  and a release without the segmented layout fails to open the realm or, at
+  its first read of such a session, refuses the session and the realm's
+  session listing, delivery authority listing and controller custody until
+  it restarts. The steps are in "Going Back To A Release Without Segments"
+  of Core's host store reference (`docs/reference/host-store-spi.mdx`).
+
+- A host callback tool can wait behind a member's deferred tool catalog.
+  `register_tool(..., discovery="deferred")` in Python and
+  `registerTool(..., { discovery: "deferred" })` in TypeScript mark one
+  tool, on a session builder's options and on an identity customizer's
+  draft alike. The gateway then leaves that tool's definition out of the
+  model's requests until the model has found it with `tool_catalog_search`
+  and loaded it with `tool_catalog_load`. Inline stays the default: a host
+  that sets nothing sends what it sent and its members get the requests
+  they got.
+  - Discovery grants no access. A tool the member's tool policy denies is
+    not found by a search, not loaded, not sent and not callable, opted in
+    or not.
+  - What it does not do. A member whose profile mounts the mob tools
+    (`mob = true`) has no deferred catalog and is sent every tool with
+    every request. A session defers only once its tools that may wait are
+    two or more, or hold 160 bytes of name, description and schema
+    together. A live member that was built while none of its tools could
+    wait is sent a tool that opts in later with every request, until its
+    next build. Realtime sessions are not covered: a realtime session is
+    offered the tools the member's text turns have made visible, a tool
+    that waits is not among them, and asking for it from the realtime
+    session does not make it callable there: the load waits for the
+    member's next text turn, and the realtime session is offered the tool
+    when its channel is refreshed or opened again. Keep a tool inline if a
+    realtime session must call it.
+  - On the wire the choice is the tool object's optional `discovery` key,
+    `"inline"` or `"deferred"`, in the answer to `callback/build_agent` and
+    in the `external_tools` of a `customize_build` draft. Any other value
+    refuses the build. An earlier gateway ignores the key and sends the
+    tool with every request. In Python `discovery` is the last field of
+    `ExternalToolDef`, with a default, so positional construction keeps its
+    meaning; the Rust `ExternalToolDef` is unchanged, and a Rust host's own
+    dispatcher declares its catalog entries itself, as before. See
+    [Callback tools behind discovery](docs/sdks/python.mdx#callback-tools-behind-discovery).
+
 - Python and TypeScript SDKs: token usage is typed on the two completion
   events. `usage` on `run_completed` is the session's total to date, not
   this run's share, and `usage` on `turn_completed` is one model call's
@@ -123,7 +207,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     construction and positional patterns keep their meaning. See
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
-
 - `meta/identity/launch_preview` previews what the next start of a mob
   would do with each agent of the launch's roster, without starting
   anything. For each agent it answers whether the start would create it,
@@ -160,6 +243,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `IdentityRuntime::launch_preview`.
   - See
     [`meta/identity/launch_preview`](docs/api/rpc.mdx#meta%2Fidentity%2Flaunch_preview).
+- Question sets and alerts: a reply that is at fault in one field can be
+  corrected without starting again. `meta/gating/decide` for an open
+  question set or alert still refuses such a request `-32602` with its
+  sentence, and now names the field as typed data:
+  `data.kind = "decision_field_invalid"`, `data.field` (an object tagged by
+  `name`: `decision`, `presented_digest`, `answers`, `answer` with the
+  `question_id` it answers, and on stdio `approver_id` and `reason`) and
+  `data.reason`, the rule the field breaks (`required`, `malformed`,
+  `not_accepted`, `no_answers`, `unknown_question`, `repeated_question`,
+  `unanswered_given`, `unknown_choice`, `free_text_not_allowed`,
+  `empty_free_text`, `free_text_too_long`). Nothing is recorded on the
+  decision for the attempt, the set or alert stays open as it was held,
+  the same `pending_id` takes the corrected request, and the agent is told
+  once, with the answers that were taken. The Console and stdio name the
+  same fields and rules, in the same order. As for every decision, they
+  differ in the decision words they take (the Console takes `deny` and
+  takes its words exactly as written; stdio trims the word, ignores its
+  case and has no `deny`) and in `approver_id`, which stdio requires and
+  the Console refuses with no data before it looks at the decision; the
+  reference lists what each answers.
+  - The Console marks the question whose answer the gateway named, says
+    what to correct under its prompt, keeps what the person picked and
+    wrote, puts the focus on the answer, and sends the corrected reply from
+    the same card, also when the person sends it at once, while the
+    Console is still reading the list again.
+  - Both SDKs raise `DecisionFieldInvalidError` (`field`, `question_id` or
+    `questionId`, `reason`) from the calls that answer, dismiss and
+    acknowledge; `DECISION_FIELD_NAMES` and `DECISION_FIELD_REASONS` are
+    the two closed vocabularies.
+  - A field or a rule that the Console or an SDK of this release does not
+    list reads as the refusal it was before fields were named: the SDKs'
+    plain `RpcError` with the gateway's data kept, the Console's "Not
+    accepted" with the gateway's sentence. Neither reads it as another
+    field or rule.
+  - What is not a field's fault names none: a set or alert that is no
+    longer open or past its deadline (`decision_refused`), a caller who is
+    no signed-in person or lacks `gating.decide`, a `pending_id` that is
+    not pending for the caller, and a candidate launch, which refuses the
+    method whole. A request at fault in a way the gateway cannot put to one
+    field keeps its sentence and carries no data.
+  - See [Correcting a field](docs/api/rpc.mdx#correcting-a-field).
+
+### Changed
+
+- An invalid request to a question set or an alert that is no longer open
+  now reads `not_open`: `meta/gating/decide` answers the decision's own
+  refusal before it reads any field of the request, where a request that
+  was also at fault (a missing `presented_digest`, a word that is no
+  decision, and on stdio an invalid answer or a missing `approver_id`) was
+  answered as plain invalid params, which read as something to correct.
+- A decide of an open question set or alert that is at fault in one field
+  was refused as invalid params with a sentence and no data; it now carries
+  data (see Added). The code is what it was, and so is the sentence, with
+  two exceptions: a `presented_digest` that is no string, and on the
+  Console a `decision` that is no string, now say that the field must be a
+  string, where they said it was required. A client that read the absence
+  of `data` as "the request was at fault" reads `data.kind` instead.
+- A host that embeds the Console's question set resource or its alert
+  resource (the `console-core` package of this repository) reads one more
+  refusal kind in both,
+  `field_invalid`: a refused reply that read `not_accepted` there now
+  reads `field_invalid` when the gateway names a field and a rule the
+  Console lists. On a question set it carries the `field` and the
+  `reason`, the card shows it at once, and a corrected reply is sent from
+  the same card. On an alert, whose acknowledgement holds nothing a person
+  corrects, it reads in the words `not_accepted` had and is shown after
+  the next read of the list, as `not_accepted` is.
+- An acknowledgement of an alert on another digest than the alert's is
+  answered `subject_changed` whatever else the request carries. On stdio
+  such a request with a `reason` too long for the decision's evidence was
+  refused as invalid params with no data; a question set already answered
+  `subject_changed` there.
 
 ### Changed
 
@@ -171,6 +326,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   hosted mobs' stores (`mobs/`), which the verb does not list, the finding
   says so. The findings' codes (`backup-artifact`, `quarantine-artifact`)
   and severity are unchanged; only the message text is new.
+- A purge of a forgotten memory record (`meta/agent_memory/purge`) now also
+  blanks the rationale of the memory steward's usage-audit verdicts on that
+  record and on the earlier versions it replaced. The rationale is the
+  steward's own text about a record it judged dead weight and can restate
+  the record. Until now a purge left it in the realm's memory database:
+  the documentation listed it as a limit of a purge, among the things a
+  purge does not touch. A pending promotion's rationale and a dream's run
+  notes are still not touched.
+- The Console's list of open usage-audit verdicts
+  (`meta/memory/panel/audit_verdicts`) leaves out a verdict on a record
+  that was forgotten or purged also where the verdict was not settled, and
+  such verdicts take no place in the list's `limit`. A verdict stays
+  unsettled on such a record where a release that settled none left it and
+  the store's open settles none: a candidate launch's store, and a store a
+  host opened for itself. There the list named the record, with the
+  steward's rationale, also after the record was purged. Forgetting still
+  erases nothing: the verdict's row and its rationale stay in the realm's
+  memory database until the record is purged, as the record's own text
+  does.
+- Rationale that earlier purges left is blanked for the launch's memory
+  realm at the next start of a launch that speaks for its composition (a
+  candidate launch reads and writes nothing for it), and in any realm by
+  the next purge of a forgotten record made there. A verdict saved on a
+  record after its purge, as a dream that was under way during the purge
+  saves it, is stored without its rationale. Nothing changes in the stored
+  shape: a blanked rationale is an empty text in the same column, and an
+  earlier release reads it as such.
+- **A profile's own prompt bundle must hold each placeholder below the
+  comment it opens with.** This concerns a host that loads a distiller or
+  hygienist calibration profile from a file (`DistillerProfile::load`,
+  `HygienistProfile::load`, and the calibration tools when their input
+  names a `profile_path`). A gateway uses the embedded bundles and is not
+  affected. An HTML comment that such a bundle opens with, after its title,
+  is no longer sent, like the comment of the embedded bundles. The loader
+  refuses a bundle that lacks a placeholder, and that check now looks at
+  the bundle as it is sent. A bundle that names a placeholder in its
+  opening comment and nowhere else used to pass, and the comment was sent
+  filled. It is now refused at the moment the profile is loaded, with the
+  existing profile error, which names the bundle and the placeholder:
+
+  ```text
+  distiller profile error: prompt bundle 'prompts/own.md' is missing placeholder `{{recent_tombstones}}`
+  ```
+
+  The hygienist's error is the same text after `hygienist profile error:`.
+  To keep such a bundle, write the placeholder into the bundle's text below
+  the comment, at the place where its content belongs in the prompt.
+- Python and TypeScript SDKs, `agent_memory` / `agentMemory`: a memory
+  stage (`distiller`, `steward`, `hygienist`) that is given its
+  output-token ceiling under both spellings, `maxOutputTokens` and
+  `max_output_tokens`, with different values is refused by the builder,
+  with an error that names the stage and the two keys. Such a call passed
+  until now in the Python builder, which took `max_output_tokens`, and for
+  the steward and the hygienist in the TypeScript builder, which took
+  `maxOutputTokens`, each without a word. The TypeScript builder refused
+  the distiller's ceiling under either spelling (see Fixed). The same value
+  under both spellings is forwarded.
+- TypeScript SDK, `agentMemory`: the steward and the hygienist forward the
+  ceiling under the snake spelling `max_output_tokens` too, as the Python
+  builder does. The TypeScript builder let that spelling pass its check for
+  unknown options and then left it out, so the value never reached the
+  gateway and nothing said so. A caller that wrote it now has it sent: the
+  steward runs under that ceiling, and a value the gateway refuses
+  (anything but a positive integer) fails `meta/init`. The hygienist is
+  parked, so its ceiling travels on its disabled form and nothing reads it.
 
 ### Fixed
 
@@ -216,12 +436,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a resource selector (`agents`, `roles`, `match_labels` or `mobs`). The
   methods are the changes and reads of one long-term agent
   (`meta/identity/update`, `archive`, `unarchive`, `adopt`, `remove`, `get`,
-  `tools` and `plan`) and the methods that make a member under a name the
-  request gives it (`meta/ensure_member`, `meta/spawn_helper`,
-  `meta/attach_existing_session`, `meta/fork_member` and
-  `meta/fork_helper`). They were listed to an administrator, and to any
-  other caller only by a rule with no selector, though the gateway served
-  the call of a caller whose rule selects the agent. The stock Console
+  `tools` and `plan`); the methods that make a member have the next entry.
+  They were listed to an administrator, and to any other caller only by a
+  rule with no selector, though the gateway served the call of a caller
+  whose rule selects the agent. The stock Console
   sends a command only when its method is listed, so for such a person a
   change of an agent the rule selects ended in the browser with nothing
   sent; a client that called the method without reading the list was
@@ -239,7 +457,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   allow selects, where an allow names an agent no record holds, and where
   an allow reaches another mob only (the Console has one list for all its
   mobs). The gateway refuses such a call as before: every call is judged
-  on the agent it names, and no method is taken from a list. A Console
+  on the agent it names, and none of these methods is taken from a list.
+  A Console
   whose access rules are not enforced, or that has no access
   configuration, lists what it listed. `meta/identity/list`, `directory`,
   `operation` and `withdraw` name no agent and are still listed, and
@@ -251,6 +470,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   since it reads the directory first, and neither does the list of
   archived agents (and with it the unarchive), nor the read and the
   withdrawal of a change that waits for a decision.
+
+- Console: what the Console tells a caller of making members now follows
+  what the gateway answers a spawn. No decision of the gateway changes:
+  only two flags and a list do. A spawn names a member that does not exist
+  yet, so the gateway judges `agent.spawn` on the name alone: an allow
+  with no resource selector gives it, one whose `agents` lists the name or
+  `"*"`, and one whose `mobs` selects the Console's mob, unless a `deny`
+  reaches the name. An allow for a role or a label gives the spawn of no
+  new member, which has neither when the spawn is judged.
+  - `runtime_capabilities.can_spawn_members`, in `GET /console/experience`
+    and in `meta/capabilities`, now says in both places whether the caller
+    may make a member under a name of its own choosing, which a side chat
+    needs: the gateway's answer for a name no rule lists. The two used to
+    disagree, and neither followed the gateway. The experience said no to
+    a caller whose rule gives the spawn by `agents = ["*"]` or by `mobs`,
+    so the stock Console offered such a person no side chat though the
+    gateway would fork one, and it said yes under a `deny` that keeps the
+    caller from every name by `agents = ["*"]` or by `mobs`.
+    `meta/capabilities` said yes wherever an allow rule named the spawn
+    at all, whatever it selects and whatever a `deny` takes. A caller
+    whose rule gives the spawn only for an agent's own name, for a role or
+    for a label reads no in both: a side chat has a new name, so such a
+    rule forks none.
+  - `meta/capabilities` lists the methods that make a new member
+    (`meta/spawn_helper`, `meta/attach_existing_session`,
+    `meta/fork_member` and `meta/fork_helper`) to a caller the gateway
+    would make one for under some name: a name no rule lists, or a name an
+    allow rule lists for the caller. They were listed only by a rule with
+    no selector. So a caller whose rule gives the spawn by `agents` or by
+    `mobs` is now listed them. A caller a `deny` keeps from every name by
+    `agents = ["*"]` or by `mobs` is no longer listed them: every call of
+    them by that caller was refused, so no call that worked is lost.
+  - `meta/ensure_member` also answers a member that already holds the
+    name it is given, and makes nothing then: the gateway judges such a
+    request on that member's record, so a rule for the member's role or
+    for a label it carries passes it. It is therefore listed like the
+    changes of one agent in the entry above: to a caller an allow rule
+    gives the spawn, whatever the rule selects, unless a `deny` with no
+    selector takes it. It was listed only by a rule with no selector.
+  - Listed and refused, as before the list changed: `meta/ensure_member`
+    for a new name, to a caller whose rule gives the spawn for a role, a
+    label or another mob, or whom a `deny` with a selector keeps from
+    every name; and a fork or a helper under a name an allow rule lists,
+    where a member already holds that name. A Console whose access rules
+    are not enforced, or that has no access configuration, answers as
+    before.
+
+- Console: a page read of the SQLite Console log (a timeline read, and each
+  page of a session history pass's or a provenance search's read of a
+  member's stored frames) no longer holds a worker of the gateway's runtime
+  while it waits for the log's connection and reads its rows: the page is
+  read on a blocking thread, so a pass over a member with tens of thousands
+  of frames, which held one worker from its first page to its last, now
+  leaves the workers to tool rounds and other work at every page.
 
 - **A scheduled fire addressed to a member by name is read against the
   member that holds the name now.** A launch reads such a fire against its
@@ -370,10 +643,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- Ten texts held a run of ten to thirty spaces between two words, where a
+  line of the source had been joined, and are now written with single
+  spaces: two refusals of the `meta/identity/*` family (`change_denied` on a
+  launch that gives no enabled identity policy, "This launch gives no
+  identity creation policy, ...", and `decision_not_found` for a withdrawal
+  by a caller that is neither the person that asked for the held change nor
+  the host), the skip a memory dream records for a proposal it holds while
+  the operator scope is off, the refusal at `meta/init` of a
+  `runtime_options.live` that is neither a boolean nor an object, the
+  storage provider's error for a durability slot that is not declared
+  exactly once, the error for a continuity blob that reads neither as a
+  current document nor as a released 0.8.10 envelope, and four warning
+  lines of the log; a caller that shows or logs one of them showed the gap
+  as written, and no code, kind, member or other word of them changes.
+- TypeScript SDK, `agentMemory`: the builder takes the distiller's
+  output-token ceiling, as `maxOutputTokens` or `max_output_tokens`, and
+  forwards it to the gateway as
+  `runtime_options.agent_memory.distiller.max_output_tokens`. It refused
+  the ceiling as an unsupported option, though the gateway and the Python
+  builder take it.
 - Meta's gateways mark their runtime threads, so a wait for a durable
   registry write hands its worker back to the runtime (see the Core entry
   on a durable host that stopped making progress). See
   [Worker threads and thread limits](docs/guides/deployment.mdx#worker-threads-and-thread-limits).
+
+- A shell command that was in flight when a stdio gateway was killed is not
+  run a second time. The stdio gateway (`rpc_gateway`, the one the SDKs
+  start) kept no record of the processes its members' tools start. The
+  start after a kill found the member's open run and no record of the
+  command its round had asked for, and ran the command again: its effect
+  happened twice, and the model was given the second execution's output as
+  an ordinary result. The gateway now keeps those records, as the HTTP
+  gateway already did. A start that finds a record left by a gateway
+  process that has ended stops what that process left running, does not
+  run the command again, and answers the call as interrupted: the model is
+  told that a restart interrupted it, that it was not run again, and that
+  whether it took effect is unknown.
+
+  Five things change for a host that runs the stdio gateway with members:
+  - Where the records lie: in `tool_process_custody` in the state
+    directory, one directory a session with one file a process, and the
+    gateway process's own lock under `.incarnations`. A member's file tools
+    cannot write there. The HTTP gateway keeps its records under the
+    directory it is started in, beside its state directory, as before.
+  - A member's commands are started through `/bin/sh`, which holds each
+    until its record is written. A host image without `/bin/sh` cannot
+    start a member's command.
+  - A start stops what a killed gateway left running (a shell command, a
+    background job, a monitor, a command hook): every process of the
+    command's group is killed with SIGKILL and no earlier signal, for every
+    session under the state directory, whether or not its member is built
+    again. Before, those processes kept running.
+  - A member's agent is not built while one of that member's records cannot
+    be settled; other members are built. The guide lists the causes and the
+    way out of each.
+  - A record of another boot (a reboot, or a state directory moved to
+    another host) is settled without a signal: the command is not run
+    again, and the model is told.
+
+  What the records do not cover, and what stays as it was:
+  - The records are kept on Linux and macOS only. On Windows the command is
+    run again.
+  - A candidate launch keeps no records, stops no process and leaves the
+    directory as it finds it.
+  - A launch with no state directory keeps none: its sessions do not
+    outlive the process. A Rust program that embeds the library runtime
+    (`MobHandleRuntime`) keeps none yet.
+  - A tool that starts no process (an MCP tool, a host callback tool) is
+    called again under the same call id and dedupe key, as before.
+  - A return to an earlier release is safe for the directory: its stdio
+    gateway does not read it and leaves it as it is, and runs an
+    interrupted command again, as it did.
+  - See [A member's shell command across a restart](docs/guides/deployment.mdx#a-members-shell-command-across-a-restart).
+
 - A promotion whose gate ended while the gateway was down is settled when
   the gateway starts. A gate whose deadline had passed ended at the start,
   before the steward listened, so the promotion stayed pending until the
@@ -506,8 +849,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     know, a digest that does not match, the wrong mob or key), and a row
     stored in the wrong storage class, whatever it holds. A row stored as it
     should be that is no longer JSON, or that has lost its schema version,
-    is not recognised as an agent's record: it is not named, and the start
-    says nothing of it.
+    is not recognised as an agent's record: it is not named. A start
+    records one thing for it, readable by name only: the convergence status
+    of the name it is stored under reads `repair_blocked`, with
+    `malformed identity intent row <digest>: <detail>` as its detail.
   - A start that reads every record reports exactly what it reported
     before: the fields are absent, and `/healthz` answers as it did.
   - A readiness check that requires `ok` in the `/healthz` JSON summary
@@ -589,26 +934,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     now says to look at the registered backups with
     `meta_gateway storage-prune` before copying a state directory: a copy
     of the whole directory copies them too.
-- **A profile's own prompt bundle must hold each placeholder below the
-  comment it opens with.** This concerns a host that loads a distiller or
-  hygienist calibration profile from a file (`DistillerProfile::load`,
-  `HygienistProfile::load`, and the calibration tools when their input
-  names a `profile_path`). A gateway uses the embedded bundles and is not
-  affected. An HTML comment that such a bundle opens with, after its title,
-  is no longer sent, like the comment of the embedded bundles. The loader
-  refuses a bundle that lacks a placeholder, and that check now looks at
-  the bundle as it is sent. A bundle that names a placeholder in its
-  opening comment and nowhere else used to pass, and the comment was sent
-  filled. It is now refused at the moment the profile is loaded, with the
-  existing profile error, which names the bundle and the placeholder:
-
-  ```text
-  distiller profile error: prompt bundle 'prompts/own.md' is missing placeholder `{{recent_tombstones}}`
-  ```
-
-  The hygienist's error is the same text after `hygienist profile error:`.
-  To keep such a bundle, write the placeholder into the bundle's text below
-  the comment, at the place where its content belongs in the prompt.
 - A candidate launch (`mob_composition.authority = "candidate"`) no longer
   changes the gating state it shares with the authoritative launch.
   - It kept that state like any launch: it wrote it as soon as it started,
@@ -671,6 +996,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   every evaluation but an R3 action that named an approval route. A tool
   that evaluates gating actions against a candidate gateway now gets that
   refusal: send the evaluation to the authoritative launch.
+
+- Stdio gateways with members. A persistent `rpc_gateway` now keeps a
+  record of every process a member's tool starts, in `tool_process_custody`
+  in its state directory, and its start settles the records an earlier
+  gateway process left (the entry under Fixed on a shell command in flight
+  has the whole change). For a host that runs one:
+  - The host image needs `/bin/sh`: a member's commands are started through
+    it, and without it none of them starts.
+  - The first start after the upgrade finds no records, since an earlier
+    release's stdio gateway wrote none. It stops nothing, and a command
+    that was in flight when the earlier release was killed is run again at
+    that start, as before. From then on a start after a kill stops what the
+    killed gateway's members left running, with SIGKILL and no earlier
+    signal: nothing may rely on such a process outliving its gateway.
+  - A member's agent is not built while one of that member's records cannot
+    be settled. An image or a platform can cause three of the cases: a
+    kernel or a seccomp profile without `pidfd_open` (Linux before 5.3), a
+    `/proc` that is not of the gateway's own pid namespace, and a state
+    directory on a network file system that is opened from another
+    container of the same boot.
+    [When a record cannot be settled](docs/guides/deployment.mdx#when-a-record-cannot-be-settled)
+    lists every cause and the way out of each. Removing a record's file is
+    the last resort: the member's interrupted command is then run again.
+  - A record of another boot (after a reboot, or a state directory moved to
+    another host) is settled without a signal: the command is not run
+    again, and the model is told.
+  - Going back is safe for the directory: a 0.9.21 stdio gateway does not
+    read it and leaves it as it is.
 
 ## [0.9.21] - 2026-12-07
 

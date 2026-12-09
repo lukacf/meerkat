@@ -77,12 +77,22 @@ store, so its cost depends on the backend:
 |-------|---------------|------------------------|
 | `sqlite` | HeadCanonical | The rows the round added |
 | `jsonl` | WholeBlob | The whole session document |
-| host store | WholeBlob | The whole session document |
+| host store | WholeBlob | The whole session document, or the parts of it the round changed when the store declares segmented session documents |
 
 A WholeBlob realm writes the whole document twice per tool round, so over a
 run of N rounds the bytes it writes grow with N squared. Long, tool-heavy
 runs are cheapest on a `sqlite` realm. A round without tool calls adds no
 commit.
+
+A host store can declare segmented session documents
+(`HostStore::session_document_layout`, from 0.9.22). Core then keeps a
+session's document as segments in the session's own scope, and a commit
+writes the segments the round changed and a small manifest, in one batch,
+however long the session is. The declaration is off by default, because
+0.9.21 and earlier cannot read a session saved that way. A host that
+declared it and goes back to such a release first withdraws the declaration
+and saves every session document whole again with one call: see
+[Going Back To A Release Without Segments](/reference/host-store-spi#going-back-to-a-release-without-segments).
 
 ## After A Crash
 
@@ -688,7 +698,7 @@ effect that the dedupe key does not catch.
 **Process custody records are not kept on every host.** Core records the
 processes a session's shell calls start on Linux and macOS, when the agent
 factory has a runtime root (`AgentFactory::runtime_root`; the CLI, the RPC,
-REST and MCP servers and Meerkat Meta's HTTP gateway set one). On Windows, and
+REST and MCP servers and Meerkat Meta's gateways set one). On Windows, and
 in a Rust embedding whose factory has no runtime root, Core holds no record
 that a call's process may have run. A foreground shell call of the
 interrupted round is then dispatched again like any other call, under the
@@ -1015,7 +1025,9 @@ lists every read and the re-base rule.
   restart or a takeover, start the login again. Completed credentials are not
   affected.
 - **Write volume.** A host-store realm's runtime store is WholeBlob (see
-  [Cost By Realm Backend](#cost-by-realm-backend)).
+  [Cost By Realm Backend](#cost-by-realm-backend)): unless the store declares
+  segmented session documents, every commit writes the whole session
+  document.
 
 Before you run a host store in production, run the host store chapter of the
 `meerkat-store-conformance` crate against it (see
@@ -1037,7 +1049,9 @@ Before you run a host store in production, run the host store chapter of the
   commit after a compaction has made the compacted document the committed
   base, the run's inputs are committed with it, so a later failure ends the
   run without running its inputs again.
-- A WholeBlob realm writes the whole session document at every commit.
+- A WholeBlob realm writes the whole session document at every commit,
+  except a host store that declares segmented session documents (see
+  [Cost By Realm Backend](#cost-by-realm-backend)).
 - On a `jsonl` or host-store realm, a run whose final save follows a
   compaction with no round commit since, and whose process stops before the
   run ends, is closed as interrupted although its transcript is whole: it

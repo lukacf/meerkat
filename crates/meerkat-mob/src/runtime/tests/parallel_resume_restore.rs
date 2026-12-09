@@ -1742,6 +1742,15 @@ async fn assert_a_start_restores_its_born_member_before_its_unborn_seat(
          seat, has started: {while_held:?}"
     );
     let resumed = started.unwrap_or_else(|error| panic!("{label}: the start succeeds: {error}"));
+    // A start leaves the members of its boot set bound and Waking: the
+    // actor's startup readiness pass settles them Live before its command
+    // loop starts, so a command the actor has answered comes after that
+    // pass.
+    let answered = tokio::time::timeout(STEP, resumed.status()).await;
+    assert!(
+        matches!(answered, Ok(Ok(_))),
+        "{label}: the started mob answers its status: {answered:?}"
+    );
     let position = |event: RestorePassEvent| {
         events
             .iter()

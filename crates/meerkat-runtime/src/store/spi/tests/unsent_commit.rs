@@ -278,10 +278,12 @@ async fn a_commit_that_gave_up_waiting_is_not_remembered_as_unsettled() {
         .await
         .expect("the scope exists");
     stop_the_writer(&host, &realm, 1000).await;
+    let started = tokio::time::Instant::now();
     let gave_up = commit_one(&realm, &scope(), entry(b"two")).await;
     assert!(
-        matches!(gave_up, Err(SpiError::LeaseLapsed(_))),
-        "the commit waited out its budget: {gave_up:?}"
+        matches!(gave_up, Err(SpiError::LeaseLapsed(_))) && started.elapsed() >= BUDGET,
+        "the commit waited out its budget: {gave_up:?} after {:?}",
+        started.elapsed()
     );
     // Another process writes while this writer is stopped, then dies.
     host.faults.lock().unwrap().acquire_unavailable = 0;

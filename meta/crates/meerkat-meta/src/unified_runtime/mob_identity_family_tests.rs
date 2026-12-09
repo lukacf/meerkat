@@ -1328,6 +1328,14 @@ async fn phase_once(
 /// decision is presented to its approvers, and the person's decide is
 /// attested by the declared ingress.
 async fn approved(host: &UnifiedRuntime, decision_id: &str) -> Result<(), String> {
+    decided(host, decision_id, true).await
+}
+
+/// The chat person [`OWNER`] decides the decision `decision_id`, approving
+/// it where `approve` and rejecting it otherwise: the decision is presented
+/// to its approvers, and the person's decide is attested by the declared
+/// ingress.
+async fn decided(host: &UnifiedRuntime, decision_id: &str, approve: bool) -> Result<(), String> {
     use meerkat_core::approval::decision::{
         ApproverId, DecisionReference, PresentationAudience, PresentationRecord,
     };
@@ -1375,7 +1383,7 @@ async fn approved(host: &UnifiedRuntime, decision_id: &str) -> Result<(), String
         "method": "meta/decisions/decide",
         "params": {
             "decision_id": decision_id,
-            "approve": true,
+            "approve": approve,
             "presented_digest": row.descriptor.subject_digest.to_string(),
             "attestation": {
                 "ingress": "chat",

@@ -1379,6 +1379,290 @@ async fn such_a_caller_withdraws_its_own_held_change() {
     );
 }
 
+/// An operation id of the requester of `operation_id` that nobody asked:
+/// that id's requester part, and a request id no row uses.
+fn of_its_requester_and_nobody_asked(operation_id: &serde_json::Value) -> serde_json::Value {
+    let mut parts = operation_id.as_str().unwrap_or_default().split('.');
+    serde_json::json!(format!(
+        "{}.{}.capability-rows-nobody-asked",
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default()
+    ))
+}
+
+/// The operation id the change `asked` answered, or `Null` where it
+/// answered none.
+fn operation_of(asked: &Result<serde_json::Value, String>) -> serde_json::Value {
+    asked
+        .as_ref()
+        .map(|answer| answer["operation_id"].clone())
+        .unwrap_or_default()
+}
+
+/// The stdio host creates the agent [`LEDGER`] of the profile `worker` in
+/// the launch mob and asks its removal: the answer of the removal, or why
+/// one of the three calls has none.
+async fn ledger_created_and_its_removal_asked(
+    host: &UnifiedRuntime,
+) -> Result<serde_json::Value, String> {
+    asked_of_the_family(
+        host,
+        None,
+        IDENTITY_CREATE,
+        serde_json::json!({
+            "request_id": "create-the-ledger",
+            "agents": [{"name": LEDGER, "profile": "worker"}],
+        }),
+    )
+    .await?;
+    let read = asked_of_the_family(
+        host,
+        None,
+        IDENTITY_GET,
+        serde_json::json!({ "name": LEDGER }),
+    )
+    .await?;
+    asked_of_the_family(
+        host,
+        None,
+        IDENTITY_REMOVE,
+        serde_json::json!({
+            "request_id": "remove-the-ledger",
+            "name": LEDGER,
+            "expected_spec_digest": read["spec_digest"],
+        }),
+    )
+    .await
+}
+
+/// A caller learns nothing of another requester's change by withdrawing
+/// it. Named by its operation id, a change of the host's that its approver
+/// rejected, one of the host's that was approved and carried out, and one
+/// another person asked and withdrew each answer a caller who views an
+/// agent by a rule that names it exactly what an operation nobody asked
+/// answers, as the other person's change did while it was still held: the
+/// same error, member for member. Whose a change is is asked before
+/// anything of its decision is read. Its own requester still reads how it
+/// ended.
+#[tokio::test]
+async fn another_requesters_ended_change_withdraws_as_one_nobody_asked() {
+    use meerkat_core::approval::decision::DecisionPhase;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut host, _roster, _definition, second_id) =
+        two_mobs_whose_removals_a_person_decides(&temp).await;
+    let created = scout_created_in(&host, None).await;
+    // The host's removal of the scout, which its approver rejects.
+    let rejected = scout_changed_in(&host, None, "remove").await;
+    let rejected_as = match held_by(&rejected) {
+        Ok(decision_id) => match decided(&host, &decision_id, false).await {
+            Ok(()) => phase_of(&host, &decision_id),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    // The host's removal of a second agent, which its approver approves
+    // and the host carries out.
+    let carried_out = ledger_created_and_its_removal_asked(&host).await;
+    let carried_out_as = match held_by(&carried_out) {
+        Ok(decision_id) => match approved(&host, &decision_id).await {
+            Ok(()) => {
+                phase_once(
+                    &host,
+                    &decision_id,
+                    &[
+                        DecisionPhase::Executed,
+                        DecisionPhase::ExecutionRefused,
+                        DecisionPhase::Expired,
+                        DecisionPhase::Withdrawn,
+                    ],
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    // A signed-in person's removal of the scout, which that person
+    // withdraws. The approver the rows' policy names is the
+    // administrator's to hold.
+    let mut access: AccessControlConfig = toml::from_str(&format!(
+        "enabled = true\nadmins = [\"{ADMIN}\"]\n\n[approvers.\"{APPROVERS}\"]\n\
+         subjects = [\"{ADMIN}\"]\n"
+    ))
+    .expect("the approver map");
+    access.rules = rules_of_the_rows();
+    let (app, _controller) = console_under(&mut host, access, "personal");
+    let digest = digest_of(&app, REMOVER, SCOUT).await;
+    let withdrawn = console_rpc(
+        &app,
+        REMOVER,
+        IDENTITY_REMOVE,
+        serde_json::json!({
+            "request_id": "capability-rows-withdrawn",
+            "name": SCOUT,
+            "expected_spec_digest": digest,
+        }),
+    )
+    .await;
+    let withdraws = |person: &'static str, named: serde_json::Value| {
+        console_rpc(&app, person, IDENTITY_WITHDRAW, named)
+    };
+    let by_its_id =
+        |operation_id: &serde_json::Value| serde_json::json!({ "operation_id": operation_id });
+    let by_its_request = serde_json::json!({ "request_id": "capability-rows-withdrawn" });
+    let of_the_held = withdraws(READER, by_its_id(&withdrawn["result"]["operation_id"])).await;
+    let by_its_requester = withdraws(REMOVER, by_its_request.clone()).await;
+    let withdrawn_as = withdrawn["result"]["decision_id"]
+        .as_str()
+        .map(|decision_id| phase_of(&host, decision_id));
+    let of_the_rejected = withdraws(READER, by_its_id(&operation_of(&rejected))).await;
+    let of_the_carried_out = withdraws(READER, by_its_id(&operation_of(&carried_out))).await;
+    let of_the_withdrawn = withdraws(READER, by_its_id(&withdrawn["result"]["operation_id"])).await;
+    let of_its_own_nobody_asked = withdraws(
+        READER,
+        serde_json::json!({ "request_id": "capability-rows-nobody-asked" }),
+    )
+    .await;
+    let of_anothers_nobody_asked = withdraws(
+        READER,
+        by_its_id(&of_its_requester_and_nobody_asked(
+            &withdrawn["result"]["operation_id"],
+        )),
+    )
+    .await;
+    let by_its_requester_again = withdraws(REMOVER, by_its_request).await;
+    shut_down(&host, &[&second_id]).await;
+    assert!(created.is_ok(), "the agent is created: {created:?}");
+    assert_eq!(
+        withdrawn["result"]["outcome"], "pending_decision",
+        "the person's removal of the scout is held: {withdrawn}"
+    );
+    assert_eq!(
+        by_its_requester["result"]["decision_id"], withdrawn["result"]["decision_id"],
+        "its requester withdraws it: {by_its_requester}"
+    );
+    assert_eq!(
+        withdrawn_as,
+        Some(Ok(DecisionPhase::Withdrawn)),
+        "and it is withdrawn"
+    );
+    assert_eq!(
+        refusal_kind(&of_its_own_nobody_asked),
+        Some("decision_not_found"),
+        "an operation nobody asked: {of_its_own_nobody_asked}"
+    );
+    let nobody_asked = &of_its_own_nobody_asked["error"];
+    for (what, answer) in [
+        (
+            "another requester's operation that nobody asked",
+            &of_anothers_nobody_asked,
+        ),
+        ("another person's change that is still held", &of_the_held),
+        (
+            "another person's change that was withdrawn",
+            &of_the_withdrawn,
+        ),
+        ("the host's change that was rejected", &of_the_rejected),
+        (
+            "the host's change that was carried out",
+            &of_the_carried_out,
+        ),
+    ] {
+        assert!(
+            answer["result"].is_null(),
+            "{what} withdraws nothing: {answer}"
+        );
+        assert_eq!(
+            &answer["error"], nobody_asked,
+            "{what} answers as an operation nobody asked: {answer}"
+        );
+    }
+    assert_eq!(
+        rejected_as,
+        Ok(DecisionPhase::Rejected),
+        "the host's removal of the scout had been rejected: {rejected:?}"
+    );
+    assert_eq!(
+        carried_out_as,
+        Ok(DecisionPhase::Executed),
+        "the host's removal of the ledger had been carried out: {carried_out:?}"
+    );
+    assert_eq!(
+        (
+            refusal_kind(&by_its_requester_again),
+            &by_its_requester_again["error"]["data"]["state"]
+        ),
+        (Some("decision_closed"), &serde_json::json!("withdrawn")),
+        "its own requester still reads how its change ended: {by_its_requester_again}"
+    );
+}
+
+/// The same of a change nobody decided in time. The host's removal of the
+/// scout is held for a second and a half; its own withdrawal after that
+/// ends it expired. Named by its operation id, it answers a caller who
+/// views the scout by a rule that names it exactly what an operation nobody
+/// asked answers.
+#[tokio::test]
+async fn another_requesters_expired_change_withdraws_as_one_nobody_asked() {
+    use meerkat_core::approval::decision::DecisionPhase;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut host, _sessions) = launch_with_identities(&temp).await;
+    decisions_kept_under(&mut host, temp.path(), a_person_decides_removals_soon());
+    let created = scout_created_in(&host, None).await;
+    let expired = scout_changed_in(&host, None, "remove").await;
+    // The deadline is a second and a half after the hold.
+    tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+    let by_its_requester = asked_of_the_family(
+        &host,
+        None,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "request_id": "remove-the-scout" }),
+    )
+    .await;
+    let expired_as = held_by(&expired).and_then(|decision_id| phase_of(&host, &decision_id));
+    let (app, _controller) = console_of_the_rows(&mut host, true);
+    let of_the_expired = console_rpc(
+        &app,
+        READER,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "operation_id": operation_of(&expired) }),
+    )
+    .await;
+    let of_its_own_nobody_asked = console_rpc(
+        &app,
+        READER,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "request_id": "capability-rows-nobody-asked" }),
+    )
+    .await;
+    shut_down(&host, &[]).await;
+    assert!(created.is_ok(), "the agent is created: {created:?}");
+    assert_eq!(
+        refusal_kind(&of_its_own_nobody_asked),
+        Some("decision_not_found"),
+        "an operation nobody asked: {of_its_own_nobody_asked}"
+    );
+    assert!(
+        of_the_expired["result"].is_null(),
+        "the host's change that expired withdraws nothing: {of_the_expired}"
+    );
+    assert_eq!(
+        of_the_expired["error"], of_its_own_nobody_asked["error"],
+        "the host's change that expired answers as an operation nobody asked: {of_the_expired}"
+    );
+    assert!(
+        by_its_requester.is_err(),
+        "its requester had withdrawn nothing after the deadline: {by_its_requester:?}"
+    );
+    assert_eq!(
+        expired_as,
+        Ok(DecisionPhase::Expired),
+        "the host's removal of the scout had ended expired: {expired:?}"
+    );
+}
+
 /// On a Console whose sign-in names no persons every caller is the host on
 /// its console surface, so an operation asked there is no one caller's
 /// own. A caller of it who views agents by a rule that names them reads no

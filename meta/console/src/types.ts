@@ -964,8 +964,17 @@ export interface WorkGraphSnapshotResult {
   truncated?: boolean;
 }
 
+/// `meta/workgraph/events` result: one page of the ledger's events,
+/// ascending from `after_seq`.
 export interface WorkGraphEventsResult {
   events?: WorkGraphWireEvent[];
+  /// Events exist after the last one returned (the page was cut at its
+  /// limit or at the runtime's size budget). Absent from a runtime that
+  /// predates the field, which does not mean the page is complete.
+  truncated?: boolean;
+  /// Where the next page starts: pass back as `after_seq`.
+  next_after_seq?: number;
+  event_high_water_mark?: number;
 }
 
 export interface ConsoleModulesResponse {

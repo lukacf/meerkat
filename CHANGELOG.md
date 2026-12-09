@@ -779,6 +779,14 @@ them.
   cancelled floor fails the run whatever else passed. A push or a dispatch
   now gives the job 180 minutes, and a pull request keeps 60. CI only.
 
+- A push's `Rustdoc` job is no longer cancelled while a product's row is
+  still documenting. Such a row compiles the product's whole dependency
+  graph, which grows with the products: `Rustdoc (connect 1/2, 5 crates,
+  all features)` ended in 56 minutes on one push and was cancelled at the
+  job's 60 on the next with no finding printed, so the row gave no verdict.
+  The job, which runs on a push or a dispatch only, now has 90 minutes. CI
+  only.
+
 - A mob that is stopped or completed keeps its actor when a bound member host
   declares another capability record. Every status answer of a member host
   declares the host's whole capability record, and a mob asks each of its

@@ -3811,8 +3811,13 @@ jobs:
     if: ${{ needs.changes.outputs.rustdoc == 'true' }}
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A product's row compiles the product's whole dependency graph under
-    # its own features, as the closure check's part does (60 minutes).
-    timeout-minutes: 60
+    # its own features, as the closure check's part does, and that graph
+    # grows with the products: `Rustdoc (connect 1/2, 5 crates, all
+    # features)` took 55m57s on one main push and was cancelled at 60
+    # minutes on the next, with no finding printed. 90 minutes: room for
+    # such a row, and a hung row still fails. The job runs on a push or a
+    # dispatch only.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       # One entry per row and leg (rustdoc_matrix in the plan's output).

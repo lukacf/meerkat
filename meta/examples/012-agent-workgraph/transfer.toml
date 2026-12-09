@@ -1,0 +1,22 @@
+[mob]
+id = "note-transfer"
+
+[profiles.editor]
+model = "claude-sonnet-5-5"
+runtime_mode = "turn_driven"
+external_addressable = true
+[profiles.editor.tools]
+comms = true
+workgraph = true
+
+[profiles.reviewer]
+model = "claude-sonnet-5-5"
+runtime_mode = "turn_driven"
+external_addressable = true
+[profiles.reviewer.tools]
+comms = true
+workgraph = true
+
+[[wiring.role_wiring]]
+a = "editor"
+b = "reviewer"

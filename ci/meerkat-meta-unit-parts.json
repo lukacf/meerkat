@@ -264,6 +264,7 @@
       "mob_handle_runtime::reserved_identity_tests",
       "process::tests",
       "rpc::memory_review_by_tests",
+      "rpc::mob_host_methods::tests",
       "rpc::mob_hosting::tests",
       "rpc::mob_methods::member_declaration_alias_tests",
       "rpc::mob_methods::member_declaration_error_parity_tests",

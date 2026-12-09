@@ -1,0 +1,596 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::uninlined_format_args
+)]
+
+//! A mob's member hosts on the stdio gateway (`meta/mob_hosts/{list, bind,
+//! revoke}`): each method is one call of the mob's own handle, on a mob
+//! that keeps running. The listing answers the hosts the mob tracks; a bind
+//! takes the binding descriptor a member host wrote; a revoke takes the
+//! host's id. A candidate launch refuses the bind and the revoke and still
+//! answers the listing. The descriptor's bootstrap token appears only in the
+//! bind request: never in a response, an error, a log line or a file of the
+//! state directory.
+//!
+//! Each case is a `rpc_gateway` process on a pipe, with an identity roster
+//! the test answers as the SDK host. No case starts a member host: a bind
+//! here names an address nothing listens on, which is the bind that fails
+//! before anything is sent, and the mob keeps the host as `requested` until
+//! a revoke clears it. The bind that completes needs a member host process
+//! and is a row of the SDK suites.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+#[path = "support/gateway_bin.rs"]
+mod gateway_bin;
+#[path = "support/gateway_shutdown.rs"]
+mod gateway_shutdown;
+
+const IDENTITY: &str = "agent-a";
+const MOB_CONFIG: &str = r#"
+[mob]
+id = "gateway-mob-hosts-test"
+
+[profiles.worker]
+model = "gpt-5.5"
+external_addressable = true
+runtime_mode = "turn_driven"
+
+[profiles.worker.tools]
+comms = true
+"#;
+const LINE_WAIT: Duration = Duration::from_mins(3);
+const EXIT_WAIT: Duration = Duration::from_mins(1);
+
+/// The bootstrap token of the rows' descriptors: it must appear in no
+/// response, no error, no log line and no file the gateway wrote.
+const TOKEN: &str = "mob-host-bootstrap-token-5d0c8e17a2f4";
+
+/// A well-formed Ed25519 public key (the first test vector of RFC 8032), as
+/// a descriptor names a member host's identity. No row holds its secret
+/// half: nothing here answers as that host.
+const HOST_PUBLIC_KEY: &str = "ed25519:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+
+const LIST: &str = "meta/mob_hosts/list";
+const BIND: &str = "meta/mob_hosts/bind";
+const REVOKE: &str = "meta/mob_hosts/revoke";
+
+/// One `rpc_gateway` process on a pipe. Requests go to its stdin; a reader
+/// thread hands every stdout line to the test, which keeps them all, and the
+/// test answers the gateway's roster callback as the SDK host. The
+/// gateway's stderr (its log) goes to a file.
+struct Gateway {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: mpsc::Receiver<String>,
+    next_id: u64,
+    stderr: PathBuf,
+    stdout: Vec<String>,
+}
+
+impl Gateway {
+    /// Start a gateway logging at `log_filter`, with its state and
+    /// configuration homes under `scratch` (never the user's own).
+    fn start(scratch: &Path, log_filter: &str) -> Self {
+        let stderr = scratch.join(format!(
+            "gateway-{}.stderr",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        // No provider key reaches the gateway, a placeholder included: the
+        // rows run on the demo model, and no row asks a member for a turn.
+        let mut command = gateway_bin::command("rpc_gateway", env!("CARGO_BIN_EXE_rpc_gateway"));
+        for provider_key in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "XAI_API_KEY",
+            "RKAT_OPENAI_API_KEY",
+            "RKAT_ANTHROPIC_API_KEY",
+            "RKAT_GEMINI_API_KEY",
+        ] {
+            command.env_remove(provider_key);
+        }
+        let mut child = command
+            .arg("--persistent")
+            .env("XDG_STATE_HOME", scratch.join("xdg-state"))
+            .env("XDG_CONFIG_HOME", scratch.join("xdg-config"))
+            .env("RUST_LOG", log_filter)
+            .current_dir(scratch)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(
+                File::create(&stderr).expect("gateway stderr file"),
+            ))
+            .spawn()
+            .expect("spawn rpc_gateway");
+        let stdin = child.stdin.take().expect("gateway stdin");
+        let stdout = child.stdout.take().expect("gateway stdout");
+        let (sender, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin: Some(stdin),
+            lines,
+            next_id: 0,
+            stderr,
+            stdout: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, message: &Value) {
+        let stdin = self.stdin.as_mut().expect("gateway stdin is open");
+        writeln!(stdin, "{message}").expect("write");
+        stdin.flush().expect("flush");
+    }
+
+    /// Send `method` and read stdout until its answer, answering the
+    /// gateway's roster callback on the way.
+    fn rpc(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = format!("mob-hosts-{}", self.next_id);
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(LINE_WAIT)
+                .unwrap_or_else(|_| panic!("no answer to {method}\n{}", self.log_tail()));
+            self.stdout.push(line.clone());
+            let Some(message) = line
+                .find('{')
+                .and_then(|start| serde_json::from_str::<Value>(line[start..].trim()).ok())
+            else {
+                continue;
+            };
+            if message.get("id") == Some(&json!(id)) && message.get("method").is_none() {
+                return message;
+            }
+            if let (Some(callback), Some(callback_id)) = (
+                message.get("method").and_then(Value::as_str),
+                message.get("id").cloned(),
+            ) {
+                let reply = match callback {
+                    "callback/roster_provider/roster" => json!({
+                        "jsonrpc": "2.0",
+                        "id": callback_id,
+                        "result": [{"identity": IDENTITY, "profile": "worker"}],
+                    }),
+                    other => json!({
+                        "jsonrpc": "2.0",
+                        "id": callback_id,
+                        "error": {"code": -32601, "message": format!("no handler for {other}")},
+                    }),
+                };
+                self.send(&reply);
+            }
+        }
+    }
+
+    /// `meta/init` on `state` with the identity roster, a member built at
+    /// the start (on the demo model, which no row asks for a turn), and
+    /// `mob_composition` when the launch is a candidate.
+    fn init(&mut self, state: &Path, candidate: bool) -> Value {
+        let mut runtime_options = json!({
+            "demo_llm": true,
+            "identity_bootstrap_mode": {"mode": "eager_materialize"},
+        });
+        if candidate {
+            runtime_options["mob_composition"] = json!({"authority": "candidate"});
+        }
+        let init = self.rpc(
+            "meta/init",
+            json!({
+                "mob_config": MOB_CONFIG,
+                "persistent_state": state,
+                "has_roster_provider": true,
+                "runtime_options": runtime_options,
+            }),
+        );
+        assert!(init["error"].is_null(), "the gateway starts: {init:#}");
+        init
+    }
+
+    /// The last lines of the gateway's log.
+    fn log_tail(&self) -> String {
+        let log = std::fs::read_to_string(&self.stderr).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        let start = lines.len().saturating_sub(40);
+        format!(
+            "--- gateway log (last lines) ---\n{}",
+            lines[start..].join("\n")
+        )
+    }
+
+    /// Every stdout line read so far and the gateway's log.
+    fn everything_it_wrote(&self) -> String {
+        let log = std::fs::read_to_string(&self.stderr).expect("gateway log");
+        format!("{}\n{log}", self.stdout.join("\n"))
+    }
+
+    /// The shutdown handshake, then EOF, then reaping: the process is gone
+    /// and holds nothing of the state directory when this returns.
+    fn shutdown_and_reap(mut self) {
+        let response = self.rpc("meta/shutdown", json!({}));
+        gateway_shutdown::assert_persistent_shutdown_completed(&response, "shutdown");
+        drop(self.stdin.take());
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().expect("poll gateway exit") {
+                assert!(status.success(), "rpc_gateway exited with {status}");
+                return;
+            }
+            assert!(
+                start.elapsed() < EXIT_WAIT,
+                "rpc_gateway did not exit\n{}",
+                self.log_tail()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A loopback address nothing listens on: a port the kernel just gave out
+/// and this process closed again.
+fn closed_loopback_address() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
+    let port = listener.local_addr().expect("its address").port();
+    drop(listener);
+    format!("tcp://127.0.0.1:{port}")
+}
+
+/// The binding descriptor of a member host at `address`, as the host writes
+/// it, with [`TOKEN`] as its one-time bootstrap token.
+fn descriptor(address: &str) -> Value {
+    json!({
+        "kind": "host",
+        "address": address,
+        "identity": {"kind": "ed25519_public_key", "public_key": HOST_PUBLIC_KEY},
+        "bootstrap_token": TOKEN,
+    })
+}
+
+/// The hosts a listing answers.
+fn hosts(gateway: &mut Gateway) -> Vec<Value> {
+    let listed = gateway.rpc(LIST, json!({}));
+    assert!(listed["error"].is_null(), "the listing answers: {listed:#}");
+    listed["result"]["hosts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("hosts: {listed:#}"))
+        .clone()
+}
+
+/// Have the roster's identity seated and its member built, so that the mob
+/// holds a live member before a row acts on its hosts. The demo model
+/// builds it; no row asks it for a turn.
+fn build_the_member(gateway: &mut Gateway) {
+    let ready = gateway.rpc(
+        "meta/wait_identity_bootstrap",
+        json!({"target": "materialized", "timeout_ms": 120_000}),
+    );
+    assert!(ready["error"].is_null(), "the roster pass ends: {ready:#}");
+    let warmed = gateway.rpc("meta/identity/warm", json!({"identity": IDENTITY}));
+    assert!(warmed["error"].is_null(), "the member is built: {warmed:#}");
+}
+
+/// What says that the mob and its member are the ones the launch started:
+/// the mob's status, its member list, and the session, generation and
+/// runtime id the identity is bound to.
+fn mob_and_member(gateway: &mut Gateway) -> Value {
+    let status = gateway.rpc("meta/status", json!({}));
+    assert!(status["error"].is_null(), "{status:#}");
+    let members = gateway.rpc("meta/list_members", json!({}));
+    assert!(members["error"].is_null(), "{members:#}");
+    let identity = gateway.rpc("meta/status_identity", json!({"identity": IDENTITY}));
+    assert!(identity["error"].is_null(), "{identity:#}");
+    assert!(
+        identity["result"]["session_id"].is_string()
+            && identity["result"]["agent_runtime_id"].is_string(),
+        "the member is built and holds a session: {identity:#}"
+    );
+    json!({
+        "mob_state": status["result"]["mob_state"],
+        "members": members["result"],
+        "session_id": identity["result"]["session_id"],
+        "generation": identity["result"]["generation"],
+        "agent_runtime_id": identity["result"]["agent_runtime_id"],
+        "state": identity["result"]["state"],
+    })
+}
+
+/// The files under `dir` whose bytes hold `needle`.
+fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                if bytes
+                    .windows(needle.len())
+                    .any(|window| window == needle.as_bytes())
+                {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A mob no host was bound to lists no hosts, and the gateway advertises
+/// the three methods.
+#[test]
+fn a_mob_without_hosts_lists_none() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut gateway = Gateway::start(scratch.path(), "info");
+    gateway.init(&scratch.path().join("state"), false);
+
+    let listed = gateway.rpc(LIST, json!({}));
+    assert!(listed["error"].is_null(), "{listed:#}");
+    assert_eq!(listed["result"], json!({"hosts": []}), "{listed:#}");
+
+    let capabilities = gateway.rpc("meta/capabilities", json!({}));
+    let methods = capabilities["result"]["methods"]
+        .as_array()
+        .unwrap_or_else(|| panic!("methods: {capabilities:#}"));
+    for method in [LIST, BIND, REVOKE] {
+        assert!(
+            methods.contains(&json!(method)),
+            "{method} is advertised: {methods:?}"
+        );
+    }
+}
+
+/// A bind to a host that cannot be reached is refused with the mob's own
+/// error and binds nothing: the listing then shows the host as `requested`,
+/// with none of the facts a bind commits, and a revoke by the listed id
+/// clears it. Through all of it the mob and its member are the ones the
+/// launch started: nothing was recreated, retired or built again.
+#[test]
+fn a_bind_that_reaches_no_host_leaves_a_requested_host_that_a_revoke_clears() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut gateway = Gateway::start(scratch.path(), "info");
+    gateway.init(&scratch.path().join("state"), false);
+    build_the_member(&mut gateway);
+    let before = mob_and_member(&mut gateway);
+    assert_eq!(hosts(&mut gateway), Vec::<Value>::new());
+
+    let address = closed_loopback_address();
+    let refused = gateway.rpc(BIND, json!({"descriptor": descriptor(&address)}));
+    assert!(
+        refused["result"].is_null() && refused["error"]["code"].is_i64(),
+        "a bind that reaches no host is refused: {refused:#}"
+    );
+    assert_ne!(
+        refused["error"]["code"],
+        json!(-32601),
+        "the gateway serves the method: {refused:#}"
+    );
+    assert!(
+        !refused.to_string().contains(TOKEN),
+        "the refusal holds no token: {refused:#}"
+    );
+
+    let listed = hosts(&mut gateway);
+    assert_eq!(listed.len(), 1, "the mob tracks the host: {listed:?}");
+    let host = &listed[0];
+    assert_eq!(host["bind_phase"], json!("requested"), "{host:#}");
+    for committed in ["endpoint", "authority_epoch", "capabilities"] {
+        assert!(
+            host.get(committed).is_none(),
+            "a requested host has no {committed}: {host:#}"
+        );
+    }
+    assert_eq!(host["materialized_member_count"], json!(0), "{host:#}");
+    let host_id = host["host_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the host's id: {host:#}"))
+        .to_string();
+    // The mob's own answer for a host it could not reach, as Meerkat's RPC
+    // gives it: the host-unavailable code, and the host named in the data.
+    assert_eq!(refused["error"]["code"], json!(-32026), "{refused:#}");
+    assert_eq!(
+        refused["error"]["data"],
+        json!({"host": host_id}),
+        "{refused:#}"
+    );
+    assert_eq!(mob_and_member(&mut gateway), before);
+
+    // Nothing is left unfinished: the same bind is refused the same way
+    // again, and the mob still tracks one host.
+    let again = gateway.rpc(BIND, json!({"descriptor": descriptor(&address)}));
+    assert_eq!(again["error"]["code"], json!(-32026), "{again:#}");
+    assert_eq!(
+        again["error"]["data"],
+        json!({"host": host_id}),
+        "{again:#}"
+    );
+    assert_eq!(hosts(&mut gateway).len(), 1);
+    assert_eq!(mob_and_member(&mut gateway), before);
+
+    let revoked = gateway.rpc(REVOKE, json!({"host_id": host_id}));
+    assert!(
+        revoked["error"].is_null(),
+        "the revoke answers: {revoked:#}"
+    );
+    assert_eq!(
+        revoked["result"],
+        json!({"host_id": host_id, "released_members": []}),
+        "{revoked:#}"
+    );
+    assert_eq!(hosts(&mut gateway), Vec::<Value>::new());
+    assert_eq!(mob_and_member(&mut gateway), before);
+}
+
+/// The descriptor's bootstrap token is in nothing the gateway answered,
+/// logged or stored: not for a bind that reached no host, and not for a
+/// bind whose params do not read, which is refused without a word of them.
+/// The gateway logs at `debug` here.
+#[test]
+fn the_bootstrap_token_is_in_no_answer_log_line_or_file() {
+    let scratch = tempfile::tempdir().unwrap();
+    let state = scratch.path().join("state");
+    let mut gateway = Gateway::start(scratch.path(), "debug");
+    gateway.init(&state, false);
+
+    let address = closed_loopback_address();
+    let refused = gateway.rpc(BIND, json!({"descriptor": descriptor(&address)}));
+    assert!(refused["error"]["code"].is_i64(), "{refused:#}");
+
+    for params in [
+        // A member the request does not have, and the token as a kind the
+        // descriptor does not have.
+        json!({"descriptor": descriptor(&address), "note": TOKEN}),
+        json!({"descriptor": {
+            "kind": TOKEN,
+            "address": address,
+            "identity": {"kind": "ed25519_public_key", "public_key": HOST_PUBLIC_KEY},
+            "bootstrap_token": TOKEN,
+        }}),
+        json!({"descriptor": TOKEN}),
+    ] {
+        let malformed = gateway.rpc(BIND, params);
+        assert_eq!(malformed["error"]["code"], json!(-32602), "{malformed:#}");
+        assert!(
+            malformed["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("expected {descriptor}")),
+            "the refusal says what a bind takes: {malformed:#}"
+        );
+    }
+
+    // A descriptor whose identity is no key is the mob's own error for it.
+    let no_key = gateway.rpc(
+        BIND,
+        json!({"descriptor": {
+            "kind": "host",
+            "address": address,
+            "identity": {"kind": "ed25519_public_key", "public_key": "ed25519:AAAA"},
+            "bootstrap_token": TOKEN,
+        }}),
+    );
+    assert!(no_key["error"]["code"].is_i64(), "{no_key:#}");
+
+    let listed = hosts(&mut gateway);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let host_id = listed[0]["host_id"].as_str().expect("host id").to_string();
+    // The revoke's answer and what the gateway logs for it are searched with
+    // the rest; that the revoke clears the host is asserted last, so that
+    // the search is made whatever the revoke answers.
+    let revoked = gateway.rpc(REVOKE, json!({"host_id": host_id}));
+
+    let written = gateway.everything_it_wrote();
+    assert!(
+        !written.contains(TOKEN),
+        "an answer or a log line holds the token"
+    );
+    gateway.shutdown_and_reap();
+    let holding = files_holding(scratch.path(), TOKEN);
+    assert!(holding.is_empty(), "files that hold the token: {holding:?}");
+    assert!(revoked["error"].is_null(), "{revoked:#}");
+}
+
+/// A candidate launch refuses the bind and the revoke with the gateway's
+/// candidate refusal, before the descriptor is read, and still answers the
+/// listing. The launch that speaks for the composition, on the same state,
+/// serves all three.
+#[test]
+fn a_candidate_launch_refuses_a_bind_and_a_revoke_and_answers_the_listing() {
+    let scratch = tempfile::tempdir().unwrap();
+    let state = scratch.path().join("state");
+
+    let mut authoritative = Gateway::start(scratch.path(), "info");
+    authoritative.init(&state, false);
+    assert_eq!(hosts(&mut authoritative), Vec::<Value>::new());
+    authoritative.shutdown_and_reap();
+
+    let mut candidate = Gateway::start(scratch.path(), "info");
+    candidate.init(&state, true);
+    let address = closed_loopback_address();
+    for (method, params) in [
+        (BIND, json!({"descriptor": descriptor(&address)})),
+        // Refused before its params are read.
+        (BIND, json!({})),
+        (REVOKE, json!({"host_id": "a-host"})),
+    ] {
+        let refused = candidate.rpc(method, params);
+        assert_eq!(
+            refused["error"]["code"],
+            json!(-32047),
+            "{method}: {refused:#}"
+        );
+        assert_eq!(
+            refused["error"]["data"],
+            json!({"kind": "candidate_launch"}),
+            "{method}: {refused:#}"
+        );
+        assert!(!refused.to_string().contains(TOKEN), "{refused:#}");
+    }
+    assert_eq!(hosts(&mut candidate), Vec::<Value>::new());
+}
+
+/// A revoke of a host the mob does not track, and a listing or a revoke
+/// with params it does not take, are refused; none of them changes what the
+/// mob tracks.
+#[test]
+fn a_revoke_of_no_host_and_params_no_method_takes_are_refused() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut gateway = Gateway::start(scratch.path(), "info");
+    gateway.init(&scratch.path().join("state"), false);
+
+    let unknown = gateway.rpc(REVOKE, json!({"host_id": "no-such-host"}));
+    assert!(
+        unknown["result"].is_null() && unknown["error"]["code"].is_i64(),
+        "a host the mob does not track is not revoked: {unknown:#}"
+    );
+    assert_ne!(unknown["error"]["code"], json!(-32601), "{unknown:#}");
+
+    for (method, params) in [
+        (LIST, json!({"host_id": "a-host"})),
+        (REVOKE, json!({})),
+        (REVOKE, json!({"host_id": "a-host", "force": true})),
+    ] {
+        let refused = gateway.rpc(method, params);
+        assert_eq!(
+            refused["error"]["code"],
+            json!(-32602),
+            "{method}: {refused:#}"
+        );
+    }
+    assert_eq!(hosts(&mut gateway), Vec::<Value>::new());
+}

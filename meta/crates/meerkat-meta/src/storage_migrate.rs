@@ -2660,7 +2660,7 @@ fn push_artifacts_in(dir: &Path, dirs_too: bool, artifacts: &mut Vec<MetaPruneAr
 /// returned — prune's deletion authority is exactly this listing.
 ///
 /// The files directly in the directory of the hosted mobs' stores
-/// ([`crate::child_mob_storage::child_mob_root`], `mobs` in the state
+/// ([`crate::storage_layout::MetaStorageLayout::child_mob_root`], `mobs` in the state
 /// directory) are listed too. No migration of this crate writes a
 /// registered artifact there: a file of such a name in that directory is
 /// one that something else left, and the storage doctor reports it as it

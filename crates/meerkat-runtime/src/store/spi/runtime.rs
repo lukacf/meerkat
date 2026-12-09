@@ -6,8 +6,8 @@
 //! its arguments name, inside a change capture ([`journal::capture`]):
 //!
 //! 1. take the realm gate shared (cross-scope reads take it exclusive,
-//!    waiting outside its queue while a commit settles slowly, see
-//!    `SpiRuntimeStore::exclusive_gate`);
+//!    waiting outside its queue while a commit settles slowly or waits for
+//!    a stopped writer, see `SpiRuntimeStore::exclusive_gate`);
 //! 2. a mutation checks the self-fence first ([`SpiRealm::ensure_lease`]),
 //!    so a writer past its window changes nothing;
 //! 3. lock the named scopes in order, refuse poisoned ones, and load a body
@@ -1424,7 +1424,9 @@ impl SpiRuntimeStore {
     ///
     /// The gate is a first-in-first-out lock: an exclusive waiter in its
     /// queue lets no new shared holder in, and a call holds the gate shared
-    /// until its batch settles, for as long as the commit retry budget. So
+    /// until its batch settles, for as long as the commit retry budget, and
+    /// for as long again before that while its commit waits for a stopped
+    /// writer. So
     /// the read takes the gate at once when it is free. While no commit
     /// settles slowly ([`SpiRealm::slow_settles`]) it queues as before, and
     /// leaves the queue if one turns slow meanwhile. While one does, it waits

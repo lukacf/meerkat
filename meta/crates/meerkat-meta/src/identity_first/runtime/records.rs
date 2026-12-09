@@ -242,7 +242,7 @@ impl IdentityRuntime {
     /// passes `false`, and the record is written and not remembered: the
     /// report of a build held for unpublished tools, and a report that may
     /// be an earlier build's. A failed write is logged; the record stays as
-    /// it was.
+    /// it was. A candidate launch records none ([`Self::write_tools`]).
     pub(crate) async fn record_built_tools(
         &self,
         identity: &AgentIdentity,
@@ -269,6 +269,9 @@ impl IdentityRuntime {
             .await;
     }
 
+    /// The one place the report of a build and a read of a member's tools
+    /// are recorded through. A failed write is logged; a candidate launch
+    /// writes none ([`Self::write_tools`]).
     async fn record_tools(
         &self,
         identity: &AgentIdentity,
@@ -359,6 +362,15 @@ impl IdentityRuntime {
 
     /// [`Self::write_tools_read_at`]; with no `read_at` the record is
     /// written and never remembered.
+    ///
+    /// This is the one place a tool record is written, and a candidate
+    /// launch writes none here: the record is kept in the metadata store it
+    /// shares with the authoritative launch, and stays as that launch last
+    /// wrote it. The answer is then the record as it would have been
+    /// written, and this runtime remembers none. A candidate builds no
+    /// member, so Core reports no build to it and no tools are read for it
+    /// after a publication, and a warm is refused at its doors; this holds
+    /// for any call that reaches it, a host's own call of a warm included.
     async fn write_tools(
         &self,
         identity: &AgentIdentity,
@@ -391,6 +403,14 @@ impl IdentityRuntime {
                 .map_or(1, |previous| previous.record_revision.saturating_add(1)),
             published_at_ms: unix_ms_now(),
         };
+        if self.is_candidate_launch() {
+            tracing::warn!(
+                %identity,
+                "candidate launch census: the tools of the identity's member are not recorded; \
+                 its tool record stays as the authoritative launch last wrote it"
+            );
+            return Ok(record);
+        }
         store.set_identity_tool_record(&record).await?;
         if let Some(read_at) = read_at
             && self.member_build_preparer().is_some()
@@ -431,6 +451,11 @@ impl IdentityRuntime {
     /// tool record is written. A member this warm itself built stays built.
     /// The wait also ends, refused, as soon as the runtime's foreground
     /// operations close: a warm holds no drain and no shutdown.
+    ///
+    /// A candidate launch refuses a warm at its doors. A host that calls
+    /// this itself on a candidate, for a member that is live there, is
+    /// answered the record as it would be written, and none is written
+    /// ([`Self::write_tools`]).
     pub(crate) async fn warm(
         &self,
         identity: &AgentIdentity,
@@ -562,7 +587,9 @@ impl IdentityRuntime {
     /// member is not waited for: a member inside a run answers the record
     /// this runtime remembers writing for its session, at once, and nothing
     /// is written; where it remembers none the call gives up, refused and
-    /// retryable, after the bound of its read.
+    /// retryable, after the bound of its read. A candidate launch writes no
+    /// tool record: called on one for a member that is live there, this
+    /// answers the record as it would be written.
     pub async fn warm_tracked(
         self: &Arc<Self>,
         identity: &AgentIdentity,

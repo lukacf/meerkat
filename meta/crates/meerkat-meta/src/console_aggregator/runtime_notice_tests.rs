@@ -1201,7 +1201,7 @@ async fn oversized_history_bodies_keep_the_cached_notice_frontier() -> ConsoleLo
     let initial = observe(&aggregator, &session).await?;
     let queries = store.query_count.load(Ordering::SeqCst);
     assert_eq!(initial.canonical_frames.len(), 10);
-    assert!(initial.retained_bytes < NOTICE_OBSERVATION_MAX_BYTES);
+    assert!(initial.retained_bytes < EARLIER_CUT);
     assert_eq!(
         observe(&aggregator, &session).await?.observed_through,
         initial.observed_through
@@ -1631,7 +1631,7 @@ async fn oversized_descriptor_cache_keeps_frontier_and_exact_attempts() -> Conso
     observation.verified_history_digest = Some(history_image_digest(&messages));
     observation.verified_relevant_frontier = observation.relevant_frontier;
     // Exercise the actual byte-cap branch without thousands of fixtures.
-    observation.retained_bytes = NOTICE_OBSERVATION_MAX_BYTES + 1;
+    observation.retained_bytes = INDEX_BUDGET + 1;
     cache_notice_observation(
         &aggregator.inner,
         (RUNTIME.into(), IDENTITY.into(), session.to_string()),
@@ -1741,7 +1741,7 @@ async fn overflow_frontier_invalidates_when_a_known_attempt_settles() -> Console
     observation.verified_history_digest = Some(history_image_digest(&[]));
     observation.verified_relevant_frontier = observation.relevant_frontier;
     observation.verified_settled_digest = Some(settled_attempts_digest(&BTreeSet::new()));
-    observation.retained_bytes = NOTICE_OBSERVATION_MAX_BYTES + 1;
+    observation.retained_bytes = INDEX_BUDGET + 1;
     cache_notice_observation(
         &aggregator.inner,
         (RUNTIME.into(), IDENTITY.into(), session.to_string()),
@@ -2105,7 +2105,7 @@ fn force_frontier_only_cache(
         .clone();
     // Exercise the production cap branch with a scoped cache fixture. No global
     // limit override or several thousand synthetic descriptors are needed.
-    observed.retained_bytes = NOTICE_OBSERVATION_MAX_BYTES + 1;
+    observed.retained_bytes = INDEX_BUDGET + 1;
     cache_notice_observation(&aggregator.inner, key, &observed);
     Ok(())
 }
@@ -3410,6 +3410,51 @@ impl UnchangedSession {
         .await
     }
 
+    /// An append of the session: its document holds one answer more, of the
+    /// identity `answer`, and the session commits.
+    async fn append_an_answer(&mut self, answer: &str) -> ConsoleLogResult<()> {
+        let mut messages = self.document.messages.clone();
+        messages.push(serde_json::from_value(json!({
+            "role": "block_assistant",
+            "blocks": [{
+                "block_type": "text",
+                "data": { "text": format!("An answer appended as {answer}.") },
+            }],
+            "assistant_message_id": answer,
+            "stop_reason": "end_turn",
+            "created_at": "1970-01-01T00:00:00.200Z",
+        }))?);
+        self.document = backfill_test_page(&self.base.session, &messages);
+        super::tests::commit_fixture_session_boundary(
+            self.durable.as_ref(),
+            &self.base.session.to_string(),
+            answer,
+        )
+        .await;
+        Ok(())
+    }
+
+    /// One forced pass over the document as it stands, that finds the
+    /// member settled: how often it read the document and its member's
+    /// status. A pass that ended early left the read scripted for it
+    /// behind, with the document as it was then, so what is scripted is
+    /// forgotten first. The document is then scripted for the two reads of
+    /// a pass that builds its index again, and what the pass left unread is
+    /// forgotten.
+    async fn reads_of_a_pass_over_the_document(&self) -> ConsoleLogResult<(usize, usize)> {
+        let documents = self.document_reads();
+        let statuses = self.status_reads.load(Ordering::SeqCst);
+        self.base.service.forget_scripted_history();
+        script_backfill_pages(&self.base.service, [Some(self.document.clone())]);
+        let pass = self.pass(RefreshGate::Settled).await;
+        self.base.service.forget_scripted_history();
+        pass?;
+        Ok((
+            self.document_reads() - documents,
+            self.status_reads.load(Ordering::SeqCst) - statuses,
+        ))
+    }
+
     /// How often the passes so far read the session's document.
     fn document_reads(&self) -> usize {
         self.base.service.read_calls()
@@ -4659,6 +4704,372 @@ async fn requests_for_a_members_newest_page_read_no_history_once_it_is_published
         "every request is answered the same page"
     );
     runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// What the history indexes of the cached sessions may weigh together: what
+/// sixteen sessions could hold when each was cut at 8 MiB.
+const INDEX_BUDGET: usize = 128 * 1024 * 1024;
+/// The weight above which one session's index was cut down to its frontier,
+/// whatever the other sessions held.
+const EARLIER_CUT: usize = 8 * 1024 * 1024;
+
+fn observation_key(session: &SessionId) -> (String, String, String) {
+    (
+        RUNTIME.to_string(),
+        IDENTITY.to_string(),
+        session.to_string(),
+    )
+}
+
+/// Keep the cached observation of `session` again with an index that weighs
+/// `bytes`, through the cache's own rule. A row weighs an index this way
+/// without the many thousands of stored frames that would make it so heavy.
+fn weigh_cached_index(
+    aggregator: &MetaConsoleAggregator,
+    session: &SessionId,
+    bytes: usize,
+) -> ConsoleLogResult<()> {
+    let key = observation_key(session);
+    let mut observed = aggregator
+        .inner
+        .notice_observations
+        .lock()
+        .map_err(|_| std::io::Error::other("notice observation cache lock poisoned"))?
+        .entries
+        .get(&key)
+        .ok_or("the session has no cached observation")?
+        .clone();
+    observed.retained_bytes = bytes;
+    cache_notice_observation(&aggregator.inner, key, &observed);
+    Ok(())
+}
+
+/// Whether the cache holds the history index of `session` whole.
+fn cached_index_is_whole(
+    aggregator: &MetaConsoleAggregator,
+    session: &SessionId,
+) -> ConsoleLogResult<bool> {
+    let cache = aggregator
+        .inner
+        .notice_observations
+        .lock()
+        .map_err(|_| std::io::Error::other("notice observation cache lock poisoned"))?;
+    let cached = cache
+        .entries
+        .get(&observation_key(session))
+        .ok_or("the session has no cached observation")?;
+    Ok(cached.history_index_complete && !cached.canonical_frames.is_empty())
+}
+
+/// What the cached history indexes weigh together.
+fn cached_index_bytes(aggregator: &MetaConsoleAggregator) -> ConsoleLogResult<usize> {
+    Ok(aggregator
+        .inner
+        .notice_observations
+        .lock()
+        .map_err(|_| std::io::Error::other("notice observation cache lock poisoned"))?
+        .entries
+        .values()
+        .map(|cached| cached.retained_bytes)
+        .sum())
+}
+
+/// A session of the fixture's member with one stored history frame, and its
+/// observation in the cache: an index a row can weigh.
+async fn observed_session(aggregator: &MetaConsoleAggregator) -> ConsoleLogResult<SessionId> {
+    let session = SessionId::new();
+    append_canonical_message(
+        aggregator,
+        &session,
+        1,
+        &assistant_message("An answer the session holds.")?,
+    )
+    .await?;
+    observe(aggregator, &session).await?;
+    Ok(session)
+}
+
+/// The history indexes of the sessions the cache holds share one budget of
+/// 128 MiB: what sixteen sessions could hold when each was cut at 8 MiB. A
+/// session whose index weighs more than that cut keeps it while the others
+/// leave room, so the pass after an append of the session finds the index
+/// it left and reads the session's document once.
+///
+/// RED on the base: an index above 8 MiB is cut down to its frontier
+/// whatever the other sessions hold. The pass after an append then reads
+/// the member's stored frames from the first to build the index again, and
+/// reads the document and its member's status a second time.
+#[tokio::test]
+async fn a_session_above_the_earlier_cut_keeps_its_index_and_an_append_rebuilds_nothing()
+-> ConsoleLogResult<()> {
+    let mut fixture = UnchangedSession::new().await?;
+    let session = fixture.base.session.clone();
+    fixture.read_until_nothing_is_stored().await?;
+    weigh_cached_index(&fixture.base.aggregator, &session, EARLIER_CUT + 1)?;
+    let kept = cached_index_is_whole(&fixture.base.aggregator, &session)?;
+
+    let stored = fixture.stored_history().await?;
+    fixture
+        .append_an_answer("0199f3c2-9b1e-7e2a-8c41-6d2f0a1b3c50")
+        .await?;
+    assert_eq!(
+        (kept, fixture.reads_of_a_pass_over_the_document().await?),
+        (true, (1, 1)),
+        "an index above the earlier cut is kept whole while the budget has room for it, and \
+         the pass after an append reads the session's document and its member's status once: \
+         it builds no index again"
+    );
+    assert!(
+        fixture.stored_history().await?.len() > stored.len(),
+        "and stores the appended answer"
+    );
+    assert!(
+        cached_index_is_whole(&fixture.base.aggregator, &session)?,
+        "the index is kept whole after the pass"
+    );
+    fixture.base.runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// When the cached indexes weigh more than the budget together, the
+/// heaviest gives its index up and keeps its frontier; the others keep
+/// theirs.
+///
+/// RED on the base: each of the three is above 8 MiB, so each is cut down
+/// to its frontier by itself.
+#[tokio::test]
+async fn over_the_budget_the_heaviest_index_goes_first() -> ConsoleLogResult<()> {
+    const MIB: usize = 1024 * 1024;
+    let aggregator = MetaConsoleAggregator::in_memory();
+    let heaviest = observed_session(&aggregator).await?;
+    let middle = observed_session(&aggregator).await?;
+    let lightest = observed_session(&aggregator).await?;
+    let whole = |aggregator: &MetaConsoleAggregator| -> ConsoleLogResult<[bool; 3]> {
+        Ok([
+            cached_index_is_whole(aggregator, &heaviest)?,
+            cached_index_is_whole(aggregator, &middle)?,
+            cached_index_is_whole(aggregator, &lightest)?,
+        ])
+    };
+
+    weigh_cached_index(&aggregator, &heaviest, 60 * MIB)?;
+    weigh_cached_index(&aggregator, &middle, 50 * MIB)?;
+    assert_eq!(
+        (whole(&aggregator)?, cached_index_bytes(&aggregator)?),
+        (
+            [true, true, true],
+            110 * MIB + lightest_weight(&aggregator, &lightest)?
+        ),
+        "two indexes of 110 MiB together are within the budget: every index is kept"
+    );
+
+    weigh_cached_index(&aggregator, &lightest, 30 * MIB)?;
+    assert_eq!(
+        (whole(&aggregator)?, cached_index_bytes(&aggregator)?),
+        ([false, true, true], 80 * MIB),
+        "140 MiB are over the budget: the heaviest index goes, and the write that went over \
+         the budget keeps its own"
+    );
+
+    // Its frontier is kept: its place in the log stands, and its index is
+    // not whole.
+    let observed = observe(&aggregator, &heaviest).await?;
+    assert!(
+        !observed.history_index_complete && observed.observed_through > 0,
+        "the session that lost its index keeps its place in the log"
+    );
+    Ok(())
+}
+
+/// The weight of the one index of the row above that no write weighed yet.
+fn lightest_weight(
+    aggregator: &MetaConsoleAggregator,
+    session: &SessionId,
+) -> ConsoleLogResult<usize> {
+    Ok(aggregator
+        .inner
+        .notice_observations
+        .lock()
+        .map_err(|_| std::io::Error::other("notice observation cache lock poisoned"))?
+        .entries
+        .get(&observation_key(session))
+        .ok_or("the session has no cached observation")?
+        .retained_bytes)
+}
+
+/// The cached indexes never weigh more than the budget together, and no
+/// index goes while the budget has room: of sixteen sessions at 9 MiB each
+/// (144 MiB), fourteen keep their index (126 MiB) and two give theirs up.
+///
+/// RED on the base: every index above 8 MiB is cut by itself, so none of
+/// the sixteen is kept.
+#[tokio::test]
+async fn the_cached_indexes_never_weigh_more_than_the_budget() -> ConsoleLogResult<()> {
+    const MIB: usize = 1024 * 1024;
+    let aggregator = MetaConsoleAggregator::in_memory();
+    let mut sessions = Vec::new();
+    for _ in 0..NOTICE_OBSERVATION_CACHE_LIMIT {
+        sessions.push(observed_session(&aggregator).await?);
+    }
+    for (weighed, session) in sessions.iter().enumerate() {
+        weigh_cached_index(&aggregator, session, 9 * MIB)?;
+        let total = cached_index_bytes(&aggregator)?;
+        assert!(
+            total <= INDEX_BUDGET,
+            "after {} indexes of 9 MiB the cache holds {total} bytes of them",
+            weighed + 1
+        );
+    }
+    let mut kept = 0;
+    for session in &sessions {
+        if cached_index_is_whole(&aggregator, session)? {
+            kept += 1;
+        }
+    }
+    // The unweighed indexes of the first writes are a few hundred bytes
+    // each, so the fifteenth write is the first over the budget.
+    assert_eq!(
+        (kept, cached_index_bytes(&aggregator)?),
+        (14, 14 * 9 * MIB),
+        "fourteen indexes of 9 MiB fit the budget of 128 MiB, and no more go than must"
+    );
+    Ok(())
+}
+
+/// What the cache counts for the cached observation of `session`: its index
+/// and what it keeps beside it.
+fn cached_weight(
+    aggregator: &MetaConsoleAggregator,
+    session: &SessionId,
+) -> ConsoleLogResult<usize> {
+    let cache = aggregator
+        .inner
+        .notice_observations
+        .lock()
+        .map_err(|_| std::io::Error::other("notice observation cache lock poisoned"))?;
+    let cached = cache
+        .entries
+        .get(&observation_key(session))
+        .ok_or("the session has no cached observation")?;
+    Ok(notice_observation_weight(cached))
+}
+
+/// The largest index goes first. While sixteen entries weigh more than the
+/// budget together, the largest of their indexes is above the earlier cut,
+/// less the few hundred bytes an entry keeps beside its index. So, to
+/// within those bytes, an index that goes is one the cut dropped too, and
+/// an index under the cut stays whatever the others weigh. The oldest, the
+/// newest or the lightest going first would take one the cut kept.
+///
+/// Fifteen entries weigh under the cut as the cache counts them, and one
+/// holds an index of 9 MiB; it is neither the first nor the last written.
+/// Together they are over the budget: that one index goes, and none of the
+/// fifteen.
+///
+/// Not red on the base, where the cut kept the fifteen and dropped the one:
+/// the row holds which index goes.
+#[tokio::test]
+async fn the_budget_takes_no_index_the_earlier_cut_kept() -> ConsoleLogResult<()> {
+    const MIB: usize = 1024 * 1024;
+    // More than an entry keeps beside its index.
+    const BESIDE: usize = 4096;
+    const ABOVE_THE_CUT: usize = 7;
+    let aggregator = MetaConsoleAggregator::in_memory();
+    let mut sessions = Vec::new();
+    for _ in 0..NOTICE_OBSERVATION_CACHE_LIMIT {
+        sessions.push(observed_session(&aggregator).await?);
+    }
+    for (written, session) in sessions.iter().enumerate() {
+        if written == ABOVE_THE_CUT {
+            weigh_cached_index(&aggregator, session, 9 * MIB)?;
+        } else {
+            weigh_cached_index(&aggregator, session, EARLIER_CUT - BESIDE)?;
+            assert!(
+                cached_weight(&aggregator, session)? <= EARLIER_CUT,
+                "precondition: the earlier cut kept the index written as number {written}"
+            );
+        }
+    }
+    let mut gone = Vec::new();
+    for (written, session) in sessions.iter().enumerate() {
+        if !cached_index_is_whole(&aggregator, session)? {
+            gone.push(written);
+        }
+    }
+    assert_eq!(
+        gone,
+        [ABOVE_THE_CUT],
+        "the sixteen weigh more than the budget together: the one index above the earlier \
+         cut goes, and none of the fifteen under it"
+    );
+    Ok(())
+}
+
+/// A session whose index left the cache has it built again by the next pass
+/// that finds its document changed, from the member's stored frames: once,
+/// and the gateway's log says so in one line at the debug level. The pass
+/// leaves the index it built in the cache, so the pass after the next
+/// append builds nothing.
+///
+/// RED on the base: the pass builds the index again and says nothing.
+#[tokio::test]
+async fn a_session_that_lost_its_index_builds_it_again_once_and_the_log_says_so()
+-> ConsoleLogResult<()> {
+    const REBUILD: &str = "history index left the cache";
+    let mut fixture = UnchangedSession::new().await?;
+    let session = fixture.base.session.clone();
+    fixture.read_until_nothing_is_stored().await?;
+    weigh_cached_index(&fixture.base.aggregator, &session, INDEX_BUDGET + 1)?;
+    assert!(
+        !cached_index_is_whole(&fixture.base.aggregator, &session)?,
+        "precondition: an index heavier than the whole budget is not kept"
+    );
+
+    fixture
+        .append_an_answer("0199f3c2-9b1e-7e2a-8c41-6d2f0a1b3c51")
+        .await?;
+    let (reads, log) = crate::test_diagnostics::capture_at(
+        tracing::Level::DEBUG,
+        fixture.reads_of_a_pass_over_the_document(),
+    )
+    .await;
+    let lines: Vec<&str> = log.lines().filter(|line| line.contains(REBUILD)).collect();
+    assert_eq!(
+        (reads?, lines.len()),
+        ((2, 2), 1),
+        "the pass that finds the index gone reads the document, builds the index again, and \
+         reads the document and its member's status a second time; the log says so once: \
+         {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.contains("DEBUG") && line.contains(&session.to_string())),
+        "the line is at the debug level and names the session: {lines:?}"
+    );
+    assert!(
+        cached_index_is_whole(&fixture.base.aggregator, &session)?,
+        "the pass leaves the index it built in the cache"
+    );
+
+    fixture
+        .append_an_answer("0199f3c2-9b1e-7e2a-8c41-6d2f0a1b3c52")
+        .await?;
+    let (reads, log) = crate::test_diagnostics::capture_at(
+        tracing::Level::DEBUG,
+        fixture.reads_of_a_pass_over_the_document(),
+    )
+    .await;
+    assert_eq!(
+        (
+            reads?,
+            log.lines().filter(|line| line.contains(REBUILD)).count()
+        ),
+        ((1, 1), 0),
+        "the pass after the next append builds nothing again, and the log says nothing of it"
+    );
+    fixture.base.runtime.mob_handle().stop().await?;
     Ok(())
 }
 

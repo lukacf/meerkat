@@ -944,7 +944,15 @@ release's product does not depend on (`require_ci_green`):
   release could not be downloaded, or its server did not start): the setup
   action empties `RUSTC_WRAPPER` only for a job whose wrapper is sccache
   itself, and gives a job with a wrapper of its own a pass-through at
-  `SCCACHE_PATH` that runs each compiler command.
+  `SCCACHE_PATH` that runs each compiler command. The jobs that run the
+  planner's rows over its packages (`unit`, `integration`, `main-unit`,
+  `main-unit-rest`, `main-unit-archive-build`, `closure-check`) take the
+  same wrapper: it gives a build or a check of `meerkat-meta`'s library test
+  target rustc's dependency graph (`-C incremental`), without which that one
+  compilation passes the compiler's 32-bit task limit, and hands every other
+  crate to sccache unchanged. `meta-ci.yml`'s three unit part jobs (pull
+  requests only, hosted runners) keep sccache itself: that compilation with
+  the graph needs about 15 GiB.
 - `unit`: `nextest --lib --bins --profile ci-pr` (`fast` plus a 4-minute hung-test kill; a
   row names only the target kinds its packages have, so the binary-only
   rkat and surface-build-fixtures run `--bins`) for

@@ -79,8 +79,10 @@
 //!   case, for a read that follows the arm's own write of the option, or on
 //!   an arm that does not meet its condition.
 //! * `unproven`: no invariant the machine declares proves the read by
-//!   itself. The line pins how many reads of the option nothing supports
-//!   (`option*2` for two), so one more of them is refused as well.
+//!   itself. Two that prove it only together are not searched for, so such
+//!   a read may stand as `unproven`. The line pins how many reads of the
+//!   option nothing supports (`option*2` for two), so one more of them is
+//!   refused as well.
 //!
 //! The baseline can only shrink: a read it does not list fails, and so does
 //! an entry whose read is proved, gone, or renamed. The printer proposes a
@@ -99,7 +101,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use meerkat_machine_schema::identity::{EnumTypeId, EnumVariantId, FieldId, PhaseId};
 use meerkat_machine_schema::{
-    Expr, Guard, HelperSchema, MachineSchema, TransitionSchema, TypeRef, Update,
+    Expr, Guard, HelperSchema, InvariantSchema, MachineSchema, TransitionSchema, TypeRef, Update,
     canonical_machine_schemas,
 };
 
@@ -2096,6 +2098,72 @@ fn the_guards_know_the_phase_the_transition_leaves() {
     assert_eq!(verdicts, [Verdict::Cleared]);
 }
 
+/// Past `MAX_CASES` the walk keeps one case, which holds only what every
+/// case holds: an option present in all of them or absent in all of them, a
+/// subject that equals the same constant in all, a difference that all of
+/// them state.
+#[test]
+fn past_the_case_bound_only_what_every_case_holds_is_kept() {
+    let number = |value: usize| Constant {
+        kind: "number".to_owned(),
+        value: value.to_string(),
+    };
+    let cases: Vec<Case> = (0..=MAX_CASES)
+        .map(|index| {
+            let mut case = Case::present("in_all");
+            case.present.insert(format!("in_one_{index}"));
+            case.absent.insert("gone_in_all".to_owned());
+            case.absent.insert(format!("gone_in_one_{index}"));
+            case.equals.insert("same".to_owned(), number(7));
+            case.equals.insert("varies".to_owned(), number(index));
+            case.differs.insert(("never".to_owned(), number(7)));
+            case.differs.insert(("sometimes".to_owned(), number(index)));
+            case
+        })
+        .collect();
+    let mut in_every_case = Case::present("in_all");
+    in_every_case.absent.insert("gone_in_all".to_owned());
+    in_every_case.equals.insert("same".to_owned(), number(7));
+    in_every_case
+        .differs
+        .insert(("never".to_owned(), number(7)));
+    assert_eq!(bounded(cases.clone()), [in_every_case]);
+    // At the bound itself nothing is joined.
+    let at_the_bound = cases[..MAX_CASES].to_vec();
+    assert_eq!(bounded(at_the_bound.clone()), at_the_bound);
+
+    // The same through one guard: seven tests of a counter, two ways each,
+    // make 128 cases beside a present option and a binding kind.
+    let one_or_two =
+        |index: usize, value: u64| equals(field(&format!("row_counter_{index}")), Expr::U64(value));
+    let mut terms = vec![is_present(REQUEST), kind_is("Bound")];
+    terms.extend((0..7).map(|index| Expr::Or(vec![one_or_two(index, 1), one_or_two(index, 2)])));
+    let verdicts = verdicts(
+        vec![
+            Expr::And(terms),
+            // What every case held is still known: the option, and the kind
+            // that selects the present side of this test.
+            equals(value_of(REQUEST), text("x")),
+            Expr::Or(vec![
+                Expr::And(vec![kind_is("Unbound"), is_absent(PENDING)]),
+                Expr::And(vec![kind_is("Bound"), is_present(PENDING)]),
+            ]),
+            equals(value_of(PENDING), text("x")),
+            // What only some cases held is not: the first counter may be
+            // either value, so neither side of this test is selected.
+            Expr::Or(vec![
+                Expr::And(vec![one_or_two(0, 2), is_absent(TARGET)]),
+                Expr::And(vec![one_or_two(0, 1), is_present(TARGET)]),
+            ]),
+            equals(value_of(TARGET), text("x")),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(verdicts[&(Section::Guard, REQUEST)], Verdict::Proved);
+    assert_eq!(verdicts[&(Section::Guard, PENDING)], Verdict::Proved);
+    assert_eq!(verdicts[&(Section::Guard, TARGET)], Verdict::Unproved);
+}
+
 #[test]
 fn a_conditional_update_keeps_what_holds_on_both_sides() {
     // The shape of RunFailed: set where absent, known present otherwise.
@@ -2695,6 +2763,63 @@ fn unproven_is_refused_where_a_declared_invariant_proves_the_read() {
         field: "model_routing_pending_switch_target_model".into(),
     };
     assert_eq!(found_reason(&machines, &nothing_declared), UNPROVEN);
+}
+
+/// A reason may name two invariants that prove a read only together: here
+/// one says that the binding is bound in `Running`, the other that a bound
+/// binding has a run. Either order is accepted, each alone is refused, and
+/// so is a third beside them that their proof does not need. `unproven` is
+/// accepted for such a read: no single declared invariant proves it.
+#[test]
+fn a_reason_may_name_two_invariants_that_are_both_needed() {
+    let mut machines = canonical_machine_schemas();
+    let meerkat = machine(&mut machines, MEERKAT);
+    let run_invariant = "running_has_current_run";
+    meerkat
+        .invariants
+        .retain(|invariant| invariant.name != run_invariant);
+    meerkat.invariants.push(InvariantSchema {
+        name: "row_running_is_bound".into(),
+        expr: Expr::Or(vec![
+            Expr::Not(Box::new(phase_is("Running"))),
+            kind_is("Bound"),
+        ]),
+    });
+    meerkat.invariants.push(InvariantSchema {
+        name: "row_bound_has_a_run".into(),
+        expr: Expr::Or(vec![
+            Expr::Not(Box::new(kind_is("Bound"))),
+            is_present("current_run_id"),
+        ]),
+    });
+
+    let read = format!("{MEERKAT} CancelAfterBoundary current_run_id");
+    let listed = format!("{read} invariant:{run_invariant}");
+    assert!(BASELINE.contains(&listed));
+    let with_reason = |reason: &str| {
+        let baseline = BASELINE.replacen(&listed, &format!("{read} {reason}"), 1);
+        definedness_drift(&machines, &baseline)
+    };
+    for accepted in [
+        "invariant:row_running_is_bound+row_bound_has_a_run",
+        "invariant:row_bound_has_a_run+row_running_is_bound",
+        UNPROVEN,
+    ] {
+        assert_eq!(with_reason(accepted), Drift::default(), "{accepted}");
+    }
+    for refused in [
+        "invariant:row_running_is_bound",
+        "invariant:row_bound_has_a_run",
+        "invariant:row_running_is_bound+row_bound_has_a_run+supervisor_binding_consistency",
+    ] {
+        assert_eq!(
+            with_reason(refused),
+            Drift {
+                unjustified: vec![format!("{read} {refused}")],
+                ..Drift::default()
+            }
+        );
+    }
 }
 
 /// An invariant proves a read only on an arm that meets the invariant's own

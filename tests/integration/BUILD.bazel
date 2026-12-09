@@ -1231,6 +1231,96 @@ rust_test(
 )
 
 rust_test(
+    name = "host_council_ceiling_test",
+    aliases = aliases(
+        package_name = "tests/integration",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "host_council_ceiling",
+    crate_root = "tests/host_council_ceiling.rs",
+    crate_features = [
+        "gpt-live-replay",
+        "integration-real-tests",
+        "openai-live",
+        "openai-live-e2e",
+    ],
+    edition = "2024",
+    compile_data = [
+        "Cargo.toml",
+        "fixtures/gpt_live_replay/s104.provider-stream.jsonl",
+        "fixtures/gpt_live_replay/s106.provider-stream.jsonl",
+    ] + [
+        "//:tests/live_smoke/browser/harness/gpt-live-peer-e2e.mjs",
+        "//crates/meerkat-mob-mcp:tests/support/commit_gate.rs",
+        "//crates/meerkat-mob-mcp:tests/support/mod.rs",
+        "//crates/meerkat-mob:tests/forked_participant_host_ceiling.rs",
+        "//crates/meerkat-mob:tests/support/mod.rs",
+        "//crates/meerkat-mob:tests/support/probe_shared.rs",
+        "//crates/meerkat-mob:tests/support/shared.rs",
+        "//crates/meerkat-openai:src/public_live.rs",
+    ],
+    srcs = [
+        "tests/host_council_ceiling.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_BIN_NAME": "host_council_ceiling",
+        "CARGO_MANIFEST_DIR": "./tests/integration",
+    },
+    tags = [
+        "integration",
+    ],
+    data = [
+        "//crates/meerkat-mob-mcp:package_runfiles",
+        "//crates/meerkat-mob:package_runfiles",
+        "//crates/meerkat:package_runfiles",
+        "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
+    ],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+        "MEERKAT_MCP_TEST_SERVER": "$(rootpath //tests/fixtures/mcp-test-server:mcp_test_server_bin)",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "tests/integration",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-mob-mcp:meerkat_mob_mcp_with_runtime_test_support",
+        "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
+        "//crates/meerkat-rpc:meerkat_rpc_with_runtime_test_support",
+        "//crates/meerkat:meerkat_auth_core_agent_factory_build",
+        "//crates/meerkat:meerkat_client_agent_factory_build",
+        "//crates/meerkat:meerkat_comms_agent_factory_build",
+        "//crates/meerkat:meerkat_contracts_agent_factory_build",
+        "//crates/meerkat:meerkat_copilot_agent_factory_build",
+        "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_live_agent_factory_build",
+        "//crates/meerkat:meerkat_llm_core_agent_factory_build",
+        "//crates/meerkat:meerkat_machine_kernels_agent_factory_build",
+        "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
+        "//crates/meerkat:meerkat_models_agent_factory_build",
+        "//crates/meerkat:meerkat_providers_agent_factory_build",
+        "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
+        "//crates/meerkat:meerkat_session_agent_factory_build_with_runtime_test_support",
+        "//crates/meerkat:meerkat_store_agent_factory_build",
+        "//crates/meerkat:meerkat_tools_agent_factory_build_with_runtime_test_support",
+        "//crates/meerkat:meerkat_with_runtime_test_support",
+        "//tests/fixtures/mcp-test-server:mcp_test_server",
+        "//tests/integration:meerkat_integration_tests_with_runtime_test_support",
+    ] + all_crate_deps(
+        package_name = "tests/integration",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "live_mob_tools_test",
     aliases = aliases(
         package_name = "tests/integration",

@@ -3,12 +3,15 @@
 // WorkGraph graph-view browser e2e: boots the real console bundle in
 // chromium against crates/meerkat-meta/examples/workgraph_console_reference
 // (library-mode runtime, builder-wired ephemeral WorkGraph service,
-// unenforced console), seeds a deterministic six-item fixture through the
-// real `POST /console/rpc` wire contract (goal/create root + 5 children,
-// 5 parent edges + 1 blocks edge, one claim/close/block each), then
-// asserts the panel's default (open work shown, the finished item hidden
-// and counted, in the Outline and the Graph; a status chip narrows both) and
-// the graph view (console v2 spec B2): the goal's frame holds its five
+// unenforced console), seeds a deterministic eight-item fixture through the
+// real `POST /console/rpc` wire contract (goal/create root + 7 children,
+// 7 parent edges + 1 blocks edge; one child claimed, one blocked, and one
+// each completed, cancelled and failed), then asserts the panel's
+// default (open work shown; the completed, the cancelled and the failed
+// item hidden and counted, in the Outline and the Graph; a status chip
+// narrows both), that all three are listed and drawn once finished items
+// are shown, and
+// the graph view (console v2 spec B2): the goal's frame holds its
 // items (containment, not parent lines), the one blocks edge is drawn with
 // its word, per-status classes, the glance figures, the critical path and
 // its toggle, a wheel that scrolls and zooms with Ctrl, drag-pan, Fit, a
@@ -213,22 +216,45 @@ async function seedWorkGraph(baseUrl) {
   });
   assert.equal(blocked.item.status, "blocked");
 
-  // Wire-level sanity before touching the browser: 6 items, 6 edges. The
+  // Two more items under the goal that ended otherwise: one cancelled, one
+  // failed. With the completed child they are the ledger's three finished
+  // items, one of each finished status. (Links first, as above.)
+  const retired = await rpc(baseUrl, "meta/workgraph/create", { title: "Retired upload path" });
+  const broken = await rpc(baseUrl, "meta/workgraph/create", { title: "Nightly import run" });
+  for (const item of [retired.item, broken.item]) {
+    await rpc(baseUrl, "meta/workgraph/link", { kind: "parent", from_id: item.id, to_id: rootId });
+  }
+  const cancelled = await rpc(baseUrl, "meta/workgraph/close", {
+    id: retired.item.id,
+    expected_revision: retired.item.revision,
+    status: "cancelled",
+  });
+  assert.equal(cancelled.item.status, "cancelled");
+  const failed = await rpc(baseUrl, "meta/workgraph/close", {
+    id: broken.item.id,
+    expected_revision: broken.item.revision,
+    status: "failed",
+  });
+  assert.equal(failed.item.status, "failed");
+
+  // Wire-level sanity before touching the browser: 8 items, 8 edges. The
   // default snapshot drops terminal rows, so opt in like the panel does.
   const snapshot = await rpc(baseUrl, "meta/workgraph/snapshot", {
     include_terminal: true,
   });
-  assert.equal(snapshot.items.length, 6, "seeded item count");
-  assert.equal(snapshot.edges.length, 6, "seeded edge count (5 parent + 1 blocks)");
+  assert.equal(snapshot.items.length, 8, "seeded item count");
+  assert.equal(snapshot.edges.length, 8, "seeded edge count (7 parent + 1 blocks)");
   assert.equal(snapshot.attention.length, 1, "goal binding present");
-  console.log(`workgraph e2e: seeded root ${rootId} + ${children.length} children`);
+  console.log(`workgraph e2e: seeded root ${rootId} + ${children.length + 2} children`);
   return {
     rootId,
-    childIds: children.map((child) => child.id),
+    childIds: [...children.map((child) => child.id), retired.item.id, broken.item.id],
     claimedId: children[0].id,
     claimedRevision: claimed.item.revision,
     completedId: children[1].id,
     blockedTargetId: children[3].id,
+    // The finished items, by how each ended.
+    finished: { completed: children[1].id, cancelled: retired.item.id, failed: broken.item.id },
   };
 }
 
@@ -242,33 +268,45 @@ async function runBrowserChecks(page, baseUrl, seeded) {
   await page.click('[data-testid="workgraph-view-toggle:graph"]');
   await page.waitForSelector('[data-testid="workgraph-graph"]', { timeout: 15_000 });
   // Snapshot hydration is async; wait for the fixture to draw. The panel
-  // opens on open work: the goal's header is a node, and the completed child
-  // is hidden, so 5 nodes.
+  // opens on open work: the goal's header is a node, and the three finished
+  // items (of the goal's children, the completed, the cancelled and the
+  // failed one) are hidden, so 5 nodes.
   const nodeCount = (count) => page.waitForFunction(
     (wanted) => document.querySelectorAll('[data-testid="workgraph-graph-node"]').length === wanted,
     count,
     { timeout: 15_000 },
   );
+  const finished = Object.entries(seeded.finished);
+  const graphNode = (id) => page.locator(`[data-testid="workgraph-graph-node"][data-item-id="${id}"]`);
+  const outlineRow = (id) => page.locator(`[data-testid="workgraph-panel-item:${id}"]`);
   await nodeCount(5);
-  assert.equal(
-    await page.locator('[data-testid="workgraph-graph-node"][data-status="completed"]').count(),
-    0,
-    "a finished item is hidden until asked for",
-  );
+  for (const [status, id] of finished) {
+    assert.equal(
+      await page.locator(`[data-testid="workgraph-graph-node"][data-status="${status}"]`).count(),
+      0,
+      `no ${status} item is drawn until finished items are asked for`,
+    );
+    assert.equal(await graphNode(id).count(), 0, `the ${status} item has no card until finished items are asked for`);
+  }
+  // The finished items are counted by a read of their own: wait for it.
+  const hiddenLine = "5 open items · 3 finished items hidden (1 failed)";
+  await page.waitForFunction(
+    (wanted) => (document.querySelector('[data-testid="workgraph-scope"]')?.textContent ?? "").trim() === wanted,
+    hiddenLine,
+    { timeout: 10_000 },
+  ).catch(() => {});
   assert.equal(
     ((await page.locator('[data-testid="workgraph-scope"]').textContent()) ?? "").trim(),
-    "5 open items · 1 finished item hidden",
+    hiddenLine,
     "the panel says how much it shows and how much it hides",
   );
-  // The same default in the Outline: the completed child has no row.
+  // The same default in the Outline: no finished item has a row.
   await page.click('[data-testid="workgraph-view-toggle:tree"]');
   await page.waitForSelector(`[data-testid="workgraph-panel-item:${seeded.rootId}"]`, { timeout: 5_000 });
   assert.equal(await page.locator('[data-testid^="workgraph-panel-item:"]').count(), 5, "the outline lists the open work");
-  assert.equal(
-    await page.locator(`[data-testid="workgraph-panel-item:${seeded.completedId}"]`).count(),
-    0,
-    "the outline hides the finished item too",
-  );
+  for (const [status, id] of finished) {
+    assert.equal(await outlineRow(id).count(), 0, `the outline hides the ${status} item too`);
+  }
   // A status chip narrows both views; its goal stays as context.
   await page.click('[data-testid="workgraph-filter:blocked"]');
   await page.waitForFunction(
@@ -284,13 +322,29 @@ async function runBrowserChecks(page, baseUrl, seeded) {
   await page.click('[data-testid="workgraph-filters-clear"]');
   await page.click('[data-testid="workgraph-view-toggle:graph"]');
   await nodeCount(5);
-  // Asked for, the finished item is drawn with the others; the rest of the
-  // walk keeps it in view.
+  // Asked for, the finished items are drawn with the others, each with its
+  // own status.
   await page.click('[data-testid="workgraph-show-finished"]');
-  await nodeCount(6);
+  await nodeCount(8);
+  for (const [status, id] of finished) {
+    assert.equal(await graphNode(id).getAttribute("data-status"), status, `the ${status} item is drawn once finished items are shown`);
+  }
+  // The Outline lists them too, under their goal.
+  await page.click('[data-testid="workgraph-view-toggle:tree"]');
+  await page.waitForFunction(
+    () => document.querySelectorAll('[data-testid^="workgraph-panel-item:"]').length === 8,
+    null,
+    { timeout: 5_000 },
+  );
+  for (const [status, id] of finished) {
+    assert.equal(await outlineRow(id).getAttribute("data-status"), status, `the outline lists the ${status} item once finished items are shown`);
+  }
+  // Back in the Graph, the rest of the walk keeps the finished items in view.
+  await page.click('[data-testid="workgraph-view-toggle:graph"]');
+  await nodeCount(8);
 
-  assert.equal(await page.locator('[data-testid="workgraph-graph-node"]').count(), 6);
-  for (const status of ["in_progress", "completed", "blocked"]) {
+  assert.equal(await page.locator('[data-testid="workgraph-graph-node"]').count(), 8);
+  for (const status of ["in_progress", "completed", "blocked", "cancelled", "failed"]) {
     const count = await page
       .locator(`[data-testid="workgraph-graph-node"][data-status="${status}"]`)
       .count();
@@ -302,7 +356,7 @@ async function runBrowserChecks(page, baseUrl, seeded) {
   }
 
   // Containment, not parent lines: the goal heads its own frame and the
-  // five children sit inside it; only the blocks edge is drawn.
+  // seven children sit inside it; only the blocks edge is drawn.
   assert.equal(
     await page.locator(`[data-testid="workgraph-graph-frame:${seeded.rootId}"]`).count(),
     1,
@@ -310,8 +364,8 @@ async function runBrowserChecks(page, baseUrl, seeded) {
   );
   assert.equal(
     await page.locator(`[data-testid="workgraph-graph-node"][data-goal-id="${seeded.rootId}"]`).count(),
-    5,
-    "the five children carry their goal",
+    7,
+    "the seven children carry their goal",
   );
   const frameBox = await page.locator(`[data-testid="workgraph-graph-frame:${seeded.rootId}"]`).boundingBox();
   assert.ok(frameBox, "the goal frame has a box");
@@ -372,7 +426,7 @@ async function runBrowserChecks(page, baseUrl, seeded) {
   };
   const done = await figure("done");
   assert.equal(done.value, 1, `one item is done: ${done.text}`);
-  assert.ok(/of\s*6/.test(done.text), `of six items: ${done.text}`);
+  assert.ok(/of\s*8/.test(done.text), `of eight items: ${done.text}`);
   assert.equal((await figure("in_progress")).value, 1, "one item in progress");
   assert.equal((await figure("blocked")).value, 1, "one item blocked");
   const toFinish = await figure("to_finish");
@@ -508,7 +562,7 @@ async function runBrowserChecks(page, baseUrl, seeded) {
   }
   await page.click('[data-testid="workgraph-focus-exit"]');
   await focusBar.waitFor({ state: "detached", timeout: 5_000 });
-  await nodeCount(6);
+  await nodeCount(8);
 
   const screenshotPath = path.join(screenshotDir, "workgraph-graph.png");
   await page.screenshot({ path: screenshotPath, fullPage: true });

@@ -17,6 +17,11 @@
 //!   called now, which is `access_denied` and not `tool_not_found`;
 //! - the catalog view a host reads, which shows the exact catalog and a
 //!   source that is still connecting.
+//!
+//! A choice also leaves every tool definition as it is. It is applied above
+//! the tool sources of a build, to the form a catalog entry is offered in,
+//! so two sessions over one shared source, one with a choice and one
+//! without, list their own forms of the same definitions.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -39,18 +44,39 @@ const SLOW_SOURCE: &str = "slow-desk";
 /// One scripted tool call: its id, the tool and its arguments.
 type Call = (&'static str, &'static str, serde_json::Value);
 
+/// What a request carried for one tool: its name, its description and its
+/// input schema.
+type SentTool = (String, String, String);
+
 /// A scripted model. Each response takes the next step of the script and
-/// makes its tool calls; once the script is used up it answers `done`.
+/// makes its tool calls; once the script is used up it answers `done`. It
+/// records the tool definitions of every request it is sent.
 #[derive(Default)]
 struct ScriptedModel {
     script: Mutex<VecDeque<Vec<Call>>>,
+    seen: Mutex<Vec<Vec<SentTool>>>,
 }
 
 impl ScriptedModel {
     fn new(script: Vec<Vec<Call>>) -> Arc<Self> {
         Arc::new(Self {
             script: Mutex::new(script.into()),
+            seen: Mutex::default(),
         })
+    }
+
+    /// The tool definitions of the last request, by tool name.
+    fn last_request(&self) -> std::collections::BTreeMap<String, (String, String)> {
+        self.seen
+            .lock()
+            .unwrap()
+            .last()
+            .expect("a request")
+            .iter()
+            .map(|(name, description, schema)| {
+                (name.clone(), (description.clone(), schema.clone()))
+            })
+            .collect()
     }
 }
 
@@ -64,6 +90,19 @@ impl LlmClient for ScriptedModel {
     }
 
     fn stream<'a>(&'a self, request: &'a LlmRequest) -> meerkat_llm_core::LlmStream<'a> {
+        self.seen.lock().unwrap().push(
+            request
+                .tools
+                .iter()
+                .map(|tool| {
+                    (
+                        tool.name.to_string(),
+                        tool.description.clone(),
+                        tool.input_schema.to_string(),
+                    )
+                })
+                .collect(),
+        );
         let calls = self.script.lock().unwrap().pop_front().unwrap_or_default();
         let mut events = Vec::new();
         let stop_reason = if calls.is_empty() {
@@ -338,4 +377,180 @@ async fn the_catalog_view_shows_the_exact_catalog_and_a_connecting_source_under_
             "{label}: the control tools in the catalog"
         );
     }
+}
+
+/// An agent of the real factory over the shared `host` as its external
+/// tools, with `discovery` as its host's choice and `client` as its model.
+async fn agent_sharing(
+    host: Arc<dyn AgentToolDispatcher>,
+    discovery: ToolDiscovery,
+    client: Arc<ScriptedModel>,
+) -> DynAgent {
+    let mut build = AgentBuildConfig::new("claude-sonnet-4-5");
+    build.llm_client_override = Some(client);
+    build.external_tools = Some(host);
+    build.tool_discovery = discovery;
+    let factory =
+        AgentFactory::minimal().session_store(Arc::new(meerkat_store::MemoryStore::new()));
+    tokio::time::timeout(
+        Duration::from_mins(1),
+        factory.build_agent(build, &Config::default()),
+    )
+    .await
+    .expect("the build ends")
+    .expect("the build succeeds")
+}
+
+async fn turn(agent: &mut DynAgent) {
+    let result = tokio::time::timeout(
+        Duration::from_mins(1),
+        agent.run("prompt".to_string().into()),
+    )
+    .await
+    .expect("the run ends")
+    .expect("the run succeeds");
+    assert_eq!(result.text, "done");
+}
+
+/// A choice is applied above a build's tool sources and changes no tool
+/// definition, so a source that two sessions share is listed by each in its
+/// own form. One shared source holds a tool that never waits and three that
+/// may wait. The session under mode `inline` is sent all four with their
+/// definitions and no control tool; the session without a choice is sent
+/// the tool that never waits and the control tools. The definition of a
+/// tool both are sent is the same in both, and it is the source's own. The
+/// session without a choice then loads one of the tools that wait: it is
+/// sent that tool with the definition the other session is sent, and
+/// neither session's form has moved the other's.
+#[tokio::test]
+async fn sessions_over_one_source_list_their_own_forms_of_the_same_definitions() {
+    const STATUS: &str = "desk_status";
+    const COUNT: &str = "desk_count";
+    const WAITING: [&str; 3] = [READY, ASLEEP, COUNT];
+    let provenance = || meerkat_core::types::ToolProvenance {
+        kind: meerkat_core::types::ToolSourceKind::Callback,
+        source_id: "desk".into(),
+        artifact: None,
+    };
+    let deferrable = |name: &str, description: &str| {
+        let mut definition = ToolDef::new(name, description, json!({ "type": "object" }));
+        definition.provenance = Some(provenance());
+        ToolCatalogEntry::session_deferred(Arc::new(definition), true, provenance())
+    };
+    let shared: Arc<dyn AgentToolDispatcher> = Arc::new(HostCatalog {
+        entries: vec![
+            ToolCatalogEntry::session_inline(tool(STATUS, "Say whether the desk is open"), true),
+            deferrable(READY, "Look up an order by its number"),
+            deferrable(ASLEEP, "Refund an order"),
+            deferrable(COUNT, "Count the stock of an item"),
+        ],
+        pending: Vec::new(),
+    });
+    let own = |name: &str| {
+        shared
+            .tools()
+            .iter()
+            .find(|tool| tool.name.as_str() == name)
+            .map(|tool| (tool.description.clone(), tool.input_schema.to_string()))
+            .expect("a tool of the shared source")
+    };
+
+    let inline_model = ScriptedModel::new(Vec::new());
+    let mut inline = agent_sharing(
+        Arc::clone(&shared),
+        choice(Some(ToolDiscoveryMode::Inline), &[]),
+        inline_model.clone(),
+    )
+    .await;
+    let plain_model = ScriptedModel::new(vec![
+        Vec::new(),
+        vec![("load-1", "tool_catalog_load", json!({ "names": [ASLEEP] }))],
+    ]);
+    let mut plain = agent_sharing(
+        Arc::clone(&shared),
+        ToolDiscovery::default(),
+        plain_model.clone(),
+    )
+    .await;
+
+    // Each session's own form.
+    turn(&mut inline).await;
+    let sent_inline = inline_model.last_request();
+    turn(&mut plain).await;
+    let sent_plain = plain_model.last_request();
+    for name in WAITING {
+        assert_eq!(
+            sent_inline.get(name),
+            Some(&own(name)),
+            "under mode inline {name} is sent with the source's own definition"
+        );
+        assert!(
+            !sent_plain.contains_key(name),
+            "without a choice {name} waits: {:?}",
+            sent_plain.keys()
+        );
+    }
+    for name in CONTROL {
+        assert!(!sent_inline.contains_key(name), "{name} under mode inline");
+        assert!(sent_plain.contains_key(name), "{name} without a choice");
+    }
+    // A tool both are sent has one definition, the source's own.
+    assert_eq!(sent_inline.get(STATUS), Some(&own(STATUS)));
+    let sent_to_both = sent_plain
+        .iter()
+        .filter(|(name, _)| sent_inline.contains_key(*name))
+        .collect::<Vec<_>>();
+    assert!(
+        sent_to_both.iter().any(|(name, _)| name.as_str() == STATUS),
+        "{sent_to_both:?}"
+    );
+    for (name, definition) in sent_to_both {
+        assert_eq!(
+            Some(definition),
+            sent_inline.get(name),
+            "{name} has one definition in both sessions"
+        );
+    }
+
+    // The session without a choice loads a tool that waits.
+    turn(&mut plain).await;
+    let load = plain
+        .session()
+        .messages()
+        .iter()
+        .find_map(|message| match message {
+            Message::ToolResults { results, .. } => {
+                results.iter().find(|result| result.tool_use_id == "load-1")
+            }
+            _ => None,
+        })
+        .expect("a result for the scripted load");
+    assert!(
+        !load.is_error,
+        "the load is accepted: {}",
+        load.text_content()
+    );
+    turn(&mut plain).await;
+    let sent_plain = plain_model.last_request();
+    assert_eq!(
+        sent_plain.get(ASLEEP),
+        sent_inline.get(ASLEEP),
+        "a tool loaded on demand is sent with its full definition: {:?}",
+        sent_plain.keys()
+    );
+    for name in [READY, COUNT] {
+        assert!(
+            !sent_plain.contains_key(name),
+            "{name} still waits: {:?}",
+            sent_plain.keys()
+        );
+    }
+
+    // And the other session's form is where it was.
+    turn(&mut inline).await;
+    assert_eq!(
+        inline_model.last_request(),
+        sent_inline,
+        "the session under mode inline is sent what it was sent before"
+    );
 }

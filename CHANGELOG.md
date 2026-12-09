@@ -573,7 +573,15 @@ them.
   loses its condition host, a WorkGraph store that a host starts serving.
   The image generation tool's definition is still built at every listing:
   its description states what the host's planner documents at that moment.
-  No public API, wire form or stored form changes (`meerkat-tools`,
+  One thing a host that implements its own tool source can see: where that
+  source is wrapped in `CurrentSessionScheduleToolDispatcher` or
+  `CurrentSessionWorkGraphToolDispatcher`, the wrapper holds definition
+  objects of the source's latest listing (every one of a schedule source,
+  the wait and its status read of a WorkGraph source) until the next listing
+  replaces them, so between listings the source is no longer their only
+  holder (`Arc::get_mut` on one returns `None`). A definition the source
+  replaces with another object is shown built from the new one at the next
+  listing. No public API, wire form or stored form changes (`meerkat-tools`,
   `meerkat-schedule`, `meerkat-workgraph`).
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
@@ -751,6 +759,13 @@ them.
   Stores left in this state by earlier releases open again after the upgrade,
   without rewriting those records.
 
+- New durable session forks retain the source's committed inherited tool
+  ceiling. The ceiling and validated tool identities are written into the
+  child's visibility record in the fork commit and restored when the child is
+  built. An unprovable source restriction refuses the fork as an unsupported
+  request before a child session is written. Historical children and
+  already-committed planned children keep their existing records.
+
 - WebRTC and WebSocket token-admission guards now require a known token before
   selecting the consumed-token arm. This removes twenty guard overlaps while
   preserving the released 0.9.21 error priority, including for recovered states
@@ -770,6 +785,14 @@ them.
   on such a run and was cancelled; the `CI gate` requires the lane, so a
   cancelled floor fails the run whatever else passed. A push or a dispatch
   now gives the job 180 minutes, and a pull request keeps 60. CI only.
+
+- A push's `Rustdoc` job is no longer cancelled while a product's row is
+  still documenting. Such a row compiles the product's whole dependency
+  graph, which grows with the products: `Rustdoc (connect 1/2, 5 crates,
+  all features)` ended in 56 minutes on one push and was cancelled at the
+  job's 60 on the next with no finding printed, so the row gave no verdict.
+  The job, which runs on a push or a dispatch only, now has 90 minutes. CI
+  only.
 
 - A mob that is stopped or completed keeps its actor when a bound member host
   declares another capability record. Every status answer of a member host
@@ -1450,6 +1473,38 @@ them.
   memory in use" is printed on every runner as before, and on a runner with
   less than 48 GiB the warning is unchanged. CI only.
 
+- A seat whose first create failed is created at its next wake. From 0.9.7
+  through 0.9.21 a member that was seated and never built (a seat: its
+  session is created by its first wake, or by a start that builds every
+  member) could be left unable to start, on a session service with durable
+  stores, once the first create of its session had failed. The cause that
+  showed afterwards was not the one that ended the create: at the seat's
+  next wake, and at every later start, the member was recorded broken with
+  `session '<id>' has durable authority or lifecycle rows but no
+  materializable body`. A restart cleared the broken status, and the next
+  wake broke the member again.
+  - What made it: a session's create comes after the mob has prepared the
+    session's runtime registration. A create that fails is rolled back, the
+    rollback unregisters that registration, and the unregister writes the
+    lifecycle row of the session's runtime, which is never deleted. The
+    seat's restore then read durable rows with no body as a lost session
+    and refused it, before it reached the create of a seat's session.
+  - Who met it: a seat whose first wake met a cause that ends the wake for
+    a retry (for example a session store that could not serve the write),
+    whose caller was told to ask again, and whose next wake then broke it;
+    and a seat that a start could not build, for the session limit
+    (`Max sessions reached`) or any other cause, which no later start
+    could build either.
+  - Now the restore of a seat that MobMachine records as unborn goes on to
+    the seat's first create when the session's owner holds nothing of the
+    session but that lifecycle row: no session authority, no catalog
+    entry, and a runtime that is neither retired nor destroyed. A session
+    that was created and whose body is gone is refused as before. A seat
+    that an earlier release left in this state is created by its next wake,
+    or built by the next start, once the mob runs on this release.
+  - Not affected: a session service that keeps no durable sessions. Its
+    restore reads no resume verdict and creates the seat's session.
+
 - A candidate launch of a mob (a composition that does not speak for it,
   `MobCompositionAuthority::NonAuthoritative`) no longer reconciles the mob's
   identity intents. From 0.9.7, where candidate compositions arrived, through
@@ -1556,9 +1611,19 @@ them.
   before and ends no call. The first such line of a connection is now
   logged as a warning with the server's name and the line's size, and
   nothing of the line; later ones are logged at debug, as all of them were.
-  Servers reached over streamable HTTP or SSE are not changed. For a Rust
+  Over streamable HTTP and SSE the same holds. An answer with such a key
+  ends its call at once with the same text. So does any other answer this
+  host cannot decode where it decodes the answer itself: a streamable HTTP
+  JSON body, which until now failed its call with the transport's own
+  text, and an SSE message event, which was dropped while its call waited.
+  On a streamable HTTP event stream, an event without such a key that
+  cannot be decoded for another reason is still dropped, and its call ends
+  at its time limit. An event that names no request ends no call and is
+  logged as such a line is; a JSON body that names no request, or another
+  request than the one it answers, fails its call as before. For a Rust
   host, `ReservedJsonKey::in_request_bytes` (`meerkat-core`) is new: the
-  check for such a key in the bytes of JSON text, before the text is parsed.
+  check for such a key in the bytes of JSON text, before the text is
+  parsed.
 
 - Destroying a session whose runtime registration holds no runtime binding
   no longer announces a destroyed runtime. `MeerkatMachine` answered

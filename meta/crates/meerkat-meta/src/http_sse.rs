@@ -622,6 +622,27 @@ fn map_runtime_error(error: MobRuntimeError) -> (StatusCode, Json<Value>) {
         MobRuntimeError::Mob(MobError::SessionError(SessionError::Unsupported(_))) => {
             http_error(StatusCode::UNPROCESSABLE_ENTITY, "unsupported")
         }
+        // A member host that took no connection was sent nothing. The answer
+        // is Core's own name for it, with the host: the request can be made
+        // again once the host answers at its address, which a bare
+        // `internal_server_error` does not say.
+        MobRuntimeError::Mob(MobError::HostUnreachable { host_id, .. }) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "host_unavailable",
+                "host": host_id,
+            })),
+        ),
+        // A send that made no connection to its peer sent nothing either:
+        // Core's own name and reason for it, with the transport's text.
+        MobRuntimeError::Mob(MobError::CommsError(SendError::Transport(detail))) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "peer_unreachable",
+                "reason": "transport_error",
+                "detail": detail,
+            })),
+        ),
         // An ambiguous delivery must not be rendered as a plain failure. The
         // envelope may already be on the receiver's queue, so "retry" - the
         // action a bare `internal_server_error` invites - is the one unsafe

@@ -2005,6 +2005,33 @@ fn test_resume_authority_from_atomic_snapshot(
     })
 }
 
+/// The rejection a persistent owner issues for a session that is archived
+/// while its runtime is running: archived and not revivable yet, a refusal
+/// the owner issues as one that may change once the runtime rests. It is not
+/// a changed durable authority.
+fn archived_not_revivable_while_running(
+    session_id: &SessionId,
+    authority: SessionResumeAuthority,
+) -> super::session_service::SessionResumeRejection {
+    let runtime_state = Some(meerkat_runtime::RuntimeState::Running);
+    super::session_service::SessionResumeRejection {
+        session_id: session_id.clone(),
+        lifecycle: super::session_service::SessionResumeLifecycle::Archived {
+            revivable: false,
+            runtime_state,
+            head_revision: authority.head_revision(),
+        },
+        authority: Box::new(authority),
+        kind: super::session_service::ResumeRejectionKind::ArchivedNotRevivable,
+        detail: format!(
+            "durable session '{session_id}' is archived and not revivable from runtime state \
+             running; the transcript is intact and preserved"
+        ),
+        runtime_state,
+        terminality: super::session_service::ResumeVerdictTerminality::TransientRetryable,
+    }
+}
+
 struct AtomicInFlightGuard<'a>(&'a AtomicU64);
 
 impl Drop for AtomicInFlightGuard<'_> {
@@ -2259,6 +2286,16 @@ struct MockSessionService {
     /// resume preparation seam.
     prepared_resume_sessions: RwLock<HashMap<SessionId, Session>>,
     resume_prepare_calls: AtomicU64,
+    /// How many more resume body loads of each session a store-only write
+    /// commits during ([`Self::write_during_next_resume_loads_of`]).
+    resume_load_writes_remaining: std::sync::Mutex<HashMap<SessionId, u64>>,
+    /// How many more resume verdicts of each session a store-only write
+    /// commits right after ([`Self::write_after_next_resume_verdicts_of`]).
+    resume_verdict_writes_remaining: std::sync::Mutex<HashMap<SessionId, u64>>,
+    /// Sessions whose resume verdict is answered as archived and not
+    /// revivable yet
+    /// ([`Self::answer_resume_verdicts_as_archived_not_revivable`]).
+    resume_verdicts_archived_not_revivable: std::sync::Mutex<HashSet<SessionId>>,
     keep_alive_notifiers: RwLock<HashMap<SessionId, Arc<tokio::sync::Notify>>>,
     /// Sessions whose keep-alive turn has entered its wait: the runtime has
     /// the turn's run current (see [`Self::wait_keep_alive_turn_entered`]).
@@ -2773,6 +2810,9 @@ impl MockSessionService {
             next_persisted_session_revision: AtomicU64::new(1),
             prepared_resume_sessions: RwLock::new(HashMap::new()),
             resume_prepare_calls: AtomicU64::new(0),
+            resume_load_writes_remaining: std::sync::Mutex::new(HashMap::new()),
+            resume_verdict_writes_remaining: std::sync::Mutex::new(HashMap::new()),
+            resume_verdicts_archived_not_revivable: std::sync::Mutex::new(HashSet::new()),
             keep_alive_notifiers: RwLock::new(HashMap::new()),
             keep_alive_turns_entered: tokio::sync::watch::Sender::new(HashSet::new()),
             session_comms_names: RwLock::new(HashMap::new()),
@@ -4043,6 +4083,65 @@ impl MockSessionService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id.clone(), count);
+    }
+
+    /// Commit a store-only write of `session_id` during each of its next
+    /// `count` resume body loads, as a persistent owner's store-only write
+    /// of a dormant session does (an operator-instruction record, say): the
+    /// store issues the session a new revision, so the observations that
+    /// bracket the load differ. `0` ends it.
+    fn write_during_next_resume_loads_of(&self, session_id: &SessionId, count: u64) {
+        self.resume_load_writes_remaining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), count);
+    }
+
+    /// Commit a store-only write of `session_id` right after each of its
+    /// next `count` resume verdicts, as
+    /// [`Self::write_during_next_resume_loads_of`] does during a load: the
+    /// session's revision moves between the verdict and the provision that
+    /// checks it again. `0` ends it.
+    fn write_after_next_resume_verdicts_of(&self, session_id: &SessionId, count: u64) {
+        self.resume_verdict_writes_remaining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), count);
+    }
+
+    /// Answer every resume verdict of `session_id` as a persistent owner
+    /// answers a session that is archived while its runtime is not at rest
+    /// ([`archived_not_revivable_while_running`]).
+    fn answer_resume_verdicts_as_archived_not_revivable(&self, session_id: &SessionId) {
+        self.resume_verdicts_archived_not_revivable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone());
+    }
+
+    /// Take one of the store-only writes `remaining` still owes `session_id`
+    /// and commit it: the session's document stands and its revision moves.
+    async fn commit_owed_resume_write(
+        &self,
+        remaining: &std::sync::Mutex<HashMap<SessionId, u64>>,
+        session_id: &SessionId,
+    ) {
+        let owed = {
+            let mut remaining = remaining
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match remaining.get_mut(session_id) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if owed {
+            let _authority_guard = self.resume_authority_gate.lock().await;
+            self.issue_persisted_session_revision(session_id).await;
+        }
     }
 
     fn fail_next_session_read_as_absent(&self) {
@@ -6738,10 +6837,25 @@ impl MobSessionService for MockSessionService {
                 .insert(session_id.clone(), prepared);
             self.issue_persisted_session_revision(session_id).await;
         }
-        super::session_service::materialize_nonpersistent_session_resume_verdict_unchecked(
-            self, session_id,
-        )
-        .await
+        let archived_not_revivable = self
+            .resume_verdicts_archived_not_revivable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(session_id);
+        if archived_not_revivable {
+            let authority = self.observe_session_resume_authority(session_id).await?;
+            return Ok(super::session_service::SessionResumeVerdict::Rejected(
+                archived_not_revivable_while_running(session_id, authority),
+            ));
+        }
+        let verdict =
+            super::session_service::materialize_nonpersistent_session_resume_verdict_unchecked(
+                self, session_id,
+            )
+            .await;
+        self.commit_owed_resume_write(&self.resume_verdict_writes_remaining, session_id)
+            .await;
+        verdict
     }
 
     async fn observe_session_resume_authority(
@@ -6807,13 +6921,16 @@ impl MobSessionService for MockSessionService {
         &self,
         session_id: &SessionId,
     ) -> Result<ResumeSessionLoad, SessionError> {
-        if let Some(session) = self.load_persisted_session(session_id).await? {
-            return Ok(ResumeSessionLoad::Active(Box::new(session)));
-        }
-        if let Some(session) = self.load_revivable_retired_session(session_id).await? {
-            return Ok(ResumeSessionLoad::Revivable(Box::new(session)));
-        }
-        Ok(ResumeSessionLoad::Absent)
+        let load = if let Some(session) = self.load_persisted_session(session_id).await? {
+            ResumeSessionLoad::Active(Box::new(session))
+        } else if let Some(session) = self.load_revivable_retired_session(session_id).await? {
+            ResumeSessionLoad::Revivable(Box::new(session))
+        } else {
+            ResumeSessionLoad::Absent
+        };
+        self.commit_owed_resume_write(&self.resume_load_writes_remaining, session_id)
+            .await;
+        Ok(load)
     }
 
     async fn fork_persisted_session(
@@ -87718,8 +87835,17 @@ async fn test_revival_failure_is_typed_terminal_without_retry_loop() {
         .await
         .expect("discard live session");
     // The durable snapshot is present (revival is authorized), but the
-    // re-materialization fails.
-    service.set_create_session_failure(&bridge_session_id).await;
+    // re-materialization fails, and with a store failure that does not
+    // clear on its own: the store cannot decode what it holds. (A store that
+    // cannot serve the build now ends the revival for a retry instead, and
+    // the member stays dormant: see `retryable_restore_rows`.)
+    service
+        .set_create_session_failure_error(&bridge_session_id, || {
+            SessionError::Store(Box::new(meerkat_core::SessionStoreError::Serialization(
+                "mock create_session failure".to_string(),
+            )))
+        })
+        .await;
 
     let error = handle
         .member(&AgentIdentity::from("w-1"))

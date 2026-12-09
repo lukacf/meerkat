@@ -373,6 +373,50 @@ them.
   a host that keeps those records: its inputs are then ended as interrupted
   and the model is told. Documentation only: no behaviour changes.
 
+- A durable mob member whose restore cannot finish now, for a cause that
+  clears on its own, is retried and is no longer recorded broken. Three
+  causes at the member's provision are read that way from this release: the
+  member's stored session was written while the member was being resumed,
+  the session answered busy, and the session's store could not serve the
+  build now. A store failure of unknown kind (one whose source is no typed
+  session store error) counts as a store that cannot serve now.
+  - The written session is the case that was met. A mob records an operator
+    instruction in a dormant member's session without waking it. When such
+    a record, or any other store-only write of the session, committed after
+    the member's resume had read the session and before its provision, the
+    wake failed with "durable authority changed during resume
+    materialization", the member was held broken, and every later wake
+    answered the same `MemberRestoreFailed` until the process was
+    restarted. A resume now reads again: the session's resume preparation
+    observes and loads again when the two observations around its body
+    differ, and the member's restore takes a fresh resume verdict when its
+    provision finds the authority moved, each a bounded number of times
+    within the one wake. The wake that met the write makes the member ready
+    from the session as written, and an instruction recorded meanwhile is
+    in the built session, written once. Only a session that is written
+    again under every verdict ends its wake for a retry.
+  - What a caller gets: the retryable `MemberWakeRefused`
+    (`resume_gate_unavailable`). The member is dormant, not broken, and its
+    next wake starts clean, in the same process. The same holds at a mob
+    start and on the lift of a stopped mob. The refusal names no cause.
+  - Such a member is retried without end. The mob wakes a member that owes
+    boot work again after 1 s, doubling up to once a minute
+    (`MobBuilder::with_member_wake_retry_backoff`), and every delivery to
+    the member wakes it too. A cause that never clears (a store that fails
+    for good with an error of unknown kind, for one) used to become the
+    member's recorded failure at its first wake. Now every wake of that
+    member is refused for a retry, and the member is never listed broken.
+  - Where the cause is shown: the host's log. Each restore that ends for a
+    retry writes one WARN line with the member, the cause
+    (`RestoreUnavailable`, `ResumeAuthorityMoved` or
+    `SeatCreateUnavailable`) and the error's text; these lines were INFO.
+    One retry stays at INFO: the one the host itself asked for (a build
+    preparation it answered with a retry).
+  - Unchanged: a provision refused because another runtime owner hosts the
+    session breaks the member, and so do a store failure that does not
+    clear on its own (stored state that cannot be decoded, for one) and
+    every other resume refusal.
+
 - **The self-tests that run on every CI event fit a pull request's budget
   again.** The two jobs that run the planner's self-tests on every event
   (`make ci-lanes-selftest`, `make path-classifier-selftest`) had grown to

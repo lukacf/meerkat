@@ -746,6 +746,9 @@ machine-verify-exclusivity: xtask-build
 			$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
 			--test artifacts_semantic_model exclusivity_ && \
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
+			--test structural_enum_domains structural_enum_domains_preserve_values_and_reject_marker_erasure && \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
 			--lib exclusivity_tlc_oom_is_a_visible_failure; \
 	fi

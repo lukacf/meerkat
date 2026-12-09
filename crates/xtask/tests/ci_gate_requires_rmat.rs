@@ -1519,6 +1519,7 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         .as_array()
         .expect("groups");
     let mut semantic_calls = 0;
+    let mut structural_enum_calls = 0;
     let mut oom_calls = 0;
     let mut claim_calls = 0;
     let mut kickoff_calls = 0;
@@ -1548,6 +1549,11 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         let semantic = calls
             .matches("--test artifacts_semantic_model exclusivity_")
             .count();
+        let structural_enums = calls
+            .matches("--test structural_enum_domains structural_enum_domains_preserve_values_and_reject_marker_erasure")
+            .count();
+        assert_eq!(structural_enums, usize::from(name == "session_document"));
+        structural_enum_calls += structural_enums;
         let oom = calls
             .matches("--lib exclusivity_tlc_oom_is_a_visible_failure")
             .count();
@@ -1640,9 +1646,10 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     assert_eq!(live_token_calls, 1);
     assert_eq!(submit_rejection_calls, 1);
     assert_eq!(finite_approval_calls, 1);
+    assert_eq!(structural_enum_calls, 1);
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 15);
+    assert_eq!(all.matches("nextest run").count(), 16);
     run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
     run("meerkat", "recovery_cancellation_tlc_controls", false);
     run("meerkat", "image_terminal_tlc_controls", false);
@@ -1659,6 +1666,9 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     run("workgraph", "workgraph_claim_witness_tlc_controls", false);
     assert!(!run("workgraph", "", true).contains("nextest run"));
     let failed = run("session_document", "artifacts_semantic_model", false);
+    assert!(!failed.contains("structural_enum_domains"));
+    assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
+    let failed = run("session_document", "structural_enum_domains", false);
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     run(
         "session_document",

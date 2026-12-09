@@ -4165,6 +4165,19 @@ async fn run_member_readiness_step(
     drain_required: bool,
 ) -> Result<(), MobError> {
     let work = async {
+        #[cfg(test)]
+        wait_for_bounded_readiness_release_for_test(
+            &context.mob_id,
+            agent_identity,
+            BoundedReadinessHoldPoint::BeforeWork,
+        )
+        .await;
+        #[cfg(test)]
+        if bounded_readiness_fault_for_test(&context.mob_id, agent_identity) {
+            return Err(MobError::Internal(
+                "injected member readiness failure".to_string(),
+            ));
+        }
         match stage {
             super::state::LifecycleProgressStage::AutonomousRuntimeReadiness => {
                 context
@@ -4181,6 +4194,17 @@ async fn run_member_readiness_step(
                     .await
             }
         }
+    };
+    #[cfg(test)]
+    let work = async {
+        let result = work.await;
+        wait_for_bounded_readiness_release_for_test(
+            &context.mob_id,
+            agent_identity,
+            BoundedReadinessHoldPoint::AfterWork,
+        )
+        .await;
+        result
     };
     match tokio::time::timeout(
         RESUME_MEMBER_READINESS_BOUND,
@@ -4203,6 +4227,128 @@ async fn run_member_readiness_step(
                 pending_member_ids: vec![AgentIdentity::from(agent_identity.as_str())],
             })
         }
+    }
+}
+
+/// Test seam: members whose bounded readiness step
+/// ([`run_member_readiness_step`]) answers a failure of its own, which is
+/// not its bound, after the first `skip` steps (the third member of an
+/// entry).
+#[cfg(test)]
+static BOUNDED_READINESS_FAULTS_FOR_TEST: std::sync::Mutex<Vec<(MobId, AgentIdentity, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Make the bounded readiness step of `identity` in mob `mob_id` answer a
+/// failure of its own, after its first `skip` steps: every later step of
+/// the member fails the same way.
+#[cfg(test)]
+pub(in crate::runtime) fn fail_bounded_member_readiness_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+    skip: usize,
+) {
+    BOUNDED_READINESS_FAULTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((mob_id.clone(), identity.clone(), skip));
+}
+
+#[cfg(test)]
+fn bounded_readiness_fault_for_test(mob_id: &MobId, identity: &AgentIdentity) -> bool {
+    let mut faults = BOUNDED_READINESS_FAULTS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match faults
+        .iter_mut()
+        .find(|(fault_mob, fault_identity, _)| fault_mob == mob_id && fault_identity == identity)
+    {
+        Some((_, _, skip)) if *skip > 0 => {
+            *skip -= 1;
+            false
+        }
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Test seam: members whose bounded readiness step
+/// ([`run_member_readiness_step`]) waits until the test releases it, so a
+/// row can hold one member's readiness past
+/// [`RESUME_MEMBER_READINESS_BOUND`]. An entry lets its first `skip` steps
+/// through and holds every later one at its `point`.
+#[cfg(test)]
+static BOUNDED_READINESS_HOLDS_FOR_TEST: std::sync::Mutex<Vec<BoundedReadinessHoldForTest>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Where a held bounded readiness step waits.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum BoundedReadinessHoldPoint {
+    /// Before the step does any of its work.
+    BeforeWork,
+    /// After the step did all of its work, before it answers.
+    AfterWork,
+}
+
+#[cfg(test)]
+struct BoundedReadinessHoldForTest {
+    mob_id: MobId,
+    identity: AgentIdentity,
+    point: BoundedReadinessHoldPoint,
+    /// The steps still let through before the hold applies.
+    skip: usize,
+    released: crate::tokio::sync::watch::Receiver<bool>,
+}
+
+/// Hold the bounded readiness step of `identity` in mob `mob_id` at `point`,
+/// after its first `skip` steps, until the returned sender sends `true`.
+#[cfg(test)]
+pub(in crate::runtime) fn hold_bounded_member_readiness_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+    skip: usize,
+    point: BoundedReadinessHoldPoint,
+) -> crate::tokio::sync::watch::Sender<bool> {
+    let (released_tx, released_rx) = crate::tokio::sync::watch::channel(false);
+    BOUNDED_READINESS_HOLDS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(BoundedReadinessHoldForTest {
+            mob_id: mob_id.clone(),
+            identity: identity.clone(),
+            point,
+            skip,
+            released: released_rx,
+        });
+    released_tx
+}
+
+#[cfg(test)]
+async fn wait_for_bounded_readiness_release_for_test(
+    mob_id: &MobId,
+    identity: &AgentIdentity,
+    point: BoundedReadinessHoldPoint,
+) {
+    let held = {
+        let mut holds = BOUNDED_READINESS_HOLDS_FOR_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        holds
+            .iter_mut()
+            .find(|hold| {
+                &hold.mob_id == mob_id && &hold.identity == identity && hold.point == point
+            })
+            .and_then(|hold| {
+                if hold.skip > 0 {
+                    hold.skip -= 1;
+                    None
+                } else {
+                    Some(hold.released.clone())
+                }
+            })
+    };
+    if let Some(mut released) = held {
+        let _ = released.wait_for(|released| *released).await;
     }
 }
 
@@ -6444,6 +6590,23 @@ fn record_startup_recovery_failure_for_test(mob_id: &MobId, member: &AgentIdenti
 #[cfg(test)]
 pub(super) fn startup_recovery_failures_for_test(mob_id: &MobId, member: &AgentIdentity) -> u64 {
     STARTUP_RECOVERY_FAILURES_FOR_TEST
+        .lock()
+        .ok()
+        .and_then(|counts| counts.get(&(mob_id.clone(), member.clone())).copied())
+        .unwrap_or_default()
+}
+
+/// How many times a member's readiness step that outlasted its bound left
+/// the member wakeable (not broken), per mob.
+#[cfg(test)]
+static READINESS_BOUND_WAKEABLE_FOR_TEST: std::sync::Mutex<BTreeMap<(MobId, AgentIdentity), u64>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Test read: how many times `member`'s readiness step in `mob_id` outlasted
+/// its bound and left the member wakeable.
+#[cfg(test)]
+pub(super) fn readiness_bound_wakeable_for_test(mob_id: &MobId, member: &AgentIdentity) -> u64 {
+    READINESS_BOUND_WAKEABLE_FOR_TEST
         .lock()
         .ok()
         .and_then(|counts| counts.get(&(mob_id.clone(), member.clone())).copied())

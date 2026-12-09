@@ -105,6 +105,8 @@ impl meerkat_client::LlmClient for BindingProbeClient {
 #[derive(Default)]
 struct BindingCustomizer {
     auth_binding: Mutex<Option<meerkat_core::AuthBindingRef>>,
+    /// The one member the binding is named for; every member when `None`.
+    only: Mutex<Option<AgentIdentity>>,
     pause: Mutex<Option<CustomizerPause>>,
 }
 
@@ -118,6 +120,13 @@ struct CustomizerPause {
 impl BindingCustomizer {
     fn name_binding(&self, binding: meerkat_core::AuthBindingRef) {
         *self.auth_binding.lock().expect("auth binding") = Some(binding);
+    }
+
+    /// [`Self::name_binding`] for `member` alone: every other member keeps
+    /// the binding it has.
+    fn name_binding_for(&self, member: &AgentIdentity, binding: meerkat_core::AuthBindingRef) {
+        *self.only.lock().expect("only") = Some(member.clone());
+        self.name_binding(binding);
     }
 
     /// Pause the next customization. The receiver resolves once the
@@ -146,7 +155,13 @@ impl SpawnMemberCustomizer for BindingCustomizer {
             let _ = pause.asked.send(());
             let _ = pause.release.recv_timeout(WAIT);
         }
-        if let Some(binding) = self.auth_binding.lock().expect("auth binding").clone() {
+        let named = self
+            .only
+            .lock()
+            .expect("only")
+            .as_ref()
+            .is_none_or(|only| only == &spec.identity);
+        if named && let Some(binding) = self.auth_binding.lock().expect("auth binding").clone() {
             spec.auth_binding = Some(binding);
         }
         Ok(())
@@ -185,6 +200,11 @@ struct LiftFixture {
 
 impl LiftFixture {
     async fn new(label: &str) -> Self {
+        Self::with_builder(label, |builder| builder).await
+    }
+
+    /// [`Self::new`], with `configure` applied to the mob's builder.
+    async fn with_builder(label: &str, configure: impl FnOnce(MobBuilder) -> MobBuilder) -> Self {
         let root = tempfile::Builder::new()
             .prefix("meerkat-lift-binding-")
             .tempdir()
@@ -228,13 +248,15 @@ impl LiftFixture {
             Arc::new(meerkat_store::MemoryBlobStore::new()),
         ));
         let customizer = Arc::new(BindingCustomizer::default());
-        let handle = MobBuilder::new(lift_definition(label), MobStorage::in_memory())
-            .with_session_service(service.clone())
-            .with_default_llm_client(Arc::new(client.clone()))
-            .with_spawn_member_customizer(customizer.clone())
-            .create()
-            .await
-            .expect("create the mob");
+        let handle = configure(
+            MobBuilder::new(lift_definition(label), MobStorage::in_memory())
+                .with_session_service(service.clone())
+                .with_default_llm_client(Arc::new(client.clone()))
+                .with_spawn_member_customizer(customizer.clone()),
+        )
+        .create()
+        .await
+        .expect("create the mob");
         Self {
             _root: root,
             handle,
@@ -771,4 +793,623 @@ async fn a_run_queued_while_stopped_starts_on_the_new_binding_after_a_stalled_li
         "every model request of the queued run ran on the binding the lift named: {requests:?}"
     );
     stalled.fixture.finish().await;
+}
+
+/// A run queued while the mob was stopped is not lost to a slow host at the
+/// lift, and does not run twice. The lift rebuilds the member on the binding
+/// its request names, and the rebuilt registration recovers the queued
+/// input. The rebuilt member's own readiness step is held past its bound:
+/// the member is not broken for it, and nothing the lift built is released,
+/// so the registration keeps the input it recovered. The lift releases the
+/// run starts before the members' readiness is settled, so the input's run
+/// starts while the member's own step is still running, before the
+/// member's next wake. It runs once: one model request in all, counted
+/// before that wake and after it, and the input's durable receipt is a
+/// completed run, not a stopped one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_queued_while_stopped_runs_once_after_the_rebuilt_members_readiness_outlasts_its_bound()
+ {
+    use meerkat_runtime::service_ext::SessionServiceRuntimeExt as _;
+
+    let fixture = LiftFixture::new("lift-queued-bound").await;
+    let member = fixture.spawn("lift-queued-bound-member").await;
+    let session = fixture.session(&member).await;
+    let binding = configured_openai_binding();
+    fixture.client.probe(BindingProbe {
+        service: fixture.service.clone(),
+        member: member.clone(),
+        session: session.clone(),
+        binding: binding.clone(),
+    });
+
+    tokio::time::timeout(WAIT, fixture.handle.stop())
+        .await
+        .expect("the stop answers")
+        .expect("stop the mob");
+    let runtime = MobSessionService::acquire_runtime_adapter(&*fixture.service, None)
+        .expect("the service's runtime")
+        .expect("a runtime-backed service");
+    let (admitted, _completion) = runtime
+        .accept_input_with_completion(
+            &session,
+            meerkat_runtime::Input::Prompt(meerkat_runtime::PromptInput::new(
+                "queued while the mob is stopped",
+                None,
+            )),
+        )
+        .await
+        .expect("the member's runtime admits the input while the mob is stopped");
+    let meerkat_runtime::AcceptOutcome::Accepted { input_id, .. } = admitted else {
+        panic!("the input is queued: {admitted:?}");
+    };
+    assert!(
+        fixture.client.requests().is_empty(),
+        "no run starts while the mob is stopped"
+    );
+    fixture.customizer.name_binding(binding.clone());
+
+    // The rebuilt member's own readiness step is held past its bound.
+    let mob_id = fixture.handle.mob_id().clone();
+    let hold = crate::runtime::actor::hold_bounded_member_readiness_for_test(
+        &mob_id,
+        &member,
+        0,
+        crate::runtime::actor::BoundedReadinessHoldPoint::BeforeWork,
+    );
+    // A lift whose member is held runs out its progress budget first: it is
+    // asked again, as a host asks.
+    fixture.lift().await;
+    let key = mob_dsl::AgentIdentity::from_domain(&member);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let wakeable =
+                crate::runtime::actor::readiness_bound_wakeable_for_test(&mob_id, &member);
+            let broken = fixture
+                .handle
+                .machine_state_watch_rx
+                .borrow()
+                .member_restore_failures
+                .contains_key(&key);
+            if wakeable > 0 || broken {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the rebuilt member's readiness step ends at its bound and its outcome is applied");
+    let status = fixture
+        .handle
+        .member_status(&member)
+        .await
+        .expect("the member's status");
+    assert_ne!(
+        status.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "a readiness step that outlasts its bound never breaks the member: {status:?}"
+    );
+
+    // The lift releases the run starts its stop held before the members'
+    // readiness is settled, so the queued run starts on the rebuilt
+    // registration while the member's own step is still running: it has
+    // started before the member's next wake, while the machine holds the
+    // member waking or, after the bound, dormant. The bound neither ends it
+    // nor repeats it.
+    let before_the_wake = fixture.wait_requests(1).await;
+    assert_eq!(
+        before_the_wake.len(),
+        1,
+        "the queued run started once before the member's next wake: {before_the_wake:?}"
+    );
+
+    // The slow step would finish now. The member's next wake (its owed
+    // retry, or this one) binds the registration the lift rebuilt.
+    let _ = hold.send(true);
+    tokio::time::timeout(WAIT, fixture.handle.ensure_member_live(&member))
+        .await
+        .expect("the member's next wake answers")
+        .expect("the member's next wake makes it live");
+    let requests = fixture.wait_requests(1).await;
+    assert!(
+        requests.iter().all(|on_binding| *on_binding),
+        "the queued run ran on the binding the lift names: {requests:?}"
+    );
+    let receipt = tokio::time::timeout(WAIT, async {
+        loop {
+            match runtime.input_terminal_completion(&session, &input_id).await {
+                Ok(Some(outcome)) => return outcome,
+                Ok(None) => tokio::time::sleep(Duration::from_millis(20)).await,
+                Err(error) => panic!("the queued input has no receipt: {error:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the queued input reaches its receipt");
+    assert!(
+        matches!(receipt, meerkat_runtime::CompletionOutcome::Completed(_)),
+        "the queued input's receipt is a completed run: {receipt:?}"
+    );
+    // Not twice: no further model request follows the run's end.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let requests = fixture.client.requests();
+    assert_eq!(requests.len(), 1, "the queued input ran once: {requests:?}");
+    fixture.finish().await;
+}
+
+/// Two wired members of a mob stopped in this process, lifted with the
+/// recipient's own readiness step held at its bound: what the rows of a
+/// peer's message to such a member act on.
+struct BoundAtLift {
+    fixture: LiftFixture,
+    sender: AgentIdentity,
+    recipient: AgentIdentity,
+    /// The recipient's session.
+    session: SessionId,
+    /// Lets the recipient's held step go.
+    hold: tokio::sync::watch::Sender<bool>,
+}
+
+impl BoundAtLift {
+    /// The lift rebuilds both members (the host names another binding while
+    /// the mob is stopped). The recipient's own readiness step is held at
+    /// `point` past its bound; the sender's passes. Answers once the lift
+    /// answered and the bound's outcome for the recipient is applied. The
+    /// mob's owed wake retry does not fire within a row, so the recipient is
+    /// seen as the bound left it.
+    async fn new(label: &str, point: crate::runtime::actor::BoundedReadinessHoldPoint) -> Self {
+        let fixture = LiftFixture::with_builder(label, |builder| {
+            builder.with_member_wake_retry_backoff(Duration::from_mins(10), Duration::from_mins(10))
+        })
+        .await;
+        let sender = fixture.spawn(&format!("{label}-sender")).await;
+        let recipient = fixture.spawn(&format!("{label}-recipient")).await;
+        tokio::time::timeout(WAIT, fixture.handle.wire(sender.clone(), recipient.clone()))
+            .await
+            .expect("the wire answers")
+            .expect("wire the members");
+        let session = fixture.session(&recipient).await;
+        tokio::time::timeout(WAIT, fixture.handle.stop())
+            .await
+            .expect("the stop answers")
+            .expect("stop the mob");
+        fixture.customizer.name_binding(configured_openai_binding());
+
+        let mob_id = fixture.handle.mob_id().clone();
+        let hold = crate::runtime::actor::hold_bounded_member_readiness_for_test(
+            &mob_id, &recipient, 0, point,
+        );
+        fixture.lift().await;
+        let key = mob_dsl::AgentIdentity::from_domain(&recipient);
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let wakeable =
+                    crate::runtime::actor::readiness_bound_wakeable_for_test(&mob_id, &recipient);
+                let broken = fixture
+                    .handle
+                    .machine_state_watch_rx
+                    .borrow()
+                    .member_restore_failures
+                    .contains_key(&key);
+                if wakeable > 0 || broken {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the recipient's readiness step ends at its bound and its outcome is applied");
+        fixture.wait_live(&sender).await;
+        Self {
+            fixture,
+            sender,
+            recipient,
+            session,
+            hold,
+        }
+    }
+
+    fn residency(&self, identity: &AgentIdentity) -> Option<mob_dsl::MemberMaterializationPhase> {
+        self.fixture
+            .handle
+            .machine_state_watch_rx
+            .borrow()
+            .member_materialization
+            .get(&mob_dsl::AgentIdentity::from_domain(identity))
+            .copied()
+    }
+
+    async fn comms(&self, identity: &AgentIdentity) -> Arc<dyn CoreCommsRuntime> {
+        let session = self.fixture.session(identity).await;
+        self.fixture
+            .service
+            .comms_runtime(&session)
+            .await
+            .expect("a live session's comms runtime")
+    }
+
+    /// A raw peer message from the sender's own comms runtime to the
+    /// recipient: what a member's own send is to the registry.
+    async fn peer_send(&self, body: &str) -> Result<SendReceipt, SendError> {
+        let comms = self.comms(&self.sender).await;
+        let name = super::actor::render_member_comms_name(
+            self.fixture.handle.mob_id().as_str(),
+            "worker",
+            self.recipient.as_str(),
+        )
+        .expect("member comms name");
+        let route = test_peer_route(&*comms, &name).await;
+        tokio::time::timeout(
+            WAIT,
+            CoreCommsRuntime::send(
+                &*comms,
+                CommsCommand::PeerMessage {
+                    objective_id: None,
+                    content_taint: None,
+                    to: route,
+                    body: body.to_string(),
+                    blocks: None,
+                    handling_mode: HandlingMode::Queue,
+                    in_reply_to: None,
+                },
+            ),
+        )
+        .await
+        .expect("the send answers")
+    }
+
+    /// The recipient's durable transcript, as JSON text.
+    async fn transcript(&self) -> String {
+        let page = SessionServiceHistoryExt::read_history(
+            self.fixture.service.as_ref(),
+            &self.session,
+            meerkat_core::service::SessionHistoryQuery {
+                offset: 0,
+                limit: None,
+            },
+        )
+        .await
+        .expect("read the transcript");
+        serde_json::to_string(&page.messages).expect("transcript json")
+    }
+
+    /// Wait until the recipient's durable transcript holds `token`, then
+    /// answer how many times it holds it.
+    async fn delivered_count(&self, token: &str) -> usize {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if self.transcript().await.contains(token) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the message reaches the recipient's transcript");
+        self.transcript().await.matches(token).count()
+    }
+}
+
+/// A peer's message to a member the readiness bound left dormant. The lift
+/// rebuilt the member and its own readiness step outlasted the bound: the
+/// member is dormant, not broken, and its session is live. A peer's send
+/// does not reach that session's inbox behind the machine's back: it finds
+/// no live route, asks the mob to wake the member, and is handed off once
+/// the wake has bound the session the lift built. The message is delivered
+/// once and runs one turn, and the member's comms runtime is the one the
+/// lift built: nothing was built again.
+async fn a_peer_message_to_a_member_the_readiness_bound_left_dormant(
+    label: &str,
+    point: crate::runtime::actor::BoundedReadinessHoldPoint,
+) {
+    let left = BoundAtLift::new(label, point).await;
+    let status = left
+        .fixture
+        .handle
+        .member_status(&left.recipient)
+        .await
+        .expect("the recipient's status");
+    assert_ne!(
+        status.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "a readiness step that outlasts its bound never breaks the member: {status:?}"
+    );
+    assert_eq!(
+        left.residency(&left.recipient),
+        Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        "the bound left the recipient dormant"
+    );
+    assert!(
+        MobSessionService::live_session_actor_registered(&*left.fixture.service, &left.session)
+            .await
+            .unwrap_or(false),
+        "the session the lift built for the recipient stays live"
+    );
+    let built = left.comms(&left.recipient).await;
+    assert!(
+        inproc_route_closed(&built),
+        "the recipient's inproc route is closed while the machine holds it dormant: a peer's \
+         send does not reach its inbox"
+    );
+    let asked_before = left.fixture.client.requests().len();
+
+    // The slow step would finish now. A peer writes to the member.
+    let _ = left.hold.send(true);
+    let body = format!("{label}-token-{}", Uuid::new_v4().simple());
+    let receipt = left
+        .peer_send(&body)
+        .await
+        .expect("the peer's send wakes the dormant member and is handed off, not refused");
+    assert!(
+        matches!(receipt, SendReceipt::PeerMessageSent { .. }),
+        "the sender is answered that its message was sent: {receipt:?}"
+    );
+    assert_eq!(
+        left.delivered_count(&body).await,
+        1,
+        "the peer's message is delivered once"
+    );
+    left.fixture.wait_live(&left.recipient).await;
+    let bound = left.comms(&left.recipient).await;
+    assert!(
+        Arc::ptr_eq(&built, &bound),
+        "the wake bound the session the lift built: its comms runtime is the same one"
+    );
+    assert!(
+        inproc_route_open(&bound),
+        "the route is open again once the wake has made the member live"
+    );
+    left.fixture.wait_requests(asked_before + 1).await;
+
+    // A second message meets a live member: delivered once too.
+    let second = format!("{label}-second-token-{}", Uuid::new_v4().simple());
+    left.peer_send(&second)
+        .await
+        .expect("a later send reaches the live member");
+    assert_eq!(left.delivered_count(&second).await, 1);
+    left.fixture.wait_requests(asked_before + 2).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        left.delivered_count(&body).await,
+        1,
+        "the first message is still in the transcript once"
+    );
+    let asked = left.fixture.client.requests().len();
+    assert_eq!(
+        asked,
+        asked_before + 2,
+        "each message ran one turn, and nothing ran twice"
+    );
+    left.fixture.finish().await;
+}
+
+/// Whether `comms`' inproc route is closed for peer ingress: a closed route
+/// can be reopened, and is closed again here.
+fn inproc_route_closed(comms: &Arc<dyn CoreCommsRuntime>) -> bool {
+    if !comms.reopen_inproc_route() {
+        return false;
+    }
+    assert!(comms.close_inproc_route(), "the route closes again");
+    true
+}
+
+/// Whether `comms`' inproc route is open: an open route can be closed, and
+/// is reopened here.
+fn inproc_route_open(comms: &Arc<dyn CoreCommsRuntime>) -> bool {
+    if !comms.close_inproc_route() {
+        return false;
+    }
+    assert!(comms.reopen_inproc_route(), "the route opens again");
+    true
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_message_to_a_member_the_readiness_bound_left_dormant_wakes_it_and_is_delivered_once()
+ {
+    a_peer_message_to_a_member_the_readiness_bound_left_dormant(
+        "lift-peer-bound",
+        crate::runtime::actor::BoundedReadinessHoldPoint::BeforeWork,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_message_to_a_member_whose_finished_readiness_was_cut_at_its_bound_wakes_it_and_is_delivered_once()
+ {
+    a_peer_message_to_a_member_the_readiness_bound_left_dormant(
+        "lift-peer-bound-after-work",
+        crate::runtime::actor::BoundedReadinessHoldPoint::AfterWork,
+    )
+    .await;
+}
+
+/// If no wake comes first: the mob is stopped and lifted again with the
+/// member still dormant and its session kept. The lift makes the member
+/// live, and a peer's message then reaches it: delivered once, not refused.
+/// Whichever end made the member live opened its route again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_message_after_a_stop_and_lift_reaches_a_member_the_readiness_bound_left_dormant() {
+    let label = "lift-peer-bound-then-stop";
+    let left = BoundAtLift::new(
+        label,
+        crate::runtime::actor::BoundedReadinessHoldPoint::BeforeWork,
+    )
+    .await;
+    assert_eq!(
+        left.residency(&left.recipient),
+        Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        "the bound left the recipient dormant"
+    );
+    // The slow step would finish now, and no later step is held.
+    let _ = left.hold.send(true);
+    tokio::time::timeout(WAIT, left.fixture.handle.stop())
+        .await
+        .expect("the stop answers")
+        .expect("stop the mob");
+    left.fixture.lift().await;
+    left.fixture.wait_live(&left.recipient).await;
+    left.fixture.wait_live(&left.sender).await;
+
+    let asked_before = left.fixture.client.requests().len();
+    let body = format!("{label}-token-{}", Uuid::new_v4().simple());
+    let receipt = left
+        .peer_send(&body)
+        .await
+        .expect("a peer's send reaches the member the lift made live, not refused");
+    assert!(
+        matches!(receipt, SendReceipt::PeerMessageSent { .. }),
+        "the sender is answered that its message was sent: {receipt:?}"
+    );
+    assert_eq!(
+        left.delivered_count(&body).await,
+        1,
+        "the peer's message is delivered once"
+    );
+    left.fixture.wait_requests(asked_before + 1).await;
+    left.fixture.finish().await;
+}
+
+/// A lift that keeps one member's live actor and rebuilds another (the host
+/// names another binding for that one alone): after its durable Resume it
+/// runs the readiness of every live member, each step under the readiness
+/// bound. What the rows of a live member's step in that pass act on: the
+/// stopped mob, the kept member and its session.
+struct KeptThroughLift {
+    fixture: LiftFixture,
+    kept: AgentIdentity,
+    session: SessionId,
+    mob_id: MobId,
+}
+
+impl KeptThroughLift {
+    async fn stopped(label: &str) -> Self {
+        let fixture = LiftFixture::with_builder(label, |builder| {
+            builder.with_member_wake_retry_backoff(Duration::from_mins(10), Duration::from_mins(10))
+        })
+        .await;
+        let kept = fixture.spawn(&format!("{label}-kept")).await;
+        let rebuilt = fixture.spawn(&format!("{label}-rebuilt")).await;
+        let session = fixture.session(&kept).await;
+        tokio::time::timeout(WAIT, fixture.handle.stop())
+            .await
+            .expect("the stop answers")
+            .expect("stop the mob");
+        fixture
+            .customizer
+            .name_binding_for(&rebuilt, configured_openai_binding());
+        let mob_id = fixture.handle.mob_id().clone();
+        Self {
+            fixture,
+            kept,
+            session,
+            mob_id,
+        }
+    }
+
+    fn left_wakeable(&self) -> u64 {
+        crate::runtime::actor::readiness_bound_wakeable_for_test(&self.mob_id, &self.kept)
+    }
+
+    fn broken(&self) -> bool {
+        self.fixture
+            .handle
+            .machine_state_watch_rx
+            .borrow()
+            .member_restore_failures
+            .contains_key(&mob_dsl::AgentIdentity::from_domain(&self.kept))
+    }
+
+    /// Lift the mob and wait until the outcome of the kept member's step in
+    /// the lift's pass is applied: it was left wakeable, or recorded broken.
+    async fn lift_and_settle(&self) {
+        self.fixture.lift().await;
+        tokio::time::timeout(WAIT, async {
+            while self.left_wakeable() == 0 && !self.broken() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the kept member's step in the lift's pass ends and its outcome is applied");
+    }
+}
+
+/// A live member whose step in a lift's readiness pass outlasts the bound is
+/// not broken: it is woken again, as a live member whose comms runtime is
+/// gone is, and that wake binds its live session. Nothing is built: its
+/// comms runtime is the one it had before the lift, and it runs a turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_member_whose_readiness_outlasts_its_bound_in_a_lifts_pass_is_woken_again_on_its_session()
+ {
+    let left = KeptThroughLift::stopped("lift-pass-bound").await;
+    let before = left
+        .fixture
+        .service
+        .comms_runtime(&left.session)
+        .await
+        .expect("the kept member's comms runtime");
+    let hold = crate::runtime::actor::hold_bounded_member_readiness_for_test(
+        &left.mob_id,
+        &left.kept,
+        0,
+        crate::runtime::actor::BoundedReadinessHoldPoint::BeforeWork,
+    );
+    left.lift_and_settle().await;
+    assert!(
+        !left.broken(),
+        "a readiness step that outlasts its bound never breaks the member"
+    );
+    assert_eq!(
+        left.left_wakeable(),
+        1,
+        "the member's step in the pass outlasted its bound once"
+    );
+
+    // The slow step would finish now. The pass woke the member again: the
+    // row asks for no wake.
+    let _ = hold.send(true);
+    left.fixture.wait_live(&left.kept).await;
+    let after = left
+        .fixture
+        .service
+        .comms_runtime(&left.session)
+        .await
+        .expect("the kept member's comms runtime");
+    assert!(
+        Arc::ptr_eq(&before, &after),
+        "the wake bound the member's live session: its comms runtime is the same one"
+    );
+    left.fixture.deliver(&left.kept, "after the pass").await;
+    left.fixture.finish().await;
+}
+
+/// The other half: a live member whose step in a lift's readiness pass
+/// fails for a reason of its own (not the bound, and not a lost comms
+/// runtime) is recorded broken, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_member_whose_readiness_fails_in_a_lifts_pass_is_recorded_broken() {
+    let left = KeptThroughLift::stopped("lift-pass-fault").await;
+    crate::runtime::actor::fail_bounded_member_readiness_for_test(&left.mob_id, &left.kept, 0);
+    left.lift_and_settle().await;
+    assert!(
+        left.broken(),
+        "a readiness failure that is not the bound is the member's recorded failure"
+    );
+    assert_eq!(
+        left.left_wakeable(),
+        0,
+        "the member was not left wakeable for it"
+    );
+    let status = left
+        .fixture
+        .handle
+        .member_status(&left.kept)
+        .await
+        .expect("the member's status");
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("injected member readiness failure")),
+        "the record carries the step's own failure: {status:?}"
+    );
+    left.fixture.finish().await;
 }

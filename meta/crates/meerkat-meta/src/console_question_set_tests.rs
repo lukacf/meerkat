@@ -1729,11 +1729,43 @@ async fn an_invalid_answer_leaves_the_set_open() {
             json!({ "pending_id": pending_id, "decision": "maybe", "presented_digest": digest }),
             field_invalid(request_field("decision"), "not_accepted"),
         ),
+        // The Console takes its decision words exactly as written: an empty
+        // word, and a word with spaces around it or in another case, are
+        // words it does not take. (Stdio trims the word and ignores its
+        // case: `the_host_is_told_the_field_of_its_request`.)
+        (
+            "an empty decision",
+            json!({ "pending_id": pending_id, "decision": "", "presented_digest": digest }),
+            field_invalid(request_field("decision"), "not_accepted"),
+        ),
+        (
+            "approve with spaces around it and a capital",
+            json!({
+                "pending_id": pending_id,
+                "decision": " Approve ",
+                "presented_digest": digest,
+                "answers": [choice("q1", "a")],
+            }),
+            field_invalid(request_field("decision"), "not_accepted"),
+        ),
         (
             "answers on a dismissal",
             json!({
                 "pending_id": pending_id,
                 "decision": "reject",
+                "presented_digest": digest,
+                "answers": [choice("q1", "a")],
+            }),
+            field_invalid(request_field("answers"), "not_accepted"),
+        ),
+        // `deny` is the Console's other word for a dismissal: it is read as
+        // one, so what the request is told is that a dismissal carries no
+        // answers.
+        (
+            "answers on a dismissal by deny",
+            json!({
+                "pending_id": pending_id,
+                "decision": "deny",
                 "presented_digest": digest,
                 "answers": [choice("q1", "a")],
             }),
@@ -2053,6 +2085,12 @@ async fn the_host_is_told_the_field_of_its_request() {
             with("decision", json!(7)),
             field_invalid(request_field("decision"), "malformed"),
         ),
+        // Stdio trims the word, so a blank one is no word at all.
+        (
+            "a blank decision",
+            with("decision", json!("  ")),
+            field_invalid(request_field("decision"), "malformed"),
+        ),
         (
             "deny",
             with("decision", json!("deny")),
@@ -2136,8 +2174,14 @@ async fn the_host_is_told_the_field_of_its_request() {
         );
         answers.push((label, answer, data, console.row(&pending_id)));
     }
+    // The corrected request: stdio trims the decision word and ignores its
+    // case, so `approve` is taken with spaces around it and a capital.
     let taken = on_the_wire(
-        crate::rpc::question_set_methods::gating_decide_question_set(slot, &valid, json!(2)),
+        crate::rpc::question_set_methods::gating_decide_question_set(
+            slot,
+            &with("decision", json!(" Approve ")),
+            json!(2),
+        ),
     );
     console.stop().await;
 
@@ -2164,7 +2208,9 @@ async fn the_host_is_told_the_field_of_its_request() {
 /// in a request for it, the answer is the decision's own refusal
 /// (`not_open`) and names no field, on the Console and on stdio alike: for
 /// a set that ended and for one past its deadline. So a refusal that names
-/// a field always says the set was still open.
+/// a field always says the set was still open. One request is answered
+/// before the set is looked at, on the Console alone: one that names an
+/// approver, which the Console refuses with no data.
 #[tokio::test]
 async fn a_set_that_is_not_open_names_no_field() {
     let state_dir = tempfile::tempdir().expect("state directory");
@@ -2262,6 +2308,23 @@ async fn a_set_that_is_not_open_names_no_field() {
             }
         }
     }
+    // The one answer the two routes do not share for such a set. The
+    // Console decides as the signed-in person, and refuses a request that
+    // names an approver before it looks at the decision its `pending_id`
+    // names: that refusal says nothing of the set, open or not, and carries
+    // no data. (Stdio requires the approver: there the same request is the
+    // `on stdio` case above, and reads `not_open`.)
+    let names_an_approver = console
+        .decide(
+            Some(&bob()),
+            as_the_host(json!({
+                "pending_id": ended,
+                "decision": "approve",
+                "presented_digest": console.digest(&ended),
+                "answers": [choice("q1", "z")],
+            })),
+        )
+        .await;
     let recorded_after = other_files(state_dir.path());
     console.stop().await;
 
@@ -2269,6 +2332,20 @@ async fn a_set_that_is_not_open_names_no_field() {
         dismissal["result"]["outcome"],
         json!("dismissed"),
         "{dismissal}"
+    );
+    assert_eq!(
+        (
+            names_an_approver["error"]["code"].clone(),
+            names_an_approver["error"]["data"].clone()
+        ),
+        (json!(-32602), Value::Null),
+        "the Console refuses a request that names an approver, with no data: {names_an_approver}"
+    );
+    assert!(
+        names_an_approver["error"]["message"]
+            .as_str()
+            .is_some_and(|sentence| sentence.contains("approver_id is not accepted")),
+        "{names_an_approver}"
     );
     assert!(
         recorded_before == recorded_after,

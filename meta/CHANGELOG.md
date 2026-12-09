@@ -798,10 +798,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     entry for that process alone: keep the report before the gateway is
     started again. The pairing file and an unreadable link are reported by
     every start that finds them.
-  - A candidate launch reports the same entries.
-  - The field is in the JSON the gateway answers; the Python and TypeScript
-    SDKs' typed readers of the init result and of the status do not carry
-    it yet.
+  - A candidate launch reports the pairing file and an unreadable link as
+    the authoritative launch does.
+  - The field is in the JSON the gateway answers to the process that
+    launched it and to a caller of its own `meta/status`. The Console's
+    `meta/status` does not carry it, and the Python and TypeScript SDKs'
+    typed readers of the init result and of the status do not carry it
+    yet.
   - `missing_trust_error` is present, beside whatever entries were
     established, when the store refused the list of the recorded links or
     one of its documents: whether a link that was not read does not read in

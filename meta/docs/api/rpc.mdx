@@ -10207,10 +10207,14 @@ itself, which for a minted key is nothing (see the table). The `meta/init`
 result (the legacy response and the `ready` `meta/init_settled`
 notification) carries the same field, and the gateway logs one warning at
 ready with each kind and its count, and nothing of an entry's path, key or
-name. A candidate launch reports the same entries. A start that found none
-writes no `missing_trust`. The field is in the JSON the gateway answers; the
-Python and TypeScript SDKs' typed readers of the status and of the init
-result do not carry it yet.
+name. A candidate launch reports the pairing file and the links as the
+authoritative launch does; the key's entry comes from the start that minted
+the key. A start that found none writes no `missing_trust`. The field is in
+the JSON the gateway answers to the process that launched it and to a caller
+of its own `meta/status`; the Console's `meta/status` (`POST /console/rpc`)
+answers a result of its own and does not carry it, and the Python and
+TypeScript SDKs' typed readers of the status and of the init result do not
+carry it yet.
 `missing_trust_error` is present, beside whatever entries were established,
 when the store refused the list of the recorded links to other gateways, or
 one of its documents: whether a link that was not read does not read in this
@@ -10230,7 +10234,11 @@ added.
 | `runtime_host_pairing_unreadable` | `host_key`, `detail` | One record of that file does not decode in this build: its host key as the file writes it, and the decode's own reason (for a record of a later form, the member or the value this build does not know). Listed after the file's own entry. A record this build reads is not listed |
 | `cross_gateway_link_unreadable` | `key`, and `mob_id`, `member`, `peer_name` when the key has the form this build writes | A recorded link from `member` of the mob `mob_id` to the member `peer_name` of another gateway does not read in this build (a later form, or a document that does not decode). The document is kept as it is, and the wake contact it holds is not given to the mob until the document reads. A document the store itself refuses to read is not listed here: `missing_trust_error` says that it was not read |
 
-`detail` is text for a person: do not match on it.
+`detail` is text for a person: do not match on it. It is the load's or the
+decode's own error text and can quote a value of the pairing file (an
+endpoint, a label, a status word). That file holds the paired hosts' public
+keys and no secret; the gateway's own signing key is in another file, and
+only its path is reported.
 </Accordion>
 
 `quarantined_mobs` is present only when durable child mobs are on and the

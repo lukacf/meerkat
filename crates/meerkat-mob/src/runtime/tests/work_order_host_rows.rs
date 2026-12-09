@@ -358,6 +358,20 @@ impl OrdersMob {
 
     /// The mob, with `configure` applied to its builder: a host option.
     async fn new_with(label: &str, configure: impl FnOnce(MobBuilder) -> MobBuilder) -> Self {
+        Self::new_over(
+            label,
+            Arc::new(meerkat::MemoryWorkGraphStore::new()),
+            configure,
+        )
+        .await
+    }
+
+    /// The same mob over `store` as the host's WorkGraph store.
+    async fn new_over(
+        label: &str,
+        store: Arc<dyn meerkat::WorkGraphStore>,
+        configure: impl FnOnce(MobBuilder) -> MobBuilder,
+    ) -> Self {
         let keys = tempfile::tempdir().expect("a comms identity root");
         let service = Arc::new(MockSessionService::new());
         let _adapter = service.enable_runtime_adapter();
@@ -366,7 +380,7 @@ impl OrdersMob {
         let runtime_metadata = storage.runtime_metadata.clone();
         // The host hands the mob a service scoped to the host's own realm.
         let workgraph = meerkat::WorkGraphService::with_scope(
-            Arc::new(meerkat::MemoryWorkGraphStore::new()),
+            store,
             "orders-host-realm",
             meerkat::WorkNamespace::new("orders").expect("namespace"),
         );
@@ -1989,6 +2003,159 @@ async fn work_order_host_supplied_answers_are_the_ones_a_members_order_step_sees
             .count(),
         2,
         "the accept's commit ran inside the host's hold too"
+    );
+}
+
+/// Host-supplied answers that hand every question to the mob's own and
+/// record the thread each hold is asked on.
+struct HoldThreadHostFacts {
+    own: crate::MobWorkOrderHostFacts,
+    held_on: Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>,
+}
+
+#[async_trait]
+impl WorkOrderHostFacts for HoldThreadHostFacts {
+    async fn member_seat(&self, key: &WorkOwnerKey) -> WorkMemberSeatFact {
+        self.own.member_seat(key).await
+    }
+
+    async fn offer_apply(&self, key: &WorkOwnerKey) -> WorkOfferApplyFact {
+        self.own.offer_apply(key).await
+    }
+
+    async fn exchange_generation(
+        &self,
+        exchange: &meerkat::WorkExchangeId,
+        usage: meerkat::WorkExchangeUse<'_>,
+    ) -> meerkat::WorkExchangeAnswer {
+        self.own.exchange_generation(exchange, usage).await
+    }
+
+    async fn seat_end(&self, key: &WorkOwnerKey, seat: WorkMemberSeat) -> WorkSeatEndFact {
+        self.own.seat_end(key, seat).await
+    }
+
+    fn commit_while_current(
+        &self,
+        answers: &[meerkat::WorkOrderHostAnswer],
+        commit: &mut dyn FnMut(),
+    ) -> meerkat::WorkOrderHoldAnswer {
+        self.held_on
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(std::thread::current().id());
+        self.own.commit_while_current(answers, commit)
+    }
+}
+
+/// Two members of a mob over `store` exchange a work order through the
+/// services their builds received, each call made from the thread this is
+/// awaited on: the offer and the accept commit, each inside one hold of the
+/// mob's own answers. Answers the thread each of the two holds was asked on.
+async fn threads_of_the_holds_of_an_offer_and_its_accept(
+    label: &str,
+    store: Arc<dyn meerkat::WorkGraphStore>,
+) -> Vec<std::thread::ThreadId> {
+    let held_on: Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>> = Arc::default();
+    let mob = {
+        let held_on = Arc::clone(&held_on);
+        OrdersMob::new_over(label, store, move |builder| {
+            builder.with_work_order_host_facts(move |own| {
+                Arc::new(HoldThreadHostFacts {
+                    own,
+                    held_on: Arc::clone(&held_on),
+                })
+            })
+        })
+        .await
+    };
+    let liaison = AgentIdentity::from("liaison");
+    let reviewer = AgentIdentity::from("reviewer");
+    for member in [&liaison, &reviewer] {
+        mob.handle
+            .spawn_spec(turn_driven_worker(member))
+            .await
+            .expect("spawn the worker");
+    }
+    let liaison_service = member_service(&mob.handle, &liaison);
+    let reviewer_service = member_service(&mob.handle, &reviewer);
+    let reviewer_key = member_key(&mob.handle, &reviewer);
+
+    let offered = committed(
+        "the liaison's offer to the reviewer",
+        liaison_service
+            .offer_order(
+                assign_to(&reviewer_key, "review the report"),
+                input_key("offer-1"),
+            )
+            .await,
+    );
+    let accepted = committed(
+        "the reviewer's accept",
+        reviewer_service
+            .order_input(
+                meerkat::WorkOrderInputRequest::new(
+                    offered.order_id.clone(),
+                    offered.order_version,
+                    meerkat::WorkOrderInput::accept(),
+                ),
+                input_key("accept-1"),
+            )
+            .await,
+    );
+    assert_eq!(accepted.order_id, offered.order_id);
+
+    let holds = held_on
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        holds.len(),
+        2,
+        "{label}: the offer and the accept were each committed inside one hold: {holds:?}"
+    );
+    holds
+}
+
+/// Two members exchange a work order over a SQLite file. That store hands a
+/// step that stands on the mob's answers to a blocking thread with the
+/// hold, so the mob's hold is asked there and not on the thread of the
+/// member's call: the roster's guard and the borrow of the published
+/// machine state are taken on that thread, and the offer and the accept
+/// commit as they do over a store in memory.
+///
+/// The store in memory is the row's control: it asks the hold on the thread
+/// that calls it, which here is the thread of the test's body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_order_two_members_offer_and_accept_over_a_sqlite_file() {
+    // The body of a test runs on the thread that drives the runtime and
+    // stays on it: every call of the two exchanges is made from this thread.
+    let callers = std::thread::current().id();
+
+    let in_memory = threads_of_the_holds_of_an_offer_and_its_accept(
+        "orders-in-memory",
+        Arc::new(meerkat::MemoryWorkGraphStore::new()),
+    )
+    .await;
+    assert!(
+        in_memory.iter().all(|held_on| *held_on == callers),
+        "over a store in memory the mob's hold is asked on the caller's thread: \
+         {in_memory:?} (the caller's: {callers:?})"
+    );
+
+    let state = tempfile::tempdir().expect("the host's state directory");
+    let on_a_file = threads_of_the_holds_of_an_offer_and_its_accept(
+        "orders-on-a-file",
+        Arc::new(
+            meerkat::SqliteWorkGraphStore::open(state.path().join("workgraph.sqlite"))
+                .expect("open the host's WorkGraph store"),
+        ),
+    )
+    .await;
+    assert!(
+        on_a_file.iter().all(|held_on| *held_on != callers),
+        "over a SQLite file the mob's hold is asked on the thread the store runs the write \
+         on, not on the caller's: {on_a_file:?} (the caller's: {callers:?})"
     );
 }
 

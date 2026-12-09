@@ -327,3 +327,106 @@ async fn staged_provider_tool_content_with_a_reserved_key_is_kept_as_text_at_a_r
         );
     }
 }
+
+/// The deepest nesting of arrays and objects that is taken.
+const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
+
+/// Provider tool content whose arrays and objects nest `depth` deep.
+fn content_nested(depth: usize) -> serde_json::Value {
+    let mut value = serde_json::json!("private-notes");
+    for _ in 1..depth {
+        value = serde_json::Value::Array(vec![value]);
+    }
+    serde_json::json!({ "results": value })
+}
+
+/// A tool round whose response holds provider tool content nested `depth`
+/// deep beside a tool call, run durably to the model's answer. Every commit
+/// of the run and the session at its end are written and read back. Hands
+/// back the provider tool contents the transcript keeps and the warnings
+/// that were logged.
+async fn round_with_provider_content_nested(depth: usize) -> (Vec<serde_json::Value>, Vec<String>) {
+    let case = format!("provider tool content nested {depth} deep");
+    let (warnings, _installed) = RefusalWarnings::install_for(KEPT_AS_TEXT_WARNINGS);
+    let client = ScriptedClient::new(vec![
+        Step::Response(
+            vec![
+                server_tool_content(content_nested(depth)),
+                tool_use("call-1", "probe", "{}"),
+            ],
+            StopReason::ToolUse,
+        ),
+        Step::Answer("done"),
+    ]);
+    let tools = RecordingTools::new(RecordingTools::probes(), None);
+    let checkpointer = RecordingCheckpointer::new();
+    let mut agent = build_agent(
+        fresh_session(),
+        &client,
+        &tools,
+        Some(Arc::clone(&checkpointer)),
+        true,
+        None,
+    )
+    .await;
+    let result = agent
+        .run("search".into())
+        .await
+        .unwrap_or_else(|error| panic!("{case}: the turn goes on to its end: {error}"));
+    assert_eq!(result.text, "done", "{case}");
+
+    let commits = checkpointer.commits();
+    assert!(!commits.is_empty(), "{case}: the run commits");
+    for (index, (session, _)) in commits.iter().enumerate() {
+        read_back(&case, &format!("commit {index}"), session);
+    }
+    let read = read_back(&case, "the session at the end of the run", agent.session());
+    (stored_contents(&read), warnings.logged())
+}
+
+/// Provider tool content nested to the bound is kept as the value it is,
+/// without a warning. Nested one level deeper, and at depths around and
+/// beyond what the JSON layer reads, it is kept as its JSON text in a
+/// string, which nests nothing, with one warning that carries the kind of
+/// tool and the size of the content and nothing that the provider wrote.
+/// Every commit of each run is written and read back.
+#[tokio::test]
+async fn provider_tool_content_nested_past_the_bound_is_kept_as_text_and_every_commit_reads_back() {
+    let (kept, logged) = round_with_provider_content_nested(NESTING_BOUND).await;
+    assert_eq!(
+        kept,
+        vec![content_nested(NESTING_BOUND)],
+        "nested to the bound: the content is kept as the value it is"
+    );
+    assert!(
+        logged.is_empty(),
+        "nested to the bound: no warning is logged: {logged:?}"
+    );
+
+    for depth in [NESTING_BOUND + 1, 120, 127, 200] {
+        let case = format!("provider tool content nested {depth} deep");
+        let as_text =
+            serde_json::to_string(&content_nested(depth)).expect("a value is written as text");
+        let (kept, logged) = round_with_provider_content_nested(depth).await;
+        assert_eq!(
+            kept,
+            vec![serde_json::Value::String(as_text.clone())],
+            "{case}: the content is kept as its JSON text"
+        );
+        let [warning] = logged.as_slice() else {
+            panic!("{case}: one warning for the one block: {logged:?}");
+        };
+        assert!(
+            warning.contains("tool=\"web_search\" "),
+            "{case}: the warning names the kind of tool: {warning}"
+        );
+        assert!(
+            warning.contains(&format!("content_bytes={} ", as_text.len())),
+            "{case}: the warning carries the size of the content: {warning}"
+        );
+        assert!(
+            !warning.contains("private-notes") && !warning.contains("srv_1"),
+            "{case}: the warning holds nothing that the provider wrote: {warning}"
+        );
+    }
+}

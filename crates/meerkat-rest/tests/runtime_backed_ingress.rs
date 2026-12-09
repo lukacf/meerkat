@@ -1043,3 +1043,86 @@ async fn rest_reserved_key_walk_follows_a_longer_body_where_a_host_raises_the_li
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
 }
+
+/// The deepest nesting of arrays and objects that is taken.
+const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
+
+/// An event, as its sender wrote it, whose body nests `depth` deep: the
+/// body's own object, the payload's object, and arrays in it.
+fn event_nested(depth: usize, key: &str) -> String {
+    format!(
+        r#"{{"kind":"generic_json","event_type":"inbox.item","idempotency_key":"{key}","payload":{{"rows":{}1{}}}}}"#,
+        "[".repeat(depth - 2),
+        "]".repeat(depth - 2)
+    )
+}
+
+/// The door measures a body's nesting from the body's own root. An event
+/// whose body nests to the bound is queued. One level deeper, and at the
+/// depths around what the JSON layer reads, it is refused where it enters,
+/// before it is parsed, with the bound named; nothing is queued and its
+/// idempotency key is not recorded. A body nested just under what the layer
+/// reads was queued before, and the row a store wrote for it could not be
+/// read back.
+#[tokio::test]
+async fn rest_holds_an_event_to_the_bound_of_nesting() {
+    let (app, session_id, runtime_adapter, _temp) = keyed_rest_fixture().await;
+    let parsed = meerkat::SessionId::parse(&session_id).expect("session id");
+    let uri = format!("/sessions/{session_id}/external-events");
+
+    let (status, body) = post_text(&app, &uri, &event_nested(NESTING_BOUND, "nested:bound")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "nested to the bound: {body}");
+    assert_eq!(body, json!({ "queued": true }), "nested to the bound");
+    assert_eq!(
+        runtime_adapter
+            .list_active_inputs(&parsed)
+            .await
+            .expect("active inputs")
+            .len(),
+        1,
+        "the event nested to the bound is queued"
+    );
+
+    for depth in [NESTING_BOUND + 1, 125, 126, 127, 128, 400] {
+        let case = format!("an event nested {depth} deep");
+        let (status, body) = post_text(&app, &uri, &event_nested(depth, "nested:past")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {body}");
+        let answer = body.to_string();
+        assert!(
+            answer.contains(&format!(
+                "arrays and objects nested more than {NESTING_BOUND} deep"
+            )),
+            "{case}: the answer names the bound: {answer}"
+        );
+        assert!(
+            !answer.contains("[["),
+            "{case}: the answer holds nothing of the request: {answer}"
+        );
+        assert_eq!(
+            runtime_adapter
+                .list_active_inputs(&parsed)
+                .await
+                .expect("active inputs")
+                .len(),
+            1,
+            "{case}: nothing is queued for the refused event"
+        );
+    }
+
+    let (status, body) = post_json(
+        &app,
+        &uri,
+        keyed_event("nested:past", json!({ "item": "rest-nested" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        runtime_adapter
+            .list_active_inputs(&parsed)
+            .await
+            .expect("active inputs")
+            .len(),
+        2,
+        "the later event under the refused events' key is queued as a first delivery"
+    );
+}

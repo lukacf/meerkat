@@ -7,8 +7,11 @@
 //! it was written, and where the JSON layer's own key for raw values would
 //! come to stand first once the keys are sorted, the block cannot be
 //! written at all: neither the round's commit nor the event that carries
-//! the result. Data nested deeper than the JSON layer reads a value cannot
-//! be written either. A tool that a host writes can build such a block.
+//! the result. Data whose arrays and objects nest near the depth the JSON
+//! layer reads is written into a message that cannot be read back, so data
+//! nested deeper than the bound is not kept either; and data the canonical
+//! form refuses for another reason cannot be written at all. A tool that a
+//! host writes can build such a block.
 //!
 //! The tool has run by then, so its call is answered with a tool error
 //! that says the result was not kept; the round's other results are kept,
@@ -249,15 +252,94 @@ async fn a_tool_result_whose_structured_data_uses_a_reserved_key_is_answered_as_
     }
 }
 
-/// Structured data nested deeper than the JSON layer reads a value cannot
-/// be written in the canonical form a session keeps it in. Such a result
-/// is not kept either: the call is answered with a tool error and the turn
-/// goes on.
+/// Structured data the canonical form a session keeps it in cannot be
+/// written as, with no reserved key and within the bound of nesting: a
+/// number the JSON layer cannot hold. Such a result is not kept either: the
+/// call is answered with a tool error and the turn goes on.
 #[tokio::test]
 async fn a_tool_result_with_a_reserved_key_free_but_unwritable_structured_data_is_a_tool_error() {
-    let json = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let round = run_round_answered_with(r#"{"n":1e999}"#).await;
+    assert_answered_as_a_tool_error(
+        "a number the JSON layer cannot hold",
+        &round,
+        "cannot be written",
+    );
+}
+
+/// The deepest nesting of arrays and objects that is taken.
+const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
+
+/// Structured data, as raw JSON text, whose arrays and objects nest `depth`
+/// deep.
+fn data_nested(depth: usize) -> String {
+    format!(
+        "{{\"rows\":{}1{}}}",
+        "[".repeat(depth - 1),
+        "]".repeat(depth - 1)
+    )
+}
+
+/// A tool result whose structured data nests deeper than the bound is not
+/// kept: one level past the bound, at the depths around what the JSON layer
+/// reads, and far beyond it. The call is answered with a tool error that
+/// names the bound, the round's other result is kept, the turn goes on, and
+/// every event, every commit and the session at the end are written and
+/// read back. Data nested near the depth the layer reads was kept before,
+/// and the commit that held it could not be read back.
+#[tokio::test]
+async fn a_tool_result_whose_structured_data_nests_past_the_bound_is_answered_as_a_tool_error() {
+    for depth in [NESTING_BOUND + 1, 120, 126, 127, 128, 400] {
+        let round = run_round_answered_with(&data_nested(depth)).await;
+        assert_answered_as_a_tool_error(
+            &format!("structured data nested {depth} deep"),
+            &round,
+            &format!("arrays and objects nested more than {NESTING_BOUND} deep"),
+        );
+    }
+}
+
+/// A tool result whose structured data nests to the bound is kept as the
+/// tool answered it, and every commit that holds it and the session at the
+/// end are written and read back.
+#[tokio::test]
+async fn a_tool_result_whose_structured_data_nests_to_the_bound_is_kept_and_reads_back() {
+    let json = data_nested(NESTING_BOUND);
     let round = run_round_answered_with(&json).await;
-    assert_answered_as_a_tool_error("arrays nested 200 deep", &round, "cannot be written");
+    match &round.outcome {
+        Ok(text) => assert_eq!(text, "done"),
+        Err(error) => panic!("the turn goes on to its end: {error}"),
+    }
+    let results = tool_results(round.agent.session());
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(!results[0].is_error, "{:?}", results[0]);
+    let data = results[0].content[0]
+        .structured_data()
+        .expect("the result is kept as structured data");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(data.get()).expect("the data is JSON"),
+        serde_json::from_str::<serde_json::Value>(&json).expect("the text is JSON"),
+        "the data is kept as the tool answered it"
+    );
+    assert_eq!(
+        results_received(&round.events),
+        vec![("call-1".to_string(), false), ("call-2".to_string(), false)]
+    );
+    for event in &round.events {
+        let written = serde_json::to_string(event)
+            .unwrap_or_else(|error| panic!("an event is written: {error}: {event:?}"));
+        let _: AgentEvent = serde_json::from_str(&written)
+            .unwrap_or_else(|error| panic!("an event reads back: {error}"));
+    }
+    let commits = round.checkpointer.commits();
+    assert!(!commits.is_empty(), "the round commits");
+    for (index, (session, _receipt)) in commits.iter().enumerate() {
+        written_and_read_back("nested to the bound", &format!("commit {index}"), session);
+    }
+    written_and_read_back(
+        "nested to the bound",
+        "the session at the end",
+        round.agent.session(),
+    );
 }
 
 /// Structured data that only resembles a reserved key is kept as the tool
@@ -300,14 +382,14 @@ async fn a_tool_result_whose_structured_data_only_resembles_a_reserved_key_is_ke
 
 /// A call dispatched outside a round, as a host's own call or an
 /// application's is, hands its result through the same check: a result
-/// whose structured data uses a reserved key, or cannot be written, is
-/// answered as a tool error, as an outcome and not as a failure of the
-/// dispatch. The tool has run.
+/// whose structured data uses a reserved key, nests deeper than the bound,
+/// or cannot be written, is answered as a tool error, as an outcome and not
+/// as a failure of the dispatch. The tool has run.
 #[tokio::test]
 async fn a_call_dispatched_outside_a_round_whose_result_uses_a_reserved_key_is_answered_as_a_tool_error()
  {
-    let unwritable = format!("{}{}", "[".repeat(200), "]".repeat(200));
-    let mut cases: Vec<(&'static str, String, &'static str)> = data_with_a_reserved_key()
+    let past_the_bound = format!("arrays and objects nested more than {NESTING_BOUND} deep");
+    let mut cases: Vec<(&'static str, String, &str)> = data_with_a_reserved_key()
         .into_iter()
         .map(|(case, json)| {
             (
@@ -317,7 +399,21 @@ async fn a_call_dispatched_outside_a_round_whose_result_uses_a_reserved_key_is_a
             )
         })
         .collect();
-    cases.push(("arrays nested 200 deep", unwritable, "cannot be written"));
+    cases.push((
+        "nested one level past the bound",
+        data_nested(NESTING_BOUND + 1),
+        past_the_bound.as_str(),
+    ));
+    cases.push((
+        "arrays nested 200 deep",
+        format!("{}{}", "[".repeat(200), "]".repeat(200)),
+        past_the_bound.as_str(),
+    ));
+    cases.push((
+        "a number the JSON layer cannot hold",
+        r#"{"n":1e999}"#.to_string(),
+        "cannot be written",
+    ));
 
     for (case, json, names) in cases {
         let client = ScriptedClient::new(vec![Step::Answer("done")]);

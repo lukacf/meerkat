@@ -1384,3 +1384,91 @@ async fn an_app_result_whose_host_data_uses_a_reserved_key_is_answered_with_a_to
         fixture.finish(result).await;
     }
 }
+
+/// Host data whose arrays and objects nest deeper than a value is kept is
+/// answered like host data with a reserved key: the call gets a tool error
+/// that names the bound, nothing of the result is kept, and the tool ran
+/// once. Host data nested well within the bound is kept as before.
+#[tokio::test]
+async fn an_app_result_whose_host_data_nests_past_the_bound_is_answered_with_a_tool_error() {
+    /// The deepest nesting of arrays and objects that is taken.
+    const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
+
+    /// Metadata whose arrays and objects nest `depth` deep.
+    fn meta_nested(depth: usize) -> serde_json::Value {
+        let mut value = json!("host-only-secret");
+        for _ in 1..depth {
+            value = serde_json::Value::Array(vec![value]);
+        }
+        json!({ "io.example/private": value })
+    }
+
+    // The host data holds the metadata some levels down, so the metadata
+    // is nested well past the bound and well within it.
+    for (case, meta, refused) in [
+        (
+            "metadata nested past the bound",
+            meta_nested(NESTING_BOUND + 14),
+            true,
+        ),
+        (
+            "metadata nested to half the bound",
+            meta_nested(NESTING_BOUND / 2),
+            false,
+        ),
+    ] {
+        let fixture = Fixture::start().await;
+        *fixture.server.result_meta.lock().unwrap() = Some(meta);
+        let router = fixture.router(true).await;
+        let result = AssertUnwindSafe(async {
+            let args = serde_json::value::to_raw_value(&json!({})).unwrap();
+            let outcome = tokio::time::timeout(
+                LIMIT,
+                router.dispatch_with_context(
+                    ToolCallView {
+                        id: "original-call",
+                        name: "workspace_display",
+                        args: &args,
+                    },
+                    &context(),
+                ),
+            )
+            .await
+            .unwrap();
+            if refused {
+                let error = match outcome {
+                    Err(error) => error,
+                    Ok(_) => panic!("{case}: the call is answered with a tool error, not kept"),
+                };
+                let said = error.to_string();
+                assert!(
+                    said.contains(&format!(
+                        "arrays and objects nested more than {NESTING_BOUND} deep"
+                    )),
+                    "{case}: the error names the bound: {said}"
+                );
+                assert!(
+                    !said.contains("host-only-secret"),
+                    "{case}: the error holds nothing of the host data: {said}"
+                );
+            } else {
+                let result = outcome
+                    .unwrap_or_else(|error| panic!("{case}: the result is kept: {error}"))
+                    .result;
+                assert!(
+                    result.host_metadata.contains_key(MCP_APPS_EXTENSION),
+                    "{case}: the host data is kept"
+                );
+            }
+            assert_eq!(
+                fixture.server.calls.lock().unwrap().len(),
+                1,
+                "{case}: the tool was called once"
+            );
+        })
+        .catch_unwind()
+        .await;
+        router.shutdown().await;
+        fixture.finish(result).await;
+    }
+}

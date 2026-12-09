@@ -2521,9 +2521,11 @@ fn parse_output_value(
     // object whose one key is its own key for raw values as the JSON that
     // key's string holds, so a walk of the parsed value alone would not find
     // the key; and a text the layer refuses for that key gets the fault that
-    // names the namespace.
-    let reserved_key_fault = |text: &str| {
-        meerkat_core::ReservedJsonKey::in_json_text(text).map(|found| {
+    // names the namespace. The same walk holds the text to the bound of
+    // nesting, so a text nested deeper than the layer reads gets the fault
+    // that names the bound.
+    let entry_fault = |text: &str| {
+        meerkat_core::JsonEntryFault::in_json_text(text).map(|found| {
             StepOutputFault::MalformedJson {
                 step_id: step_id.clone(),
                 target: target.clone(),
@@ -2536,7 +2538,7 @@ fn parse_output_value(
     // Try parsing the raw output as-is first. Output that is JSON as it
     // stands is walked as that JSON.
     if let Ok(value) = serde_json::from_str(raw) {
-        return match reserved_key_fault(raw) {
+        return match entry_fault(raw) {
             Some(fault) => Err(fault),
             None => Ok(value),
         };
@@ -2547,7 +2549,7 @@ fn parse_output_value(
     // is a parse normalization; its failure produces the typed fault below.
     // What is left is the text the JSON layer reads next: it is walked first.
     let stripped = strip_code_fences(raw);
-    if let Some(fault) = reserved_key_fault(&stripped) {
+    if let Some(fault) = entry_fault(&stripped) {
         return Err(fault);
     }
     serde_json::from_str(&stripped).map_err(|error| StepOutputFault::MalformedJson {
@@ -2580,9 +2582,11 @@ fn completed_output_value(
     };
     // A step's output is written by a model and is kept in the run record.
     // A value with a key the JSON layer reserves for itself is not read back
-    // as it was written, so such an output is the step's output fault, as
-    // output that is no JSON is, whichever arm it came by.
-    if let Some(found) = meerkat_core::ReservedJsonKey::in_json_value(&value) {
+    // as it was written, and one nested deeper than a value is kept may be
+    // written into a record that cannot be read back, so such an output is
+    // the step's output fault, as output that is no JSON is, whichever arm
+    // it came by.
+    if let Some(found) = meerkat_core::JsonEntryFault::in_json_value(&value) {
         return Err(StepOutputFault::MalformedJson {
             step_id: step_id.clone(),
             target: target.clone(),
@@ -3524,6 +3528,78 @@ mod completed_output_value_tests {
         let kept = completed_output_value(raw, None, &step_id, &target, &StepOutputFormat::Text)
             .expect("a text-format step keeps its raw text");
         assert_eq!(kept, serde_json::json!(raw));
+    }
+
+    /// An output whose arrays and objects nest deeper than a value is kept
+    /// is the step's output fault, the one malformed JSON gets, on both arms
+    /// (a structured output, and the member's text read as JSON, bare or in
+    /// a code fence) and where a recovered step's output is taken. The fault
+    /// names the bound. An output nested to the bound is taken on both arms.
+    #[test]
+    fn an_output_nested_past_the_bound_is_the_malformed_output_fault() {
+        /// The deepest nesting of arrays and objects that is taken.
+        const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
+
+        /// An output, as JSON text, whose arrays and objects nest `depth`
+        /// deep.
+        fn output_nested(depth: usize) -> String {
+            format!(
+                "{{\"rows\":{}1{}}}",
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            )
+        }
+
+        let step_id = StepId::from("step-1");
+        let target = AgentIdentity::from("worker-1");
+        let names_the_bound = format!("arrays and objects nested more than {NESTING_BOUND} deep");
+
+        let text = output_nested(NESTING_BOUND);
+        let expected: serde_json::Value = serde_json::from_str(&text).expect("the text is JSON");
+        for (case, raw, structured_output) in [
+            ("a structured output", "ignored", Some(expected.clone())),
+            ("the member's text", text.as_str(), None),
+        ] {
+            let value = completed_output_value(
+                raw,
+                structured_output,
+                &step_id,
+                &target,
+                &StepOutputFormat::Json,
+            )
+            .expect(case);
+            assert_eq!(value, expected, "{case}");
+        }
+
+        let text = output_nested(NESTING_BOUND + 1);
+        let fenced = format!("```json\n{text}\n```");
+        let structured: serde_json::Value = serde_json::from_str(&text).expect("the text is JSON");
+        for (case, raw, structured_output) in [
+            ("a structured output", "ignored", Some(structured)),
+            ("the member's text", text.as_str(), None),
+            ("the member's text in a code fence", fenced.as_str(), None),
+        ] {
+            let fault = completed_output_value(
+                raw,
+                structured_output,
+                &step_id,
+                &target,
+                &StepOutputFormat::Json,
+            )
+            .expect_err(case);
+            let said = fault.to_string();
+            assert!(said.contains(&names_the_bound), "{case}: {said}");
+        }
+
+        let recovered = super::recovered_completed_output_value(
+            &text,
+            None,
+            &step_id,
+            &target,
+            &StepOutputFormat::Json,
+        )
+        .expect_err("a recovered step's output is checked too");
+        assert!(recovered.contains(&names_the_bound), "{recovered}");
     }
 }
 

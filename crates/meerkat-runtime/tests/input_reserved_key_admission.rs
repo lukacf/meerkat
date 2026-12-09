@@ -629,3 +629,258 @@ async fn an_input_with_a_reserved_key_in_content_that_cannot_be_written_is_refus
         assert!(outcome.is_accepted(), "{}: {outcome:?}", backend.name);
     }
 }
+
+/// The deepest nesting of arrays and objects that is taken.
+const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
+
+/// A value whose arrays and objects nest `depth` deep: an object that holds
+/// arrays.
+fn value_nested(depth: usize) -> Value {
+    let mut value = json!(1);
+    for _ in 1..depth {
+        value = Value::Array(vec![value]);
+    }
+    json!({ "rows": value })
+}
+
+/// How deep the arrays and objects of JSON text nest.
+fn nesting_of(text: &[u8]) -> usize {
+    let mut depth = 0_usize;
+    let mut deepest = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in text {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// How deep `input` nests as it is written.
+fn written_nesting(input: &Input) -> usize {
+    nesting_of(&serde_json::to_vec(input).expect("the input is written"))
+}
+
+fn event_carrying(value: Value) -> Input {
+    external_event(value, None)
+}
+
+fn prompt_carrying(value: Value) -> Input {
+    prompt_with_structured_data(&value.to_string())
+}
+
+/// The kinds of input that carry a free value from outside, each built
+/// around that value: an event's payload, a peer request's params, a
+/// terminal peer response's result, and a prompt's structured content.
+fn kinds_of_input() -> Vec<(&'static str, fn(Value) -> Input)> {
+    vec![
+        ("an event's payload", event_carrying as fn(Value) -> Input),
+        ("a peer request's params", peer_request),
+        ("a terminal peer response's result", terminal_peer_response),
+        ("a prompt's structured content", prompt_carrying),
+    ]
+}
+
+/// An input built by `build` whose written form nests exactly `depth` deep.
+/// Where the free value stands inside the written input is measured, not
+/// assumed: the admission walks the input as it is written.
+fn input_nested(what: &str, build: fn(Value) -> Input, depth: usize) -> Input {
+    let probe = 40;
+    let around = written_nesting(&build(value_nested(probe))) - probe;
+    let input = build(value_nested(depth - around));
+    assert_eq!(
+        written_nesting(&input),
+        depth,
+        "{what}: the written input nests {depth} deep"
+    );
+    input
+}
+
+/// An input whose written form nests to the bound is admitted, whatever
+/// carries the nesting, and the row a store writes for it reads back: after
+/// a restart the session registers, still holds each input, and takes
+/// another. An input nested near the depth the JSON layer reads was
+/// admitted before, its row could not be read back, and after a restart the
+/// session did not register.
+#[tokio::test]
+async fn an_input_nested_to_the_bound_is_admitted_and_its_row_reads_back_after_a_restart() {
+    for backend in backends() {
+        let store = (backend.open)();
+        let (machine, session_id, runtime_id) = machine_with_a_session(&store).await;
+
+        let mut admitted = Vec::new();
+        for (what, build) in kinds_of_input() {
+            // A response is admitted only to a request that waits for it,
+            // and none does here: the row for it is the refusal below.
+            if what == "a terminal peer response's result" {
+                continue;
+            }
+            let input = input_nested(what, build, NESTING_BOUND);
+            let id = input.id().clone();
+            let outcome = machine
+                .accept_input_without_wake(&session_id, input)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{}: {what} nested to the bound is admitted: {error}",
+                        backend.name
+                    )
+                });
+            assert!(
+                outcome.is_accepted(),
+                "{}: {what}: {outcome:?}",
+                backend.name
+            );
+            admitted.push(id);
+        }
+        let rows = stored_rows(&store, &runtime_id).await;
+        assert_eq!(rows.len(), admitted.len(), "{}", backend.name);
+        assert!(
+            rows.iter()
+                .all(|row| matches!(row, InputStateRow::Decoded(_))),
+            "{}: every stored row reads back",
+            backend.name
+        );
+
+        drop(machine);
+        drop(store);
+        let store = (backend.open)();
+        let machine =
+            MeerkatMachine::persistent(Arc::clone(&store), blobs()).expect("a persistent machine");
+        machine
+            .register_session(session_id.clone())
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{}: the session registers after a restart: {error}",
+                    backend.name
+                )
+            });
+        let active = machine
+            .list_active_inputs(&session_id)
+            .await
+            .expect("the active inputs");
+        for id in &admitted {
+            assert!(
+                active.contains(id),
+                "{}: an admitted input is still held after the restart",
+                backend.name
+            );
+        }
+        let outcome = machine
+            .accept_input_without_wake(&session_id, prompt("after the restart"))
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{}: an input after the restart is admitted: {error}",
+                    backend.name
+                )
+            });
+        assert!(outcome.is_accepted(), "{}: {outcome:?}", backend.name);
+        assert!(
+            stored_rows(&store, &runtime_id)
+                .await
+                .iter()
+                .all(|row| matches!(row, InputStateRow::Decoded(_))),
+            "{}: every stored row reads back after the restart",
+            backend.name
+        );
+    }
+}
+
+/// An input whose written form nests deeper than the bound is refused when
+/// it is admitted, whatever carries the nesting: one level past the bound,
+/// and at the depths around what the JSON layer reads. The refusal is a
+/// validation failure that names the bound; nothing is stored or queued;
+/// and the session takes its next input and registers after a restart.
+#[tokio::test]
+async fn an_input_nested_past_the_bound_is_refused_and_nothing_is_stored() {
+    for backend in backends() {
+        let store = (backend.open)();
+        let (machine, session_id, runtime_id) = machine_with_a_session(&store).await;
+
+        for depth in [NESTING_BOUND + 1, 126, 127, 128] {
+            for (what, build) in kinds_of_input() {
+                let case = format!("{}: {what} nested {depth} deep", backend.name);
+                let input = input_nested(what, build, depth);
+                match machine.accept_input_without_wake(&session_id, input).await {
+                    Err(RuntimeDriverError::ValidationFailed { reason }) => {
+                        assert!(
+                            reason.contains(&format!(
+                                "arrays and objects nested more than {NESTING_BOUND} deep"
+                            )),
+                            "{case}: the refusal names the bound: {reason}"
+                        );
+                        assert!(
+                            !reason.contains("[["),
+                            "{case}: the refusal holds nothing of the input: {reason}"
+                        );
+                    }
+                    other => panic!("{case}: refused as a validation failure, got {other:?}"),
+                }
+                assert!(
+                    stored_rows(&store, &runtime_id).await.is_empty(),
+                    "{case}: no input row is stored"
+                );
+                assert!(
+                    machine
+                        .list_active_inputs(&session_id)
+                        .await
+                        .expect("the active inputs")
+                        .is_empty(),
+                    "{case}: nothing is queued"
+                );
+            }
+        }
+
+        let next = prompt("the next message");
+        let next_id = next.id().clone();
+        let outcome = machine
+            .accept_input_without_wake(&session_id, next)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{}: the next input is admitted: {error}", backend.name)
+            });
+        assert!(outcome.is_accepted(), "{}: {outcome:?}", backend.name);
+        drop(machine);
+        drop(store);
+        let store = (backend.open)();
+        let machine =
+            MeerkatMachine::persistent(Arc::clone(&store), blobs()).expect("a persistent machine");
+        machine
+            .register_session(session_id.clone())
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{}: the session registers after a restart: {error}",
+                    backend.name
+                )
+            });
+        assert_eq!(
+            machine
+                .list_active_inputs(&session_id)
+                .await
+                .expect("the active inputs"),
+            vec![next_id],
+            "{}: the admitted input is still queued after the restart",
+            backend.name
+        );
+    }
+}

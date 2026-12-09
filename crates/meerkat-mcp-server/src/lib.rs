@@ -3619,12 +3619,14 @@ pub async fn handle_tools_call_with_notifier(
     notifier: Option<EventNotifier>,
     request_context: Option<RequestContext>,
 ) -> Result<Value, ToolCallError> {
-    // Arguments that use a key the JSON layer reserves for itself are
-    // refused where the call enters, whatever the tool: a value with such a
-    // key is not read back as it was written, and a call's arguments carry
+    // Arguments that use a key the JSON layer reserves for itself, or that
+    // nest deeper than a value is kept, are refused where the call enters,
+    // whatever the tool: a value with such a key is not read back as it was
+    // written, a value nested near the depth the layer reads is kept in a
+    // document that cannot be read back, and a call's arguments carry
     // values the server keeps (an app context, an output schema, a tool
     // definition's schema, a schedule's payload).
-    if let Some(found) = meerkat_core::ReservedJsonKey::in_json_value(arguments) {
+    if let Some(found) = meerkat_core::JsonEntryFault::in_json_value(arguments) {
         return Err(ToolCallError::invalid_params(format!(
             "Invalid arguments: the arguments use {found}; the call was not run"
         )));
@@ -7729,6 +7731,75 @@ mod tests {
         )
         .await
         .expect("arguments that only resemble such a key are taken");
+    }
+
+    /// A tool call whose arguments nest arrays and objects deeper than a
+    /// value is kept is refused where the call enters the server, whatever
+    /// the tool: the answer is the server's invalid-params error and names
+    /// the bound. Arguments nested to the bound are taken as before.
+    #[tokio::test]
+    async fn a_tool_call_whose_arguments_nest_past_the_bound_is_refused_where_it_enters() {
+        /// The deepest nesting of arrays and objects that is taken.
+        const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
+
+        /// Arguments whose arrays and objects nest `depth` deep: the
+        /// arguments' object, an app context's object, and arrays in it.
+        fn arguments_nested(depth: usize) -> serde_json::Value {
+            let mut value = json!(1);
+            for _ in 2..depth {
+                value = serde_json::Value::Array(vec![value]);
+            }
+            json!({ "app_context": { "rows": value } })
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = MeerkatMcpState::new_with_bootstrap_and_test_client(
+            RuntimeBootstrap {
+                realm: meerkat_core::RealmConfig {
+                    selection: RealmSelection::Explicit {
+                        realm_id: "mcp-nesting".to_string(),
+                    },
+                    instance_id: None,
+                    backend_hint: Some("sqlite".to_string()),
+                    state_root: Some(temp.path().to_path_buf()),
+                },
+                context: meerkat_core::ContextConfig {
+                    user_config_root: Some(temp.path().join("user")),
+                    ..Default::default()
+                },
+            },
+            false,
+        )
+        .await
+        .expect("MCP realm bootstrap");
+
+        for tool in [
+            "meerkat_run",
+            "meerkat_capabilities",
+            "a_tool_the_server_does_not_have",
+        ] {
+            let arguments = arguments_nested(NESTING_BOUND + 1);
+            let error = match handle_tools_call(&state, tool, &arguments).await {
+                Err(error) => error,
+                Ok(answer) => panic!("{tool}: the call is refused, not run: {answer}"),
+            };
+            assert_eq!(error.code, -32602, "{tool}: {}", error.message);
+            assert!(
+                error.message.contains(&format!(
+                    "arrays and objects nested more than {NESTING_BOUND} deep"
+                )),
+                "{tool}: the answer names the bound: {}",
+                error.message
+            );
+        }
+
+        handle_tools_call(
+            &state,
+            "meerkat_capabilities",
+            &arguments_nested(NESTING_BOUND),
+        )
+        .await
+        .expect("arguments nested to the bound are taken");
     }
 
     /// Through the MCP server's own door (`meerkat_run`, on the composition

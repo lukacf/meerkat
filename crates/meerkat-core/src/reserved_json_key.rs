@@ -1,20 +1,34 @@
-//! Object keys the JSON layer reserves for itself, in JSON that comes from
-//! outside.
+//! JSON from outside that a store could not give back as it was written,
+//! and that is therefore not taken as it is where it enters: an object key
+//! the JSON layer reserves for itself, and arrays and objects nested deeper
+//! than [`MAX_JSON_NESTING`].
 //!
 //! The JSON layer keeps object keys that begin with `$serde_json::private::`
 //! for values of its own: an object keyed that way is not read back as the
 //! object it is. A value that holds such a key and is stored is replaced on
-//! its way back, or cannot be read back at all. JSON from outside is checked
-//! for such a key where it enters, before it is parsed: a request at a
-//! surface, an input at the runtime's admission, and what a model or a tool
-//! server writes that is kept as a free value. What a provider returns for a
-//! tool it runs itself cannot be refused, since the turn it belongs to has
-//! happened: such content is kept as its JSON text
-//! ([`ReservedJsonKey::keep_provider_tool_content_as_text`]).
+//! its way back, or cannot be read back at all.
+//!
+//! The layer also reads a document only to a fixed depth of nested arrays
+//! and objects, and it writes one of any depth. A value from outside is
+//! taken at one depth and then kept inside a document that nests it deeper:
+//! a row, a message, an event. A value nested near the depth the layer
+//! reads is therefore written without a fault, and the document around it
+//! cannot be read back. [`MAX_JSON_NESTING`] leaves room for every document
+//! that keeps a value.
+//!
+//! JSON from outside is checked for both where it enters, before it is
+//! parsed: a request at a surface, an input at the runtime's admission, and
+//! what a model or a tool server writes that is kept as a free value. What a
+//! provider returns for a tool it runs itself cannot be refused, since the
+//! turn it belongs to has happened: such content is kept as its JSON text
+//! ([`JsonEntryFault::keep_provider_tool_content_as_text`]).
 //!
 //! The check is the walk that tool-call arguments are checked with
 //! ([`crate::ToolArgumentsRefusal`]): one pass over the text or the value,
-//! without recursion and without the JSON layer.
+//! without recursion and without the JSON layer. Each walk measures the
+//! document it is given from that document's own root: a request body, an
+//! input as it is written, the arguments of a call, the structured data of
+//! a result. Nothing is checked where a stored document is read.
 
 use std::fmt;
 
@@ -26,24 +40,41 @@ use crate::types::ServerToolKind;
 /// The namespace of object keys the JSON layer reserves for itself.
 pub const RESERVED_JSON_KEY_NAMESPACE: &str = "$serde_json::private::";
 
-/// JSON that uses an object key that begins with
-/// [`RESERVED_JSON_KEY_NAMESPACE`], at any depth and at any place among the
-/// keys of its object.
+/// The deepest that arrays and objects may nest in JSON that is taken from
+/// outside: a document whose arrays and objects nest deeper is not taken as
+/// it is.
+///
+/// The JSON layer reads a document whose arrays and objects nest at most
+/// 127 deep. A value that was taken is kept inside documents that add
+/// levels of their own around it; the deepest of them, by the rows that
+/// hold each stored kind, adds 12. The bound leaves those levels and more
+/// than 8 to spare.
+pub const MAX_JSON_NESTING: usize = 96;
+
+/// Why JSON that comes from outside is not taken as it is.
 ///
 /// It holds nothing of the JSON it was found in. Its `Display` is a phrase
 /// that follows "uses": "a key that begins with `$serde_json::private::`,
-/// which is reserved".
+/// which is reserved", or "arrays and objects nested more than 96 deep".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct ReservedJsonKey;
+pub enum JsonEntryFault {
+    /// An object in it uses a key that begins with
+    /// [`RESERVED_JSON_KEY_NAMESPACE`], at any depth and at any place among
+    /// the keys of its object.
+    ReservedKey,
+    /// Its arrays and objects nest deeper than [`MAX_JSON_NESTING`].
+    NestedTooDeep,
+}
 
-impl ReservedJsonKey {
+impl JsonEntryFault {
     /// In the bytes of a request as it arrived. A key counts as written,
     /// with its escapes resolved. The bytes are walked as they are, valid
     /// JSON or not: the reader that takes them next refuses what is not
-    /// JSON.
+    /// JSON. Where the bytes hold both faults, the one that comes first is
+    /// named.
     pub fn in_request_bytes(bytes: &[u8]) -> Option<Self> {
-        crate::tool_arguments_refusal::json_bytes_use_reserved_key(bytes).then_some(Self)
+        crate::tool_arguments_refusal::json_bytes_entry_fault(bytes)
     }
 
     /// In JSON text ([`Self::in_request_bytes`]).
@@ -51,96 +82,125 @@ impl ReservedJsonKey {
         Self::in_request_bytes(text.as_bytes())
     }
 
-    /// In a JSON value.
+    /// In a JSON value. The depth is that of the value itself, whatever
+    /// text it was read from.
     pub fn in_json_value(value: &Value) -> Option<Self> {
-        crate::tool_arguments_refusal::value_uses_reserved_key(value).then_some(Self)
+        crate::tool_arguments_refusal::value_entry_fault(value)
     }
 
     /// In a typed value as it would be written as JSON text, so that every
-    /// free value it holds is walked without a list of its members. A value
-    /// that cannot be written as JSON holds none: nothing of it can be
-    /// stored as JSON either.
+    /// free value it holds is walked without a list of its members, and the
+    /// depth is that of the whole written document. A value that cannot be
+    /// written as JSON holds none: nothing of it can be stored as JSON
+    /// either.
     pub fn in_serialized<T: Serialize + ?Sized>(value: &T) -> Option<Self> {
         let text = serde_json::to_vec(value).ok()?;
         Self::in_request_bytes(&text)
     }
 
-    /// Keep provider tool content that uses such a key as its JSON text.
+    /// Keep provider tool content that has such a fault as its JSON text.
     ///
     /// The content of a tool that a provider runs itself is kept with the
     /// session as a free value, and it is written by the provider or, for
-    /// such a tool's input, by the model. With such a key the value would
-    /// not be read back as it was written. It is replaced by the JSON text
-    /// it is written as, in a string: nothing of it is lost, and whatever
-    /// reads the session later finds a string.
+    /// such a tool's input, by the model. With a reserved key the value
+    /// would not be read back as it was written, and nested deeper than
+    /// [`MAX_JSON_NESTING`] the message that keeps it might not be read back
+    /// at all. It is replaced by the JSON text it is written as, in a
+    /// string: nothing of it is lost, and whatever reads the session later
+    /// finds a string.
     ///
-    /// Returns the size of that text in bytes when the content was
-    /// replaced, and `None` when it holds no such key. It logs nothing:
-    /// [`Self::warn_provider_tool_content_kept_as_text`] is the warning
-    /// for it.
+    /// Returns the fault and the size of that text in bytes when the
+    /// content was replaced, and `None` when it has no such fault. It logs
+    /// nothing: [`Self::warn_provider_tool_content_kept_as_text`] is the
+    /// warning for it.
     pub fn keep_provider_tool_content_as_text(
         content: &mut Value,
-    ) -> Result<Option<usize>, serde_json::Error> {
-        if Self::in_json_value(content).is_none() {
+    ) -> Result<Option<(Self, usize)>, serde_json::Error> {
+        let Some(fault) = Self::in_json_value(content) else {
             return Ok(None);
-        }
+        };
         let text = serde_json::to_string(content)?;
         let content_bytes = text.len();
         *content = Value::String(text);
-        Ok(Some(content_bytes))
+        Ok(Some((fault, content_bytes)))
     }
 
     /// Log that provider tool content was kept as its JSON text
-    /// ([`Self::keep_provider_tool_content_as_text`]): the kind of tool and
-    /// the size of the text, and nothing that the provider or the model
-    /// wrote.
-    pub fn warn_provider_tool_content_kept_as_text(kind: &ServerToolKind, content_bytes: usize) {
+    /// ([`Self::keep_provider_tool_content_as_text`]): the kind of tool,
+    /// the fault and the size of the text, and nothing that the provider or
+    /// the model wrote.
+    pub fn warn_provider_tool_content_kept_as_text(
+        self,
+        kind: &ServerToolKind,
+        content_bytes: usize,
+    ) {
         let tool = match kind {
             ServerToolKind::WebSearch => "web_search",
             ServerToolKind::GoogleSearch => "google_search",
             ServerToolKind::ProviderNative { .. } => "provider_native",
         };
-        tracing::warn!(
-            tool,
-            content_bytes,
-            "provider tool content uses a key the JSON layer reserves for itself; it is kept \
-             as its JSON text"
-        );
+        match self {
+            Self::ReservedKey => tracing::warn!(
+                tool,
+                content_bytes,
+                "provider tool content uses a key the JSON layer reserves for itself; it is \
+                 kept as its JSON text"
+            ),
+            Self::NestedTooDeep => tracing::warn!(
+                tool,
+                content_bytes,
+                max_nesting = MAX_JSON_NESTING,
+                "provider tool content nests arrays and objects deeper than a session keeps; \
+                 it is kept as its JSON text"
+            ),
+        }
     }
 }
 
-impl fmt::Display for ReservedJsonKey {
+impl fmt::Display for JsonEntryFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "a key that begins with `{RESERVED_JSON_KEY_NAMESPACE}`, which is reserved"
-        )
+        match self {
+            Self::ReservedKey => write!(
+                f,
+                "a key that begins with `{RESERVED_JSON_KEY_NAMESPACE}`, which is reserved"
+            ),
+            Self::NestedTooDeep => write!(
+                f,
+                "arrays and objects nested more than {MAX_JSON_NESTING} deep"
+            ),
+        }
     }
 }
 
-impl std::error::Error for ReservedJsonKey {}
+impl std::error::Error for JsonEntryFault {}
 
-/// The walk for a reserved key over JSON text that arrives in pieces: a
-/// request body read as a stream.
+/// The name [`JsonEntryFault`] was first exported under, when the check held
+/// the reserved key alone. `ReservedJsonKey::in_request_bytes` is
+/// [`JsonEntryFault::in_request_bytes`]: a caller that asks it of the bytes
+/// of a frame is answered for both faults.
+pub type ReservedJsonKey = JsonEntryFault;
+
+/// The walk of [`JsonEntryFault::in_request_bytes`] over JSON text that
+/// arrives in pieces: a request body read as a stream.
 ///
 /// Fed the pieces of a text in order, it answers as
-/// [`ReservedJsonKey::in_request_bytes`] answers for the whole text,
+/// [`JsonEntryFault::in_request_bytes`] answers for the whole text,
 /// wherever the text is cut. Between the pieces it keeps one entry for each
-/// array or object that is open and its place inside a string, and nothing
-/// of the text.
+/// array or object that is open, never more than the bound and one, and its
+/// place inside a string, and nothing of the text.
 #[derive(Debug, Default)]
-pub struct ReservedJsonKeyWalk(crate::tool_arguments_refusal::ReservedKeyWalk);
+pub struct JsonEntryWalk(crate::tool_arguments_refusal::EntryWalk);
 
-impl ReservedJsonKeyWalk {
+impl JsonEntryWalk {
     /// A walk at the start of a text.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Walk the next piece. `Some` once a reserved key was read, in this
-    /// piece or in an earlier one.
-    pub fn feed(&mut self, bytes: &[u8]) -> Option<ReservedJsonKey> {
-        self.0.feed(bytes).then_some(ReservedJsonKey)
+    /// Walk the next piece. `Some` once a fault was read, in this piece or
+    /// in an earlier one: the first the text holds.
+    pub fn feed(&mut self, bytes: &[u8]) -> Option<JsonEntryFault> {
+        self.0.feed(bytes)
     }
 }
 
@@ -149,14 +209,15 @@ impl ReservedJsonKeyWalk {
 /// A tool's structured data is kept as JSON text and is written in a
 /// canonical form. Data in which an object uses a reserved key is not read
 /// back as it was written, and some such data cannot be written in that
-/// form at all; neither can data nested deeper than the JSON layer reads a
-/// value. A tool that a host writes can hand over such data.
+/// form at all; data nested deeper than [`MAX_JSON_NESTING`] may be written
+/// into a message that cannot be read back. A tool that a host writes can
+/// hand over such data.
 /// The tool has run by the time its result is seen, so its call is answered
 /// with a tool error that says the result was not kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnkeptToolResult {
-    /// Its structured data uses a reserved key.
-    ReservedKey(ReservedJsonKey),
+    /// Its structured data uses a reserved key or nests too deep.
+    Fault(JsonEntryFault),
     /// Its structured data cannot be written in the canonical form.
     NotWritable,
 }
@@ -166,8 +227,8 @@ impl UnkeptToolResult {
     pub(crate) fn of(result: &crate::types::ToolResult) -> Option<Self> {
         result.content.iter().find_map(|block| {
             let data = block.structured_data()?;
-            if let Some(found) = ReservedJsonKey::in_json_text(data.get()) {
-                return Some(Self::ReservedKey(found));
+            if let Some(fault) = JsonEntryFault::in_json_text(data.get()) {
+                return Some(Self::Fault(fault));
             }
             crate::types::canonicalize_raw_json(data)
                 .is_err()
@@ -184,9 +245,9 @@ impl UnkeptToolResult {
 impl fmt::Display for UnkeptToolResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ReservedKey(found) => write!(
+            Self::Fault(fault) => write!(
                 f,
-                "Tool result was not kept: its structured data uses {found}. This does not \
+                "Tool result was not kept: its structured data uses {fault}. This does not \
                  undo any entered tool execution."
             ),
             Self::NotWritable => f.write_str(
@@ -239,27 +300,32 @@ mod tests {
         r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
     ];
 
+    /// `depth` arrays around a number.
+    fn arrays(depth: usize) -> String {
+        format!("{}1{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
     #[test]
     fn a_reserved_key_is_found_in_request_bytes_wherever_it_stands() {
         for text in texts_with_a_reserved_key() {
             assert_eq!(
-                ReservedJsonKey::in_request_bytes(text.as_bytes()),
-                Some(ReservedJsonKey),
+                JsonEntryFault::in_request_bytes(text.as_bytes()),
+                Some(JsonEntryFault::ReservedKey),
                 "{text}"
             );
             assert_eq!(
-                ReservedJsonKey::in_json_text(&text),
-                Some(ReservedJsonKey),
+                JsonEntryFault::in_json_text(&text),
+                Some(JsonEntryFault::ReservedKey),
                 "{text}"
             );
         }
         for text in TEXTS_WITHOUT_A_RESERVED_KEY {
             assert_eq!(
-                ReservedJsonKey::in_request_bytes(text.as_bytes()),
+                JsonEntryFault::in_request_bytes(text.as_bytes()),
                 None,
                 "{text}"
             );
-            assert_eq!(ReservedJsonKey::in_json_text(text), None, "{text}");
+            assert_eq!(JsonEntryFault::in_json_text(text), None, "{text}");
         }
     }
 
@@ -272,14 +338,14 @@ mod tests {
         bytes.extend_from_slice(br#"","kept":{"a":1,"$serde_json::private::RawValue":"{}"}}"#);
         assert!(std::str::from_utf8(&bytes).is_err());
         assert_eq!(
-            ReservedJsonKey::in_request_bytes(&bytes),
-            Some(ReservedJsonKey)
+            JsonEntryFault::in_request_bytes(&bytes),
+            Some(JsonEntryFault::ReservedKey)
         );
 
         let mut without = br#"{"skipped":""#.to_vec();
         without.extend_from_slice(&[0xff, 0xfe]);
         without.extend_from_slice(br#"","kept":{"a":1}}"#);
-        assert_eq!(ReservedJsonKey::in_request_bytes(&without), None);
+        assert_eq!(JsonEntryFault::in_request_bytes(&without), None);
     }
 
     #[test]
@@ -297,8 +363,8 @@ mod tests {
             serde_json::json!({ "a": [0, { "b": { "$serde_json::private::Other": 1 } }] }),
         ] {
             assert_eq!(
-                ReservedJsonKey::in_json_value(&free),
-                Some(ReservedJsonKey),
+                JsonEntryFault::in_json_value(&free),
+                Some(JsonEntryFault::ReservedKey),
                 "{free:?}"
             );
             let first = Carrier {
@@ -307,8 +373,8 @@ mod tests {
                 list: Vec::new(),
             };
             assert_eq!(
-                ReservedJsonKey::in_serialized(&first),
-                Some(ReservedJsonKey),
+                JsonEntryFault::in_serialized(&first),
+                Some(JsonEntryFault::ReservedKey),
                 "{free:?}"
             );
             let listed = Carrier {
@@ -317,21 +383,21 @@ mod tests {
                 list: vec![serde_json::json!(1), free.clone()],
             };
             assert_eq!(
-                ReservedJsonKey::in_serialized(&listed),
-                Some(ReservedJsonKey),
+                JsonEntryFault::in_serialized(&listed),
+                Some(JsonEntryFault::ReservedKey),
                 "{free:?}"
             );
         }
 
         for text in TEXTS_WITHOUT_A_RESERVED_KEY {
             let free: Value = serde_json::from_str(text).expect("the text parses");
-            assert_eq!(ReservedJsonKey::in_json_value(&free), None, "{text}");
+            assert_eq!(JsonEntryFault::in_json_value(&free), None, "{text}");
             let carrier = Carrier {
                 name: "$serde_json::private::RawValue",
                 free,
                 list: vec![serde_json::json!("$serde_json::private::RawValue")],
             };
-            assert_eq!(ReservedJsonKey::in_serialized(&carrier), None, "{text}");
+            assert_eq!(JsonEntryFault::in_serialized(&carrier), None, "{text}");
         }
     }
 
@@ -354,8 +420,8 @@ mod tests {
             ]),
         };
         assert_eq!(
-            ReservedJsonKey::in_serialized(&keyed),
-            Some(ReservedJsonKey)
+            JsonEntryFault::in_serialized(&keyed),
+            Some(JsonEntryFault::ReservedKey)
         );
 
         let as_a_value = Labelled {
@@ -364,16 +430,84 @@ mod tests {
                 "$serde_json::private::RawValue".to_string(),
             )]),
         };
-        assert_eq!(ReservedJsonKey::in_serialized(&as_a_value), None);
+        assert_eq!(JsonEntryFault::in_serialized(&as_a_value), None);
     }
 
-    /// A value that cannot be written as JSON holds no such key: a map
-    /// keyed by something that is no string is one.
+    /// A value that cannot be written as JSON holds no fault: a map keyed
+    /// by something that is no string is one.
     #[test]
     fn a_value_that_cannot_be_written_as_json_holds_none() {
         let unwritable = std::collections::BTreeMap::from([((1_u8, 2_u8), "x")]);
         assert!(serde_json::to_vec(&unwritable).is_err());
-        assert_eq!(ReservedJsonKey::in_serialized(&unwritable), None);
+        assert_eq!(JsonEntryFault::in_serialized(&unwritable), None);
+    }
+
+    /// Nesting to the bound is taken in every form, and one level more is
+    /// the fault in every form: bytes, text, a value, and a typed value as
+    /// it is written, where the depth is that of the whole written
+    /// document, the levels of the type that holds the free value included.
+    #[test]
+    fn nesting_past_the_bound_is_found_in_every_form() {
+        #[derive(Serialize)]
+        struct Carrier {
+            name: &'static str,
+            free: Value,
+        }
+
+        let to_the_bound = arrays(MAX_JSON_NESTING);
+        assert_eq!(
+            JsonEntryFault::in_request_bytes(to_the_bound.as_bytes()),
+            None
+        );
+        assert_eq!(JsonEntryFault::in_json_text(&to_the_bound), None);
+        let value: Value = serde_json::from_str(&to_the_bound).expect("the text parses");
+        assert_eq!(JsonEntryFault::in_json_value(&value), None);
+
+        let past_the_bound = arrays(MAX_JSON_NESTING + 1);
+        assert_eq!(
+            JsonEntryFault::in_request_bytes(past_the_bound.as_bytes()),
+            Some(JsonEntryFault::NestedTooDeep)
+        );
+        assert_eq!(
+            JsonEntryFault::in_json_text(&past_the_bound),
+            Some(JsonEntryFault::NestedTooDeep)
+        );
+        let value: Value = serde_json::from_str(&past_the_bound).expect("the text parses");
+        assert_eq!(
+            JsonEntryFault::in_json_value(&value),
+            Some(JsonEntryFault::NestedTooDeep)
+        );
+
+        // The carrier is one level of the written document: a free value
+        // one level under the bound is the deepest it holds.
+        let under: Value =
+            serde_json::from_str(&arrays(MAX_JSON_NESTING - 1)).expect("the text parses");
+        assert_eq!(
+            JsonEntryFault::in_serialized(&Carrier {
+                name: "x",
+                free: under,
+            }),
+            None
+        );
+        let at: Value = serde_json::from_str(&to_the_bound).expect("the text parses");
+        assert_eq!(
+            JsonEntryFault::in_serialized(&Carrier {
+                name: "x",
+                free: at,
+            }),
+            Some(JsonEntryFault::NestedTooDeep)
+        );
+    }
+
+    /// The bound leaves the room it is documented to leave: the JSON layer
+    /// reads a document nested 127 deep and no deeper, and the bound, the
+    /// 12 levels of the deepest document that keeps a value and 8 more fit
+    /// under that.
+    #[test]
+    fn the_bound_leaves_room_under_what_the_json_layer_reads() {
+        assert!(serde_json::from_str::<Value>(&arrays(127)).is_ok());
+        assert!(serde_json::from_str::<Value>(&arrays(128)).is_err());
+        assert!(MAX_JSON_NESTING + 12 + 8 <= 127);
     }
 
     /// Provider tool content with such a key becomes the JSON text it is
@@ -389,15 +523,15 @@ mod tests {
             let written = serde_json::to_string(&content).expect("a value is written as text");
             let mut kept = content.clone();
             assert_eq!(
-                ReservedJsonKey::keep_provider_tool_content_as_text(&mut kept)
+                JsonEntryFault::keep_provider_tool_content_as_text(&mut kept)
                     .expect("a value is written as text"),
-                Some(written.len()),
+                Some((JsonEntryFault::ReservedKey, written.len())),
                 "{content}"
             );
             assert_eq!(kept, Value::String(written.clone()), "{content}");
             // A second pass finds a string and leaves it.
             assert_eq!(
-                ReservedJsonKey::keep_provider_tool_content_as_text(&mut kept)
+                JsonEntryFault::keep_provider_tool_content_as_text(&mut kept)
                     .expect("a string is left as it is"),
                 None,
                 "{content}"
@@ -409,7 +543,7 @@ mod tests {
             let content: Value = serde_json::from_str(text).expect("the text parses");
             let mut kept = content.clone();
             assert_eq!(
-                ReservedJsonKey::keep_provider_tool_content_as_text(&mut kept)
+                JsonEntryFault::keep_provider_tool_content_as_text(&mut kept)
                     .expect("a value without the key is left as it is"),
                 None,
                 "{text}"
@@ -418,11 +552,61 @@ mod tests {
         }
     }
 
+    /// Provider tool content nested to the bound is left as the value it
+    /// is; nested one level deeper it becomes the JSON text it is written
+    /// as, in a string, which nests nothing.
     #[test]
-    fn the_phrase_names_the_namespace_and_nothing_else() {
+    fn provider_tool_content_nested_past_the_bound_becomes_its_json_text() {
+        let to_the_bound: Value =
+            serde_json::from_str(&arrays(MAX_JSON_NESTING)).expect("the text parses");
+        let mut kept = to_the_bound.clone();
         assert_eq!(
-            ReservedJsonKey.to_string(),
+            JsonEntryFault::keep_provider_tool_content_as_text(&mut kept)
+                .expect("a value within the bound is left as it is"),
+            None
+        );
+        assert_eq!(kept, to_the_bound);
+
+        let text = arrays(MAX_JSON_NESTING + 1);
+        let mut kept: Value = serde_json::from_str(&text).expect("the text parses");
+        assert_eq!(
+            JsonEntryFault::keep_provider_tool_content_as_text(&mut kept)
+                .expect("a value is written as text"),
+            Some((JsonEntryFault::NestedTooDeep, text.len()))
+        );
+        assert_eq!(kept, Value::String(text));
+        assert_eq!(
+            JsonEntryFault::keep_provider_tool_content_as_text(&mut kept)
+                .expect("a string is left as it is"),
+            None
+        );
+    }
+
+    /// The check is also reachable under the name it was first exported
+    /// under, and answers for both faults there: a caller that asks only
+    /// whether a frame's bytes are taken gets the bound with the key.
+    #[test]
+    fn the_earlier_name_of_the_check_answers_for_both_faults() {
+        assert_eq!(
+            ReservedJsonKey::in_request_bytes(br#"{"a":1,"$serde_json::private::RawValue":1}"#),
+            Some(JsonEntryFault::ReservedKey)
+        );
+        assert_eq!(
+            ReservedJsonKey::in_request_bytes(arrays(MAX_JSON_NESTING + 1).as_bytes()),
+            Some(JsonEntryFault::NestedTooDeep)
+        );
+        assert!(ReservedJsonKey::in_request_bytes(arrays(MAX_JSON_NESTING).as_bytes()).is_none());
+    }
+
+    #[test]
+    fn each_phrase_names_its_fault_and_nothing_else() {
+        assert_eq!(
+            JsonEntryFault::ReservedKey.to_string(),
             "a key that begins with `$serde_json::private::`, which is reserved"
+        );
+        assert_eq!(
+            JsonEntryFault::NestedTooDeep.to_string(),
+            format!("arrays and objects nested more than {MAX_JSON_NESTING} deep")
         );
     }
 }

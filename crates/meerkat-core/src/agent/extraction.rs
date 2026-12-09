@@ -103,9 +103,11 @@ pub(super) fn validate_response_text(
     let json_content = strip_code_fences(content.trim());
     // A reply is model text. One that uses a key the JSON layer reserves
     // for itself would not be read back as it was written once it is kept
-    // as the run's structured output, so it is no valid output: the model
-    // is asked again. Walked as text, before the layer reads it.
-    if let Some(found) = crate::ReservedJsonKey::in_json_text(json_content) {
+    // as the run's structured output, and one nested deeper than a value is
+    // kept could be written into a document that cannot be read back, so
+    // it is no valid output: the model is asked again. Walked as text,
+    // before the layer reads it.
+    if let Some(found) = crate::JsonEntryFault::in_json_text(json_content) {
         return Ok(invalid_validation(format!(
             "Invalid output: the output uses {found}"
         )));
@@ -458,6 +460,72 @@ mod tests {
                 ExtractionValidation::Passed(serde_json::from_str(reply)?),
                 "{reply}"
             );
+        }
+        Ok(())
+    }
+
+    /// A reply whose arrays and objects nest deeper than a value is kept is
+    /// an invalid output, whatever the schema allows, bare or in a code
+    /// fence: the model is asked again, with the bound named and nothing of
+    /// the reply. A reply nested to the bound passes as before.
+    #[cfg(feature = "jsonschema")]
+    #[test]
+    fn a_reply_nested_past_the_bound_is_an_invalid_output() -> Result<(), Box<dyn std::error::Error>>
+    {
+        /// The deepest nesting of arrays and objects that is taken.
+        const NESTING_BOUND: usize = crate::MAX_JSON_NESTING;
+
+        /// A reply whose arrays and objects nest `depth` deep.
+        fn reply_nested(depth: usize) -> String {
+            format!(
+                "{{\"rows\":{}1{}}}",
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            )
+        }
+
+        let schema = OutputSchema::new(json!({ "type": "object" }))?;
+
+        let reply = reply_nested(NESTING_BOUND);
+        let result = validate_response_text(
+            &reply,
+            &schema,
+            schema.schema.as_value(),
+            FormatAssertion::Annotation,
+        )?;
+        assert_eq!(
+            result,
+            ExtractionValidation::Passed(serde_json::from_str(&reply)?),
+            "a reply nested to the bound passes"
+        );
+
+        for reply in [
+            reply_nested(NESTING_BOUND + 1),
+            format!("```json\n{}\n```", reply_nested(NESTING_BOUND + 1)),
+            reply_nested(400),
+        ] {
+            let result = validate_response_text(
+                &reply,
+                &schema,
+                schema.schema.as_value(),
+                FormatAssertion::Annotation,
+            )?;
+            let ExtractionValidation::Failed {
+                error,
+                retry_prompt,
+            } = result
+            else {
+                panic!("a reply nested past the bound is an invalid output: {result:?}");
+            };
+            for said in [&error, &retry_prompt] {
+                assert!(
+                    said.contains(&format!(
+                        "arrays and objects nested more than {NESTING_BOUND} deep"
+                    )),
+                    "{said}"
+                );
+                assert!(!said.contains("[["), "{said}");
+            }
         }
         Ok(())
     }

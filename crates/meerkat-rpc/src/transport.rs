@@ -446,12 +446,16 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> JsonlTransport<R, W> {
     }
 
     /// Refuse a line that uses a key that begins with
-    /// `$serde_json::private::`, before it is parsed.
+    /// `$serde_json::private::`, or whose arrays and objects nest deeper
+    /// than a value is kept, before it is parsed.
     ///
     /// The JSON layer keeps that namespace for itself: a value with such a
     /// key is not read back as it was written, so nothing of a line that
     /// uses one is taken, whatever the method and wherever the key stands.
-    /// The refusal is a parse error that names the namespace; what answers
+    /// And a value nested near the depth the layer reads is kept inside a
+    /// document that cannot be read back, so a line nested deeper than
+    /// [`meerkat_core::MAX_JSON_NESTING`] is not taken either. The refusal
+    /// is a parse error that names the namespace or the bound; what answers
     /// the line (its id and kind, read by a probe that reads nothing else of
     /// it) is kept for the server ([`Self::take_refused_line`]).
     fn refuse_reserved_json_key(&mut self, frame: &[u8]) -> Result<(), TransportError> {

@@ -27,8 +27,8 @@ pub enum ToolDiscoveryMode {
     /// source declares.
     Inline,
     /// The build's tools that may wait do wait, under the catalog's own
-    /// rule. A tool source that reports an exact catalog only for a build
-    /// that asked for this reports one.
+    /// rule: what a build that states no mode does. The mode is carried to
+    /// the build, and no tool source reads it.
     Deferred,
 }
 

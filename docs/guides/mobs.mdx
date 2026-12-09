@@ -531,8 +531,10 @@ and remote/upcall tool compositions remain unsupported for deferred discovery.
   profile with `mob/profile/get` and writes back what it read stores the
   profile without the choice. An agent's `mob_profile_update` replaces the
   stored profile with the one the agent wrote, so it removes a choice the
-  host stored, as it removes the host's servers and bundles. A definition
-  written by the Console's pack editor does not carry the sub-table. In
+  host stored, as it removes the host's servers and bundles. The Console's
+  pack editor shows no control for the sub-table and carries it unshown, so
+  a pack that states it keeps it through an export or a deploy; a draft the
+  Console makes from a running mob's flow or profile does not carry it. In
   0.9.22 a member placed on another host is built without the choice,
   because that host's definition is made from the portable form of the
   profile, which does not carry the key.

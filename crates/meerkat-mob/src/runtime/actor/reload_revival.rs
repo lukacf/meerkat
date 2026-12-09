@@ -1184,7 +1184,10 @@ impl MobActor {
         let overlay = self
             .warm_revival_overlay(&work.entry, &work.session_id)
             .await?;
-        let external_tools = self.external_tools_for_profile(&profile, overlay)?;
+        let tool_discovery = self
+            .member_tool_discovery(&work.entry.role, &profile)
+            .await?;
+        let external_tools = self.external_tools_for_profile(&profile, &tool_discovery, overlay)?;
         // The continuity intent the member's incarnation was spawned with, read
         // before the provision owner is taken: a durable worker is revived
         // with its resume gate.

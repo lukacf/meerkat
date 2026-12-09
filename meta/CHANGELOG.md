@@ -271,8 +271,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     their previous offering. Meta announcement and remote/upcall compositions
     remain unsupported for deferred discovery.
   - The SDKs' profile types and the profile input of the mob create call
-    carry no sub-table, and a definition written by the Console's pack
-    editor does not keep it.
+    carry no sub-table. The Console's pack editor shows no control for it
+    and carries it unshown, so a pack that states it keeps it through an
+    export or a deploy; a draft made from a running mob's flow or profile
+    does not carry it.
 
 - Python and TypeScript SDKs: token usage is typed on the two completion
   events. `usage` on `run_completed` is the session's total to date, not
@@ -1114,6 +1116,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     gateway does not read it and leaves it as it is, and runs an
     interrupted command again, as it did.
   - See [A member's shell command across a restart](docs/guides/deployment.mdx#a-members-shell-command-across-a-restart).
+
+- After an edit in the pack editor, a profile's deny list, grant gate, MCP
+  server table, opted bundles and web search key were no longer in the
+  pack. The editor's document held a profile's tools as the ids it shows
+  (the switches, `mcp:<name>`, `rust:<bundle>`) and the export wrote only
+  those, so an import followed by an export or a deploy dropped every other
+  key of `[profiles.<name>.tools]`, with or without an edit in between. A
+  member of the document now carries those keys (`otherToolKeys`: the rest
+  of the profile's tools table, set only where a profile holds such a key)
+  and the export writes them back; a key added to that table later is
+  carried the same way. `update_member` takes no patch of the field, and
+  validation refuses a member whose carried keys cannot be written
+  (`invalid_other_tool_keys`) or differ from the stored `mob.toml` it is
+  checked against (`editor_profile_other_tool_keys_mismatch`).
+  - A draft an earlier release saved whose stored `mob.toml` is still its
+    source (it has no flow projection) takes the keys from that text the
+    next time it is sent to the editor. A draft that rendered from its
+    members lost them at its first save: import the pack again.
+  - A draft made from a running mob's flow or profile carries none of
+    these keys, as before, so it can be less restricted than the profile it
+    was made from: add them to its `mob.toml` before deploying it. See
+    [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
 
 - A promotion whose gate ended while the gateway was down is settled when
   the gateway starts. A gate whose deadline had passed ended at the start,

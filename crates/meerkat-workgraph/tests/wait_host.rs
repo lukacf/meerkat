@@ -1801,6 +1801,9 @@ async fn a_wait_row_that_does_not_read_fails_no_update_of_its_item() {
     assert_eq!(row_before, (A_LATER_SHAPE.to_string(), 1));
 
     let lines = CapturedLines::default();
+    // Keep callsite registration interested even if another test thread
+    // without a subscriber reaches the warning first.
+    let _callsite_anchor = tracing::Dispatch::new(CapturedLines::default());
     let capturing = tracing::subscriber::set_default(lines.clone());
 
     // An update that leaves the item open: it ends no wait, and the row

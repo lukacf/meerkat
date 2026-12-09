@@ -125,7 +125,7 @@ The stock SDK gateway (`rpc_gateway`) consumes the `runtime_options` object of `
 | `work_order_exchange_toml` | TOML string | The host's [work order exchange declaration](/guides/work-orders#the-exchange-declaration) for this launch: a document with a `[work_order_exchange]` section. A value that is no string, or no declaration, refuses init (`-32602`), and so does a declaration that holds a row of another gateway (`to_gateway` or `from_gateway`; the error names `route_not_served` and the row's id); the key without `_toml` is no option. The launch takes it before it serves anything: a newer revision than the applied declaration is recorded (a launch whose declaration could not be recorded, or whose record's write ended with no known outcome, fails its init, `-32603`; start it again: the next launch reads the record first and writes only what the record does not hold), an older or conflicting one leaves the stored declaration as it is, and `meta/workgraph/exchanges/get` reports which under `launch`. A declaration the launch applied, or one equal to the applied one, declares the rows for this run; in any other run the kept rows admit nothing between mobs until an operator's `meta/workgraph/exchanges/apply`. It declares the pairs of the run and marks no member: with it as without it, every load of a mob (after a restart and after a lazy reload) begins with no declared member ready, and a declared member takes a new offer only after an operator's `meta/workgraph/exchanges/apply` in that load. Absent, what was applied before is kept and listed, and admits nothing between mobs in this run until an operator's `meta/workgraph/exchanges/apply`. `meta_gateway` takes the same document, through the same parser and with the same effect, as its top-level `work_order_exchange_toml` init parameter. On `meta_gateway` the document's text joins the resume key where the launch carries one, so a launch with `--resume-from-registry` is answered only by a live runtime whose launch carried the same text, and a launch that carries none only by one that carried none. See [Work order methods](/api/rpc#work-order-methods). |
 | `control_request_window_ms` | Integer, 1000 to 3600000 | How far a signed `inject_keyed` or `inject_status` request's issue time may be from this gateway's clock, in either direction, before the control listener refuses it as `stale_request`. Default 300000 (five minutes). See [Keyed inject](/concepts/access-control#keyed-inject). |
 | `serve_keyed_inject` | Boolean | Whether the control listener serves peers' `inject_keyed` and `inject_status` requests. Default true. With false, both verbs answer `not_served` with the cause `runtime_disabled`, and peers keep their batches for this gateway's members waiting until it serves again. See [Keyed inject](/concepts/access-control#keyed-inject). |
-| `max_sessions` | Positive integer | The gateway's session limit: `16` unless set. Python `.max_sessions(n)` (from 0.9.16; an earlier Python SDK has no setter), TypeScript `.maxSessions(n)`. Set it well above the number of agent sessions (members, helpers and scheduled runs included) that can be awake or woken at one moment. [Session limit](#session-limit) says what counts against it and what happens past it. |
+| `max_sessions` | Positive integer | The gateway's session limit: `16` unless set. Python `.max_sessions(n)` (from 0.9.16; an earlier Python SDK has no setter), TypeScript `.maxSessions(n)`. Set it well above the number of agent sessions (members, helpers and scheduled runs included) that can be in a turn, or built and waiting for their first turn, at one moment. [Session limit](#session-limit) says what counts against it and what happens past it. |
 | `implicit_delegate_idle_retire_secs` | Nonnegative integer or `null` | Default idle timeout in seconds for eligible delegates, default `300`. `null` disables the runtime default, not explicit per-member numeric overrides. Python `.implicit_delegate_idle_retirement(seconds)` / TypeScript `.implicitDelegateIdleRetirement(seconds)` (use `None` / `null` to disable the default). See [scope and overrides](#implicit-delegate-idle-retirement). |
 | `implicit_delegate_idle_sweep_interval_ms` | Positive integer | Delegate retirement sweep interval, default `10000` ms; the runtime clamps it to an effective minimum of `1000` ms. Raw init input only; neither SDK has a setter. |
 | `event_log` | Object | Declares the operational event log. `storage = "memory"` (preferred; `"in_memory"` is an accepted compatibility alias, with optional `batch_size`, `flush_interval_ms`) keeps a queryable in-process store so `meta/query_events` returns events instead of `no_event_log_configured`; the store has no size limit: it keeps every event until the gateway stops, and each query reads all of them; `storage = "null"` declares that events are dropped. These are declared-ephemeral choices; omitting the key means no ingestion at all, and any other storage kind fails initialization. Durable event-log backends are embedder-only (`UnifiedRuntimeBuilder` accepts any `EventLogStore`). |
@@ -164,13 +164,14 @@ build or a turn that finds none is refused at once.
 
 Past the limit a host meets one of two things:
 
-- **A member refused at its first wake is left broken.** `meta/status` names
-  it in `broken_members`, with `Max sessions reached` in `error`. A send does
-  not wake a broken member again: its later sends in that process are refused
-  too, also once capacity is free. A start that builds more members than the
-  limit admits (`member_restore: "eager"` on a larger mob) is still ready and
-  leaves the members past the limit broken the same way; from 0.9.15 the
-  `meta/init` result names them too (see
+- **A member with no session yet that finds no capacity at its first wake is
+  left broken.** `meta/status` names it in `broken_members`, with
+  `Max sessions reached` in `error`. A send does not wake a broken member
+  again: its later sends in that process are refused too (`-32603`, with
+  `Max sessions reached` in the message), also once capacity is free. A start
+  that builds more members than the limit admits (`member_restore: "eager"`
+  on a larger mob) is still ready and leaves the members past the limit
+  broken the same way; from 0.9.15 the `meta/init` result names them too (see
   [`meta/status`](/api/rpc#meta%2Fstatus)).
 - **A turn of a live member that finds no capacity is dropped.** Its start is
   tried three times in all, with no wait between the tries when the member
@@ -178,9 +179,12 @@ Past the limit a host meets one of two things:
   logs one warning for it,
   `input abandoned by generated staged rollback resolution`, with the input's
   id and `reason=MaxAttemptsExhausted { attempts: 3 }`; the line names neither
-  the member nor the session limit. No completion is reported for that input,
-  so a sender that waits for one waits until its own timeout. The member is
-  not broken.
+  the member nor the session limit. A send made with `track_turn` is told at
+  once: `meta/wait_for_turn` and `meta/turn_result` report the turn `failed`,
+  with `was abandoned: Internal error: Max sessions reached` and the counts
+  in `error` (text, with no code). A wait on the identity is not told: the
+  completion cursor does not move, and `meta/wait_for_completion` ends
+  `timed_out` at its deadline. The member is not broken.
 
 A host that can send to more members than the limit at one moment sets the
 limit well above its largest burst. On the HTTP gateway the limit cannot be

@@ -16253,7 +16253,10 @@ const SEAT_CREATE_STEP: Duration = Duration::from_secs(30);
 
 /// A mob on a persistent session service and a durable runtime store with
 /// one seated member, whose session is unborn, and the session service the
-/// mob reaches its sessions through, which can refuse a create.
+/// mob reaches its sessions through, which can refuse a create. The seat's
+/// comms key is read under the root that session service reports for its
+/// own builds, so the endpoint the seat records is the one its first build
+/// publishes.
 #[cfg(feature = "test-support")]
 struct SeatOnDurableStores {
     handle: MobHandle,
@@ -16261,7 +16264,6 @@ struct SeatOnDurableStores {
     seat: AgentIdentity,
     seat_session: meerkat_core::types::SessionId,
     paths: Paths,
-    keys: tempfile::TempDir,
     _temp: tempfile::TempDir,
 }
 
@@ -16269,7 +16271,6 @@ struct SeatOnDurableStores {
 impl SeatOnDurableStores {
     async fn new() -> Self {
         let temp = tempfile::tempdir().expect("temp dir");
-        let keys = tempfile::tempdir().expect("a comms identity root");
         let paths = Paths::new(temp.path());
         let mut definition = mob_definition(MobRuntimeMode::TurnDriven);
         definition.orchestrator = None;
@@ -16284,7 +16285,6 @@ impl SeatOnDurableStores {
         )
         .with_session_service(sessions.clone())
         .with_default_llm_client(openai_test_client())
-        .with_member_comms_identity_root(keys.path())
         .create()
         .await
         .expect("create persistent mob");
@@ -16305,7 +16305,6 @@ impl SeatOnDurableStores {
             seat,
             seat_session,
             paths,
-            keys,
             _temp: temp,
         }
     }
@@ -16491,7 +16490,6 @@ async fn a_seat_whose_first_create_could_not_be_served_is_created_after_a_restar
         sessions,
         seat,
         paths,
-        keys,
         _temp,
         ..
     } = mob;
@@ -16503,7 +16501,6 @@ async fn a_seat_whose_first_create_could_not_be_served_is_created_after_a_restar
     )
     .with_session_service(SeatOnDurableStores::open_sessions(&paths))
     .with_default_llm_client(openai_test_client())
-    .with_member_comms_identity_root(keys.path())
     .notify_orchestrator_on_resume(false)
     .resume()
     .await
@@ -16532,7 +16529,6 @@ async fn a_seat_whose_first_create_could_not_be_served_is_created_after_a_restar
 #[tokio::test(flavor = "multi_thread")]
 async fn a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next_start() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let keys = tempfile::tempdir().expect("a comms identity root");
     let paths = Paths::new(temp.path());
     let seats = ["w-seat-1", "w-seat-2"].map(AgentIdentity::from);
 
@@ -16549,7 +16545,6 @@ async fn a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next
     )
     .with_session_service(SeatOnDurableStores::open_sessions(&paths))
     .with_default_llm_client(openai_test_client())
-    .with_member_comms_identity_root(keys.path())
     .create()
     .await
     .expect("create persistent mob");
@@ -16584,7 +16579,6 @@ async fn a_seat_an_eager_start_past_the_session_limit_broke_is_built_by_the_next
             max_sessions,
         ))
         .with_default_llm_client(openai_test_client())
-        .with_member_comms_identity_root(keys.path())
         .with_member_restore_policy(meerkat_mob::MemberRestorePolicy::Eager)
         .notify_orchestrator_on_resume(false)
         .resume()

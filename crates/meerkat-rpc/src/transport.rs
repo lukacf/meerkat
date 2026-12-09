@@ -296,6 +296,9 @@ pub struct JsonlTransport<R, W> {
     /// Whether the connection's first frame is still to come: the frame
     /// that says whether the peer speaks JSON lines at all.
     awaiting_first_frame: bool,
+    /// The line the last read refused for a reserved JSON key, until the
+    /// server takes it to answer it ([`Self::take_refused_line`]).
+    refused_line: Option<meerkat::surface::RefusedJsonRpcLine>,
 }
 
 impl<R: AsyncBufRead + Unpin, W: TransportWriter> JsonlTransport<R, W> {
@@ -309,6 +312,7 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> JsonlTransport<R, W> {
             admitted_frame_memory: JsonlFrameMemoryPermit::default(),
             admitted_frame_started_at: None,
             awaiting_first_frame: true,
+            refused_line: None,
         }
     }
 
@@ -322,6 +326,7 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> JsonlTransport<R, W> {
             admitted_frame_memory: JsonlFrameMemoryPermit::default(),
             admitted_frame_started_at: None,
             awaiting_first_frame: true,
+            refused_line: None,
         }
     }
 
@@ -402,6 +407,7 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> JsonlTransport<R, W> {
         let frame_memory = std::mem::take(&mut self.admitted_frame_memory);
         self.admitted_frame_started_at = None;
         self.refuse_http_request_line(&frame)?;
+        self.refuse_reserved_json_key(&frame)?;
         let wire_bytes = frame.len();
         match parse_rpc_message_frame(&frame) {
             Ok(Some(message)) => Ok(Some(AdmittedJsonlMessage {
@@ -437,6 +443,38 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> JsonlTransport<R, W> {
             )));
         }
         Ok(())
+    }
+
+    /// Refuse a line that uses a key that begins with
+    /// `$serde_json::private::`, or whose arrays and objects nest deeper
+    /// than a value is kept, before it is parsed.
+    ///
+    /// The JSON layer keeps that namespace for itself: a value with such a
+    /// key is not read back as it was written, so nothing of a line that
+    /// uses one is taken, whatever the method and wherever the key stands.
+    /// And a value nested near the depth the layer reads is kept inside a
+    /// document that cannot be read back, so a line nested deeper than
+    /// [`meerkat_core::MAX_JSON_NESTING`] is not taken either. The refusal
+    /// is a parse error that names the namespace or the bound; what answers
+    /// the line (its id and kind, read by a probe that reads nothing else of
+    /// it) is kept for the server ([`Self::take_refused_line`]).
+    fn refuse_reserved_json_key(&mut self, frame: &[u8]) -> Result<(), TransportError> {
+        // A line that is not UTF-8 is refused by the parse that follows.
+        let Ok(line) = std::str::from_utf8(frame) else {
+            return Ok(());
+        };
+        let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(line.trim()) else {
+            return Ok(());
+        };
+        let error = <serde_json::Error as serde::de::Error>::custom(refused.message());
+        self.refused_line = Some(refused);
+        Err(TransportError::Parse(error))
+    }
+
+    /// The line the last read refused for a reserved JSON key, once: what
+    /// the server needs to answer it. `None` for any other parse error.
+    pub(crate) fn take_refused_line(&mut self) -> Option<meerkat::surface::RefusedJsonRpcLine> {
+        self.refused_line.take()
     }
 
     /// Read the next JSON-RPC message (request or response) from the transport.
@@ -476,6 +514,7 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> JsonlTransport<R, W> {
                 continue; // skip empty lines
             }
             self.refuse_http_request_line(trimmed.as_bytes())?;
+            self.refuse_reserved_json_key(trimmed.as_bytes())?;
             return parse_rpc_message_frame(trimmed.as_bytes());
         }
     }
@@ -606,6 +645,76 @@ mod tests {
             serde_json::from_str(r#"{"result":{"payload":"provider-controlled"}}"#)
                 .expect("probe response envelope");
         assert!(!response.method.0);
+    }
+
+    /// A line that uses a key that begins with `$serde_json::private::` is
+    /// refused where it is read, before it is parsed, whether it is a
+    /// request or a response and wherever the key stands: the error names
+    /// the namespace and nothing of the line. The line after it is read as
+    /// usual.
+    #[tokio::test]
+    async fn a_line_with_a_reserved_key_is_refused_before_it_is_parsed() {
+        // The dollar sign as a `u` escape, built here so that this file
+        // holds no such escape itself.
+        let escaped_dollar = ["\\", "u", "0024"].concat();
+        let objects = [
+            r#"{"$serde_json::private::RawValue":"{}","item":"private-notes"}"#.to_string(),
+            r#"{"$serde_json::private::RawValue":"{\"item\":\"private-notes\"}"}"#.to_string(),
+            r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+            format!(
+                r#"{{"item":"private-notes","{escaped_dollar}serde_json::private::RawValue":"{{}}"}}"#
+            ),
+            r#"{"items":[1,{"item":"private-notes","$serde_json::private::Other":"x"}]}"#
+                .to_string(),
+        ];
+        for object in objects {
+            for line in [
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"a","params":{object}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","method":"a","params":{object}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","id":"cb-1","result":{object}}}"#),
+            ] {
+                let next = r#"{"jsonrpc":"2.0","id":2,"method":"b"}"#;
+                let mut transport = make_transport(&format!("{line}\n{next}\n"));
+                let error = match transport.read_message().await {
+                    Err(error) => error,
+                    Ok(message) => panic!("{line} is refused, not read: {message:?}"),
+                };
+                assert!(
+                    matches!(error, TransportError::Parse(_)),
+                    "{line}: {error:?}"
+                );
+                let said = error.to_string();
+                assert!(
+                    said.contains("a key that begins with `$serde_json::private::`"),
+                    "{line}: {said}"
+                );
+                assert!(
+                    !said.contains("private-notes") && !said.contains("RawValue"),
+                    "{line}: {said}"
+                );
+                let after = unwrap_request(transport.read_message().await.unwrap().unwrap());
+                assert_eq!(after.method, "b", "{line}: the next line is read");
+            }
+        }
+    }
+
+    /// A line that only resembles one with such a key is read as before.
+    #[tokio::test]
+    async fn a_line_that_only_resembles_a_reserved_key_is_read() {
+        for object in [
+            r#"{"$serde_json":1,"$serde_json::private":2,"$serde_json::private:":3}"#,
+            r#"{"$SERDE_JSON::PRIVATE::RawValue":4}"#,
+            r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
+        ] {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"a","params":{object}}}"#);
+            let mut transport = make_transport(&format!("{line}\n"));
+            let request = unwrap_request(transport.read_message().await.unwrap().unwrap());
+            assert_eq!(
+                request.params.as_deref().map(|params| params.get()),
+                Some(object),
+                "{line}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -25,8 +25,13 @@ use meerkat_core::{
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, mpsc};
 
+mod appended_block_rows;
+mod event_carrier_rows;
+mod hook_denial_rows;
 mod no_action_rows;
+mod provider_tool_content_rows;
 mod refused_arguments_rows;
+mod tool_result_rows;
 
 fn mock_usage() -> Usage {
     TurnUsage::host_declared(
@@ -52,6 +57,9 @@ enum Step {
     Tools(Vec<(&'static str, &'static str, &'static str)>),
     /// A final answer.
     Answer(&'static str),
+    /// A response given as its blocks and its stop reason, for content the
+    /// other steps cannot hold.
+    Response(Vec<AssistantBlock>, StopReason),
     /// No answer ever: the run is stopped here, as by a crash.
     Hang,
 }
@@ -131,6 +139,9 @@ impl AgentLlmClient for ScriptedClient {
                 StopReason::EndTurn,
                 mock_usage(),
             )),
+            Step::Response(blocks, stop_reason) => {
+                Ok(LlmStreamResult::new(blocks, stop_reason, mock_usage()))
+            }
             Step::Hang => {
                 self.hung.notify_one();
                 std::future::pending().await
@@ -379,6 +390,19 @@ impl AgentToolDispatcher for RecordingTools {
                     }],
                 }],
             )),
+            // A tool that a host writes: it answers with structured data
+            // built from the raw JSON text its arguments name, as it stands.
+            tool_result_rows::RAW_STRUCTURED => {
+                let args: serde_json::Value = serde_json::from_str(call.args.get()).unwrap();
+                let text = args["json"].as_str().expect("a JSON text").to_string();
+                let data = RawValue::from_string(text).expect("the text is taken as raw JSON");
+                Ok(ToolResult::with_blocks(
+                    call.id.to_string(),
+                    vec![meerkat_core::types::ContentBlock::Structured { data }],
+                    false,
+                )
+                .into())
+            }
             _ => {
                 Ok(ToolResult::new(call.id.to_string(), format!("{} ok", call.name), false).into())
             }

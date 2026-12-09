@@ -145,6 +145,16 @@ pub(super) async fn observe(
     session_id: &str,
     requested: bool,
 ) -> AssistantHistoryRefreshGate {
+    #[cfg(test)]
+    {
+        if requested && let Some(hold) = core_status_reads::settled(session_id) {
+            core_status_reads::record(session_id);
+            if let Some(hold) = hold {
+                hold.pass().await;
+            }
+            return AssistantHistoryRefreshGate::Settled;
+        }
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     observe_with(
         requested,
@@ -269,7 +279,9 @@ async fn read_member_status(
 #[cfg(test)]
 pub(crate) mod core_status_reads {
     use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex, PoisonError};
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+    use tokio::sync::Semaphore;
 
     use super::{MemberRunState, MemberStatusRead};
 
@@ -283,6 +295,43 @@ pub(crate) mod core_status_reads {
     static READS: LazyLock<Mutex<HashMap<String, Vec<tokio::time::Instant>>>> =
         LazyLock::new(Default::default);
     static SCRIPTED: LazyLock<Mutex<HashMap<String, Scripted>>> = LazyLock::new(Default::default);
+    // The sessions whose observations answer settled without a read of
+    // Core, each with the hold on them, if a row holds them.
+    static SETTLED: LazyLock<Mutex<HashMap<String, Option<Arc<SettledHold>>>>> =
+        LazyLock::new(Default::default);
+
+    /// A hold on the observations of one session
+    /// ([`answer_settled_when_let_go`]): an observation says that it has
+    /// arrived, and answers once it is let go.
+    pub(crate) struct SettledHold {
+        arrived: Semaphore,
+        let_go: Semaphore,
+    }
+
+    impl SettledHold {
+        /// Wait until an observation of the session has arrived at the
+        /// hold: one more with each call.
+        pub(crate) async fn arrived(&self) {
+            if let Ok(arrival) = self.arrived.acquire().await {
+                arrival.forget();
+            }
+        }
+
+        /// Let `observations` observations go: the ones held now, and the
+        /// next as they arrive.
+        pub(crate) fn let_go(&self, observations: usize) {
+            self.let_go.add_permits(observations);
+        }
+
+        /// An observation passes the hold: it arrives, and waits until it
+        /// is let go.
+        pub(super) async fn pass(&self) {
+            self.arrived.add_permits(1);
+            if let Ok(leave) = self.let_go.acquire().await {
+                leave.forget();
+            }
+        }
+    }
 
     pub(super) fn record(session_id: &str) {
         READS
@@ -325,6 +374,41 @@ pub(crate) mod core_status_reads {
     /// read still counts.
     pub(crate) fn answer_run_open(session_id: &str) {
         script(session_id, Scripted::RunOpen);
+    }
+
+    /// Answer every later observation of `session_id` that owes the
+    /// settled read with settled, as for an idle member with no commit
+    /// pending and no input active. Nothing of Core is read for it: a
+    /// unit fixture has no runtime-backed session service to say that no
+    /// commit is pending. The observation still counts.
+    pub(crate) fn answer_settled(session_id: &str) {
+        SETTLED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session_id.to_string(), None);
+    }
+
+    /// [`answer_settled`], each observation held until it is let go.
+    pub(crate) fn answer_settled_when_let_go(session_id: &str) -> Arc<SettledHold> {
+        let hold = Arc::new(SettledHold {
+            arrived: Semaphore::new(0),
+            let_go: Semaphore::new(0),
+        });
+        SETTLED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session_id.to_string(), Some(Arc::clone(&hold)));
+        hold
+    }
+
+    /// Whether the observations of `session_id` are scripted settled,
+    /// and the hold on them if there is one.
+    pub(super) fn settled(session_id: &str) -> Option<Option<Arc<SettledHold>>> {
+        SETTLED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .cloned()
     }
 
     fn script(session_id: &str, scripted: Scripted) {

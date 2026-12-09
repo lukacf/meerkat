@@ -4336,6 +4336,285 @@ async fn a_forced_pass_that_may_not_ask_for_its_members_status_reads_as_before()
     Ok(())
 }
 
+/// The same commit under a pass of the session's own slot, as events ask
+/// for passes: the pass is held at the console's own status read, the
+/// session is committed with another document of as many messages (its
+/// answer replaced), and a boundary event asks for the session's next pass
+/// meanwhile, which the slot owes. Let go, the status answers settled. What
+/// the commit brought is stored, the pass the slot owed ran, the boundary
+/// kept for the session is the one its store answers now, and the passes
+/// after that read nothing of the session.
+#[tokio::test]
+async fn a_commit_under_a_held_pass_of_the_slot_is_stored_and_the_owed_pass_runs()
+-> ConsoleLogResult<()> {
+    use assistant_history_refresh::core_status_reads;
+    const REPLACED: &str = "The answer that replaced it.";
+    let fixture = UnchangedSession::new().await?;
+    let session = fixture.base.session.to_string();
+    fixture.read_until_nothing_is_stored().await?;
+    fixture.passes_read_nothing(1).await?;
+    let inner = fixture.base.aggregator.inner.clone();
+
+    let hold = core_status_reads::answer_settled_when_let_go(&session);
+    let observed = core_status_reads::count(&session);
+    let held = tokio::spawn(run_targeted_session_history_backfill(
+        inner.clone(),
+        fixture.base.target.clone(),
+        true,
+    ));
+    tokio::time::timeout(Duration::from_secs(30), hold.arrived())
+        .await
+        .map_err(|_| std::io::Error::other("the held pass did not ask for its member's status"))?;
+
+    // The session is committed while the pass waits for the status: the
+    // document it holds now has as many messages, and another answer.
+    let mut replaced = fixture.document.messages.clone();
+    replaced[1] = serde_json::from_value(json!({
+        "role": "block_assistant",
+        "blocks": [{
+            "block_type": "text",
+            "data": { "text": REPLACED },
+        }],
+        "assistant_message_id": "0199f3c2-9b1e-7e2a-8c41-6d2f0a1b3c4f",
+        "stop_reason": "end_turn",
+        "created_at": "1970-01-01T00:00:00.100Z",
+    }))?;
+    let replaced = backfill_test_page(&fixture.base.session, &replaced);
+    super::tests::commit_fixture_session_boundary(fixture.durable.as_ref(), &session, "replaced")
+        .await;
+    // The passes before left pages of the earlier document unread.
+    fixture.base.service.forget_scripted_history();
+    script_backfill_pages(
+        &fixture.base.service,
+        std::iter::repeat_n(Some(replaced), 8),
+    );
+    let mut boundary = fixture.base.target.clone();
+    boundary.assistant_refresh = AssistantHistoryRefreshReason::SessionBoundary {
+        session_id: session.clone(),
+    };
+    run_targeted_session_history_backfill(inner.clone(), boundary, true).await?;
+
+    hold.let_go(64);
+    targeted_pass_ended(held).await?;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        fixture.base.aggregator.history_backfill_converged(),
+    )
+    .await
+    .map_err(|_| std::io::Error::other("the passes that were asked for did not all end"))?;
+
+    assert!(
+        core_status_reads::count(&session) >= observed + 2,
+        "the pass that was held and the pass the slot owed each asked for the status"
+    );
+    let stored = fixture
+        .base
+        .store
+        .inner
+        .query_frames(ConsoleTimelineQuery {
+            limit: 1_000,
+            ..Default::default()
+        })
+        .await?
+        .frames;
+    assert!(
+        stored.iter().any(|row| {
+            row.source.kind == ConsoleFrameSourceKind::SessionHistory
+                && row.session_id.as_deref() == Some(session.as_str())
+                && row.payload.to_string().contains(REPLACED)
+        }),
+        "what the commit brought is stored"
+    );
+    let answered_now = fixture
+        .base
+        .target
+        .entry
+        .runtime
+        .session_boundary_authority(&session)
+        .await;
+    let kept = inner
+        .session_backfill_authorities
+        .lock()
+        .map_err(|_| std::io::Error::other("authority lock poisoned"))?
+        .get(&session_history_watermark_runtime_key(RUNTIME, &session))
+        .cloned();
+    assert!(
+        kept.is_some() && kept == answered_now,
+        "the boundary kept for the session is the one its store answers now"
+    );
+
+    let documents = fixture.document_reads();
+    for _ in 0..3 {
+        run_targeted_session_history_backfill(inner.clone(), fixture.base.target.clone(), true)
+            .await?;
+    }
+    assert_eq!(
+        fixture.document_reads(),
+        documents,
+        "the passes after that read nothing of the session"
+    );
+    assert!(
+        !fixture.retry_kept()?,
+        "and no settled read is kept as owed"
+    );
+    assert!(
+        inner.targeted_session_backfills.lock().await.is_empty(),
+        "the session's slot is free again"
+    );
+    fixture.base.runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
+/// A client that shows a member's timeline asks for its newest page again
+/// and again, and each request asks a forced pass of the member's session
+/// once the newest history frame the log holds of the member is two seconds
+/// old. Through the console's own route, slot and status read: once the
+/// session's history is published, the requests that follow make no pass
+/// read the session's document, however many they are, leave no settled
+/// read owed, and are answered the same page.
+#[tokio::test]
+async fn requests_for_a_members_newest_page_read_no_history_once_it_is_published()
+-> ConsoleLogResult<()> {
+    use assistant_history_refresh::core_status_reads;
+    const REQUESTS: usize = 5;
+    let durable: Arc<dyn meerkat_runtime::RuntimeStore> =
+        Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+    let (_temp, runtime, service) = super::tests::build_stress_runtime_with_durable_runtime_store(
+        1,
+        Duration::ZERO,
+        Some(durable.clone()),
+    )
+    .await;
+    let aggregator = MetaConsoleAggregator::in_memory();
+    let mut entry = super::tests::runtime_entry_for_test(RUNTIME, &runtime);
+    entry.identity_namespace.clear();
+    aggregator
+        .inner
+        .runtimes
+        .write()
+        .map_err(|_| std::io::Error::other("runtime registration lock poisoned"))?
+        .insert(RUNTIME.into(), entry);
+    let mut target = AttemptReadFixture::seated_target(&aggregator).await?;
+    target.assistant_refresh = AssistantHistoryRefreshReason::Recovery;
+    let session = SessionId::parse(&target.session_id)
+        .map_err(|_| std::io::Error::other("the seated member's session id does not parse"))?;
+    super::tests::commit_fixture_session_boundary(
+        durable.as_ref(),
+        &target.session_id,
+        "committed",
+    )
+    .await;
+    if target
+        .entry
+        .runtime
+        .session_boundary_authority(&target.session_id)
+        .await
+        .is_none()
+    {
+        return Err("the session's committed boundary cannot be read".into());
+    }
+    // The console's own status read answers settled: a unit fixture has no
+    // runtime-backed session service to say that no commit is pending.
+    core_status_reads::answer_settled(&target.session_id);
+    // Built once: a message made again carries another creation time, and
+    // is another document.
+    let answer: Message = serde_json::from_value(json!({
+        "role": "block_assistant",
+        "blocks": [{
+            "block_type": "text",
+            "data": { "text": "An answer the session holds." },
+        }],
+        "assistant_message_id": "0199f3c2-9b1e-7e2a-8c41-6d2f0a1b3c4e",
+        "stop_reason": "end_turn",
+        "created_at": "1970-01-01T00:00:00.100Z",
+    }))?;
+    let document = backfill_test_page(
+        &session,
+        &[
+            Message::User(meerkat_core::types::UserMessage::compaction_summary(
+                "Context from runtime.",
+            )),
+            answer,
+            Message::SystemNotice(notice(&session, 10, 20)),
+        ],
+    );
+    let inner = aggregator.inner.clone();
+    // The passes that publish the session's history, until one stores
+    // nothing.
+    for _ in 0..4 {
+        let newest = aggregator.store().latest_cursor().await?;
+        script_backfill_pages(&service, [Some(document.clone())]);
+        backfill_one_session_history(inner.clone(), target.clone(), true).await?;
+        if aggregator.store().latest_cursor().await? == newest {
+            break;
+        }
+    }
+    // A request asks for a pass once the member's newest history frame is
+    // this old.
+    tokio::time::sleep(Duration::from_millis(
+        SESSION_HISTORY_GROWING_REFRESH_TTL_MS + 250,
+    ))
+    .await;
+
+    let reads = service.read_calls();
+    let asked = aggregator.history_passes_asked().len();
+    let observed = core_status_reads::count(&target.session_id);
+    let mut answers = Vec::new();
+    for _ in 0..REQUESTS {
+        let page = aggregator
+            .query_timeline_windowed(ConsoleTimelineWindowQuery {
+                identity: Some(target.record.identity.clone()),
+                mode: ConsoleTimelineMode::Recent,
+                limit: 200,
+                ..Default::default()
+            })
+            .await?;
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            aggregator.history_backfill_converged(),
+        )
+        .await
+        .map_err(|_| std::io::Error::other("the pass a request asked for did not end"))?;
+        answers.push((
+            page.frames
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            page.latest_cursor,
+            page.next_cursor,
+        ));
+    }
+    assert_eq!(
+        aggregator.history_passes_asked().len(),
+        asked + REQUESTS,
+        "precondition: each request asked for a pass of the member"
+    );
+    assert_eq!(
+        core_status_reads::count(&target.session_id),
+        observed + REQUESTS,
+        "precondition: each of those passes ran, and asked for its member's status once"
+    );
+    assert_eq!(
+        service.read_calls(),
+        reads,
+        "no request made a pass read the session's document"
+    );
+    assert!(
+        inner
+            .assistant_history_retries
+            .lock()
+            .map_err(|_| std::io::Error::other("retry lock poisoned"))?
+            .is_empty(),
+        "no settled read is kept as owed"
+    );
+    assert!(
+        answers.windows(2).all(|pair| pair[0] == pair[1]),
+        "every request is answered the same page"
+    );
+    runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
 /// A console log in a SQLite file as a console's aggregator holds it, and a
 /// second connection to the same file, as another holder of the file has
 /// one. The rows live in the file, and what the second connection commits

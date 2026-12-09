@@ -15509,6 +15509,16 @@ pub(crate) mod tests {
                 .extend(reads);
         }
 
+        /// Drop the history reads scripted so far and not yet made. A pass
+        /// that ends without reading leaves the read scripted for it
+        /// behind.
+        pub(super) fn forget_scripted_history(&self) {
+            self.scripted_reads
+                .lock()
+                .expect("scripted history lock")
+                .clear();
+        }
+
         pub(super) fn read_calls(&self) -> usize {
             self.read_calls.load(Ordering::SeqCst)
         }

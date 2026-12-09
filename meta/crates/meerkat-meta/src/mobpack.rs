@@ -42590,4 +42590,143 @@ depends_on = ["plan"]
             member_from_agent_definition(by_role("reviewer"), &json!([])).expect("member");
         assert!(ordinary.get("otherToolKeys").is_none());
     }
+
+    #[test]
+    fn an_exported_archive_holds_the_keys_and_imports_with_them() {
+        let mob_toml = pack(DENY);
+        let mut document = imported(&mob_toml);
+        document.mob_toml = None;
+        let edited = update_member(
+            &document,
+            "planner",
+            json!({ "systemPrompt": "Planner, edited" }),
+        )
+        .expect("edit");
+        let export = export_mobpack(&json!({ "document": edited["document"] })).expect("export");
+        assert_eq!(
+            tools_of(&export.mob_toml, "planner"),
+            tools_of(&mob_toml, "planner"),
+            "the exported pack's tools table"
+        );
+
+        let again = import_mobpack(&json!({ "content_base64": export.content_base64 }))
+            .expect("import the exported archive");
+        assert!(
+            again["validation"]["ok"].as_bool().unwrap_or(false),
+            "{}",
+            again["validation"]
+        );
+        let document: MobpackDocument =
+            serde_json::from_value(again["document"].clone()).expect("document");
+        assert_eq!(
+            member(&document, "planner")["otherToolKeys"],
+            json!({ "deny": ["mob_wire", "mob_unwire"] })
+        );
+    }
+
+    /// A draft as an earlier release saved it: its members hold no carried
+    /// keys. `planner_keys` gives the planner some all the same.
+    fn earlier_draft(mut document: MobpackDocument, planner_keys: Option<Value>) -> Value {
+        for member in document.members.as_array_mut().expect("members") {
+            let fields = member.as_object_mut().expect("member");
+            fields.remove("otherToolKeys");
+            if fields["role"] == "planner"
+                && let Some(keys) = &planner_keys
+            {
+                fields.insert("otherToolKeys".to_string(), keys.clone());
+            }
+        }
+        serde_json::to_value(&document).expect("draft")
+    }
+
+    #[test]
+    fn an_earlier_draft_takes_the_keys_from_the_stored_mob_toml_it_exports() {
+        // The stored mob.toml is this draft's source: it has no flow
+        // projection, so the export writes that text.
+        let draft = earlier_draft(mob_toml_sourced(), None);
+        let loaded = document_from_value(&draft).expect("the draft loads");
+        assert_eq!(
+            member(&loaded, "planner")["otherToolKeys"],
+            json!({ "deny": ["mob_wire", "mob_unwire"] }),
+            "the member takes its profile's keys from the stored mob.toml"
+        );
+        assert!(
+            member(&loaded, "reviewer").get("otherToolKeys").is_none(),
+            "a profile without such keys gives its member none"
+        );
+        let validation = validate_document(&loaded);
+        assert!(validation.ok, "{:?}", validation.diagnostics);
+        let export = export_mobpack(&json!({ "document": draft })).expect("export");
+        assert_eq!(
+            tools_of(&export.mob_toml, "planner").deny,
+            vec!["mob_wire".to_string(), "mob_unwire".to_string()],
+            "the exported pack's deny list"
+        );
+
+        // A member that holds other keys than its profile is left as it is,
+        // and refused.
+        let changed = earlier_draft(mob_toml_sourced(), Some(json!({ "deny": ["mob_wire"] })));
+        let loaded = document_from_value(&changed).expect("the draft loads");
+        assert_eq!(
+            member(&loaded, "planner")["otherToolKeys"],
+            json!({ "deny": ["mob_wire"] })
+        );
+        assert_eq!(
+            other_tool_key_diagnostics(&loaded),
+            vec![(
+                "editor_profile_other_tool_keys_mismatch".to_string(),
+                Some("members[0].otherToolKeys".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn a_draft_that_renders_from_its_members_takes_nothing_from_its_stored_mob_toml() {
+        // With a flow projection the members are the source, and the stored
+        // text can be older than they are: nothing is read back from it.
+        let draft = earlier_draft(imported(&pack(DENY)), None);
+        assert!(
+            draft["mob_toml"]
+                .as_str()
+                .is_some_and(|text| text.contains("mob_unwire")),
+            "the stored text still holds the deny list"
+        );
+        let loaded = document_from_value(&draft).expect("the draft loads");
+        assert!(member(&loaded, "planner").get("otherToolKeys").is_none());
+    }
+
+    #[test]
+    fn the_runtime_projections_hold_none_of_the_keys() {
+        let definition = MobDefinition::from_toml(&pack(&format!(
+            "{DENY}\nweb_search = false\n\n[[profiles.planner.tools.mcp_servers]]\nname = \"tickets\"\ncommand = \"tickets-mcp\"\n"
+        )))
+        .expect("mob.toml parses");
+        let flow_rows = runtime_flow_registry_rows_from_definition(&definition);
+        let profile_sources = runtime_agent_definition_sources_from_definition(&definition);
+        assert_eq!(flow_rows.len(), 1, "one row for the one flow");
+        assert_eq!(profile_sources.len(), 1, "one source for the profiles");
+        for row in flow_rows.iter().chain(&profile_sources) {
+            let members = row["document"]["members"].as_array().expect("members");
+            assert_eq!(members.len(), 2, "{row}");
+            for member in members {
+                assert!(
+                    member.get("otherToolKeys").is_none(),
+                    "a runtime projection keeps the member shape it had: {member}"
+                );
+            }
+            let text = row.to_string();
+            for held in ["tickets-mcp", "mob_unwire"] {
+                assert!(!text.contains(held), "{held} is not in the row: {text}");
+            }
+        }
+        let definitions = agent_definition_catalog(
+            &Value::Array(profile_sources),
+            &[],
+            &Value::Null,
+            "authoring",
+        );
+        for definition in definitions.as_array().expect("definitions") {
+            assert!(definition.get("otherToolKeys").is_none(), "{definition}");
+        }
+    }
 }

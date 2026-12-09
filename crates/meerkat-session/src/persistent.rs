@@ -55450,6 +55450,132 @@ mod tests {
         }
     }
 
+    /// A callback's result is a tool result entering the session, and the
+    /// service's staging is where it enters. One the session cannot keep
+    /// (structured data nested deeper than a value is kept, or host data
+    /// that uses a key the JSON layer reserves for itself) is staged as the
+    /// tool error that answers its call: the session document the runtime
+    /// authority holds never holds the result, it is written and reads
+    /// back, and a restarted service loads the same document.
+    #[tokio::test]
+    async fn a_callback_result_the_session_cannot_keep_is_staged_as_a_tool_error_by_the_service() {
+        let nested_past_the_bound = {
+            let mut value = serde_json::json!("private-notes");
+            for _ in 0..meerkat_core::MAX_JSON_NESTING {
+                value = serde_json::Value::Array(vec![value]);
+            }
+            serde_json::json!({ "rows": value })
+        };
+        let structured = ToolResult::with_blocks(
+            "tool-call-1".to_string(),
+            vec![
+                meerkat_core::types::ContentBlock::structured(&nested_past_the_bound)
+                    .expect("the data is written as raw JSON"),
+            ],
+            false,
+        );
+        let mut with_host_data =
+            ToolResult::new("tool-call-1".to_string(), "answered".to_string(), false);
+        with_host_data.host_metadata.insert(
+            "example.protocol".to_string(),
+            serde_json::json!({ "$serde_json::private::RawValue": 1, "zz": "private-notes" }),
+        );
+
+        for (case, handed) in [
+            ("structured data nested past the bound", structured),
+            ("host data with a reserved key", with_host_data),
+        ] {
+            let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+            let runtime_store = Arc::new(InMemoryRuntimeStore::new());
+            let service = PersistentSessionService::new(
+                DummyBuilder,
+                4,
+                Arc::clone(&store),
+                runtime_store.clone(),
+                memory_blob_store(),
+            );
+            let created = service
+                .create_session(create_request(
+                    "hello",
+                    meerkat_core::service::InitialTurnPolicy::Defer,
+                ))
+                .await
+                .expect("create_session should succeed");
+            service
+                .discard_live_session(&created.session_id)
+                .await
+                .expect("test should be able to discard the live session");
+
+            let staged = service
+                .stage_tool_results(
+                    &created.session_id,
+                    StageToolResultsRequest {
+                        results: vec![handed],
+                    },
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{case}: the result is staged: {error}"));
+            assert_eq!(staged.accepted_result_count, 1, "{case}");
+            assert_eq!(
+                staged.disposition,
+                StageToolResultsDisposition::Staged,
+                "{case}"
+            );
+
+            let authoritative = service
+                .load_authoritative_session(&created.session_id)
+                .await
+                .expect("authoritative load should succeed")
+                .expect("authoritative session should exist");
+            let deferred = authoritative
+                .deferred_turn_state()
+                .expect("runtime authority should carry deferred-turn state");
+            assert_eq!(deferred.pending_tool_results().len(), 1, "{case}");
+            let result = &deferred.pending_tool_results()[0].results[0];
+            assert!(
+                result.is_error,
+                "{case}: the staged result is the tool error: {result:?}"
+            );
+            assert!(
+                result
+                    .content
+                    .iter()
+                    .all(|block| block.structured_data().is_none())
+                    && result.host_metadata.is_empty(),
+                "{case}: nothing of the result is staged"
+            );
+            let written = serde_json::to_string(&authoritative)
+                .unwrap_or_else(|error| panic!("{case}: the session document is written: {error}"));
+            assert!(
+                !written.contains("$serde_json::private::")
+                    && !written.contains("private-notes")
+                    && !written.contains("[[["),
+                "{case}: the session document holds nothing of the result"
+            );
+            assert!(written.contains("was not kept"), "{case}");
+            let _: Session = serde_json::from_str(&written)
+                .unwrap_or_else(|error| panic!("{case}: the session document reads back: {error}"));
+
+            let restarted = PersistentSessionService::new(
+                DummyBuilder,
+                4,
+                Arc::clone(&store),
+                runtime_store,
+                memory_blob_store(),
+            );
+            let after_restart = restarted
+                .load_authoritative_session(&created.session_id)
+                .await
+                .expect("authoritative load should succeed after a restart")
+                .expect("authoritative session should exist after a restart");
+            assert_eq!(
+                serde_json::to_string(&after_restart).expect("the session document is written"),
+                written,
+                "{case}: a restarted service loads the same document"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_store_only_control_mutations_fail_closed_without_runtime_divergence() {
         let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());

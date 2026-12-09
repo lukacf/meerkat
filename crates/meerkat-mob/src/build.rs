@@ -427,10 +427,19 @@ pub async fn build_agent_config(
     // recomposes them without the lossy in-process spawn overlay.
     config.mcp_servers = profile.tools.mcp_servers.clone();
 
-    // The profile's tool discovery choice, read from the profile at every
-    // build like its MCP servers. This build only carries it: what it does
-    // is decided where the build's tools are composed.
-    config.tool_discovery = profile.tools.discovery.to_build();
+    // The tool discovery choice is the role's CURRENT definition profile's,
+    // whatever profile this build runs on, like the mob author's tool
+    // restriction: a member built on a recorded profile, or on the portable
+    // form an adopted identity is sealed in, follows its role's table as it
+    // stands at every build. Only when the role no longer resolves (not in
+    // the definition, or a realm profile that is gone, or a realm-ref
+    // binding with no store to read it) does the profile the build runs on
+    // state the choice. This build only carries it: what it does is decided
+    // where the build's tools are composed.
+    config.tool_discovery = role_profile
+        .as_ref()
+        .map_or(&profile.tools.discovery, |role| &role.tools.discovery)
+        .to_build();
 
     // The member's tool grant gate: its own gate (from the profile this
     // build runs on) joined with its role's current gate, at every build. A

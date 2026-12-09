@@ -254,10 +254,34 @@ struct Member {
 }
 
 impl Member {
+    /// A member over the base with an exact catalog (one external tool that
+    /// never waits), built from what the mob's member build made.
     async fn of(
         definition: &MobDefinition,
         tool_access_policy: Option<meerkat_core::ops::ToolAccessPolicy>,
         script: Vec<Vec<Call>>,
+    ) -> Self {
+        Self::built(
+            definition,
+            tool_access_policy,
+            script,
+            Some(HostTools::base()),
+            |_| {},
+        )
+        .await
+    }
+
+    /// A member whose build is handed `base` as its external tools (with
+    /// none, and no tool family on, the build starts from the empty
+    /// dispatcher) and is rewritten by `rewrite` after the mob's member
+    /// build has made it and before the factory is handed it, as a host's
+    /// session hook rewrites a build.
+    async fn built(
+        definition: &MobDefinition,
+        tool_access_policy: Option<meerkat_core::ops::ToolAccessPolicy>,
+        script: Vec<Vec<Call>>,
+        base: Option<Arc<dyn AgentToolDispatcher>>,
+        rewrite: impl FnOnce(&mut meerkat::AgentBuildConfig),
     ) -> Self {
         let root = tempfile::tempdir().expect("a factory root");
         let model = ScriptedModel::new(script);
@@ -268,7 +292,7 @@ impl Member {
             profile: worker(definition),
             definition,
             realm_profile_store: None,
-            external_tools: Some(HostTools::base()),
+            external_tools: base,
             compaction_curator_override: None,
             context: None,
             labels: None,
@@ -284,6 +308,7 @@ impl Member {
         .expect("the member's build config");
         build.llm_client_override = Some(model.clone());
         build.host_tools = Some(HostTools::new());
+        rewrite(&mut build);
         let agent = meerkat::AgentFactory::new(root.path().join("sessions"))
             .builtins(false)
             .build_agent(build, &meerkat_core::Config::default())
@@ -470,6 +495,54 @@ async fn mode_inline_sends_what_the_profile_allows_and_nothing_it_denies() {
             (names(&[LOOKUP, STOCK]), Vec::<String>::new()),
             "the two tools the profile allows, and no control tool"
         );
+    }
+}
+
+/// The build the factory is handed is the one whose choice counts. A host
+/// that rewrites a member's build after the mob has made it (a session hook
+/// that sets the choice to mode `inline` and switches the mob tools off for
+/// that session) gets what the final build says: every tool with every
+/// request and no control tool, although the role's profile asked for the
+/// deferred catalog and the member's tools all come with exact catalogs and
+/// are enough to wait.
+#[tokio::test]
+async fn a_final_build_that_says_inline_sends_every_tool_whatever_the_profile_asked() {
+    let asked_for_deferral = definition("", "mode = \"deferred\"");
+    assert!(
+        worker(&asked_for_deferral)
+            .tools
+            .discovery
+            .to_build()
+            .asks_for_deferral()
+    );
+    let mut member = Member::built(
+        &asked_for_deferral,
+        None,
+        Vec::new(),
+        Some(HostTools::base()),
+        |build| {
+            assert!(
+                build.tool_discovery.asks_for_deferral(),
+                "the mob's member build carried the profile's choice"
+            );
+            build.tool_discovery = meerkat_core::ToolDiscovery::with_mode(Some(
+                meerkat_core::ToolDiscoveryMode::Inline,
+            ));
+            build.override_mob = meerkat_core::ToolCategoryOverride::Disable;
+        },
+    )
+    .await;
+    member.turn().await;
+    member.turn().await;
+    let requests = member.model.requests();
+    assert_eq!(requests.len(), 2, "one request a turn");
+    for request in &requests {
+        assert_eq!(
+            (sent(request, &DEFERRABLE), sent(request, &CONTROL)),
+            (names(&DEFERRABLE), Vec::<String>::new()),
+            "every tool, and no control tool"
+        );
+        assert_eq!(sent(request, &[STATUS]), names(&[STATUS]));
     }
 }
 

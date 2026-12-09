@@ -358,6 +358,15 @@ pub struct FinishResult {
 /// that carries it anyway is parsed and judged by the member's build like
 /// any other provider params. And so is the `reasoning_effort` resume
 /// override that makes a profile decide that level on resume.
+///
+/// A profile's tool discovery sub-table (`tools.discovery`), with the
+/// definitions only it brings in, is left out too, and unlike every key
+/// above a decision that carries it anyway is refused, not parsed and
+/// judged: the choice is the host's to state, so an inline profile that
+/// states one is neither built with it nor built with it dropped in
+/// silence ([`AdaptiveError::InvalidAdaptiveIdentity`], field
+/// `inline profile tools.discovery`). A profile template is the host's
+/// own and keeps its sub-table.
 #[cfg(feature = "schema")]
 pub fn layer_decision_schema() -> Result<serde_json::Value, serde_json::Error> {
     let mut schema = serde_json::to_value(schemars::schema_for!(LayerDecision))?;
@@ -3241,6 +3250,7 @@ fn compile_profiles(
                         profile: name.to_string(),
                     });
                 }
+                refuse_inline_profile_tool_discovery(name, inline)?;
                 inline.as_ref().clone()
             }
         };
@@ -3277,6 +3287,27 @@ fn refuse_layer_profile_auth_binding(
             value: name.to_string(),
             reason: "an adaptive layer profile names no auth binding; its members resolve \
                      their realm's binding"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// A profile's tool discovery choice is its host's to state. An inline
+/// profile of a layer decision is written by the planning model, so one
+/// that carries the `tools.discovery` sub-table is refused: it is neither
+/// built with the choice nor built with the sub-table dropped in silence.
+/// A profile template is the host's own and keeps its choice.
+fn refuse_inline_profile_tool_discovery(
+    name: &ProfileName,
+    profile: &Profile,
+) -> Result<(), AdaptiveError> {
+    if !profile.tools.discovery.is_unset() {
+        return Err(AdaptiveError::InvalidAdaptiveIdentity {
+            field: "inline profile tools.discovery",
+            value: name.to_string(),
+            reason: "an inline profile of a layer decision states no tool discovery choice; \
+                     the choice is the host's, in a profile template"
                 .to_string(),
         });
     }

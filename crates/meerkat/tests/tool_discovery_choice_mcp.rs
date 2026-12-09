@@ -183,6 +183,42 @@ async fn agent_with(
     .expect("the build succeeds")
 }
 
+/// The same build on a runtime that owns the session, the server still
+/// connecting when the build ends. The notice of a connecting server is
+/// read from the MCP lifecycle handle of the session's runtime bindings, so
+/// only a session a runtime owns is told of one. The runtime is handed back
+/// with the agent, which runs on it.
+async fn runtime_owned_agent_with(
+    client: Arc<ScriptedModel>,
+    discovery: ToolDiscovery,
+    server: meerkat_core::McpServerConfig,
+) -> (Arc<meerkat_runtime::MeerkatMachine>, DynAgent) {
+    let runtime = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
+    let session = meerkat_core::Session::new();
+    let bindings = runtime
+        .prepare_bindings(session.id().clone())
+        .await
+        .expect("session runtime bindings");
+    let mut build = AgentBuildConfig::new("claude-sonnet-4-5");
+    build.llm_client_override = Some(client);
+    build.mcp_servers = vec![server];
+    build.tool_discovery = discovery;
+    build.resume_session = Some(session);
+    build.resume_session_intent = meerkat_core::SessionBuildIntent::Mint;
+    build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(bindings);
+    let factory = AgentFactory::minimal()
+        .session_store(Arc::new(meerkat_store::MemoryStore::new()))
+        .with_mcp_stdio_launch_profile(McpStdioLaunchProfile::trusted_host());
+    let agent = tokio::time::timeout(
+        Duration::from_mins(1),
+        factory.build_agent(build, &Config::default()),
+    )
+    .await
+    .expect("the build ends")
+    .expect("the build succeeds");
+    (runtime, agent)
+}
+
 async fn turn(agent: &mut DynAgent) {
     let result = tokio::time::timeout(
         Duration::from_mins(1),
@@ -308,11 +344,21 @@ async fn mode_inline_sends_every_tool_of_an_mcp_server_with_every_request() {
     });
 }
 
-/// Run turns, a short pause apart, until `ready` holds. Answers whether it
-/// came to hold.
+/// One turn of an agent whose session a runtime owns. The runtime stamps
+/// each run with its kind before it starts it; a row that drives the agent
+/// itself states the kind in its place.
+async fn runtime_owned_turn(agent: &mut DynAgent) {
+    agent.set_runtime_execution_kind(Some(
+        meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+    ));
+    turn(agent).await;
+}
+
+/// Run turns of an agent whose session a runtime owns, a short pause apart,
+/// until `ready` holds. Answers whether it came to hold.
 async fn turns_until(agent: &mut DynAgent, ready: impl Fn(&DynAgent) -> bool) -> bool {
     for _ in 0..400 {
-        turn(agent).await;
+        runtime_owned_turn(agent).await;
         if ready(agent) {
             return true;
         }
@@ -322,25 +368,24 @@ async fn turns_until(agent: &mut DynAgent, ready: impl Fn(&DynAgent) -> bool) ->
 }
 
 /// Mode `inline` over a server that is still connecting when the first turn
-/// runs. The model is told so in the same words as on a build without the
-/// choice, and once the server has connected its tools are in the next
-/// request, with no control tool before or after. The control build mounts
-/// the control tools while the server connects and keeps the server's tools
-/// behind the catalog afterwards.
+/// runs, on a runtime that owns the session. The model is told so in the
+/// same words as on a build without the choice, and once the server has
+/// connected its tools are in the next request, with no control tool before
+/// or after. The control build mounts the control tools while the server
+/// connects and keeps the server's tools behind the catalog afterwards.
 #[tokio::test]
 async fn mode_inline_tells_of_a_connecting_server_as_before_and_then_sends_its_tools() {
     let directory = tempfile::tempdir().expect("a directory for the gates");
 
     let gate = directory.path().join("inline.gate");
     let client = ScriptedModel::new(Vec::new());
-    let mut agent = agent_with(
+    let (_runtime, mut agent) = runtime_owned_agent_with(
         client.clone(),
         choice(Some(ToolDiscoveryMode::Inline), &[]),
         desk_server(Some(&gate)),
-        false,
     )
     .await;
-    turn(&mut agent).await;
+    runtime_owned_turn(&mut agent).await;
     let first = &client.requests()[0];
     assert_eq!(
         (sent(first, &DESK), sent(first, &CONTROL)),
@@ -378,14 +423,13 @@ async fn mode_inline_tells_of_a_connecting_server_as_before_and_then_sends_its_t
 
     let gate = directory.path().join("control.gate");
     let client = ScriptedModel::new(Vec::new());
-    let mut agent = agent_with(
+    let (_runtime, mut agent) = runtime_owned_agent_with(
         client.clone(),
         ToolDiscovery::default(),
         desk_server(Some(&gate)),
-        false,
     )
     .await;
-    turn(&mut agent).await;
+    runtime_owned_turn(&mut agent).await;
     let first = &client.requests()[0];
     assert_eq!(
         (sent(first, &DESK), sent(first, &CONTROL)),

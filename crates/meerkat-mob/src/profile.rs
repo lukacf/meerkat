@@ -137,10 +137,12 @@ pub struct ToolConfig {
     pub deny: Vec<String>,
     /// What this profile says about tool discovery for its members: the
     /// `[profiles.<name>.tools.discovery]` sub-table (see
-    /// [`ToolDiscoveryConfig`]). The mob's member build reads it from the
-    /// profile at every build, a resume included, and hands it to the build
-    /// as its `tool_discovery`. Omitted when it states nothing, so a profile
-    /// without the sub-table keeps its serialized bytes.
+    /// [`ToolDiscoveryConfig`]). It is the role's: the mob's member build
+    /// reads it at every build, a resume included, from the member's role
+    /// as the definition holds it then, whatever profile the build runs on,
+    /// and hands it to the build as its `tool_discovery`. Omitted when it
+    /// states nothing, so a profile without the sub-table keeps its
+    /// serialized bytes.
     #[serde(default, skip_serializing_if = "ToolDiscoveryConfig::is_unset")]
     pub discovery: ToolDiscoveryConfig,
     /// MCP server names this profile connects to.
@@ -241,17 +243,39 @@ impl ToolConfig {
 /// A profile's `tools.discovery` sub-table: what the profile says about
 /// tool discovery for its members.
 ///
-/// It holds a mode (`"deferred"` or `"inline"`, absent when the profile
-/// makes no choice) and the names of tools the profile pins inline. It is
-/// a statement about how a member's tools are offered and never about who
-/// may use them.
+/// A member's tools reach its model in one of two ways: with every
+/// request, or behind the deferred tool catalog, where the model finds a
+/// tool with `tool_catalog_search` and loads it with `tool_catalog_load`
+/// before it can call it. The sub-table is the profile's word on that:
 ///
-/// The mob's member build reads the table from the profile at every build,
-/// a resume included, and hands it to the build as
-/// [`meerkat_core::ToolDiscovery`]. It is a host's declaration: the public
-/// profile input, the wire view of a profile and a profile that leaves its
-/// definition for another host do not carry it, so nothing an agent writes
-/// sets it.
+/// - `mode = "inline"`: nothing waits. Every tool a member may use is sent
+///   with every request and no catalog control tool is mounted, whatever
+///   the member's tool sources report.
+/// - `inline = [...]`: the named tools are sent with every request. The
+///   rest of the tools that may wait are left to the catalog's own rule,
+///   which defers them when two or more could wait or what could wait
+///   is large enough.
+/// - `mode = "deferred"`: the profile asks for the deferred catalog. A
+///   member whose tool sources all report an exact catalog has one
+///   without it.
+///
+/// It decides how a tool is offered and nothing about who may use it: a
+/// tool that [`ToolConfig::deny`], [`ToolConfig::read_only`], the grant
+/// gate or a spawn's policy hides or refuses stays hidden and refused.
+///
+/// The table is the role's. The mob's member build reads it at every
+/// build, a resume included, from the member's role as the definition
+/// holds it then, whatever profile the build runs on (a member's recorded
+/// profile, the portable form an adopted identity is sealed in), and hands
+/// it to the build as [`meerkat_core::ToolDiscovery`]. Only a build whose
+/// role no longer resolves reads the profile it runs on.
+///
+/// It is a host's declaration, and nothing an agent writes sets it: the
+/// public profile input refuses the key, an inline profile of an adaptive
+/// layer decision that carries it is refused, and the wire view of a
+/// profile does not show it. A profile that leaves its definition for
+/// another host does not carry it either, so a member placed on another
+/// host is built there without it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]

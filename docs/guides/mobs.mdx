@@ -432,6 +432,124 @@ own monitor route is not bound by the deny; the `monitor_start` entry of the
 built-in tools reference says what it does. A deny that names `shell` closes
 `monitor_start` with it.
 
+### Tool discovery per profile
+
+Some tool sources let their tools wait behind the
+[deferred tool catalog](/reference/builtin-tools#deferred-tool-catalog-control-plane): an
+MCP server's tools, and a host's own tools that it declares as deferrable. A
+member with enough of them is sent the tools that never wait and the two
+catalog tools, `tool_catalog_search` and `tool_catalog_load`; its model finds
+and loads the rest when it needs them. The `tools.discovery` sub-table of a
+profile is the profile's word on that, for every member of that profile:
+
+```toml
+[profiles.worker.tools]
+comms = true
+mcp = ["orders"]
+
+[profiles.worker.tools.discovery]
+mode = "deferred"
+inline = ["orders_lookup"]
+```
+
+A `worker` is sent `orders_lookup` with every request, and the other tools of
+the `orders` server wait behind the catalog.
+
+| Key | Value | What it says |
+|-----|-------|--------------|
+| `mode` | absent | Nothing: the member's tools are offered as they were before the key existed. |
+| `mode` | `"inline"` | Nothing waits. Every tool the member may use is sent with every request and no catalog tool is mounted, whatever the member's tool sources are. |
+| `mode` | `"deferred"` | The profile asks for the deferred catalog. The next paragraph says what that changes. |
+| `inline` | tool names | The named tools are sent with every request, by the name the model is offered them under. The rest of the tools that may wait are left to the catalog. |
+
+`mode = "deferred"` changes nothing by itself. A member whose tool sources all
+report an exact catalog has a deferred catalog without the key. A member one
+of whose tool sources reports no exact catalog is sent every tool with every
+request with or without the mode, so nothing of that member waits: the mob
+tools (`mob = true`) are such a source.
+
+- **Pinned names.** A name that no tool of the member carries pins nothing
+  and is not an error, because an MCP server's tools are known only once the
+  server has connected. A tool that never waits is inline already, so a pin
+  of it changes nothing. Under `mode = "inline"` the pinned names add
+  nothing.
+- **What is left behind the catalog.** The tools a profile does not pin
+  wait by the catalog's own rule: it defers when two or more tools could
+  wait, or when what could wait amounts to 160 bytes or more of name,
+  description and schema. A profile that pins all but one very small tool
+  therefore has that tool sent with every request as well. When a profile
+  pins every tool that could wait, nothing waits. A member whose tools are
+  all known at its build is then sent no catalog tool; a member with an MCP
+  server keeps the two catalog tools, because the server can still bring a
+  tool the profile does not name.
+- **No access is granted.** The sub-table decides how a tool is offered and
+  nothing about who may use it. `deny`, `read_only`, a tool grant gate and a
+  spawn's tool policy apply exactly as without it: a tool the member may not
+  use is in no request under any mode, a search does not answer it and a load
+  of it is refused.
+- **A server that is still connecting.** Under `mode = "inline"` the member
+  is told that a server is connecting in the same words as any member, and
+  the server's tools are in the request that follows its connection.
+- **A wrong value.** A `mode` other than the two words refuses the
+  definition. An unknown key of the sub-table is reported as an ignored key
+  when the definition is TOML, like an unknown key of `tools`; a definition
+  or a profile given as JSON ignores it without a report.
+- **Whose it is, and when it is read.** The choice is the profile's as the
+  mob definition holds it. Every build of a member, a resume included, reads
+  the sub-table of the member's profile in the definition as it stands then,
+  whatever profile the member itself was built from: a member spawned with a
+  profile of its own, a member whose build recorded a profile for it, and
+  the member of an adopted identity all follow the table of the profile they
+  were spawned under, as they follow its deny list. A change of that table
+  reaches a member at its next build. Only a member whose profile is no
+  longer in the definition (or names a realm profile that is gone, or that
+  no store is there to read) keeps what the profile it was built from says.
+  A profile without the sub-table is stored as it was, without the key.
+- **Turning it on for a stored mob.** The sub-table is part of the mob
+  definition, so adding or changing it is a definition change like any
+  other. A Meta gateway refuses a launch whose declared definition differs
+  from the stored one until the host declares the update
+  (`declare_spec_update`), as it does for a changed deny list.
+- **Who carries the key.** It is a host's declaration. These carry it:
+  - a mob definition written as TOML and handed to a Meta gateway at its
+    start;
+  - a mobpack's `definition.json` (the CLI deploys mobpacks): it carries
+    what its author wrote, and whoever installs the pack reads it;
+  - a profile stored with `mob/profile/create` or `mob/profile/update`, and
+    a tooling source that names a realm profile carries what the host
+    stored;
+  - a definition a Rust host builds, and the definition JSON handed to the
+    browser runtime's `mob_create` (a host's call, not a model's).
+- **Who cannot write it.** No agent can. The profile an agent hands to the
+  mob tools refuses the key as an unknown field, and so do the MCP mob
+  tools, a definition sent as an object to `mob/create` and a profile handed
+  to `mob/spawn`. An adaptive layer decision whose inline profile carries
+  the sub-table is refused with the key named, while a profile template of
+  the host keeps its sub-table.
+- **Where it is lost.** The wire view of a profile does not show the
+  sub-table (a limit of this release), so a client that reads a realm
+  profile with `mob/profile/get` and writes back what it read stores the
+  profile without the choice. An agent's `mob_profile_update` replaces the
+  stored profile with the one the agent wrote, so it removes a choice the
+  host stored, as it removes the host's servers and bundles. A definition
+  written by the Console's pack editor does not carry the sub-table. In
+  0.9.22 a member placed on another host is built without the choice,
+  because that host's definition is made from the portable form of the
+  profile, which does not carry the key.
+- **Realtime sessions.** A realtime session is offered the tools the member's
+  text turns have made visible. A tool that waits is not among them, and
+  asking for it from the realtime session does not make it callable there:
+  the load waits for the member's next text turn. A profile whose members
+  hold realtime sessions can leave `mode` unset, or pin the tools those
+  sessions must call.
+- **Forked sessions.** See the
+  [deferred tool catalog reference](/reference/builtin-tools#deferred-tool-catalog-control-plane)
+  for what a fork child starts with.
+- **An earlier release.** A release that does not know the key reports
+  `tools.discovery` as an unknown key when it parses a TOML definition and
+  offers the member its tools as a member of a profile without the sub-table.
+  Nothing is opened or closed by that.
+
 ### Granting tools to a member at run time
 
 `tools.grant_gated` mounts built-in tool families, tool names and the tools of

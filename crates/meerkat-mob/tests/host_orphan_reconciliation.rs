@@ -23,7 +23,7 @@ mod support;
 use std::time::Duration;
 
 use meerkat_mob::runtime::bridge_protocol::{
-    BridgeCommand, BridgeReply, MaterializeLaunchMode,
+    BridgeCommand, BridgeProtocolVersion, BridgeReply, MaterializeLaunchMode,
     MemberSessionDisposal as WireMemberSessionDisposal,
 };
 use support::{
@@ -367,6 +367,285 @@ async fn sweep_never_releases_a_current_member() {
             .iter()
             .any(|entry| entry.agent_identity == "b2"),
         "the committed member survives the sweep"
+    );
+
+    scripted.shutdown();
+}
+
+// ===========================================================================
+// The poll's capability refresh, by the mob's phase
+// ===========================================================================
+//
+// Every status answer declares the host's whole capability record, and the
+// poll that asks runs in every phase of the mob. MobMachine takes a bound
+// host's record (`RefreshHostCapabilities`) only while the mob runs. A host
+// that declares another record than the recorded one (an upgraded host does:
+// the record holds its release version) therefore meets a refusal in a mob
+// that is stopped or completed. That refusal is an answer about the refresh
+// alone: nothing was written, so the actor lives, the recorded record stays,
+// the host stays reachable, and the first poll of a running mob takes the
+// record.
+
+/// The scripted host's protocol window without its newest version: the same
+/// host under the same binding, declaring another capability record.
+fn a_protocol_window_without_its_newest_version() -> Vec<BridgeProtocolVersion> {
+    let mut versions = BridgeProtocolVersion::supported().to_vec();
+    let newest = versions
+        .iter()
+        .copied()
+        .max()
+        .expect("the scripted host supports a protocol version");
+    versions.retain(|version| *version != newest);
+    assert!(
+        !versions.is_empty(),
+        "the window keeps a version once its newest is gone"
+    );
+    versions
+}
+
+/// The bound host's row in the controlling mob's host roster.
+fn bound_host_row(
+    controlling: &support::ControllingMob,
+    host_id: &str,
+) -> meerkat_contracts::wire::MobHostStatus {
+    controlling
+        .handle
+        .hosts()
+        .expect("host projection")
+        .hosts
+        .into_iter()
+        .find(|host| host.host_id.0 == host_id)
+        .expect("bound host row")
+}
+
+/// The newest protocol version of the capability record the mob holds for
+/// the bound host.
+fn recorded_protocol_max(controlling: &support::ControllingMob, host_id: &str) -> u64 {
+    bound_host_row(controlling, host_id)
+        .capabilities
+        .expect("a bound host's row carries its capability record")
+        .protocol_max
+}
+
+async fn assert_mob_phase(
+    controlling: &support::ControllingMob,
+    expected: meerkat_mob::MobState,
+    when: &str,
+) {
+    let status = controlling.handle.status().await;
+    assert!(
+        matches!(&status, Ok(found) if *found == expected),
+        "the mob's actor answers {expected:?} {when}; it answered {status:?}"
+    );
+}
+
+/// Read the mob's phase until the scripted host has answered `polls` whole
+/// status polls from now on and the mob has finished with each answer.
+///
+/// The poll keeps one request per host in flight and sends the next only
+/// once the mob is through with the answer before it, so the request after
+/// the `polls`-th is the proof.
+async fn through_status_polls(
+    controlling: &support::ControllingMob,
+    scripted: &support::ScriptedHostPeer,
+    expected: meerkat_mob::MobState,
+    polls: u64,
+) {
+    let baseline = scripted.host_status_count();
+    let started = tokio::time::Instant::now();
+    loop {
+        let asked = scripted.host_status_count() - baseline;
+        assert_mob_phase(
+            controlling,
+            expected,
+            &format!("after {asked} status request(s) of this watch"),
+        )
+        .await;
+        if asked > polls {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the periodic poll asked the host {asked} time(s) in 60 s; {} wanted",
+            polls + 1
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Wait until the mob's recorded capability record for the host names an
+/// older newest protocol version than `bound_max`, the one it was bound
+/// with: the record the host declares now.
+async fn until_recorded_protocol_max_below(
+    controlling: &support::ControllingMob,
+    host_id: &str,
+    bound_max: u64,
+    expected: meerkat_mob::MobState,
+) {
+    let started = tokio::time::Instant::now();
+    loop {
+        assert_mob_phase(
+            controlling,
+            expected,
+            "while its poll takes the host's record",
+        )
+        .await;
+        if recorded_protocol_max(controlling, host_id) < bound_max {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the mob still records protocol_max {bound_max} for the host after 30 s; \
+             its poll should have taken the older window the host declares"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The control: a running mob takes the record its bound host declares at
+/// the next poll and goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_mob_takes_the_record_its_bound_host_declares_at_the_next_poll() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let scripted = spawn_scripted_host_peer("host-record-running-scripted").await;
+    let controlling = create_controlling_mob("host-record-running").await;
+    let report = controlling.bind_scripted(&scripted).await;
+    let bound_max = recorded_protocol_max(&controlling, &report.host_id);
+
+    scripted.advertise_protocol_versions(a_protocol_window_without_its_newest_version());
+    until_recorded_protocol_max_below(
+        &controlling,
+        &report.host_id,
+        bound_max,
+        meerkat_mob::MobState::Running,
+    )
+    .await;
+    through_status_polls(&controlling, &scripted, meerkat_mob::MobState::Running, 1).await;
+
+    scripted.shutdown();
+}
+
+/// A stopped mob keeps its actor through the polls that meet another
+/// declared record, keeps the record it holds, and takes the declared one
+/// once it is resumed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_mob_keeps_its_actor_while_its_bound_host_declares_another_record() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let scripted = spawn_scripted_host_peer("host-record-stopped-scripted").await;
+    let controlling = create_controlling_mob("host-record-stopped").await;
+    let report = controlling.bind_scripted(&scripted).await;
+    let bound_max = recorded_protocol_max(&controlling, &report.host_id);
+    controlling.handle.stop().await.expect("stop the mob");
+
+    scripted.advertise_protocol_versions(a_protocol_window_without_its_newest_version());
+    through_status_polls(&controlling, &scripted, meerkat_mob::MobState::Stopped, 2).await;
+
+    let host = bound_host_row(&controlling, &report.host_id);
+    assert_eq!(
+        host.capabilities
+            .as_ref()
+            .map(|capabilities| capabilities.protocol_max),
+        Some(bound_max),
+        "a stopped mob keeps the record it holds: nothing was written"
+    );
+    assert_eq!(
+        host.control_reachability,
+        Some(meerkat_contracts::wire::WireReachability::Reachable),
+        "the host answered and authenticated: a refresh that waits is no failed observation"
+    );
+    assert_eq!(host.freshness_reason.as_deref(), Some("host_status_ack"));
+
+    controlling.handle.resume().await.expect("resume the mob");
+    until_recorded_protocol_max_below(
+        &controlling,
+        &report.host_id,
+        bound_max,
+        meerkat_mob::MobState::Running,
+    )
+    .await;
+
+    scripted.shutdown();
+}
+
+/// A completed mob keeps its actor through the polls that meet another
+/// declared record, and keeps the record it holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_mob_keeps_its_actor_while_its_bound_host_declares_another_record() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let scripted = spawn_scripted_host_peer("host-record-completed-scripted").await;
+    let controlling = create_controlling_mob("host-record-completed").await;
+    let report = controlling.bind_scripted(&scripted).await;
+    let bound_max = recorded_protocol_max(&controlling, &report.host_id);
+    controlling
+        .handle
+        .complete()
+        .await
+        .expect("complete the mob");
+
+    scripted.advertise_protocol_versions(a_protocol_window_without_its_newest_version());
+    through_status_polls(&controlling, &scripted, meerkat_mob::MobState::Completed, 2).await;
+
+    let host = bound_host_row(&controlling, &report.host_id);
+    assert_eq!(
+        host.capabilities
+            .as_ref()
+            .map(|capabilities| capabilities.protocol_max),
+        Some(bound_max),
+        "a completed mob keeps the record it holds: nothing was written"
+    );
+    assert_eq!(
+        host.control_reachability,
+        Some(meerkat_contracts::wire::WireReachability::Reachable),
+        "the host answered and authenticated: a refresh that waits is no failed observation"
+    );
+
+    scripted.shutdown();
+}
+
+/// A bind of an already bound host goes through the same refresh. In a
+/// stopped mob it is answered while the host declares the recorded record
+/// and refused, as an ordinary refusal of that bind, once the host declares
+/// another: the mob keeps its actor and its poll.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bind_replay_in_a_stopped_mob_is_refused_while_the_host_declares_another_record() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let scripted = spawn_scripted_host_peer("host-record-replay-scripted").await;
+    let controlling = create_controlling_mob("host-record-replay").await;
+    let report = controlling.bind_scripted(&scripted).await;
+    let bound_max = recorded_protocol_max(&controlling, &report.host_id);
+    controlling.handle.stop().await.expect("stop the mob");
+
+    controlling
+        .handle
+        .bind_host(descriptor_to_bind_request(&scripted.descriptor))
+        .await
+        .expect("a bind replay that meets the recorded record goes through in a stopped mob");
+
+    // Right after a poll the next one is five seconds away: the replay
+    // below, not the poll, is what meets the other record first.
+    through_status_polls(&controlling, &scripted, meerkat_mob::MobState::Stopped, 0).await;
+    scripted.advertise_protocol_versions(a_protocol_window_without_its_newest_version());
+    let replay = controlling
+        .handle
+        .bind_host(descriptor_to_bind_request(&scripted.descriptor))
+        .await;
+    match replay {
+        Err(meerkat_mob::MobError::WiringError(reason)) => {
+            assert!(
+                reason.contains(report.host_id.as_str()) && reason.contains("Stopped"),
+                "the refusal names the host and the mob's phase: {reason}"
+            );
+        }
+        other => panic!(
+            "a bind replay that meets another declared record in a stopped mob is an \
+             ordinary refusal of that bind; it answered {other:?}"
+        ),
+    }
+    through_status_polls(&controlling, &scripted, meerkat_mob::MobState::Stopped, 1).await;
+    assert_eq!(
+        recorded_protocol_max(&controlling, &report.host_id),
+        bound_max,
+        "the refused replay wrote nothing"
     );
 
     scripted.shutdown();

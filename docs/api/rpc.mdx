@@ -1698,7 +1698,7 @@ and a `status`:
 | `given` | `road`: `birth` or `run_start` | The session's first prompt holds the text, or a fresh run carried it as one skill-context block |
 | `deferred` | `reason`: `awaiting_first_run`, `awaiting_run_start` or `folded` | The text is due and a fresh run gives it: the session's first one, on a governed runtime too, for a session created without the text in its first prompt (`awaiting_first_run`); the next one for a session that existed before (`folded`: a compaction folded the block away) |
 | `unavailable` | `reason`: `governed_host`, `skills_unavailable` or `unresolved` | The text is due and cannot be given to this session |
-| `not_applicable` | | The session's latest build composed no tool the guidance is for, and the session was never given it |
+| `not_applicable` | | The session's latest build is not one the guidance is for (it does not compose the tools the text requires, or shows the model none of the order tools), and the session was never given it |
 
 The read answers from the session's committed document. It takes no turn
 boundary, wakes nothing and writes nothing, and a mob member's session is

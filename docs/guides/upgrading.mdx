@@ -162,10 +162,11 @@ runtime, an existing session receives it at its next fresh run; if compaction
 later removes that block, a subsequent fresh run can supply it again.
 A governed runtime does not add the block to an existing session, including
 after compaction. If the skill cannot be resolved, the run proceeds without
-it. On main after 0.9.21, a session whose own tool policy shows the model
-none of the nine (a profile that denies them all, for one) receives no text
-on any runtime. Mounting the tools and receiving their guidance are
-separate. See
+it. On main after 0.9.21, a session that is shown none of the nine receives
+no text on any runtime: its build's own tool policy leaves it none (a
+profile that denies them all, for one), or the tool filter it inherited
+from the agent that spawned it does. Mounting the tools and receiving their
+guidance are separate. See
 [What an agent is told about work orders](/reference/workgraph-reference#what-an-agent-is-told-about-work-orders).
 
 **Keeping them from a profile's members.** To keep the other WorkGraph tools
@@ -206,8 +207,26 @@ definition and is declared as one (see
 - In 0.9.21 the deny list hides the tools, not the `work-orders` text: that
   text follows the tools a build mounts, so a member whose profile denies
   the nine can still receive it, as described above. On main after 0.9.21,
-  a member that is shown none of the nine receives no text; one whose
-  profile denies only some of them receives it as before.
+  a member that is shown none of the nine receives no text. Two things are
+  read for that: the build's own tool policy (this deny list, a launch's
+  deny list, an allow list that names none of the nine), and the tool
+  filter a spawned member inherits (a helper an agent creates with
+  `delegate`, and a member it creates with `mob_spawn_member` and a
+  `tooling`, is shown at most the tools its spawner was shown, so the
+  helpers of a member that is denied the nine are shown none of them
+  either). A member whose profile denies only some of the nine still
+  receives the text: the deny list hides tools and unmounts none, and the
+  text is for a build that mounts the eight tools it names (seven of the
+  nine and `workgraph_add_evidence`) and shows the model at least one of
+  the nine.
+- On main after 0.9.21, taking the names out of the deny list later shows
+  the member the tools from its next build on, and a session that was told
+  nothing while the deny was in force is then owed the text. On an ordinary
+  runtime it receives the text at its next fresh run. On a governed runtime
+  it does not: a session that was created while the deny was in force
+  existed before the text was due, so it is shown the tools and reads
+  `unavailable` with `governed_host` until the session is created anew or
+  the host gives it the text itself.
 - A member without the tools cannot read, accept, decline or close an order.
   Keep them for every member that is offered work.
 - An earlier release does not know the nine names. It refuses to build a

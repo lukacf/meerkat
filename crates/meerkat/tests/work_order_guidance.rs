@@ -16,10 +16,14 @@
 //!   is given it once, as one typed skill-context block at the head of the
 //!   input of its next fresh run, and never again;
 //! - a build whose tools do not include the order tools is given nothing;
-//! - a build that mounts the order tools and whose tool policy shows the
-//!   model none of the nine (a deny list that names them all, an allow list
-//!   that names none) is given nothing either; one that shows any of them
-//!   is given the text.
+//! - a build that mounts the order tools and shows the model none of the
+//!   nine is given nothing either: its own tool policy leaves it none (a
+//!   deny list that names them all, an allow list that names none), or the
+//!   ceiling its session inherited from the session that spawned it does;
+//!   one that shows any of them is given the text;
+//! - a session that holds the text keeps it under a later build that shows
+//!   it none of the nine, and a session that was told nothing is owed the
+//!   text by the first build that shows it one.
 
 use std::sync::Arc;
 
@@ -432,8 +436,10 @@ async fn a_build_that_loses_the_order_tools_owes_nothing() {
 // A build that mounts the order tools and shows the model none of them. A
 // mob profile's `tools.deny` reaches a build as a declared tool restriction:
 // the names it denies may not run and leave the tool list the model is sent.
-// The text tells an agent how to use the order tools, so a session that is
-// shown none of the nine is not given it; one that is shown any of them is.
+// A spawned session holds for life the ceiling its spawner handed it, and is
+// shown no tool outside it whatever its own build allows. The text tells an
+// agent how to use the order tools, so a session that is shown none of the
+// nine is not given it; one that is shown any of them is.
 // ---------------------------------------------------------------------------
 
 /// `build` with a declared restriction that denies `names`, as a mob
@@ -684,9 +690,354 @@ async fn a_session_that_is_shown_one_order_tool_is_given_the_guidance() {
     assert_eq!(guidance_status(after.session()), Some(GIVEN_AT_RUN_START));
 }
 
-/// A spec-pinned build keeps its first prompt a function of the member's
-/// portable spec: the text is not in it, the session is owed it, and its
-/// first fresh run gives it.
+/// `session` with an inherited ceiling that denies the nine order tools in
+/// its stored tool visibility state, as a spawned session holds for life the
+/// ceiling its spawner handed it. The ceiling's witnesses are the order
+/// tools' own provenance, read from a build that shows them.
+async fn under_a_ceiling_without_the_order_tools(
+    factory: &AgentFactory,
+    session: &Session,
+) -> Session {
+    let nine = meerkat::work_order_tool_names();
+    let reference = factory
+        .build_agent(build(None, true), &Config::default())
+        .await
+        .expect("a build that shows the order tools");
+    let reference_tools = reference.visible_tool_defs();
+    let witnesses = nine
+        .iter()
+        .map(|name| {
+            let tool = reference_tools
+                .iter()
+                .find(|tool| tool.name == *name)
+                .expect("the reference build shows the order tool");
+            (
+                (*name).into(),
+                meerkat_core::ToolVisibilityWitness {
+                    last_seen_provenance: tool.provenance.clone(),
+                },
+            )
+        })
+        .collect::<std::collections::BTreeMap<meerkat_core::ToolName, _>>();
+
+    let mut value = serde_json::to_value(session).unwrap();
+    let metadata = value
+        .get_mut("metadata")
+        .and_then(|metadata| metadata.as_object_mut())
+        .expect("a session serializes its metadata map");
+    let mut state: meerkat_core::SessionToolVisibilityState = metadata
+        .get(meerkat_core::SESSION_TOOL_VISIBILITY_STATE_KEY)
+        .map(|stored| serde_json::from_value(stored.clone()).unwrap())
+        .unwrap_or_default();
+    state.inherited_base_filter = meerkat_core::ToolFilter::Deny(nine.iter().copied().collect());
+    state.filter_witnesses.extend(witnesses);
+    metadata.insert(
+        meerkat_core::SESSION_TOOL_VISIBILITY_STATE_KEY.to_string(),
+        serde_json::to_value(&state).unwrap(),
+    );
+    serde_json::from_value(value).unwrap()
+}
+
+/// A session whose inherited ceiling leaves out the nine order tools is shown
+/// none of them on a build that mounts them and restricts nothing itself. It
+/// is not told how to use them: it holds no record, its next fresh run
+/// carries no guidance block, and a later build of it owes nothing either.
+#[tokio::test]
+async fn a_continued_session_whose_inherited_ceiling_shows_no_order_tool_is_given_no_guidance() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let config = Config::default();
+    let ran = session_that_ran_without_the_order_tools(&factory).await;
+    let session = under_a_ceiling_without_the_order_tools(&factory, &ran).await;
+
+    let mut after = factory
+        .build_agent(build(Some(session), true), &config)
+        .await
+        .expect("the build that continues the session under its ceiling");
+    assert_eq!(shown_order_tools(&after), Vec::<&str>::new());
+    assert!(
+        shown_item_tools(&after),
+        "the ceiling leaves the item tools"
+    );
+    assert_eq!(guidance_record(after.session()), None);
+    after
+        .run("the first run after".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(after.session()),
+        vec![0, 0],
+        "the first fresh run carries no guidance block"
+    );
+    assert_eq!(guidance_record(after.session()), None);
+    assert_eq!(shown_order_tools(&after), Vec::<&str>::new());
+
+    let later = factory
+        .build_agent(build(Some(after.session().clone()), true), &config)
+        .await
+        .expect("a later build of the same session");
+    assert_eq!(shown_order_tools(&later), Vec::<&str>::new());
+    assert_eq!(guidance_record(later.session()), None);
+}
+
+/// A new session that is handed such a ceiling by the build that creates it,
+/// as a spawned member is handed its spawner's, is shown none of the order
+/// tools and is not told how to use them: not in its first prompt, not at
+/// its first run, and it holds no record. The same holds where its first
+/// prompt is pinned to the member's spec, as a mob builds its members.
+#[tokio::test]
+async fn a_new_session_handed_a_ceiling_that_shows_no_order_tool_is_given_no_guidance() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let config = Config::default();
+    let ran = session_that_ran_without_the_order_tools(&factory).await;
+    let holder = under_a_ceiling_without_the_order_tools(&factory, &ran).await;
+    let meerkat_core::InheritedVisibilityEvidence::Ceiling(handoff) =
+        meerkat_core::InheritedVisibilityEvidence::from_committed_session(&holder)
+            .expect("the stored ceiling reads")
+    else {
+        panic!("the session holds an inherited ceiling");
+    };
+
+    for host_prompt_sections in [
+        meerkat_core::service::HostPromptSections::Full,
+        meerkat_core::service::HostPromptSections::SpecPinned,
+    ] {
+        let mut agent = factory
+            .build_agent(
+                AgentBuildConfig {
+                    host_prompt_sections,
+                    initial_tool_visibility_state: Some(handoff.clone()),
+                    ..build(None, true)
+                },
+                &config,
+            )
+            .await
+            .expect("a build that creates a session under a handed ceiling");
+        assert_eq!(
+            shown_order_tools(&agent),
+            Vec::<&str>::new(),
+            "{host_prompt_sections:?}"
+        );
+        assert!(
+            shown_item_tools(&agent),
+            "the ceiling leaves the item tools ({host_prompt_sections:?})"
+        );
+        assert!(
+            !first_prompt(agent.session()).contains(GUIDANCE_SENTENCE),
+            "{host_prompt_sections:?}"
+        );
+        assert_eq!(
+            guidance_record(agent.session()),
+            None,
+            "{host_prompt_sections:?}"
+        );
+        agent.run("a first run".to_string().into()).await.unwrap();
+        assert_eq!(
+            guidance_blocks_per_user_message(agent.session()),
+            vec![0],
+            "{host_prompt_sections:?}"
+        );
+        assert_eq!(
+            guidance_record(agent.session()),
+            None,
+            "{host_prompt_sections:?}"
+        );
+    }
+}
+
+/// A session that holds the text keeps it when a later build shows it none
+/// of the order tools. Nothing is taken out of its first prompt or its
+/// history, its record stays as given, and nothing is given a second time.
+#[tokio::test]
+async fn a_session_that_holds_the_text_keeps_it_when_a_build_shows_no_order_tool() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let config = Config::default();
+    let nine = meerkat::work_order_tool_names();
+
+    // Given at birth: the text is in the first prompt.
+    let mut born = factory
+        .build_agent(build(None, true), &config)
+        .await
+        .unwrap();
+    born.run("a first run".to_string().into()).await.unwrap();
+    let prompt_before = first_prompt(born.session());
+    assert!(prompt_before.contains(GUIDANCE_SENTENCE));
+    assert_eq!(guidance_status(born.session()), Some(GIVEN_AT_BIRTH));
+    let mut hidden = factory
+        .build_agent(
+            denying(build(Some(born.session().clone()), true), &nine),
+            &config,
+        )
+        .await
+        .expect("a build that continues the session and denies the nine");
+    assert_eq!(shown_order_tools(&hidden), Vec::<&str>::new());
+    assert_eq!(
+        first_prompt(hidden.session()),
+        prompt_before,
+        "the first prompt is not rewritten"
+    );
+    assert_eq!(guidance_status(hidden.session()), Some(GIVEN_AT_BIRTH));
+    hidden
+        .run("a run under the deny".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(first_prompt(hidden.session()), prompt_before);
+    assert_eq!(
+        guidance_blocks_per_user_message(hidden.session()),
+        vec![0, 0]
+    );
+    assert_eq!(guidance_status(hidden.session()), Some(GIVEN_AT_BIRTH));
+
+    // Given at a run start: the text is one block of the history.
+    let session = session_that_ran_without_the_order_tools(&factory).await;
+    let mut given = factory
+        .build_agent(build(Some(session), true), &config)
+        .await
+        .unwrap();
+    given
+        .run("the giving run".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(given.session()),
+        vec![0, 1]
+    );
+    assert_eq!(guidance_status(given.session()), Some(GIVEN_AT_RUN_START));
+    let mut hidden = factory
+        .build_agent(
+            denying(build(Some(given.session().clone()), true), &nine),
+            &config,
+        )
+        .await
+        .expect("a build that continues the session and denies the nine");
+    assert_eq!(shown_order_tools(&hidden), Vec::<&str>::new());
+    assert_eq!(guidance_status(hidden.session()), Some(GIVEN_AT_RUN_START));
+    hidden
+        .run("a run under the deny".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(hidden.session()),
+        vec![0, 1, 0],
+        "the block stays where it was given and no second one is added"
+    );
+    assert_eq!(guidance_status(hidden.session()), Some(GIVEN_AT_RUN_START));
+}
+
+/// A session that was told nothing while its build showed it none of the
+/// order tools is owed the text by the first build that shows them, and is
+/// given it once at its next fresh run: from no record, and from
+/// `not_applicable`.
+#[tokio::test]
+async fn a_session_whose_later_build_shows_the_order_tools_is_given_the_guidance_then() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let config = Config::default();
+    let nine = meerkat::work_order_tool_names();
+
+    // Created under the deny: no record.
+    let mut hidden = factory
+        .build_agent(denying(build(None, true), &nine), &config)
+        .await
+        .unwrap();
+    hidden
+        .run("a run under the deny".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(guidance_record(hidden.session()), None);
+    let mut shown = factory
+        .build_agent(build(Some(hidden.session().clone()), true), &config)
+        .await
+        .expect("a build that continues the session without the deny");
+    assert_eq!(shown_order_tools(&shown), nine);
+    assert_eq!(guidance_status(shown.session()), Some(AWAITING_RUN_START));
+    shown
+        .run("the first run after".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(shown.session()),
+        vec![0, 1]
+    );
+    assert_eq!(guidance_status(shown.session()), Some(GIVEN_AT_RUN_START));
+
+    // Owed, then not applicable under the deny, then shown again.
+    let session = session_that_ran_without_the_order_tools(&factory).await;
+    let owed = factory
+        .build_agent(build(Some(session), true), &config)
+        .await
+        .unwrap();
+    let not_applicable = factory
+        .build_agent(
+            denying(build(Some(owed.session().clone()), true), &nine),
+            &config,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_status(not_applicable.session()),
+        Some(SessionGuidanceStatus::NotApplicable)
+    );
+    let mut shown = factory
+        .build_agent(build(Some(not_applicable.session().clone()), true), &config)
+        .await
+        .expect("a build that continues the session without the deny");
+    assert_eq!(shown_order_tools(&shown), nine);
+    assert_eq!(guidance_status(shown.session()), Some(AWAITING_RUN_START));
+    shown
+        .run("the first run after".to_string().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        guidance_blocks_per_user_message(shown.session()),
+        vec![0, 1]
+    );
+    assert_eq!(guidance_status(shown.session()), Some(GIVEN_AT_RUN_START));
+}
+
+/// On a governed runtime that lift tells the session nothing. A session
+/// created while its build denied the nine existed before the text was due,
+/// so the build that shows it the tools reads unavailable, governed host; on
+/// a runtime that is not governed the same build owes the text.
+#[tokio::test]
+async fn a_governed_runtime_tells_a_session_nothing_when_its_deny_is_lifted() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = factory(&temp);
+    let config = Config::default();
+    let nine = meerkat::work_order_tool_names();
+    for governed in [true, false] {
+        let created = factory
+            .build_agent(
+                denying(session_owned_build(Session::new(), governed).await, &nine),
+                &config,
+            )
+            .await
+            .expect("a build that creates the session under the deny");
+        assert_eq!(shown_order_tools(&created), Vec::<&str>::new());
+        assert!(!first_prompt(created.session()).contains(GUIDANCE_SENTENCE));
+        assert_eq!(guidance_record(created.session()), None);
+
+        let lifted = factory
+            .build_agent(
+                session_owned_build(created.session().clone(), governed).await,
+                &config,
+            )
+            .await
+            .expect("a build that continues the session without the deny");
+        assert_eq!(shown_order_tools(&lifted), nine);
+        assert_eq!(
+            guidance_status(lifted.session()),
+            if governed {
+                unavailable(GuidanceUnavailableReason::GovernedHost)
+            } else {
+                Some(AWAITING_RUN_START)
+            },
+            "governed: {governed}"
+        );
+    }
+}
 #[tokio::test]
 async fn a_spec_pinned_new_session_keeps_its_prompt_and_is_given_the_text_at_its_first_run() {
     let temp = tempfile::tempdir().unwrap();

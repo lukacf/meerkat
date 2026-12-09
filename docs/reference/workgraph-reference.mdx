@@ -3222,12 +3222,24 @@ is not enough. A host callback with the same name as a missing native tool
 does not substitute for it.
 
 On main after 0.9.21 the model must also be shown at least one of the nine
-order tools. A build whose own tool policy leaves it none of them is not
-matched, and its session is told nothing: a profile's `tools.deny` or a
-launch's deny list that names all nine, or an allow list that names none.
-The text tells an agent how to use tools, and such an agent has none of
-them. A build that shows any of the nine is matched as before, and its
-session is told as the rest of this section says.
+order tools. Two facts of the build are read for that:
+
+- **The build's own tool policy.** A profile's `tools.deny` or a launch's
+  deny list that names all nine, or an allow list that names none, leaves
+  the model none of them.
+- **The tool filter a spawned member inherits.** A spawner can hand a
+  member the set of tools it may be shown: an agent's `delegate` does, and
+  so does its `mob_spawn_member` with a `tooling` (at most the tools the
+  spawner was shown, less what the `tooling` leaves out). The member is
+  shown no tool outside that set for as long as its session lives. A set
+  without the nine leaves the model none of them, whatever the member's own
+  profile allows.
+
+A build that these leave none of the nine is not matched, and its session is
+told nothing: the text tells an agent how to use tools, and such an agent
+has none of them. A build that mounts the eight tools named above and shows
+the model at least one of the nine is matched as before, and its session is
+told as the rest of this section says.
 
 Version 5 of the skill (on main after 0.9.21) bounds repeated reads. An offerer reads its
 order again when it is told of it or asked about it. An acceptor reads the
@@ -3244,7 +3256,8 @@ the same occasions.
   one skill-context block, on a governed runtime too: that run is the
   session's birth.
 - **A session that already exists** (one an earlier release created, or one
-  whose tools did not include the order tools before) is given the text
+  whose tools did not include the order tools, or whose builds showed it
+  none of them, before) is given the text
   once, at its next fresh run: one typed skill-context block at the head of
   that run's input, announced by a `skills_resolved` event that names the
   skill. Its first prompt is not rewritten. Nothing is added inside a run,
@@ -3292,7 +3305,11 @@ A session whose builds never matched the guidance has no record.
 **Limits.** A governed runtime adds nothing to a turn of a session that
 already exists, because nobody authorized that content: such a session reads
 `unavailable` with `governed_host`, its turns and its policy are untouched,
-and it is not told about work orders by the product. The same holds for a
+and it is not told about work orders by the product. A session that was
+created while it was shown none of the order tools is such a session too:
+when a later build shows it the tools (a deny list that was lifted, for
+one), it has them and reads `unavailable` with `governed_host`, until it is
+created anew or its host gives it the text itself. The same holds for a
 text that came due later: after a compaction folded the block away, or
 after a host replaced the first prompt, the next fresh run on a governed
 runtime gives nothing and the session reads `unavailable` with
@@ -3301,13 +3318,14 @@ the governed runtime creates is given the text: in its first prompt, or at
 its first fresh run when its first prompt is pinned. A text that cannot be
 resolved never fails a build or a run: the run goes on without it and the
 session reads `unavailable`; the next build of the session owes it again.
-The match uses the tools the host kept in the construction and the build's
-own tool policy, which is fixed for the build. It does not predict later
-visibility or grant permission: a member whose order tools are closed by a
-tool grant gate, hidden by a filter staged after the build, or refused by a
-read-only declaration can still be given the text. In 0.9.21 the match did
-not read the tool policy either: a member whose profile denies all nine
-order tools is still given the text there.
+The match uses the tools the host kept in the construction, the build's own
+tool policy and the tool filter the session inherited, which are fixed for
+the build. It does not predict later visibility or grant permission: a
+member whose order tools are closed by a tool grant gate, hidden by a
+filter staged for its session, or refused by a read-only declaration can
+still be given the text. In 0.9.21 the match read neither the tool policy
+nor the inherited filter: a member that is shown none of the nine order
+tools is still given the text there.
 
 ## RPC
 

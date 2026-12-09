@@ -1044,7 +1044,8 @@ pub(super) fn compose_external_tools_for_profile(
             mob_handle,
             profile.tools.mob,
             authority_context.clone(),
-        );
+        )
+        .with_tool_discovery(profile.tools.discovery.to_build());
         if bind_persisted_context {
             dispatcher.bind_session_mob_tool_authority(Some(Arc::new(std::sync::RwLock::new(
                 authority_context,
@@ -1250,6 +1251,7 @@ pub(crate) struct MobOperatorToolDispatcher {
     handle: MobHandle,
     authority: OperatorAuthority,
     tools: Arc<[Arc<ToolDef>]>,
+    tool_discovery: meerkat_core::ToolDiscovery,
     /// The upper bound every member a flow run provisions carries, when the
     /// run is member-initiated (the controlling side's upcall executor sets
     /// the requesting member's recorded ceiling here).
@@ -1422,9 +1424,16 @@ impl MobOperatorToolDispatcher {
             handle,
             authority,
             tools: defs.into(),
+            tool_discovery: Default::default(),
             flow_provision_bound: None,
             placed_requester: None,
         }
+    }
+
+    /// Configure this member's source from its explicit profile setting.
+    pub(crate) fn with_tool_discovery(mut self, discovery: meerkat_core::ToolDiscovery) -> Self {
+        self.tool_discovery = discovery;
+        self
     }
 
     /// Name the placed member whose request this dispatcher serves: the
@@ -2269,6 +2278,13 @@ struct FlowStatusArgs {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl AgentToolDispatcher for MobOperatorToolDispatcher {
+    fn tool_catalog_capabilities(&self) -> meerkat_core::ToolCatalogCapabilities {
+        meerkat_core::ToolCatalogCapabilities {
+            exact_catalog: self.tool_discovery.asks_for_deferral(),
+            may_require_catalog_control_plane: false,
+        }
+    }
+
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
         if self.listed() {
             Arc::clone(&self.tools)

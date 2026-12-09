@@ -146,9 +146,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Discovery grants no access. A tool the member's tool policy denies is
     not found by a search, not loaded, not sent and not callable, opted in
     or not.
-  - What it does not do. A member whose profile mounts the mob tools
-    (`mob = true`) has no deferred catalog and is sent every tool with
-    every request. A session defers only once its tools that may wait are
+  - A member whose profile mounts the mob tools (`mob = true`) has no
+    deferred catalog unless its `[profiles.<name>.tools.discovery]`
+    section sets `mode = "deferred"`. Marking a callback tool deferred does
+    not opt the member in. With the profile setting, eligible MCP tools
+    and callbacks can wait while permitted mob and comms tools stay inline.
+    Without it, the member's tool definitions and requests stay unchanged.
+    Meta announcement and remote/upcall tool compositions remain unsupported
+    for deferred discovery.
+  - What it does not do. A session defers only once its tools that may wait are
     two or more, or hold 160 bytes of name, description and schema
     together. A live member that was built while none of its tools could
     wait is sent a tool that opts in later with every request, until its

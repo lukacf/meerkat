@@ -30154,6 +30154,16 @@ mob = true
         definition: MobDefinition,
         host_tools: HostTools,
     ) -> Composition {
+        compose_with_discovery_fixture(model, definition, host_tools, DiscoveryFixture::default())
+            .await
+    }
+
+    async fn compose_with_discovery_fixture(
+        model: Arc<dyn meerkat_client::LlmClient>,
+        definition: MobDefinition,
+        host_tools: HostTools,
+        fixture: DiscoveryFixture,
+    ) -> Composition {
         let temp = tempfile::tempdir().expect("temp dir");
         let state = temp.path();
         let blob_store: Arc<dyn meerkat_core::BlobStore> =
@@ -30171,7 +30181,12 @@ mob = true
             .expect("runtime machine"),
         );
         let factory = AgentFactory::new(state).builtins(false).comms(true);
-        let mut inner = FactoryAgentBuilder::new(factory, Config::default());
+        let mut config = Config::default();
+        if fixture.mcp {
+            config.tools.mcp_servers.push(discovery_mcp_server());
+        }
+        let mut inner = FactoryAgentBuilder::new(factory, config);
+        inner.wait_for_mcp = fixture.mcp;
         inner.default_session_store = Some(Arc::new(meerkat_store::StoreAdapter::new(
             session_store.clone(),
         )));
@@ -30699,6 +30714,8 @@ comms = true
     const SEARCH_CALL_ID: &str = "call-catalog-search";
     const LOAD_CALL_ID: &str = "call-catalog-load";
     const DENIED_CALL_ID: &str = "call-denied-tool";
+    const UNLOADED_CALL_ID: &str = "call-unloaded-tool";
+    const UNKNOWN_TOOL: &str = "unknown_report_tool";
     const FOUND_CALL_ID: &str = "call-found-tool";
 
     /// What the discovery rows' SDK host registers for every build: the clock
@@ -30733,12 +30750,14 @@ comms = true
     /// holds the probe until its answer, it keeps the tool definitions of
     /// each request it is sent and the result of each call it made, and walks
     /// the catalog the way a model does: a search of two words, a load of the
-    /// tool it wants together with one its member is denied, a call of the
-    /// denied tool all the same, a call of the loaded tool, and an answer. A
+    /// permitted, denied, native and unknown names, a call of an unloaded tool,
+    /// a call of the denied tool, a call of the loaded tool, and an answer. A
     /// request that offers no catalog search is answered at once.
     #[derive(Clone, Default)]
     struct DiscoveringModel {
+        mcp_matrix: bool,
         requests: Arc<std::sync::Mutex<Vec<Vec<Arc<ToolDef>>>>>,
+        notices: Arc<std::sync::Mutex<Vec<Vec<meerkat_core::types::SystemNoticeMessage>>>>,
         results: Arc<std::sync::Mutex<BTreeMap<String, (bool, String)>>>,
         answered: Arc<AtomicBool>,
     }
@@ -30767,6 +30786,23 @@ comms = true
                     .lock()
                     .expect("requests")
                     .push(request.tools.clone());
+                self.notices.lock().expect("notices").push(
+                    request
+                        .messages
+                        .iter()
+                        .filter_map(|message| {
+                            match message {
+                        meerkat_core::Message::SystemNotice(notice)
+                            if notice.blocks.iter().any(|block| matches!(
+                                block,
+                                meerkat_core::types::SystemNoticeBlock::ToolConfig { payload }
+                                    if payload.deferred_catalog_delta.is_some()
+                            )) => Some(notice.clone()),
+                        _ => None,
+                    }
+                        })
+                        .collect(),
+                );
                 let mut results = self.results.lock().expect("results");
                 for message in &request.messages {
                     if let meerkat_core::Message::ToolResults { results: batch, .. } = message {
@@ -30779,7 +30815,9 @@ comms = true
                     }
                 }
                 let offered = |name: &str| request.tools.iter().any(|tool| tool.name == name);
-                call = if !results.contains_key(SEARCH_CALL_ID) {
+                call = if self.mcp_matrix && !results.contains_key(NATIVE_CALL_ID) {
+                    Some((NATIVE_CALL_ID, NATIVE_TOOL, json!({})))
+                } else if !results.contains_key(SEARCH_CALL_ID) {
                     offered(CATALOG_SEARCH).then(|| {
                         (
                             SEARCH_CALL_ID,
@@ -30791,9 +30829,13 @@ comms = true
                     Some((
                         LOAD_CALL_ID,
                         CATALOG_LOAD,
-                        json!({"names": [WEEKLY_TOOL, AUDIT_TOOL]}),
+                        json!({"names": [WEEKLY_TOOL, AUDIT_TOOL, NATIVE_TOOL, "delegate", UNKNOWN_TOOL]}),
                     ))
-                } else if !results.contains_key(DENIED_CALL_ID) {
+                } else if self.mcp_matrix && !results.contains_key(MCP_UNLOADED_CALL_ID) {
+                    Some((MCP_UNLOADED_CALL_ID, MCP_LOOKUP_A, json!({})))
+                } else if !self.mcp_matrix && !results.contains_key(UNLOADED_CALL_ID) {
+                    Some((UNLOADED_CALL_ID, MONTHLY_TOOL, json!({})))
+                } else if !self.mcp_matrix && !results.contains_key(DENIED_CALL_ID) {
                     Some((DENIED_CALL_ID, AUDIT_TOOL, json!({})))
                 } else if !results.contains_key(FOUND_CALL_ID) {
                     offered(WEEKLY_TOOL).then(|| (FOUND_CALL_ID, WEEKLY_TOOL, json!({})))
@@ -30843,6 +30885,7 @@ comms = true
     /// every tool call the SDK host got.
     struct Probed {
         requests: Vec<Vec<Arc<ToolDef>>>,
+        notices: Vec<Vec<meerkat_core::types::SystemNoticeMessage>>,
         results: BTreeMap<String, (bool, String)>,
         host_calls: Vec<Value>,
     }
@@ -30870,6 +30913,7 @@ comms = true
         fn new(model: &DiscoveringModel, sdk_host: &SdkHostLog) -> Self {
             Self {
                 requests: model.requests.lock().expect("requests").clone(),
+                notices: model.notices.lock().expect("notices").clone(),
                 results: model.results.lock().expect("results").clone(),
                 host_calls: sdk_host.calls.lock().expect("call log").clone(),
             }
@@ -30982,6 +31026,10 @@ comms = true
             &[AUDIT_TOOL],
         )
         .await;
+        assert_deferred_host_callback_discovery(&probed);
+    }
+
+    fn assert_deferred_host_callback_discovery(probed: &Probed) {
         let names = |index: usize| {
             probed.requests[index]
                 .iter()
@@ -31001,8 +31049,8 @@ comms = true
         );
         assert_eq!(
             probed.requests.len(),
-            5,
-            "search, load, the denied call, the found call, the answer: {:?}",
+            6,
+            "search, load, the unloaded call, the denied call, the found call, the answer: {:?}",
             probed.results
         );
         for request in 0..probed.requests.len() {
@@ -31031,6 +31079,27 @@ comms = true
             .expect("the loaded tool's definition");
         assert_eq!(loaded.description, WEEKLY_DESCRIPTION);
         assert_eq!(loaded.input_schema, json!({"type": "object"}));
+        let registered = report_host_tools(Some("deferred"))(&Value::Null)
+            .iter()
+            .map(CallbackToolSpec::parse)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("host tool declarations");
+        let registered = CallbackToolDispatcher::new(
+            StdioCallbackBridge::new(mpsc::channel(1).0),
+            "expected-definitions".to_string(),
+            registered,
+            None,
+        );
+        let registered = AgentToolDispatcher::tools(&registered);
+        let expected = registered
+            .iter()
+            .find(|tool| tool.name == WEEKLY_TOOL)
+            .expect("registered weekly definition");
+        assert_eq!(
+            serde_json::to_vec(loaded).expect("loaded definition bytes"),
+            serde_json::to_vec(expected).expect("registered definition bytes"),
+            "loading preserves the complete registered definition"
+        );
         assert!(
             probed
                 .requests
@@ -31051,7 +31120,12 @@ comms = true
             vec![WEEKLY_TOOL, MONTHLY_TOOL],
             "the permitted tool that holds the phrase, then the one that holds one word: {found}"
         );
+        assert_eq!(found["catalog_exact"], true, "{found}");
         assert_eq!(found["total_matches"], 2, "{found}");
+        for row in found["results"].as_array().expect("search rows") {
+            assert_eq!(row["visibility_status"], "deferred", "{row}");
+            assert_eq!(row["currently_callable"], false, "{row}");
+        }
         let search_text = found.to_string();
         assert!(
             !search_text.contains(AUDIT_TOOL) && !search_text.contains(AUDIT_DESCRIPTION),
@@ -31067,6 +31141,43 @@ comms = true
             .find(|resolution| resolution["name"] == AUDIT_TOOL)
             .expect("the denied tool's resolution");
         assert_eq!(refused["accepted"], false, "{load}");
+        assert_eq!(refused["rejected_reason"], "not_filterable", "{load}");
+        assert_eq!(load["catalog_exact"], true, "{load}");
+        for (name, reason) in [
+            (NATIVE_TOOL, "not_deferred_eligible"),
+            (UNKNOWN_TOOL, "unknown_key"),
+            (
+                "delegate",
+                if names(0).iter().any(|name| name == "delegate") {
+                    "not_deferred_eligible"
+                } else {
+                    "unknown_key"
+                },
+            ),
+        ] {
+            let resolution = load["resolutions"]
+                .as_array()
+                .expect("load resolutions")
+                .iter()
+                .find(|row| row["name"] == name)
+                .expect("named resolution");
+            assert_eq!(resolution["accepted"], false, "{resolution}");
+            assert_eq!(resolution["rejected_reason"], reason, "{resolution}");
+        }
+        let (is_error, text) = &probed.results[UNLOADED_CALL_ID];
+        assert!(
+            *is_error && text.contains("is not allowed by policy") && text.contains(MONTHLY_TOOL),
+            "an unloaded tool is refused before its SDK callback: {text}"
+        );
+        assert_eq!(
+            probed
+                .host_calls
+                .iter()
+                .filter(|call| call["tool"] == MONTHLY_TOOL)
+                .count(),
+            0,
+            "the unloaded callback has no effect"
+        );
 
         let (is_error, text) = &probed.results[DENIED_CALL_ID];
         assert!(
@@ -31087,6 +31198,79 @@ comms = true
             probed.results[FOUND_CALL_ID],
             (false, "answered by the SDK host".to_string())
         );
+        assert_eq!(
+            probed
+                .host_calls
+                .iter()
+                .filter(|call| call["tool"] == AUDIT_TOOL)
+                .count(),
+            0,
+            "a denied tool has no SDK callback effect: {:?}",
+            probed.host_calls
+        );
+        assert_eq!(probed.notices.len(), probed.requests.len());
+        for (request, notices) in probed.notices.iter().enumerate() {
+            assert_eq!(
+                notices.len(),
+                if request < 2 { 1 } else { 2 },
+                "request {request}: {notices:?}"
+            );
+            assert_eq!(
+                notices[0].body.as_deref(),
+                Some(
+                    "Deferred catalog changed at turn boundary: new deferred tools available: monthly_report, weekly_report"
+                ),
+                "the first notice names only the permitted deferred callbacks"
+            );
+            for (index, notice) in notices.iter().enumerate() {
+                let [meerkat_core::types::SystemNoticeBlock::ToolConfig { payload }] =
+                    notice.blocks.as_slice()
+                else {
+                    panic!("one typed tool-config block: {:?}", notice.blocks);
+                };
+                let delta = payload
+                    .deferred_catalog_delta
+                    .as_ref()
+                    .expect("deferred catalog delta");
+                let names = |values: &[meerkat_core::ToolName]| {
+                    values.iter().map(ToString::to_string).collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    names(&delta.added_hidden_names),
+                    if index == 0 {
+                        vec![MONTHLY_TOOL, WEEKLY_TOOL]
+                    } else {
+                        Vec::<&str>::new()
+                    }
+                );
+                assert_eq!(
+                    names(&delta.removed_hidden_names),
+                    if index == 0 {
+                        Vec::<&str>::new()
+                    } else {
+                        vec![WEEKLY_TOOL]
+                    }
+                );
+                assert!(delta.pending_sources.is_empty());
+                assert!(
+                    payload.settled(),
+                    "the typed delta describes an applied boundary"
+                );
+                let encoded = serde_json::to_string(notice).expect("typed notice JSON");
+                assert!(
+                    !encoded.contains(AUDIT_TOOL) && !encoded.contains(AUDIT_DESCRIPTION),
+                    "the denied tool is absent from the notice and its typed delta: {encoded}"
+                );
+            }
+            if request >= 2 {
+                assert_eq!(
+                    notices[1].body.as_deref(),
+                    Some(
+                        "Deferred catalog changed at turn boundary: deferred tools now available to call: weekly_report"
+                    )
+                );
+            }
+        }
     }
 
     /// An SDK host that sets no `discovery` gets the requests it got before:
@@ -31191,6 +31375,375 @@ comms = true
             .collect::<Vec<_>>();
         sizes.sort_unstable_by(|left, right| right.cmp(left));
         eprintln!("bytes by definition, largest first: {sizes:?}");
+    }
+
+    /// An explicit profile setting enables discovery; marking a callback
+    /// alone does not opt the member in.
+    fn definition_with_deferred_discovery() -> MobDefinition {
+        discovery_profile(true)
+    }
+
+    /// A member with mob tools uses the same SDK callback composition and
+    /// drives the same search, load and denied-call probe as one without them.
+    async fn probe_a_member_with_the_mob_tools(
+        definition: MobDefinition,
+        host_tools: HostTools,
+        denied: &[&str],
+    ) -> Probed {
+        probe_a_member_with_discovery_fixture(
+            definition,
+            host_tools,
+            denied,
+            DiscoveryFixture::default(),
+        )
+        .await
+    }
+
+    async fn probe_a_member_with_discovery_fixture(
+        definition: MobDefinition,
+        host_tools: HostTools,
+        denied: &[&str],
+        fixture: DiscoveryFixture,
+    ) -> Probed {
+        let model = DiscoveringModel {
+            mcp_matrix: fixture.mcp,
+            ..DiscoveringModel::default()
+        };
+        let composition = compose_with_discovery_fixture(
+            Arc::new(model.clone()),
+            definition,
+            host_tools,
+            fixture,
+        )
+        .await;
+        let handle = composition.runtime.handle();
+        let delegator = meerkat_mob::AgentIdentity::from(DELEGATOR);
+        let mut spawn = meerkat_mob::SpawnMemberSpec::new(
+            meerkat_mob::ProfileName::from(DELEGATOR),
+            delegator.clone(),
+        );
+        if !denied.is_empty() {
+            spawn = spawn.with_tool_access_policy(meerkat_core::ops::ToolAccessPolicy::DenyList(
+                denied.iter().copied().collect(),
+            ));
+        }
+        handle.ensure_member(spawn).await.expect("seat the member");
+        let bounded = meerkat_mob::BoundedResultSpec::new("turn", 4096).expect("bounded result");
+        let work = handle
+            .start_work_for_identity_bounded(
+                delegator,
+                meerkat_mob::WorkSpec::new(
+                    meerkat_core::types::ContentInput::Text(DISCOVERY_PROBE.to_string()),
+                    meerkat_mob::WorkOrigin::Internal,
+                ),
+                meerkat_core::types::HandlingMode::Queue,
+                bounded.clone(),
+            )
+            .await
+            .expect("start the member's turn");
+        tokio::time::timeout(BOUND, work.wait_bounded(bounded))
+            .await
+            .expect("the member's turn completes within the bound")
+            .expect("the member's turn succeeds");
+        let probed = Probed::new(&model, &composition.sdk_host);
+        let _ = tokio::time::timeout(BOUND, handle.shutdown()).await;
+        composition.responder.abort();
+
+        probed
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_opted_profile_with_the_mob_tools_finds_loads_and_calls_a_deferred_host_tool() {
+        let probed = probe_a_member_with_the_mob_tools(
+            definition_with_deferred_discovery(),
+            report_host_tools(Some("deferred")),
+            &[AUDIT_TOOL],
+        )
+        .await;
+        assert!(!probed.requests.is_empty(), "the member reached the model");
+        eprintln!(
+            "mob member first request: {} definitions / {} bytes (name, description and schema)",
+            probed.requests[0].len(),
+            definition_volume(probed.requests[0].iter()),
+        );
+        assert_deferred_host_callback_discovery(&probed);
+        let stock_names = |request: &[Arc<ToolDef>]| {
+            request
+                .iter()
+                .filter(|tool| {
+                    !HOST_TOOLS.contains(&tool.name.as_str())
+                        && !CONTROL_TOOLS.contains(&tool.name.as_str())
+                })
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let first_stock = stock_names(&probed.requests[0]);
+        for request in &probed.requests {
+            assert_eq!(
+                stock_names(request),
+                first_stock,
+                "loading leaves stock names and order unchanged"
+            );
+            for name in [NATIVE_TOOL, "delegate", "fork_off", "council"] {
+                assert!(
+                    request.iter().any(|tool| tool.name == name),
+                    "the member retains its stock tool {name}"
+                );
+            }
+        }
+        eprintln!(
+            "mob member discovery: first request {} definitions / {} bytes; after load {} definitions / {} bytes",
+            probed.requests[0].len(),
+            definition_volume(probed.requests[0].iter()),
+            probed.requests[2].len(),
+            definition_volume(probed.requests[2].iter()),
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_with_the_mob_tools_keeps_inline_callback_definitions_unchanged() {
+        let definition = definition();
+        let implicit = probe_a_member_with_the_mob_tools(
+            definition.clone(),
+            report_host_tools(None),
+            &[AUDIT_TOOL],
+        )
+        .await;
+        let explicit = probe_a_member_with_the_mob_tools(
+            definition,
+            report_host_tools(Some("inline")),
+            &[AUDIT_TOOL],
+        )
+        .await;
+        for probed in [&implicit, &explicit] {
+            assert_eq!(probed.requests.len(), 1, "{:?}", probed.results);
+            assert_eq!(
+                (probed.sent(0, &HOST_TOOLS), probed.sent(0, &CONTROL_TOOLS)),
+                (
+                    vec![
+                        CLOCK_TOOL.to_string(),
+                        WEEKLY_TOOL.to_string(),
+                        MONTHLY_TOOL.to_string()
+                    ],
+                    Vec::<String>::new(),
+                ),
+                "every permitted callback remains inline without catalog controls"
+            );
+            assert!(probed.host_calls.is_empty(), "{:?}", probed.host_calls);
+        }
+        assert_eq!(
+            serde_json::to_vec(&implicit.requests).expect("implicit inline definitions"),
+            serde_json::to_vec(&explicit.requests).expect("explicit inline definitions"),
+            "default and explicit inline registration send byte-identical definitions"
+        );
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct DiscoveryFixture {
+        mcp: bool,
+    }
+
+    const MCP_LOOKUP_A: &str = "mcp_lookup_a";
+    const MCP_LOOKUP_B: &str = "mcp_lookup_b";
+    const NATIVE_CALL_ID: &str = "call-native-peers";
+    const MCP_UNLOADED_CALL_ID: &str = "call-unloaded-mcp";
+
+    /// The same TOML parser the SDK/RPC init calls for params.mob_config. The
+    /// profile setting is never injected into a parsed definition or dispatcher.
+    fn discovery_profile(deferred: bool) -> MobDefinition {
+        let discovery = if deferred {
+            "[profiles.delegator.tools.discovery]\nmode = \"deferred\"\n"
+        } else {
+            ""
+        };
+        let definition = parse_mob_config(&format!(
+            r#"
+[mob]
+id = "callback-mcp-discovery-{}-{}"
+
+[profiles.delegator]
+model = "gpt-5.5"
+runtime_mode = "turn_driven"
+
+[profiles.delegator.tools]
+comms = true
+mob = true
+
+{discovery}
+"#,
+            std::process::id(),
+            NEXT_MOB.fetch_add(1, Ordering::SeqCst),
+        ))
+        .expect("SDK/RPC mob_config profile");
+        let profile = definition.profiles[&meerkat_mob::ProfileName::from(DELEGATOR)]
+            .as_inline()
+            .expect("local inline profile");
+        assert_eq!(
+            profile.tools.discovery.mode,
+            deferred.then_some(meerkat_core::ToolDiscoveryMode::Deferred),
+            "the real SDK/RPC mob_config parser preserves the host profile choice"
+        );
+        assert!(profile.tools.discovery.inline.is_empty());
+        assert_eq!(profile.tools.discovery.is_unset(), !deferred);
+        assert_eq!(
+            profile.tools.discovery.to_build().asks_for_deferral(),
+            deferred
+        );
+        definition
+    }
+
+    /// A real local stdio MCP process: no provider or network access. Both
+    /// definitions together exceed the released 160-byte threshold even before
+    /// the single small opted-in SDK callback is counted.
+    fn discovery_mcp_server() -> meerkat_core::McpServerConfig {
+        let script = r#"while IFS= read -r line; do
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      case "$line" in
+        *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"discovery-fixture","version":"0"}}}\n' "$id" ;;
+        *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"mcp_lookup_a","description":"Look up the first operational record using its durable identity and return the current stored value together with the recorded evidence.","inputSchema":{"type":"object"}},{"name":"mcp_lookup_b","description":"Look up the second operational record using its durable identity and return the current stored value together with the recorded evidence.","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+        *'"method":"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"fixture MCP answer"}]}}\n' "$id" ;;
+      esac
+    done"#;
+        let mut server = meerkat_core::McpServerConfig::stdio(
+            "discovery-fixture",
+            "/bin/sh",
+            vec!["-c".to_string(), script.to_string()],
+            std::collections::HashMap::new(),
+        );
+        server.connect_timeout_secs = Some(5);
+        server
+    }
+
+    fn one_deferred_callback() -> HostTools {
+        Arc::new(|_| {
+            vec![
+                host_tool(CLOCK_TOOL),
+                json!({
+                    "name": WEEKLY_TOOL,
+                    "description": WEEKLY_DESCRIPTION,
+                    "input_schema": {"type": "object"},
+                    "discovery": "deferred",
+                }),
+            ]
+        })
+    }
+
+    fn assert_mcp_and_one_callback(probed: &Probed) {
+        assert_eq!(probed.requests.len(), 6, "{:?}", probed.results);
+        let callback = probed.requests[3]
+            .iter()
+            .find(|tool| tool.name == WEEKLY_TOOL)
+            .expect("loaded weekly callback");
+        assert!(
+            definition_volume(std::iter::once(callback)) < 160,
+            "the one callback is below threshold; real MCP inventory supplies the qualifying volume"
+        );
+        for (index, request) in probed.requests.iter().enumerate() {
+            let offered = |name: &str| request.iter().any(|tool| tool.name == name);
+            for name in [NATIVE_TOOL, CLOCK_TOOL, CATALOG_SEARCH, CATALOG_LOAD] {
+                assert!(offered(name), "request {index}: missing {name}");
+            }
+            for name in [MCP_LOOKUP_A, MCP_LOOKUP_B] {
+                assert!(!offered(name), "MCP definition stays waiting: {name}");
+            }
+            assert_eq!(offered(WEEKLY_TOOL), index >= 3);
+            for name in ["delegate", "fork_off", "council"] {
+                assert!(offered(name), "request {index}: missing stock {name}");
+            }
+        }
+        assert!(
+            !probed.results[NATIVE_CALL_ID].0,
+            "native peers call succeeds"
+        );
+        let (is_error, text) = &probed.results[MCP_UNLOADED_CALL_ID];
+        assert!(
+            *is_error && text.contains("is not allowed by policy") && text.contains(MCP_LOOKUP_A),
+            "a waiting MCP tool is refused before it is loaded: {text}"
+        );
+        let found: Value =
+            serde_json::from_str(&probed.results[SEARCH_CALL_ID].1).expect("catalog search JSON");
+        assert_eq!(found["catalog_exact"], true, "{found}");
+        assert_eq!(found["total_matches"], 1, "{found}");
+        assert_eq!(found["results"][0]["name"], WEEKLY_TOOL, "{found}");
+        assert_eq!(found["results"][0]["visibility_status"], "deferred");
+        let loaded: Value =
+            serde_json::from_str(&probed.results[LOAD_CALL_ID].1).expect("catalog load JSON");
+        assert_eq!(loaded["accepted_names"], json!([WEEKLY_TOOL]));
+        assert_eq!(probed.host_calls.len(), 1, "{:?}", probed.host_calls);
+        assert_eq!(probed.host_calls[0]["tool"], WEEKLY_TOOL);
+        assert_eq!(
+            probed.results[FOUND_CALL_ID],
+            (false, "answered by the SDK host".to_string())
+        );
+        let initial = &probed.notices[0][0];
+        let [meerkat_core::types::SystemNoticeBlock::ToolConfig { payload }] =
+            initial.blocks.as_slice()
+        else {
+            panic!("one typed initial tool-config notice: {initial:?}");
+        };
+        let delta = payload
+            .deferred_catalog_delta
+            .as_ref()
+            .expect("catalog delta");
+        assert_eq!(
+            delta
+                .added_hidden_names
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec![MCP_LOOKUP_A, MCP_LOOKUP_B, WEEKLY_TOOL]
+        );
+        assert!(
+            delta.pending_sources.is_empty(),
+            "MCP fixture is fully connected"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_opted_mob_profile_finds_one_callback_with_mcp_tools_waiting() {
+        let probed = probe_a_member_with_discovery_fixture(
+            discovery_profile(true),
+            one_deferred_callback(),
+            &[],
+            DiscoveryFixture { mcp: true },
+        )
+        .await;
+        assert_mcp_and_one_callback(&probed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_marked_callback_does_not_opt_a_mob_profile_into_discovery_with_mcp() {
+        let probed = probe_a_member_with_discovery_fixture(
+            discovery_profile(false),
+            one_deferred_callback(),
+            &[],
+            DiscoveryFixture { mcp: true },
+        )
+        .await;
+        assert_eq!(probed.requests.len(), 2, "{:?}", probed.results);
+        for request in &probed.requests {
+            for name in [
+                NATIVE_TOOL,
+                CLOCK_TOOL,
+                WEEKLY_TOOL,
+                MCP_LOOKUP_A,
+                MCP_LOOKUP_B,
+            ] {
+                assert!(
+                    request.iter().any(|tool| tool.name == name),
+                    "missing {name}"
+                );
+            }
+            for name in CONTROL_TOOLS {
+                assert!(
+                    !request.iter().any(|tool| tool.name == name),
+                    "unexpected {name}"
+                );
+            }
+        }
+        assert!(!probed.results[NATIVE_CALL_ID].0);
+        assert!(probed.host_calls.is_empty());
+        assert!(probed.notices.iter().all(Vec::is_empty));
     }
 
     /// The bytes of name, description and input schema of `tools`: the

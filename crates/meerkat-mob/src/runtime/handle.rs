@@ -7017,6 +7017,37 @@ impl MobHandle {
         ))
     }
 
+    /// The production member-session operator and the generated default member
+    /// authority it was composed with. Exposed only for cross-crate factory tests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn session_bound_member_operator_tools_for_test(
+        &self,
+        tool_discovery: meerkat_core::ToolDiscovery,
+    ) -> Result<
+        (
+            std::sync::Arc<dyn meerkat_core::AgentToolDispatcher>,
+            meerkat_core::service::MobToolAuthorityContext,
+        ),
+        MobError,
+    > {
+        let authority = crate::build::default_member_mob_operator_authority(
+            &self.definition,
+            &self.definition.id,
+            self.live_incarnation(),
+        )?
+        .ok_or_else(|| {
+            MobError::Internal("a member with mob tools has an operator authority".to_string())
+        })?;
+        let dispatcher = super::tools::MobOperatorToolDispatcher::for_member_session(
+            self.clone(),
+            true,
+            authority.clone(),
+        )
+        .with_tool_discovery(tool_discovery);
+        Ok((std::sync::Arc::new(dispatcher), authority))
+    }
+
     /// Rebind a clone of this handle onto `authority` (phase 5, ADJ-P5-10).
     ///
     /// This is the PRODUCTION principal-binding seam: local single-user

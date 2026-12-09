@@ -270,11 +270,22 @@ selector enters deferred mode when a source is still pending, at least two
 eligible tools exist, or their combined name, description, and schema volume
 reaches 160 bytes. These tools are not part of the general builtins gate.
 A session has a deferred catalog only while every tool source composed into
-it reports an exact catalog, and the mob tools report none: a mob member
-whose profile sets `mob = true`, like any other session that mounts the mob
-operator tools or the agent mob tools (`delegate`, `fork_off`, `council`,
-`mob_*`), is sent every tool definition in every request and has no control
-tools. Nothing in this section changes what such a session is sent.
+it reports an exact catalog. A mob member whose profile sets `mob = true`
+has no deferred catalog unless its `[profiles.<name>.tools.discovery]`
+section sets `mode = "deferred"`. Marking an SDK callback tool deferred does
+not opt the member in: without the profile setting its tool definitions,
+requests and absence of catalog controls stay unchanged.
+
+With the profile setting, eligible MCP tools and callbacks can wait under
+the thresholds above. This applies to locally hosted mob members; Meta
+announcement and remote/upcall tool compositions remain unsupported for
+deferred discovery. Permitted mob and comms tools stay inline; search
+finds only deferred-eligible tools the member may use. See the Meta SDK
+guides for [Python](/meta/sdks/python) and [TypeScript](/meta/sdks/typescript).
+
+In 0.9.22, a fork child starts without the deferred tools its source loaded.
+The child's tool notice lists the removals; it can search and load tools
+from its own permitted catalog.
 
 A Rust host can read this projection for a live session without a model
 request: `EphemeralSessionService::tool_catalog_view` and

@@ -109796,6 +109796,7 @@ mod member_history;
 mod member_instruction_gates;
 /// A member's recorded progress, read without the actor, and the lane limits.
 mod member_recorded_progress;
+mod operator_catalog_discovery;
 /// Operator-instruction target records on a dormant member's session over a
 /// host-store realm: recorded store-only, without a wake.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]

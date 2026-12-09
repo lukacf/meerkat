@@ -1084,7 +1084,10 @@ impl StreamableHttpClient for ReqwestStreamableHttpClient {
                         "invalid or oversized MCP response".into(),
                     )
                 })?;
-                let message = self.protected_metadata.parse(&body).map_err(|_| {
+                // An answer this host does not decode, whose request it can
+                // tell, is the fixed error for that request in its place,
+                // as on the other transports.
+                let message = self.protected_metadata.parse_answer(&body).map_err(|_| {
                     StreamableHttpError::UnexpectedServerResponse(
                         "invalid MCP JSON-RPC response".into(),
                     )

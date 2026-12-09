@@ -24,7 +24,7 @@
 use super::McpConnection;
 use crate::McpError;
 use crate::stdio_diagnostics::{classify_initialize_error, classify_service_error};
-use crate::transport::protected::ProtectedStdioTransport;
+use crate::transport::protected::{ProtectedMetadataState, ProtectedStdioTransport};
 use meerkat_core::McpServerConfig;
 use meerkat_core::mcp_attachment::McpStdioSetupFailureClass;
 use rmcp::ServiceExt;
@@ -352,16 +352,14 @@ impl Logged {
 
     /// The logged lines of `level` that a transport of this crate wrote
     /// about a line. A logged line's level is its second word, after its
-    /// time, and its origin is its third.
+    /// time; its origin follows, behind the names of the spans it was
+    /// logged in.
     fn lines_about_a_line(&self, level: &str) -> Vec<String> {
         self.text()
             .lines()
             .filter(|line| {
-                let mut words = line.split_whitespace().skip(1);
-                words.next() == Some(level)
-                    && words
-                        .next()
-                        .is_some_and(|origin| origin.starts_with("meerkat_mcp::transport"))
+                line.split_whitespace().nth(1) == Some(level)
+                    && line.contains(" meerkat_mcp::transport")
                     && line.contains("transport=")
             })
             .map(str::to_string)
@@ -375,6 +373,15 @@ impl Logged {
             !text.contains(SENTINEL) && !text.contains(RESERVED_NAMESPACE),
             "a log line holds part of a line this host did not decode:\n{text}"
         );
+    }
+
+    /// What this crate logged, for a failure's message.
+    fn of_this_crate(&self) -> String {
+        self.text()
+            .lines()
+            .filter(|line| line.contains(" meerkat_mcp::"))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Nothing of a line this host did not decode was logged by this crate.
@@ -410,7 +417,7 @@ async fn through_the_stdio_transport(lines: &[Line]) -> Outcome {
     let (read, write) = tokio::io::split(client);
     let (server_read, mut server_write) = tokio::io::split(server);
     let mut transport =
-        ProtectedStdioTransport::new(read, write, Default::default()).for_server(SERVER);
+        ProtectedStdioTransport::new(read, write, ProtectedMetadataState::for_server(SERVER));
     for line in lines {
         server_write.write_all(line).await.unwrap();
         server_write.write_all(b"\n").await.unwrap();
@@ -815,7 +822,7 @@ fn scripted_stdio(script: Script) -> (StdioTransport, WrittenBack) {
         }
     });
     (
-        ProtectedStdioTransport::new(read, write, Default::default()).for_server(SERVER),
+        ProtectedStdioTransport::new(read, write, ProtectedMetadataState::for_server(SERVER)),
         written_back,
     )
 }
@@ -1444,9 +1451,10 @@ async fn events_that_name_no_request_end_no_call_on(road: Road, tools: Vec<&'sta
 
     let warnings = logged.warnings_about_a_line();
     let later = logged.debug_lines_about_a_line();
-    assert_eq!(warnings.len(), 1, "{road:?}: {warnings:?}");
+    let all = logged.of_this_crate();
+    assert_eq!(warnings.len(), 1, "{road:?}: {warnings:?}\n{all}");
     assert!(warnings[0].contains("logged at DEBUG"), "{warnings:?}");
-    assert_eq!(later.len(), tools.len() - 1, "{road:?}: {later:?}");
+    assert_eq!(later.len(), tools.len() - 1, "{road:?}: {later:?}\n{all}");
     let server = format!("server={SERVER}");
     let transport = format!("transport=\"{}\"", road.transport());
     for line in warnings.iter().chain(&later) {
@@ -1536,4 +1544,43 @@ async fn a_json_body_that_names_no_request_fails_its_call_as_before() {
     );
     assert_still_serving(&connection).await;
     let _ = tokio::time::timeout(LIMIT, connection.close()).await;
+}
+
+/// The decoder that a JSON body and a sanitized event go through. A message
+/// that uses a reserved key is refused undecoded, as is one that cannot be
+/// decoded for another reason. Read as an answer, such a message is the
+/// fixed error for its request when it names one, and is refused when it
+/// names none. A message that only mentions the namespace is decoded as it
+/// was written.
+#[test]
+fn the_shared_decoder_refuses_what_it_does_not_decode_and_answers_for_an_answer() {
+    let state = ProtectedMetadataState::default();
+    let id = json!(7);
+    let undecoded = Place::ALL
+        .into_iter()
+        .flat_map(|place| Member::ALL.map(|member| (place.tool(member), place.answer(member, &id))))
+        .chain(
+            other_undecodable_answers(&id)
+                .into_iter()
+                .map(|(name, line)| (name.to_string(), line)),
+        );
+    for (name, line) in undecoded {
+        assert!(state.parse(&line).is_err(), "{name}");
+        let in_its_place = state
+            .parse_answer(&line)
+            .unwrap_or_else(|_| panic!("{name}"));
+        let in_its_place = serde_json::to_value(in_its_place).unwrap();
+        assert_eq!(fixed_error(&in_its_place, &id), Ok(()), "{name}");
+    }
+    for (name, line) in lines_that_end_no_request(&id) {
+        assert!(state.parse(&line).is_err(), "{name}");
+        assert!(state.parse_answer(&line).is_err(), "{name}");
+    }
+    for (name, line) in answers_that_only_mention_the_namespace(&id) {
+        let as_written: Value = serde_json::from_slice(&line).unwrap();
+        for decoded in [state.parse(&line), state.parse_answer(&line)] {
+            let decoded = decoded.unwrap_or_else(|_| panic!("{name}"));
+            assert_eq!(serde_json::to_value(decoded).unwrap(), as_written, "{name}");
+        }
+    }
 }

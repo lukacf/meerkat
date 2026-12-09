@@ -1,6 +1,6 @@
 use super::protected::{
-    ProtectedMetadataState, has_protected_metadata, protected_http_client, protected_sse_stream,
-    serialize_bounded_message,
+    ProtectedMetadataState, answer_for_undecoded, has_protected_metadata, protected_http_client,
+    protected_sse_stream, serialize_bounded_message,
 };
 use futures::StreamExt;
 use futures::{Future, stream::BoxStream};
@@ -43,6 +43,11 @@ pub enum SseTransportError<E: std::error::Error + Send + Sync + 'static> {
 pub trait SseClient: Clone + Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
+    /// What the transports of this client's connection share.
+    fn protected_metadata(&self) -> ProtectedMetadataState {
+        ProtectedMetadataState::default()
+    }
+
     fn post_message(
         &self,
         uri: Uri,
@@ -81,6 +86,8 @@ pub struct SseClientTransport<C: SseClient> {
     message_endpoint: Uri,
     source_endpoint: Uri,
     stream: Option<BoxStream<'static, Result<Sse, SseError>>>,
+    /// The connection's shared state, for what this transport logs.
+    shared: ProtectedMetadataState,
 }
 
 impl<C: SseClient> Transport<RoleClient> for SseClientTransport<C> {
@@ -92,10 +99,21 @@ impl<C: SseClient> Transport<RoleClient> for SseClientTransport<C> {
             let next = stream.next().await;
             match next {
                 Some(Ok(event)) => {
+                    let is_message = matches!(event.event.as_deref(), None | Some("" | "message"));
                     if let Some(data) = event.data {
                         match serde_json::from_str::<ServerJsonRpcMessage>(&data) {
                             Ok(message) => return Some(message),
-                            Err(_) => continue,
+                            // An event of another kind, or one without data,
+                            // is no message: skipped, as before.
+                            Err(_) if !is_message || data.trim().is_empty() => {}
+                            // An answer this host could not decode ends its
+                            // request with the fixed error in its place. Any
+                            // other message it could not decode ends none
+                            // and is logged by its size.
+                            Err(_) => match answer_for_undecoded(data.as_bytes()) {
+                                Some(error) => return Some(error),
+                                None => self.shared.log_refused("sse", data.len()),
+                            },
                         }
                     }
                 }
@@ -161,6 +179,7 @@ impl<C: SseClient> SseClientTransport<C> {
         }
 
         Ok(Self {
+            shared: client.protected_metadata(),
             client,
             message_endpoint,
             source_endpoint: sse_endpoint,
@@ -351,6 +370,10 @@ impl From<reqwest::Error> for SseTransportError<reqwest::Error> {
 
 impl SseClient for ReqwestSseClient {
     type Error = reqwest::Error;
+
+    fn protected_metadata(&self) -> ProtectedMetadataState {
+        self.protected_metadata.clone()
+    }
 
     async fn post_message(
         &self,

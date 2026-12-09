@@ -151,3 +151,77 @@ async fn an_item_that_cannot_be_decoded_fails_no_order_step_it_is_not_joined_to(
         assert_eq!(answered, Ok(()), "{kind}");
     }
 }
+
+/// The accept of a transfer makes the claim of the item for the acceptor,
+/// and that claim is decided by what the item is joined to, as any claim
+/// is. While an open item blocks the transferred one the accept is not
+/// committed and the order stays as it was; once the blocker is finished
+/// the same accept is admitted. On both stores.
+#[tokio::test]
+async fn the_accept_of_a_transfer_is_decided_by_the_blockers_of_its_item() {
+    for graph in SeverGraph::both(RowFacts::default) {
+        let on = graph.on;
+        let service = graph.unbound();
+        let item = claim_for_order(&service, &principal("alice"), "review").await;
+        let blocker = service
+            .create(create("the figures"))
+            .await
+            .expect("the blocker");
+        service
+            .link(
+                serde_json::from_value(serde_json::json!({
+                    "kind": "blocks",
+                    "from_id": blocker.id,
+                    "to_id": item.id,
+                }))
+                .expect("a link request"),
+            )
+            .await
+            .expect("the link");
+        let item = service
+            .get(None, None, item.id.clone())
+            .await
+            .expect("the item");
+        let alice = graph.as_principal("alice");
+        let bob = graph.as_principal("bob");
+        let offer = committed(
+            alice
+                .offer_order(offer_to(&principal("bob"), &item), key("transfer-1"))
+                .await
+                .expect("alice offers the item"),
+        );
+        let pending = read(&bob, &offer.order_id).await;
+
+        let blocked = bob
+            .order_input(acceptance_of(&pending), key("accept-1"))
+            .await;
+        assert!(
+            !matches!(blocked, Ok(WorkOrderOutcome::Committed { .. })),
+            "{on}: an open blocker of the item does not let the accept commit: {blocked:?}"
+        );
+        let still = read(&bob, &offer.order_id).await;
+        assert_eq!(
+            (still.state, still.version),
+            (WorkOrderState::Offered, pending.version),
+            "{on}: the order is as it was"
+        );
+
+        service
+            .close(crate::CloseWorkItemRequest {
+                id: blocker.id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: blocker.revision,
+                status: crate::WorkStatus::Completed,
+            })
+            .await
+            .expect("the blocker is finished");
+        let admitted = bob
+            .order_input(acceptance_of(&pending), key("accept-2"))
+            .await;
+        assert!(
+            matches!(admitted, Ok(WorkOrderOutcome::Committed { .. })),
+            "{on}: the accept is admitted once the blocker is finished: {admitted:?}"
+        );
+    }
+}

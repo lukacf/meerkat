@@ -1268,9 +1268,11 @@ async fn record_of(journal: &Rows) -> crate::private_owners::PrivateOwners {
 /// How far the record has read a name's seatings, against the generation a
 /// roster holds a member at. It has not read that far where the newest
 /// seating it noted is of an earlier generation, a move of the member where
-/// it sits counted. It has where it noted that generation or a later one,
-/// and nothing says it has not where it noted no seating under the name or
-/// the newest seating's row carried no generation.
+/// it sits counted, and where it noted no seating under the name at all:
+/// the roster holds a member there, so the journal holds that member's
+/// seating. It has where it noted that generation or a later one, and
+/// nothing says it has not where the newest seating's row carried no
+/// generation.
 #[tokio::test]
 async fn the_record_tells_whether_it_has_read_up_to_the_member_a_roster_holds() {
     use crate::private_owners::HolderStep;
@@ -1289,8 +1291,13 @@ async fn the_record_tells_whether_it_has_read_up_to_the_member_a_roster_holds() 
     };
 
     assert!(
-        !not_read_up_to(vec![], 1).await,
-        "no seating is noted under the name: nothing says a row is still to be read"
+        not_read_up_to(vec![], 1).await,
+        "nothing is noted under the name a roster holds a member under: that member's \
+         seating is a row the record has not read"
+    );
+    assert!(
+        not_read_up_to(vec![HolderStep::Retired], 1).await,
+        "an end alone is noted under the name: no seating is, so the member's is unread"
     );
     assert!(
         !not_read_up_to(vec![seated_at(Some(0))], 0).await,

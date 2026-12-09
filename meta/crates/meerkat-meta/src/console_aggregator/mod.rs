@@ -9,6 +9,9 @@ mod tool_application_projection;
 mod assistant_message_identity_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod candidate_launch_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod conflict_signal_replay_tests;
 mod council;
 mod delta_compaction;
@@ -10401,6 +10404,22 @@ where
     if runtime_plane_history_target(&target.record) {
         return Ok(());
     }
+    // A launch that does not speak for its composition (a candidate) runs no
+    // pass over a session's history, whoever asks for one: its registration
+    // asks for none, and a read of the identity list or of one identity
+    // through its Console asks as it does for every launch. The frames of a
+    // session's history and the session's position are the authoritative
+    // launch's to write, into the log it runs from; the registration's
+    // census line says so once for the launch.
+    if !target.entry.runtime.speaks_for_composition() {
+        tracing::debug!(
+            runtime_key = %target.entry.runtime_key,
+            session_id = %target.session_id,
+            "candidate launch: no pass over the session's history runs here; its frames are \
+             left to the authoritative launch"
+        );
+        return Ok(());
+    }
     let _permit = inner
         .session_backfill_permits
         .clone()
@@ -15533,6 +15552,11 @@ pub(crate) mod tests {
         pub(super) fn source_watermark_calls(&self) -> usize {
             self.source_watermark_calls.load(Ordering::SeqCst)
         }
+
+        /// How many source positions were written to the log.
+        pub(super) fn record_watermark_calls(&self) -> usize {
+            self.record_watermark_calls.load(Ordering::SeqCst)
+        }
     }
 
     struct SlowTestClient {
@@ -17168,6 +17192,28 @@ comms = true
         Arc<UnifiedRuntime>,
         DelayedHistorySessionService,
     ) {
+        build_stress_runtime_as(
+            member_count,
+            history_delay,
+            durable_runtime_store,
+            crate::mob_composition_manifest::CompositionAuthority::default(),
+        )
+        .await
+    }
+
+    /// [`build_stress_runtime_with_durable_runtime_store`] for a launch of
+    /// the given authority: one that speaks for its composition, or a
+    /// candidate.
+    pub(super) async fn build_stress_runtime_as(
+        member_count: usize,
+        history_delay: Duration,
+        durable_runtime_store: Option<Arc<dyn meerkat_runtime::RuntimeStore>>,
+        authority: crate::mob_composition_manifest::CompositionAuthority,
+    ) -> (
+        tempfile::TempDir,
+        Arc<UnifiedRuntime>,
+        DelayedHistorySessionService,
+    ) {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let session_path = temp_dir.path().join("sessions");
         std::fs::create_dir_all(&session_path).expect("session path");
@@ -17195,6 +17241,7 @@ comms = true
         ))
         .expect("definition parses");
         let mut spec = MobBootstrapSpec::new(definition, MobStorage::in_memory(), session_service)
+            .with_composition_authority(authority)
             .with_options(crate::mob_handle_runtime::MobBootstrapOptions {
                 allow_ephemeral_sessions: true,
                 notify_orchestrator_on_resume: true,
@@ -24410,7 +24457,10 @@ comms = true
         Message::SystemNotice(notice)
     }
 
-    fn registration_test_target(entry: RuntimeEntry, session: &SessionId) -> SessionBackfillTarget {
+    pub(super) fn registration_test_target(
+        entry: RuntimeEntry,
+        session: &SessionId,
+    ) -> SessionBackfillTarget {
         let mut record = identity_record_for_test("archived-worker");
         record.runtime_key = entry.runtime_key.clone();
         record.session_id = Some(session.to_string());
@@ -24424,7 +24474,7 @@ comms = true
         }
     }
 
-    fn registration_test_page(session: &SessionId, body: &str) -> SessionHistoryPage {
+    pub(super) fn registration_test_page(session: &SessionId, body: &str) -> SessionHistoryPage {
         SessionHistoryPage::from_messages(
             session.clone(),
             &[runtime_notice_test_message(session, body)],

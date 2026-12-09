@@ -1922,19 +1922,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `candidate_launch`. A resolution is one call to the host's router
   module, which a candidate no longer makes. `meta/routing/routes/list`
   still answers.
-- A candidate launch writes no frame to the Console log of its own accord
-  and prunes no page of the Console audit log.
+- A candidate launch writes no frame to the Console log and prunes no page
+  of the Console audit log.
   - Its registration with the Console projected its own Console events
     into the log (a frame for its start, and the position of the event
     source) and started the session-history pass over its members. It
     starts none of that now: the Console's reads answer from the log as
     the authoritative launch left it. One `candidate launch census`
     warning says so.
-  - Not stopped yet: the pass over a session's history that a read of the
-    identity list, or of one identity, through the Console asks for. Where
-    a candidate's Console asks for one (for a member that is live in the
-    candidate), it runs as the authoritative launch's would and writes
-    what that pass writes.
+  - No pass over a session's history runs for a candidate, whoever asks
+    for one. A read of the identity list, or of one identity, through the
+    Console asks for such a pass for a member that is live there, as it
+    does on every launch; on a candidate the pass reads nothing and writes
+    nothing, and the frames of that history are left to the authoritative
+    launch.
   - A change a person tries on a candidate's Console is still recorded in
     the Console audit log, as a refusal. The append that closes a page no
     longer removes older pages there: only the authoritative launch
@@ -1947,6 +1948,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   told of every end: once the state that records them is written, where
   the launch keeps its gating state across restarts, and inside its
   registration where the launch keeps that state in memory only.
+- A candidate launch writes no tool record of a member. A member's tool
+  record (`identity_tools/<identity>` in the metadata store) is written at
+  each build of the member, at the read of its tools once its customizer
+  tools are published, and by a warm; on a candidate it stays as the
+  authoritative launch last wrote it. A candidate builds no member and
+  refuses a warm at its doors, so it wrote none before either. The rule now
+  sits where the record is written: it holds for the report of a build, for
+  the read after a publication and for a host's own call of a warm through
+  the Rust API, which is answered the record as it would be written. One
+  `candidate launch census` warning names the identity.
+- A candidate launch's agent memory store makes nothing in the state
+  directory and writes to no realm file.
+  - Until now its first open of a realm deleted the staged batches older
+    than a day and imported the memory files an earlier release had left,
+    renaming each; a recall counted itself on every record it answered; a
+    read of a realm no launch had written made that realm's file; and the
+    start removed what an earlier start's releases of hosted mobs' memory
+    had left.
+  - Now a realm with no file is answered as an empty realm, from memory,
+    and nothing is made for it. A realm with a file is opened, and its
+    connection then takes no write: no staged batch is deleted and no
+    memory file is imported or renamed. A recall answers, and its usage
+    marks are not written; a row of the injection ledger is not written
+    either. Any other write through the store is refused.
+  - What the store left to the authoritative launch is counted by kind in
+    the realm's `candidate launch census` warning (staged batches older
+    than a day, memory files of an earlier release, usage marks, injection
+    ledger rows), which is logged each time a count grows, so the last one
+    of a launch holds its totals. The authoritative launch deletes and
+    imports what was left at its next open of the realm. What earlier
+    releases left is counted in a warning of its own and not removed.
+  - This holds for the store a gateway opens, for the store the library
+    builder opens, and for a store a host opened itself and handed to a
+    candidate launch as its memory provider: it is told which launch it
+    serves, and a realm it had opened before then is opened again, so it
+    takes no write either. A host that keeps the bundled store inside a
+    memory provider of its own type opens that store with
+    `SqliteAgentMemoryStore::open_for_candidate_launch`: the builder tells
+    such a store nothing.
+- What a candidate launch still writes to the state directory is
+  documented, with one limit that is new in the documentation.
+  - Of its own accord, over a directory its own release wrote, a candidate
+    writes the `-shm` and `-wal` files beside a SQLite store (its
+    connection may make or rewrite them and, at its close, remove them;
+    where the `-wal` file it removes still held pages, SQLite first copies
+    them into the store's file, whose bytes then change; the store's rows
+    and schema are unchanged in every case) and the lock file of the
+    maintenance fence beside a store that has none yet. A test compares
+    every file and every table of a state directory before and after a
+    candidate launch and allows the `-shm` and `-wal` files only; the
+    directory holds an identity intent row Core cannot read, about which a
+    candidate's actor records nothing (see the Core entry on a candidate
+    launch's identity intents).
+  - It also writes what the configuration reference names where it names
+    it: the Console audit row of a change a person tries there, the expiry
+    of a due grant on a grant read, the keyed injects peers send into its
+    inbox, and the repair of an operation an unclean stop interrupted.
+  - A limit, stated and not enforced: a candidate launch opens each store
+    as every launch does and so applies a pending schema step. A store
+    stepped by a later release is refused by an earlier one. Certify a
+    later release over a copy of the state directory, or with the backup
+    taken first.
 
 ### Security
 
@@ -1966,6 +2029,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   action that named an approval route, and every resolution. A tool that
   evaluates gating actions or resolves routes against a candidate gateway
   now gets that refusal: send those calls to the authoritative launch.
+  A host that writes to the bundled agent memory store in its own process
+  on a candidate launch (the Rust API; the RPC door already refused the
+  memory writes) now gets the store's error for a write to a read-only
+  database, and the record is not written: make such writes on the
+  authoritative launch.
 
 - Host tools. A tool an agent customizer registers is now cut by the gateway
   at 120 seconds, where the SDK's own wait of 125 seconds used to end it. A

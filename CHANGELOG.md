@@ -296,10 +296,29 @@ them.
   earlier attempt left uncertain is refused the same way when it reaches
   nobody, and leaves that attempt's record as it was.
 
+  A first bind that the host refuses because it is already bound for the
+  mob's id by another supervisor (`AlreadyBound`) no longer stops the mob
+  either. The host changed nothing, so the bind is answered with the host's
+  rejection like a wrong token, the host stays `requested` and `revoke_host`
+  clears it. Once the other binding has ended a retry can be refused as
+  stale (`stale_fence`), with the mob still running: clear the entry with
+  `revoke_host` and bind again, which asks the next generation.
+
   What does not change: a bind or a revoke that the host's address took and
   that got no usable answer still has an uncertain outcome, and the mob's
   actor still stops until a restart. So does one whose own deadline (60
-  seconds for a bind, 120 for a revoke) ends while it is in flight.
+  seconds for a bind, 120 for a revoke) ends while it is in flight, and so
+  does every rejection of a bind that an earlier attempt left unfinished.
+  This is the case the stop exists for: the host may have applied the
+  command, and after the restart the same command, sent again, is answered
+  by the host from what it recorded, which settles it. Until then
+  `mob hosts` lists the host of an uncertain bind as `requested`. The reply
+  of such a bind, revoke or rebind now says so in its data: the new
+  `MobError::HostCommandOutcomeUncertain` carries `kind`
+  `mob_host_command_outcome_uncertain`, `command` (`bind_host`,
+  `revoke_host` or `rebind_host`), `host_id` and `actor_stopped`. Its text
+  loses the `internal error: ` prefix and is otherwise unchanged, and it has
+  no error code of its own.
 
   In `meerkat-comms` only the exact-correlation peer requests change
   (`CommsRuntime::send_peer_request_with_id`,
@@ -310,8 +329,11 @@ them.
   session's machine, where it answered `SendError::AmbiguousDelivery` and
   stayed sent. Every other send answers what it did: `CommsCommand` through
   `send`, the REST, JSON-RPC and MCP sends and an agent's send tools still
-  report a peer that cannot be connected to as `send_ambiguous`. No wire
-  type changes; `MobError` is non-exhaustive and gains the one variant.
+  report a peer that cannot be connected to as `send_ambiguous`. That is by
+  decision: the answer is documented and callers match on it, and changing
+  it for every send is a breaking change of its own. No wire type changes;
+  `MobError` is non-exhaustive and gains two variants, and `MobHostCommand`
+  is new.
 
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.

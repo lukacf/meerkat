@@ -4038,10 +4038,18 @@ with `rkat mob revoke-host`. `revoke-host` of a bound host that is down fails
 the same way and leaves the host bound; it goes through once the host answers
 at its address.
 
+A first bind that the host refuses changes nothing either: the descriptor's
+token is not the host's current one, or the host is already bound for this
+mob's id by another supervisor. The command fails with the host's rejection,
+the mob keeps running and the host stays `requested`. Clear the entry with
+`rkat mob revoke-host` and bind again once the cause is gone.
+
 A bind or a revoke that the host's address took and that got no usable answer
 is different: the host may have applied it, so its outcome is uncertain. The
 mob's actor then stops and the mob's commands are refused until the process is
-restarted and the same command is sent again.
+restarted and the same command is sent again; the host answers it from what it
+recorded, and that settles it. The error's data says so: `kind` is
+`mob_host_command_outcome_uncertain` and `actor_stopped` is `true`.
 
 Mixed local/placed edges also need a reverse lane on the controlling process,
 so member hosts can deliver to members that remain local. Configure this in

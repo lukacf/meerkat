@@ -598,6 +598,30 @@ impl LogRetentionState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = WalkStart::After(after);
     }
+
+    /// How many times this console's timeline was cleared: a run notes the
+    /// count when it begins ([`Self::keep_walk_start`]).
+    pub(super) fn clears(&self) -> u64 {
+        0
+    }
+
+    /// The timeline was cleared. Declared for the rows: a clear changes
+    /// nothing here yet.
+    pub(super) fn log_cleared(&self) {}
+
+    /// Keep the cursor a run walked through, for a run that noted `clears`
+    /// when it began. Declared for the rows: every cursor is kept yet.
+    pub(super) fn keep_walk_start(&self, clears: u64, after: Option<ConsoleCursor>) -> bool {
+        let _ = clears;
+        self.set_walk_start(after);
+        true
+    }
+
+    /// Whether the next run walks from the old end of the log.
+    #[cfg(test)]
+    pub(super) fn next_walk_begins_at_the_old_end(&self) -> bool {
+        matches!(self.walk_start(), WalkStart::After(None))
+    }
 }
 
 /// The time before which the session-history projection stores no removable

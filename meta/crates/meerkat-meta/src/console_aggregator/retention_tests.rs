@@ -1376,3 +1376,81 @@ async fn a_console_that_read_a_row_before_a_run_removed_it_does_not_store_it_aga
     );
     session.stop().await
 }
+
+/// A console whose timeline was cleared walks its log from the old end
+/// again: the cursor its last run kept names no frame of the log that
+/// follows. A log may give its cursors out again after a clear (the
+/// in-memory one does), so a run that walked on after the kept cursor would
+/// look at none of the frames stored since, for as long as the new log is
+/// shorter than the old one was.
+#[tokio::test]
+async fn a_cleared_timeline_is_walked_from_its_old_end_again() -> TestResult {
+    for store in both_stores()? {
+        let aggregator = removing(&store)?;
+        for index in 0..5 {
+            store
+                .append_if_absent(event(&format!("old-{index}"), OLD_MS))
+                .await?;
+        }
+        let run = run_at(&aggregator, NOW_MS).await?;
+        assert_eq!(run.removed, 5);
+
+        aggregator.clear_timeline_frames().await?;
+        assert!(
+            stored(store.as_ref()).await?.is_empty(),
+            "the clear took the frames, the run's record among them"
+        );
+        // Fewer frames than the log held before the clear.
+        for index in 0..3 {
+            store
+                .append_if_absent(event(&format!("after-the-clear-{index}"), OLD_MS))
+                .await?;
+        }
+
+        let run = run_at(&aggregator, NOW_MS).await?;
+        assert_eq!(
+            run.removed, 3,
+            "the frames stored after the clear are walked, and go"
+        );
+        assert!(
+            keys_beside_the_records(store.as_ref()).await?.is_empty(),
+            "only the run's record is left"
+        );
+    }
+    Ok(())
+}
+
+/// A run that was in flight when the timeline was cleared keeps no cursor:
+/// what it walked names no frame of the log that follows, so it leaves the
+/// walk's start to the clear and ends. A run that begins after the clear
+/// keeps its cursor as before.
+#[test]
+fn a_run_in_flight_when_the_timeline_is_cleared_keeps_no_cursor() {
+    let state = retention::LogRetentionState::default();
+    let clears = state.clears();
+    assert!(
+        state.keep_walk_start(clears, Some(ConsoleCursor::from_seq(7))),
+        "a run keeps the cursor it walked through while the log is not cleared"
+    );
+    assert!(!state.next_walk_begins_at_the_old_end());
+
+    state.log_cleared();
+    assert!(
+        state.next_walk_begins_at_the_old_end(),
+        "a clear sends the next run to the old end"
+    );
+    assert!(
+        !state.keep_walk_start(clears, Some(ConsoleCursor::from_seq(9))),
+        "a run that began before the clear is told to end"
+    );
+    assert!(
+        state.next_walk_begins_at_the_old_end(),
+        "and the cursor it walked through is not kept"
+    );
+
+    assert!(
+        state.keep_walk_start(state.clears(), Some(ConsoleCursor::from_seq(3))),
+        "a run that begins after the clear keeps its cursor"
+    );
+    assert!(!state.next_walk_begins_at_the_old_end());
+}

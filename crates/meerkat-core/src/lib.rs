@@ -897,9 +897,10 @@ pub use connection::{
     CredentialSourceSpec, ExternalResolverId, IdentityError, MemberCommsName, MemberCommsNameError,
     MobMemberBinding, PeerRole, ProfileId, ProviderBinding, ProviderBindingConfig,
     ProviderBindingError, RealmConfigSection, RealmConnectionSet, RealmId,
-    ResolvedConnectionTarget, mob_realm_id, resolve_auth_binding_candidates_for_provider,
-    resolve_auth_binding_or_default_for_provider, resolve_credential_account_binding_for_provider,
-    resolve_explicit_auth_binding_target, resolve_realm_binding_target_for_provider,
+    ResolvedConnectionTarget, mob_id_of_realm, mob_realm_id,
+    resolve_auth_binding_candidates_for_provider, resolve_auth_binding_or_default_for_provider,
+    resolve_credential_account_binding_for_provider, resolve_explicit_auth_binding_target,
+    resolve_realm_binding_target_for_provider,
 };
 pub use self_hosted_binding::{
     SelfHostedBindingCandidate, SelfHostedBindingServer, SelfHostedConnectionError,

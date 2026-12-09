@@ -11,7 +11,9 @@ method.
 Writes: ``create`` (1 to 256 agents, all or nothing), ``update``,
 ``archive``, ``unarchive``, ``remove``, ``adopt``, ``settle_preparation``,
 ``withdraw`` and ``changes_hold``. Reads: ``list``, ``get``, ``operation``,
-``directory``, ``plan`` and ``tools``. A read never wakes an agent.
+``directory``, ``plan``, ``tools`` and ``launch_preview`` (what the next
+start of the mob would do with each agent, :class:`LaunchPreview`). A read
+never wakes an agent.
 
 Requests are spelled once, here, as every surface writes them: a create
 names ``agents: [{name, profile, ...}]`` (:class:`AgentSpec`), a change of
@@ -38,7 +40,10 @@ Vocabulary: refusal kinds
 (:data:`INSTRUCTION_OUTCOME_KINDS`, :data:`INSTRUCTION_NEXT_SESSION_REASONS`),
 a seat (:data:`AGENT_SEATS`) and the reasons a tool may not be added to an
 agent or handed back (:data:`AGENT_TOOL_REASONS`) are closed: a new value is
-a breaking change, and each set is checked against the gateway's own. A
+a breaking change, and each set is checked against the gateway's own. So are
+a launch preview's words and reasons (:data:`LAUNCH_CHANGE_KINDS`,
+:data:`LAUNCH_CHANGE_REASONS`, :data:`LAUNCH_SESSION_STATES`,
+:data:`LAUNCH_SESSION_REASONS`). A
 gateway newer than this SDK may still send one this SDK does not list: it
 reaches you as its token, never as an exception. Advisory values (an
 agent's ``readiness``, a change's ``state``, a provenance's ``entered`` and
@@ -63,6 +68,10 @@ __all__ = [
     "IDENTITY_OUTCOMES",
     "INSTRUCTION_NEXT_SESSION_REASONS",
     "INSTRUCTION_OUTCOME_KINDS",
+    "LAUNCH_CHANGE_KINDS",
+    "LAUNCH_CHANGE_REASONS",
+    "LAUNCH_SESSION_REASONS",
+    "LAUNCH_SESSION_STATES",
     "AgentDirectoryPage",
     "AgentOutcome",
     "AgentPage",
@@ -98,6 +107,11 @@ __all__ = [
     "IdentityRefused",
     "IdentityWithdrawn",
     "InstructionOutcome",
+    "LaunchChange",
+    "LaunchPreview",
+    "LaunchPreviewAgent",
+    "LaunchRole",
+    "LaunchSession",
     "ScheduleRef",
     "SchedulesFollowed",
     "SourceEvidence",
@@ -1453,4 +1467,190 @@ class AgentToolsPage:
             change_refusal=(
                 AgentToolsChangeRefusal.from_dict(refusal) if refusal is not None else None
             ),
+        )
+
+
+# ---------------------------------------------------------------------------
+# The preview of the mob's next start (``meta/identity/launch_preview``)
+# ---------------------------------------------------------------------------
+
+#: What a start would do with an agent, in a word: a closed vocabulary
+#: (:attr:`LaunchChange.kind`).
+LAUNCH_CHANGE_KINDS: frozenset[str] = frozenset(
+    {"create", "keep", "change_role", "refused", "unknown"}
+)
+#: Why a start would do it, a closed vocabulary (:attr:`LaunchChange.reason`):
+#: the verdict the stored mob gives the agent's declaration, its refusal or
+#: note of it, or the cause that kept it from deciding.
+LAUNCH_CHANGE_REASONS: frozenset[str] = frozenset(
+    {
+        "kept",
+        "seat_owed",
+        "hosted_on_first_use",
+        "await_held_creation",
+        "preparation_pending",
+        "runtime_mode_restamp",
+        "role_migrate",
+        "role_rotate",
+        "role_migration_held",
+        "lifecycle_in_flight",
+        "name_held_by_worker",
+        "host_adopted",
+        "record_only",
+        "duplicate_declaration",
+        "name_removed",
+        "name_unreadable",
+        "owned_by_store",
+        "first_boot_row_refused",
+        "reserved_name",
+        "undecided",
+    }
+)
+#: Where an agent's session stands, in a word: a closed vocabulary
+#: (:attr:`LaunchSession.state`).
+LAUNCH_SESSION_STATES: frozenset[str] = frozenset(
+    {"resumable", "fresh", "unrestorable", "unknown_until_launch"}
+)
+#: Why an agent's session stands there, a closed vocabulary
+#: (:attr:`LaunchSession.reason`).
+LAUNCH_SESSION_REASONS: frozenset[str] = frozenset(
+    {
+        "durable_copy_held",
+        "session_never_built",
+        "no_stored_session",
+        "first_boot_fresh",
+        "rotation",
+        "durable_copy_missing",
+        "member_broken",
+        "no_local_session",
+        "session_not_read",
+        "not_decided",
+    }
+)
+
+
+@dataclass(frozen=True)
+class LaunchChange:
+    """What a start would do with one agent.
+
+    ``kind`` is the word (:data:`LAUNCH_CHANGE_KINDS`): ``create`` (the
+    stored mob holds no life of the agent to continue), ``keep`` (it holds
+    the agent under the role the roster names), ``change_role`` (it holds
+    the agent under another role), ``refused`` (the start would refuse the
+    agent) or ``unknown`` (it cannot be told before the start). ``reason``
+    says why (:data:`LAUNCH_CHANGE_REASONS`) and ``detail`` says it as a
+    sentence a person can read.
+    """
+
+    kind: str
+    reason: str
+    detail: str
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> LaunchChange:
+        what = "a previewed change"
+        data = _object(raw, what)
+        return cls(
+            kind=_required(data, "kind", str, what),
+            reason=_required(data, "reason", str, what),
+            detail=_required(data, "detail", str, what),
+        )
+
+
+@dataclass(frozen=True)
+class LaunchRole:
+    """The role the stored mob holds an agent under (``stored``; ``None``
+    where it records none or the record did not read) and the role the
+    launch's roster names (``requested``)."""
+
+    requested: str
+    stored: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> LaunchRole:
+        what = "a previewed role"
+        data = _object(raw, what)
+        return cls(
+            requested=_required(data, "requested", str, what),
+            stored=_optional(data, "stored", str),
+        )
+
+
+@dataclass(frozen=True)
+class LaunchSession:
+    """Where an agent's session stands.
+
+    ``state`` is the word (:data:`LAUNCH_SESSION_STATES`): ``resumable``
+    (a durable copy of the session the agent would continue on is held),
+    ``fresh`` (the agent would start on a session with no history),
+    ``unrestorable`` (the session the agent was on cannot be continued) or
+    ``unknown_until_launch``. ``reason`` says why
+    (:data:`LAUNCH_SESSION_REASONS`) and ``detail`` says it as a sentence.
+    """
+
+    state: str
+    reason: str
+    detail: str
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> LaunchSession:
+        what = "a previewed session"
+        data = _object(raw, what)
+        return cls(
+            state=_required(data, "state", str, what),
+            reason=_required(data, "reason", str, what),
+            detail=_required(data, "detail", str, what),
+        )
+
+
+@dataclass(frozen=True)
+class LaunchPreviewAgent:
+    """One agent of a launch preview: its ``name``, what the start would do
+    with it (``change``), its roles (``role``) and where its session stands
+    (``session``)."""
+
+    name: str
+    change: LaunchChange
+    role: LaunchRole
+    session: LaunchSession
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> LaunchPreviewAgent:
+        what = "a previewed agent"
+        data = _object(raw, what)
+        return cls(
+            name=_required(data, "name", str, what),
+            change=LaunchChange.from_dict(data.get("change")),
+            role=LaunchRole.from_dict(data.get("role")),
+            session=LaunchSession.from_dict(data.get("session")),
+        )
+
+
+@dataclass(frozen=True)
+class LaunchPreview:
+    """What the next start of the mob would do with each agent the launch
+    registered, read without starting anything.
+
+    A preview promises nothing about a later start: that start decides again
+    on the state it finds. It names the agents the launch's roster lists
+    (and the ones served from their own records) and no other: a stored
+    agent the roster no longer lists is not in it. ``identities`` is in
+    name order. ``revision`` is the revision of the mob's stored definition
+    the preview was read over; the Console answers it to an administrator
+    only, so it is ``None`` for any other Console caller, and for a mob
+    whose store holds no definition.
+    """
+
+    identities: tuple[LaunchPreviewAgent, ...] = ()
+    revision: int | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> LaunchPreview:
+        data = _object(raw, "a launch preview")
+        identities = data.get("identities")
+        if not isinstance(identities, list):
+            raise ContractMismatchError("a launch preview has no identities")
+        return cls(
+            identities=tuple(LaunchPreviewAgent.from_dict(agent) for agent in identities),
+            revision=_optional(data, "revision", int),
         )

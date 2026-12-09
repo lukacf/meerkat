@@ -3457,6 +3457,14 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
         self.inner.identity_holding(binding).await
     }
 
+    /// The wrapped host's own answer: this guard holds no mob, and which
+    /// member of a mob a name names is not what it reads. A wake for the
+    /// member the answer names is then delivered by the member's id, and
+    /// that delivery is read here as every delivery to a member is.
+    async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
+        self.inner.member_named(mob_id, name).await
+    }
+
     /// A wake outside a fired occurrence is addressed to a member by name
     /// as a fire is, and its words name the schedule it is about. It is
     /// read as a fire is, by that schedule, before the wrapped host is
@@ -4815,6 +4823,35 @@ async fn classify_identity_fire_refusal(
     }
 }
 
+/// Which member of the mob behind `handle` a holder's name names, among the
+/// members that can hold work themselves.
+///
+/// The stock rule says which member the name names
+/// ([`meerkat_mob_mcp::member_named_in`]). A member that is private to a
+/// person is built without WorkGraph tools of its mob's realm, so it never
+/// holds an item by a claim of its own: a name that resolves to it is
+/// another writer's doing, and names no member here. The one read of that
+/// fact for WorkGraph work decides
+/// ([`crate::workgraph_admission::member_private_to_a_person`]); where the
+/// read cannot be made, that is no statement about the member, and the name
+/// is asked for again.
+async fn member_named_among_holders_of_work(
+    handle: &meerkat_mob::MobHandle,
+    name: &str,
+) -> meerkat::surface::MobMemberNamed {
+    use meerkat::surface::MobMemberNamed;
+    match meerkat_mob_mcp::member_named_in(handle, name).await {
+        MobMemberNamed::Member { member_id } => {
+            match crate::workgraph_admission::member_private_to_a_person(handle, &member_id).await {
+                Ok(false) => MobMemberNamed::Member { member_id },
+                Ok(true) => MobMemberNamed::NoMember,
+                Err(_) => MobMemberNamed::NotNow,
+            }
+        }
+        answer => answer,
+    }
+}
+
 impl InternalDeliveryScheduleMobHost {
     /// The internal lane a fire addressed to a member of `mob_id` takes:
     /// this host's, when `mob_id` names the mob it serves.
@@ -5344,6 +5381,20 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
         self.inner.identity_holding(binding).await
     }
 
+    /// Which member of the mob this lane serves a name names, by that mob's
+    /// recorded membership, read on the handle the lane holds; a name in
+    /// any other mob is the wrapped host's to answer. The answer is the
+    /// member's id as the roster holds it, so a wake for it is delivered
+    /// through this lane exactly as a wake for a member named by its id is.
+    /// A name is resolved among the members that can hold work themselves
+    /// ([`member_named_among_holders_of_work`]). It is written to no log.
+    async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
+        match self.lane_of(mob_id) {
+            Some(lane) => member_named_among_holders_of_work(&lane.handle, name).await,
+            None => self.inner.member_named(mob_id, name).await,
+        }
+    }
+
     /// Which session an identity is in. A member of the mob this lane serves
     /// keeps the provided answer (none here: the session host resolves it);
     /// an identity of any other mob, and one that names no member of a mob,
@@ -5715,6 +5766,25 @@ impl SurfaceScheduleMobHost for HostMobsInternalDelivery {
             (Some(_), wrapped) => wrapped,
             (None, MobIdentityHolding::HeldHere) => MobIdentityHolding::HeldHere,
             (None, _) => MobIdentityHolding::CannotSay,
+        }
+    }
+
+    /// Which member of a mob a name names. For a mob the host serves beside
+    /// its launch mob, the mob is resolved as a fire for one of its members
+    /// resolves it, which loads a mob the set has not loaded, and its lane
+    /// answers from that mob's recorded membership. A name in a mob the set
+    /// says the host does not serve is the wrapped host's to answer. Where
+    /// the mob could not be served for the question, it is asked again: the
+    /// host has the mob and cannot read it now. The answer is written to no
+    /// log.
+    async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
+        use crate::unified_runtime::MobResolveError;
+        match self.try_host_of(mob_id).await {
+            Ok(Some(host)) => host.member_named(mob_id, name).await,
+            Ok(None) | Err(MobResolveError::NotHosted { .. }) => {
+                self.inner.member_named(mob_id, name).await
+            }
+            Err(MobResolveError::Unavailable { .. }) => meerkat::surface::MobMemberNamed::NotNow,
         }
     }
 

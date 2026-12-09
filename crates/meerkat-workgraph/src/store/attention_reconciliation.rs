@@ -484,6 +484,7 @@ impl SqliteWorkGraphStore {
             )),
             wait_timer: crate::wait_host::WorkWaitTimerSlot::new(),
             actor: None,
+            slow_calls: std::sync::Arc::new(super::slow_call::SlowCallNotices::new()),
         })
     }
 

@@ -35,6 +35,20 @@ one typed `compaction_summary` message, retains a proven subset of source
 messages, and records the discarded source offsets. A failed summary, invalid
 rewrite, or failed memory projection leaves the original transcript intact.
 
+### When compaction rebuilds the memory index
+
+With the HNSW semantic memory store, 0.9.21 rebuilt the session's index
+from the database when finalizing a compaction. On main after 0.9.21, if
+the loaded index still matches the session's rows, finalization embeds and
+adds only the new entries. If the index is not loaded, finalization normally
+leaves it unloaded; the first search still pays the cost of building it.
+
+A stale or poisoned index still needs a rebuild. So does a store with
+unrepaired legacy rows lacking a session ID, even when the session's index
+is unloaded. A repair in this process can also invalidate a loaded index.
+This reduces work on the usual paths; it does not guarantee that the next
+turn can start immediately.
+
 ## Compaction inside a run
 
 A compaction never folds the open run's request or its newest round. Inside

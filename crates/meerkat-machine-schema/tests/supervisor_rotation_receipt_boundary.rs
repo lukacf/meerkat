@@ -325,3 +325,196 @@ fn current_terminal_operation_may_retain_its_own_terminal_receipt() {
 
 #[path = "transition_arm_exclusivity/rotation_writer_projection.rs"]
 mod rotation_writer_projection;
+
+#[test]
+fn terminal_current_and_different_terminal_history_keep_their_own_receipts() {
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        MeerkatMachineEffect as Effect, SupervisorRotationSubmissionResultKind as Submission,
+    };
+
+    let mut cells = 0;
+    for current_phase in [RotationPhase::Completed, RotationPhase::Rejected] {
+        for older_phase in [RotationPhase::Completed, RotationPhase::Rejected] {
+            for history_first in [false, true] {
+                let receipt_input = |id: &str, phase, history| {
+                    let mut input = recovery(id, phase, history);
+                    match &mut input {
+                        Input::RecoverSupervisorRotationOperation {
+                            previous_name,
+                            previous_peer_id,
+                            previous_address,
+                            previous_signing_public_key,
+                            previous_epoch,
+                            next_name,
+                            next_peer_id,
+                            next_address,
+                            next_signing_public_key,
+                            next_epoch,
+                            ..
+                        }
+                        | Input::RecoverSupervisorRotationTerminalReceipt {
+                            previous_name,
+                            previous_peer_id,
+                            previous_address,
+                            previous_signing_public_key,
+                            previous_epoch,
+                            next_name,
+                            next_peer_id,
+                            next_address,
+                            next_signing_public_key,
+                            next_epoch,
+                            ..
+                        } => {
+                            *previous_name = format!("{id}-previous");
+                            *previous_peer_id = format!("{id}-previous-peer");
+                            *previous_address = format!("{id}-previous-address");
+                            *previous_signing_public_key = format!("{id}-previous-key");
+                            *previous_epoch = if history { 0 } else { 2 };
+                            *next_name = format!("{id}-next");
+                            *next_peer_id = format!("{id}-next-peer");
+                            *next_address = format!("{id}-next-address");
+                            *next_signing_public_key = format!("{id}-next-key");
+                            *next_epoch = if history { 1 } else { 3 };
+                        }
+                        _ => unreachable!(),
+                    }
+                    input
+                };
+                let current = receipt_input("current", current_phase, false);
+                let older = receipt_input("older", older_phase, true);
+                let mut authority = registered();
+                for input in if history_first {
+                    [older, current]
+                } else {
+                    [current, older]
+                } {
+                    authority
+                        .apply(input)
+                        .expect("distinct terminal receipts recover");
+                }
+                let before = authority.state().clone();
+                assert_eq!(
+                    before.supervisor_rotation_operation_id.as_deref(),
+                    Some("current")
+                );
+                assert_eq!(before.supervisor_rotation_terminal_phases.len(), 2);
+                assert_eq!(before.supervisor_rotation_phase, Some(current_phase));
+                assert_eq!(
+                    before.supervisor_rotation_rejection,
+                    (current_phase == RotationPhase::Rejected).then_some(Rejection::InvalidTarget)
+                );
+                assert_eq!(
+                    before.supervisor_rotation_previous_name.as_deref(),
+                    Some("current-previous")
+                );
+                assert_eq!(
+                    before.supervisor_rotation_previous_peer_id.as_deref(),
+                    Some("current-previous-peer")
+                );
+                assert_eq!(
+                    before.supervisor_rotation_previous_address.as_deref(),
+                    Some("current-previous-address")
+                );
+                assert_eq!(
+                    before
+                        .supervisor_rotation_previous_signing_public_key
+                        .as_deref(),
+                    Some("current-previous-key")
+                );
+                assert_eq!(before.supervisor_rotation_previous_epoch, Some(2));
+                assert_eq!(
+                    before.supervisor_rotation_next_name.as_deref(),
+                    Some("current-next")
+                );
+                assert_eq!(
+                    before.supervisor_rotation_next_peer_id.as_deref(),
+                    Some("current-next-peer")
+                );
+                assert_eq!(
+                    before.supervisor_rotation_next_address.as_deref(),
+                    Some("current-next-address")
+                );
+                assert_eq!(
+                    before
+                        .supervisor_rotation_next_signing_public_key
+                        .as_deref(),
+                    Some("current-next-key")
+                );
+                assert_eq!(before.supervisor_rotation_next_epoch, Some(3));
+                let mut authority = Authority::recover_from_state(before.clone())
+                    .expect("a terminal current receipt and other history form a valid full state");
+                for (id, phase, previous_epoch, next_epoch) in [
+                    ("current", current_phase, 2, 3),
+                    ("older", older_phase, 0, 1),
+                ] {
+                    let rejected = phase == RotationPhase::Rejected;
+                    let participant = if rejected { "previous" } else { "next" };
+                    let rejection = rejected.then_some(Rejection::InvalidTarget);
+                    let observed = authority
+                        .apply(Input::ObserveSupervisorRotation {
+                            operation_id: id.into(),
+                            observer_peer_id: Some(format!("{id}-{participant}-peer")),
+                            observer_signing_public_key: Some(format!("{id}-{participant}-key")),
+                            observer_epoch: if rejected { previous_epoch } else { next_epoch },
+                        })
+                        .expect("each receipt's own terminal authority may observe it");
+                    assert_eq!(
+                        observed.effects(),
+                        &[Effect::SupervisorRotationObservationResolved {
+                            operation_id: id.into(),
+                            status: if rejected {
+                                Observation::Rejected
+                            } else {
+                                Observation::Completed
+                            },
+                            rejection,
+                            previous_name: Some(format!("{id}-previous")),
+                            previous_peer_id: Some(format!("{id}-previous-peer")),
+                            previous_address: Some(format!("{id}-previous-address")),
+                            previous_signing_public_key: Some(format!("{id}-previous-key")),
+                            previous_epoch: Some(previous_epoch),
+                            next_name: Some(format!("{id}-next")),
+                            next_peer_id: Some(format!("{id}-next-peer")),
+                            next_address: Some(format!("{id}-next-address")),
+                            next_signing_public_key: Some(format!("{id}-next-key")),
+                            next_epoch: Some(next_epoch),
+                        }]
+                    );
+                    let replay = authority
+                        .apply(Input::SubmitSupervisorRotation {
+                            operation_id: id.into(),
+                            next_name: format!("{id}-next"),
+                            next_peer_id: format!("{id}-next-peer"),
+                            next_address: format!("{id}-next-address"),
+                            next_signing_public_key: format!("{id}-next-key"),
+                            next_epoch,
+                            preflight_rejection: None,
+                            sender_peer_id: Some(format!("{id}-{participant}-peer")),
+                            sender_signing_public_key: Some(format!("{id}-{participant}-key")),
+                        })
+                        .expect("each operation replays its own terminal receipt");
+                    assert_eq!(
+                        replay.effects(),
+                        &[Effect::SupervisorRotationSubmissionResolved {
+                            operation_id: id.into(),
+                            result: Submission::ExistingTerminal,
+                            rejection,
+                            previous_name: Some(format!("{id}-previous")),
+                            previous_peer_id: Some(format!("{id}-previous-peer")),
+                            previous_address: Some(format!("{id}-previous-address")),
+                            previous_signing_public_key: Some(format!("{id}-previous-key")),
+                            previous_epoch: Some(previous_epoch),
+                        }]
+                    );
+                    assert_eq!(
+                        authority.state(),
+                        &before,
+                        "observation and replay do not mutate either receipt"
+                    );
+                }
+                cells += 1;
+            }
+        }
+    }
+    assert_eq!(cells, 8);
+}

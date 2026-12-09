@@ -249,3 +249,235 @@ rows!(
     "NextPublishPending",
     "Rejected"
 );
+
+/// Separate from the pending-current controls above: both records are terminal,
+/// have different IDs and descriptors, and must survive both recovery orders.
+fn terminal_current_with_other_history(
+    current: &str,
+    older: &str,
+    history_first: bool,
+    reach: bool,
+) {
+    const PRESERVED: &str = "TerminalRotationReceiptsPreserved";
+    const REACHED: &str = "TerminalRotationPairUnreached";
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+    let artifacts = render_machine_verification_artifacts(&schema).expect("current schema");
+    let rejection = |phase| {
+        if phase == "Rejected" {
+            r#"Some("InvalidTarget")"#
+        } else {
+            "None"
+        }
+    };
+    let tail = |id, epoch| {
+        format!(
+            r#""{id}-previous", "{id}-previous-peer", "{id}-previous-address", "{id}-previous-key", {epoch}, "{id}-next", "{id}-next-peer", "{id}-next-address", "{id}-next-key", {}"#,
+            epoch + 1
+        )
+    };
+    let current_recovery = format!(
+        r#"Checked_RecoverSupervisorRotationOperationIdle("current", "{current}", {}, {})"#,
+        rejection(current),
+        tail("current", 2)
+    );
+    let older_recovery = format!(
+        r#"Checked_RecoverSupervisorRotationTerminalReceiptIdle("older", "{older}", {}, {})"#,
+        rejection(older),
+        tail("older", 0)
+    );
+    let (first, second) = if history_first {
+        (older_recovery, current_recovery)
+    } else {
+        (current_recovery, older_recovery)
+    };
+    let mut tape = vec![
+        "Checked_Initialize".into(),
+        r#"Checked_RegisterSessionIdle("session", None, {})"#.into(),
+        first,
+        second,
+    ];
+    for (id, phase, previous_epoch) in [("current", current, 2), ("older", older, 0)] {
+        let participant = if phase == "Rejected" {
+            "previous"
+        } else {
+            "next"
+        };
+        let epoch = previous_epoch + u64::from(phase != "Rejected");
+        tape.push(format!(
+            r#"Checked_ObserveSupervisorRotation{phase}Idle("{id}", Some("{id}-{participant}-peer"), Some("{id}-{participant}-key"), {epoch})"#
+        ));
+        tape.push(format!(
+            r#"Checked_SubmitSupervisorRotationExisting{phase}Idle("{id}", "{id}-next", "{id}-next-peer", "{id}-next-address", "{id}-next-key", {}, None, Some("{id}-{participant}-peer"), Some("{id}-{participant}-key"))"#,
+            previous_epoch + 1
+        ));
+    }
+    let branches = tape
+        .iter()
+        .enumerate()
+        .map(|(step, action)| format!("    \\/ (model_step_count = {step} /\\ {action})"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let companion = artifacts.exclusivity_model;
+    let start = companion.find("\nExclusivityNext ==").expect("next");
+    let end = start + 1 + companion[start + 1..].find("\n\n").expect("next end");
+    let companion = format!(
+        "{}\nExclusivityNext ==\n{branches}{}",
+        &companion[..start],
+        &companion[end..]
+    );
+    let (body, footer) = companion.trim_end().rsplit_once('\n').expect("footer");
+    assert!(footer.bytes().all(|b| b == b'='));
+    // The witness is a reached state with two complete, distinguishable
+    // receipts, not merely an execution counter. The safety invariant keeps
+    // that exact state after every authorized observation and replay.
+    let mut facts = vec![
+        r#"supervisor_rotation_operation_id = Some("current")"#.to_owned(),
+        format!(r#"supervisor_rotation_phase = Some("{current}")"#),
+        r#"DOMAIN supervisor_rotation_terminal_phases = {"current", "older"}"#.to_owned(),
+    ];
+    facts.push(format!(
+        "supervisor_rotation_rejection = {}",
+        rejection(current)
+    ));
+    for (side, epoch) in [("previous", 2), ("next", 3)] {
+        for (field, suffix) in [
+            ("name", ""),
+            ("peer_id", "-peer"),
+            ("address", "-address"),
+            ("signing_public_key", "-key"),
+        ] {
+            facts.push(format!(
+                r#"supervisor_rotation_{side}_{field} = Some("current-{side}{suffix}")"#
+            ));
+        }
+        facts.push(format!("supervisor_rotation_{side}_epoch = Some({epoch})"));
+    }
+    let mut strings = vec!["current".to_owned(), "older".to_owned()];
+    for (id, phase, previous_epoch) in [("current", current, 2), ("older", older, 0)] {
+        facts.push(format!(
+            r#"supervisor_rotation_terminal_phases["{id}"] = "{phase}""#
+        ));
+        facts.push(if phase == "Rejected" {
+            format!(r#"supervisor_rotation_terminal_rejections["{id}"] = "InvalidTarget""#)
+        } else {
+            format!(r#""{id}" \notin DOMAIN supervisor_rotation_terminal_rejections"#)
+        });
+        for (side, epoch) in [("previous", previous_epoch), ("next", previous_epoch + 1)] {
+            for (field, suffix) in [
+                ("names", ""),
+                ("peer_ids", "-peer"),
+                ("addresses", "-address"),
+                ("signing_public_keys", "-key"),
+            ] {
+                let value = format!("{id}-{side}{suffix}");
+                facts.push(format!(
+                    r#"supervisor_rotation_terminal_{side}_{field}["{id}"] = "{value}""#
+                ));
+                strings.push(value);
+            }
+            facts.push(format!(
+                r#"supervisor_rotation_terminal_{side}_epochs["{id}"] = {epoch}"#
+            ));
+        }
+    }
+    let facts = facts.join("\n    /\\ ");
+    let companion = format!(
+        "{body}\nTerminalRotationPair ==\n    /\\ {facts}\n{PRESERVED} == model_step_count < 4 \\/ TerminalRotationPair\n{REACHED} == ~(model_step_count = 8 /\\ TerminalRotationPair)\n{footer}\n"
+    );
+    let string_values = strings
+        .iter()
+        .map(|value| format!("\"{value}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut cfg = artifacts.exclusivity_ci_cfg;
+    for (old, new) in [
+        (
+            "  StringValues = {}\n",
+            format!("  StringValues = {{{string_values}}}\n"),
+        ),
+        (
+            "  SessionIdValues = {}\n",
+            "  SessionIdValues = {\"session\"}\n".into(),
+        ),
+        ("  RunIdValues = {}\n", "  RunIdValues = {\"run\"}\n".into()),
+        ("  CiStateConstraint\n", "  DeepStateConstraint\n".into()),
+    ] {
+        assert_eq!(cfg.matches(old).count(), 1);
+        cfg = cfg.replacen(old, &new, 1);
+    }
+    let extra_invariants = if reach {
+        format!("  {PRESERVED}\n  {REACHED}\n")
+    } else {
+        format!("  {PRESERVED}\n")
+    };
+    cfg = cfg.replacen(
+        "CONSTRAINTS\n",
+        &format!("{extra_invariants}CONSTRAINTS\n"),
+        1,
+    );
+    cfg.push_str("CHECK_DEADLOCK FALSE\n");
+    let dir = tempdir().expect("fresh terminal pair inputs");
+    fs::write(dir.path().join("model.tla"), artifacts.model).expect("model");
+    fs::write(dir.path().join("exclusivity.tla"), companion).expect("companion");
+    fs::write(dir.path().join("exclusivity-terminal-rotation.cfg"), cfg).expect("config");
+    let capture = run_tlc_capture(
+        dir.path(),
+        "terminal-rotation-pair",
+        "exclusivity-terminal-rotation.cfg",
+        VerifyProfile::Ci,
+        TlcRunBudget {
+            workers: 4,
+            cap: Duration::from_mins(3),
+            gc_threads: Some(4),
+            heap_mb: Some(10240),
+        },
+        false,
+    );
+    eprintln!(
+        "terminal rotation pair: current={current}, older={older}, history_first={history_first}, reach={reach}\n{}",
+        capture.output
+    );
+    if reach {
+        let error = capture
+            .result
+            .expect_err("two distinct terminal receipts must be reachable after both probes");
+        assert!(
+            matches!(
+                error.downcast_ref::<TlcRunError>(),
+                Some(TlcRunError::Failed { .. })
+            ),
+            "{error:#}"
+        );
+        assert!(
+            capture
+                .output
+                .contains(&format!("Invariant {REACHED} is violated")),
+            "unexpected TLC failure"
+        );
+    } else {
+        capture
+            .result
+            .expect("all original invariants, exclusivity and receipt preservation");
+        assert!(
+            capture
+                .output
+                .contains("Model checking completed. No error has been found.")
+        );
+    }
+}
+
+#[test]
+fn meerkat_rotation_witness_tlc_controls_terminal_current_distinct_history() {
+    if env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+        return;
+    }
+    for current in ["Completed", "Rejected"] {
+        for older in ["Completed", "Rejected"] {
+            for history_first in [false, true] {
+                for reach in [false, true] {
+                    terminal_current_with_other_history(current, older, history_first, reach);
+                }
+            }
+        }
+    }
+}

@@ -461,7 +461,7 @@ comms = true
         if let Err(error) = stopped {
             panic!("mob stop failed: {error}");
         }
-        shutdown_runtime(&self.unified, WAIT).await;
+        let released_unified = shutdown_runtime(&self.unified, WAIT).await;
         self.aggregator.unregister_runtime("human");
         tokio::time::timeout(WAIT, self.aggregator.history_backfill_converged())
             .await
@@ -475,6 +475,7 @@ comms = true
             ..
         } = self;
         drop((unified, identity_runtime, bridge, aggregator));
+        released_unified.wait().await;
         close_mob_state(_state, WAIT).await;
     }
 }
@@ -2641,8 +2642,9 @@ async fn a_self_hosted_vision_model_takes_an_image_through_the_identity_bridge()
         seeing.is_ok(),
         "a vision = true self-hosted model takes the image turn: {seeing:?}"
     );
-    shutdown_runtime(&unified, WAIT).await;
+    let released_unified = shutdown_runtime(&unified, WAIT).await;
     drop((unified, identity_runtime));
+    released_unified.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -2688,12 +2690,13 @@ async fn a_self_hosted_vision_model_takes_an_image_through_the_console_send() {
     let stopped = unified.mob_handle().stop().await;
     unified.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
-    shutdown_runtime(&unified, WAIT).await;
+    let released_unified = shutdown_runtime(&unified, WAIT).await;
     aggregator.unregister_runtime("vision");
     tokio::time::timeout(WAIT, aggregator.history_backfill_converged())
         .await
         .expect("test console history tasks finish after unregistering");
     drop((unified, aggregator));
+    released_unified.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -2761,8 +2764,9 @@ async fn console_member_rows_show_a_self_hosted_model_vision_flag() {
     let stopped = unified.mob_handle().stop().await;
     unified.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
-    shutdown_runtime(&unified, WAIT).await;
+    let released_unified = shutdown_runtime(&unified, WAIT).await;
     drop(unified);
+    released_unified.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -2808,8 +2812,9 @@ async fn a_self_hosted_vision_model_takes_an_image_through_meta_send_message() {
     let stopped = unified.mob_handle().stop().await;
     unified.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
-    shutdown_runtime(&unified, WAIT).await;
+    let released_unified = shutdown_runtime(&unified, WAIT).await;
     drop(unified);
+    released_unified.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -2890,7 +2895,9 @@ async fn a_cross_mob_send_checks_images_as_a_direct_send_to_the_member_does() {
         let stopped = unified.mob_handle().stop().await;
         unified.mob_runtime().stop_runtime_delivery();
         stopped.unwrap();
-        shutdown_runtime(&unified, WAIT).await;
+        let released_unified = shutdown_runtime(&unified, WAIT).await;
+        drop(unified);
+        released_unified.wait().await;
     }
     close_mob_state(sender_state, WAIT).await;
     close_mob_state(receiver_state, WAIT).await;
@@ -2956,7 +2963,9 @@ async fn a_cross_mob_send_refused_for_its_sender_says_nothing_of_the_remote_memb
         let stopped = unified.mob_handle().stop().await;
         unified.mob_runtime().stop_runtime_delivery();
         stopped.unwrap();
-        shutdown_runtime(&unified, WAIT).await;
+        let released_unified = shutdown_runtime(&unified, WAIT).await;
+        drop(unified);
+        released_unified.wait().await;
     }
     close_mob_state(sender_state, WAIT).await;
     close_mob_state(receiver_state, WAIT).await;
@@ -3049,8 +3058,9 @@ async fn a_peer_gateways_inject_checks_images_as_a_direct_send_to_the_member_doe
     let stopped = receiver.mob_handle().stop().await;
     receiver.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
-    shutdown_runtime(&receiver, WAIT).await;
+    let released_receiver = shutdown_runtime(&receiver, WAIT).await;
     drop((receiver, channel));
+    released_receiver.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -3398,7 +3408,9 @@ async fn a_report_from_another_mob_names_its_source_kind_and_no_mob() {
         let stopped = unified.mob_handle().stop().await;
         unified.mob_runtime().stop_runtime_delivery();
         stopped.unwrap();
-        shutdown_runtime(&unified, WAIT).await;
+        let released_unified = shutdown_runtime(&unified, WAIT).await;
+        drop(unified);
+        released_unified.wait().await;
     }
     for state in states {
         close_mob_state(state, WAIT).await;
@@ -3516,7 +3528,9 @@ async fn a_local_cross_mob_receiver_distinguishes_plain_text_from_a_structured_r
     for runtime in [target, sender] {
         runtime.mob_handle().stop().await.unwrap();
         runtime.mob_runtime().stop_runtime_delivery();
-        shutdown_runtime(&runtime, WAIT).await;
+        let released_runtime = shutdown_runtime(&runtime, WAIT).await;
+        drop(runtime);
+        released_runtime.wait().await;
     }
     close_mob_state(target_dir, WAIT).await;
     close_mob_state(sender_dir, WAIT).await;
@@ -3646,9 +3660,11 @@ async fn cross_mob_receipt_follows_the_incarnation_seated_by_admission() {
     sender.mob_handle().stop().await.unwrap();
     sender.mob_runtime().stop_runtime_delivery();
     drop(view);
-    shutdown_runtime(&target, WAIT).await;
-    shutdown_runtime(&sender, WAIT).await;
+    let released_target = shutdown_runtime(&target, WAIT).await;
+    let released_sender = shutdown_runtime(&sender, WAIT).await;
     drop((sender, target, handle));
+    released_target.wait().await;
+    released_sender.wait().await;
     close_mob_state(target_dir, WAIT).await;
     close_mob_state(sender_dir, WAIT).await;
 }
@@ -3912,8 +3928,9 @@ async fn cross_mob_event_log_names_the_admitted_generation_across_replacement() 
     }
     drop(stock);
     drop(handle);
-    shutdown_runtime(&desk, WAIT).await;
+    let released_desk = shutdown_runtime(&desk, WAIT).await;
     drop(desk);
+    released_desk.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -4040,7 +4057,7 @@ async fn plain_custom_bridge_preserves_the_present_members_source_only_notice() 
     .await;
     drop(legacy);
     drop(handle);
-    shutdown_runtime(&desk, WAIT).await;
+    let released_desk = shutdown_runtime(&desk, WAIT).await;
 
     let [row] = rows.as_slice() else {
         panic!(
@@ -4068,6 +4085,7 @@ async fn plain_custom_bridge_preserves_the_present_members_source_only_notice() 
         Some(&json!({"type": REPORT_RECEIVED_EVENT, "source": {"kind": "mob"}}))
     );
     drop(desk);
+    released_desk.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -4185,8 +4203,9 @@ async fn a_report_through_a_peer_gateway_names_its_source_kind_by_the_hosts_cont
     let stopped = desk.mob_handle().stop().await;
     desk.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
-    shutdown_runtime(&desk, WAIT).await;
+    let released_desk = shutdown_runtime(&desk, WAIT).await;
     drop((desk, channel));
+    released_desk.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -4275,8 +4294,9 @@ async fn a_contact_directory_given_to_the_builder_reaches_the_control_listener()
         let stopped = desk.mob_handle().stop().await;
         desk.mob_runtime().stop_runtime_delivery();
         stopped.unwrap();
-        shutdown_runtime(&desk, WAIT).await;
+        let released_desk = shutdown_runtime(&desk, WAIT).await;
         drop((channel, desk));
+        released_desk.wait().await;
         close_mob_state(state, WAIT).await;
     }
 }
@@ -4355,9 +4375,11 @@ async fn a_report_to_a_durable_identity_carries_the_host_row_and_the_event() {
     let stopped = alpha.mob_handle().stop().await;
     alpha.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
-    shutdown_runtime(&desk, WAIT).await;
-    shutdown_runtime(&alpha, WAIT).await;
+    let released_desk = shutdown_runtime(&desk, WAIT).await;
+    let released_alpha = shutdown_runtime(&alpha, WAIT).await;
     drop((alpha, desk, channel));
+    released_desk.wait().await;
+    released_alpha.wait().await;
     for state in states {
         close_mob_state(state, WAIT).await;
     }
@@ -4494,9 +4516,11 @@ async fn a_report_to_a_member_that_takes_no_host_row_is_delivered_once_without_i
             desk.mob_runtime().stop_runtime_delivery();
             stopped.unwrap();
         }
-        shutdown_runtime(&alpha, WAIT).await;
-        shutdown_runtime(&desk, WAIT).await;
+        let released_alpha = shutdown_runtime(&alpha, WAIT).await;
+        let released_desk = shutdown_runtime(&desk, WAIT).await;
         drop((channel, alpha, desk));
+        released_alpha.wait().await;
+        released_desk.wait().await;
         for state in states {
             close_mob_state(state, WAIT).await;
         }
@@ -4693,8 +4717,9 @@ comms = true
             "a notice {case} admits nothing"
         );
     }
-    shutdown_runtime(&owner, WAIT).await;
+    let released_owner = shutdown_runtime(&owner, WAIT).await;
     drop((owner, app, machine));
+    released_owner.wait().await;
     close_mob_state(dir, WAIT).await;
 }
 
@@ -4867,8 +4892,9 @@ comms = true
         ),
         "the v0.9.19 code carries to the member what it carries without the key"
     );
-    shutdown_runtime(&owner, WAIT).await;
+    let released_owner = shutdown_runtime(&owner, WAIT).await;
     drop((owner, app, machine));
+    released_owner.wait().await;
     close_mob_state(dir, WAIT).await;
 }
 
@@ -4937,8 +4963,20 @@ async fn persistent_test_state_refuses_an_external_store_owner() {
     let runtime = self_hosted_vision_workers(&path).await;
     let database = path.join("event_log.sqlite3");
     let retained = meerkat_mob::SqliteMobStores::open(&database).unwrap();
-    shutdown_runtime(&runtime, WAIT).await;
+    let retained_console = runtime.console_log_store();
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
     drop(runtime);
+    let mut release = Box::pin(released_runtime.wait());
+    assert!(
+        futures::poll!(release.as_mut()).is_pending(),
+        "the release witness must wait for the retained Console store"
+    );
+    assert!(
+        database.is_file(),
+        "waiting for an owner preserves the database"
+    );
+    drop(retained_console);
+    release.await;
 
     let (state, refusal) = close_state_directory(state, [database.clone()], WAIT)
         .await

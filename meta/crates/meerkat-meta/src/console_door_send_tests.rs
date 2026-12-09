@@ -519,8 +519,10 @@ impl TwoMobsOfOneName {
     }
 
     async fn shut_down(self) {
-        shutdown_runtime(&self.launch, std::time::Duration::from_secs(20)).await;
-        shutdown_runtime(&self.second, std::time::Duration::from_secs(20)).await;
+        let released_launch =
+            shutdown_runtime(&self.launch, std::time::Duration::from_secs(20)).await;
+        let released_second =
+            shutdown_runtime(&self.second, std::time::Duration::from_secs(20)).await;
         self.aggregator.unregister_runtime(LAUNCH_REGISTRATION);
         self.aggregator
             .end_mob_console_events(self.second.mob_handle().mob_id(), self.second_registration);
@@ -540,6 +542,8 @@ impl TwoMobsOfOneName {
             _state_dirs,
         } = self;
         drop((launch, second, aggregator, app, resolver));
+        released_launch.wait().await;
+        released_second.wait().await;
         for directory in _state_dirs {
             close_mob_state(directory, std::time::Duration::from_secs(20)).await;
         }

@@ -9,7 +9,7 @@
 
 #[path = "support/state_directory.rs"]
 mod state_directory;
-use state_directory::{close_mob_state, new_state_directory, shutdown_runtime};
+use state_directory::{close_state_directory, new_state_directory, shutdown_runtime};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -319,7 +319,7 @@ comms = true
 
     async fn stop(self) {
         self.runtime.mob_handle().stop().await.unwrap();
-        shutdown_runtime(&self.runtime, Duration::from_secs(15)).await;
+        let released_runtime = shutdown_runtime(&self.runtime, Duration::from_secs(15)).await;
         let Self {
             runtime,
             identity: _,
@@ -327,7 +327,11 @@ comms = true
             _scratch,
         } = self;
         drop(runtime);
-        close_mob_state(_scratch, Duration::from_secs(15)).await;
+        released_runtime.wait().await;
+        // This fixture explicitly uses an ephemeral runtime store.
+        close_state_directory(_scratch, [], Duration::from_secs(15))
+            .await
+            .expect("ephemeral fixture state closes after its owners release");
     }
 }
 

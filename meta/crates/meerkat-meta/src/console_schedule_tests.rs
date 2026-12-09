@@ -59,8 +59,8 @@ impl Fixture {
             .owner
             .as_ref()
             .map(|_| self._temp_dir.path().join("event_log.sqlite3"));
-        match &self.owner {
-            Some(owner) => shutdown_runtime(owner, Duration::from_secs(30)).await,
+        let released = match &self.owner {
+            Some(owner) => Some(shutdown_runtime(owner, Duration::from_secs(30)).await),
             None => {
                 self.runtime.handle().stop().await.unwrap();
                 let mut actor = self.runtime.handle().actor_task_watch();
@@ -80,8 +80,9 @@ impl Fixture {
                         .expect("test mob actor exits within the fixture guard"),
                     meerkat_mob::MobActorTaskWait::Returned
                 );
+                None
             }
-        }
+        };
         self.aggregator.unregister_runtime("default");
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -106,6 +107,9 @@ impl Fixture {
             service,
             identity_runtime,
         ));
+        if let Some(released) = released {
+            released.wait().await;
+        }
         close_state_directory(_temp_dir, databases, std::time::Duration::from_secs(30))
             .await
             .expect("test state retained because its observer did not settle");

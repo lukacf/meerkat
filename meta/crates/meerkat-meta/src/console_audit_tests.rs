@@ -341,8 +341,9 @@ async fn console_mutations_write_audit_rows() -> TestResult {
         "the log holds no token bytes"
     );
     assert_eq!(read["result"]["latest_seq"], json!(answers.len()));
-    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    let released_runtime = shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
     drop((router, runtime));
+    released_runtime.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
@@ -369,8 +370,9 @@ async fn a_change_refused_for_malformed_params_writes_its_row() -> TestResult {
         assert_eq!(row["outcome"], json!("refused"), "{row:#}");
         assert_eq!(row["code"], json!(-32602), "{row:#}");
     }
-    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    let released_runtime = shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
     drop((router, runtime));
+    released_runtime.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
@@ -428,8 +430,9 @@ async fn console_decide_writes_audit_row_with_decision_ref() -> TestResult {
         json!(gated.action_id),
         "{row:#}"
     );
-    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    let released_runtime = shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
     drop((router, runtime));
+    released_runtime.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
@@ -473,8 +476,9 @@ async fn audit_read_needs_audit_view() -> TestResult {
     let allowed = console_rpc_as(&router, Some(&robot()), AUDIT, json!({})).await;
     assert!(allowed["error"].is_null(), "{allowed:#}");
     assert!(allowed["result"]["records"].is_array(), "{allowed:#}");
-    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    let released_runtime = shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
     drop((router, runtime));
+    released_runtime.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
@@ -516,8 +520,9 @@ async fn console_audit_survives_restart() -> TestResult {
         vec![json!(1), json!(2)],
         "the earlier row survived and the next one follows it: {rows:#?}"
     );
-    shutdown_runtime(&second, std::time::Duration::from_secs(30)).await;
+    let released_second = shutdown_runtime(&second, std::time::Duration::from_secs(30)).await;
     drop((router, second));
+    released_second.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
@@ -542,8 +547,10 @@ async fn audit_reads_report_their_retention() -> TestResult {
         json!("process"),
         "{gating:#}"
     );
-    shutdown_runtime(&persistent, std::time::Duration::from_secs(30)).await;
+    let released_persistent =
+        shutdown_runtime(&persistent, std::time::Duration::from_secs(30)).await;
     drop((router, persistent));
+    released_persistent.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
 
     let in_memory = Box::pin(
@@ -636,8 +643,9 @@ async fn a_two_megabyte_change_writes_a_bounded_row() -> TestResult {
     let rows = stored_rows(&runtime).await?;
     assert_eq!(rows.len(), 1, "one row");
     assert_bounded_cut_row(&rows[0]);
-    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    let released_runtime = shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
     drop((router, runtime));
+    released_runtime.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
@@ -686,8 +694,9 @@ async fn a_huge_multipart_change_writes_a_bounded_row() -> TestResult {
     let rows = stored_rows(&runtime).await?;
     assert_eq!(rows.len(), 1, "one row");
     assert_bounded_cut_row(&rows[0]);
-    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    let released_runtime = shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
     drop((router, runtime));
+    released_runtime.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
@@ -878,8 +887,9 @@ async fn audit_login_digest_is_the_decision_records_form() -> TestResult {
             Sha256::digest(token_digest.as_bytes())
         ))
     );
-    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    let released_runtime = shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
     drop((router, runtime));
+    released_runtime.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
@@ -1035,8 +1045,9 @@ async fn the_console_capabilities_list_the_audit_read() -> TestResult {
     let router = console_router(&open);
     let listed = console_rpc_as(&router, Some(&bob()), "meta/capabilities", json!({})).await;
     assert!(methods(&listed).contains(&json!(AUDIT)), "{listed:#}");
-    shutdown_runtime(&open, std::time::Duration::from_secs(30)).await;
+    let released_open = shutdown_runtime(&open, std::time::Duration::from_secs(30)).await;
     drop((router, open));
+    released_open.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
 
     let access = AccessController::new(crate::access::AccessControlConfig {
@@ -1060,8 +1071,9 @@ async fn the_console_capabilities_list_the_audit_read() -> TestResult {
         !methods(&other).contains(&json!(AUDIT)),
         "a caller without audit.view is not offered the read: {other:#}"
     );
-    shutdown_runtime(&enforced, std::time::Duration::from_secs(30)).await;
+    let released_enforced = shutdown_runtime(&enforced, std::time::Duration::from_secs(30)).await;
     drop((router, enforced));
+    released_enforced.wait().await;
     close_mob_state(enforced_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
@@ -1085,8 +1097,9 @@ async fn an_mcp_app_tool_call_writes_an_audit_row() -> TestResult {
     assert_eq!(row["outcome"], json!("refused"));
     assert_eq!(row["code"], json!(status.as_u16()));
     assert_eq!(row["kind"], json!("mcp_app_unavailable"));
-    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    let released_runtime = shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
     drop((router, runtime));
+    released_runtime.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
@@ -1128,8 +1141,9 @@ async fn a_flow_editor_change_writes_an_audit_row() -> TestResult {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].fields["method"], json!("meta/mobpacks/validate"));
     assert_eq!(rows[0].fields["target"]["id"], json!("flow-1"));
-    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    let released_runtime = shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
     drop((router, runtime));
+    released_runtime.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
@@ -1359,8 +1373,9 @@ async fn tool_calls_never_evict_change_rows() -> TestResult {
         "the tool calls keep their own bound: {}",
         calls["result"]
     );
-    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    let released_runtime = shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
     drop((router, runtime));
+    released_runtime.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
@@ -1412,8 +1427,9 @@ async fn an_unauthenticated_request_writes_no_row() -> TestResult {
     let bob = bob();
     assert_eq!(audit_rows(&router, &bob).await, Vec::<Value>::new());
     assert_eq!(tool_call_rows(&router, &bob).await, Vec::<Value>::new());
-    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    let released_runtime = shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
     drop((flow_editor, router, runtime));
+    released_runtime.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
@@ -1467,8 +1483,9 @@ async fn flow_editor_draft_writes_and_executing_deploys_write_rows() -> TestResu
         "{rows:?}"
     );
     assert_eq!(rows[1].fields["target"]["id"], json!("flow-1"));
-    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    let released_runtime = shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
     drop((router, runtime));
+    released_runtime.wait().await;
     close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
@@ -1632,10 +1649,12 @@ while True:
 
     impl AppMember {
         async fn close(mut self) {
-            shutdown_runtime(&self.runtime, std::time::Duration::from_secs(30)).await;
+            let released_runtime =
+                shutdown_runtime(&self.runtime, std::time::Duration::from_secs(30)).await;
             let directory = self._dir.take().expect("fixture owns its state directory");
             let database = directory.path().join("state/event_log.sqlite3");
             drop(self);
+            released_runtime.wait().await;
             close_state_directory(directory, [database], std::time::Duration::from_secs(30))
                 .await
                 .expect("test state retained because its observer did not settle");

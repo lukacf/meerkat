@@ -476,10 +476,10 @@ async fn two_people_one_member_distinct_senders() {
         vec![Some(TurnRequester::direct(person(BOB)))],
         "bob's turn names bob as its direct requester"
     );
-
-    shutdown_runtime(&runtime, WAIT).await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
     drop(app);
     drop(runtime);
+    released_runtime.wait().await;
     let runtime = boot(state.path(), &mob).await;
     let app = runtime.build_reference_app_router(decisions(true));
     let frames = user_inputs(&app, &person_bearer(BOB)).await;
@@ -493,8 +493,9 @@ async fn two_people_one_member_distinct_senders() {
         person_sender(BOB, &bob_scope),
         "a restart keeps bob's sender: {frames:#?}"
     );
-    shutdown_runtime(&runtime, WAIT).await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
     drop((app, runtime));
+    released_runtime.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -558,8 +559,9 @@ async fn http_send_refuses_reserved_origin_kind() {
         frame_with(&frames, "as an operator")["payload"]["origin_kind"],
         "operator"
     );
-    shutdown_runtime(&runtime, WAIT).await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
     drop((app, runtime));
+    released_runtime.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -596,8 +598,9 @@ async fn http_send_keeps_operator_probe_with_its_sender() {
         vec![Some(TurnRequester::direct(person(ALICE)))],
         "the probe's turn names its person as its direct requester"
     );
-    shutdown_runtime(&runtime, WAIT).await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
     drop((app, runtime));
+    released_runtime.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -634,8 +637,9 @@ async fn service_send_names_no_requester() {
         None,
         "a service's message carries no human sender label"
     );
-    shutdown_runtime(&runtime, WAIT).await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
     drop((app, runtime));
+    released_runtime.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -678,8 +682,9 @@ async fn open_console_person_send_names_no_requester() {
         None,
         "an open console labels no sender for the model"
     );
-    shutdown_runtime(&runtime, WAIT).await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
     drop((app, runtime));
+    released_runtime.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -714,8 +719,9 @@ async fn open_console_unverified_send_names_no_requester() {
         vec![None],
         "a send whose token does not verify names no requester"
     );
-    shutdown_runtime(&runtime, WAIT).await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
     drop((app, runtime));
+    released_runtime.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -735,8 +741,9 @@ async fn person_send_carries_its_sender_label() {
         Some(format!("Message from {ALICE}").as_str()),
         "the person's message carries their sender label"
     );
-    shutdown_runtime(&runtime, WAIT).await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
     drop((app, runtime));
+    released_runtime.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -925,8 +932,9 @@ async fn no_timeline_frame_another_viewer_reads_names_the_requester() {
         json!(ALICE),
         "the sender's display name stays"
     );
-    shutdown_runtime(&runtime, WAIT).await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
     drop((app, runtime));
+    released_runtime.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -959,8 +967,9 @@ async fn the_agent_event_stream_names_no_requester() {
         leaked.is_empty(),
         "agent stream events bob reads name alice's requester at {leaked:?}: {events:#?}"
     );
-    shutdown_runtime(&runtime, WAIT).await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
     drop((app, runtime));
+    released_runtime.wait().await;
     close_mob_state(state, WAIT).await;
 }
 
@@ -991,7 +1000,8 @@ async fn the_mob_event_stream_names_no_requester() {
         leaked.is_empty(),
         "mob stream events bob reads name alice's requester at {leaked:?}: {events:#?}"
     );
-    shutdown_runtime(&runtime, WAIT).await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
     drop((app, runtime));
+    released_runtime.wait().await;
     close_mob_state(state, WAIT).await;
 }

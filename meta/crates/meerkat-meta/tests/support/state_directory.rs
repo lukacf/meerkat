@@ -12,9 +12,42 @@ pub fn new_state_directory() -> std::io::Result<tempfile::TempDir> {
     Ok(directory)
 }
 
-/// Stop is only a pause. Before removing persistent state, finish the full
-/// composition and observe the actor returning and dropping its store handles.
-pub async fn shutdown_runtime(runtime: &meerkat_meta::UnifiedRuntime, wait: Duration) {
+/// A weak witness that the runtime and its Console views released their store.
+#[must_use = "observe release after dropping the test's runtime and router owners"]
+pub struct RuntimeRelease {
+    store: std::sync::Weak<dyn meerkat_meta::console_aggregator::ConsoleLogStore>,
+    wait: Duration,
+}
+
+impl RuntimeRelease {
+    /// Projection tasks may finish after shutdown returns. Observe their
+    /// shared store's release within the fixture's existing guard, after
+    /// dropping its explicit owners. This is not a SQLite ownership fence:
+    /// the directory still needs its one-shot observer drain afterward.
+    pub async fn wait(self) {
+        tokio::time::timeout(self.wait, async {
+            while self.store.strong_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("test runtime and console tasks release their store within the fixture guard");
+    }
+}
+
+/// Stop is only a pause. Finish the composition and observe its actor returning,
+/// then hand the caller a witness to await after dropping its explicit owners.
+pub async fn shutdown_runtime(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    wait: Duration,
+) -> RuntimeRelease {
+    let store = runtime.console_log_store();
+    let released = RuntimeRelease {
+        store: std::sync::Arc::downgrade(&store),
+        wait,
+    };
+    // The witness must not keep its own strong owner through teardown.
+    drop(store);
     let mut actor = runtime.mob_handle().actor_task_watch();
     let report = runtime.shutdown().await;
     assert!(
@@ -39,6 +72,7 @@ pub async fn shutdown_runtime(runtime: &meerkat_meta::UnifiedRuntime, wait: Dura
         meerkat_mob::MobActorTaskWait::Returned,
         "test mob actor did not return"
     );
+    released
 }
 
 /// Call only after finishing runtime work and dropping every router, runtime
@@ -120,6 +154,10 @@ pub async fn close_state_directory(
     Ok(())
 }
 
+#[allow(
+    dead_code,
+    reason = "shared with fixtures that use only an ephemeral state directory"
+)]
 pub async fn close_mob_state(directory: tempfile::TempDir, wait: Duration) {
     let database = directory.path().join("event_log.sqlite3");
     close_state_directory(directory, [database], wait)

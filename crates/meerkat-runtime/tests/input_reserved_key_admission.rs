@@ -466,6 +466,10 @@ async fn a_peer_request_whose_params_use_a_reserved_key_is_refused_and_nothing_i
 /// proof and do not walk again. A caller that first asks whether the
 /// runtime must be started for an input resolves once for that question, so
 /// an input that is asked about and then admitted is walked twice.
+///
+/// The count is read from a counter the crate has only with its
+/// `test-support` feature, so the row is built only with it.
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn an_admission_walks_its_input_once_and_once_more_when_the_runtime_is_asked_first() {
     for backend in backends() {

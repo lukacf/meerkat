@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.22] - 2026-12-10
+
 ### Breaking
 
 - **Rust hosts (behavior change):** direct recovery of a pending supervisor
@@ -60607,7 +60609,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.21...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.22...HEAD
+[0.9.22]: https://github.com/lukacf/meerkat/compare/v0.9.21...v0.9.22
 [0.9.21]: https://github.com/lukacf/meerkat/compare/v0.9.20...v0.9.21
 [0.9.20]: https://github.com/lukacf/meerkat/compare/v0.9.19...v0.9.20
 [0.9.19]: https://github.com/lukacf/meerkat/compare/v0.9.18...v0.9.19

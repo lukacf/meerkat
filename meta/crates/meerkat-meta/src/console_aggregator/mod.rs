@@ -7515,6 +7515,13 @@ async fn identity_read_backfill_due(
     }
 }
 
+/// The key a session is held under once a live frame's opportunistic
+/// refresh has asked for it: the runtime key of the registration its member
+/// was found in, and the session.
+fn opportunistic_backfill_key(runtime_key: &str, session_id: &str) -> String {
+    format!("{runtime_key}:session-history:{session_id}")
+}
+
 /// Whether `target`'s session is asked for by a live frame's opportunistic
 /// refresh for the first time in this process.
 async fn first_opportunistic_backfill(
@@ -7525,10 +7532,28 @@ async fn first_opportunistic_backfill(
         .opportunistic_session_backfills
         .lock()
         .await
-        .insert(format!(
-            "{}:session-history:{}",
-            target.entry.runtime_key, target.session_id
+        .insert(opportunistic_backfill_key(
+            &target.entry.runtime_key,
+            &target.session_id,
         ))
+}
+
+/// Whether a live frame's opportunistic refresh has asked for the session
+/// `session_id` of the registration under `runtime_key` in this process
+/// ([`first_opportunistic_backfill`] holds it from the moment its member was
+/// found, whatever became of the pass). The lookup of a frame's member
+/// lists every member of the runtime, and for such a session it ends in
+/// that answer: a live frame asks here first.
+async fn opportunistic_backfill_asked(
+    inner: &Arc<AggregatorInner>,
+    runtime_key: &str,
+    session_id: &str,
+) -> bool {
+    backfill_owner(inner)
+        .opportunistic_session_backfills
+        .lock()
+        .await
+        .contains(&opportunistic_backfill_key(runtime_key, session_id))
 }
 
 async fn member_sources_for_entry(entry: &RuntimeEntry) -> Vec<ResolvedConsoleMember> {
@@ -11709,7 +11734,9 @@ fn spawn_session_history_backfill_for_identity(
 }
 
 /// [`spawn_session_history_backfill_for_identity`], for a session no pass
-/// has read yet.
+/// has read yet. It lists every member of the runtime to find the member's
+/// session, so a live frame that names a session already asked for does not
+/// get here ([`opportunistic_backfill_asked`]).
 fn spawn_opportunistic_session_history_backfill_for_identity(
     inner: Arc<AggregatorInner>,
     mob: Option<meerkat_mob::MobId>,
@@ -12254,10 +12281,12 @@ async fn project_console_event_for(
     };
     let application_refresh_identity =
         (frame.kind == "turn_started").then(|| frame.identity.clone());
-    let opportunistic_refresh_identity = if refresh_identity.is_none()
+    // A live frame's opportunistic refresh: its member's name, and the
+    // session the frame names (none: it names no session).
+    let opportunistic_refresh = if refresh_identity.is_none()
         && console_event_should_start_session_history_backfill(&frame)
     {
-        Some(frame.identity.clone())
+        Some((frame.identity.clone(), frame.session_id.clone()))
     } else {
         None
     };
@@ -12315,12 +12344,25 @@ async fn project_console_event_for(
             true,
             assistant_refresh,
         );
-    } else if let Some(identity) = opportunistic_refresh_identity {
-        spawn_opportunistic_session_history_backfill_for_identity(
-            inner.clone(),
-            entry.mob.clone(),
-            identity,
-        );
+    } else if let Some((identity, session_id)) = opportunistic_refresh {
+        // The lookup of the frame's member lists every member of the
+        // runtime, and starts a pass only over a session no live frame
+        // asked for yet. A frame that names a session already asked for
+        // under this registration's key starts no lookup: it would end in
+        // that answer. A frame that names no session names nothing to ask
+        // about, and its member is looked up as before.
+        let asked = if let Some(session_id) = session_id.as_deref() {
+            opportunistic_backfill_asked(&inner, &entry.runtime_key, session_id).await
+        } else {
+            false
+        };
+        if !asked {
+            spawn_opportunistic_session_history_backfill_for_identity(
+                inner.clone(),
+                entry.mob.clone(),
+                identity,
+            );
+        }
     }
     if let Some(identity) = application_refresh_identity {
         tool_application_projection::spawn_for_identity(inner, entry.mob.clone(), identity);

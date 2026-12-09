@@ -2020,6 +2020,8 @@ impl DelegationExecutionService {
             self.answer_ended(None, identity, seat, run, ended);
             return;
         }
+        #[cfg(any(test, feature = "test-support"))]
+        hold_run_if_requested(identity, RunHoldPoint::EndTold).await;
         let mut settled_tx = settled_tx;
         tokio::select! {
             biased;
@@ -2867,6 +2869,10 @@ enum RunHoldPoint {
     /// Once the helper's turn has reached its terminal, before the run that
     /// waits for the terminal has it.
     TerminalReached,
+    /// Once a run that reached its limit has ended its helper and told its
+    /// caller the end the helper came to, before it goes on waiting for the
+    /// turn's terminal.
+    EndTold,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2946,6 +2952,17 @@ pub fn hold_delegation_retirement_for_test(identity: AgentIdentity) -> Delegatio
 #[doc(hidden)]
 pub fn hold_delegation_terminal_for_test(identity: AgentIdentity) -> DelegationRunHoldEnds {
     hold_run_for_test(identity, RunHoldPoint::TerminalReached)
+}
+
+/// Hold the next bounded delegation of the helper `identity` once its run,
+/// past its limit, has ended the helper and told its caller the end the
+/// helper came to, before the run goes on waiting for the turn's terminal:
+/// the moment from which the caller's answer no longer depends on how fast
+/// the run's task is. The ends are those of
+/// [`hold_delegation_limit_for_test`]. For this crate's own rows.
+#[cfg(test)]
+pub(crate) fn hold_delegation_end_told_for_test(identity: AgentIdentity) -> DelegationRunHoldEnds {
+    hold_run_for_test(identity, RunHoldPoint::EndTold)
 }
 
 /// Make the task of the next bounded delegation of the helper `identity`

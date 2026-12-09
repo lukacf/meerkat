@@ -382,29 +382,36 @@ async fn a_completed_turn_whose_terminal_reaches_the_run_after_its_limit_is_answ
     let (handle, _service) = delegation_mob("answer-late-terminal").await;
     let helper = AgentIdentity::from("helper-late-terminal");
     let (mut call, release) = call_with_a_held_terminal(&handle, &helper).await;
+    let (mut told, go_on) =
+        crate::runtime::delegation::hold_delegation_end_told_for_test(helper.clone());
 
     // The run's limit elapses with the terminal still on its way: the run
-    // ends its helper, in real time.
+    // ends its helper, in real time, and tells its caller the end the helper
+    // came to. The call does not answer: the turn's terminal is still owed.
     pass(LIMIT_MAX_RUN + Duration::from_secs(1)).await;
-    let early = tokio::time::timeout(STEP, async {
+    tokio::time::timeout(STEP, async {
         tokio::select! {
             biased;
-            answer = &mut call => Some(answer),
-            () = wait_until_no_member(&handle, &helper) => None,
+            answer = &mut call => match answer {
+                Ok(_) => panic!("the call was answered a result its run did not have"),
+                Err(failure) => panic!(
+                    "a turn that completed before its run's limit is answered its result once \
+                     its terminal reaches the run; the call was answered before that: {}",
+                    failure.error
+                ),
+            },
+            held = &mut told => {
+                held.expect("the run tells its caller the end its helper came to");
+            }
         }
     })
     .await
-    .expect("the run ends its helper once its limit has elapsed");
-    if let Some(answer) = early {
-        match answer {
-            Ok(_) => panic!("the call was answered a result its run did not have"),
-            Err(failure) => panic!(
-                "a turn that completed before its run's limit is answered its result once its \
-                 terminal reaches the run; the call was answered before that: {}",
-                failure.error
-            ),
-        }
-    }
+    .expect("the run ends its helper, and tells its caller, once its limit has elapsed");
+    assert!(
+        !is_member(&handle, &helper).await,
+        "the helper is retired while the call still waits for its turn's terminal"
+    );
+    drop(go_on);
 
     // The terminal reaches the run only now.
     let _ = release.send(());
@@ -579,20 +586,37 @@ async fn a_turn_that_has_not_completed_at_the_limit_is_answered_the_limit_as_bef
 }
 
 /// A helper that was ended at the limit, and a terminal that does not reach
-/// the run while the caller waits. The caller's own wait ends: it is
-/// answered the limit with the end its helper came to. The helper was
-/// retired, and the answer says so; it does not say that the helper's end
-/// is pending.
+/// the run while the caller waits. The run has told its caller the end the
+/// helper came to; the caller's own wait ends: it is answered the limit with
+/// that end. The helper was retired, and the answer says so; it does not say
+/// that the helper's end is pending.
+///
+/// The row waits until the run has told that end before it lets the
+/// caller's wait end. A caller whose wait ends while its helper is still
+/// being ended is answered that the end is pending, as it always was: the
+/// roster loses the helper's row before its retirement has returned to the
+/// run, so the roster does not say when the run knows.
 #[tokio::test]
 async fn a_caller_whose_wait_ends_before_the_terminal_is_answered_the_end_its_helper_came_to() {
     let (handle, _service) = delegation_mob("answer-no-terminal").await;
     let helper = AgentIdentity::from("helper-no-terminal");
     let (mut call, release) = call_with_a_held_terminal(&handle, &helper).await;
+    let (told, go_on) =
+        crate::runtime::delegation::hold_delegation_end_told_for_test(helper.clone());
 
     // The run's limit elapses with the terminal still on its way: the run
-    // ends its helper, in real time.
+    // ends its helper, in real time, and tells its caller the end the helper
+    // came to.
     pass(LIMIT_MAX_RUN + Duration::from_secs(1)).await;
-    wait_until_no_member(&handle, &helper).await;
+    tokio::time::timeout(STEP, told)
+        .await
+        .expect("the run ends its helper, and tells its caller, once its limit has elapsed")
+        .expect("the run tells its caller the end its helper came to");
+    assert!(
+        !is_member(&handle, &helper).await,
+        "the helper is retired while the call still waits for its turn's terminal"
+    );
+    drop(go_on);
 
     // The caller's own wait ends, and the terminal has not reached the run.
     pass(LIMIT_END_WITHIN).await;

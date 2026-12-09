@@ -1153,8 +1153,8 @@ impl AgentBuilder {
         self
     }
 
-    /// The product guidance the build matched to this agent's session by
-    /// its composed tools. A fresh run start gives the session each one
+    /// The product guidance the build matched to this agent's session. A
+    /// fresh run start gives the session each one
     /// that the session's guidance state holds as due, as one typed
     /// skill-context block at the head of the run's input. `road` is what
     /// the build says of the run-start road: the agent states it to the

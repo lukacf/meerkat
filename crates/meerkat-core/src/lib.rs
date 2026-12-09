@@ -695,8 +695,8 @@ pub use session::{
     SystemRowPruneCommit, SystemRowPruneRefusal, SystemRowRef, effective_operator_instructions,
     materialize_operator_instruction_messages, validate_operator_instruction_messages,
 };
-// Product guidance: a compiled-in skill a build matches to its session by
-// its composed tools, and where the session stands with it.
+// Product guidance: a compiled-in skill a build matches to its session,
+// and where the session stands with it.
 pub use session::{
     GuidanceBuildRoad, GuidanceDeferReason, GuidanceRoad, GuidanceRunStartOutcome,
     GuidanceStateError, GuidanceUnavailableReason, ProductGuidance, SESSION_GUIDANCE_STATE_KEY,

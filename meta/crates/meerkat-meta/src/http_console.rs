@@ -28,6 +28,9 @@ mod host_lists_tests;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod memory_dream_run_guidance_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod memory_panel_audit_verdict_tests;
+#[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod mobs_selector_tests;
 

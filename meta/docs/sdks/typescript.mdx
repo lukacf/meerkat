@@ -1051,6 +1051,58 @@ and never serialized into durable job state. `ctx.requester` is the requester
 of the run that submitted the job (see below), recorded with the job, or
 `undefined` when that run had none.
 
+## Callback tools behind discovery
+
+The gateway sends the definition of every callback tool (its name,
+description and argument schema) to the model with every request. A host
+that registers many tools can let some of them wait behind the member's
+[deferred tool catalog](https://docs.rkat.ai/reference/builtin-tools#deferred-tool-catalog-control-plane)
+instead, one tool at a time:
+
+```typescript
+draft.registerTool("weekly_report", buildWeeklyReport, {
+  description: "Build the weekly report",
+  discovery: "deferred",
+});
+```
+
+The option is the same on a session builder's `registerTool` and on a
+customizer draft's (`customizeBuild`), in the options form. The model finds
+such a tool with `tool_catalog_search`, asks for it with
+`tool_catalog_load`, and is sent its definition from its next request on.
+`discovery: "inline"`, or no `discovery`, sends the definition with every
+request, as before, and a tool that says nothing crosses the build wire in
+the shape it always had. The choice crosses as the tool object's `discovery`
+key; its type is `ToolDiscovery`.
+
+- **Discovery grants no access.** A tool the member's tool policy denies is
+  not found by a search and not loaded, no request carries its definition,
+  and a call of it is refused, exactly as for a tool that is sent inline.
+- **A small set stays inline.** A session defers tools only when the ones
+  that may wait are two or more, or together hold 160 bytes of name,
+  description and schema. One short opted-in tool is sent with every
+  request.
+- **A member whose profile mounts the mob tools has no deferred catalog.**
+  With `mob = true` under the profile's `tools`, the member is sent every
+  tool with every request, opted in or not, and is offered no
+  `tool_catalog_search`.
+- **A build decides.** The catalog's two control tools are composed when a
+  member is built. A live member that was built while none of its tools
+  could wait is sent a tool that opts in later with every request, until
+  its next build.
+- **Realtime sessions are not covered.** A realtime session is offered the
+  tools the member's text turns have made visible: the tools that never
+  wait, the catalog's two control tools and what a text turn has already
+  loaded. A tool that waits behind the catalog is not among them, and
+  asking for it from the realtime session does not make it callable there:
+  the load waits for the member's next text turn, and the realtime session
+  is offered the tool when its channel is refreshed or opened again. Keep a
+  tool inline, which is the default, if a realtime session must call it.
+- **An earlier gateway ignores `discovery`** and sends the tool with every
+  request. A value other than `"inline"` or `"deferred"` throws here, and a
+  gateway that reads the key refuses a build whose answer carries any other
+  value.
+
 ## Who a tool call serves
 
 A tool handler's optional second argument is the original requester of the
@@ -1184,7 +1236,8 @@ for (const alert of await handle.gatingAlerts()) {
 that kind and outcome. The agent that raised the alert is told that it was
 acknowledged and when; the approver the host names stays in the decision's
 evidence and is not told to the agent. A refused acknowledgement rejects
-with `RpcError` (`-32602`); see
+with `RpcError` (`-32602`), and with `DecisionFieldInvalidError` where the
+request for an open alert is at fault in one field; see
 [Acknowledging an alert](/api/rpc#acknowledging-an-alert).
 
 From 0.9.15. `handle.gatingQuestions()` lists the open
@@ -1215,13 +1268,49 @@ anything is sent); a question left out reaches the agent as `unanswered`, and
 free text is allowed only where the question sets `allowFreeText`.
 `handle.gatingDismiss(pendingId, { approverId, presentedDigest })` tells the
 agent no answer is coming. Both return a `GatingQuestionSetResult`
-(`pendingId`, `kind`, `outcome`: `answered` or `dismissed`, `decidedAtMs`). The
-gateway refuses an invalid answer set as invalid params (`-32602`). A set that
-itself refuses the decide (it is no longer open, or `presentedDigest` is not
-its digest) is refused `-32602` with the typed refusal in the error's data:
-`data.kind = "decision_refused"` and `data.decision_refusal.kind` (`not_open`,
-`subject_changed`, `expired` or `not_eligible`); see
+(`pendingId`, `kind`, `outcome`: `answered` or `dismissed`, `decidedAtMs`). A
+set that itself refuses the decide (it is no longer open, or `presentedDigest`
+is not its digest) is refused `-32602` with the typed refusal in the error's
+data: `data.kind = "decision_refused"` and `data.decision_refusal.kind`
+(`not_open`, `subject_changed`, `expired` or `not_eligible`); see
 [Answering a question set](/api/rpc#answering-a-question-set).
+
+A request for an open set that is at fault in one field rejects with
+`DecisionFieldInvalidError` (an `RpcError`, `-32602`). Nothing was decided or
+recorded, the set is as it was held, and the same `pendingId` takes the
+corrected request, so a host corrects the one answer and sends again:
+
+```ts
+import { DecisionFieldInvalidError } from "@rkat/meta-sdk";
+
+try {
+  await handle.gatingAnswer(pendingId, { approverId: "operator", presentedDigest, answers });
+} catch (refused) {
+  if (!(refused instanceof DecisionFieldInvalidError)) throw refused;
+  // refused.field === "answer", refused.questionId === "region",
+  // refused.reason === "unknown_choice": ask the person again for that one
+  // question, keep the other answers, and answer the same request.
+}
+```
+
+`field` is the name of the field at fault, one of `DECISION_FIELD_NAMES`
+(`decision`, `presented_digest`, `answers`, `answer`, `approver_id`,
+`reason`); for `answer`, one entry of `answers`, `questionId` is the question
+it answers, and it is `null` for every other field. `reason` is the rule the
+field breaks, one of `DECISION_FIELD_REASONS` (`required`, `malformed`,
+`not_accepted`, `no_answers`, `unknown_question`, `repeated_question`,
+`unanswered_given`, `unknown_choice`, `free_text_not_allowed`,
+`empty_free_text`, `free_text_too_long`). Both are closed vocabularies
+(`DecisionFieldName`, `DecisionFieldReason`), and the error is raised only for
+a field and a rule of them: an answer that names a field or a rule this SDK
+does not list, as a later gateway may, rejects with a plain `RpcError` with
+the same code and sentence and the gateway's `data` kept.
+`parseDecisionFieldRefusal(data)` reads the three from an error's data, or
+`null`. `gatingDismiss()` and `gatingAcknowledge()` reject with the same error
+for their fields. A set or an alert that is no longer open, and a decide a
+candidate launch refuses, name no field and reject as before. A gateway that
+does not name fields yet rejects with a plain `RpcError` with the same code
+and sentence. See [Correcting a field](/api/rpc#correcting-a-field).
 
 There is no Meta SDK for the browser: the browser client of these methods is
 the Console's own `@console-core` package (`normalizeQuestionSet`,

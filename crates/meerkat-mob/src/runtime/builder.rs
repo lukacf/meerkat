@@ -14427,8 +14427,10 @@ pub(super) enum RetryableRestoreCause {
     /// store that could not serve it now ([`restore_error_is_retryable`];
     /// the identity store that could not serve a store-owned member's row
     /// for this build, or holds a row of it this build cannot read; a
-    /// durable provision the session answered busy, or whose store could
-    /// not serve it now):
+    /// durable provision whose session service could not serve it now: the
+    /// session answered busy, or its store, its runtime authority, its
+    /// external write authority or its provider credential could not be
+    /// had now, see [`retryable_durable_provision_failure`]):
     /// the member stays Dormant with its boot obligation owed, and its retry
     /// joins the work still in flight.
     RestoreUnavailable,
@@ -14477,13 +14479,21 @@ pub(super) const RESUME_AUTHORITY_VERDICTS: usize = 4;
 /// if it is: nothing was provisioned, and the cause clears on its own. The
 /// session's durable authority moved under the resume verdict the provision
 /// carried (the owner's typed reason: a fresh verdict reads the session as
-/// it then stands), the session answered busy, or its store could not serve
-/// the build now
+/// it then stands), or the member's session service could not serve the
+/// build now for a cause [`session_error_is_retryable`] names: the session
+/// answered busy, its store could not serve the build
 /// ([`super::actor::SessionStoreFailureClass::Unavailable`], a transcript
-/// revision conflict with a concurrent writer included). Every other cause
-/// fails the member's restore, as before: a session another runtime owner
-/// hosts or whose hosting claim cannot be taken among them, which clear only
-/// when that owner lets go, and every other resume refusal.
+/// revision conflict with a concurrent writer included), its external write
+/// authority could not be checked without waiting, or the build could not
+/// get its provider credential now.
+///
+/// Two things are read more narrowly here than that classifier reads them.
+/// A session another runtime owner hosts, and a hosting claim that cannot be
+/// taken, clear only when that owner lets go: they fail the member's
+/// restore. Runtime authority that could not be acquired is read by its
+/// reason ([`runtime_authority_reason_clears`]): only a reason that passes
+/// with nothing changed by a person is retried. Every other cause fails the
+/// member's restore, as before, and so does every other resume refusal.
 #[cfg(feature = "runtime-adapter")]
 fn retryable_durable_provision_failure(error: &MobError) -> Option<RetryableRestoreCause> {
     use crate::error::SessionResumeUnavailableReason;
@@ -14492,12 +14502,9 @@ fn retryable_durable_provision_failure(error: &MobError) -> Option<RetryableRest
     fn session_error_clears(error: &SessionError) -> bool {
         match error {
             SessionError::WithSettlementFailures { error, .. } => session_error_clears(error),
-            SessionError::Busy { .. } => true,
-            SessionError::Store(source) => {
-                super::actor::session_store_failure_class(source.as_ref())
-                    == super::actor::SessionStoreFailureClass::Unavailable
-            }
-            _ => false,
+            SessionError::ServedElsewhere { .. } | SessionError::HostingUnavailable { .. } => false,
+            SessionError::RuntimeUnavailable { reason } => runtime_authority_reason_clears(*reason),
+            other => session_error_is_retryable(other),
         }
     }
 
@@ -14511,6 +14518,47 @@ fn retryable_durable_provision_failure(error: &MobError) -> Option<RetryableRest
             Some(RetryableRestoreCause::RestoreUnavailable)
         }
         _ => None,
+    }
+}
+
+/// Whether runtime authority that could not be acquired for `reason` can be
+/// acquired by asking again, with nothing changed by a person. It can when
+/// something holds it now (the custody of the controller's credential, the
+/// session's turn boundary, the input's source), when what was observed or
+/// prepared is stale (the authority or the policy changed, the preparation
+/// names another incarnation), when an original's admission is not settled
+/// yet, and when the controller's credential could not be prepared for a
+/// kind that clears on its own
+/// ([`meerkat_core::AuthErrorKind::clears_on_its_own`]).
+///
+/// Every other reason fails the member's restore and is the member's
+/// recorded failure: a policy or an authority that is not there (among
+/// their producers are an owner that is gone and a governed input with no
+/// host, which no waiting changes), an executor or a scope that is not
+/// supported, model facts the client cannot report, a replacement owner that
+/// is not empty, a controller credential that is not usable (it needs a
+/// refresh, a new authorization or a lease; the provider credential path
+/// reads the same facts as not clearing on their own), a credential
+/// preparation that failed for any other kind (a missing key among them),
+/// and a reason this build does not know. The reason's type is
+/// non-exhaustive in another crate, so a reason added later is the member's
+/// recorded failure here until it is named in this function.
+#[cfg(feature = "runtime-adapter")]
+fn runtime_authority_reason_clears(
+    reason: meerkat_core::authorization::ControllerReadinessFailure,
+) -> bool {
+    use meerkat_core::authorization::ControllerReadinessFailure as Reason;
+
+    match reason {
+        Reason::Busy
+        | Reason::AuthorityChanged
+        | Reason::PolicyChanged
+        | Reason::OriginalAdmissionPending
+        | Reason::TurnBoundaryHeld
+        | Reason::SourceHeld
+        | Reason::PreparationStale => true,
+        Reason::CredentialPreparationFailed { kind } => kind.clears_on_its_own(),
+        _ => false,
     }
 }
 

@@ -331,11 +331,6 @@ function textId(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function storedBlockerCount(item: WorkGraphWireItem): number {
-  const count = item.machine_state?.unresolved_blocker_count;
-  return typeof count === "number" && Number.isFinite(count) ? count : 0;
-}
-
 /// A blocker resolves only when it is present and completed: an absent
 /// blocker (unknown or outside the snapshot) and a cancelled or failed one
 /// still block, as the server's own readiness rule says.
@@ -623,10 +618,12 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
       ? byId.get(parentId)?.title || "Untitled work item"
       : null;
     // Ready: the server's set, cross-checked against the snapshot's own
-    // blockers and the item's stored blocker count; without the set, the
-    // client rule.
+    // blockers; without the set, the client rule. The blocker count an item
+    // stores is not read: the runtime writes it when it checks that item (at
+    // a claim, or at a host's readiness sweep), so it can be older than the
+    // links, while the set is judged from every item and link at the read.
     const ready = readySet
-      ? readySet.has(id) && unresolvedBlockerIds.length === 0 && storedBlockerCount(item) === 0
+      ? readySet.has(id) && unresolvedBlockerIds.length === 0
       : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)!), now);
     // An open item waits and nothing held here says on what. Said only on
     // the runtime's word at the read: the ready ids leave the item out,

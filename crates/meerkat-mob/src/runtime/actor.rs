@@ -363,6 +363,46 @@ pub(in crate::runtime) fn set_identity_reconcile_safety_page_interval_for_test(
         intervals.insert(mob_id.clone(), interval);
     }
 }
+
+/// What an actor whose composition holds identity reconciliation back has
+/// said it holds back since it started. Each kind is said once, the first
+/// time it is declined: a line for every declined call would repeat at the
+/// safety scan's cadence for as long as the composition runs.
+#[derive(Debug, Default)]
+pub(super) struct IdentityReconcileWithheldCensus {
+    /// A reconcile pass was asked for and not queued.
+    reconcile_said: bool,
+    /// A reconcile status was offered and not written.
+    status_said: bool,
+}
+
+/// The kinds of work a composition that holds identity reconciliation back
+/// has said it holds back, per mob, in the order it said them.
+#[cfg(test)]
+static IDENTITY_RECONCILE_WITHHELD_CENSUS_FOR_TEST: std::sync::Mutex<
+    BTreeMap<MobId, Vec<&'static str>>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn record_identity_reconcile_withheld_for_test(mob_id: &MobId, kind: &'static str) {
+    if let Ok(mut census) = IDENTITY_RECONCILE_WITHHELD_CENSUS_FOR_TEST.lock() {
+        census.entry(mob_id.clone()).or_default().push(kind);
+    }
+}
+
+/// The census lines the actors of `mob_id` have written for identity
+/// reconciliation they held back, by kind, in order.
+#[cfg(test)]
+pub(in crate::runtime) fn identity_reconcile_withheld_census_for_test(
+    mob_id: &MobId,
+) -> Vec<&'static str> {
+    IDENTITY_RECONCILE_WITHHELD_CENSUS_FOR_TEST
+        .lock()
+        .ok()
+        .and_then(|census| census.get(mob_id).cloned())
+        .unwrap_or_default()
+}
+
 /// Hard per-wake work bound for the cross-process safety net. Large fleets are
 /// visited over successive keyset pages; no timer wake materializes all
 /// identities.
@@ -10721,6 +10761,9 @@ pub(super) struct MobActor {
     /// Volatile keyset position for the bounded cross-process safety scan.
     /// `None` starts a new pass; reaching the end resets it to `None`.
     pub(super) identity_reconcile_safety_cursor: Option<crate::store::IdentityIntentScanCursor>,
+    /// What this actor has said it holds back, when its composition holds
+    /// identity reconciliation back: each kind is said once per start.
+    pub(super) identity_reconcile_withheld_census: IdentityReconcileWithheldCensus,
     /// Volatile actuator diagnostics only. They are never classifier input or
     /// restart authority; the next cold process simply re-observes.
     pub(super) identity_reconcile_failures:
@@ -28648,9 +28691,25 @@ impl MobActor {
 
     /// The reconcile queue's only writer. A composition that holds
     /// reconciliation back queues nothing, whatever asks for a pass: the
-    /// start scan, the safety scan, a host's command or a retry.
+    /// start scan, the safety scan, a host's command or a retry. It says so
+    /// once per start.
     fn enqueue_identity_reconcile(&mut self, identity: AgentIdentity) {
         if self.identity_reconcile_withheld() {
+            if !std::mem::replace(
+                &mut self.identity_reconcile_withheld_census.reconcile_said,
+                true,
+            ) {
+                tracing::info!(
+                    mob_id = %self.definition.id,
+                    agent_identity = %identity,
+                    "identity reconciliation held back: this composition of the mob does not \
+                     speak for it (a candidate launch), so no reconcile pass starts here, no \
+                     identity lease is claimed and no member is acted on; the identity named is \
+                     the first one a pass was asked for, and this is said once per start"
+                );
+                #[cfg(test)]
+                record_identity_reconcile_withheld_for_test(&self.definition.id, "reconcile");
+            }
             return;
         }
         if self.identity_reconcile_enqueued.insert(identity.clone()) {
@@ -28954,8 +29013,24 @@ impl MobActor {
     ) {
         // The status rows are the speaking composition's. A composition that
         // holds reconciliation back records no decision, an intent row its
-        // scans cannot read included.
+        // scans cannot read included, and says so once per start.
         if self.identity_reconcile_withheld() {
+            if !std::mem::replace(
+                &mut self.identity_reconcile_withheld_census.status_said,
+                true,
+            ) {
+                tracing::info!(
+                    mob_id = %self.definition.id,
+                    agent_identity = %identity,
+                    decision = ?decision,
+                    "identity reconcile status held back: this composition of the mob does not \
+                     speak for it (a candidate launch), so no convergence status is written \
+                     here; the decision named is the first one offered, and this is said once \
+                     per start"
+                );
+                #[cfg(test)]
+                record_identity_reconcile_withheld_for_test(&self.definition.id, "status");
+            }
             return;
         }
         let observed_at_ms = Self::identity_reconcile_now_ms().unwrap_or_default();

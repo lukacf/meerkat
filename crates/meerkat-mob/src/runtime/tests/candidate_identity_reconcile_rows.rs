@@ -252,6 +252,12 @@ impl MobStores {
         );
     }
 
+    /// The census lines the mob's launches have written for identity
+    /// reconciliation they held back, by kind, in the order they were said.
+    fn census(&self) -> Vec<&'static str> {
+        crate::runtime::actor::identity_reconcile_withheld_census_for_test(&self.mob_id)
+    }
+
     /// Start a launch of the stored mob as the composition `authority`.
     async fn launch(&self, authority: MobCompositionAuthority) -> MobHandle {
         tokio::time::timeout(
@@ -373,6 +379,11 @@ async fn a_candidate_launch_claims_no_identity_lease_and_writes_no_status() {
         after.intent, before.intent,
         "a candidate launch leaves the intent row as it was"
     );
+    assert_eq!(
+        stores.census(),
+        ["reconcile"],
+        "the candidate says once that it holds a reconcile back"
+    );
     crash_stop_and_release_routes(candidate).await;
     assert_eq!(
         stores.rows("adopted").await,
@@ -394,6 +405,11 @@ async fn a_candidate_launch_claims_no_identity_lease_and_writes_no_status() {
     assert!(
         claimed == epoch + 1 && holder.is_some(),
         "the launch that follows holds the lease at the next epoch after {epoch}: {now:?}"
+    );
+    assert_eq!(
+        stores.census(),
+        ["reconcile"],
+        "a speaking launch holds nothing back"
     );
     tokio::time::timeout(STEP, speaking.shutdown())
         .await
@@ -424,6 +440,11 @@ async fn a_candidate_launch_writes_no_status_for_an_intent_row_it_cannot_read() 
     assert!(
         statuses.is_empty(),
         "a candidate launch writes no reconcile status: {statuses:?}"
+    );
+    assert_eq!(
+        stores.census(),
+        ["status"],
+        "the candidate says once that it holds a status back"
     );
     crash_stop_and_release_routes(candidate).await;
 }
@@ -468,6 +489,13 @@ async fn a_candidate_launch_acts_on_no_intent_row_its_safety_scan_finds() {
         statuses,
         "a candidate's safety scan records no row it cannot read"
     );
+    // The scan passed over both rows many times and declined each time: the
+    // candidate said so once for each kind.
+    assert_eq!(
+        stores.census(),
+        ["reconcile", "status"],
+        "the candidate says what it holds back once per start, not once per scan"
+    );
     crash_stop_and_release_routes(candidate).await;
 }
 
@@ -495,6 +523,11 @@ async fn a_speaking_launch_claims_the_identity_lease_and_records_its_decision() 
         now.status, before.status,
         "the speaking launch records its own decision"
     );
+    assert!(
+        stores.census().is_empty(),
+        "a speaking launch holds nothing back: {:?}",
+        stores.census()
+    );
     tokio::time::timeout(STEP, speaking.shutdown())
         .await
         .expect("the shutdown answers")
@@ -511,6 +544,11 @@ async fn a_speaking_launch_records_an_intent_row_it_cannot_read() {
 
     let speaking = stores.launch(MobCompositionAuthority::Authoritative).await;
     stores.unreadable_row_recorded("unreadable").await;
+    assert!(
+        stores.census().is_empty(),
+        "a speaking launch holds nothing back: {:?}",
+        stores.census()
+    );
     tokio::time::timeout(STEP, speaking.shutdown())
         .await
         .expect("the shutdown answers")
@@ -553,6 +591,11 @@ async fn a_speaking_launch_acts_on_the_intent_rows_its_safety_scan_finds() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(
+        stores.census().is_empty(),
+        "a speaking launch holds nothing back: {:?}",
+        stores.census()
+    );
     tokio::time::timeout(STEP, speaking.shutdown())
         .await
         .expect("the shutdown answers")

@@ -13465,6 +13465,7 @@ impl MobBuilder {
                 identity_admission_closed: BTreeSet::new(),
                 identity_active_intent_revisions: BTreeMap::new(),
                 identity_reconcile_safety_cursor: None,
+                identity_reconcile_withheld_census: Default::default(),
                 identity_reconcile_failures: Arc::new(RwLock::new(BTreeMap::new())),
                 identity_reconcile_backoff: BTreeMap::new(),
                 deferred_member_custody: super::actor::DeferredMemberCustodyRegistry::default(),

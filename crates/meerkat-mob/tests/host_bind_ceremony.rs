@@ -2523,6 +2523,17 @@ async fn a_halted_mob_revokes_its_bound_host(
         "the mob tracks the host no more"
     );
     assert_host_binding_gone(&controlling, &fixture, "the revoke").await;
+
+    // The mob's next start reads a journal that holds the revoke after the
+    // record that took the mob out of Running. It builds the mob in that
+    // state, with no host tracked.
+    let controlling = controlling.restart().await;
+    assert_mob_in(&controlling, state, "a start after the revoke of its host").await;
+    assert!(
+        host_bind_phase(&controlling, &report.host_id).is_none(),
+        "a start after the revoke tracks the host no more"
+    );
+    assert_host_binding_gone(&controlling, &fixture, "the start that followed the revoke").await;
     if matches!(halt, Halt::Stop) {
         controlling
             .handle
@@ -2657,6 +2668,21 @@ async fn a_revoke_owed_by_a_stopped_mob_goes_through_at_its_next_start_with_the_
         "the start's own retry revoked the host"
     );
     assert_host_binding_gone(&controlling, &fixture, "the revoke that the start finished").await;
+
+    // One more start reads the journal in which the revoke completed while
+    // the mob was stopped.
+    let controlling = controlling.restart().await;
+    assert_mob_in(
+        &controlling,
+        meerkat_mob::MobState::Stopped,
+        "a start after the revoke completed in the stopped mob",
+    )
+    .await;
+    assert!(
+        host_bind_phase(&controlling, &report.host_id).is_none(),
+        "a start after the revoke tracks the host no more"
+    );
+    assert_host_binding_gone(&controlling, &fixture, "the start that followed the revoke").await;
 
     controlling
         .handle

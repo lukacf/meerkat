@@ -22742,6 +22742,143 @@ mod tests {
         );
     }
 
+    /// The provision of a durable member's restore is retried for a failure
+    /// of its session service that clears on its own: what
+    /// `session_error_is_retryable` names, except a session another runtime
+    /// owner hosts and a hosting claim that cannot be taken, which clear only
+    /// when that owner lets go. A provider credential that needs an action,
+    /// a superseded external write authority and a missing session fail the
+    /// restore.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn a_durable_provision_is_retried_for_the_self_clearing_session_failures_only() {
+        use meerkat_core::service::{SessionError, SessionProviderAuthFailure};
+
+        fn credential(kind: meerkat_core::AuthErrorKind) -> SessionError {
+            SessionError::provider_auth_failure(SessionProviderAuthFailure {
+                kind,
+                provider: meerkat_core::Provider::OpenAI,
+                realm_id: None,
+                binding_id: None,
+            })
+        }
+        fn runtime_authority() -> SessionError {
+            SessionError::RuntimeUnavailable {
+                reason: meerkat_runtime::traits::ControllerReadinessFailure::AuthorityUnavailable,
+            }
+        }
+        fn write_fence_backoff() -> SessionError {
+            SessionError::ExternalWriteFenceBackoff {
+                reason: "the write authority could not be checked without waiting".to_string(),
+            }
+        }
+        let answer = |error: SessionError| {
+            retryable_durable_provision_failure(&MobError::SessionError(error))
+        };
+
+        let clearing = vec![
+            (
+                "busy",
+                SessionError::Busy {
+                    id: SessionId::new(),
+                },
+            ),
+            (
+                "store failure of unknown kind",
+                SessionError::Store(Box::new(std::io::Error::other(
+                    "the store cannot serve the build now",
+                ))),
+            ),
+            ("runtime authority unavailable", runtime_authority()),
+            ("write fence backoff", write_fence_backoff()),
+            (
+                "credential source unavailable",
+                credential(meerkat_core::AuthErrorKind::SourceUnavailable),
+            ),
+            (
+                "credential store unavailable",
+                credential(meerkat_core::AuthErrorKind::CredentialStoreUnavailable),
+            ),
+            (
+                "credential lookup pending",
+                credential(meerkat_core::AuthErrorKind::CredentialAccessPending),
+            ),
+            (
+                "runtime authority unavailable, with settlement failures",
+                SessionError::WithSettlementFailures {
+                    error: Box::new(runtime_authority()),
+                    failures: Vec::new(),
+                },
+            ),
+        ];
+        let mut not_retried = Vec::new();
+        for (name, error) in clearing {
+            if answer(error) != Some(RetryableRestoreCause::RestoreUnavailable) {
+                not_retried.push(name);
+            }
+        }
+        assert!(
+            not_retried.is_empty(),
+            "a provision that failed for a cause that clears on its own ends for a retry \
+             (RestoreUnavailable); recorded as the member's failure instead: {not_retried:?}"
+        );
+
+        let lasting = vec![
+            (
+                "served elsewhere",
+                SessionError::ServedElsewhere {
+                    id: SessionId::new(),
+                },
+            ),
+            (
+                "hosting claim unavailable",
+                SessionError::HostingUnavailable {
+                    id: SessionId::new(),
+                },
+            ),
+            (
+                "credential needs a new sign-in",
+                credential(meerkat_core::AuthErrorKind::UserReauthRequired),
+            ),
+            (
+                "credential missing",
+                credential(meerkat_core::AuthErrorKind::MissingSecret),
+            ),
+            (
+                "write fence conflict",
+                SessionError::ExternalWriteFenceConflict {
+                    reason: "the write authority was superseded".to_string(),
+                },
+            ),
+            (
+                "session not found",
+                SessionError::NotFound {
+                    id: SessionId::new(),
+                },
+            ),
+        ];
+        let mut retried = Vec::new();
+        for (name, error) in lasting {
+            if answer(error).is_some() {
+                retried.push(name);
+            }
+        }
+        assert!(
+            retried.is_empty(),
+            "a provision that failed for a cause that does not clear on its own fails the \
+             member's restore; retried instead: {retried:?}"
+        );
+
+        let shared = MobError::SharedLifecycleFailure(Arc::new(MobError::SessionError(
+            write_fence_backoff(),
+        )));
+        assert_eq!(
+            retryable_durable_provision_failure(&shared),
+            Some(RetryableRestoreCause::RestoreUnavailable),
+            "the cause is read through the shared lifecycle envelope"
+        );
+    }
+
     fn terminal_preserving_respawn_gap_events(definition: &MobDefinition) -> Vec<MobEvent> {
         let retiring = AgentIdentity::from("alpha");
         let peer = AgentIdentity::from("beta");

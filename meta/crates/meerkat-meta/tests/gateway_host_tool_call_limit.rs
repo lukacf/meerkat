@@ -34,7 +34,13 @@
 //! - a tool whose operator configured a shorter `tools.tool_timeouts` entry
 //!   is cut at that bound, logged and told with that reason, and the agent
 //!   gets the tool timeout it always got;
-//! - an answered call names its time limit, is not logged and is not told.
+//! - an answered call names its time limit, is not logged and is not told;
+//! - a second call of the tool in the same answer of the model, where the
+//!   agent runs one tool call at a time, waits for its dispatch slot behind
+//!   the first. It gets the slot when the first is cut, and its own time is
+//!   used up by then: it is not sent to the host. Behind a call cut at the
+//!   gateway's limit (two more rows that wait the real limit) and behind a
+//!   call cut at an operator's tool timeout.
 
 #![allow(
     clippy::expect_used,
@@ -60,7 +66,8 @@ mod gateway_process;
 mod gateway_shutdown;
 
 use gateway_process::{
-    CALL_TOOL, ModelLog, host_config_text, last_message, requests_where, roster_spec, start_model,
+    CALL_TOOL, CALL_TOOL_TWICE, ModelLog, host_config_text, last_message, requests_where,
+    roster_spec, start_model, texts_of_role,
 };
 
 const MOB: &str = "host-tool-limit";
@@ -413,14 +420,20 @@ impl Host {
     /// Send the member a tracked turn whose model calls the host's tool, and
     /// return the turn's ticket.
     fn send_tool_calling_turn(&mut self) -> String {
+        self.send_tracked_turn(format!("{CALL_TOOL}{HOST_TOOL} {{}}"))
+    }
+
+    /// Send the member a tracked turn whose model calls the host's tool
+    /// twice in one answer, and return the turn's ticket.
+    fn send_turn_that_calls_the_tool_twice(&mut self) -> String {
+        self.send_tracked_turn(format!("{CALL_TOOL_TWICE}{HOST_TOOL} {{}}"))
+    }
+
+    fn send_tracked_turn(&mut self, content: String) -> String {
         let sent = self.request(
             "send",
             "meta/send",
-            json!({
-                "identity": MEMBER,
-                "content": format!("{CALL_TOOL}{HOST_TOOL} {{}}"),
-                "track_turn": true
-            }),
+            json!({ "identity": MEMBER, "content": content, "track_turn": true }),
             RPC_TIMEOUT,
         );
         assert!(
@@ -1080,6 +1093,252 @@ fn an_answered_session_builder_tool_call_names_its_time_limit_and_is_not_cut() {
 fn an_answered_agent_customizer_tool_call_names_its_time_limit_and_is_not_cut() {
     an_answered_call_names_its_time_limit_and_is_not_cut(
         "customizer-answered",
+        Registration::AgentCustomizer,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A call that waits for its dispatch slot behind a call that is cut
+// ---------------------------------------------------------------------------
+
+/// The operator's setting that lets an agent run one tool call at a time.
+const ONE_CALL_AT_A_TIME: &str = "\n[tools]\nmax_concurrent = 1\n";
+
+/// The answers of the host's tool for one answer of the model that called it
+/// more than once: the tool messages of the first model request that ends on
+/// a tool's answer, in the order of the calls.
+fn tool_answers_of_the_batch(log: &ModelLog) -> Vec<String> {
+    requests_where(log, |request| last_message(request).0 == "tool")
+        .first()
+        .map(|request| texts_of_role(request, "tool"))
+        .unwrap_or_default()
+}
+
+/// What the rows of a queued call read of the host: it was sent one call of
+/// the tool, and the one cut it was told of is that call's.
+fn expect_one_call_reached_the_host(
+    findings: &mut Findings,
+    host: &Host,
+    reason: &str,
+    bound_ms: u64,
+) {
+    findings.expect(host.tool_calls.len() == 1, || {
+        format!(
+            "the host was sent {} calls of the tool, not one; the last said it had {} ms left",
+            host.tool_calls.len(),
+            host.tool_calls
+                .last()
+                .map_or(Value::Null, |(_, call)| call["params"]["time_limit_ms"]
+                    .clone())
+        )
+    });
+    expect_the_host_was_told(findings, host, reason, bound_ms);
+}
+
+/// The gateway's log lines about cuts, and how many of them say the host was
+/// told. Every line names the tool, `bound_ms` and `reason`.
+fn cut_lines(
+    findings: &mut Findings,
+    host: &Host,
+    reason: &str,
+    bound_ms: u64,
+) -> (Vec<String>, usize) {
+    let lines = host.stderr_lines_with(CUT_LOG);
+    for line in &lines {
+        for field in [
+            format!("tool={HOST_TOOL}"),
+            format!("limit_ms={bound_ms}"),
+            format!("reason={reason}"),
+        ] {
+            findings.expect(line.contains(&field), || {
+                format!("a log line lacks {field:?}: {line}")
+            });
+        }
+    }
+    let told = lines
+        .iter()
+        .filter(|line| line.contains("host_told=true"))
+        .count();
+    (lines, told)
+}
+
+/// A call that waits for its dispatch slot behind a call the gateway cuts at
+/// its limit: the row of both registrations. The model calls the tool twice
+/// in one answer and the agent runs one tool call at a time, so the second
+/// call gets the slot when the first is cut, 120 seconds after both were
+/// dispatched. Its own time is used up by then. It is not sent to the host:
+/// the agent is given the timeout for both calls, the host is told of the
+/// one call it was sent, and the log has a line for each.
+fn a_call_queued_behind_a_cut_at_the_limit_is_not_sent(
+    label: &'static str,
+    registration: Registration,
+) {
+    let scratch = scratch(ONE_CALL_AT_A_TIME);
+    let mut host = Host::boot(label, registration, None, &scratch);
+    let mut findings = Findings::default();
+
+    let ticket = host.send_turn_that_calls_the_tool_twice();
+    let log = Arc::clone(&scratch.log);
+    let agent_was_answered = host.serve_until(LIMIT_ROW_WAIT, |_| {
+        !tool_answers_given_to_the_model(&log).is_empty()
+    });
+    assert!(
+        agent_was_answered,
+        "[{label}] the agent got no answer of the tool within {LIMIT_ROW_WAIT:?}\n{}",
+        host.stderr_tail()
+    );
+    // A queued call that is sent after all reaches this host in the moment
+    // the first is cut; give the host's reader the time to have read it.
+    host.serve_until(Duration::from_secs(3), |_| false);
+
+    expect_one_call_reached_the_host(&mut findings, &host, REASON_GATEWAY_LIMIT, LIMIT_MS);
+
+    let timeout = json!({
+        "error": "timeout",
+        "message": format!("Tool '{HOST_TOOL}' timed out after {LIMIT_MS}ms"),
+        "data": { "kind": REASON_GATEWAY_LIMIT, "limit_ms": LIMIT_MS }
+    });
+    let answers = tool_answers_of_the_batch(&scratch.log);
+    findings.expect(
+        answers.len() == 2
+            && answers
+                .iter()
+                .all(|answer| tool_answer_json(answer) == timeout),
+        || {
+            format!(
+                "the agent was not given the gateway's timeout for each of its two calls: \
+                 {answers:?}"
+            )
+        },
+    );
+
+    // One line for the call the host was told of, and one for the call that
+    // was not sent.
+    let (lines, told) = cut_lines(&mut findings, &host, REASON_GATEWAY_LIMIT, LIMIT_MS);
+    findings.expect(lines.len() == 2 && told == 1, || {
+        format!(
+            "the log does not hold one line for the cut call and one for the call that was not \
+             sent: {lines:?}"
+        )
+    });
+
+    let ended = host.turn_end(&ticket);
+    findings.expect(ended == json!("completed"), || {
+        format!("the turn ended {ended}, not completed")
+    });
+    host.shutdown_and_reap();
+    findings.assert_none(&host);
+}
+
+#[test]
+fn a_session_builder_call_queued_behind_a_cut_at_the_limit_is_not_sent() {
+    a_call_queued_behind_a_cut_at_the_limit_is_not_sent(
+        "builder-queued-limit",
+        Registration::SessionBuilder,
+    );
+}
+
+#[test]
+fn an_agent_customizer_call_queued_behind_a_cut_at_the_limit_is_not_sent() {
+    a_call_queued_behind_a_cut_at_the_limit_is_not_sent(
+        "customizer-queued-limit",
+        Registration::AgentCustomizer,
+    );
+}
+
+/// The same behind a call that is cut at the operator's tool timeout: the
+/// row of both registrations. The second call gets its slot when the agent
+/// loop ends the first, two seconds after both were dispatched, and is not
+/// sent to the host. The agent is given the plain tool timeout for both
+/// calls and the host is told of the one call it was sent.
+///
+/// Where the second call's own deadline has passed when it gets the slot,
+/// the agent loop ends it before it reaches the gateway, and the gateway
+/// logs nothing for it. Where a moment of its time is left, the gateway does
+/// not send it and logs that. A gateway that sends a call with a moment left
+/// passes this row only when the first of the two happens.
+fn a_call_queued_behind_a_cut_at_the_operators_tool_timeout_is_not_sent(
+    label: &'static str,
+    registration: Registration,
+) {
+    let scratch = scratch(&format!(
+        "{ONE_CALL_AT_A_TIME}\n[tools.tool_timeouts]\n{HOST_TOOL} = \"{}s\"\n",
+        OPERATOR_TIMEOUT_MS / 1_000
+    ));
+    let mut host = Host::boot(label, registration, None, &scratch);
+    let mut findings = Findings::default();
+
+    let ticket = host.send_turn_that_calls_the_tool_twice();
+    let log = Arc::clone(&scratch.log);
+    let agent_was_answered = host.serve_until(Duration::from_mins(1), |_| {
+        !tool_answers_given_to_the_model(&log).is_empty()
+    });
+    assert!(
+        agent_was_answered,
+        "[{label}] the agent got no answer of the tool within a minute\n{}",
+        host.stderr_tail()
+    );
+    host.serve_until(Duration::from_secs(3), |_| false);
+
+    expect_one_call_reached_the_host(
+        &mut findings,
+        &host,
+        REASON_TOOL_TIMEOUT,
+        OPERATOR_TIMEOUT_MS,
+    );
+
+    let timeout = json!({
+        "error": "timeout",
+        "message": format!("Tool '{HOST_TOOL}' timed out after {OPERATOR_TIMEOUT_MS}ms"),
+    });
+    let answers = tool_answers_of_the_batch(&scratch.log);
+    findings.expect(
+        answers.len() == 2
+            && answers
+                .iter()
+                .all(|answer| tool_answer_json(answer) == timeout),
+        || {
+            format!(
+                "the agent was not given the tool timeout for each of its two calls: {answers:?}"
+            )
+        },
+    );
+
+    // The cut call's line, and at most one more, for a second call the
+    // gateway did not send.
+    let (lines, told) = cut_lines(
+        &mut findings,
+        &host,
+        REASON_TOOL_TIMEOUT,
+        OPERATOR_TIMEOUT_MS,
+    );
+    findings.expect(told == 1 && lines.len() <= 2, || {
+        format!(
+            "the log does not hold the cut call's line and at most one for a call that was not \
+             sent: {lines:?}"
+        )
+    });
+
+    let ended = host.turn_end(&ticket);
+    findings.expect(ended == json!("completed"), || {
+        format!("the turn ended {ended}, not completed")
+    });
+    host.shutdown_and_reap();
+    findings.assert_none(&host);
+}
+
+#[test]
+fn a_session_builder_call_queued_behind_an_operator_cut_is_not_sent() {
+    a_call_queued_behind_a_cut_at_the_operators_tool_timeout_is_not_sent(
+        "builder-queued-operator",
+        Registration::SessionBuilder,
+    );
+}
+
+#[test]
+fn an_agent_customizer_call_queued_behind_an_operator_cut_is_not_sent() {
+    a_call_queued_behind_a_cut_at_the_operators_tool_timeout_is_not_sent(
+        "customizer-queued-operator",
         Registration::AgentCustomizer,
     );
 }

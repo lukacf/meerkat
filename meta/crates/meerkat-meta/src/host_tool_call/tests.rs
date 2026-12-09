@@ -264,3 +264,148 @@ fn the_notification_names_the_call_and_the_bound() {
         })
     );
 }
+
+/// A bridge that records what it is asked to send. It answers with
+/// `answer`, and never answers when it has none: the host is still at work.
+#[derive(Default)]
+struct AskedBridge {
+    asked: Mutex<Vec<(String, Value)>>,
+    answer: Option<Value>,
+}
+
+impl AskedBridge {
+    fn answering(answer: Value) -> Self {
+        Self {
+            asked: Mutex::default(),
+            answer: Some(answer),
+        }
+    }
+
+    fn asked(&self) -> Vec<(String, Value)> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl crate::identity_first::gateway_bridges::CallbackBridge for AskedBridge {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((method.to_string(), params));
+        match &self.answer {
+            Some(answer) => Ok(answer.clone()),
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// How long a row gives a call that has to end without waiting for the
+/// host.
+const WITHOUT_WAITING: Duration = Duration::from_secs(2);
+
+/// A call can reach its bridge as its time ends: it waited for a dispatch
+/// slot behind a call that ran into the same bound. With a millisecond left
+/// of the gateway's limit it is not sent. The host is asked nothing, and
+/// the call ends with the gateway's own cut.
+#[tokio::test]
+async fn a_call_with_a_millisecond_left_of_the_gateways_limit_is_not_sent() {
+    let plan = plan_of(vec![ToolDeadlineContributor::finite(
+        ToolDeadlineOwner::CoreToolDispatch,
+        Duration::from_mins(10),
+    )]);
+    let bounds = HostToolCallBounds::of_plan(
+        &started_ago(HOST_TOOL_CALL_TIME_LIMIT - Duration::from_millis(1)),
+        &plan,
+    );
+    let bridge = AskedBridge::default();
+    let ended = tokio::time::timeout(
+        WITHOUT_WAITING,
+        call_over_request_only_bridge(&bridge, "build-1", "slow", json!({}), bounds),
+    )
+    .await;
+    assert!(
+        bridge.asked().is_empty(),
+        "a call with a millisecond left of the gateway's limit was sent to the host: {:?}",
+        bridge.asked()
+    );
+    assert!(
+        matches!(&ended, Ok(Err(HostToolCallFailure::Cut(cut))) if *cut == bounds.own_cut()),
+        "{ended:?}"
+    );
+}
+
+/// The same under an operator's shorter tool timeout: with a millisecond
+/// left of it the call is not sent, and it ends with the cut of that bound.
+#[tokio::test]
+async fn a_call_with_a_millisecond_left_of_an_operators_tool_timeout_is_not_sent() {
+    let operator = Duration::from_secs(2);
+    let plan = plan_of(vec![ToolDeadlineContributor::per_tool_override(
+        ToolDeadlineOwner::CoreToolDispatch,
+        operator,
+    )]);
+    let bounds =
+        HostToolCallBounds::of_plan(&started_ago(operator - Duration::from_millis(1)), &plan);
+    let bridge = AskedBridge::default();
+    let ended = tokio::time::timeout(
+        WITHOUT_WAITING,
+        call_over_request_only_bridge(&bridge, "build-1", "slow", json!({}), bounds),
+    )
+    .await;
+    assert!(
+        bridge.asked().is_empty(),
+        "a call with a millisecond left of the operator's tool timeout was sent to the host: {:?}",
+        bridge.asked()
+    );
+    let tool_timeout = HostToolCallCut {
+        reason: HostToolCallCutReason::ToolTimeout,
+        limit: operator,
+    };
+    assert!(
+        matches!(&ended, Ok(Err(HostToolCallFailure::Cut(cut))) if *cut == tool_timeout),
+        "{ended:?}"
+    );
+}
+
+/// A call with half its bound left is sent, under either kind of bound, and
+/// names what it has left.
+#[tokio::test]
+async fn a_call_with_half_its_bound_left_is_sent() {
+    for (contributor, bound) in [
+        (
+            ToolDeadlineContributor::finite(
+                ToolDeadlineOwner::CoreToolDispatch,
+                Duration::from_mins(10),
+            ),
+            HOST_TOOL_CALL_TIME_LIMIT,
+        ),
+        (
+            ToolDeadlineContributor::per_tool_override(
+                ToolDeadlineOwner::CoreToolDispatch,
+                Duration::from_secs(2),
+            ),
+            Duration::from_secs(2),
+        ),
+    ] {
+        let plan = plan_of(vec![contributor]);
+        let bounds = HostToolCallBounds::of_plan(&started_ago(bound / 2), &plan);
+        let bridge = AskedBridge::answering(json!({"content": "done"}));
+        let answer =
+            call_over_request_only_bridge(&bridge, "build-1", "slow", json!({}), bounds).await;
+        assert!(
+            matches!(&answer, Ok(value) if *value == json!({"content": "done"})),
+            "{answer:?}"
+        );
+        let asked = bridge.asked();
+        let [(method, params)] = asked.as_slice() else {
+            panic!("one request to the host: {asked:?}");
+        };
+        assert_eq!(method, "callback/call_tool");
+        let half = duration_ms(bound / 2);
+        let left = params["time_limit_ms"].as_u64().expect("time_limit_ms");
+        assert!(
+            (half - half / 4..=half).contains(&left),
+            "the call names about half of its {bound:?} bound: {left} ms"
+        );
+    }
+}

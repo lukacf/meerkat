@@ -6936,7 +6936,11 @@ pub fn verify_physical_head_retains_boundary_prefix_for_runtime_in_txn(
 /// other check is the same, the comparison of the boundary's verified row
 /// prefix with the head's included.
 ///
-/// A verification of another head in the boundary's place is refused.
+/// A verification of another head in the boundary's place is refused. The
+/// function can tell no more than that: a verification of the same head made
+/// in another transaction, or made of it as the physical head, carries the
+/// same commitments. The caller owes both, by handing in what
+/// [`verify_runtime_boundary_head_canonical_in_txn`] answered in `tx`.
 #[doc(hidden)]
 pub fn verify_physical_head_retains_verified_boundary_prefix_for_runtime_in_txn(
     tx: &Transaction<'_>,
@@ -14082,6 +14086,134 @@ mod tests {
             matches!(error, SessionStoreError::Corrupted(ref id) if id == session.id()),
             "unexpected refusal: {error:?}"
         );
+    }
+
+    // The lineage replay takes the history replay's tail only where both
+    // stand at the same count. A rotated anchor written before 0.8.51 also
+    // sealed the live tail after its edge's result. With no rewrite after
+    // it, the history replay's tail starts at the edge's result and the
+    // lineage replay stands one row later, at the anchor's end, so the
+    // lineage replay reads its own tail. First right after the rotation,
+    // where the released anchor is the head's current anchor, then with
+    // turns appended: each appended row is fetched once by each pass, and
+    // the head's strand, which has no link, is not resolved a second time.
+    #[tokio::test]
+    async fn an_anchor_that_seals_rows_past_its_edge_result_keeps_its_own_tail_read() {
+        let (_dir, store) = temp_store();
+        let interval = usize::try_from(SESSION_ROW_LINEAGE_REBASE_INTERVAL).expect("interval");
+        // The rotation lands on rewrite `interval`, and no rewrite follows.
+        let session = rewrite_cycles_with_live_tail(&store, interval, None).await;
+        let head = incremental(&store)
+            .load_head(session.id())
+            .await
+            .expect("load head")
+            .expect("head");
+        let anchor = head.row_lineage_anchor.clone().expect("anchor");
+        assert_eq!(
+            anchor.rewrite_count(),
+            head.rewrite_count,
+            "no rewrite follows the anchor"
+        );
+        assert_eq!(
+            anchor.message_count() + 1,
+            head.message_count,
+            "the rotating mutation persisted one live-tail row"
+        );
+        // Rebuild the released shape: the anchor sealed that live-tail row
+        // too.
+        let released_count = anchor.message_count() + 1;
+        let anchor_strand = anchor.strand().clone();
+        let replay_head = head.clone();
+        let anchor_rows = store
+            .in_read_txn(move |tx| {
+                let roots = [anchor_strand.clone(), replay_head.strand.clone()];
+                let links =
+                    bounded_strand_links_for_roots_in_txn(tx, &replay_head.id, &roots, usize::MAX)?;
+                resolve_strand_bytes_in_txn(
+                    tx,
+                    &replay_head.id,
+                    &anchor_strand,
+                    0..released_count,
+                    &links,
+                )
+            })
+            .await
+            .expect("anchor strand rows");
+        let tail_row = anchor_rows.last().expect("tail row").clone();
+        let mut head_json = serde_json::to_value(&head).expect("head json");
+        let released_anchor = head_json
+            .get_mut("row_lineage_anchor")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("anchor object");
+        released_anchor.insert(
+            "message_count".to_string(),
+            serde_json::json!(released_count),
+        );
+        released_anchor.insert(
+            "materialized_prefix".to_string(),
+            serde_json::to_value(
+                SessionMessageRowPrefixAccumulator::from_serialized_rows(&anchor_rows)
+                    .expect("flat prefix"),
+            )
+            .expect("flat prefix json"),
+        );
+        released_anchor.insert(
+            "prefix".to_string(),
+            serde_json::to_value(
+                anchor
+                    .prefix()
+                    .extend_serialized_rows(std::slice::from_ref(&tail_row))
+                    .expect("lineage prefix"),
+            )
+            .expect("lineage prefix json"),
+        );
+        let released_head: SessionHead =
+            serde_json::from_value(head_json).expect("decode released head");
+        let released_bytes = serde_json::to_vec(&released_head).expect("released head bytes");
+        let released_token = session_head_cas_token(&released_head).expect("released head token");
+        let connection = open_connection(store.path()).expect("open store");
+        connection
+            .execute(
+                "UPDATE session_heads SET head_json = ?1, cas_token = ?2 WHERE session_id = ?3",
+                params![released_bytes, released_token, session.id().to_string()],
+            )
+            .expect("write the released head");
+        drop(connection);
+
+        // Right after the rotation the released anchor is the head's current
+        // anchor, and no row follows it.
+        let (at_rotation, at_rotation_reads) = one_verification_reads(&store, session.id()).await;
+        let sealed = at_rotation.row_lineage_anchor.as_ref().expect("anchor");
+        assert_eq!(sealed.message_count(), released_count);
+        assert_eq!(sealed.message_count(), at_rotation.message_count);
+        let loaded = store
+            .load(session.id())
+            .await
+            .expect("cold load at the rotation")
+            .expect("session present");
+        assert_eq!(loaded.messages(), session.messages());
+
+        // With turns appended the released anchor ends before the head, one
+        // row past its edge's result.
+        let mut session = loaded;
+        append_ordinary_turns(&store, &mut session, 3).await;
+        let (appended, appended_reads) = one_verification_reads(&store, session.id()).await;
+        let sealed = appended.row_lineage_anchor.as_ref().expect("anchor");
+        assert_eq!(sealed.rewrite_count(), appended.rewrite_count);
+        assert_eq!(sealed.message_count(), released_count);
+        assert_eq!(sealed.message_count() + 3, appended.message_count);
+        assert_eq!(
+            appended_reads.strand_rows,
+            at_rotation_reads.strand_rows + 2 * 3,
+            "each appended row is fetched once by the history replay and once by the lineage \
+             replay's own read, and no row a third time"
+        );
+        let reloaded = store
+            .load(session.id())
+            .await
+            .expect("cold load after the appended turns")
+            .expect("session present");
+        assert_eq!(reloaded.messages(), session.messages());
     }
 
     // A resume with a run in flight verifies the runtime boundary and then

@@ -8491,7 +8491,10 @@ export class MobHandle {
    *
    * When the host's address took the revoke and no usable answer came, the
    * outcome is not known and this throws `MobHostOutcomeUncertainError`: the
-   * mob's actor has stopped until the gateway is started again.
+   * mob's actor has stopped. The gateway that is started again sends the
+   * revoke again itself, and the mob runs once the host answers it or
+   * nothing listens at the host's address. While the host takes connections
+   * and does not answer, the mob does not run.
    *
    * The gateway waits for a bound host to end its members before it answers,
    * so the transport waits at least 150 seconds for this answer. A caller

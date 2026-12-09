@@ -7628,17 +7628,25 @@ outcome is not known:
 - Sends, wakes, retires and host changes are refused until the gateway is
   started again, and the gateway does not complete its own shutdown.
 
-After the gateway is started again the mob runs. What it then holds depends
-on the command.
+Start the gateway again. What the mob then holds, and whether it runs,
+depends on the command.
 
 A revoke: the host stayed listed `bound` in the stopped process, since
 nothing said the binding ended. The gateway that is started again sends the
-revoke again itself; once the host has answered it the host is no longer
-listed, and it can be bound again.
+revoke again itself, and what follows depends on the host at that start:
 
-A bind: the host is listed `requested` and the bind is unfinished. A
-`revoke` of it is refused. What settles it is a `bind` of the same host at
-the same address, with the descriptor the host holds now:
+- The host answers: it is no longer listed, and it can be bound again.
+- Nothing listens at the host's address: the mob runs, the host stays
+  listed `bound` and the revoke stays owed, as after a refused revoke.
+- The host still takes connections and does not answer (a process that
+  hangs): the mob does not run. About 30 seconds after the start the
+  outcome is not known again, and so at every start for as long as the host
+  hangs. End the hung host process: its address then refuses the
+  connection, and the next start is the case before this one.
+
+A bind: the mob runs, the host is listed `requested` and the bind is
+unfinished. A `revoke` of it is refused. What settles it is a `bind` of the
+same host at the same address, with the descriptor the host holds now:
 
 - The host took the first bind: the `bind` answers that binding, and the
   host is `bound`.

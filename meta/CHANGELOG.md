@@ -391,7 +391,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `mob_host_command_outcome_uncertain` (`MobHostOutcomeUncertainError` in
     both SDKs), and the mob's actor has stopped until the gateway is
     started again. A bind of the same host at the same address then
-    settles it.
+    settles a bind. A revoke is sent again by the gateway that is started
+    again; while the host still takes connections and does not answer,
+    the mob does not run.
   - A binding is the mob's durable state: a gateway started again on the
     same state directory lists the hosts as the mob left them.
   - The SDK transports wait at least 90 seconds for the answer of a bind

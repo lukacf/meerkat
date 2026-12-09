@@ -1441,12 +1441,15 @@ was refused or is unfinished, has `null` for all of them.
   `actorStopped` is `true`. The mob's actor has stopped: `hosts()` and
   `listMembers()` still answer, sends and host changes are refused, and
   `shutdown()` rejects because the gateway cannot complete its own. Start
-  the gateway again. After a bind the host is then listed as `requested`,
-  and a bind of the same host at the same address, with the descriptor it
-  holds now, settles it. After a revoke the gateway sends the revoke again
-  itself and the host leaves the listing. See
+  the gateway again. After a bind the mob runs, the host is listed as
+  `requested`, and a bind of the same host at the same address, with the
+  descriptor it holds now, settles it. After a revoke the gateway sends the
+  revoke again itself: once the host answers it, the host leaves the
+  listing; while nothing listens at the host's address, the mob runs and the
+  revoke stays owed; while the host takes connections and does not answer,
+  the mob does not run. See
   [When the outcome is not known](/api/rpc#when-the-outcome-is-not-known)
-  for what to do when the host is gone.
+  for what to do when the host is gone or hangs.
 
 ```typescript
 import { MobHostOutcomeUncertainError, RpcError } from "@rkat/meta-sdk";

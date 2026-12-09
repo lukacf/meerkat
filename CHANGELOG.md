@@ -618,6 +618,106 @@ them.
   create left nothing or everything. The stored events, their order and
   their cursors are unchanged.
 
+- `meerkat-mob`, `meerkat-comms`: binding a mob to a member host whose
+  address takes no connection no longer stops the mob. When the descriptor
+  given to `rkat mob bind-host` (`mob/bind_host`, `MobHandle::bind_host`)
+  named an address at which nothing listened, a host that did not answer, or
+  an address with no port, the mob's actor stopped: the bind answered
+  "BindHost outcome ... is uncertain after request send", every later command
+  of that mob was refused, and so were its members' sends, retirements and
+  wakes, until the process was restarted. A retry after the restart stopped
+  the mob again, and so did `revoke_host` of a bound host that was down.
+  Nothing had been sent in any of these cases. The comms runtime answered a
+  send that never connected exactly as it answers a frame that was written
+  and not acknowledged, and a mob treats a command with such an outcome as
+  one its receiver may have applied.
+
+  A send that never held a connection to its receiver's address is now told
+  apart: the dial failed, it was still waiting when the send's wait ended,
+  or the address is one that is never dialled. The wait is 30 seconds, the
+  default `ack_timeout_secs`, which a mob's bridge to its hosts and external
+  members always uses. This holds for every command a mob sends to a member
+  host or to an external member, not for a bind and a revoke alone: they
+  all travel the same way, and one whose send made no connection is now
+  reported as not sent where it was reported as possibly delivered. Three
+  kinds of command act on the difference. Every other command fails as it
+  did, and names the transport error where it named an ambiguous delivery.
+
+  - A bind or a revoke of a host is refused with the new
+    `MobError::HostUnreachable` (wire code `host_unavailable` with the host
+    in `details.host` and the address in the message; JSON-RPC code -32026,
+    `rkat` exit status 46), and the mob keeps running. A bind leaves its
+    window `requested`: the same bind can be repeated, and `revoke_host`
+    clears the window. A host with no member of the mob placed on it can
+    also be bound at its right address straight away; a host that was
+    revoked while members were still placed on it keeps the address of the
+    bind after the revoke until that bind commits or `revoke_host` is run.
+    The `requested` entry of a refused bind is not kept across a restart of
+    the controlling process. A retry of a bind that an earlier attempt left
+    uncertain is refused the same way when it reaches nobody, and leaves
+    that attempt's record as it was.
+  - A spawn of an external member whose address takes no connection fails
+    with the transport error ("no connection was made"). The trust
+    installed for it is rolled back and the reservation of its peer id is
+    released, so the same spawn can be made again. It ended as an uncertain
+    cleanup before, which stopped the mob's actor.
+  - A destroy of a mob with a bound host that is down answers incomplete,
+    naming the host's refused revoke, and the same destroy goes through
+    once the host answers at its address. It stopped the mob's actor before.
+
+  A refused revoke is not undone. The host stays bound and the revoke stays
+  started, and until it has gone through the mob treats the host as being
+  revoked: a bind of that host is refused ("has unconfirmed revoke
+  operation"), a supervisor rotation and a destroy, reset or complete of the
+  mob are refused as unfinished, and live-channel operations for the members
+  placed on that host are refused. Run the same revoke again once the host
+  answers at its address. A restart of the controlling mob takes a started
+  revoke up again with nobody asking, as before. While the host stays
+  unreachable its tries now pause longer and longer, up to one minute, so
+  that they do not keep the mob's actor busy; after any other failure they
+  pause at most two seconds, as they did. No command gives a started revoke
+  up.
+
+  A first bind that the host refuses because it is already bound for the
+  mob's id by another supervisor (`AlreadyBound`) no longer stops the mob
+  either. The host changed nothing, so the bind is answered with the host's
+  rejection like a wrong token, the host stays `requested` and `revoke_host`
+  clears it. Once the other binding has ended a retry can be refused as
+  stale (`stale_fence`), with the mob still running: clear the entry with
+  `revoke_host` and bind again, which asks the next generation.
+
+  What does not change: a bind or a revoke that the host's address took and
+  that got no usable answer still has an uncertain outcome, and the mob's
+  actor still stops until a restart. So does one whose own deadline (60
+  seconds for a bind, 120 for a revoke) ends while it is in flight, and so
+  does every rejection of a bind that an earlier attempt left unfinished.
+  This is the case the stop exists for: the host may have applied the
+  command, and after the restart the same command, sent again, is answered
+  by the host from what it recorded, which settles it. Until then
+  `mob hosts` lists the host of an uncertain bind as `requested`. The reply
+  of such a bind, revoke or rebind now says so in its data: the new
+  `MobError::HostCommandOutcomeUncertain` carries `kind`
+  `mob_host_command_outcome_uncertain`, `command` (`bind_host`,
+  `revoke_host` or `rebind_host`), `host_id` and `actor_stopped`. Its text
+  loses the `internal error: ` prefix and is otherwise unchanged, and it has
+  no error code of its own.
+
+  In `meerkat-comms` only the exact-correlation peer requests change
+  (`CommsRuntime::send_peer_request_with_id`,
+  `send_peer_request_with_id_before`, `send_peer_request_at_endpoint`,
+  `send_peer_request_at_endpoint_with_id` and
+  `send_peer_request_at_endpoint_with_id_before`): a send that never held a
+  connection answers `SendError::Transport` and the request is closed in the
+  session's machine, where it answered `SendError::AmbiguousDelivery` and
+  stayed sent. They are the sends a mob's bridge makes every command with,
+  which is how the change reaches all of them. Every other send answers what
+  it did: `CommsCommand` through `send`, the REST, JSON-RPC and MCP sends and
+  an agent's send tools still report a peer that cannot be connected to as
+  `send_ambiguous`. That is by decision: the answer is documented and
+  callers match on it, and changing it for every send is a breaking change
+  of its own. No wire type changes; `MobError` is non-exhaustive and gains
+  two variants, and `MobHostCommand` is new.
+
 - A voice channel keeps working after the provider hands over a request on
   a user turn that holds no words. The voice provider opens a user turn for
   every piece of input transcript, also one without words (a lone space
@@ -1036,6 +1136,19 @@ them.
   nothing kept. A store whose acquire answers at its first poll is not
   dropped and is not affected. Run the chapter against your store before
   you upgrade.
+
+- A mob that holds an unfinished host bind. With an earlier release a bind
+  to an address that took no connection stopped the mob and left the bind
+  recorded as started. That record survives the upgrade: `mob hosts` lists
+  the host as `requested`, and until the bind is finished a `revoke-host`
+  of that host, a bind of it at another address, a destroy, reset or
+  complete of the mob and a supervisor rotation are refused as unfinished.
+  Other hosts can be bound and the mob's members work. Repeating the bind
+  no longer stops the mob while its address takes no connection: it is
+  refused with `host_unavailable`. The record is closed by the same bind
+  reaching the host. If the address was right and the host was down, start
+  the host and run the same `bind-host` again: it commits. A bind whose
+  recorded address was never the host's cannot be given up in this release.
 
 ## [0.9.21] - 2026-12-07
 

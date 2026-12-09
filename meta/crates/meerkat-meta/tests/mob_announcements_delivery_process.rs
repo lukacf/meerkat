@@ -5177,6 +5177,15 @@ fn a_candidate_launch_over_a_published_first_start_makes_no_store_and_changes_no
     }
     candidate.shutdown_and_reap();
 
+    // Three stores of the directory still hold pages in their `-wal` file
+    // after the release's clean stop (continuity, the Console log and the
+    // metadata store), and a candidate launch of this build leaves those
+    // files as they are. Were a launch to close its last connection to one
+    // of them, SQLite would copy the pages into the store's file and remove
+    // the log: the checkpoint the configuration reference describes for a
+    // candidate (the file's bytes change, its rows and schema do not). The
+    // list below does not cover it, so a difference of that kind here is
+    // that checkpoint and not a new write.
     let after = DirectoryState::read(&state);
     let differences = before.differences(&after);
     let mut undocumented = Vec::new();

@@ -1467,7 +1467,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     row's `context` or initial message has such a key or such nesting is
     refused whole, with the row and the fault named, and no row of it is
     registered. This is the check for a provider in process, whose answer
-    passes no line.
+    passes no line;
+  - the ledger's writer, for the typed call a host in process makes
+    (`MetaRuntimeHandle::memory_index`, `UnifiedRuntime::memory_index`):
+    an assertion's `metadata` with such a key, or nested more than 96
+    deep counted alone, fails the call with its typed error
+    (`MemoryIndexError::BackendPersistFailed`, whose text names the
+    fault), and nothing is indexed or written. A request through the
+    doors is refused before it reaches the writer.
 - A shell command that was in flight when a stdio gateway was killed is not
   run a second time. The stdio gateway (`rpc_gateway`, the one the SDKs
   start) kept no record of the processes its members' tools start. The

@@ -330,6 +330,13 @@ deep, is refused whole, and no row of it is registered. For a provider in
 process the refusal names the row; an answer that arrives as a line is
 refused as a line is.
 
+The ledger's writer checks an assertion's `metadata` itself, for a host in
+process that calls it with a typed request and so passes no door
+(`MetaRuntimeHandle::memory_index`, `UnifiedRuntime::memory_index`): with
+such a key, or nested more than 96 deep counted alone, the call fails with
+its typed error (`MemoryIndexError::BackendPersistFailed`) and nothing is
+indexed or written.
+
 ### Addressing a mob
 
 A request names the mob it is for with a top-level `mob_id` in its `params`.

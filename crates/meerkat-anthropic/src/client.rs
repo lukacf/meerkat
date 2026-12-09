@@ -4924,7 +4924,7 @@ mod tests {
             (
                 "the result was kept as text",
                 intact_use.clone(),
-                kept_as_text.clone(),
+                kept_as_text,
             ),
         ] {
             let assistant_msg = Message::BlockAssistant(BlockAssistantMessage {

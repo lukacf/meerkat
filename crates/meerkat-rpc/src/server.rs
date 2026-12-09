@@ -4639,6 +4639,87 @@ mod tests {
         }
     }
 
+    /// A request line whose arrays and objects nest deeper than a value is
+    /// kept is refused where the line enters, before it is parsed: it is
+    /// answered as an invalid request under the request's own id, with the
+    /// bound named and nothing of the line. The depth is that of the whole
+    /// line. A line nested to the bound reaches its method, and the
+    /// connection goes on serving.
+    #[tokio::test]
+    async fn a_request_line_nested_past_the_bound_is_refused_under_its_id_before_it_is_parsed() {
+        /// The deepest nesting of arrays and objects that is taken.
+        const NESTING_BOUND: usize = 96;
+
+        /// An event's payload such that the request line around it nests
+        /// `depth` deep: the line's object, its params, the payload's
+        /// object, and arrays in it.
+        fn payload_for_a_line_nested(depth: usize) -> String {
+            format!(
+                "{{\"rows\":{}1{}}}",
+                "[".repeat(depth - 3),
+                "]".repeat(depth - 3)
+            )
+        }
+
+        let temp = tempfile::tempdir().expect("test tempdir");
+        let (runtime, config_store) = build_test_runtime(&temp);
+        let mut connection = ServedConnection::open(&runtime, &config_store);
+
+        for (index, depth) in [NESTING_BOUND + 1, 126, 127, 128, 400]
+            .into_iter()
+            .enumerate()
+        {
+            let id = 300 + index as i64;
+            connection
+                .write(&event_line(id, &payload_for_a_line_nested(depth)))
+                .await
+                .unwrap();
+            let answer = connection
+                .await_answer_to(id, ANSWER_WAIT)
+                .await
+                .unwrap_or_else(|| {
+                    panic!(
+                        "nested {depth} deep: no answer under the request's id; the server wrote {:?}",
+                        connection.answers()
+                    )
+                });
+            assert_eq!(
+                answer["error"]["code"],
+                crate::error::INVALID_REQUEST,
+                "nested {depth} deep: {answer}"
+            );
+            let said = answer.to_string();
+            assert!(
+                said.contains(&format!(
+                    "arrays and objects nested more than {NESTING_BOUND} deep"
+                )),
+                "nested {depth} deep: the answer names the bound: {said}"
+            );
+            assert!(
+                !said.contains("[["),
+                "nested {depth} deep: the answer holds nothing of the line: {said}"
+            );
+        }
+
+        connection
+            .write(&event_line(399, &payload_for_a_line_nested(NESTING_BOUND)))
+            .await
+            .unwrap();
+        let answer = connection
+            .await_answer_to(399, ANSWER_WAIT)
+            .await
+            .expect("a line nested to the bound is answered under its id");
+        assert!(
+            !answer.to_string().contains("nested more than"),
+            "a line nested to the bound is not refused for its nesting: {answer}"
+        );
+        assert_ne!(
+            answer["error"]["code"],
+            crate::error::PARSE_ERROR,
+            "a line nested to the bound is parsed: {answer}"
+        );
+    }
+
     /// A notification that uses such a key gets no answer, as any
     /// notification, and nothing with a null id is written for it; the
     /// request after it is served.

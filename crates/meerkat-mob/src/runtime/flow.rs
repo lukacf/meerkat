@@ -3525,6 +3525,78 @@ mod completed_output_value_tests {
             .expect("a text-format step keeps its raw text");
         assert_eq!(kept, serde_json::json!(raw));
     }
+
+    /// An output whose arrays and objects nest deeper than a value is kept
+    /// is the step's output fault, the one malformed JSON gets, on both arms
+    /// (a structured output, and the member's text read as JSON, bare or in
+    /// a code fence) and where a recovered step's output is taken. The fault
+    /// names the bound. An output nested to the bound is taken on both arms.
+    #[test]
+    fn an_output_nested_past_the_bound_is_the_malformed_output_fault() {
+        /// The deepest nesting of arrays and objects that is taken.
+        const NESTING_BOUND: usize = 96;
+
+        /// An output, as JSON text, whose arrays and objects nest `depth`
+        /// deep.
+        fn output_nested(depth: usize) -> String {
+            format!(
+                "{{\"rows\":{}1{}}}",
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            )
+        }
+
+        let step_id = StepId::from("step-1");
+        let target = AgentIdentity::from("worker-1");
+        let names_the_bound = format!("arrays and objects nested more than {NESTING_BOUND} deep");
+
+        let text = output_nested(NESTING_BOUND);
+        let expected: serde_json::Value = serde_json::from_str(&text).expect("the text is JSON");
+        for (case, raw, structured_output) in [
+            ("a structured output", "ignored", Some(expected.clone())),
+            ("the member's text", text.as_str(), None),
+        ] {
+            let value = completed_output_value(
+                raw,
+                structured_output,
+                &step_id,
+                &target,
+                &StepOutputFormat::Json,
+            )
+            .expect(case);
+            assert_eq!(value, expected, "{case}");
+        }
+
+        let text = output_nested(NESTING_BOUND + 1);
+        let fenced = format!("```json\n{text}\n```");
+        let structured: serde_json::Value = serde_json::from_str(&text).expect("the text is JSON");
+        for (case, raw, structured_output) in [
+            ("a structured output", "ignored", Some(structured)),
+            ("the member's text", text.as_str(), None),
+            ("the member's text in a code fence", fenced.as_str(), None),
+        ] {
+            let fault = completed_output_value(
+                raw,
+                structured_output,
+                &step_id,
+                &target,
+                &StepOutputFormat::Json,
+            )
+            .expect_err(case);
+            let said = fault.to_string();
+            assert!(said.contains(&names_the_bound), "{case}: {said}");
+        }
+
+        let recovered = super::recovered_completed_output_value(
+            &text,
+            None,
+            &step_id,
+            &target,
+            &StepOutputFormat::Json,
+        )
+        .expect_err("a recovered step's output is checked too");
+        assert!(recovered.contains(&names_the_bound), "{recovered}");
+    }
 }
 
 #[cfg(test)]

@@ -227,4 +227,48 @@ mod tests {
             assert_eq!(RefusedJsonRpcLine::of(&line), None, "{line}");
         }
     }
+
+    /// A line whose arrays and objects nest deeper than a value is kept is
+    /// refused like one with a reserved key: a request is answered as an
+    /// invalid request under its own id, with the bound named and nothing
+    /// of the line. The probe reads the id of a line however deep the line
+    /// nests. A line nested to the bound is not refused.
+    #[test]
+    fn a_line_nested_past_the_bound_is_refused_under_its_own_id() {
+        /// The deepest nesting of arrays and objects that is taken.
+        const NESTING_BOUND: usize = 96;
+
+        /// A request line that nests `depth` deep: the line's object and
+        /// arrays in its params.
+        fn line_nested(depth: usize) -> String {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":7,"method":"m","params":{}1{}}}"#,
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            )
+        }
+
+        assert_eq!(RefusedJsonRpcLine::of(&line_nested(NESTING_BOUND)), None);
+        for depth in [NESTING_BOUND + 1, 128, 100_000] {
+            let refused = RefusedJsonRpcLine::of(&line_nested(depth))
+                .unwrap_or_else(|| panic!("a line nested {depth} deep is refused"));
+            assert_eq!(
+                refused.kind(),
+                RefusedJsonRpcLineKind::Request,
+                "nested {depth} deep"
+            );
+            assert_eq!(refused.id(), Some(&json!(7)), "nested {depth} deep");
+            let answer = refused.answer().expect("a request is answered");
+            assert_eq!(answer["id"], json!(7), "nested {depth} deep");
+            assert_eq!(answer["error"]["code"], -32600, "nested {depth} deep");
+            let said = answer.to_string();
+            assert!(
+                said.contains(&format!(
+                    "arrays and objects nested more than {NESTING_BOUND} deep"
+                )),
+                "nested {depth} deep: {said}"
+            );
+            assert!(!said.contains("[["), "nested {depth} deep: {said}");
+        }
+    }
 }

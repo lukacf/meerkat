@@ -1921,6 +1921,51 @@ mod tests {
         .expect("arguments that only resemble such a key are taken");
     }
 
+    /// A call whose arguments nest arrays and objects deeper than a value
+    /// is kept is refused where it enters this surface, whatever the tool:
+    /// the answer is the invalid-params error and names the bound.
+    /// Arguments nested to the bound are taken as before.
+    #[tokio::test]
+    async fn a_public_call_whose_arguments_nest_past_the_bound_is_refused_where_it_enters() {
+        /// The deepest nesting of arrays and objects that is taken.
+        const NESTING_BOUND: usize = 96;
+
+        /// Arguments whose arrays and objects nest `depth` deep: the
+        /// arguments' object, a flow's parameters, and arrays in them.
+        fn arguments_nested(depth: usize) -> serde_json::Value {
+            let mut value = json!(1);
+            for _ in 2..depth {
+                value = serde_json::Value::Array(vec![value]);
+            }
+            json!({ "params": { "rows": value } })
+        }
+
+        let state = MobMcpState::new_in_memory();
+        for name in [
+            "meerkat_mob_flow_run",
+            "meerkat_mob_list",
+            "a_tool_this_surface_does_not_have",
+        ] {
+            let arguments = arguments_nested(NESTING_BOUND + 1);
+            let error = match handle_public_tools_call(&state, name, &arguments).await {
+                Err(error) => error,
+                Ok(answer) => panic!("{name}: the call is refused, not run: {answer}"),
+            };
+            assert_eq!(error.code, -32602, "{name}: {}", error.message);
+            assert!(
+                error.message.contains(&format!(
+                    "arrays and objects nested more than {NESTING_BOUND} deep"
+                )),
+                "{name}: the answer names the bound: {}",
+                error.message
+            );
+        }
+
+        handle_public_tools_call(&state, "meerkat_mob_list", &arguments_nested(NESTING_BOUND))
+            .await
+            .expect("arguments nested to the bound are taken");
+    }
+
     /// W4 laundering ratchet: after the §17.4 sweep, every remaining
     /// string-laundering `invalid_params` site in this file is a payload
     /// serialize (`serde_json::to_value`) or boundary identity-resolve

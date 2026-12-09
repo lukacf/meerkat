@@ -321,18 +321,30 @@ async def _scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterat
         await chat.stop()
 
 
+def _answer(result: SessionToolResult) -> dict[str, Any]:
+    """What a successful resource tool call answered: the data of the one
+    structured block the session's history holds for it."""
+    assert not result.is_error, result.content
+    assert isinstance(result.content, list), result.content
+    structured = [
+        block
+        for block in result.content
+        if isinstance(block, dict) and block.get("type") == "structured"
+    ]
+    assert len(structured) == 1, result.content
+    data = structured[0]["data"]
+    assert isinstance(data, dict), result.content
+    return data
+
+
 def _listed(result: SessionToolResult) -> list[str]:
     """The paths a successful ``skill_list_resources`` call listed."""
-    assert not result.is_error, result.content
-    assert isinstance(result.content, str), result.content
-    return [artifact["path"] for artifact in json.loads(result.content)["artifacts"]]
+    return [artifact["path"] for artifact in _answer(result)["artifacts"]]
 
 
 def _read(result: SessionToolResult) -> str:
     """The text a successful ``skill_read_resource`` call read."""
-    assert not result.is_error, result.content
-    assert isinstance(result.content, str), result.content
-    content: str = json.loads(result.content)["artifact"]["content"]
+    content: str = _answer(result)["artifact"]["content"]
     return content
 
 

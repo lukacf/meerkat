@@ -6154,7 +6154,7 @@ variant also carries a `message`.
 | `member_retiring` | The member is being retired | no |
 | `mob_not_running` | The member's mob is stopped, completed or destroyed. A live member of a stopped mob answers the same way | yes, after the mob resumes |
 | `admission_closed` | The member's mob is shutting down | yes, after a restart |
-| `wake_timed_out` | The sender's `ack_timeout_secs`, or the mob's wake bound, ended before the member was ready | yes |
+| `wake_timed_out` | The sender's `ack_timeout_secs`, or the mob's wake bound, ended before the member was ready; or the member's readiness check at a mob start or an explicit resume did not finish within its five seconds, which leaves the member dormant with its session kept, not broken: the next delivery wakes it, and so does the mob's own retry where the member owes its boot work | yes |
 | `mob_unavailable` | The member's mob actor exited while the wake waited | yes, after a restart |
 | `materialization_lost` | The member was woken, but its inbox was gone again before the hand-off | yes |
 | `non_authoritative_composition` | The member belongs to a candidate composition, which never materializes members | no |

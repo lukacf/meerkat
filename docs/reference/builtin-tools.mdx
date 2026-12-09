@@ -363,6 +363,15 @@ resolution per requested name. Rejection reasons are `unknown_key`,
 Already staged or visible names are successful no-ops. Accepted loads take
 effect at the next boundary, not during the current tool call.
 
+A Rust host's own tool source that lists a tool as deferrable
+(`ToolCatalogEntry::session_deferred`) must put the same provenance on the
+tool's definition as on its catalog entry. Where the definition carries none,
+or another, every load of the tool is refused as `temporarily_unavailable`,
+while the notice and `tool_catalog_search` still list it as a tool that
+waits. The tool sources Meerkat ships (MCP servers, callback tools,
+WorkGraph, Meta's identity tools) put one provenance on both and cannot
+meet this.
+
 **Source:** `crates/meerkat-tools/src/control_plane.rs`,
 `crates/meerkat-core/src/tool_catalog.rs`
 </Accordion>

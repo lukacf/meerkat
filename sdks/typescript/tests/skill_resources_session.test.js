@@ -276,16 +276,26 @@ async function withScene(row) {
   }
 }
 
+/**
+ * What a successful resource tool call answered: the data of the one
+ * structured block the session's history holds for it.
+ */
+function answer(result) {
+  assert.equal(result.isError, false, JSON.stringify(result.content));
+  assert.ok(Array.isArray(result.content), JSON.stringify(result.content));
+  const structured = result.content.filter((block) => block?.type === "structured");
+  assert.equal(structured.length, 1, JSON.stringify(result.content));
+  return structured[0].data;
+}
+
 /** The paths a successful `skill_list_resources` call listed. */
 function listed(result) {
-  assert.equal(result.isError, false, String(result.content));
-  return JSON.parse(result.content).artifacts.map((artifact) => artifact.path);
+  return answer(result).artifacts.map((artifact) => artifact.path);
 }
 
 /** The text a successful `skill_read_resource` call read. */
 function read(result) {
-  assert.equal(result.isError, false, String(result.content));
-  return JSON.parse(result.content).artifact.content;
+  return answer(result).artifact.content;
 }
 
 /**

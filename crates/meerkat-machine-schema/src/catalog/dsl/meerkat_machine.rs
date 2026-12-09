@@ -11111,6 +11111,20 @@ macro_rules! meerkat_catalog_machine_dsl {
                             self.live_result_recovery_replacement_by_channel.get_cloned(source).get("value")))))
         }
 
+        // Closed status is retained only after revoking the channel identity
+        // and removing its session binding. New binding rejects revoked ids.
+        // Besides post-transition checks, this is a hard recovery contract
+        // in every build: custom/copied full states must preserve both facts.
+        // Durable bridge recovery restores neither this close projection nor
+        // channel/session bindings; it is not full-state deserialization.
+        invariant live_closed_channels_are_revoked_and_unbound {
+            for_all(channel_id in self.live_close_status_by_channel.keys(),
+                self.live_close_status_by_channel.get_copied(channel_id)
+                    != Some(LiveClosePublicStatus::Closed)
+                || (self.live_revoked_execution_channels.contains(channel_id)
+                    && !self.live_channel_session_by_channel.contains_key(channel_id)))
+        }
+
         invariant live_close_settlement_deferral_is_for_closed_channels {
             for_all(channel_id in self.live_close_settlement_deferred_channels,
                 !self.live_execution_runtime_id_by_channel.contains_key(channel_id)
@@ -11482,6 +11496,17 @@ macro_rules! meerkat_catalog_machine_dsl {
             self.active_runtime_id == None
             || self.active_runtime_generation != None
             || self.active_runtime_epoch_id != None
+        }
+
+        // A finite request is staged only without an active finite override;
+        // activation consumes the pending request atomically. Until-changed
+        // requests have no pending turn count and may coexist with that override
+        // while their persistent reconfigure is in flight. Recovery rejects a
+        // constructed finite overlap instead of choosing an admission arm.
+        invariant finite_pending_switch_excludes_active_turn {
+            self.model_routing_pending_switch_request_id == None
+            || self.model_routing_pending_switch_turns == None
+            || self.model_routing_turn_override_id == None
         }
 
         invariant running_has_current_run {

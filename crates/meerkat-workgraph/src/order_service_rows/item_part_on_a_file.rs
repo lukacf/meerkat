@@ -6,6 +6,9 @@
 //! reads for it what a write of that item reads: the items an edge joins to
 //! it. An item that no edge joins to the step's item is not decoded for the
 //! step, and a record of it that this build cannot decode does not fail it.
+//! What the item is joined to still decides the step: the accept of a
+//! transfer waits for the item's blockers and its children, as a claim
+//! does, and the step's write of the item records the facts of that write.
 
 use super::*;
 use crate::store::item_read_probe;
@@ -152,6 +155,94 @@ async fn an_item_that_cannot_be_decoded_fails_no_order_step_it_is_not_joined_to(
     }
 }
 
+/// Alice holds an item, another item is joined to it by an edge of `kind`
+/// that ends at it ("blocks": the other blocks it; "parent": the other is
+/// its child), and alice offers her item to bob. The joined item, and the
+/// order as bob reads it.
+async fn offered_with_a_joined_item(graph: &SeverGraph, kind: &str) -> (WorkItem, WorkOrderRead) {
+    let service = graph.unbound();
+    let item = claim_for_order(&service, &principal("alice"), "review").await;
+    let joined = service
+        .create(create("the figures"))
+        .await
+        .expect("the joined item");
+    service
+        .link(
+            serde_json::from_value(serde_json::json!({
+                "kind": kind,
+                "from_id": joined.id,
+                "to_id": item.id,
+            }))
+            .expect("a link request"),
+        )
+        .await
+        .expect("the link");
+    let item = service
+        .get(None, None, item.id.clone())
+        .await
+        .expect("the item");
+    let offer = committed(
+        graph
+            .as_principal("alice")
+            .offer_order(offer_to(&principal("bob"), &item), key("transfer-1"))
+            .await
+            .expect("alice offers the item"),
+    );
+    let pending = read(&graph.as_principal("bob"), &offer.order_id).await;
+    (joined, pending)
+}
+
+/// Close `item`, read as it stands, with `status`.
+async fn finished_as(graph: &SeverGraph, item: &WorkItem, status: crate::WorkStatus) {
+    let service = graph.unbound();
+    let item = service
+        .get(None, None, item.id.clone())
+        .await
+        .expect("the item");
+    service
+        .close(crate::CloseWorkItemRequest {
+            id: item.id,
+            realm_id: None,
+            namespace: None,
+            expected_revision: item.revision,
+            status,
+        })
+        .await
+        .expect("the close");
+}
+
+/// Bob's accept of `pending` is not committed, and the order is as it was.
+async fn the_accept_is_not_committed(graph: &SeverGraph, pending: &WorkOrderRead, why: &str) {
+    let on = graph.on;
+    let bob = graph.as_principal("bob");
+    let answered = bob
+        .order_input(acceptance_of(pending), key("accept-1"))
+        .await;
+    assert!(
+        !matches!(answered, Ok(WorkOrderOutcome::Committed { .. })),
+        "{on}: {why} does not let the accept commit: {answered:?}"
+    );
+    let still = read(&bob, &pending.id).await;
+    assert_eq!(
+        (still.state, still.version),
+        (WorkOrderState::Offered, pending.version),
+        "{on}: {why}: the order is as it was"
+    );
+}
+
+/// Bob's accept of `pending` is admitted.
+async fn the_accept_is_admitted(graph: &SeverGraph, pending: &WorkOrderRead, why: &str) {
+    let on = graph.on;
+    let admitted = graph
+        .as_principal("bob")
+        .order_input(acceptance_of(pending), key("accept-2"))
+        .await;
+    assert!(
+        matches!(admitted, Ok(WorkOrderOutcome::Committed { .. })),
+        "{on}: the accept is admitted {why}: {admitted:?}"
+    );
+}
+
 /// The accept of a transfer makes the claim of the item for the acceptor,
 /// and that claim is decided by what the item is joined to, as any claim
 /// is. While an open item blocks the transferred one the accept is not
@@ -160,68 +251,104 @@ async fn an_item_that_cannot_be_decoded_fails_no_order_step_it_is_not_joined_to(
 #[tokio::test]
 async fn the_accept_of_a_transfer_is_decided_by_the_blockers_of_its_item() {
     for graph in SeverGraph::both(RowFacts::default) {
-        let on = graph.on;
-        let service = graph.unbound();
-        let item = claim_for_order(&service, &principal("alice"), "review").await;
-        let blocker = service
-            .create(create("the figures"))
-            .await
-            .expect("the blocker");
-        service
-            .link(
-                serde_json::from_value(serde_json::json!({
-                    "kind": "blocks",
-                    "from_id": blocker.id,
-                    "to_id": item.id,
-                }))
-                .expect("a link request"),
+        let (blocker, pending) = offered_with_a_joined_item(&graph, "blocks").await;
+        the_accept_is_not_committed(&graph, &pending, "an open blocker of the item").await;
+        finished_as(&graph, &blocker, crate::WorkStatus::Completed).await;
+        the_accept_is_admitted(&graph, &pending, "once the blocker is finished").await;
+    }
+}
+
+/// The children of the transferred item decide the accept as its blockers
+/// do. While a child of the item is active the accept is not committed, and
+/// once the child is completed the same accept is admitted. A child that
+/// failed, under an item that requires its children to succeed, does not
+/// let it commit either. On both stores.
+#[tokio::test]
+async fn the_accept_of_a_transfer_is_decided_by_the_children_of_its_item() {
+    for graph in SeverGraph::both(RowFacts::default) {
+        let (child, pending) = offered_with_a_joined_item(&graph, "parent").await;
+        the_accept_is_not_committed(&graph, &pending, "an active child of the item").await;
+        finished_as(&graph, &child, crate::WorkStatus::Completed).await;
+        the_accept_is_admitted(&graph, &pending, "once the child is completed").await;
+    }
+    for graph in SeverGraph::both(RowFacts::default) {
+        let (child, pending) = offered_with_a_joined_item(&graph, "parent").await;
+        finished_as(&graph, &child, crate::WorkStatus::Failed).await;
+        the_accept_is_not_committed(&graph, &pending, "a failed child of the item").await;
+    }
+}
+
+/// The closures of the namespace of `graph`: for each `Closed` event,
+/// whether it says that the namespace is done.
+async fn closures_saying_the_namespace_is_done(graph: &SeverGraph) -> Vec<bool> {
+    graph
+        .unbound()
+        .events(crate::WorkGraphEventFilter::default())
+        .await
+        .expect("the events")
+        .into_iter()
+        .filter(|event| event.kind == crate::WorkGraphEventKind::Closed)
+        .map(|event| {
+            event
+                .facts
+                .iter()
+                .any(|fact| matches!(fact, crate::WorkGraphFact::NamespaceTerminal { .. }))
+        })
+        .collect()
+}
+
+/// An order step that rewrites an item records the facts of that write, as
+/// a write of the item by itself does. The closure of an assignment closes
+/// its item: where that item is the only work of its namespace the event of
+/// the close says that the namespace is done, and beside an open item it
+/// does not. On both stores.
+#[tokio::test]
+async fn the_closure_of_an_order_records_the_facts_of_its_item() {
+    for beside_open_work in [false, true] {
+        for graph in SeverGraph::both(RowFacts::default) {
+            let on = graph.on;
+            if beside_open_work {
+                graph
+                    .unbound()
+                    .create(create("still open"))
+                    .await
+                    .expect("the open item");
+            }
+            let alice = graph.as_principal("alice");
+            let bob = graph.as_principal("bob");
+            let assignment = committed(
+                alice
+                    .offer_order(
+                        OfferWorkOrderRequest::assign(
+                            WorkOrderDesignation::local(principal("bob")),
+                            ProposedWorkItem::new("write it up"),
+                        ),
+                        key("assign-1"),
+                    )
+                    .await
+                    .expect("alice assigns bob a piece of work"),
+            );
+            let pending = read(&bob, &assignment.order_id).await;
+            bob.order_input(acceptance_of(&pending), key("assign-accept-1"))
+                .await
+                .expect("bob accepts");
+            let held = read(&bob, &assignment.order_id).await;
+            bob.order_input(
+                WorkOrderInputRequest::new(
+                    held.id.clone(),
+                    held.version,
+                    WorkOrderInput::close(crate::order::WorkOrderCloseOutcome::Failed, Vec::new()),
+                ),
+                key("close-1"),
             )
             .await
-            .expect("the link");
-        let item = service
-            .get(None, None, item.id.clone())
-            .await
-            .expect("the item");
-        let alice = graph.as_principal("alice");
-        let bob = graph.as_principal("bob");
-        let offer = committed(
-            alice
-                .offer_order(offer_to(&principal("bob"), &item), key("transfer-1"))
-                .await
-                .expect("alice offers the item"),
-        );
-        let pending = read(&bob, &offer.order_id).await;
+            .expect("bob closes");
 
-        let blocked = bob
-            .order_input(acceptance_of(&pending), key("accept-1"))
-            .await;
-        assert!(
-            !matches!(blocked, Ok(WorkOrderOutcome::Committed { .. })),
-            "{on}: an open blocker of the item does not let the accept commit: {blocked:?}"
-        );
-        let still = read(&bob, &offer.order_id).await;
-        assert_eq!(
-            (still.state, still.version),
-            (WorkOrderState::Offered, pending.version),
-            "{on}: the order is as it was"
-        );
-
-        service
-            .close(crate::CloseWorkItemRequest {
-                id: blocker.id.clone(),
-                realm_id: None,
-                namespace: None,
-                expected_revision: blocker.revision,
-                status: crate::WorkStatus::Completed,
-            })
-            .await
-            .expect("the blocker is finished");
-        let admitted = bob
-            .order_input(acceptance_of(&pending), key("accept-2"))
-            .await;
-        assert!(
-            matches!(admitted, Ok(WorkOrderOutcome::Committed { .. })),
-            "{on}: the accept is admitted once the blocker is finished: {admitted:?}"
-        );
+            assert_eq!(
+                closures_saying_the_namespace_is_done(&graph).await,
+                vec![!beside_open_work],
+                "{on}: beside open work: {beside_open_work}"
+            );
+        }
     }
 }

@@ -14,7 +14,9 @@
 //! joined to still decides it: a joined item or edge that cannot be decoded
 //! fails the write as it did, a joined item in an earlier record form is
 //! read as it was, and the facts a write records are the facts the Memory
-//! store records for the same writes, which reads everything it holds.
+//! store records for the same writes, which reads everything it holds. The
+//! parent join, which closes a parent for a child of it, reads what a close
+//! reads and judges the parent's own parent.
 //!
 //! The one question about the rest of the namespace is held to the same. A
 //! record that cannot be read does not fail it while an open item answers
@@ -1080,5 +1082,98 @@ async fn the_facts_of_a_write_are_the_same_on_a_file_as_in_memory() {
             .iter()
             .any(|line| line.starts_with("claim report, blocked: refused")),
         "an open blocker refuses a claim: {on_a_file:#?}"
+    );
+}
+
+/// A child fails under a parent that hands the failure on, and the claim of
+/// that parent closes it. What that left: the answer of each write and each
+/// event with the facts it carries.
+async fn the_facts_of_a_parent_closed_by_its_child(service: WorkGraphService) -> Vec<String> {
+    let mut grandparent = titled("grandparent");
+    grandparent.failed_child_join_policy = FailedChildJoinPolicy::Accept;
+    let grandparent = service.create(grandparent).await.expect("the grandparent");
+    let mut parent = titled("parent");
+    parent.failed_child_join_policy = FailedChildJoinPolicy::Propagate;
+    let parent = service.create(parent).await.expect("the parent");
+    let child = created(&service, "child").await;
+    linked(&service, "parent", &parent, &grandparent).await;
+    linked(&service, "parent", &child, &parent).await;
+    let titles = [
+        (grandparent.id.clone(), "grandparent"),
+        (parent.id.clone(), "parent"),
+        (child.id.clone(), "child"),
+    ]
+    .into_iter()
+    .collect::<BTreeMap<_, _>>();
+
+    let mut lines = Vec::new();
+    for (what, answered) in [
+        (
+            "close child as failed",
+            closed_as(&service, &child, "failed").await,
+        ),
+        ("claim parent", claimed(&service, &parent).await),
+    ] {
+        lines.push(format!(
+            "{what}: {}",
+            match answered {
+                Ok(item) => format!("{:?}", item.status),
+                Err(error) => format!("refused ({error})"),
+            }
+        ));
+    }
+    for event in service
+        .events(WorkGraphEventFilter::default())
+        .await
+        .expect("the events")
+    {
+        let facts = event
+            .facts
+            .iter()
+            .map(|fact| match fact {
+                WorkGraphFact::ItemReady { item_id, .. } => format!("ready({})", titles[item_id]),
+                WorkGraphFact::LeaseExpired { item_id, .. } => {
+                    format!("lease expired({})", titles[item_id])
+                }
+                WorkGraphFact::NamespaceTerminal { .. } => "namespace done".to_string(),
+            })
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "{:?} {}: [{}]",
+            event.kind,
+            event.item_id.as_ref().map_or("-", |id| titles[id]),
+            facts.join(", ")
+        ));
+    }
+    lines
+}
+
+/// The parent join judges the parent's own parent, as any close does. A
+/// child fails under a parent that hands the failure on; the claim of that
+/// parent closes it as failed; and the event of that close says that the
+/// parent's own parent, which accepts a failed child, is ready. On a file
+/// as in memory.
+#[tokio::test]
+async fn a_parent_closed_by_its_child_makes_its_own_parent_ready() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let on_a_file = the_facts_of_a_parent_closed_by_its_child(service_over(
+        &dir.path().join("workgraph.sqlite3"),
+    ))
+    .await;
+    let in_memory = the_facts_of_a_parent_closed_by_its_child(service_in_memory()).await;
+    assert_eq!(on_a_file, in_memory, "on a file, and in memory");
+
+    assert!(
+        on_a_file.contains(&"claim parent: Failed".to_string()),
+        "the claim of the parent closes it as failed: {on_a_file:#?}"
+    );
+    let closed = on_a_file
+        .iter()
+        .filter(|line| line.starts_with("Closed parent:"))
+        .collect::<Vec<_>>();
+    assert_eq!(closed.len(), 1, "{on_a_file:#?}");
+    assert!(
+        closed[0].contains("ready(grandparent)"),
+        "the close of the parent makes its own parent ready: {on_a_file:#?}"
     );
 }

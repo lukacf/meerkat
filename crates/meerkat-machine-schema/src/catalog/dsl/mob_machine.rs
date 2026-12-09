@@ -20710,16 +20710,18 @@ macro_rules! mob_catalog_machine_dsl {
             to Running
         }
 
+        // The journal can contain a newer bind attempt than the durable row,
+        // which records the last revoked binding. Merge both recovery sources
+        // as floors; a stale active binding is still rejected by RecoverHostBinding.
         transition RecoverHostBindingGenerationHighwater {
             per_phase [Running, Stopped, Completed, Destroyed]
             on signal RecoverHostBindingGenerationHighwater { host_id, binding_generation }
             guard "binding_generation_positive" { binding_generation > 0 }
-            guard "binding_generation_not_regressed" {
-                self.host_binding_generation_highwater.contains_key(host_id) == false
-                || binding_generation >= self.host_binding_generation_highwater.get_copied(host_id).get("value")
-            }
             update {
-                self.host_binding_generation_highwater.insert(host_id, binding_generation);
+                if self.host_binding_generation_highwater.contains_key(host_id) == false
+                    || binding_generation > self.host_binding_generation_highwater.get_copied(host_id).get("value") {
+                    self.host_binding_generation_highwater.insert(host_id, binding_generation);
+                }
             }
             to Running
         }

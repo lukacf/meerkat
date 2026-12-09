@@ -54,6 +54,7 @@ fn symbolic_binding_helpers_match_the_original_native_implementations() {
         Some(HostBindPhase::Bound),
     ];
     let tombstones = [
+        (a.clone(), 0),
         (a.clone(), 1),
         (a.clone(), 2),
         (b.clone(), 1),
@@ -63,6 +64,7 @@ fn symbolic_binding_helpers_match_the_original_native_implementations() {
     let mut active_count = 0;
     let mut revoked_count = 0;
     let mut neither_count = 0;
+    let mut zero_generation_refusals = 0;
     for host in [None, Some(a.clone()), Some(b.clone())] {
         let mut placement = BTreeMap::from([(other.clone(), b.clone())]);
         placement.extend(host.map(|host| (identity.clone(), host)));
@@ -79,7 +81,7 @@ fn symbolic_binding_helpers_match_the_original_native_implementations() {
                             let mut host_generations = BTreeMap::new();
                             host_generations.extend(generation_a.map(|value| (a.clone(), value)));
                             host_generations.extend(generation_b.map(|value| (b.clone(), value)));
-                            for mask in 0..16 {
+                            for mask in 0..(1 << tombstones.len()) {
                                 let revoked: BTreeSet<_> = tombstones
                                     .iter()
                                     .enumerate()
@@ -108,6 +110,23 @@ fn symbolic_binding_helpers_match_the_original_native_implementations() {
                                             &placement, &current, &phase, &revoked, target
                                         )
                                     );
+                                    if current.get(target) == Some(&0)
+                                        && placement.get(target).is_some_and(|host| {
+                                            phase.get(host) != Some(&HostBindPhase::Bound)
+                                                && revoked.contains(
+                                                    &HostBindingGenerationTombstone {
+                                                        host_id: host.clone(),
+                                                        binding_generation: 0,
+                                                    },
+                                                )
+                                        })
+                                    {
+                                        assert!(
+                                            !confirmed,
+                                            "zero generation alone refuses revocation"
+                                        );
+                                        zero_generation_refusals += 1;
+                                    }
                                     assert!(!(active && confirmed));
                                     active_count += usize::from(active);
                                     revoked_count += usize::from(confirmed);
@@ -121,6 +140,7 @@ fn symbolic_binding_helpers_match_the_original_native_implementations() {
             }
         }
     }
-    assert_eq!(checked, 108_000);
+    assert_eq!(checked, 216_000);
     assert!(active_count > 0 && revoked_count > 0 && neither_count > 0);
+    assert!(zero_generation_refusals > 0);
 }

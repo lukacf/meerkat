@@ -9932,7 +9932,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverHostBindingGenerationHighwater`(host_id, binding_generation)
 - Guards:
   - `binding_generation_positive`
-  - `binding_generation_not_regressed`
 - To: `Running`
 
 ### `RecoverHostBindingGenerationHighwaterStopped`
@@ -9940,7 +9939,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverHostBindingGenerationHighwater`(host_id, binding_generation)
 - Guards:
   - `binding_generation_positive`
-  - `binding_generation_not_regressed`
 - To: `Stopped`
 
 ### `RecoverHostBindingGenerationHighwaterCompleted`
@@ -9948,7 +9946,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverHostBindingGenerationHighwater`(host_id, binding_generation)
 - Guards:
   - `binding_generation_positive`
-  - `binding_generation_not_regressed`
 - To: `Completed`
 
 ### `RecoverHostBindingGenerationHighwaterDestroyed`
@@ -9956,7 +9953,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverHostBindingGenerationHighwater`(host_id, binding_generation)
 - Guards:
   - `binding_generation_positive`
-  - `binding_generation_not_regressed`
 - To: `Destroyed`
 
 ### `RecoverConfirmedHostBindingRevocationRunning`

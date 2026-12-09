@@ -75,6 +75,8 @@ const DISTILLER_KEYS = new Set([
   "enabled",
   "runsPerHour",
   "minInteractions",
+  "maxOutputTokens",
+  "max_output_tokens",
   "model",
 ]);
 
@@ -88,6 +90,12 @@ const STEWARD_KEYS = new Set([
   "maxOutputTokens",
   "max_output_tokens",
   "writeScopes",
+  "promotionGate",
+]);
+
+const PROMOTION_GATE_KEYS = new Set([
+  "requestedApprover",
+  "approvalTimeoutMs",
 ]);
 
 const HYGIENIST_KEYS = new Set([
@@ -109,6 +117,27 @@ function rejectUnknownKeys(
       `${context} got unsupported option(s): ${unknown.join(", ")}`,
     );
   }
+}
+
+/**
+ * The output-token ceiling of one agent memory stage, under either spelling
+ * its options take: `maxOutputTokens`, or the gateway's own key
+ * `max_output_tokens`. Both spellings with different values are refused:
+ * neither is the caller's word more than the other.
+ */
+function stageMaxOutputTokens(stage: object, context: string): unknown {
+  const options = stage as {
+    maxOutputTokens?: unknown;
+    max_output_tokens?: unknown;
+  };
+  const camel = options.maxOutputTokens;
+  const snake = options.max_output_tokens;
+  if (camel !== undefined && snake !== undefined && camel !== snake) {
+    throw new Error(
+      `${context} got maxOutputTokens and max_output_tokens with different values; give one of them`,
+    );
+  }
+  return camel !== undefined ? camel : snake;
 }
 
 // -- Builder config -------------------------------------------------------
@@ -965,6 +994,8 @@ export class MetaBuilder {
         enabled?: boolean;
         runsPerHour?: number;
         minInteractions?: number;
+        /** Output-token ceiling for the distill call. Unset keeps the profile default. */
+        maxOutputTokens?: number;
         model?: string;
       };
       steward?: boolean | {
@@ -985,6 +1016,19 @@ export class MetaBuilder {
          * records of every identity it covers.
          */
         writeScopes?: "all" | "identity" | "own_identity";
+        /**
+         * Who decides the steward's promotion gates and how long one stays
+         * open. `requestedApprover` is the approver id the gate names: only
+         * a decision made as that approver is accepted. `approvalTimeoutMs`
+         * is the gate's window, from 1000 to 604800000 (seven days); a gate
+         * nobody decides in time expires and commits nothing. Each is
+         * optional: without one the gate names no approver, or stays open
+         * for the gating default of sixty seconds, as before.
+         */
+        promotionGate?: {
+          requestedApprover?: string;
+          approvalTimeoutMs?: number;
+        };
       };
       /**
        * PARKED. Only disabled compatibility forms are accepted. The internal
@@ -1091,6 +1135,13 @@ export class MetaBuilder {
         if (config.distiller.minInteractions !== undefined) {
           distiller.min_interactions = config.distiller.minInteractions;
         }
+        const distillerCeiling = stageMaxOutputTokens(
+          config.distiller,
+          "agentMemory distiller",
+        );
+        if (distillerCeiling !== undefined) {
+          distiller.max_output_tokens = distillerCeiling;
+        }
         if (config.distiller.model !== undefined) {
           distiller.model = config.distiller.model;
         }
@@ -1115,8 +1166,14 @@ export class MetaBuilder {
         if (config.steward.perMob !== undefined) {
           steward.per_mob = config.steward.perMob;
         }
-        if (config.steward.maxOutputTokens !== undefined) {
-          steward.max_output_tokens = config.steward.maxOutputTokens;
+        // Either spelling is forwarded: a spelling that passes the check
+        // above and is then left out would be dropped without a word.
+        const stewardCeiling = stageMaxOutputTokens(
+          config.steward,
+          "agentMemory steward",
+        );
+        if (stewardCeiling !== undefined) {
+          steward.max_output_tokens = stewardCeiling;
         }
         if (config.steward.runsPerDay !== undefined) {
           steward.runs_per_day = config.steward.runsPerDay;
@@ -1126,6 +1183,33 @@ export class MetaBuilder {
         }
         if (config.steward.writeScopes !== undefined) {
           steward.write_scopes = config.steward.writeScopes;
+        }
+        if (config.steward.promotionGate !== undefined) {
+          const gate: unknown = config.steward.promotionGate;
+          if (gate === null || typeof gate !== "object" || Array.isArray(gate)) {
+            // A gate that is no object is sent as given: the gateway
+            // refuses it at init, as it refuses every value of this option
+            // it cannot honour.
+            steward.promotion_gate = gate;
+          } else {
+            rejectUnknownKeys(
+              gate,
+              PROMOTION_GATE_KEYS,
+              "agentMemory steward promotionGate",
+            );
+            const given = gate as {
+              requestedApprover?: unknown;
+              approvalTimeoutMs?: unknown;
+            };
+            const promotionGate: Record<string, unknown> = {};
+            if (given.requestedApprover !== undefined) {
+              promotionGate.requested_approver = given.requestedApprover;
+            }
+            if (given.approvalTimeoutMs !== undefined) {
+              promotionGate.approval_timeout_ms = given.approvalTimeoutMs;
+            }
+            steward.promotion_gate = promotionGate;
+          }
         }
         wire.steward = steward;
       }
@@ -1158,8 +1242,12 @@ export class MetaBuilder {
         if (config.hygienist.model !== undefined) {
           hygienist.model = config.hygienist.model;
         }
-        if (config.hygienist.maxOutputTokens !== undefined) {
-          hygienist.max_output_tokens = config.hygienist.maxOutputTokens;
+        const hygienistCeiling = stageMaxOutputTokens(
+          config.hygienist,
+          "agentMemory hygienist",
+        );
+        if (hygienistCeiling !== undefined) {
+          hygienist.max_output_tokens = hygienistCeiling;
         }
         wire.hygienist = hygienist;
       }

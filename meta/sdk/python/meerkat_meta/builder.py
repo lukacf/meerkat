@@ -842,10 +842,9 @@ class MetaBuilder:
                 distiller_wire: dict[str, Any] = {}
                 if "enabled" in distiller:
                     distiller_wire["enabled"] = distiller["enabled"]
-                if "max_output_tokens" in distiller:
-                    distiller_wire["max_output_tokens"] = distiller["max_output_tokens"]
-                elif "maxOutputTokens" in distiller:
-                    distiller_wire["max_output_tokens"] = distiller["maxOutputTokens"]
+                ceiling = _stage_max_output_tokens(distiller, "distiller")
+                if ceiling is not _ABSENT:
+                    distiller_wire["max_output_tokens"] = ceiling
                 if "runs_per_hour" in distiller:
                     distiller_wire["runs_per_hour"] = distiller["runs_per_hour"]
                 elif "runsPerHour" in distiller:
@@ -878,6 +877,8 @@ class MetaBuilder:
                         "maxOutputTokens",
                         "write_scopes",
                         "writeScopes",
+                        "promotion_gate",
+                        "promotionGate",
                     }
                 )
                 if unknown:
@@ -904,10 +905,9 @@ class MetaBuilder:
                 # reasoning-model steward committing zero ops with no
                 # reachable knob. A field the SDK will not forward is
                 # unreachable no matter what Rust does.
-                if "max_output_tokens" in steward:
-                    steward_wire["max_output_tokens"] = steward["max_output_tokens"]
-                elif "maxOutputTokens" in steward:
-                    steward_wire["max_output_tokens"] = steward["maxOutputTokens"]
+                ceiling = _stage_max_output_tokens(steward, "steward")
+                if ceiling is not _ABSENT:
+                    steward_wire["max_output_tokens"] = ceiling
                 if "min_signals" in steward:
                     steward_wire["min_signals"] = steward["min_signals"]
                 elif "minSignals" in steward:
@@ -919,6 +919,18 @@ class MetaBuilder:
                     steward_wire["write_scopes"] = steward["write_scopes"]
                 elif "writeScopes" in steward:
                     steward_wire["write_scopes"] = steward["writeScopes"]
+                # Who decides the steward's promotion gates and how long one
+                # stays open: the gate's `requested_approver` and
+                # `approval_timeout_ms`. The gateway validates both; a
+                # gateway older than the key refuses it.
+                if "promotion_gate" in steward:
+                    steward_wire["promotion_gate"] = _promotion_gate_wire(
+                        steward["promotion_gate"]
+                    )
+                elif "promotionGate" in steward:
+                    steward_wire["promotion_gate"] = _promotion_gate_wire(
+                        steward["promotionGate"]
+                    )
                 wire["steward"] = steward_wire
             else:
                 wire["steward"] = steward
@@ -951,10 +963,9 @@ class MetaBuilder:
                 hygienist_wire: dict[str, Any] = {}
                 if "enabled" in hygienist:
                     hygienist_wire["enabled"] = hygienist["enabled"]
-                if "max_output_tokens" in hygienist:
-                    hygienist_wire["max_output_tokens"] = hygienist["max_output_tokens"]
-                elif "maxOutputTokens" in hygienist:
-                    hygienist_wire["max_output_tokens"] = hygienist["maxOutputTokens"]
+                ceiling = _stage_max_output_tokens(hygienist, "hygienist")
+                if ceiling is not _ABSENT:
+                    hygienist_wire["max_output_tokens"] = ceiling
                 if "runs_per_day" in hygienist:
                     hygienist_wire["runs_per_day"] = hygienist["runs_per_day"]
                 elif "runsPerDay" in hygienist:
@@ -1590,6 +1601,60 @@ def _entry_present(path: Path) -> bool:
     except OSError:
         return True
     return True
+
+
+_ABSENT: Any = object()
+
+
+def _stage_max_output_tokens(stage: Mapping[str, Any], name: str) -> Any:
+    """The output-token ceiling of one agent memory stage, under either spelling.
+
+    A stage's options take ``max_output_tokens`` and ``maxOutputTokens``.
+    Both spellings with different values are refused: neither is the
+    caller's word more than the other. ``_ABSENT`` when neither is given.
+    """
+    snake = stage.get("max_output_tokens", _ABSENT)
+    camel = stage.get("maxOutputTokens", _ABSENT)
+    if snake is not _ABSENT and camel is not _ABSENT and snake != camel:
+        raise ValueError(
+            f"agent_memory {name} got max_output_tokens and maxOutputTokens "
+            "with different values; give one of them"
+        )
+    return snake if snake is not _ABSENT else camel
+
+
+def _promotion_gate_wire(gate: Any) -> Any:
+    """The gateway's form of the steward's ``promotion_gate`` option.
+
+    A mapping is sent with the gateway's key names; a key it does not know is
+    refused here. Any other value is sent as given: the gateway refuses it.
+    """
+    if not isinstance(gate, Mapping):
+        return gate
+    unknown = sorted(
+        set(gate)
+        - {
+            "requested_approver",
+            "requestedApprover",
+            "approval_timeout_ms",
+            "approvalTimeoutMs",
+        }
+    )
+    if unknown:
+        raise ValueError(
+            "agent_memory steward promotion_gate got unsupported option(s): "
+            + ", ".join(unknown)
+        )
+    wire: dict[str, Any] = {}
+    if "requested_approver" in gate:
+        wire["requested_approver"] = gate["requested_approver"]
+    elif "requestedApprover" in gate:
+        wire["requested_approver"] = gate["requestedApprover"]
+    if "approval_timeout_ms" in gate:
+        wire["approval_timeout_ms"] = gate["approval_timeout_ms"]
+    elif "approvalTimeoutMs" in gate:
+        wire["approval_timeout_ms"] = gate["approvalTimeoutMs"]
+    return wire
 
 
 class Meta:

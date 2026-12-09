@@ -1209,3 +1209,144 @@ async fn a_wake_whose_member_ends_before_its_lane_looks_it_up_is_kept_by_the_lan
     reader.release(&launch, "unheld-wake-lane-mark").await;
     launch.finish().await;
 }
+
+/// The other kind of private member. A long-term agent private to a person
+/// may stand without a member: its member is retired and its identity
+/// entry is kept, and the record counts only the end of that entry as its
+/// end. A schedule was made for it while its member was seated.
+///
+/// The read before the delivery does not keep its fire while no member
+/// holds its name: an agent whose own delivery seats it would never be
+/// seated by its schedule again. Its delivery lane, where it finds no
+/// member under the name, hands nothing on by name: the fire is kept. Once
+/// the agent's member is seated again, the fire is delivered to it, and the
+/// schedule stays stored throughout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_term_private_agents_fire_is_not_kept_by_the_read_before_its_delivery() {
+    const NAME: &str = "keeper";
+    const TEXT: &str = "a synthetic reminder for a long-term agent private to a person";
+    let launch = boot("unheld-long-term").await;
+    let seated = launch
+        .mob()
+        .handle()
+        .spawn_spec(private_member_spec("planner", NAME, true))
+        .await;
+    launch.expect(
+        seated.is_ok(),
+        format!(
+            "a long-term agent private to a person is seated: {:?}",
+            seated.as_ref().err()
+        ),
+    );
+    let owners = launch.mob().private_owners().clone();
+    launch.expect(
+        comes("the record notes the long-term agent's seating", || {
+            owners.name_seatings().contains_key(NAME)
+        })
+        .await,
+        "the record has noted the long-term agent's seating",
+    );
+    let schedule = schedule_with(
+        &launch,
+        NAME,
+        TEXT,
+        3_600,
+        3_600,
+        meerkat::MisfirePolicy::default(),
+    )
+    .await;
+    let (occurrence, identity, binding) = planned_fire(&launch, &schedule).await;
+
+    // The agent's member is retired: the agent stands without a member, and
+    // the record, which has read that far, has noted no end of it.
+    launch.expect(
+        ends(&launch, NAME).await,
+        "the long-term agent's member is retired, and the roster no longer holds it",
+    );
+    journal_followed(&launch, "unheld-long-term-mark").await;
+    let since = launch.seen.all().len();
+
+    // The read before the delivery lets the fire through.
+    let read = guard_reads(&launch, &schedule, &occurrence.occurrence_id, NAME).await;
+    // Its delivery lane finds no member under the name, and keeps it.
+    let host = composed_mob_host(&launch);
+    let asked = host
+        .deliver_mob_target(&occurrence, &identity, &binding)
+        .await;
+    let kept = kept_by_its_read(&asked);
+    println!(
+        "ROW: while a long-term agent private to a person stands without a member, the guard \
+         reads a fire of its schedule as {read:?}; asked for, the fire's delivery was answered: \
+         {}; a read of the fire kept it: {kept}; the schedule is {:?}",
+        said(&asked),
+        launch.phase(&schedule).await
+    );
+    drop(asked);
+    launch.expect(
+        read == "deliver",
+        format!(
+            "the read before the delivery does not keep the fire of a long-term agent that \
+             stands without a member (it reads {read:?})"
+        ),
+    );
+    launch.expect(
+        kept,
+        "the delivery lane that finds no member under the long-term agent's name keeps the \
+         fire: it is handed to no delivery by name",
+    );
+    launch.expect(
+        launch.phase(&schedule).await == Some(SchedulePhase::Active),
+        format!(
+            "the long-term agent's schedule stays stored (it is {:?})",
+            launch.phase(&schedule).await
+        ),
+    );
+    launch.expect(
+        !text_since(&launch, since, TEXT),
+        "nothing of the schedule reaches a model request while no member holds the name",
+    );
+
+    // The agent's member is seated again: the fire, asked for again, is
+    // delivered to it.
+    let seated_again = launch
+        .mob()
+        .handle()
+        .spawn_spec(private_member_spec("planner", NAME, true))
+        .await;
+    launch.expect(
+        seated_again.is_ok(),
+        format!(
+            "the long-term agent's member is seated again: {:?}",
+            seated_again.as_ref().err()
+        ),
+    );
+    let again = host
+        .deliver_mob_target(&occurrence, &identity, &binding)
+        .await;
+    let answer = said(&again);
+    let delivered = delivered_once_run(again).await;
+    let reached = delivered
+        && comes("the delivered fire's text reaches a model request", || {
+            text_since(&launch, since, TEXT)
+        })
+        .await;
+    println!(
+        "ROW: asked for again once the long-term agent's member was seated again, the fire's \
+         delivery was answered: {answer}; it delivered the fire: {delivered}; its text reached \
+         a model request: {reached}; the schedule is {:?}",
+        launch.phase(&schedule).await
+    );
+    launch.expect(
+        delivered && reached,
+        "once its member is seated again, the long-term agent's fire is delivered to it",
+    );
+    launch.expect(
+        launch.phase(&schedule).await == Some(SchedulePhase::Active),
+        format!(
+            "the long-term agent's schedule stays stored (it is {:?})",
+            launch.phase(&schedule).await
+        ),
+    );
+    drop(host);
+    launch.finish().await;
+}

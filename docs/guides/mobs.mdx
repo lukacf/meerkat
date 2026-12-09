@@ -112,7 +112,13 @@ helper: the cleanup can still be under way when the call answers
 (`end_pending`), and it can have failed. When the call is dropped (the
 calling turn is interrupted, so the caller is gone), the cleanup goes ahead
 without it, and no typed error is sent: nobody is left to receive one, and
-the host's log says how the cleanup went. A tool call the helper makes is
+the host's log says how the cleanup went. A helper whose turn completed is
+answered as a result whatever its retirement then does: when the retirement
+is still under way at the moment the call has to answer, the result carries
+`helper: "end_pending"` and says how to look at the helper. After an
+`end_pending` answer, a result or an error, the caller gets no later notice
+of the helper's end: the helper only stops being named in its peers listing.
+A tool call the helper makes is
 bounded by what
 the call still waits, less room for the helper to report, so a helper's slow
 tool times out inside the helper and the helper reports it; a `delegate` the

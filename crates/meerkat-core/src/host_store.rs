@@ -977,8 +977,8 @@ pub enum HostStoreError {
     Indeterminate(String),
     /// The request breaks a limit or is malformed; nothing was applied. A
     /// store that binds a token to the handle whose acquire returned it
-    /// answers so for a token presented on another handle
-    /// ([`HostStore::renew_fence`]).
+    /// answers so for a renew of the current token, or a commit under any
+    /// token, presented on another handle ([`HostStore::renew_fence`]).
     #[error("invalid: {0}")]
     Invalid(String),
     /// The store cannot be reached or cannot serve now. Nothing of a batch

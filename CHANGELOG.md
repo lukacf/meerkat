@@ -1677,14 +1677,18 @@ them.
   before. A woken member with no recorded endpoint whose comms key another
   member holds is now refused before anything of its wake is recorded: the
   session the wake created is rolled back, no born row is written, and the
-  member is broken with the reason of a held key. Two limits remain. A wake
+  member is broken with the reason of a held key. Three limits remain. A wake
   that is not the lift's own is outside this order: a delivery to a seat the
   lift is holding back wakes that seat at once, and two members woken at one
   instant while no lift is running, a seat that built nothing and a dormant
-  member with a record, can still meet such a place in the wrong order. And
-  the first build of a seat that built nothing can wait: at a lift for a born
+  member with a record, can still meet such a place in the wrong order. The
+  first build of a seat that built nothing can wait: at a lift for a born
   member's whole wake bound, at a start until every member of the boot set
-  with a born session is restored.
+  with a born session is restored. And at a start, of two members that come
+  up on one comms key with no recorded endpoint, the first in the roster
+  keeps the key: a member with a born session whose endpoint was never
+  recorded can so lose its key to a seat ahead of it in the roster, which at
+  a lift it cannot.
 
 - A host store call that waits for a runtime's scope, and a call that waits
   for the store's gate, are no longer left behind a task that let the lock go

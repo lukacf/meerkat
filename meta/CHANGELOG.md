@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- A member can read and answer the memory steward's usage-audit verdicts on its own records. Where the steward is enabled, the `memory` tool has two more actions: `verdicts` lists, in pages, the member's own records that an open `dead_weight` verdict stands against, each whole with its usage figures, and `keep` with a `reason` settles the open verdicts of one record with that reason and the member's name. Both act on the scope the host bound the tool to, so a member reads and settles nothing of another member, and the steward's own rationale is not shown to it. The usage audit does not judge a kept revision again until the record is rewritten, and a purge blanks the reason of a keep with the record it is about. A keep is the member's own judgment of its record and follows the rule of its memory writes: while they are held for review (its session read untrusted content, or `llm_writes` is `"quarantined"`), the keep is not applied, the member is told so and why, and the verdict stays open on the list a person reads. Where `llm_writes` is `"quarantined"`, that is every member's keep: no member's keep is applied there, and a verdict is answered by the application's keep or by a rewrite or a forget of the record. Without a steward the tool's name, description and input schema are unchanged. See [Usage-audit verdicts](docs/concepts/memory.mdx#usage-audit-verdicts).
+- A member can read and answer the memory steward's usage-audit verdicts on its own records. Where the steward is enabled, the `memory` tool has two more actions: `verdicts` lists, in pages, the member's own records that an open `dead_weight` verdict stands against, each whole with its usage figures, and `keep` with a `reason` settles the open verdicts of one record with that reason and the member's name. Both act on the scope the host bound the tool to, so a member reads and settles nothing of another member, and the steward's own rationale is not shown to it. The usage audit does not judge a kept revision again until the record is rewritten, and a purge blanks the reason of a keep with the record it is about. A keep is the member's own judgment of its record and follows the rule of its memory writes: while they are held for review (its session read untrusted content, or `llm_writes` is `"quarantined"`), the keep is not applied, the member is told so and why, and the verdict stays open on the list a person reads. Where `llm_writes` is `"quarantined"`, that is every member's keep: no member's keep is applied there, and a verdict is answered by the application's keep or by a rewrite or a forget of the record. Without a steward the tool's name, description and input schema are unchanged. Two kinds of member keep the tool without the two actions also where the steward is enabled, a member private to a person and a Console side chat: their verdicts are settled by an update or a forget of the record, like any other. A Rust host that composes `AgentMemoryCustomizer` itself is not offered the two actions either. See [Usage-audit verdicts](docs/concepts/memory.mdx#usage-audit-verdicts).
 - Agent memory: a record can hold a review-by time, the time after which it
   is due for a second look. A record whose time has passed is still stored,
   recalled, injected and listed. It is placed after the records whose time
@@ -254,7 +254,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     session. Take the latest value and never add two. The SDKs do not
     make a run's share for you, because the runtime publishes none: add
     `accounting.presented_tokens` and `output_tokens` over the run's turn
-    events. The SDK pages have a worked example.
+    events; that sum leaves out the model calls that publish no turn event.
+    The SDK pages have a worked example.
   - Missing is not zero. A turn whose provider reported no usage has no
     `usage` (`None` in Python, absent in TypeScript), and an optional
     counter that was not reported stays unreported; a reported `0` stays
@@ -273,6 +274,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     construction and positional patterns keep their meaning. See
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
+
+- Console: the Work orders panel is one list of the work orders the gateway
+  shows you, with one order in a detail view beside it, in place of three
+  stacked lists. A row says what the work is, who offered it and who took
+  it, how it stands and when it last changed. The detail view adds the
+  holder's result, the work that was asked for, the terms of the offer and
+  the order's history, and holds what you may do to the order, which is
+  unchanged: accept or decline an offer, take back an offer, close what you
+  accepted, end an order whose holder is gone. The list filters by how an
+  order stands. The detail says how an order stands in step with it: an
+  order that was taken or ended says what was offered and what became of
+  it, and no longer what accepting it would do. People and agents are
+  named, an agent that left the roster
+  by its own name, and ids are technical details. An order about a work
+  item is named by the item's title also where the Console does not hold
+  the item (a page that never showed WorkGraph, an item of another team, a
+  finished item, which WorkGraph reads only while finished items are shown
+  there): the panel reads that one
+  item from the gateway by its id, once in the session of the page, right
+  after it read the orders it lists, and an order's detail shows the item's
+  description as the work. See
+  [Work orders](docs/guides/console.mdx#work-orders) in the Console guide.
+  - An operator of the host is listed every order of the team beside its
+    own, and ends one whose holder is gone from the order's detail: the form
+    that took an order's id by hand is gone. An operator is the caller that
+    could already read any one order by its id: the host on the stdio
+    gateway, a Console caller with `runtime.admin`, and every Console caller
+    where the host enforces no access control. Nobody else is shown an order
+    between two other parties, in the panel or over RPC, as before.
+  - `meta/workgraph/orders/list` takes `all: true` for that list, on the
+    stdio gateway and on `POST /console/rpc`: every order of the mob, newest
+    first, each as `meta/workgraph/orders/get` reads it for the caller,
+    filtered and paged by the list's other members. A Console caller that is
+    no operator is refused (`-32030`, `access denied: runtime.admin`).
+    Without `all` the list answers as before, and no other method takes the
+    member. `meta/capabilities` names the feature `work_orders.all.v1` to a
+    caller the list is served to. The list writes nothing: a read-only
+    console and a candidate launch serve it.
+  - A deployment that configures nothing: on a Console whose host enforces
+    no access control, every signed-in person now sees every work order of
+    the team in the panel, where each could already read any one of them by
+    its id. With access control enforced a person sees their own orders, as
+    before, unless they hold `runtime.admin`.
+
 - `meta/identity/launch_preview` previews what the next start of a mob
   would do with each agent of the launch's roster, without starting
   anything. For each agent it answers whether the start would create it,
@@ -451,7 +496,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     that item alone with everything that blocks it and everything it
     blocks, across goals. The picture opens as Fit shows it. On a pane too
     narrow to hold the drawer beside the picture (under 900 px) the drawer
-    closes as the picture opens. "Back to all work" returns, with the item
+    closes as the picture opens. An item that finishes while its picture is
+    shown there is hidden with the finished items, and the picture ends at
+    the next refresh; where its drawer is open the item stays, and the
+    picture with it. "Back to all work" returns, with the item
     brought back into view. The keyboard focus follows each way: to the
     item's card, or to the drawer where one opens with the picture. A click
     on a card, or Enter on it, opens that item's drawer again. Fit shows the
@@ -510,6 +558,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     refresh button and a person's own change read at once.
   - See the WorkGraph panel section of the
     [Console guide](docs/guides/console.mdx).
+
+- Console: the Work orders panel no longer has a form to offer work. Agents
+  make work orders, with their own tools, and the panel is where a person
+  inspects orders and answers the ones that involve them. What a person
+  does to an order they are a party of stays as it was: accept or decline
+  an offer, take back an offer, close what was accepted, end an order whose
+  holder is gone. Nothing changes in the gateway or in the SDKs:
+  `meta/workgraph/orders/offer` is served as before on the stdio gateway
+  and on `POST /console/rpc`, under the same grant (`workgraph.manage`), so
+  a client that offers work keeps working, and an offer a person made
+  before the upgrade is still listed and can still be taken back. A
+  deployment whose people offered work to an agent in the panel now asks
+  an agent to offer it, or calls the method.
 
 - Storage doctor: the finding for a registered backup
   (`*.pre-<version>-<timestamp>`) or a quarantined file
@@ -584,6 +645,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   steward runs under that ceiling, and a value the gateway refuses
   (anything but a positive integer) fails `meta/init`. The hygienist is
   parked, so its ceiling travels on its disabled form and nothing reads it.
+- `MetaConsoleAggregator::refresh_session_history` no longer reads the
+  document of a session nothing moved in since its last complete pass:
+  its pass over such a session reads the member's status and, before
+  and after it, the session's committed boundary (two bounded reads of
+  the runtime store, as many as a complete pass made), and ends, as
+  described under Fixed. A host that needs a session read in full
+  although nothing moved has three ways, none of which leaves both the log
+  and the registration as they are: a restart of the process; a new
+  registration of the runtime (`unregister_runtime`, then registering it
+  again), since what a registration's passes keep goes with it; and
+  `clear_timeline_frames`, which removes every stored frame of the default
+  mob with what the passes keep: the passes store the history again, the
+  event frames are gone, and so it is no repair tool. A log that lost
+  frames of a member needs none of them: the next pass that the method, a
+  request for the member's newest page or an event at the end of a stretch
+  of the session asks for notices it, reads the session in full and stores
+  the missing history again. No call repairs a frame whose payload was
+  rewritten in place under its key, before this change or after it.
 
 ### Fixed
 
@@ -867,19 +946,112 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   pass of the session in flight, or the wait after one, asks nothing of it,
   so such a change can wait one sweep more, about ten seconds after the
   pass before it ended.
-  What stands: every pass still builds the whole list of a session's
-  settled appends and writes it into each notice snapshot; a session that
-  left the cache of 16 sessions is scanned again from its stored frames;
-  the first pass of a session after a gateway start asks about each
-  recorded append once; and a commit to the Console log by a connection
-  other than the gateway's (a truncating checkpoint, ANALYZE, optimize,
-  VACUUM or a write from outside) still makes every session's pass run
-  again, now no more often than the floor allows. One change in what the
-  Console shows: a notice whose append a pass read as final stays settled
-  until its runtime is registered again or the gateway restarts, where a
-  later read that could not answer (a degraded session, a failed store
-  read, a governed input whose result may no longer be disclosed) used to
-  turn it provisional again.
+  What stands: every pass that reads its session still builds the whole
+  list of the session's settled appends and writes it into each notice
+  snapshot; a session that left the cache of 16 sessions is scanned again
+  from its stored frames; and the first pass of a session after a gateway
+  start asks about each recorded append once. A pass over a session
+  nothing moved in, and what a commit to the Console log by a connection
+  other than the gateway's costs, are the next two entries. One change in
+  what the Console shows: a notice whose append a pass read as final stays
+  settled until its runtime is registered again or the gateway restarts,
+  where a later read that could not answer (a degraded session, a failed
+  store read, a governed input whose result may no longer be disclosed)
+  used to turn it provisional again.
+
+- Console: a pass over a member's session history that finds nothing of
+  the session moved since its last complete pass no longer reads the
+  session. A read of a member's newest timeline page asks for such a pass
+  once the newest history frame the log holds of the member is two seconds
+  old, and so does every event that ends a stretch of the member's session
+  (the end or failure of a run or of an extraction, a truncated stream, a
+  completed compaction, a committed transcript rewrite). Each of them read
+  the session's whole document and projected it again, to find that the
+  Console log already held its frames: work that grew with the session and
+  was done again at every such read and event, also for a member that had
+  been idle since the pass before. A client that asks for a member's
+  newest page in a loop kept the gateway reading that session.
+  Such a pass now reads the member's status and ends there, with no read
+  of the session's document and no page of the member's stored frames,
+  when the member is settled and all of this holds: the session's
+  committed boundary is the one the last complete pass read, and still is
+  after the status has answered; the Console log holds no notice, answer
+  or boundary append of the session after the ones that pass verified;
+  every boundary append the log holds for the session was read on a
+  finalized input, and the notice snapshot published last names each of
+  them settled; and no earlier pass left the read of the settled member
+  owed. It reads the committed boundary twice, as a complete pass did.
+  Read as before: a session with a boundary append that can still settle;
+  a member that is not settled, or whose status is not read because an
+  earlier read of it did not answer; a session that was committed while
+  the pass asked for the status; the first pass of a session after a
+  gateway start, after its runtime is registered again and after the
+  session left the cache of 16 sessions; the pass after the Console log
+  was cleared or a mob's frames were removed from it, and after a commit
+  to it by another connection that took a frame of the member (the next
+  entry); a session of a runtime with no durable runtime store, where
+  nothing says whether the session committed; and the passes that a sweep
+  or any other event asks for, a delivery during a run among them.
+  A pass that ends this way stores no frame and does not refresh the time
+  of the session's history watermark, and a session whose document cannot
+  be read is reported by the next pass that reads it. A session that
+  changes with no event is found by the next sweep, as before.
+
+- Console: a commit to the SQLite Console log by a connection other than
+  the gateway's (a truncating checkpoint, ANALYZE, optimize, VACUUM, a
+  write from outside) no longer makes a session history pass read its
+  member's stored frames from the first, and no longer fails a pass it
+  falls into. A pass keeps what it read of a member's frames and its
+  place in them, and reads only behind that place while the log's
+  revision stands. The SQLite log's revision holds the file's data
+  version, which moves at every commit of another connection, whatever
+  that commit stored: at each one a pass dropped what it kept and read
+  every frame the member ever stored again, and a commit that fell
+  between two of a pass's reads of the revision failed the pass (`retry
+  required` in the gateway's log) to be run again. Beside a writer that
+  commits every second, the passes over a member with tens of thousands
+  of frames did little else.
+  A pass that finds the revision moved now asks the log how many frames
+  of the member it holds up to the place, which the member's index
+  answers alone, and whether the frame it keeps as its anchor is still
+  stored at its cursor. The log gives a new frame a cursor above every
+  cursor it gave before, so an equal count says that no frame below the
+  place went, and the pass keeps its place and reads the frames behind
+  it. A lower count can be the gateway's own removal of a streamed
+  block's delta rows, which moves no revision: the pass then counts the
+  member's frames that are no delta rows, and keeps its place when those
+  all stand. In every other case it reads from the first as before: a
+  frame of the member went, the log was cleared or a mob's frames were
+  removed through the gateway, the anchor's frame is gone or stored at
+  another cursor (a log that names no mob gives its cursors out again
+  once it is cleared, also by another holder of its file), the gateway
+  started, or the log is a host's own store that does not count. The
+  counts are read on a blocking thread, as the pages are.
+  Not told apart by the count and the anchor, where every commit of
+  another connection used to cost the place: frames that another holder
+  of the file clears and stores again under the same keys at the same
+  cursors; a frame of the member below the place that it removes while
+  it stores another of the member at a cursor it chooses below the
+  place, which leaves the count as it was (nothing in this repository
+  stores a frame at a chosen cursor); and a frame it rewrites in place.
+  The gateway's own in-place updates touch a send's records only, which
+  a pass does not read.
+  The search for a member's stored witness keeps its own mark by the
+  revision and is unchanged: for a session with no stored witness and no
+  live member it still reads the member's frames from the first after
+  such a commit.
+  For the author of a host store: the new provided method
+  `ConsoleLogStore::member_frames_through` lets a store whose
+  `history_prefix_revision` moves more often than frames go keep its
+  passes in place, by answering how many frames of one member it holds at
+  or below a cursor (with the member's streamed delta rows, and without
+  them when a pass asks a second time because the first count was lower)
+  and nothing once frames were removed or cursors given out again through
+  it since the revision the pass names (the pass also reads the frame it
+  keeps as its anchor by its key, as before), while a store that keeps
+  the default answers nothing and is read from the first at every moved
+  revision, as before.
+
 - **`meta/identity/warm` no longer waits for a member's run to end.** A
   member's session answers a read of its live tools between two of its
   commands, and a run is one command from its start to its terminal. A warm
@@ -1119,6 +1291,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   could record such an approval (see the next entry). Each promotion is
   settled once. A gateway that could not read its stored gating state
   settles nothing: the gates that state holds may still be alive.
+  A promotion that waits under a pre-epoch sequential pending id
+  (`gate-pending-NNNNNN`) is not settled at a start either: it waits for
+  the store's seven-day expiry.
 - The Rust door of gating decisions (`UnifiedRuntime::decide_gating_action`
   and the runtime handle's `decide_gating_action`) refuses a decision under
   an empty or blank approver id with `GatingDecideError::EmptyPrincipal`.
@@ -1399,6 +1574,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     releases or carries is written there, and its event pump releases
     none.
   - An authoritative launch behaves as before.
+- A candidate launch no longer contacts the runtime hosts its gateway is
+  paired with, and no longer mints the gateway's signing key.
+  - Every launch started the task that probes each paired host when it is
+    due, as the gateway, and saves the whole pairing file after a probe
+    that is answered. A candidate started it too: it sent to every paired
+    host, and a candidate of a later release could rewrite the pairing
+    file of the directory the authoritative launch runs from. A candidate
+    now reads the pairings, probes no host and never saves the file. One
+    `candidate launch census` warning counts the pairings it leaves
+    unprobed. Through the Rust API a candidate refuses to pair a host
+    (`pair_runtime_host`), and a placement on a paired host
+    (`runtime_host_placement`) answers `NotAuthenticatedThisBoot` for as
+    long as the candidate runs, as it does on any launch before the host
+    has answered a probe.
+  - Over a state directory without a signing key a candidate minted one
+    and wrote it. It now mints none and runs with no signing identity
+    (one `candidate launch census` warning); the authoritative launch
+    mints the key at its next start.
+- A candidate launch refuses `meta/routing/resolve` with `-32047`
+  `candidate_launch`. A resolution is one call to the host's router
+  module, which a candidate no longer makes. `meta/routing/routes/list`
+  still answers.
+- A candidate launch writes no frame to the Console log of its own accord
+  and prunes no page of the Console audit log.
+  - Its registration with the Console projected its own Console events
+    into the log (a frame for its start, and the position of the event
+    source) and started the session-history pass over its members. It
+    starts none of that now: the Console's reads answer from the log as
+    the authoritative launch left it. One `candidate launch census`
+    warning says so.
+  - Not stopped yet: the pass over a session's history that a read of the
+    identity list, or of one identity, through the Console asks for. Where
+    a candidate's Console asks for one (for a member that is live in the
+    candidate), it runs as the authoritative launch's would and writes
+    what that pass writes.
+  - A change a person tries on a candidate's Console is still recorded in
+    the Console audit log, as a refusal. The append that closes a page no
+    longer removes older pages there: only the authoritative launch
+    prunes them.
+- The timeout of an approval whose deadline passed while no launch ran now
+  reaches the observers of gating resolutions. A launch applies such a
+  timeout as it restores its gating state, before any observer is
+  registered, and the notice was delivered to nobody. The notices of the
+  restore are now held for the first observer. It is told of them as it is
+  told of every end: once the state that records them is written, where
+  the launch keeps its gating state across restarts, and inside its
+  registration where the launch keeps that state in memory only.
 
 ### Security
 
@@ -1413,10 +1635,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Candidate launches. A gateway launched as a candidate
   (`mob_composition.authority = "candidate"`) refuses `meta/gating/evaluate`
-  in every risk tier with `-32047` (`candidate_launch`); it used to answer
-  every evaluation but an R3 action that named an approval route. A tool
-  that evaluates gating actions against a candidate gateway now gets that
-  refusal: send the evaluation to the authoritative launch.
+  in every risk tier, and `meta/routing/resolve`, with `-32047`
+  (`candidate_launch`); it used to answer every evaluation but an R3
+  action that named an approval route, and every resolution. A tool that
+  evaluates gating actions or resolves routes against a candidate gateway
+  now gets that refusal: send those calls to the authoritative launch.
 
 - Stdio gateways with members. A persistent `rpc_gateway` now keeps a
   record of every process a member's tool starts, in `tool_process_custody`

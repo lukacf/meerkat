@@ -1064,6 +1064,7 @@ test_suite(
         "//crates/meerkat-tools:brain_swap_test",
         "//crates/meerkat-tools:browse_load_surface_test",
         "//crates/meerkat-tools:builtin_skill_canonical_key_test",
+        "//crates/meerkat-tools:catalog_listing_cost_test",
         "//crates/meerkat-tools:meerkat_tools_unit_test",
         "//crates/meerkat-tools:monitor_protocol_test",
         "//crates/meerkat-tools:rct_contracts_test",

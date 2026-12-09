@@ -297,3 +297,67 @@ async fn a_tool_result_whose_structured_data_only_resembles_a_reserved_key_is_ke
             .unwrap_or_else(|error| panic!("{json}: the session reads back: {error}"));
     }
 }
+
+/// A call dispatched outside a round, as a host's own call or an
+/// application's is, hands its result through the same check: a result
+/// whose structured data uses a reserved key, or cannot be written, is
+/// answered as a tool error, as an outcome and not as a failure of the
+/// dispatch. The tool has run.
+#[tokio::test]
+async fn a_call_dispatched_outside_a_round_whose_result_uses_a_reserved_key_is_answered_as_a_tool_error()
+ {
+    let unwritable = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let mut cases: Vec<(&'static str, String, &'static str)> = data_with_a_reserved_key()
+        .into_iter()
+        .map(|(case, json)| {
+            (
+                case,
+                json,
+                "a key that begins with `$serde_json::private::`",
+            )
+        })
+        .collect();
+    cases.push(("arrays nested 200 deep", unwritable, "cannot be written"));
+
+    for (case, json, names) in cases {
+        let client = ScriptedClient::new(vec![Step::Answer("done")]);
+        let tools = RecordingTools::new(tools_with_raw_structured(), None);
+        let mut agent = build_agent(fresh_session(), &client, &tools, None, true, None).await;
+        let outcome = agent
+            .dispatch_external_tool_call(meerkat_core::ToolCall::new(
+                "host-1".into(),
+                RAW_STRUCTURED.into(),
+                serde_json::json!({ "json": json }),
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("{case}: the call is answered, not failed: {error}"));
+        assert_eq!(
+            tools
+                .dispatched()
+                .into_iter()
+                .map(|(call_id, _)| call_id)
+                .collect::<Vec<_>>(),
+            vec!["host-1".to_string()],
+            "{case}: the tool ran"
+        );
+        assert!(
+            outcome.result.is_error,
+            "{case}: the answer is an error result: {:?}",
+            outcome.result
+        );
+        let said = outcome.result.text_content();
+        assert!(said.contains(names), "{case}: {said}");
+        assert!(
+            !said.contains("private-notes") && !said.contains("RawValue"),
+            "{case}: the tool error holds nothing of the data: {said}"
+        );
+        assert!(
+            outcome
+                .result
+                .content
+                .iter()
+                .all(|block| block.structured_data().is_none()),
+            "{case}: no structured data is handed on"
+        );
+    }
+}

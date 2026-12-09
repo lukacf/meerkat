@@ -1,0 +1,452 @@
+/**
+ * Skill resources through the SDK, against a real `rkat-rpc`.
+ *
+ * An operator with no Rust host of their own states, through this SDK alone,
+ * which filesystem skills serve resources: `skills.resources.skills` switches
+ * on a skill's own `references/*.md`, and each `shared_documents` entry
+ * approves one Markdown document of a plugin for the skills it names. A
+ * session then lists and reads the document under each named key with
+ * `skill_list_resources` and `skill_read_resource`, and a key that was not
+ * named is refused.
+ *
+ * The rows start the built `rkat-rpc` over a state root of their own and
+ * write the realm's configuration with `patchConfig`. The model is scripted:
+ * a chat-completions server inside the test, declared to the realm as a
+ * self-hosted model, answers a turn with the tool calls the row plans. No
+ * provider is called and no key is read.
+ *
+ * The binary is the caller's, built from this tree and named exactly:
+ * `MEERKAT_SKILL_RESOURCES_RPC` (`rkat-rpc`). The name is these rows' own:
+ * `MEERKAT_BIN_PATH` is read by the client under test wherever a row gives it
+ * no binary, so a lane that names it for the whole suite changes what those
+ * rows start. Without the name the rows are skipped with their reason; with
+ * `MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS=1` they fail instead.
+ */
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { accessSync, constants, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+
+import { MeerkatClient, MeerkatError } from "../dist/index.js";
+
+const RPC = "MEERKAT_SKILL_RESOURCES_RPC";
+const REQUIRE = "MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS";
+
+const MODEL = "scripted-model";
+const SOURCE = "5f0d7c1e-3b7a-4c2e-9d55-0c6e3a1b2f44";
+const LIST = "skill_list_resources";
+const READ = "skill_read_resource";
+const SHARED = "shared/docs/conventions.md";
+const CONVENTIONS = "# Conventions\n\nUse plain words.\n";
+const TURN_MILLISECONDS = 120_000;
+
+// Names a child process must not inherit: a provider key would give the
+// session a second route, and the rows prove the scripted one.
+const PROVIDER_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "RKAT_ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "RKAT_OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "RKAT_GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "RKAT_TEST_CLIENT",
+];
+
+const binary = process.env[RPC]?.trim() ?? "";
+const notRun = binary
+  ? false
+  : `NOT RUN, so these rows cover nothing here: they need rkat-rpc built from this tree, named by ${RPC}`;
+const required = process.env[REQUIRE]?.trim() === "1";
+const options = { skip: notRun && !required ? notRun : false };
+
+const key = (skill) => ({ source_uuid: SOURCE, skill_name: skill });
+const sse = (value) => `data: ${JSON.stringify(value)}\n\n`;
+
+/**
+ * An OpenAI-compatible chat-completions server with a scripted model.
+ *
+ * A request that ends in the user's message is answered with the tool calls
+ * of the next plan, all in one assistant message; a request that ends in a
+ * tool result, or one with no plan left, is answered with a plain sentence.
+ * Every request's offered tool names are kept.
+ */
+async function scriptedChat() {
+  const offered = [];
+  const plans = [];
+  const reply = (request) => {
+    const messages = request.messages ?? [];
+    offered.push((request.tools ?? []).map((tool) => tool.function.name));
+    const afterTools = messages.at(-1)?.role === "tool";
+    let chunks;
+    if (afterTools || plans.length === 0) {
+      chunks =
+        sse({ choices: [{ delta: { content: "Done." }, finish_reason: null }] }) +
+        sse({ choices: [{ delta: {}, finish_reason: "stop" }] });
+    } else {
+      const calls = plans.shift().map(([name, args], index) => ({
+        index,
+        id: `call_${index}`,
+        type: "function",
+        function: { name, arguments: JSON.stringify(args) },
+      }));
+      chunks =
+        sse({ choices: [{ delta: { tool_calls: calls }, finish_reason: null }] }) +
+        sse({ choices: [{ delta: {}, finish_reason: "tool_calls" }] });
+    }
+    const usage = { prompt_tokens: 10, completion_tokens: 5 };
+    return `${chunks}${sse({ choices: [], usage })}data: [DONE]\n\n`;
+  };
+  const server = http.createServer((request, response) => {
+    const body = [];
+    request.on("data", (chunk) => body.push(chunk));
+    request.on("end", () => {
+      const answer = reply(JSON.parse(Buffer.concat(body).toString("utf8")));
+      response.writeHead(200, {
+        "content-type": "text/event-stream",
+        "content-length": Buffer.byteLength(answer),
+        connection: "close",
+      });
+      response.end(answer);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    offered,
+    port: server.address().port,
+    plan: (calls) => plans.push(calls),
+    stop: () =>
+      new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections();
+      }),
+  };
+}
+
+/**
+ * One plugin on disk, one scripted model and the roots of the realms, for
+ * the time `row(scene)` runs.
+ */
+async function withScene(row) {
+  assert.equal(notRun, false, String(notRun));
+  accessSync(binary, constants.X_OK);
+  const root = mkdtempSync(path.join(os.tmpdir(), "skill-resources-row-"));
+  const plugin = path.join(root, "plugins", "team");
+  const home = path.join(root, "home");
+
+  // `/plugins/team`: two documents, and three skills under `skills`.
+  mkdirSync(path.join(plugin, "docs"), { recursive: true });
+  writeFileSync(path.join(plugin, "docs", "conventions.md"), CONVENTIONS);
+  writeFileSync(path.join(plugin, "docs", "private.md"), "Not approved for any skill.\n");
+  for (const skill of ["alpha", "beta", "gamma"]) {
+    const directory = path.join(plugin, "skills", skill);
+    mkdirSync(path.join(directory, "references"), { recursive: true });
+    writeFileSync(
+      path.join(directory, "SKILL.md"),
+      `---\nname: ${skill}\ndescription: The ${skill} skill.\n---\n\nBody of ${skill}.\n`,
+    );
+    writeFileSync(path.join(directory, "references", "notes.md"), `Notes of ${skill}.\n`);
+  }
+  for (const directory of [home, path.join(root, "project"), path.join(root, "realms")]) {
+    mkdirSync(directory, { recursive: true });
+  }
+
+  // The child inherits this process's environment: keep what it writes for
+  // its user inside the row's own directory, and give it no provider key.
+  const environment = {
+    HOME: home,
+    XDG_CONFIG_HOME: path.join(home, "config"),
+    XDG_STATE_HOME: path.join(home, "state"),
+    XDG_CACHE_HOME: path.join(home, "cache"),
+    ...Object.fromEntries(PROVIDER_KEYS.map((name) => [name, undefined])),
+  };
+  const saved = Object.fromEntries(
+    Object.keys(environment).map((name) => [name, process.env[name]]),
+  );
+  const setEnvironment = (values) => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+
+  const chat = await scriptedChat();
+  const scene = {
+    chat,
+    plugin,
+    async connect(realm) {
+      const client = new MeerkatClient(binary);
+      await client.connect({
+        realmId: realm,
+        stateRoot: path.join(root, "realms"),
+        contextRoot: path.join(root, "project"),
+        userConfigRoot: home,
+      });
+      return client;
+    },
+    /** The realm's route to the scripted model: test scaffolding only. */
+    scriptedModel: (realm) => ({
+      self_hosted: {
+        servers: { scripted: { base_url: `http://127.0.0.1:${chat.port}/v1` } },
+        models: { [MODEL]: { server: "scripted", remote_model: MODEL } },
+      },
+      realm: {
+        [realm]: {
+          default_binding: "scripted",
+          backend: {
+            scripted: { provider: "self_hosted", backend_kind: "self_hosted", server: "scripted" },
+          },
+          auth: {
+            scripted: {
+              provider: "self_hosted",
+              auth_method: "none",
+              source: { kind: "platform_default" },
+            },
+          },
+          binding: { scripted: { backend_profile: "scripted", auth_profile: "scripted" } },
+        },
+      },
+    }),
+    /** The plugin's skills as a filesystem repository of the realm. */
+    repository: () => ({
+      name: "team",
+      source_uuid: SOURCE,
+      type: "filesystem",
+      path: path.join(plugin, "skills"),
+    }),
+    /**
+     * `alpha` serves its own references; `alpha` and `beta` may each read
+     * the plugin's conventions document.
+     */
+    declaration: () => ({
+      skills: [key("alpha")],
+      shared_documents: [
+        {
+          plugin_root: plugin,
+          document: "docs/conventions.md",
+          skills: [key("alpha"), key("beta")],
+        },
+      ],
+    }),
+    /**
+     * Run one session turn in which the model makes `calls`. Returns the
+     * tool names the model was offered and the result of each call, in the
+     * order of `calls`, as the session's history holds them.
+     */
+    async turn(client, calls) {
+      const seen = chat.offered.length;
+      chat.plan(calls);
+      let timer;
+      const session = await Promise.race([
+        client.createSession("Use the skill resources.", { model: MODEL, provider: "self_hosted" }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("the turn did not end")), TURN_MILLISECONDS);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      const history = await client.readSessionHistory(session.id);
+      const byCall = new Map(
+        history.messages.flatMap((message) =>
+          message.results.map((result) => [result.toolUseId, result]),
+        ),
+      );
+      return {
+        offered: chat.offered[seen],
+        results: calls.map((_, index) => byCall.get(`call_${index}`)),
+      };
+    },
+  };
+
+  setEnvironment(environment);
+  try {
+    await row(scene);
+  } finally {
+    setEnvironment(saved);
+    await chat.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** The paths a successful `skill_list_resources` call listed. */
+function listed(result) {
+  assert.equal(result.isError, false, String(result.content));
+  return JSON.parse(result.content).artifacts.map((artifact) => artifact.path);
+}
+
+/** The text a successful `skill_read_resource` call read. */
+function read(result) {
+  assert.equal(result.isError, false, String(result.content));
+  return JSON.parse(result.content).artifact.content;
+}
+
+describe("skill resources against a real rkat-rpc", () => {
+  it("two named skills list and read one shared document", options, async () => {
+    // The declaration is written through the SDK; a session of the realm
+    // then serves exactly what it names.
+    await withScene(async (scene) => {
+      const realm = "shared-document";
+      const declaration = scene.declaration();
+
+      const operator = await scene.connect(realm);
+      try {
+        await operator.patchConfig(scene.scriptedModel(realm));
+        const written = await operator.patchConfig({
+          skills: { repositories: [scene.repository()], resources: declaration },
+        });
+        assert.deepEqual(
+          written.config.skills.resources,
+          declaration,
+          `the stored skills section does not hold the declaration: ${JSON.stringify(written.config.skills)}`,
+        );
+      } finally {
+        await operator.close();
+      }
+
+      const client = await scene.connect(realm);
+      let offered;
+      let results;
+      try {
+        // The keys a declaration names are the keys the realm lists.
+        const keys = Object.fromEntries(
+          (await client.listSkills())
+            .filter((entry) => entry.key.source_uuid === SOURCE)
+            .map((entry) => [entry.key.skill_name, entry.key]),
+        );
+        assert.deepEqual(keys, { alpha: key("alpha"), beta: key("beta"), gamma: key("gamma") });
+
+        ({ offered, results } = await scene.turn(client, [
+          [LIST, key("alpha")],
+          [LIST, key("beta")],
+          [READ, { ...key("alpha"), path: SHARED }],
+          [READ, { ...key("beta"), path: SHARED }],
+          [READ, { ...key("alpha"), path: "references/notes.md" }],
+          [READ, { ...key("beta"), path: "references/notes.md" }],
+          [LIST, key("gamma")],
+          [READ, { ...key("gamma"), path: SHARED }],
+          [READ, { ...key("alpha"), path: "shared/docs/private.md" }],
+          [READ, { ...key("alpha"), path: "../../docs/conventions.md" }],
+        ]));
+      } finally {
+        await client.close();
+      }
+
+      assert.ok(offered.includes(LIST) && offered.includes(READ), String(offered));
+      const [
+        alphaList,
+        betaList,
+        alphaShared,
+        betaShared,
+        alphaOwn,
+        betaOwn,
+        gammaList,
+        gammaShared,
+        undeclared,
+        relative,
+      ] = results;
+
+      // Each named skill lists the document under its own key and reads it.
+      assert.deepEqual(listed(alphaList), ["references/notes.md", SHARED]);
+      assert.deepEqual(listed(betaList), [SHARED]);
+      assert.equal(read(alphaShared), CONVENTIONS);
+      assert.equal(read(betaShared), CONVENTIONS);
+      // `alpha` is named for its own references; `beta` is not.
+      assert.equal(read(alphaOwn), "Notes of alpha.\n");
+      assert.equal(betaOwn.isError, true, String(betaOwn.content));
+      // A key that was not named is refused, for a listing and for the
+      // document.
+      assert.equal(gammaList.isError, true, String(gammaList.content));
+      assert.equal(gammaShared.isError, true, String(gammaShared.content));
+      // A path that was not declared is refused, also for a named skill:
+      // another document of the plugin, and the approved document by its
+      // relative place.
+      assert.equal(undeclared.isError, true, String(undeclared.content));
+      assert.equal(relative.isError, true, String(relative.content));
+      for (const refused of [betaOwn, gammaList, gammaShared, undeclared, relative]) {
+        assert.ok(!String(refused.content).includes("Use plain words"), String(refused.content));
+        assert.ok(!String(refused.content).includes("Not approved"), String(refused.content));
+      }
+    });
+  });
+
+  it("a realm that declares no resources serves none", options, async () => {
+    // Resources are off until declared: a realm with the same repository
+    // and no `skills.resources` offers neither tool, as before.
+    await withScene(async (scene) => {
+      const realm = "undeclared";
+
+      const operator = await scene.connect(realm);
+      try {
+        await operator.patchConfig(scene.scriptedModel(realm));
+        const written = await operator.patchConfig({
+          skills: { repositories: [scene.repository()] },
+        });
+        assert.ok(!written.config.skills.resources, JSON.stringify(written.config.skills));
+      } finally {
+        await operator.close();
+      }
+
+      const client = await scene.connect(realm);
+      let offered;
+      let results;
+      try {
+        ({ offered, results } = await scene.turn(client, [
+          [LIST, key("alpha")],
+          [READ, { ...key("alpha"), path: SHARED }],
+        ]));
+      } finally {
+        await client.close();
+      }
+
+      assert.ok(!offered.includes(LIST) && !offered.includes(READ), String(offered));
+      for (const result of results) {
+        assert.equal(result.isError, true, String(result.content));
+        assert.ok(String(result.content).includes("tool_not_found"), String(result.content));
+      }
+    });
+  });
+
+  it("a wrong declaration is refused at the write", options, async () => {
+    // A declaration that names no absolute plugin root, a path outside the
+    // root or a document that is no Markdown file is refused when it is
+    // written, and the stored configuration stays as it was.
+    await withScene(async (scene) => {
+      const client = await scene.connect("refused");
+      let before;
+      let after;
+      try {
+        await client.patchConfig({ skills: { repositories: [scene.repository()] } });
+        before = await client.getConfig();
+
+        const wrong = {
+          "a plugin root that is not absolute": { plugin_root: "plugins/team" },
+          "a document outside the plugin root": { document: "../outside.md" },
+          "a document that is not a Markdown file": { document: "docs/conventions.txt" },
+        };
+        for (const [what, change] of Object.entries(wrong)) {
+          const declaration = scene.declaration();
+          Object.assign(declaration.shared_documents[0], change);
+          const refused = await client
+            .patchConfig(
+              { skills: { resources: declaration } },
+              { expectedGeneration: before.generation },
+            )
+            .then(
+              () => assert.fail(`${what}: the write was accepted`),
+              (error) => error,
+            );
+          assert.ok(refused instanceof MeerkatError, `${what}: ${refused}`);
+          assert.equal(refused.code, "-32602", `${what}: ${refused.code}: ${refused.message}`);
+        }
+
+        after = await client.getConfig();
+      } finally {
+        await client.close();
+      }
+
+      assert.equal(after.generation, before.generation);
+      assert.deepEqual(after.config.skills, before.config.skills);
+    });
+  });
+});

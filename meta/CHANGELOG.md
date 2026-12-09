@@ -200,6 +200,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   it restarts. The steps are in "Going Back To A Release Without Segments"
   of Core's host store reference (`docs/reference/host-store-spi.mdx`).
 
+- Validation of a pack names, for each profile, the keys it holds that the
+  pack editor shows no control for. One diagnostic of severity `info` per
+  such profile, `profile_holds_unshown_keys` at `profiles.<name>`, lists the
+  keys of its tools table as `tools.<key>` (a deny list, a grant gate, an MCP
+  server table, opted bundles, the web search key) and the keys of its own
+  table (a provider, a credential binding, fallback models and the like), so
+  a person who deploys a draft sees what a profile carries beside what the
+  editor shows. It names keys and never a value, and it says nothing where a
+  key is no longer there. It is read from the pack the validation parsed,
+  which is what an export writes, and it is added last: a failing validation
+  keeps its first error first, and a pack that validates still reports that
+  first. `severity` so gains the value `info` beside `error` and `warning`;
+  the editor's validation sheet lists the row and counts it with the
+  warnings in its title. See
+  [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
+
 - A host callback tool can wait behind a member's deferred tool catalog.
   `register_tool(..., discovery="deferred")` in Python and
   `registerTool(..., { discovery: "deferred" })` in TypeScript mark one
@@ -1025,6 +1041,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `last_failure` that says what the record waits for. What is promised
   about when an instruction takes effect is unchanged. Core's changelog has
   the detail.
+
+- After an edit in the pack editor, a profile's provider and self-hosted
+  server, credential binding, fallback models, image generation provider,
+  compaction threshold and resume overrides were no longer in the pack. The
+  editor's document held a profile as the fields it shows and the export
+  wrote only those, so an import followed by an export or a deploy dropped
+  `provider`, `self_hosted_server_id`, `auth_binding`, `model_fallback`,
+  `image_generation_provider`, `auto_compact_threshold` and
+  `resume_overrides` from `[profiles.<name>]`. A member then built on
+  another model route or credential than the pack named, and a pack whose
+  profile's model only its provider makes resolvable was refused at import
+  as naming an unknown model. A member of the document now carries those
+  keys (`otherProfileKeys`: the rest of the profile's own table, set only
+  where a profile holds such a key) and the export writes them back; a key
+  added to a profile later is carried the same way. `update_member` takes no
+  patch of the field, and validation refuses a member whose carried keys
+  cannot be written (`invalid_other_profile_keys`) or differ from the stored
+  `mob.toml` it is checked against
+  (`editor_profile_other_profile_keys_mismatch`).
+  - In `otherToolKeys` and in `otherProfileKeys` a key that the tools table
+    or the profile does not declare is refused. It was written into the
+    pack before, where it was dropped with a warning.
+  - A draft an earlier release saved whose stored `mob.toml` is still its
+    source (it has no flow projection) takes the keys from that text the
+    next time it is sent to the editor. A draft that rendered from its
+    members lost them at its first save, from the draft and from its stored
+    `mob.toml`: import the pack again.
+  - A draft made from a running mob's flow or profile carries none of these
+    keys, as before, so it can run on another provider or credential than
+    the profile it was made from: add them to its `mob.toml` before
+    deploying it.
+  - Not carried yet: a pack's own model entries (`[models.<id>]`), its
+    `[runtime]` table and the definition's `image_generation_provider`. See
+    [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
 
 - A gateway start names the agents whose stored record it cannot read.
   When a mob's store holds an agent's record in a form the running build

@@ -1174,6 +1174,18 @@ enum RunReport {
 /// The end of a bounded run that its caller listens on.
 type RunCaller = tokio::sync::oneshot::Sender<RunReport>;
 
+/// What the caller of a completed delegation read, when its own wait ended,
+/// on the channel its run tells the helper's retirement on (see
+/// [`DelegationExecutionService::retirement_told_by_now`]).
+#[derive(Debug, PartialEq, Eq)]
+enum RetirementToldByNow {
+    /// The run had not told the retirement's outcome: the retirement is
+    /// still under way.
+    NotYet,
+    /// The run had told it: the retirement's error, if it returned one.
+    Told(Option<String>),
+}
+
 /// What a bounded run that ends its helper without the turn's result knows
 /// of its own end.
 #[derive(Clone, Copy)]
@@ -2249,8 +2261,10 @@ impl DelegationExecutionService {
                     // The retirement has not returned in the time the caller
                     // waits for it: it goes on without the caller.
                     () = &mut deadline => match Self::retirement_told_by_now(&mut retired) {
-                        Some(retirement_error) => outcome.retirement_error = retirement_error,
-                        None => outcome.retirement_pending = true,
+                        RetirementToldByNow::Told(retirement_error) => {
+                            outcome.retirement_error = retirement_error;
+                        }
+                        RetirementToldByNow::NotYet => outcome.retirement_pending = true,
                     },
                 }
                 Ok(outcome)
@@ -2282,8 +2296,9 @@ impl DelegationExecutionService {
 
     /// What the caller of a completed delegation knows of its helper's
     /// retirement at the moment its own wait has ended, with `retired` the
-    /// channel its run tells the retirement's outcome on. `None`: the caller
-    /// answers that the retirement is still under way.
+    /// channel its run tells the retirement's outcome on.
+    /// [`RetirementToldByNow::NotYet`]: the caller answers that the
+    /// retirement is still under way.
     ///
     /// The channel is closed first, so that the run's send and this read
     /// cannot miss each other: an outcome the run told before the close is
@@ -2291,9 +2306,12 @@ impl DelegationExecutionService {
     /// refused to the run, which logs it. No outcome is in neither.
     fn retirement_told_by_now(
         retired: &mut tokio::sync::oneshot::Receiver<Option<String>>,
-    ) -> Option<Option<String>> {
+    ) -> RetirementToldByNow {
         retired.close();
-        retired.try_recv().ok()
+        match retired.try_recv() {
+            Ok(retirement_error) => RetirementToldByNow::Told(retirement_error),
+            Err(_) => RetirementToldByNow::NotYet,
+        }
     }
 
     /// The task of one bounded delegation (see [`Self::execute_within`]):
@@ -3196,7 +3214,7 @@ mod helper_end_tests {
             assert!(retired_tx.send(told.clone()).is_ok());
             assert_eq!(
                 DelegationExecutionService::retirement_told_by_now(&mut retired_rx),
-                Some(told),
+                RetirementToldByNow::Told(told),
                 "a retirement's outcome told before the caller stopped listening is the \
                  caller's answer"
             );
@@ -3207,7 +3225,7 @@ mod helper_end_tests {
         let (retired_tx, mut retired_rx) = tokio::sync::oneshot::channel::<Option<String>>();
         assert_eq!(
             DelegationExecutionService::retirement_told_by_now(&mut retired_rx),
-            None
+            RetirementToldByNow::NotYet
         );
         assert!(
             retired_tx.send(None).is_err(),

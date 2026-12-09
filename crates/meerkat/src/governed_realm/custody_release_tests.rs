@@ -63,12 +63,16 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
 #[tokio::test]
 async fn a_closed_stock_realm_reopens_governed_while_its_grant_owner_is_still_held() {
     let sink = LogSink::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(sink.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let make_subscriber = |sink: LogSink| {
+        tracing_subscriber::fmt()
+            .with_writer(sink)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish()
+    };
+    // Register both dispatchers through the same concrete subscriber factory.
+    let _anchor = tracing::Dispatch::new(make_subscriber(LogSink::default()));
+    let _guard = tracing::subscriber::set_default(make_subscriber(sink.clone()));
 
     let tmp = tempfile::tempdir().unwrap();
     drop(open(tmp.path(), RealmGovernance::Ungoverned).await);
@@ -121,4 +125,28 @@ async fn a_closed_stock_realm_reopens_governed_while_its_grant_owner_is_still_he
         "the reopen restores the realm's grant owner: {warnings}"
     );
     drop(held);
+
+    // A callsite first reached on an unsubscribed thread must still be
+    // visible to this capture on its own thread.
+    fn capture_probe() {
+        tracing::warn!(
+            "facade capture probe: a_closed_stock_realm_reopens_governed_while_its_grant_owner_is_still_held"
+        );
+    }
+    std::thread::spawn(capture_probe)
+        .join()
+        .expect("unsubscribed capture probe");
+    capture_probe();
+    let captured = String::from_utf8(
+        sink.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+    )
+    .expect("capture probe is text");
+    assert_eq!(
+        captured.matches("facade capture probe: a_closed_stock_realm_reopens_governed_while_its_grant_owner_is_still_held").count(),
+        1,
+        "the capture sees the probe exactly once: {captured}"
+    );
 }

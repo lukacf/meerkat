@@ -1507,6 +1507,26 @@ pub trait WorkGraphStore: Send + Sync {
         Ok(crate::order_hold::WorkOrderHeldStepOutcome::Unsupported)
     }
 
+    /// [`Self::commit_order_step_while`] for a caller that owns its hold:
+    /// the same step inside the same hold, with the same answers.
+    ///
+    /// A store that runs its write on another thread than its caller's
+    /// needs a hold it can take there, which a borrowed one is not. The
+    /// SQLite store hands the step to a blocking thread with it, as it does
+    /// every other call, and the hold is then asked on that thread, inside
+    /// the store's write boundary as before.
+    ///
+    /// The provided body calls the borrowed form on the caller's thread.
+    /// So a store written against the earlier trait, and a store that
+    /// wraps another and forwards the borrowed form, answer as they did.
+    async fn commit_order_step_held(
+        &self,
+        step: WorkOrderStepCommit,
+        hold: Arc<dyn crate::order_hold::WorkOrderCommitHold>,
+    ) -> Result<crate::order_hold::WorkOrderHeldStepOutcome, WorkGraphError> {
+        self.commit_order_step_while(step, hold.as_ref()).await
+    }
+
     /// Read one order by id in one realm and namespace; `None` when there
     /// is none. A plain read: it checks no party and no authority (the
     /// service does) and writes nothing.

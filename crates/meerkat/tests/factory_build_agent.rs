@@ -5946,12 +5946,16 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
 #[tokio::test]
 async fn declared_deny_defers_unknown_names_while_a_declared_mcp_server_maps_no_tools() {
     let sink = LogSink::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(sink.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let make_subscriber = |sink: LogSink| {
+        tracing_subscriber::fmt()
+            .with_writer(sink)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish()
+    };
+    // Register both dispatchers through the same concrete subscriber factory.
+    let _anchor = tracing::Dispatch::new(make_subscriber(LogSink::default()));
+    let _guard = tracing::subscriber::set_default(make_subscriber(sink.clone()));
 
     let temp = tempfile::tempdir().unwrap();
     let dispatched = Arc::new(Mutex::new(Vec::new()));
@@ -5984,6 +5988,30 @@ async fn declared_deny_defers_unknown_names_while_a_declared_mcp_server_maps_no_
     assert!(!gate_admits(&mut agent, "raw_lookup").await);
     assert!(gate_admits(&mut agent, "echo").await);
     assert_eq!(*dispatched.lock().unwrap(), ["echo"]);
+
+    // A callsite first reached on an unsubscribed thread must still be
+    // visible to this capture on its own thread.
+    fn capture_probe() {
+        tracing::info!(
+            "facade capture probe: declared_deny_defers_unknown_names_while_a_declared_mcp_server_maps_no_tools"
+        );
+    }
+    std::thread::spawn(capture_probe)
+        .join()
+        .expect("unsubscribed capture probe");
+    capture_probe();
+    let captured = String::from_utf8(
+        sink.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+    )
+    .expect("capture probe is text");
+    assert_eq!(
+        captured.matches("facade capture probe: declared_deny_defers_unknown_names_while_a_declared_mcp_server_maps_no_tools").count(),
+        1,
+        "the capture sees the probe exactly once: {captured}"
+    );
 }
 
 /// External tools outside every vocabulary (a host's undeclared MCP or

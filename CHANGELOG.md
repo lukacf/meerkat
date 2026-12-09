@@ -510,14 +510,17 @@ them.
   read sees the writes before it. The session's adapter around its
   WorkGraph tools keeps that order, and the time recorded for a WorkGraph
   call, and its deadline, now run from the response's dispatch: they
-  include the call's wait for the WorkGraph calls before it. A call cut by
-  its deadline while a write of it is under way in the store keeps its
-  place until that write has been made and told, so the session's next
-  WorkGraph call is applied after it; a call cut at any other point lets
-  the next one start at once. The cost: that next call waits for the cut
-  write, which is at most the store's wait for the file's write lock (one
-  minute) and the write itself, and its own deadline runs meanwhile. A host
-  that hands the bare tool surface to an agent, with no
+  include the call's wait for the WorkGraph calls before it. A WorkGraph
+  call that waits for its place keeps one of the places a round gives its
+  calls at a time (`tools.max_concurrent`, ten by default), so behind ten or
+  more WorkGraph calls of one response another tool of that response waits
+  for a place too. A call cut by its deadline while a write of it is under
+  way in the store keeps its place until that write has been made and told,
+  so the session's next WorkGraph call is applied after it; a call cut at
+  any other point lets the next one start at once. The cost: that next call
+  waits for the cut write, which is at most the store's wait for the file's
+  write lock (one minute) and the write itself, and its own deadline runs
+  meanwhile. A host that hands the bare tool surface to an agent, with no
   such adapter, gets no order: the store work of a response's calls then
   runs at the same time. What changes for a caller: a deadline or an abort
   can now end the caller while its transaction is still running; before,
@@ -540,16 +543,28 @@ them.
   When the runtime shuts down, a transaction that has begun runs to its end
   where the runtime waits for its blocking threads; a call whose work no
   blocking thread had begun is not run, and a caller still there is
-  answered `WorkGraphError::BackingStoreUnavailable`. Three kinds of tool
-  call still run their store work on the caller's thread, the wait for the
-  file's write lock included, and can still hold a runtime worker and the
-  other calls of their batch for that long. First, a work order input that
-  stands on an answer of the host, because its commit runs inside the
-  host's hold: on a host of mob members (the mob crate's work order host, a
-  Meerkat Meta gateway) that is every offer, accept, decline, withdrawal,
-  closure and sever between members or exchange counterparts. Second, the
+  answered `WorkGraphError::BackingStoreUnavailable`. A work order input
+  that stands on an answer of the host is handed over with the host's hold:
+  on a host of mob members (the mob crate's work order host, a Meerkat Meta
+  gateway) that is every offer, accept, decline, withdrawal, closure and
+  sever between members or exchange counterparts. The store begins its
+  write, and so waits for the file's write lock, before it asks the hold,
+  and the host's hold (`WorkOrderHostFacts::commit_while_current`) is now
+  asked on the blocking thread that runs the write, where it was asked on a
+  thread of the caller's runtime: a hold must not lean on the calling task
+  (a task-local value, a guard the task already holds) or on being on a
+  worker thread of the runtime. The notice a store gives its host's wait
+  timer after a commit (`WorkWaitTimer::wakes_may_be_owed`) is given on
+  that blocking thread too, for every write. `WorkGraphStore`
+  gains one provided method for it, `commit_order_step_held`, which takes a
+  hold the caller owns; its provided body calls `commit_order_step_while`
+  on the caller's thread, so a store written against the earlier trait, and
+  a store that wraps another and forwards the borrowed form, answer as they
+  did. Two kinds of tool call still run their store work on the caller's
+  thread, the wait for the file's write lock included, and can still hold a
+  runtime worker and the other calls of their batch for that long: the
   responsibility register's tools (`workgraph_register_*`), whose store is
-  not handed over. Third, the short read by which `workgraph_wait` on a
+  not handed over, and the short read by which `workgraph_wait` on a
   checklist and `workgraph_wait_status` ask whether the store keeps named
   audiences. A keyed create under a host's admission fence runs on the
   caller's thread as before, and so does a call made with no tokio runtime;
@@ -978,6 +993,21 @@ them.
   the session's index loaded. This process's searches of that session can
   then return stale results, repeatedly, until the session's index is next
   built. Search results otherwise, and the stored format, are unchanged.
+
+- A finite switch turn that is consumed is named in the machine's restore
+  effect. `MeerkatMachine`'s `RestoreConsumedFiniteSwitchTurn` arm cleared
+  the turn's request id in its update and read it in its
+  `SwitchTurnFiniteOverrideRestored` effect, and an effect reads the state
+  the update leaves: the generated authority emitted the effect with an
+  empty request id, and `meerkat-machine-kernels` with the opt-in
+  `test-oracle` feature refused the input with an evaluation error. The arm
+  now leaves the id in place. After a consumed switch the machine's
+  in-memory state therefore holds the id of that request where it held
+  none. That state is not written to a store, the routing status reads the
+  id only while a turn override is active, and the next finite switch turn
+  replaces it, so what a session stores and reports is unchanged and no
+  other build, older or newer, reads the value. No code in this repository
+  reads the effect's request id.
 
 - `meerkat-machine-kernels`, with the opt-in `test-oracle` feature:
   `KernelValue::None` now sorts before the one-entry map that represents

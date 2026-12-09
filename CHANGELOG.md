@@ -1145,6 +1145,14 @@ them.
   grant gate, a filter staged for the session and a read-only declaration do
   not change the match.
 
+- The platform skill, which `rkat help` answers from, says when the product
+  gives the `work-orders` text as the WorkGraph reference does: to a build
+  that mounts the eight tools the text names (seven of the nine order tools
+  and `workgraph_add_evidence`) and shows the model at least one of the
+  nine, and to no session that is shown none of them. It said the text is
+  matched to a build whose tools include `workgraph_order_offer`. Nothing
+  but that text changes.
+
 - The WorkGraph reference and the stock `workgraph-workflow` skill say how a
   `blocked` item ends. It holds no claim and cannot take one, so it is closed
   directly with `workgraph_close`, with no claim first, by any caller that has

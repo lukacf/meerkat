@@ -2681,7 +2681,7 @@ if (section()) {
   // published floor compiles cold on the first push after a Core release,
   // when the registry copies of the new version are in no cache yet.
   for (const [job, pullRequest, push] of [
-    ["integration", 30, 110],
+    ["integration", 30, 150],
     ["example-web", 25, 100],
     ["mcp-confinement-positive", 40, 50],
     ["published-floor", 60, 180],

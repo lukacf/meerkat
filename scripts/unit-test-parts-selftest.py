@@ -55,7 +55,7 @@ LINT = """#![cfg_attr(
             feature = "unit-part-2"
         ))
     ),
-    allow(unused_imports, dead_code)
+    allow(unused_imports, dead_code, clippy::items_after_test_module)
 )]
 """
 
@@ -200,7 +200,7 @@ def main():
     accepted("a comment that names a part feature", LIB + '// built with feature = "unit-part-2" in CI\n')
     accepted(
         "the lint attribute with trailing commas",
-        LIB.replace('feature = "unit-part-2"\n', 'feature = "unit-part-2",\n').replace("allow(unused_imports, dead_code)\n", "allow(unused_imports, dead_code),\n"),
+        LIB.replace('feature = "unit-part-2"\n', 'feature = "unit-part-2",\n').replace("items_after_test_module)\n", "items_after_test_module),\n"),
     )
 
     # A test module is read whatever stands above its `mod` line.

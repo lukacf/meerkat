@@ -278,21 +278,24 @@ them.
   `MAX_SKILL_RESOURCES` (64) shared documents, is refused with an error.
   `declare_shared_document` leaves the source as it was when it refuses a
   declaration; `with_shared_document` drops the source with the refusal. A
-  plugin root is compared as it is written when declarations are put
-  together, so declare a plugin root by one spelling. A declared document
-  that is not served (missing, no regular file, behind a link, the skill
-  outside the plugin root) is left out of the listing with a warning in the
-  log, and its read answers an error that names the cause; the skill's own
-  resources, its other shared documents, the other skills and the other
-  sources answer as before, and a skill named only in declarations whose
-  documents are all left out answers an empty listing. A read keeps the
-  bounds of a read of a skill's own resource: `MAX_SKILL_RESOURCE_BYTES`
-  (256 KiB) of UTF-8. Nothing is remembered between calls and nothing is
-  stored with a session: a resumed, rebuilt or forked session is served what
-  the source it is built over declares. A source on which no document is
-  declared answers every call as before. On a target that is neither Unix
-  nor wasm32 nothing is served. See "Filesystem skill resources" in
-  `docs/guides/skills.mdx`.
+  refused declaration answers a `SharedSkillDocumentError`: its `kind()`
+  names the rule that refused it (`SharedSkillDocumentRefusal`), its text
+  says what was declared, and it converts into `SkillError::Load` with that
+  text. A plugin root is compared as it is written when declarations are
+  put together, so declare a plugin root by one spelling. A declared
+  document that is not served (missing, no regular file, behind a link, the
+  skill outside the plugin root) is left out of the listing with a warning
+  in the log, and its read answers an error that names the cause; the
+  skill's own resources, its other shared documents, the other skills and
+  the other sources answer as before, and a skill named only in
+  declarations whose documents are all left out answers an empty listing. A
+  read keeps the bounds of a read of a skill's own resource:
+  `MAX_SKILL_RESOURCE_BYTES` (256 KiB) of UTF-8. Nothing is remembered
+  between calls and nothing is stored with a session: a resumed, rebuilt or
+  forked session is served what the source it is built over declares. A
+  source on which no document is declared answers every call as before. On
+  a target that is neither Unix nor wasm32 nothing is served. See
+  "Filesystem skill resources" in `docs/guides/skills.mdx`.
 
 - For a host: `SurfaceScheduleMobHost` (`meerkat`) has a new provided
   method, `member_keyed`, answered with `MobMemberNamed`. A mob host can
@@ -610,6 +613,63 @@ them.
     (stored state that cannot be decoded, for one) and every other resume
     refusal.
 
+- A wake that answers a caller and finds every place under the session
+  limit taken no longer breaks its member, and the limit's refusal is typed.
+  For hosts of mobs, and for Rust embedders that matched the refusal.
+  - A session service admits `max_sessions` sessions with live work at a
+    time: a session being created, a first turn that waits to start, a turn
+    that runs or has been admitted. Up to 0.9.21 a seated member whose wake
+    met that limit was recorded broken, as after a failed restore, and
+    stayed broken although the limit clears as soon as such work ends. Now
+    a wake that answers a caller ends retryable there, for a member the mob
+    owes no boot work: a host's or a peer's delivery, or a call that asks
+    for the member itself (`MobHandle::ensure_member_live`, the revival of
+    a member that a host's call finds not live, a peer message that is to
+    leave from the member). The caller is refused
+    (`MobError::MemberWakeRefused` with `resume_gate_unavailable`; a peer
+    sender is told `peer_wake_refused` with that kind and
+    `retryable: true`), nothing of a delivery is accepted or queued, and
+    the member stays dormant and not broken. The caller asks again: a later
+    wake builds the member once a place is free. This holds wherever the
+    wake gets the member's session: created at the wake (a seat's first
+    wake, a member recreated on a new session) or resumed from the session
+    the member already has. Each refused wake writes one WARN line to the
+    host's log with the member, the cause and `Max sessions reached`.
+  - A start is unchanged, and so is every wake the mob opens or owes
+    itself, with one exception below. A member that a start's restore
+    pass, the lift of a stopped mob, the retry of owed boot work or the
+    wiring of a placed peer cannot build for the limit is recorded broken,
+    with `Max sessions reached` in its reason, and so is a member that owes
+    boot work when a caller wakes it first. Such work answers no caller, so
+    the mob itself would repeat it for as long as the limit held, and every
+    member a start builds keeps its place until its first run.
+  - The exception: right after a start, the mob recovers a member the
+    start left out because its runtime registration needed a reload, and
+    it wakes that member as a host would. Past the limit the member is
+    left dormant until its next delivery, where it was recorded broken.
+    Nothing repeats that wake, and its warning names the member and the
+    limit.
+  - One case ends broken although its caller was told to ask again: a
+    member that is wired to a member placed on a member host. The refused
+    wake itself leaves the mob owing that member a wake, and that one wake
+    of the mob's own records the member broken while the limit holds.
+  - A turn of a member that is already live is unchanged. It is accepted,
+    offered three times, and when no place is free it ends failed; a caller
+    that holds the turn is told `turn abandoned: Max sessions reached
+    (<taken>/<limit>)`.
+  - The refusal is `SessionError::session_limit_reached`, a
+    `SessionError::FailedWithData` whose data is
+    `{"kind": "session_limit_reached", "active": <taken>, "max_sessions":
+    <limit>}`, read with `SessionError::is_session_limit_reached()`. It was
+    `SessionError::Agent(AgentError::InternalError(..))`: a Rust host that
+    matched that variant matches the reader now. Every code is the one the
+    refusal had: `SessionError::code()` is `AGENT_ERROR`, JSON-RPC answers
+    `-32603`, the wire error envelope and the browser runtime's envelope
+    say `AGENT_ERROR`. JSON-RPC and the browser runtime now carry the data
+    with it. Its message is `Max sessions reached (<taken>/<limit>)` and no
+    longer begins `agent error: Internal error: `; a failed turn's text
+    names it without `Internal error: `.
+
 - **A tool's definition is built once, not at every listing of the
   tools.** A session's tools are listed several times for each tool call
   (to resolve the call's plan, to validate it and to route it) and once for
@@ -847,6 +907,13 @@ them.
   job's 60 on the next with no finding printed, so the row gave no verdict.
   The job, which runs on a push or a dispatch only, now has 90 minutes. CI
   only.
+
+- A push's `Integration tests` and `Closure tests` jobs get longer limits:
+  the integration job 150 minutes on a push or a dispatch (was 110; a pull
+  request keeps 30) and both waves of the closure tests 180 (was 120),
+  after `Integration tests (connect-console-composition)` was cancelled at
+  110 minutes in the second its tests had passed and the two Connect
+  closure-test rows reached 107 to 115 minutes of 120. CI only.
 
 - A mob that is stopped or completed keeps its actor when a bound member host
   declares another capability record. Every status answer of a member host

@@ -932,6 +932,27 @@ fn session_error_envelope(e: meerkat_core::SessionError) -> serde_json::Value {
             }
             envelope
         }
+        // A refusal for the session limit was an agent error before it was
+        // typed: its envelope keeps that code beside its message, and
+        // carries the refusal's typed data with them.
+        error @ meerkat_core::SessionError::FailedWithData { .. }
+            if error.is_session_limit_reached() =>
+        {
+            let mut envelope = error
+                .structured_data()
+                .unwrap_or_else(|| serde_json::json!({}));
+            if let serde_json::Value::Object(map) = &mut envelope {
+                map.insert(
+                    "code".to_string(),
+                    serde_json::Value::String(error.code().to_string()),
+                );
+                map.insert(
+                    "message".to_string(),
+                    serde_json::Value::String(error.to_string()),
+                );
+            }
+            envelope
+        }
         meerkat_core::SessionError::FailedWithData { message, data } => {
             let mut data = data;
             if let serde_json::Value::Object(map) = &mut data {
@@ -5425,6 +5446,25 @@ capabilities = [{capability_values}]
         assert!(
             envelope.get("status").is_none(),
             "agent fault must not be laundered into an in-band status string"
+        );
+    }
+
+    /// A refusal for the session limit keeps the envelope members it had as
+    /// an agent error (`code`, `message`) and adds its typed data: the kind
+    /// and both counts.
+    #[test]
+    fn a_session_limit_refusal_keeps_its_envelope_code_and_carries_its_data() {
+        let envelope =
+            session_error_envelope(meerkat_core::SessionError::session_limit_reached(7, 7));
+        assert_eq!(
+            envelope,
+            serde_json::json!({
+                "code": "AGENT_ERROR",
+                "message": "Max sessions reached (7/7)",
+                "kind": "session_limit_reached",
+                "active": 7,
+                "max_sessions": 7,
+            })
         );
     }
 

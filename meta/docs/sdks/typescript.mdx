@@ -494,8 +494,9 @@ and is not the identity's generation.
 any other value; unset, the gateway's 16 applies. Set it well above the
 number of agent sessions (members, helpers and scheduled runs included) that
 can be in a turn, or built and waiting for their first turn, at one moment:
-past it a member's first wake leaves the member broken, and a live member's
-turn is dropped. See
+past it a start leaves members broken, a send that wakes a member is refused
+for a retry (from 0.9.22; up to 0.9.21 it left the member broken), and a
+live member's turn is dropped. See
 [Session limit](/reference/configuration#session-limit).
 
 ## Waiting for a turn

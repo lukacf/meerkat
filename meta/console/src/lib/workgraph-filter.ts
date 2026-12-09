@@ -103,9 +103,11 @@ export interface WorkGraphFilterView {
   shown: ReadonlySet<string>;
   /// Shown items that are not selected: ancestors, and items kept in view.
   context: ReadonlySet<string>;
-  /// Finished items left out because finished items are hidden.
-  hidden: { completed: number; cancelled: number; failed: number; total: number };
-  /// Finished items in the ledger as read, shown or not.
+  /// Finished items left out because finished items are hidden. `unknown`:
+  /// the finished rows are not held and the runtime gave no count of them,
+  /// so the figures here count none of them.
+  hidden: { completed: number; cancelled: number; failed: number; total: number; unknown?: boolean };
+  /// Finished items in the ledger, shown or not.
   finished: number;
   /// Items before status, holder, label and text narrow them: the
   /// unfinished ones, with the finished ones when those are shown.
@@ -138,11 +140,18 @@ function chipMatches(chip: WorkGraphStatusChip, entry: WorkGraphModelItem): bool
 }
 
 /// Reads the model through a filter. `keep` names items that stay in view
-/// whatever the filter says (the selected one), as context.
+/// whatever the filter says (the selected one), as context. `unheld` says
+/// what the model does not hold: the finished items the runtime counted when
+/// only the working set was read (null: it gave no count). They are hidden
+/// and counted like the finished items the model holds.
 export function applyWorkGraphFilter(
   model: WorkGraphModel,
   filter: WorkGraphFilter,
-  options: { directory?: AgentDirectory; keep?: readonly string[] } = {},
+  options: {
+    directory?: AgentDirectory;
+    keep?: readonly string[];
+    unheld?: { completed: number; cancelled: number; failed: number } | null;
+  } = {},
 ): WorkGraphFilterView {
   const text = filter.text.trim().toLowerCase();
   const holderFilter = new Set(filter.holders);
@@ -161,8 +170,17 @@ export function applyWorkGraphFilter(
   };
 
   const matched = new Set<string>();
-  const hidden = { completed: 0, cancelled: 0, failed: 0, total: 0 };
+  const hidden: WorkGraphFilterView["hidden"] = { completed: 0, cancelled: 0, failed: 0, total: 0 };
   let finished = 0;
+  if (options.unheld) {
+    hidden.completed = options.unheld.completed;
+    hidden.cancelled = options.unheld.cancelled;
+    hidden.failed = options.unheld.failed;
+    hidden.total = hidden.completed + hidden.cancelled + hidden.failed;
+    finished = hidden.total;
+  } else if (options.unheld === null) {
+    hidden.unknown = true;
+  }
   let inScope = 0;
   const statusCounts = new Map<WorkGraphStatusChip, number>(offered.map((chip) => [chip, 0]));
   const holderCounts = new Map<string, { name: string; count: number }>();
@@ -241,11 +259,14 @@ export function applyWorkGraphFilter(
 /// The line under the filters: how many items are shown, of how many, and
 /// how many finished ones are hidden, by status.
 export function workGraphScopeText(view: WorkGraphFilterView, filter: WorkGraphFilter): string {
-  const noun = filter.showFinished ? "item" : "open item";
+  // With a goal's finished items opened the items shown are not all open.
+  const noun = filter.showFinished || filter.openedGoals.length > 0 ? "item" : "open item";
   const count = workGraphFilterNarrows(filter)
     ? `Showing ${view.matched.size} of ${plural(view.inScope, noun)}`
     : plural(view.inScope, noun);
   const shown = filter.showFinished ? `${count}, finished ones included` : count;
+  // Finished rows that are not held and that the runtime did not count.
+  if (view.hidden.unknown && view.hidden.total === 0) return filter.showFinished ? shown : joinMeta(shown, "finished items hidden");
   if (view.hidden.total === 0) return shown;
   const parts = [
     view.hidden.completed ? `${view.hidden.completed} completed` : "",

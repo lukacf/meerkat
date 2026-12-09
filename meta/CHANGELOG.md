@@ -51,17 +51,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Console, WorkGraph panel: the panel opens on open work, both views can be
-  filtered, and the Graph is laid out and moved differently. This changes
-  what the panel shows by default.
+  filtered, the Graph is laid out and moved differently, and the panel asks
+  the gateway for less, less often. This changes what the panel shows and
+  what it reads by default.
   - Default: items that are open, in progress or blocked are shown, in the
     Outline and in the Graph alike. Completed, cancelled and failed items
-    are hidden; the line under the filters counts them by status, and
-    "Show finished" shows them. Before, every item was listed, and a
-    finished goal was shown folded. The choice holds while the page is
-    open. A goal's own finished items open in place from its card, and a
-    finished ancestor of an unfinished item stays as a quiet context row.
-    The figures (done, in progress, blocked, ready, to finish) still count
-    the ledger as the panel read it. The menu entries "Show done goals"
+    are hidden and are no longer read by default: the gateway counts them,
+    the line under the filters names the counts by status, and "Show
+    finished" reads and shows them. Before, every item was read and listed,
+    and a finished goal was shown folded. The choice holds while the page is
+    open. "Show finished items" on a goal's card reads the finished items
+    and opens that goal's in place, and a finished ancestor of an unfinished
+    item stays as a quiet context row while finished items are read. The
+    figures (done, in progress, blocked, ready, to finish) still count the
+    whole ledger. While finished items are hidden a goal says how many of
+    its items are open ("3 open") where it said how many were done; "done
+    today" is shown with finished items. The menu entries "Show done goals"
     and "Show cancelled" are gone.
   - Filters over both views: text (title, description, label, holder name,
     item ID), status chips with counts (In progress, Blocked and Ready, and
@@ -85,13 +90,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed
     before. When more items are shown than the 300 cards the Graph draws,
     the most pressing are drawn first and the rest are counted.
-  - Read: when the ledger holds more items than one read returns (1,000),
-    the panel reads the unfinished items in a second call, so open items
-    are in the panel however many finished ones there are (up to 1,000
-    open items; past that the panel says that it shows a part). Before,
-    the 1,000 most recently updated items were shown and open items
-    updated longer ago were left out. No gateway method and no wire type
-    changes.
+  - Activity: the ledger's events are read on request and no longer with
+    every refresh. "Show activity" reads the newest 200 events (the week's
+    chart, the latest events, the full list), "Read again" reads them anew,
+    and opening an item reads them for its drawer unless they were read in
+    the last 30 seconds. A page of events that the gateway cut is followed
+    for up to four pages; a read that stayed cut says that newer activity
+    may exist and is never shown as "No activity yet".
+  - Reads: by default the panel reads the unfinished items (up to 1,000)
+    and, in three reads that return no item, the number of completed,
+    cancelled and failed ones; the counts are read again only when an item
+    joined or left the unfinished ones, or for the refresh button. Before,
+    each refresh read the 1,000 most recently updated items of every
+    status, which left out open items updated longer ago on a ledger with
+    a long history, and the newest 200 events with their payloads. With
+    finished items shown the panel reads that page of every status, and the
+    unfinished items in a second read when the page is cut. When more than
+    1,000 items are open the panel says that it shows a part of them. Agent
+    details and the Work orders panel read the same items: they now get
+    every unfinished item, and a finished item's title only while finished
+    items are shown. No gateway method and no wire type changes.
+  - Refresh: while the panel is docked, a change of the ledger still reads
+    the items again a quarter of a second later, now with at least 2
+    seconds between two such reads, or four times as long as the last read
+    took, and with at most one read under way and one owed. Other activity
+    (a turn that starts, a tool that runs) read the items after every
+    event; it now owes the panel a read at most every 15 seconds. The
+    refresh button and a person's own change read at once.
   - See the WorkGraph panel section of the
     [Console guide](docs/guides/console.mdx).
 

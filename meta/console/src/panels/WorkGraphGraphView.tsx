@@ -445,6 +445,8 @@ interface DrawerProps {
   model: WorkGraphModel;
   itemId: string;
   events: readonly WorkGraphWireEvent[];
+  /// How the read of `events` stands; absent: they are what the host read.
+  activity?: WorkGraphActivityRead;
   items: readonly WorkGraphWireItem[];
   doneBy: ReadonlyMap<string, string>;
   canManage: boolean;
@@ -455,14 +457,40 @@ interface DrawerProps {
   returnFocus?: () => void;
 }
 
-function ItemActivity({ events, itemId, titleOf }: {
+/// How the read of the ledger's events stands, as the drawer and the
+/// activity views need it (the panel's `WorkGraphActivityState`).
+export interface WorkGraphActivityRead {
+  state: "unread" | "reading" | "read" | "failed";
+  cut: boolean;
+  readAt: number | null;
+}
+
+function ItemActivity({ events, activity, itemId, titleOf }: {
   events: readonly WorkGraphWireEvent[];
+  activity?: WorkGraphActivityRead;
   itemId: string;
   titleOf: (itemId: string) => string | undefined;
 }) {
   const [all, setAll] = React.useState(false);
   const own = events.filter((event) => workGraphEventItemId(event) === itemId);
-  if (own.length === 0) return <p className="workgraph-drawer__empty">No activity in the recent window.</p>;
+  // The ledger's events are read when the drawer opens: until that read
+  // answers, nothing is known about the item's activity.
+  if (activity && activity.readAt === null && activity.state !== "read") {
+    return (
+      <p className="workgraph-drawer__empty" data-testid="workgraph-drawer-activity-state">
+        {activity.state === "failed" ? "Activity could not be read." : "Reading activity…"}
+      </p>
+    );
+  }
+  if (own.length === 0) {
+    return (
+      <p className="workgraph-drawer__empty">
+        {activity?.cut
+          ? "No activity for this item in what was read; the read did not reach the newest events."
+          : "No activity in the recent window."}
+      </p>
+    );
+  }
   return (
     <>
       <WorkGraphActivityList events={own} titleOf={titleOf} limit={all ? undefined : 5} />
@@ -471,6 +499,7 @@ function ItemActivity({ events, itemId, titleOf }: {
           {all ? "Show fewer" : `Show all ${own.length}`}
         </Button>
       ) : null}
+      {activity?.cut ? <p className="workgraph-drawer__empty">Newer activity may exist than was read.</p> : null}
     </>
   );
 }
@@ -478,7 +507,7 @@ function ItemActivity({ events, itemId, titleOf }: {
 /// The drawer for a selected item (or a goal: its progress, agents and
 /// items first). Exactly one heading, one [data-status], one <details> and
 /// one <code> (the item id), which the scenarios pin.
-function WorkItemDrawer({ model, itemId, events, items, doneBy, canManage, handlers, onSelect, onFocus, returnFocus }: DrawerProps) {
+function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canManage, handlers, onSelect, onFocus, returnFocus }: DrawerProps) {
   const directory = useAgentDirectory();
   const entry = model.items.get(itemId);
   const item = entry?.item;
@@ -489,7 +518,7 @@ function WorkItemDrawer({ model, itemId, events, items, doneBy, canManage, handl
   const frame = entry?.frameId ? model.frames.find((candidate) => candidate.id === entry.frameId) : undefined;
   const goal = entry && (entry.isGoal || entry.isNestedGoal) ? model.frames.find((candidate) => candidate.id === entry.id) : undefined;
   const subtitle = goal
-    ? `Goal · ${workGraphProgressText(goal.progress)}`
+    ? `Goal · ${workGraphProgressText(goal.progress, model.finishedHeld)}`
     : frame ? frame.label : entry?.isGoal ? "Goal" : undefined;
   const select = onSelect ? (id: string) => onSelect(id) : undefined;
   const actions = item && canManage ? workGraphItemActions(item, itemId, canManage, handlers, { variant: "default", release: true }) : null;
@@ -528,22 +557,26 @@ function WorkItemDrawer({ model, itemId, events, items, doneBy, canManage, handl
       {goal ? (
         <DrawerSection label="Progress" testId="workgraph-drawer:progress">
           <div className="workgraph-drawer__progress">
-            <ProgressRing
-              done={goal.progress.completed}
-              inProgress={goal.progress.inProgress}
-              blocked={goal.progress.blocked}
-              total={goal.progress.total}
-              size={24}
-            />
+            {/* How much is done is known only with the finished items held. */}
+            {model.finishedHeld ? (
+              <ProgressRing
+                done={goal.progress.completed}
+                inProgress={goal.progress.inProgress}
+                blocked={goal.progress.blocked}
+                total={goal.progress.total}
+                size={24}
+              />
+            ) : null}
             <span>
               {joinMeta(
-                `${goal.progress.completed} done`,
+                model.finishedHeld ? `${goal.progress.completed} done` : "",
                 goal.progress.inProgress ? `${goal.progress.inProgress} in progress` : "",
                 goal.progress.blocked ? `${goal.progress.blocked} blocked` : "",
                 goal.progress.failed ? `${goal.progress.failed} failed` : "",
                 goal.progress.open ? `${goal.progress.open} open` : "",
                 goal.progress.cancelled ? `${goal.progress.cancelled} cancelled` : "",
-              )}
+              ) || "No open items"}
+              {model.finishedHeld ? null : " · finished items are not shown"}
             </span>
           </div>
           <p className="workgraph-drawer__policy">Completion: {workGraphCompletionPolicyText(item?.completion_policy, directory)}</p>
@@ -632,7 +665,7 @@ function WorkItemDrawer({ model, itemId, events, items, doneBy, canManage, handl
         ) : <p className="workgraph-drawer__empty">None yet</p>}
       </DrawerSection>
       <DrawerSection label="Activity">
-        <ItemActivity events={events} itemId={itemId} titleOf={titleOf} />
+        <ItemActivity events={events} activity={activity} itemId={itemId} titleOf={titleOf} />
       </DrawerSection>
       {/* The actions sit after the sections and before the identifiers
           (spec B2), so they stay in the body rather than the drawer's
@@ -652,6 +685,7 @@ export function WorkGraphItemDrawer({
   itemId,
   items,
   events = NO_EVENTS,
+  activity,
   canManage = false,
   handlers = NO_HANDLERS,
   onSelect,
@@ -661,6 +695,7 @@ export function WorkGraphItemDrawer({
   itemId: string;
   items: readonly WorkGraphWireItem[];
   events?: readonly WorkGraphWireEvent[];
+  activity?: WorkGraphActivityRead;
   canManage?: boolean;
   handlers?: WorkGraphActionHandlers;
   onSelect?: (itemId: string | null) => void;
@@ -674,6 +709,7 @@ export function WorkGraphItemDrawer({
         model={model}
         itemId={itemId}
         events={events}
+        activity={activity}
         items={items}
         doneBy={doneBy}
         canManage={canManage}
@@ -690,6 +726,8 @@ export interface WorkGraphGraphViewProps {
   edges: WorkGraphWireEdge[];
   attention: WorkGraphWireBinding[];
   events?: WorkGraphWireEvent[];
+  /// How the read of `events` stands; absent: they are what the host read.
+  activity?: WorkGraphActivityRead;
   readyItemIds?: string[] | null;
   /// The panel's model of the same snapshot; built here when absent.
   model?: WorkGraphModel;
@@ -856,6 +894,7 @@ export function WorkGraphGraphView({
   edges,
   attention,
   events = NO_EVENTS,
+  activity,
   readyItemIds,
   model: givenModel,
   selectedId,
@@ -1010,6 +1049,7 @@ export function WorkGraphGraphView({
         model={model}
         itemId={selectedId}
         events={events}
+        activity={activity}
         items={items}
         doneBy={doneBy}
         canManage={canManage}

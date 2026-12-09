@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   createWorkGraphRefreshSchedule,
+  WORKGRAPH_REFRESH_ACTIVITY_FLOOR_MS,
   WORKGRAPH_REFRESH_FLOOR_MS,
   WORKGRAPH_REFRESH_REST_FACTOR,
   WORKGRAPH_REFRESH_SETTLE_MS,
@@ -77,9 +78,10 @@ function harness(durationMs: number) {
 }
 
 describe("the WorkGraph panel's refresh schedule", () => {
-  it("has the settle time, the floor and the rest factor it documents", () => {
+  it("has the settle time, the floors and the rest factor it documents", () => {
     expect(WORKGRAPH_REFRESH_SETTLE_MS).toBe(250);
     expect(WORKGRAPH_REFRESH_FLOOR_MS).toBe(2000);
+    expect(WORKGRAPH_REFRESH_ACTIVITY_FLOOR_MS).toBe(15_000);
     expect(WORKGRAPH_REFRESH_REST_FACTOR).toBe(4);
   });
 
@@ -154,6 +156,59 @@ describe("the WorkGraph panel's refresh schedule", () => {
     schedule.signal();
     await advance(60_000);
     expect(starts).toEqual([7000]);
+  });
+
+  it("moves a refresh it had planned behind the floor of a person's refresh that ended first", async () => {
+    const { schedule, starts, advance } = harness(400);
+    schedule.signal();
+    await advance(100);
+    schedule.ended(100);
+    await advance(60_000);
+    expect(starts).toEqual([2100]);
+  });
+
+  it("owes other activity a refresh at most every fifteen seconds", async () => {
+    const { schedule, starts, advance } = harness(400);
+    // A frame that is not about the ledger every 50 ms for forty seconds.
+    for (let at = 0; at < 40_000; at += 50) {
+      schedule.signal("activity");
+      await advance(50);
+    }
+    await advance(60_000);
+    expect(starts).toEqual([250, 15_650, 31_050, 46_450]);
+  });
+
+  it("brings a refresh that activity planned forward for a signal about the ledger", async () => {
+    const { schedule, starts, advance } = harness(400);
+    schedule.signal();
+    await advance(1000);
+    schedule.signal("activity");
+    await advance(100);
+    schedule.signal("ledger");
+    await advance(60_000);
+    expect(starts).toEqual([250, 2650]);
+  });
+
+  it("does not let activity delay a refresh that a signal about the ledger planned", async () => {
+    const { schedule, starts, advance } = harness(400);
+    schedule.signal();
+    await advance(1000);
+    schedule.signal("ledger");
+    schedule.signal("activity");
+    await advance(60_000);
+    expect(starts).toEqual([250, 2650]);
+  });
+
+  it("starts the refresh a signal about the ledger owes after one that activity owed in flight", async () => {
+    const { schedule, starts, advance } = harness(400);
+    schedule.signal();
+    await advance(300);
+    schedule.signal("activity");
+    schedule.signal("ledger");
+    schedule.signal("activity");
+    await advance(60_000);
+    // Owed by the ledger's signal: the short floor, not the long one.
+    expect(starts).toEqual([250, 2650]);
   });
 
   it("keeps going after a refresh that failed", async () => {

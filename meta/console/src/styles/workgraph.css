@@ -386,6 +386,39 @@
   padding: 0 6px;
   font-size: 12px;
 }
+/* The activity is read on request: the offer to read it, and, once read,
+   when it was read and the way to read it again. */
+.workgraph-strip.is-unread .workgraph-strip__latest {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.workgraph-strip__latest .cc-btn,
+.workgraph__activity-offer .cc-btn {
+  height: 22px;
+  padding: 0 6px;
+  font-size: 12px;
+}
+.workgraph-strip__asof {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--_cc-foreground-meta);
+}
+.workgraph__activity-offer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 6px var(--_cc-panel-pad-x, 16px) 10px;
+  font-size: 12px;
+}
+.workgraph__activity-note {
+  margin: 0;
+  padding: 4px var(--_cc-panel-pad-x, 16px) 10px;
+  color: var(--_cc-foreground-meta);
+  font-size: 12px;
+}
 
 /* === Drawer (selected item or goal, or the activity) ================= */
 

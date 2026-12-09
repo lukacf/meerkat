@@ -287,6 +287,10 @@ export interface WorkGraphModel {
   readySource: "server" | "client";
   /// Input rows that cannot be drawn: no id, or a repeated id.
   invalidCount: number;
+  /// Whether the items include finished ones. False: the working set alone
+  /// was read, so no count here holds a finished item and a goal's progress
+  /// says how many of its items are open, not how many are done.
+  finishedHeld: boolean;
 }
 
 export interface WorkGraphModelInput {
@@ -297,6 +301,9 @@ export interface WorkGraphModelInput {
   /// client rule (older runtimes).
   readyItemIds?: readonly string[] | null;
   now?: number;
+  /// False when `items` is the working set alone; absent: they are every
+  /// item that was read, finished ones included.
+  finishedHeld?: boolean;
 }
 
 function linkId(kind: string, from: string, to: string): string {
@@ -757,6 +764,7 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
     counts,
     readySource: readySet ? "server" : "client",
     invalidCount,
+    finishedHeld: input.finishedHeld !== false,
   };
 }
 
@@ -892,8 +900,11 @@ function hoverText(entry: WorkGraphModelItem, ownerName: string): string {
   return lines.join("\n");
 }
 
-/// "3 of 5 done"; a goal with no items reads its own status.
-export function workGraphProgressText(progress: WorkGraphProgress): string {
+/// "3 of 5 done"; a goal with no items reads its own status. While the
+/// finished items are not held (`finishedHeld` false) the items under a
+/// goal are its unfinished ones: "5 open".
+export function workGraphProgressText(progress: WorkGraphProgress, finishedHeld = true): string {
+  if (!finishedHeld) return progress.total > 0 ? `${progress.total} open` : "No open items";
   return progress.total > 0 ? `${progress.completed} of ${progress.total} done` : "No items yet";
 }
 
@@ -1196,7 +1207,9 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
     const trailing = header ? workGraphBindingTrailer(entry.bindings, options.directory, now) : null;
     const links = crossLinks.get(entry.id) ?? 0;
     return {
-      ...(progress && progress.total > 0
+      // The ring says how much of a goal is done: only with the finished
+      // items held.
+      ...(progress && progress.total > 0 && model.finishedHeld
         ? { progress: { done: progress.completed, inProgress: progress.inProgress, blocked: progress.blocked, total: progress.total } }
         : {}),
       ...(trailing ? { trailing } : {}),
@@ -1236,7 +1249,7 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
         id: frame.id,
         label: frame.label,
         meta: joinMeta(
-          workGraphProgressText(frame.progress),
+          workGraphProgressText(frame.progress, model.finishedHeld),
           hidden > 0 ? `+${hidden} ${hidden === 1 ? "item" : "items"}` : "",
           // A folded goal says so: double-click its header to open it.
           collapsedFrames.has(frame.id) ? "collapsed" : "",

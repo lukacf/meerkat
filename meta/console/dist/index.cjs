@@ -58834,7 +58834,8 @@ function buildWorkGraphModel(input) {
     criticalPath: critical,
     counts,
     readySource: readySet ? "server" : "client",
-    invalidCount
+    invalidCount,
+    finishedHeld: input.finishedHeld !== false
   };
 }
 function workGraphBlockedFoot(model) {
@@ -58876,7 +58877,8 @@ function hoverText(entry, ownerName) {
   if (entry.item.description) lines.push(entry.item.description);
   return lines.join("\n");
 }
-function workGraphProgressText(progress) {
+function workGraphProgressText(progress, finishedHeld = true) {
+  if (!finishedHeld) return progress.total > 0 ? "".concat(progress.total, " open") : "No open items";
   return progress.total > 0 ? "".concat(progress.completed, " of ").concat(progress.total, " done") : "No items yet";
 }
 function workGraphBindingTrailer(bindings, directory, now3) {
@@ -59112,7 +59114,9 @@ function buildWorkGraphGraph(model, options = {}) {
     const trailing = header ? workGraphBindingTrailer(entry.bindings, options.directory, now3) : null;
     const links = crossLinks.get(entry.id) ?? 0;
     return {
-      ...progress && progress.total > 0 ? { progress: { done: progress.completed, inProgress: progress.inProgress, blocked: progress.blocked, total: progress.total } } : {},
+      // The ring says how much of a goal is done: only with the finished
+      // items held.
+      ...progress && progress.total > 0 && model.finishedHeld ? { progress: { done: progress.completed, inProgress: progress.inProgress, blocked: progress.blocked, total: progress.total } } : {},
       ...trailing ? { trailing } : {},
       // Kept only to place a selected item: quiet.
       ...options.context?.has(entry.id) && entry.id !== selectedId ? { dim: true } : {},
@@ -59143,7 +59147,7 @@ function buildWorkGraphGraph(model, options = {}) {
       id: frame2.id,
       label: frame2.label,
       meta: joinMeta(
-        workGraphProgressText(frame2.progress),
+        workGraphProgressText(frame2.progress, model.finishedHeld),
         hidden > 0 ? "+".concat(hidden, " ").concat(hidden === 1 ? "item" : "items") : "",
         // A folded goal says so: double-click its header to open it.
         collapsedFrames.has(frame2.id) ? "collapsed" : ""
@@ -66238,10 +66242,29 @@ function workGraphMayRelease(item, caller) {
 }
 
 // src/lib/workgraph-read.ts
-var FINISHED = /* @__PURE__ */ new Set(["completed", "cancelled", "failed"]);
+var FINISHED_STATUSES = ["completed", "cancelled", "failed"];
+var FINISHED = new Set(FINISHED_STATUSES);
 function cutOf(snapshot, limit) {
   if (typeof snapshot?.truncated === "boolean") return snapshot.truncated;
   return (snapshot?.items?.length ?? 0) >= limit;
+}
+async function readWorkGraphWorkingSet(read, limit) {
+  const live = await read({ limit });
+  const items = live?.items ?? [];
+  const truncated = cutOf(live, limit);
+  return {
+    items,
+    edges: live?.edges ?? [],
+    attention: live?.attention ?? [],
+    readyItemIds: Array.isArray(live?.ready_item_ids) ? live.ready_item_ids : null,
+    capturedAt: live?.captured_at ?? null,
+    eventHighWaterMark: live?.event_high_water_mark,
+    truncated,
+    total: null,
+    liveTotal: typeof live?.total_items === "number" ? live.total_items : truncated ? null : items.length,
+    liveComplete: !truncated,
+    finishedHeld: false
+  };
 }
 async function readWorkGraphLedger(read, limit) {
   const first = await read({ include_terminal: true, limit });
@@ -66252,7 +66275,8 @@ async function readWorkGraphLedger(read, limit) {
     capturedAt: first?.captured_at ?? null,
     eventHighWaterMark: first?.event_high_water_mark,
     truncated,
-    total
+    total,
+    finishedHeld: true
   };
   if (!truncated) {
     return {
@@ -66292,14 +66316,173 @@ async function readWorkGraphLedger(read, limit) {
     liveComplete: !cutOf(live, limit)
   };
 }
+async function readWorkGraphFinishedCounts(read) {
+  const counts = { completed: 0, cancelled: 0, failed: 0 };
+  for (const status of FINISHED_STATUSES) {
+    const answer = await read({ include_terminal: true, statuses: [status], limit: 0 });
+    if (typeof answer?.total_items !== "number") return null;
+    counts[status] = answer.total_items;
+  }
+  return counts;
+}
+function sameIds(left, right) {
+  if (!left || left.size !== right.size) return false;
+  for (const id of right) if (!left.has(id)) return false;
+  return true;
+}
+async function readWorkGraphPanel(read, options) {
+  if (options.finished) {
+    return {
+      ledger: await readWorkGraphLedger(read, options.limit),
+      finishedCounts: null,
+      memory: { countedIds: null, finishedCounts: null }
+    };
+  }
+  const ledger = await readWorkGraphWorkingSet(read, options.limit);
+  const ids = new Set(ledger.items.map((item) => item.id).filter((id) => typeof id === "string" && id !== ""));
+  const previous3 = options.previous;
+  const due = options.counts === "always" || !previous3?.finishedCounts || !sameIds(previous3.countedIds, ids);
+  if (!due) {
+    return { ledger, finishedCounts: previous3.finishedCounts, memory: previous3 };
+  }
+  const finishedCounts = await readWorkGraphFinishedCounts(read);
+  return { ledger, finishedCounts, memory: { countedIds: finishedCounts ? ids : null, finishedCounts } };
+}
 function workGraphLedgerNotice(ledger, held, finishedHeld) {
   if (!ledger.truncated) return null;
+  if (ledger.finishedHeld === false) {
+    return typeof ledger.liveTotal === "number" && ledger.liveTotal > held ? "Showing ".concat(held, " of ").concat(ledger.liveTotal, " open items: more are open than one read returns. The figures count the ones shown.") : "Showing the first ".concat(held, " open items; the runtime holds more. The figures count the ones shown.");
+  }
   if (ledger.liveComplete) {
     const finishedTotal = typeof ledger.total === "number" ? ledger.total - (held - finishedHeld) : null;
     const finished = finishedTotal !== null && finishedTotal > finishedHeld ? "the ".concat(finishedHeld, " most recently updated of ").concat(finishedTotal, " finished ones") : "the ".concat(finishedHeld, " most recently updated finished ones");
     return "Every open item is here, and ".concat(finished, ". The figures count the items here.");
   }
   return typeof ledger.total === "number" && ledger.total > held ? "Showing ".concat(held, " of ").concat(ledger.total, " items: more are open than one read returns. The figures count the ones shown.") : "Showing the first ".concat(held, " items; the runtime holds more. The figures count the ones shown.");
+}
+function workGraphEventsParams(eventHighWaterMark, limit) {
+  if (typeof eventHighWaterMark === "number" && Number.isFinite(eventHighWaterMark)) {
+    return { limit, after_seq: Math.max(0, Math.floor(eventHighWaterMark) - limit) };
+  }
+  return { limit };
+}
+var WORKGRAPH_ACTIVITY_PAGES = 4;
+async function readWorkGraphActivity(read, options) {
+  const maxPages = Math.max(1, options.maxPages ?? WORKGRAPH_ACTIVITY_PAGES);
+  let params = workGraphEventsParams(options.highWaterMark, options.limit);
+  const events = [];
+  let cut = false;
+  for (let page = 0; page < maxPages; page += 1) {
+    const answer = await read(params);
+    if (!answer) {
+      cut = true;
+      break;
+    }
+    const pageEvents = answer.events ?? [];
+    events.push(...pageEvents);
+    const more = typeof answer.truncated === "boolean" ? answer.truncated : pageEvents.length >= params.limit;
+    if (!more) {
+      cut = false;
+      break;
+    }
+    cut = true;
+    const last = pageEvents[pageEvents.length - 1]?.seq;
+    const next = typeof answer.next_after_seq === "number" ? answer.next_after_seq : typeof last === "number" ? last : null;
+    if (next === null || typeof params.after_seq === "number" && next <= params.after_seq) break;
+    params = { limit: params.limit, after_seq: next };
+  }
+  return { events: [...events].reverse(), cut };
+}
+
+// src/lib/workgraph-refresh.ts
+var WORKGRAPH_REFRESH_SETTLE_MS = 250;
+var WORKGRAPH_REFRESH_FLOOR_MS = 2e3;
+var WORKGRAPH_REFRESH_ACTIVITY_FLOOR_MS = 15e3;
+var WORKGRAPH_REFRESH_REST_FACTOR = 4;
+var systemClock = {
+  now: () => Date.now(),
+  set: (run, delayMs) => setTimeout(run, delayMs),
+  clear: (handle2) => clearTimeout(handle2)
+};
+function createWorkGraphRefreshSchedule(options) {
+  const clock3 = options.clock ?? systemClock;
+  const settleMs = options.settleMs ?? WORKGRAPH_REFRESH_SETTLE_MS;
+  const floorMs = options.floorMs ?? WORKGRAPH_REFRESH_FLOOR_MS;
+  const activityFloorMs = options.activityFloorMs ?? WORKGRAPH_REFRESH_ACTIVITY_FLOOR_MS;
+  const restFactor = options.restFactor ?? WORKGRAPH_REFRESH_REST_FACTOR;
+  let timer3 = null;
+  let inFlight = false;
+  let owed = null;
+  let lastEnd = null;
+  let lastDuration = 0;
+  const startFor = (kind) => {
+    const now3 = clock3.now();
+    if (lastEnd === null) return now3 + settleMs;
+    const rest = Math.max(kind === "ledger" ? floorMs : activityFloorMs, restFactor * lastDuration);
+    return Math.max(now3 + settleMs, lastEnd + rest);
+  };
+  const plan = (kind) => {
+    const at = startFor(kind);
+    if (timer3) {
+      if (timer3.at <= at) return;
+      clock3.clear(timer3.handle);
+      timer3 = null;
+    }
+    const planned = { handle: null, at, kind };
+    timer3 = planned;
+    planned.handle = clock3.set(() => {
+      if (timer3 !== planned) return;
+      timer3 = null;
+      run();
+    }, Math.max(0, at - clock3.now()));
+  };
+  const run = () => {
+    inFlight = true;
+    const started = clock3.now();
+    const done = () => {
+      inFlight = false;
+      lastEnd = clock3.now();
+      lastDuration = Math.max(0, lastEnd - started);
+      if (owed) {
+        const kind = owed;
+        owed = null;
+        plan(kind);
+      }
+    };
+    let flight;
+    try {
+      flight = Promise.resolve(options.refresh());
+    } catch (error48) {
+      flight = Promise.reject(error48);
+    }
+    flight.then(done, done);
+  };
+  return {
+    signal(kind = "ledger") {
+      if (inFlight) {
+        owed = owed === "ledger" || kind === "ledger" ? "ledger" : "activity";
+        return;
+      }
+      plan(kind);
+    },
+    ended(durationMs) {
+      lastEnd = clock3.now();
+      lastDuration = Math.max(0, durationMs);
+      if (timer3) {
+        const kind = timer3.kind;
+        clock3.clear(timer3.handle);
+        timer3 = null;
+        plan(kind);
+      }
+    },
+    stop() {
+      owed = null;
+      if (timer3) {
+        clock3.clear(timer3.handle);
+        timer3 = null;
+      }
+    }
+  };
 }
 
 // src/lib/topology.ts
@@ -89378,6 +89561,15 @@ function applyWorkGraphFilter(model, filter, options = {}) {
   const matched = /* @__PURE__ */ new Set();
   const hidden = { completed: 0, cancelled: 0, failed: 0, total: 0 };
   let finished = 0;
+  if (options.unheld) {
+    hidden.completed = options.unheld.completed;
+    hidden.cancelled = options.unheld.cancelled;
+    hidden.failed = options.unheld.failed;
+    hidden.total = hidden.completed + hidden.cancelled + hidden.failed;
+    finished = hidden.total;
+  } else if (options.unheld === null) {
+    hidden.unknown = true;
+  }
   let inScope = 0;
   const statusCounts = new Map(offered.map((chip) => [chip, 0]));
   const holderCounts = /* @__PURE__ */ new Map();
@@ -89444,9 +89636,10 @@ function applyWorkGraphFilter(model, filter, options = {}) {
   };
 }
 function workGraphScopeText(view, filter) {
-  const noun = filter.showFinished ? "item" : "open item";
+  const noun = filter.showFinished || filter.openedGoals.length > 0 ? "item" : "open item";
   const count3 = workGraphFilterNarrows(filter) ? "Showing ".concat(view.matched.size, " of ").concat(plural(view.inScope, noun)) : plural(view.inScope, noun);
   const shown = filter.showFinished ? "".concat(count3, ", finished ones included") : count3;
+  if (view.hidden.unknown && view.hidden.total === 0) return filter.showFinished ? shown : joinMeta(shown, "finished items hidden");
   if (view.hidden.total === 0) return shown;
   const parts = [
     view.hidden.completed ? "".concat(view.hidden.completed, " completed") : "",
@@ -89783,16 +89976,22 @@ function ItemDetails({ itemId: itemId2, item, bindings }) {
   ];
   return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(TechnicalDetails, { className: "workgraph-graph__metadata", summary: "Item details", items: technical });
 }
-function ItemActivity({ events, itemId: itemId2, titleOf }) {
+function ItemActivity({ events, activity, itemId: itemId2, titleOf }) {
   const [all2, setAll] = import_react93.default.useState(false);
   const own7 = events.filter((event) => workGraphEventItemId(event) === itemId2);
-  if (own7.length === 0) return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: "No activity in the recent window." });
+  if (activity && activity.readAt === null && activity.state !== "read") {
+    return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", "data-testid": "workgraph-drawer-activity-state", children: activity.state === "failed" ? "Activity could not be read." : "Reading activity\u2026" });
+  }
+  if (own7.length === 0) {
+    return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: activity?.cut ? "No activity for this item in what was read; the read did not reach the newest events." : "No activity in the recent window." });
+  }
   return /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)(import_jsx_runtime118.Fragment, { children: [
     /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(WorkGraphActivityList, { events: own7, titleOf, limit: all2 ? void 0 : 5 }),
-    own7.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-drawer__more", onClick: () => setAll((value) => !value), children: all2 ? "Show fewer" : "Show all ".concat(own7.length) }) : null
+    own7.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-drawer__more", onClick: () => setAll((value) => !value), children: all2 ? "Show fewer" : "Show all ".concat(own7.length) }) : null,
+    activity?.cut ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: "Newer activity may exist than was read." }) : null
   ] });
 }
-function WorkItemDrawer({ model, itemId: itemId2, events, items, doneBy, canManage, handlers: handlers2, onSelect, onFocus, returnFocus }) {
+function WorkItemDrawer({ model, itemId: itemId2, events, activity, items, doneBy, canManage, handlers: handlers2, onSelect, onFocus, returnFocus }) {
   const directory = useAgentDirectory();
   const entry = model.items.get(itemId2);
   const item = entry?.item;
@@ -89802,7 +90001,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, items, doneBy, canMana
   const priority = priorityTone(item?.priority);
   const frame2 = entry?.frameId ? model.frames.find((candidate) => candidate.id === entry.frameId) : void 0;
   const goal = entry && (entry.isGoal || entry.isNestedGoal) ? model.frames.find((candidate) => candidate.id === entry.id) : void 0;
-  const subtitle = goal ? "Goal \xB7 ".concat(workGraphProgressText(goal.progress)) : frame2 ? frame2.label : entry?.isGoal ? "Goal" : void 0;
+  const subtitle = goal ? "Goal \xB7 ".concat(workGraphProgressText(goal.progress, model.finishedHeld)) : frame2 ? frame2.label : entry?.isGoal ? "Goal" : void 0;
   const select = onSelect ? (id) => onSelect(id) : void 0;
   const actions = item && canManage ? workGraphItemActions(item, itemId2, canManage, handlers2, { variant: "default", release: true }) : null;
   const blockers = entry?.blockerIds ?? [];
@@ -89833,7 +90032,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, items, doneBy, canMana
         item?.description ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-graph__detail-description", children: item.description }) : null,
         goal ? /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)(DrawerSection, { label: "Progress", testId: "workgraph-drawer:progress", children: [
           /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)("div", { className: "workgraph-drawer__progress", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
+            model.finishedHeld ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
               ProgressRing,
               {
                 done: goal.progress.completed,
@@ -89842,15 +90041,18 @@ function WorkItemDrawer({ model, itemId: itemId2, events, items, doneBy, canMana
                 total: goal.progress.total,
                 size: 24
               }
-            ),
-            /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("span", { children: joinMeta(
-              "".concat(goal.progress.completed, " done"),
-              goal.progress.inProgress ? "".concat(goal.progress.inProgress, " in progress") : "",
-              goal.progress.blocked ? "".concat(goal.progress.blocked, " blocked") : "",
-              goal.progress.failed ? "".concat(goal.progress.failed, " failed") : "",
-              goal.progress.open ? "".concat(goal.progress.open, " open") : "",
-              goal.progress.cancelled ? "".concat(goal.progress.cancelled, " cancelled") : ""
-            ) })
+            ) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)("span", { children: [
+              joinMeta(
+                model.finishedHeld ? "".concat(goal.progress.completed, " done") : "",
+                goal.progress.inProgress ? "".concat(goal.progress.inProgress, " in progress") : "",
+                goal.progress.blocked ? "".concat(goal.progress.blocked, " blocked") : "",
+                goal.progress.failed ? "".concat(goal.progress.failed, " failed") : "",
+                goal.progress.open ? "".concat(goal.progress.open, " open") : "",
+                goal.progress.cancelled ? "".concat(goal.progress.cancelled, " cancelled") : ""
+              ) || "No open items",
+              model.finishedHeld ? null : " \xB7 finished items are not shown"
+            ] })
           ] }),
           /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)("p", { className: "workgraph-drawer__policy", children: [
             "Completion: ",
@@ -89901,7 +90103,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, items, doneBy, canMana
           /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("span", { className: "workgraph-drawer__evidence-label", children: evidence.label || humanizeEnum(evidence.kind) || "Evidence" }),
           evidence.summary ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("span", { className: "workgraph-drawer__evidence-summary", children: evidence.summary }) : null
         ] }, "".concat(evidence.kind ?? "", ":").concat(evidence.id ?? index3))) }) : /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: "None yet" }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(DrawerSection, { label: "Activity", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(ItemActivity, { events, itemId: itemId2, titleOf }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(DrawerSection, { label: "Activity", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(ItemActivity, { events, activity, itemId: itemId2, titleOf }) }),
         actions ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("div", { className: "cc-drawer__actions workgraph-drawer__actions", children: actions }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(ItemDetails, { itemId: itemId2, item, bindings: entry?.bindings ?? [] })
       ]
@@ -89913,6 +90115,7 @@ function WorkGraphItemDrawer({
   itemId: itemId2,
   items,
   events = NO_EVENTS,
+  activity,
   canManage = false,
   handlers: handlers2 = NO_HANDLERS,
   onSelect,
@@ -89926,6 +90129,7 @@ function WorkGraphItemDrawer({
       model,
       itemId: itemId2,
       events,
+      activity,
       items,
       doneBy,
       canManage,
@@ -90049,6 +90253,7 @@ function WorkGraphGraphView({
   edges,
   attention: attention2,
   events = NO_EVENTS,
+  activity,
   readyItemIds,
   model: givenModel,
   selectedId,
@@ -90186,6 +90391,7 @@ function WorkGraphGraphView({
       model,
       itemId: selectedId,
       events,
+      activity,
       items,
       doneBy,
       canManage,
@@ -90312,15 +90518,8 @@ var WORKGRAPH_CHIP_TONES = {
   cancelled: void 0,
   failed: "crit"
 };
-function workGraphEventsParams(eventHighWaterMark, limit) {
-  if (typeof eventHighWaterMark === "number" && Number.isFinite(eventHighWaterMark)) {
-    return { limit, after_seq: Math.max(0, Math.floor(eventHighWaterMark) - limit) };
-  }
-  return { limit };
-}
-function workGraphEventsNewestFirst(events) {
-  return [...events].reverse();
-}
+var HOST_READ_ACTIVITY = { state: "read", cut: false, readAt: null };
+var WORKGRAPH_ACTIVITY_FRESH_MS = 3e4;
 function createWorkGraphRefreshSequencer() {
   let latest = 0;
   return {
@@ -90491,7 +90690,7 @@ function GoalCard({
             ) })
           ] }),
           progress.total > 0 ? /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("span", { className: "workgraph-goal__progress", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+            model.finishedHeld ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
               ProgressRing,
               {
                 done: progress.completed,
@@ -90500,8 +90699,8 @@ function GoalCard({
                 total: progress.total,
                 size: 16
               }
-            ),
-            "".concat(progress.completed, " of ").concat(progress.total, " done")
+            ) : null,
+            model.finishedHeld ? "".concat(progress.completed, " of ").concat(progress.total, " done") : "".concat(progress.total, " open")
           ] }) : null,
           /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("span", { className: "workgraph-goal__chips", children: [
             /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(PriorityChip, { priority: item.priority }),
@@ -90545,7 +90744,7 @@ function GoalCard({
             "aria-expanded": finished.opened,
             "data-testid": "workgraph-goal-finished:".concat(itemId2),
             onClick: finished.onToggle,
-            children: finished.opened ? "Hide finished items" : "Show ".concat(plural(finished.hidden, "finished item"))
+            children: finished.opened ? "Hide finished items" : finished.hidden === null ? "Show finished items" : "Show ".concat(plural(finished.hidden, "finished item"))
           }
         ) }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(TechnicalDetails, { className: "workgraph-goal__tech", items: technical })
@@ -90586,8 +90785,23 @@ function ActivityBars2({ days }) {
     }
   );
 }
+function activityOffer(activity, onRead) {
+  if (activity.state === "read" || activity.readAt !== null) return null;
+  if (activity.state === "reading") {
+    return /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-strip__none", "data-testid": "workgraph-activity-reading", children: "Reading activity\u2026" });
+  }
+  return /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(import_jsx_runtime119.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-strip__none", children: activity.state === "failed" ? "Activity could not be read." : "Not read yet." }),
+    onRead ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(Button, { size: "sm", variant: "ghost", "data-testid": "workgraph-activity-read", onClick: onRead, children: activity.state === "failed" ? "Try again" : "Show activity" }) : null
+  ] });
+}
+function noActivityText(activity) {
+  return activity.cut ? "Activity was not read in full." : "No activity yet";
+}
 function ActivityStrip({
   events,
+  activity,
+  onRead,
   titleOf,
   onShowAll,
   showingAll
@@ -90597,6 +90811,13 @@ function ActivityStrip({
   const minute = Math.floor(now3 / 6e4);
   const days = import_react94.default.useMemo(() => workGraphActivityDays(events, minute * 6e4, 7), [events, minute]);
   const latest = events.slice(0, 2);
+  const offer = activityOffer(activity, onRead);
+  if (offer) {
+    return /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph-strip is-unread", "data-testid": "workgraph-activity-strip", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("div", { className: "workgraph-strip__chart", children: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-strip__label", children: "Activity" }) }),
+      /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("div", { className: "workgraph-strip__latest", children: offer })
+    ] });
+  }
   return /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph-strip", "data-testid": "workgraph-activity-strip", children: [
     /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph-strip__chart", children: [
       /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-strip__label", children: "Activity \xB7 7 days" }),
@@ -90609,12 +90830,30 @@ function ActivityStrip({
       ] })
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph-strip__latest", children: [
-      latest.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-strip__none", children: "No activity yet" }) : latest.map((event, index3) => /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("span", { className: "workgraph-strip__event", children: [
+      latest.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-strip__none", children: noActivityText(activity) }) : latest.map((event, index3) => /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("span", { className: "workgraph-strip__event", children: [
         /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-strip__sentence", children: workGraphEventSentence(event, { titleOf, directory }) }),
         " \xB7 ",
         /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(RelativeTime, { value: event.at })
       ] }, "".concat(event.seq ?? index3))),
-      events.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__all", "aria-pressed": showingAll, "data-testid": "workgraph-activity-all", onClick: onShowAll, children: showingAll ? "Hide activity" : "Show all activity (".concat(events.length, ")") }) : null
+      events.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__all", "aria-pressed": showingAll, "data-testid": "workgraph-activity-all", onClick: onShowAll, children: showingAll ? "Hide activity" : "Show all activity (".concat(events.length, ")") }) : null,
+      onRead ? /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("span", { className: "workgraph-strip__asof", children: [
+        activity.readAt !== null ? /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(import_jsx_runtime119.Fragment, { children: [
+          "read ",
+          /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(RelativeTime, { value: new Date(activity.readAt).toISOString() }),
+          " \xB7 "
+        ] }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+          Button,
+          {
+            size: "sm",
+            variant: "ghost",
+            "data-testid": "workgraph-activity-reread",
+            disabled: activity.state === "reading",
+            onClick: onRead,
+            children: activity.state === "reading" ? "Reading\u2026" : "Read again"
+          }
+        )
+      ] }) : null
     ] })
   ] });
 }
@@ -90648,6 +90887,8 @@ function WorkGraphPanel({
   data,
   canManage,
   onRefresh,
+  onWantFinished,
+  onReadActivity,
   onClaim,
   onClose,
   onRelease,
@@ -90662,9 +90903,10 @@ function WorkGraphPanel({
   const now3 = useNow();
   const [density, setDensity] = usePanelDensity("workgraph");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("workgraph");
+  const finishedHeld = data.finishedHeld !== false;
   const model = import_react94.default.useMemo(
-    () => buildWorkGraphModel({ items: data.items, edges: data.edges, attention: data.attention, readyItemIds: data.readyItemIds }),
-    [data.items, data.edges, data.attention, data.readyItemIds]
+    () => buildWorkGraphModel({ items: data.items, edges: data.edges, attention: data.attention, readyItemIds: data.readyItemIds, finishedHeld }),
+    [data.items, data.edges, data.attention, data.readyItemIds, finishedHeld]
   );
   const blockers = import_react94.default.useMemo(
     () => workGraphBlockersOf(data.items, data.edges),
@@ -90681,9 +90923,10 @@ function WorkGraphPanel({
   const [selectedId, setSelectedId] = import_react94.default.useState(null);
   const selected = selectedId && model.items.has(selectedId) ? selectedId : null;
   const keptId = viewChoice === "tree" ? null : selected;
+  const unheld = finishedHeld ? void 0 : data.finishedCounts ?? null;
   const shownView = import_react94.default.useMemo(
-    () => applyWorkGraphFilter(model, filter, { directory, keep: keptId ? [keptId] : [] }),
-    [model, filter, directory, keptId]
+    () => applyWorkGraphFilter(model, filter, { directory, keep: keptId ? [keptId] : [], unheld }),
+    [model, filter, directory, keptId, unheld]
   );
   const outline = import_react94.default.useMemo(() => workGraphOutlineRows(model, shownView), [model, shownView]);
   const rows2 = import_react94.default.useMemo(
@@ -90729,6 +90972,24 @@ function WorkGraphPanel({
     setRevealRequest({ id: itemId2 });
   };
   useNavigationFocus("work-item", focusWorkItem);
+  const revealMissing = revealRequest !== null && !model.items.has(revealRequest.id);
+  import_react94.default.useEffect(() => {
+    if (revealMissing && finishedHeld && data.capturedAt) setRevealRequest(null);
+  }, [revealMissing, finishedHeld, data.capturedAt, model]);
+  const wantFinished = filter.showFinished || filter.openedGoals.length > 0 || revealMissing;
+  const toldWantFinished = import_react94.default.useRef(null);
+  import_react94.default.useEffect(() => {
+    if (toldWantFinished.current === wantFinished) return;
+    toldWantFinished.current = wantFinished;
+    onWantFinished?.(wantFinished);
+  }, [wantFinished, onWantFinished]);
+  const activity = data.activity ?? HOST_READ_ACTIVITY;
+  const readActivity = data.activity && onReadActivity ? onReadActivity : void 0;
+  import_react94.default.useEffect(() => {
+    if (!selected || !readActivity || activity.state === "reading") return;
+    if (activity.readAt !== null && Date.now() - activity.readAt < WORKGRAPH_ACTIVITY_FRESH_MS) return;
+    readActivity();
+  }, [selected]);
   const visibleSet = shownView.shown;
   const contextSet = shownView.context;
   const openedGoals = import_react94.default.useMemo(() => new Set(filter.openedGoals), [filter.openedGoals]);
@@ -90769,7 +91030,12 @@ function WorkGraphPanel({
   const loading = !loaded2 && !data.error && !data.denied && model.items.size === 0 && data.attention.length === 0 && data.events.length === 0;
   const capturedLabel = formatWorkGraphTimestamp(data.capturedAt, { date: true, seconds: true });
   const counts = model.counts;
-  const showFigures = !data.denied && !loading && model.items.size > 0;
+  const finishedFigures = finishedHeld ? { completed: counts.completed, cancelled: counts.cancelled, failed: counts.failed, known: true } : data.finishedCounts ? { ...data.finishedCounts, known: true } : { completed: 0, cancelled: 0, failed: 0, known: false };
+  const finishedTotal = finishedFigures.completed + finishedFigures.cancelled + finishedFigures.failed;
+  const ledgerTotal = finishedHeld ? counts.total : counts.total + finishedTotal;
+  const ledgerHasItems = model.items.size > 0 || finishedTotal > 0 || loaded2 && !finishedFigures.known;
+  const finishedPending = wantFinished && !finishedHeld;
+  const showFigures = !data.denied && !loading && ledgerHasItems;
   const narrowed = workGraphFilterNarrows(filter);
   const nothingShown = shownView.shown.size === 0;
   const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;
@@ -90799,14 +91065,15 @@ function WorkGraphPanel({
     if (narrowed) return null;
     const frame2 = frameById.get(goalId);
     if (!frame2) return null;
+    const opened = openedGoals.has(goalId);
+    const onToggle = () => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !opened));
+    if (!finishedHeld) {
+      if (finishedFigures.known && finishedTotal === 0) return null;
+      return { hidden: null, opened, onToggle };
+    }
     const finished = frame2.allItemIds.filter((id) => isWorkGraphTerminal(model.items.get(id)?.status ?? "open")).length;
     if (finished === 0 || filter.showFinished && frame2.state !== "done") return null;
-    const opened = openedGoals.has(goalId);
-    return {
-      hidden: finished,
-      opened,
-      onToggle: () => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !opened))
-    };
+    return { hidden: finished, opened, onToggle };
   };
   const bindingSubject = (binding) => {
     const itemId2 = binding.work_ref?.item_id;
@@ -90834,6 +91101,11 @@ function WorkGraphPanel({
       testId: "workgraph-activity"
     }
   );
+  const activityUnread = activityOffer(activity, readActivity);
+  const activityBody = activityUnread ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("p", { className: "workgraph__activity-offer", children: activityUnread }) : /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(import_jsx_runtime119.Fragment, { children: [
+    data.events.length ? activityList : /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(EmptyState, { inline: true, title: noActivityText(activity) }),
+    data.events.length && activity.cut ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("p", { className: "workgraph__activity-note", children: "Newer activity may exist than was read." }) : null
+  ] });
   let content3;
   if (data.denied) {
     content3 = /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
@@ -90857,7 +91129,7 @@ function WorkGraphPanel({
         details: [{ label: "Error", value: data.error, plain: true }]
       }
     );
-  } else if (model.items.size === 0) {
+  } else if (!ledgerHasItems) {
     content3 = /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(import_jsx_runtime119.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
         EmptyState,
@@ -90870,6 +91142,8 @@ function WorkGraphPanel({
       ),
       data.attention.length ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(PanelSection, { label: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { title: "Attention bindings", children: "Agents on goals" }), count: data.attention.length, children: attentionList(data.attention) }) : null
     ] });
+  } else if (nothingShown && finishedPending) {
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(LoadingState, { variant: "cards", rows: 3, label: "Reading finished items" });
   } else if (nothingShown) {
     content3 = narrowed ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
       EmptyState,
@@ -90886,7 +91160,7 @@ function WorkGraphPanel({
         illustration: "work",
         testId: "workgraph-nothing-shown",
         title: "No open work",
-        body: "Every item here is finished: ".concat(plural(shownView.hidden.total, "finished item"), " hidden."),
+        body: shownView.hidden.total > 0 ? "Every item here is finished: ".concat(plural(shownView.hidden.total, "finished item"), " hidden.") : "Finished items are hidden.",
         action: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(Button, { size: "sm", onClick: () => setFilter(workGraphFilterShowFinished(filter, true)), children: "Show finished items" })
       }
     );
@@ -90898,6 +91172,7 @@ function WorkGraphPanel({
         edges: data.edges,
         attention: data.attention,
         events: data.events,
+        activity: data.activity,
         readyItemIds: data.readyItemIds,
         model,
         selectedId: selected ?? void 0,
@@ -90920,6 +91195,8 @@ function WorkGraphPanel({
           ActivityStrip,
           {
             events: data.events,
+            activity,
+            onRead: readActivity,
             titleOf,
             showingAll: activityOpen && !selected,
             onShowAll: () => {
@@ -90932,7 +91209,7 @@ function WorkGraphPanel({
           title: "Activity",
           testId: "workgraph-activity-drawer",
           onClose: () => setActivityOpen(false),
-          content: data.events.length ? activityList : /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(EmptyState, { inline: true, title: "No activity yet" })
+          content: activityBody
         } : null
       }
     );
@@ -90985,7 +91262,26 @@ function WorkGraphPanel({
         /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => setAllRows(true), children: "Show all" })
       ] }) : null,
       otherAttention.length ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(PanelSection, { label: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { title: "Attention bindings", children: "Agents on other goals" }), count: otherAttention.length, children: attentionList(otherAttention) }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(PanelSection, { label: "Activity", count: data.events.length || null, className: "workgraph__activity", children: data.events.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(EmptyState, { inline: true, title: "No activity yet" }) : activityList })
+      /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+        PanelSection,
+        {
+          label: "Activity",
+          count: activityUnread ? null : data.events.length || null,
+          className: "workgraph__activity",
+          action: !activityUnread && readActivity ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+            Button,
+            {
+              size: "sm",
+              variant: "ghost",
+              "data-testid": "workgraph-activity-reread",
+              disabled: activity.state === "reading",
+              onClick: readActivity,
+              children: activity.state === "reading" ? "Reading\u2026" : "Read again"
+            }
+          ) : void 0,
+          children: activityBody
+        }
+      )
     ] });
     content3 = /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
       DrawerLayout,
@@ -90999,6 +91295,7 @@ function WorkGraphPanel({
             itemId: selected,
             items: data.items,
             events: data.events,
+            activity: data.activity,
             canManage,
             handlers: handlers2,
             onSelect: select,
@@ -91017,10 +91314,10 @@ function WorkGraphPanel({
     );
   }
   const summary = data.denied ? [] : loading ? [{ key: "loading", text: "Loading work items", announce: false }] : [
-    { key: "items", text: plural(counts.total, "item") },
+    { key: "items", text: finishedFigures.known ? plural(ledgerTotal, "item") : plural(counts.total, "open item") },
     counts.inProgress ? { key: "in-progress", text: "".concat(counts.inProgress, " in progress"), tone: "live" } : null,
     counts.blocked ? { key: "blocked", text: "".concat(counts.blocked, " blocked"), tone: "warn" } : null,
-    counts.failed ? { key: "failed", text: "".concat(counts.failed, " failed"), tone: "crit" } : null,
+    finishedFigures.failed ? { key: "failed", text: "".concat(finishedFigures.failed, " failed"), tone: "crit" } : null,
     counts.ready ? { key: "ready", text: "".concat(counts.ready, " ready"), tone: "ok" } : null,
     // Under 480 px the strip folds to four figures: TO FINISH moves here.
     width !== null && width < 480 && chainLength > 0 ? { key: "to-finish", text: "".concat(plural(chainLength, "step"), " to finish") } : null
@@ -91061,12 +91358,17 @@ function WorkGraphPanel({
       });
     }
   }
-  const showFilters = !data.denied && !loading && model.items.size > 0;
-  const finishedHeld = counts.completed + counts.cancelled + counts.failed;
+  const showFilters = !data.denied && !loading && ledgerHasItems;
   const ledgerNotice = data.denied ? null : workGraphLedgerNotice(
-    { truncated: data.truncated === true, total: data.total ?? null, liveComplete: data.liveComplete === true },
+    {
+      truncated: data.truncated === true,
+      total: data.total ?? null,
+      liveTotal: data.liveTotal ?? null,
+      liveComplete: data.liveComplete === true,
+      finishedHeld
+    },
     data.items.length,
-    finishedHeld
+    counts.completed + counts.cancelled + counts.failed
   );
   const facetMenu = (kind, word, facets, chosen) => {
     const listed2 = [...facets, ...chosen.filter((id) => !facets.some((facet) => facet.id === id)).map((id) => ({
@@ -91178,26 +91480,41 @@ function WorkGraphPanel({
       }
     ),
     showFigures ? /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(GlanceStrip, { ariaLabel: "Work at a glance", testId: "workgraph-glance", className: "workgraph__glance", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+      finishedFigures.known ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
         FigureTile,
         {
           hero: true,
           label: "Done",
-          value: counts.completed,
-          of: counts.total,
+          value: finishedFigures.completed,
+          of: ledgerTotal,
           meter: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
             ProgressRing,
             {
-              done: counts.completed,
+              done: finishedFigures.completed,
               inProgress: counts.inProgress,
               blocked: counts.blocked,
-              total: counts.total,
+              total: ledgerTotal,
               size: 24
             }
           ),
-          foot: doneToday ? "+".concat(doneToday, " today") : "none today",
+          foot: finishedHeld ? doneToday ? "+".concat(doneToday, " today") : "none today" : [
+            finishedFigures.cancelled ? "".concat(finishedFigures.cancelled, " cancelled") : "",
+            finishedFigures.failed ? "".concat(finishedFigures.failed, " failed") : ""
+          ].filter(Boolean).join(" \xB7 ") || "none cancelled or failed",
           testId: "workgraph-glance:done"
         }
+      ) : (
+        // The runtime did not count the finished items: the open ones lead.
+        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+          FigureTile,
+          {
+            hero: true,
+            label: "Open",
+            value: counts.total,
+            foot: "finished items are not counted",
+            testId: "workgraph-glance:done"
+          }
+        )
       ),
       /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
         FigureTile,
@@ -91296,8 +91613,8 @@ function WorkGraphPanel({
         }
       ),
       /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph__scope", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph__scope-text", "data-testid": "workgraph-scope", "aria-live": "polite", children: workGraphScopeText(shownView, filter) }),
-        shownView.finished > 0 ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph__scope-text", "data-testid": "workgraph-scope", "aria-live": "polite", children: finishedPending && filter.showFinished ? "".concat(plural(shownView.inScope, "open item"), " \xB7 reading finished items\u2026") : workGraphScopeText(shownView, filter) }),
+        shownView.finished > 0 || shownView.hidden.unknown || filter.showFinished ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
           Button,
           {
             size: "sm",
@@ -91332,7 +91649,7 @@ function WorkGraphPanel({
           showsItems && viewMode !== "graph" && "is-split",
           // A state on its own (no access, failed, nothing yet, nothing
           // shown) sits mid-pane.
-          (data.denied || !loading && model.items.size === 0 && data.attention.length === 0 || !loading && model.items.size > 0 && nothingShown) && "is-state"
+          (data.denied || !loading && model.items.size === 0 && (ledgerHasItems || data.attention.length === 0) || !loading && model.items.size > 0 && nothingShown) && "is-state"
         ),
         children: [
           /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("div", { ref: measureRef, className: "workgraph__measure", "aria-hidden": "true" }),
@@ -101427,7 +101744,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "01f55e47a8bc".trim() : "";
+  const named = true ? "c5264b446ce0".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -103765,6 +104082,11 @@ function emptyWorkGraphPanelData() {
     attention: [],
     events: [],
     capturedAt: null,
+    // The working set is what the app reads until a person asks for
+    // finished items, and the ledger's events are read on request.
+    finishedHeld: false,
+    finishedCounts: null,
+    activity: { state: "unread", cut: false, readAt: null },
     unavailable: false,
     denied: false,
     error: null
@@ -104155,12 +104477,19 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   });
   const [memoryData, setMemoryData] = import_react111.default.useState(emptyMemoryPanelData);
   const [workGraphData, setWorkGraphData] = import_react111.default.useState(emptyWorkGraphPanelData);
+  const workGraphWantsFinishedRef = import_react111.default.useRef(false);
+  const workGraphReadMemoryRef = import_react111.default.useRef(null);
+  const workGraphEventMarkRef = import_react111.default.useRef(void 0);
+  const workGraphActivityAskedRef = import_react111.default.useRef(false);
   import_react111.default.useEffect(() => {
     setMemoryDataRuntimeKey("");
     setWorkGraphDataRuntimeKey("");
     memoryDetailRequestRef.current += 1;
     setMemoryData(emptyMemoryPanelData());
     setWorkGraphData(emptyWorkGraphPanelData());
+    workGraphReadMemoryRef.current = null;
+    workGraphEventMarkRef.current = void 0;
+    workGraphActivityAskedRef.current = false;
   }, [panelRuntimeKey]);
   const [topologyQueryResult, setTopologyQueryResult] = import_react111.default.useState(null);
   const [topologyCapabilities, setTopologyCapabilities] = import_react111.default.useState(null);
@@ -106465,61 +106794,106 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
   const workGraphRefreshSequencerRef = import_react111.default.useRef(createWorkGraphRefreshSequencer());
-  const refreshWorkGraphData = import_react111.default.useCallback(() => panelRefreshFlight("workgraph:".concat(panelRuntimeKey), async () => {
+  const workGraphSignalRefreshRef = import_react111.default.useRef(async () => {
+  });
+  const workGraphRefreshScheduleRef = import_react111.default.useRef(null);
+  if (!workGraphRefreshScheduleRef.current) {
+    workGraphRefreshScheduleRef.current = createWorkGraphRefreshSchedule({
+      refresh: () => workGraphSignalRefreshRef.current()
+    });
+  }
+  const readWorkGraphActivityData = import_react111.default.useCallback(() => panelRefreshFlight("workgraph-activity:".concat(panelRuntimeKey), async () => {
+    if (emptyPanelRegistry) return;
+    const workGraphTarget = controlWorkbenchTarget("workgraph");
+    workGraphActivityAskedRef.current = true;
+    setWorkGraphData((current) => ({
+      ...current,
+      activity: { state: "reading", cut: current.activity?.cut ?? false, readAt: current.activity?.readAt ?? null }
+    }));
+    try {
+      const activity = await readWorkGraphActivity(
+        async (params) => await executeHeadlessCommand(
+          CONSOLE_COMMAND_NAMES2.workgraphEvents,
+          workGraphTarget,
+          params
+        ),
+        { highWaterMark: workGraphEventMarkRef.current, limit: WORKGRAPH_EVENTS_LIMIT }
+      );
+      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      setWorkGraphData((current) => ({
+        ...current,
+        events: activity.events,
+        activity: { state: "read", cut: activity.cut, readAt: Date.now() }
+      }));
+    } catch {
+      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      setWorkGraphData((current) => ({
+        ...current,
+        activity: { state: "failed", cut: current.activity?.cut ?? false, readAt: current.activity?.readAt ?? null }
+      }));
+    }
+  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
+  const refreshWorkGraphData = import_react111.default.useCallback((by = "person") => panelRefreshFlight("workgraph:".concat(panelRuntimeKey), async () => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
+    const startedAt = Date.now();
     try {
-      let ledger = null;
+      let read = null;
       let denied = false;
       try {
-        ledger = await readWorkGraphLedger(
+        read = await readWorkGraphPanel(
           async (params) => await executeHeadlessCommand(
             CONSOLE_COMMAND_NAMES2.workgraphSnapshot,
             workGraphTarget,
             params
           ),
-          WORKGRAPH_SNAPSHOT_LIMIT
+          {
+            limit: WORKGRAPH_SNAPSHOT_LIMIT,
+            finished: workGraphWantsFinishedRef.current,
+            counts: by === "signal" ? "changed" : "always",
+            previous: workGraphReadMemoryRef.current
+          }
         );
       } catch (err) {
         if (jsonRpcErrorCode(err) !== -32030) throw err;
         denied = true;
       }
-      let events = [];
-      if (!denied) {
-        try {
-          const eventsResult = await executeHeadlessCommand(
-            CONSOLE_COMMAND_NAMES2.workgraphEvents,
-            workGraphTarget,
-            workGraphEventsParams(ledger?.eventHighWaterMark, WORKGRAPH_EVENTS_LIMIT)
-          );
-          events = workGraphEventsNewestFirst(eventsResult?.events || []);
-        } catch (err) {
-          if (jsonRpcErrorCode(err) !== -32030) throw err;
-        }
-      }
       if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      const ledger = read?.ledger ?? null;
+      workGraphReadMemoryRef.current = read?.memory ?? null;
+      workGraphEventMarkRef.current = ledger?.eventHighWaterMark;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
-      setWorkGraphData({
+      setWorkGraphData((current) => ({
         items: ledger?.items ?? [],
         edges: ledger?.edges ?? [],
         attention: ledger?.attention ?? [],
-        events,
+        // The events stay as a person's request read them.
+        events: denied ? [] : current.events,
+        activity: denied ? { state: "unread", cut: false, readAt: null } : current.activity,
         capturedAt: ledger?.capturedAt ?? null,
         // The server's readiness (open, unblocked, children done, time
         // window open); absent on older runtimes, where the panel derives it.
         readyItemIds: ledger?.readyItemIds ?? null,
-        // The server says whether it cut the page and how many items match;
+        // The server says whether it cut the read and how many items match;
         // only a runtime that predates those fields leaves the console to
-        // guess from a full page. When it cut, the open items were read on
-        // their own, and the ledger says whether that read held them all.
+        // guess from a full page.
         truncated: ledger?.truncated ?? false,
         total: ledger?.total ?? null,
+        liveTotal: ledger?.liveTotal ?? null,
         liveComplete: ledger?.liveComplete ?? true,
+        // Whether the items include finished ones, and otherwise how many
+        // finished items the runtime counted.
+        finishedHeld: ledger?.finishedHeld ?? false,
+        finishedCounts: read?.finishedCounts ?? null,
         unavailable: false,
         denied,
         error: null
-      });
+      }));
+      if (by === "person" && !denied && workGraphActivityAskedRef.current) {
+        void readWorkGraphActivityData().catch(() => {
+        });
+      }
     } catch (err) {
       if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
@@ -106530,8 +106904,17 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         return;
       }
       setWorkGraphData((current) => ({ ...current, error: errorMessage(err) }));
+    } finally {
+      workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
     }
-  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
+  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
+  workGraphSignalRefreshRef.current = () => refreshWorkGraphData("signal");
+  const setWorkGraphWantsFinished = import_react111.default.useCallback((want) => {
+    if (workGraphWantsFinishedRef.current === want) return;
+    workGraphWantsFinishedRef.current = want;
+    void refreshWorkGraphData().catch(() => {
+    });
+  }, [refreshWorkGraphData]);
   const queryMemoryRecords = import_react111.default.useCallback(
     async (params) => {
       try {
@@ -106827,7 +107210,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setRoutingData({ routes: [], deliveries: [] });
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
   }, [accessScope]);
-  const refreshPanelData = import_react111.default.useCallback(async ({ access = true } = {}) => {
+  const refreshPanelData = import_react111.default.useCallback(async ({ access = true, afterEvents = false } = {}) => {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(
       (t) => t.kind === "identity-inspect"
@@ -106842,7 +107225,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     if (access && openPanels.some((t) => t.kind === "access")) refreshes.push(refreshAccessData("background"));
     if (openPanels.some((t) => t.kind === "memory")) refreshes.push(refreshMemoryData());
-    if (openPanels.some((t) => t.kind === "workgraph")) refreshes.push(refreshWorkGraphData());
+    if (openPanels.some((t) => t.kind === "workgraph")) {
+      if (afterEvents) workGraphRefreshScheduleRef.current?.signal("activity");
+      else refreshes.push(refreshWorkGraphData());
+    }
     if (openPanels.some((t) => t.kind === "topology")) refreshes.push(refreshTopologyData());
     if (hasMobControlSurface && openPanels.some((t) => t.kind === "gating" || t.kind === "gates")) {
       refreshes.push(refreshGatingAudit());
@@ -106864,7 +107250,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       void panelRefreshFlight("experience-events", () => loadExperience().then(() => {
       }, () => {
       }));
-      void refreshPanelDataRef.current({ access: false }).catch(() => {
+      void refreshPanelDataRef.current({ access: false, afterEvents: true }).catch(() => {
       });
     }, 150);
   }, [loadExperience, panelRefreshFlight]);
@@ -107012,11 +107398,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return target && target.kind === "agent-chat" ? [target.identity || target.memberId] : [];
   });
   const memoryRefreshTimerRef = import_react111.default.useRef(null);
-  const refreshWorkGraphDataRef = import_react111.default.useRef(refreshWorkGraphData);
-  refreshWorkGraphDataRef.current = refreshWorkGraphData;
   const workGraphPanelDockedRef = import_react111.default.useRef(false);
   workGraphPanelDockedRef.current = visiblePanelTargets.some((target) => target.kind === "workgraph");
-  const workGraphRefreshTimerRef = import_react111.default.useRef(null);
   const timelineScopeRef = import_react111.default.useRef(null);
   if (timelineScopeRef.current?.owner !== consoleController) {
     timelineScopeRef.current = { owner: consoleController, dedupe: createConsoleTimelineDedupe(), ledger: createActivityLedger() };
@@ -107106,12 +107489,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           });
         }, 250);
       }
-      if (isWorkGraphSignalFrame(frame2) && workGraphPanelDockedRef.current && workGraphRefreshTimerRef.current === null) {
-        workGraphRefreshTimerRef.current = window.setTimeout(() => {
-          workGraphRefreshTimerRef.current = null;
-          void refreshWorkGraphDataRef.current().catch(() => {
-          });
-        }, 250);
+      if (isWorkGraphSignalFrame(frame2) && workGraphPanelDockedRef.current) {
+        workGraphRefreshScheduleRef.current?.signal("ledger");
       }
     };
     let stopped = false;
@@ -107161,8 +107540,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         window.clearTimeout(experienceTimerRef.current);
       if (memoryRefreshTimerRef.current !== null)
         window.clearTimeout(memoryRefreshTimerRef.current);
-      if (workGraphRefreshTimerRef.current !== null)
-        window.clearTimeout(workGraphRefreshTimerRef.current);
+      workGraphRefreshScheduleRef.current?.stop();
     };
   }, []);
   function openAgentChat(agent, intent = "replace_focused") {
@@ -109004,6 +109382,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             data: workGraphData,
             canManage: canManageWorkGraph,
             onRefresh: () => void refreshWorkGraphData(),
+            onWantFinished: setWorkGraphWantsFinished,
+            onReadActivity: () => void readWorkGraphActivityData().catch(() => {
+            }),
             onClaim: workGraphPanelHandlers.onClaim,
             onClose: workGraphPanelHandlers.onClose,
             canRelease: (item) => workGraphMayRelease(item, { principal: workGraphClaimant, canAdminister: workGraphAdmin }),

@@ -147,7 +147,8 @@ import {
   workGraphMayRelease,
   workGraphConflictRefreshRequest,
 } from "./lib/workgraph-actions";
-import { readWorkGraphLedger, type WorkGraphLedgerRead } from "./lib/workgraph-read";
+import { readWorkGraphActivity, readWorkGraphPanel, type WorkGraphPanelRead, type WorkGraphPanelReadMemory } from "./lib/workgraph-read";
+import { createWorkGraphRefreshSchedule, type WorkGraphRefreshSchedule } from "./lib/workgraph-refresh";
 import { createConsoleId } from "./lib/id";
 import {
   createConsoleTopologyMutationRequest,
@@ -236,7 +237,6 @@ import type {
   MemoryQuarantineVerdict,
   WorkGraphEventsResult,
   WorkGraphSnapshotResult,
-  WorkGraphWireEvent,
 } from "./types";
 import {
   type IdentityLogCore,
@@ -298,8 +298,6 @@ import {
   WORKGRAPH_SNAPSHOT_LIMIT,
   WorkGraphPanel,
   createWorkGraphRefreshSequencer,
-  workGraphEventsNewestFirst,
-  workGraphEventsParams,
   type WorkGraphPanelData,
 } from "./panels/WorkGraphPanel";
 import { RoutingPanel, deliverySummaries } from "./panels/RoutingPanel";
@@ -612,10 +610,12 @@ function normalizeConsoleInspectView(
   } as IdentityInspectViewState;
 }
 
-/** The open work items an agent owns or has claimed, from the WorkGraph
- * snapshot the console last read (empty until WorkGraph is read): owner keys
- * name the agent by identity or end in it ("mob/<mob>/agent/<identity>"). */
-function agentWorkItems(
+/** The open work items an agent owns or has claimed, from the work items
+ * the console last read (empty until WorkGraph is read): owner keys name the
+ * agent by identity or end in it ("mob/<mob>/agent/<identity>"). The app
+ * reads the working set by default, so every open item is among them.
+ * Exported for its row. */
+export function agentWorkItems(
   items: readonly WorkGraphWireItem[] | undefined,
   identity: string,
   agent: ConsoleAgent | undefined,
@@ -1027,6 +1027,11 @@ function emptyWorkGraphPanelData(): WorkGraphPanelData {
     attention: [],
     events: [],
     capturedAt: null,
+    // The working set is what the app reads until a person asks for
+    // finished items, and the ledger's events are read on request.
+    finishedHeld: false,
+    finishedCounts: null,
+    activity: { state: "unread", cut: false, readAt: null },
     unavailable: false,
     denied: false,
     error: null,
@@ -1520,6 +1525,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   });
   const [memoryData, setMemoryData] = React.useState<MemoryPanelData>(emptyMemoryPanelData);
   const [workGraphData, setWorkGraphData] = React.useState<WorkGraphPanelData>(emptyWorkGraphPanelData);
+  // What the WorkGraph reads remember between two of them: whether a person
+  // asked for finished items, the counts of finished items with the working
+  // set they were read beside, and the ledger's event mark of the last read.
+  const workGraphWantsFinishedRef = React.useRef(false);
+  const workGraphReadMemoryRef = React.useRef<WorkGraphPanelReadMemory | null>(null);
+  const workGraphEventMarkRef = React.useRef<number | null | undefined>(undefined);
+  const workGraphActivityAskedRef = React.useRef(false);
   React.useEffect(() => {
     // Never display a previous repository's cached data under a new scope,
     // including when that new scope fails to load or disappears.
@@ -1528,6 +1540,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     memoryDetailRequestRef.current += 1;
     setMemoryData(emptyMemoryPanelData());
     setWorkGraphData(emptyWorkGraphPanelData());
+    workGraphReadMemoryRef.current = null;
+    workGraphEventMarkRef.current = undefined;
+    workGraphActivityAskedRef.current = false;
   }, [panelRuntimeKey]);
   const [topologyQueryResult, setTopologyQueryResult] = React.useState<unknown>(null);
   const [topologyCapabilities, setTopologyCapabilities] =
@@ -4735,78 +4750,129 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
 
-  // Overlapping refreshes (debounced live signals, manual refresh, post-
-  // mutation re-reads) can resolve out of order — sequence them so a stale
-  // snapshot never overwrites a fresher one.
+  // Overlapping refreshes (signals, a person's refresh, the read after their
+  // own change) can resolve out of order: sequence them so a stale snapshot
+  // never overwrites a fresher one.
   const workGraphRefreshSequencerRef = React.useRef(createWorkGraphRefreshSequencer());
-  const refreshWorkGraphData = React.useCallback(() => panelRefreshFlight(`workgraph:${panelRuntimeKey}`, async () => {
+  // What a signal owes is started by the refresh schedule (one in flight,
+  // one owed, a floor between two); every refresh tells it when it ended.
+  const workGraphSignalRefreshRef = React.useRef<() => Promise<void>>(async () => {});
+  const workGraphRefreshScheduleRef = React.useRef<WorkGraphRefreshSchedule | null>(null);
+  if (!workGraphRefreshScheduleRef.current) {
+    workGraphRefreshScheduleRef.current = createWorkGraphRefreshSchedule({
+      refresh: () => workGraphSignalRefreshRef.current(),
+    });
+  }
+  /// The ledger's events, read when a person asks for the activity or opens
+  /// an item: never with the items, and never on a signal.
+  const readWorkGraphActivityData = React.useCallback(() => panelRefreshFlight(`workgraph-activity:${panelRuntimeKey}`, async () => {
+    if (emptyPanelRegistry) return;
+    const workGraphTarget = controlWorkbenchTarget("workgraph");
+    workGraphActivityAskedRef.current = true;
+    setWorkGraphData((current) => ({
+      ...current,
+      activity: { state: "reading", cut: current.activity?.cut ?? false, readAt: current.activity?.readAt ?? null },
+    }));
+    try {
+      const activity = await readWorkGraphActivity(
+        async (params) => (await executeHeadlessCommand(
+          CONSOLE_COMMAND_NAMES.workgraphEvents,
+          workGraphTarget,
+          params,
+        )) as WorkGraphEventsResult | null,
+        { highWaterMark: workGraphEventMarkRef.current, limit: WORKGRAPH_EVENTS_LIMIT },
+      );
+      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      setWorkGraphData((current) => ({
+        ...current,
+        events: activity.events,
+        activity: { state: "read", cut: activity.cut, readAt: Date.now() },
+      }));
+    } catch {
+      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      // The events are optional beside the items: a refused or failed read
+      // leaves what was read before, and says that this read failed.
+      setWorkGraphData((current) => ({
+        ...current,
+        activity: { state: "failed", cut: current.activity?.cut ?? false, readAt: current.activity?.readAt ?? null },
+      }));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
+  /// `by` says who asked: a person (the refresh button, a change they made,
+  /// a panel they opened) or a signal that the ledger changed. A person's
+  /// refresh counts the finished items anew and reads the activity again
+  /// when it was asked for; a signal's reads the working set, and the counts
+  /// only when an item joined or left it.
+  const refreshWorkGraphData = React.useCallback((by: "person" | "signal" = "person") => panelRefreshFlight(`workgraph:${panelRuntimeKey}`, async () => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
+    const startedAt = Date.now();
     try {
-      let ledger: WorkGraphLedgerRead | null = null;
+      let read: WorkGraphPanelRead | null = null;
       let denied = false;
       try {
-        // The panel is the operator inspection surface: completed/cancelled/
-        // failed items are part of what it can show, so the read opts into
-        // terminal rows - the default snapshot is the live working set. It
-        // asks for the server's maximum: the default of 100 cuts a larger
-        // graph sooner. A cut keeps the most recently updated items, which
-        // drops the open ones nobody touched in favour of recently finished
-        // ones: the ledger read then reads the working set on its own and
-        // joins it in, so the panel always holds every open item.
-        ledger = await readWorkGraphLedger(
+        // The default read is the working set: the snapshot leaves finished
+        // rows out unless asked, so the panel is sent the open, in progress
+        // and blocked items (up to the server's maximum; its default of 100
+        // cuts a larger graph sooner) and the runtime counts the finished
+        // ones. Once a person asks for finished items their rows are read:
+        // one page of every status, and the working set on its own when
+        // that page was cut. The ledger's events are not read here.
+        read = await readWorkGraphPanel(
           async (params) => (await executeHeadlessCommand(
             CONSOLE_COMMAND_NAMES.workgraphSnapshot,
             workGraphTarget,
             params,
           )) as WorkGraphSnapshotResult | null,
-          WORKGRAPH_SNAPSHOT_LIMIT,
+          {
+            limit: WORKGRAPH_SNAPSHOT_LIMIT,
+            finished: workGraphWantsFinishedRef.current,
+            counts: by === "signal" ? "changed" : "always",
+            previous: workGraphReadMemoryRef.current,
+          },
         );
       } catch (err) {
         // Access denied renders as "no access", never an empty graph.
         if (jsonRpcErrorCode(err) !== -32030) throw err;
         denied = true;
       }
-      let events: WorkGraphWireEvent[] = [];
-      if (!denied) {
-        try {
-          // Page the tail from the snapshot's high-water mark: upstream
-          // returns events ASCENDING truncated to limit, so a bare {limit}
-          // query would freeze on the oldest window forever.
-          const eventsResult = (await executeHeadlessCommand(
-            CONSOLE_COMMAND_NAMES.workgraphEvents,
-            workGraphTarget,
-            workGraphEventsParams(ledger?.eventHighWaterMark, WORKGRAPH_EVENTS_LIMIT),
-          )) as WorkGraphEventsResult | null;
-          events = workGraphEventsNewestFirst(eventsResult?.events || []);
-        } catch (err) {
-          // The events tail is optional; a denied ledger leaves it empty.
-          if (jsonRpcErrorCode(err) !== -32030) throw err;
-        }
-      }
       if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      const ledger = read?.ledger ?? null;
+      workGraphReadMemoryRef.current = read?.memory ?? null;
+      workGraphEventMarkRef.current = ledger?.eventHighWaterMark;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
-      setWorkGraphData({
+      setWorkGraphData((current) => ({
         items: ledger?.items ?? [],
         edges: ledger?.edges ?? [],
         attention: ledger?.attention ?? [],
-        events,
+        // The events stay as a person's request read them.
+        events: denied ? [] : current.events,
+        activity: denied ? { state: "unread", cut: false, readAt: null } : current.activity,
         capturedAt: ledger?.capturedAt ?? null,
         // The server's readiness (open, unblocked, children done, time
         // window open); absent on older runtimes, where the panel derives it.
         readyItemIds: ledger?.readyItemIds ?? null,
-        // The server says whether it cut the page and how many items match;
+        // The server says whether it cut the read and how many items match;
         // only a runtime that predates those fields leaves the console to
-        // guess from a full page. When it cut, the open items were read on
-        // their own, and the ledger says whether that read held them all.
+        // guess from a full page.
         truncated: ledger?.truncated ?? false,
         total: ledger?.total ?? null,
+        liveTotal: ledger?.liveTotal ?? null,
         liveComplete: ledger?.liveComplete ?? true,
+        // Whether the items include finished ones, and otherwise how many
+        // finished items the runtime counted.
+        finishedHeld: ledger?.finishedHeld ?? false,
+        finishedCounts: read?.finishedCounts ?? null,
         unavailable: false,
         denied,
         error: null,
-      });
+      }));
+      // A person who asked for the activity before sees it as of their refresh.
+      if (by === "person" && !denied && workGraphActivityAskedRef.current) {
+        void readWorkGraphActivityData().catch(() => {});
+      }
     } catch (err) {
       if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
@@ -4821,9 +4887,20 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         return;
       }
       setWorkGraphData((current) => ({ ...current, error: errorMessage(err) }));
+    } finally {
+      workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
+  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
+  workGraphSignalRefreshRef.current = () => refreshWorkGraphData("signal");
+  /// The panel says whether a person asked for finished items (all of them,
+  /// or a goal's): their rows are read from then on, and no longer once the
+  /// person hides them again.
+  const setWorkGraphWantsFinished = React.useCallback((want: boolean) => {
+    if (workGraphWantsFinishedRef.current === want) return;
+    workGraphWantsFinishedRef.current = want;
+    void refreshWorkGraphData().catch(() => {});
+  }, [refreshWorkGraphData]);
 
   /// Filtered/paged panel/records query for the Records filter bar, the
   /// keyset load-more, and the lattice page-walk. Resolves null STRICTLY on
@@ -5220,7 +5297,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
   }, [accessScope]);
 
-  const refreshPanelData = React.useCallback(async ({ access = true }: { access?: boolean } = {}) => {
+  const refreshPanelData = React.useCallback(async ({ access = true, afterEvents = false }: { access?: boolean; afterEvents?: boolean } = {}) => {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(
       (t): t is Extract<MetaDockTarget, { kind: "identity-inspect" }> =>
@@ -5240,7 +5317,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     if (access && openPanels.some((t) => t.kind === "access")) refreshes.push(refreshAccessData("background"));
     if (openPanels.some((t) => t.kind === "memory")) refreshes.push(refreshMemoryData());
-    if (openPanels.some((t) => t.kind === "workgraph")) refreshes.push(refreshWorkGraphData());
+    if (openPanels.some((t) => t.kind === "workgraph")) {
+      // After events that are not about the ledger (a turn started, a tool
+      // ran) the WorkGraph is not read at once: such events come many times
+      // a second, and the ledger may not have changed at all. They owe the
+      // panel a refresh through its schedule, at most every fifteen seconds.
+      if (afterEvents) workGraphRefreshScheduleRef.current?.signal("activity");
+      else refreshes.push(refreshWorkGraphData());
+    }
     if (openPanels.some((t) => t.kind === "topology")) refreshes.push(refreshTopologyData());
     if (
       hasMobControlSurface &&
@@ -5269,7 +5353,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       // and each panel kind coalesce separately, so a slow panel (topology
       // on a loaded server) never holds back the others.
       void panelRefreshFlight("experience-events", () => loadExperience().then(() => {}, () => {}));
-      void refreshPanelDataRef.current({ access: false }).catch(() => {});
+      void refreshPanelDataRef.current({ access: false, afterEvents: true }).catch(() => {});
     }, 150);
   }, [loadExperience, panelRefreshFlight]);
 
@@ -5494,14 +5578,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return target && target.kind === "agent-chat" ? [target.identity || target.memberId] : [];
   });
   const memoryRefreshTimerRef = React.useRef<number | null>(null);
-  // WorkGraph panel mirrors the memory freshness pattern: live workgraph
-  // signals (workgraph.* frames or workgraph_* tool completions) trigger one
-  // debounced snapshot re-read, only while a WorkGraph panel is docked.
-  const refreshWorkGraphDataRef = React.useRef(refreshWorkGraphData);
-  refreshWorkGraphDataRef.current = refreshWorkGraphData;
+  // The WorkGraph panel is refreshed by its schedule while it is docked:
+  // live workgraph signals (workgraph.* frames or workgraph_* tool
+  // completions) owe it a refresh, and so, less often, does other activity.
   const workGraphPanelDockedRef = React.useRef(false);
   workGraphPanelDockedRef.current = visiblePanelTargets.some((target) => target.kind === "workgraph");
-  const workGraphRefreshTimerRef = React.useRef<number | null>(null);
   // One timeline scope per console controller: the frame keys this console
   // has accepted and the activity ledger its frames feed. The keys outlive
   // the subscription, which starts again whenever the storage namespace
@@ -5654,15 +5735,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           void refreshMemoryDataRef.current().catch(() => {});
         }, 250);
       }
-      if (
-        isWorkGraphSignalFrame(frame) &&
-        workGraphPanelDockedRef.current &&
-        workGraphRefreshTimerRef.current === null
-      ) {
-        workGraphRefreshTimerRef.current = window.setTimeout(() => {
-          workGraphRefreshTimerRef.current = null;
-          void refreshWorkGraphDataRef.current().catch(() => {});
-        }, 250);
+      if (isWorkGraphSignalFrame(frame) && workGraphPanelDockedRef.current) {
+        // The ledger changed: the schedule owes the docked panel a refresh
+        // (one in flight, one owed, a floor between two).
+        workGraphRefreshScheduleRef.current?.signal("ledger");
       }
     };
 
@@ -5722,8 +5798,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         window.clearTimeout(experienceTimerRef.current);
       if (memoryRefreshTimerRef.current !== null)
         window.clearTimeout(memoryRefreshTimerRef.current);
-      if (workGraphRefreshTimerRef.current !== null)
-        window.clearTimeout(workGraphRefreshTimerRef.current);
+      workGraphRefreshScheduleRef.current?.stop();
     };
   }, []);
 
@@ -8047,6 +8122,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           data={workGraphData}
           canManage={canManageWorkGraph}
           onRefresh={() => void refreshWorkGraphData()}
+          onWantFinished={setWorkGraphWantsFinished}
+          onReadActivity={() => void readWorkGraphActivityData().catch(() => {})}
           onClaim={workGraphPanelHandlers.onClaim}
           onClose={workGraphPanelHandlers.onClose}
           canRelease={(item) => workGraphMayRelease(item, { principal: workGraphClaimant, canAdminister: workGraphAdmin })}

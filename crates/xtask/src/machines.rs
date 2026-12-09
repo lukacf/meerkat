@@ -43,6 +43,8 @@ mod image_admission;
 mod image_terminal;
 mod live_context_deferral;
 mod live_token;
+#[cfg(test)]
+mod mob_binding_helpers;
 mod mob_member_removal;
 mod mob_placed_completion_custody;
 mod mob_placed_kickoff_custody;
@@ -5719,8 +5721,8 @@ fn check_exclusivity_domain_ratchet(
     // Mob includes pairs whose record domains alias empty *ValuesCi
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
-        (VerifyProfile::Ci, "MeerkatMachine") => 114,
-        (VerifyProfile::Ci, "MobMachine") => 63,
+        (VerifyProfile::Ci, "MeerkatMachine") => 99,
+        (VerifyProfile::Ci, "MobMachine") => 59,
         _ => 0,
     };
     if census.empty > ceiling {
@@ -5789,7 +5791,7 @@ fn check_exclusivity_action_ratchet(
     // Deep runs use the same ceiling: they must not lose checked pairs.
     let ceiling = match schema.machine.as_str() {
         "MeerkatMachine" => 12,
-        "MobMachine" => 7,
+        "MobMachine" => 2,
         _ => 0,
     };
     if census.neither > ceiling {

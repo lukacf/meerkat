@@ -2006,8 +2006,8 @@ fn exclusivity_census_rejects_missing_duplicate_unknown_and_stale_evidence() {
 fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
     for schema in canonical_machine_schemas() {
         let ceiling = match schema.machine.as_str() {
-            "MeerkatMachine" => 114,
-            "MobMachine" => 63,
+            "MeerkatMachine" => 99,
+            "MobMachine" => 59,
             _ => 0,
         };
         let permitted = ExclusivityDomainCensus {
@@ -2769,7 +2769,7 @@ fn exclusivity_action_ratchet_checks_each_machine_boundary() {
     for schema in canonical_machine_schemas() {
         let ceiling = match schema.machine.as_str() {
             "MeerkatMachine" => 12,
-            "MobMachine" => 7,
+            "MobMachine" => 2,
             _ => 0,
         };
         let at_limit = ExclusivityActionCensus {

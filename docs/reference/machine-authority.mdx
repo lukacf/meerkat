@@ -953,7 +953,7 @@ several phases does not establish which shared phase was exercised. The seven
 machines requiring all-transition coverage retain that separate successor
 gate.
 
-The CI profile currently leaves 114 unresolved MeerkatMachine pairs and 63
+The CI profile currently leaves 99 unresolved MeerkatMachine pairs and 59
 MobMachine pairs blocked by empty domains. Every other machine has a zero
 allowance. The Mob count includes pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
@@ -1019,11 +1019,13 @@ Known-key map congruence removes twelve Mob checker gaps, leaving 218.
 Bounded-successor reasoning removes three playback checker gaps, leaving 215.
 Known-Some payload extraction removes fifteen supervisor epoch checker gaps,
 leaving 200. It adds structural proofs, not reachable-state coverage.
+Declaring the placed-binding helpers in the symbolic DSL removes five more
+checker gaps, leaving 195.
 The measured action-firing ratchet now allows 12 unresolved pairs with neither
-action firing for MeerkatMachine and 7 for MobMachine, and zero for every
-other machine: 19 of 200 in total. This differs from the 162 pairs blocked by
+action firing for MeerkatMachine and 2 for MobMachine, and zero for every
+other machine: 14 of 195 in total. This differs from the 158 pairs blocked by
 empty domains in the ordinary CI profiles. The nightly lane does not claim
-that all 200 pairs have been
+that all 195 pairs have been
 exercised, or that one representative owner covers every claim.
 
 The declared-rows proof extracts only scalar conditions independent of the
@@ -1226,9 +1228,9 @@ facts, the queued edge or the replay edge is removed. An independent finite
 optional-session table pins the both-absent case that would otherwise escape.
 This adds no arithmetic assumption about native `u64` overflow and no new
 invariant. All twelve pairs remain in the baseline, attributed to the named
-invariant. With the playback and supervisor epoch checker gaps removed and the
-supersession attribution below, the baseline has 200 entries:
-95 invariant-attributed and 105 unproven, including the custody and
+invariant. With the playback, supervisor epoch and placed-binding helper gaps
+removed and the supersession attribution below, the baseline has 195 entries:
+95 invariant-attributed and 100 unproven, including the custody and
 retained-correlation attributions below.
 
 Three supersession pairs use the existing
@@ -1335,6 +1337,34 @@ Seven TLC runs plus the profile contract took 61.18 test seconds with four
 workers and a 10 GiB heap. The complete Mob sweep took 113.83 seconds: 58 of
 its 65 unresolved pairs had both actions firing, and seven had neither, down
 from 44. Its original 63 empty-domain pairs remain visible.
+
+The placed-carrier active-binding and confirmed-revoked predicates are now
+declared in the symbolic DSL. For the same placement, host-phase map and
+identity, the first requires the host to be Bound and the second requires it
+not to be Bound. This proves five retirement pairs structurally. The predicates
+are not exact complements: both can be false when a generation or retained
+tombstone is missing. The constructor for that tombstone remains native and
+is emitted before its symbolic caller in standalone and composition models;
+the Rust lookup remains set membership.
+
+Conformance checks compare generated Rust with the former native predicates
+across 108,000 cases, and the typed kernel interpreter across 750 cases. Three
+real TLC runs compare the generated helpers against their frozen former TLA
+definitions over finite partial maps: the positive case must pass, and replacing
+either helper with FALSE must fail its equivalence invariant. Native checker
+controls keep different placements, phase maps and identities independent;
+removing the active helper's Bound premise reopens all five pairs. These checks
+establish helper conformance and structural exclusion, not retirement
+reachability.
+
+The resulting full Mob sweep took 113.50 local seconds: 58 of 60 unresolved
+pairs had both actions firing and two had neither. Its canonical CI profile
+still has 59 pairs blocked by empty domains. Both ceilings are tightened to
+these counts; the Meerkat empty-domain ceiling also catches up to the 99
+measured after the supervisor epoch proofs. Nightly runs the three helper
+controls only in the Mob group and reserves 50 more local seconds. The
+projected 3,985.48 seconds fit the new 70-minute budget; hosted timing remains
+unmeasured.
 
 A supervisor epoch matched as `Some(epoch)` cannot also be strictly older or
 newer than that same epoch. The checker now propagates a known `Some` payload

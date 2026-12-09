@@ -2439,6 +2439,267 @@ fn image_terminal_classification_is_exclusive_and_preserves_dispatch_priority() 
     assert_eq!(checked, 4536);
 }
 
+/// A finite switch turn names its request in both of its notices: when the
+/// override is activated, and when its last turn is consumed and the baseline
+/// is restored. The typed authority and this kernel are driven through the
+/// real inputs (a baseline, the request, one admitted assistant turn for each
+/// turn of the switch and one more that restores), for a switch of one turn
+/// and of two. A second request follows each: it must name itself in both
+/// notices, not the request before it.
+#[test]
+fn meerkat_consumed_finite_switch_turn_names_its_request_when_restored() {
+    use std::collections::BTreeSet;
+
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        MeerkatMachineAuthority as Authority, MeerkatMachineEffect as Effect,
+        MeerkatMachineInput as Input, MeerkatMachineMutator as Mutator,
+        MeerkatMachineSignal as Signal, SessionId, TargetReasoningEffortVerdict,
+    };
+
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        /// A finite switch of this many turns is requested under this id.
+        Request(&'static str, u64),
+        /// The assistant turn that activates the pending switch.
+        Activate(&'static str, u64),
+        /// An assistant turn that only counts one turn down.
+        CountDown,
+        /// The assistant turn after the last one: the baseline is restored.
+        Restore(&'static str),
+    }
+
+    fn typed(step: Step) -> Input {
+        match step {
+            Step::Request(request_id, turns) => Input::RequestFiniteSwitchTurn {
+                request_id: request_id.into(),
+                target_model: "target".into(),
+                turns,
+                target_realtime_capable: false,
+                requires_approval: false,
+                approval_available: false,
+                approval_denied: false,
+                approval_reason: None,
+                realtime_detach_allowed: false,
+                target_carries_transcript: true,
+                target_reasoning_effort: Some(TargetReasoningEffortVerdict::NoHeldEffort),
+                inspected_current_identity: None,
+            },
+            Step::Activate(..) | Step::CountDown | Step::Restore(_) => {
+                Input::AdmitModelRoutingAssistantTurn
+            }
+        }
+    }
+
+    fn oracle(step: Step) -> KernelInput {
+        let (variant, fields) = match step {
+            Step::Request(request_id, turns) => (
+                "RequestFiniteSwitchTurn",
+                vec![
+                    ("request_id", KernelValue::String(request_id.into())),
+                    ("target_model", KernelValue::String("target".into())),
+                    ("turns", KernelValue::U64(turns)),
+                    ("target_realtime_capable", KernelValue::Bool(false)),
+                    ("requires_approval", KernelValue::Bool(false)),
+                    ("approval_available", KernelValue::Bool(false)),
+                    ("approval_denied", KernelValue::Bool(false)),
+                    ("approval_reason", KernelValue::None),
+                    ("realtime_detach_allowed", KernelValue::Bool(false)),
+                    ("target_carries_transcript", KernelValue::Bool(true)),
+                    (
+                        "target_reasoning_effort",
+                        option_some(named_variant(
+                            "TargetReasoningEffortVerdict",
+                            "NoHeldEffort",
+                        )),
+                    ),
+                    ("inspected_current_identity", KernelValue::None),
+                ],
+            ),
+            Step::Activate(..) | Step::CountDown | Step::Restore(_) => {
+                ("AdmitModelRoutingAssistantTurn", Vec::new())
+            }
+        };
+        KernelInput {
+            variant: input(variant),
+            fields: fields
+                .into_iter()
+                .map(|(name, value)| (field(name), value))
+                .collect(),
+        }
+    }
+
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let mut failures = Vec::new();
+    for turns in [1_u64, 2] {
+        let mut script = vec![
+            Step::Request("first", turns),
+            Step::Activate("first", turns),
+        ];
+        script.extend((1..turns).map(|_| Step::CountDown));
+        script.extend([
+            Step::Restore("first"),
+            Step::Request("second", 1),
+            Step::Activate("second", 1),
+            Step::Restore("second"),
+        ]);
+
+        // The typed authority.
+        let mut authority = Authority::new();
+        authority
+            .apply_signal(Signal::Initialize)
+            .expect("initialize");
+        authority
+            .apply(Input::RegisterSession {
+                session_id: SessionId("session".into()),
+                runtime_epoch_id: None,
+                initial_run_start_holds: Default::default(),
+            })
+            .expect("register");
+        authority
+            .apply(Input::SetModelRoutingBaseline {
+                baseline_model: "baseline".into(),
+                realtime_capable: false,
+            })
+            .expect("baseline");
+        for (index, &step) in script.iter().enumerate() {
+            let applied = match authority.apply(typed(step)) {
+                Ok(applied) => applied,
+                Err(refusal) => {
+                    failures.push(format!(
+                        "{turns} turns, typed authority, step {index} {step:?}: refused: {refusal}"
+                    ));
+                    break;
+                }
+            };
+            let agrees = match (step, applied.effects()) {
+                (Step::Request(..) | Step::CountDown, []) => true,
+                (
+                    Step::Activate(expected, expected_turns),
+                    [
+                        Effect::SwitchTurnFiniteOverrideActivated {
+                            request_id,
+                            target_model,
+                            turns_remaining,
+                        },
+                        Effect::ModelRoutingStatusChanged { .. },
+                    ],
+                ) => {
+                    request_id.as_str() == expected
+                        && target_model.as_str() == "target"
+                        && *turns_remaining == expected_turns
+                }
+                (
+                    Step::Restore(expected),
+                    [
+                        Effect::SwitchTurnFiniteOverrideRestored { request_id },
+                        Effect::ModelRoutingStatusChanged { .. },
+                    ],
+                ) => request_id.as_str() == expected,
+                _ => false,
+            };
+            if !agrees {
+                failures.push(format!(
+                    "{turns} turns, typed authority, step {index} {step:?}: emitted {:?}",
+                    applied.effects()
+                ));
+            }
+        }
+
+        // The kernel interpreter.
+        let mut state = kernel
+            .transition_signal(
+                &kernel.initial_state().expect("oracle state"),
+                &KernelSignal {
+                    variant: signal("Initialize"),
+                    fields: BTreeMap::new(),
+                },
+            )
+            .expect("oracle initialize")
+            .next_state;
+        for (name, fields) in [
+            (
+                "RegisterSession",
+                vec![
+                    ("session_id", named_string("SessionId", "session")),
+                    ("runtime_epoch_id", KernelValue::None),
+                    ("initial_run_start_holds", KernelValue::Set(BTreeSet::new())),
+                ],
+            ),
+            (
+                "SetModelRoutingBaseline",
+                vec![
+                    ("baseline_model", KernelValue::String("baseline".into())),
+                    ("realtime_capable", KernelValue::Bool(false)),
+                ],
+            ),
+        ] {
+            state = kernel
+                .transition(
+                    &state,
+                    &KernelInput {
+                        variant: input(name),
+                        fields: fields
+                            .into_iter()
+                            .map(|(slug, value)| (field(slug), value))
+                            .collect(),
+                    },
+                )
+                .unwrap_or_else(|refusal| panic!("oracle {name} refused: {refusal}"))
+                .next_state;
+        }
+        for (index, &step) in script.iter().enumerate() {
+            let outcome = match kernel.transition(&state, &oracle(step)) {
+                Ok(outcome) => outcome,
+                Err(refusal) => {
+                    failures.push(format!(
+                        "{turns} turns, kernel, step {index} {step:?}: refused: {refusal}"
+                    ));
+                    break;
+                }
+            };
+            let names = |emitted: &KernelEffect, variant: &str, request_id: &str| {
+                emitted.variant == effect(variant)
+                    && emitted.fields.get(&field("request_id"))
+                        == Some(&KernelValue::String(request_id.into()))
+            };
+            let agrees = match (step, outcome.effects.as_slice()) {
+                (Step::Request(..), []) => {
+                    outcome.transition == transition("RequestFiniteSwitchTurnAcceptedIdle")
+                }
+                (Step::CountDown, []) => {
+                    outcome.transition == transition("DecrementFiniteSwitchTurnIdle")
+                }
+                (Step::Activate(expected, expected_turns), [activated, changed]) => {
+                    outcome.transition == transition("AdmitPendingFiniteSwitchTurnIdle")
+                        && names(activated, "SwitchTurnFiniteOverrideActivated", expected)
+                        && activated.fields.get(&field("turns_remaining"))
+                            == Some(&KernelValue::U64(expected_turns))
+                        && changed.variant == effect("ModelRoutingStatusChanged")
+                }
+                (Step::Restore(expected), [restored, changed]) => {
+                    outcome.transition == transition("RestoreConsumedFiniteSwitchTurnIdle")
+                        && names(restored, "SwitchTurnFiniteOverrideRestored", expected)
+                        && changed.variant == effect("ModelRoutingStatusChanged")
+                }
+                _ => false,
+            };
+            if !agrees {
+                failures.push(format!(
+                    "{turns} turns, kernel, step {index} {step:?}: {} emitting {:?}",
+                    outcome.transition, outcome.effects
+                ));
+            }
+            state = outcome.next_state;
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a finite switch turn must name its request when it is activated and when it is \
+         restored, in both executors:\n{}",
+        failures.join("\n")
+    );
+}
+
 /// The released 0.9.21 dispatcher gave a nested operation's scoped conflict
 /// priority over either approval refusal. Preserve that answer while making
 /// the guards exclusive, including raw DSL inputs the runtime normally omits.

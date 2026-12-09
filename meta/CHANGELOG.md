@@ -1748,16 +1748,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     it. A record this build changed (the host was paired again, or
     observed) is written from this build's members, followed by the
     record's own members it does not know, unchanged. So a deployment that
-    goes back one release and forward again finds what the later release
-    wrote, with one limit: in a record this build changed, members nested
+    goes back to this release and forward again finds what the later
+    release wrote (only a return to this release or a later one is
+    protected: a release before this one still drops what it does not
+    know), with one limit: in a record this build changed, members nested
     in its cached facts (`last_facts`) are written as this build knows
     them, also after a health observation that read no facts anew. Cached
     facts are a copy of what the host says about itself, and the host says
     it again: a release that knows those members writes them again at its
     own next probe of the host, and this build's probe does not. It
-    happens soon for a host the gateway can reach, since a gateway probes
-    its paired hosts and saves after each probe that succeeds; only the
-    record of a host it cannot reach stays as it was read. The report
+    happens soon for a host the gateway can reach, since a gateway that
+    speaks for its composition probes its paired hosts and saves after
+    each probe that succeeds (a candidate launch probes none and saves
+    nothing); only the record of a host it cannot reach stays as it was
+    read. The report
     names what this build holds and does not know, and not members inside
     cached facts: `runtime_host_pairings_members_unknown` for the file's
     own members, and `runtime_host_pairing_members_unknown` for a record's
@@ -1773,7 +1777,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     started again. The pairing file and an unreadable link are reported by
     every start that finds them.
   - A candidate launch reports the pairing file and an unreadable link as
-    the authoritative launch does.
+    the authoritative launch does, and writes neither: it mints no key and
+    never saves the pairing file, so what it reports as held is written
+    back by the launch that speaks for the composition. Over a state
+    directory that holds no key it installs none and reads no pairing
+    file, and reports nothing of either.
   - The field is in the JSON the gateway answers to the process that
     launched it and to a caller of its own `meta/status`. The Console's
     `meta/status` does not carry it, and the Python and TypeScript SDKs'

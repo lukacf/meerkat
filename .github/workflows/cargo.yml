@@ -1244,15 +1244,19 @@ jobs:
 
       # The rows take both binaries by name only; the switch fails a row
       # that would otherwise be skipped
-      # (scripts/ci-sdk-workgraph-audience-rows-selftest.mjs).
+      # (scripts/ci-sdk-workgraph-audience-rows-selftest.mjs). The suites'
+      # skill resources rows take the same rkat-rpc under a name of their own
+      # and have a switch of their own.
       - name: Python + TypeScript SDK tests
         env:
           MEERKAT_REQUIRE_WORKGRAPH_AUDIENCE_ROWS: "1"
+          MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS: "1"
         run: |
           target_dir="$(./scripts/repo-cargo --print-env | sed -n 's/^CARGO_TARGET_DIR=//p')"
           [[ -n "${target_dir}" ]] || { echo "::error::the Cargo wrapper printed no target directory for the SDK suites' binaries"; exit 1; }
           export MEERKAT_WORKGRAPH_AUDIENCE_RPC="${target_dir}/debug/rkat-rpc"
           export MEERKAT_WORKGRAPH_AUDIENCE_SCENE="${target_dir}/debug/workgraph_audience_scene"
+          export MEERKAT_SKILL_RESOURCES_RPC="${MEERKAT_WORKGRAPH_AUDIENCE_RPC}"
           for binary in "${MEERKAT_WORKGRAPH_AUDIENCE_RPC}" "${MEERKAT_WORKGRAPH_AUDIENCE_SCENE}"; do
             [[ -x "${binary}" ]] || { echo "::error::the SDK suites' WorkGraph named audiences rows need ${binary}, which the build step did not leave"; exit 1; }
           done

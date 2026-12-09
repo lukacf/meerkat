@@ -1134,7 +1134,13 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
   const collapsedFrames = new Set<string>();
   for (const frame of model.frames) {
     if (frame.state !== "done" || holdsSelection.has(frame.id)) continue;
-    const open = filtered ? options.openedGoals?.has(frame.id) === true : !lod && options.showDone === true;
+    // In the picture the filters decide, the frame of the items under no
+    // goal is never folded: it is no goal a person could open (the panel
+    // keeps opened goals by their item), and the Outline lists those items
+    // one by one.
+    const open = filtered
+      ? frame.id === WORKGRAPH_OTHER_FRAME_ID || options.openedGoals?.has(frame.id) === true
+      : !lod && options.showDone === true;
     if (!open) collapsedFrames.add(frame.id);
   }
   // A nested frame inside a collapsed frame is folded with it.

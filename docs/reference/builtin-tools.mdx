@@ -270,22 +270,48 @@ selector enters deferred mode when a source is still pending, at least two
 eligible tools exist, or their combined name, description, and schema volume
 reaches 160 bytes. These tools are not part of the general builtins gate.
 A session has a deferred catalog only while every tool source composed into
-it reports an exact catalog, and the mob tools report none: a mob member
-whose profile sets `mob = true`, like any other session that mounts the mob
-operator tools or the agent mob tools (`delegate`, `fork_off`, `council`,
-`mob_*`), is sent every tool definition in every request and has no control
-tools. Nothing in this section changes what such a session is sent.
+it reports an exact catalog. A mob member whose profile sets `mob = true`
+has no deferred catalog unless its `[profiles.<name>.tools.discovery]`
+section sets `mode = "deferred"`. Marking an SDK callback tool deferred does
+not opt the member in: without the profile setting its tool definitions,
+requests and absence of catalog controls stay unchanged.
+
+With the profile setting, eligible MCP tools and callbacks can wait under
+the thresholds above. This applies to locally hosted mob members; Meta
+announcement and remote/upcall tool compositions remain unsupported for
+deferred discovery. Custom host session hooks that rewrite the discovery
+choice after member composition are also outside this support: local operator
+tools retain the role profile's choice, while the factory honors a final
+`inline` choice. Permitted mob and comms tools stay inline; search
+finds only deferred-eligible tools the member may use. See the Meta SDK
+guides for [Python](/meta/sdks/python) and [TypeScript](/meta/sdks/typescript).
+
+In 0.9.22, a fork child starts without the deferred tools its source loaded.
+The child can search and load tools from its own permitted catalog.
+
+For supported local members, the deferred opt-in makes the stock member
+sources exact. When every composed source reports an exact catalog, live
+bridge admission checks the execution contract of every usable tool. It
+refuses the bridge if any tool is not Fast-only, including a shell tool
+that supports both Fast and Detached execution. Keeping a tool inline or
+pinning it does not make its execution contract Fast-only.
+
+A 0.9.22 recovery limit also applies after removing the deferred opt-in:
+a member with mob tools that loaded a deferred tool cannot be rebuilt on
+a kept runtime registration after `mode = "deferred"` is removed. As with
+a rebuild under `mode = "inline"` or a pin of the loaded tool, that build
+is refused by the catalog until the process restarts; a cold start builds
+it. These kept registrations arise on recovery paths after the session's
+task has ended, such as a fault or a failed hot-swap rollback.
 
 A mob profile states how its members' tools are offered in its
 `tools.discovery` sub-table. `mode = "inline"` sends every tool a member
 may use with every request and mounts no control tool, whatever its tool
 sources report. `inline = [...]` names tools that are sent with every
 request: a pinned tool counts as a tool that never waits, so the selector
-above judges only what is left. `mode = "deferred"` is
-the profile's request for the deferred catalog: a member whose tool sources
-all report an exact catalog has one without it, and a member that mounts the
-mob tools is still sent every tool definition in every request. None of the
-three changes who may use a tool. See
+above judges only what is left. `mode = "deferred"` opts supported locally
+hosted mob members into the deferred catalog described above. None of these
+choices changes who may use a tool. See
 [Tool discovery per profile](/guides/mobs#tool-discovery-per-profile).
 
 A Rust host can read this projection for a live session without a model

@@ -11202,13 +11202,14 @@ impl AgentFactory {
                         brain_swap_realization_host_ready,
                         durable_shell_runtime,
                         self.shell_secret_slots_for(shell_secret_slot_grant),
+                        &build_config.tool_discovery,
                     )
                     .await?
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
                     // Fallback: empty tool dispatcher when no override is set on wasm32.
-                    Arc::new(EmptyToolDispatcher) as Arc<dyn AgentToolDispatcher>
+                    EmptyToolDispatcher::for_tool_discovery(&build_config.tool_discovery)
                 }
             };
         let mut tool_usage_instructions = String::new();
@@ -29230,6 +29231,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("dispatcher should build with blob store");
@@ -29294,6 +29296,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("dispatcher should build without blob store");
@@ -29355,6 +29358,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell-only builtin composition should succeed");
@@ -29422,6 +29426,7 @@ auth_profile = "openai_key"
                         true,
                         None,
                         meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                        &meerkat_core::ToolDiscovery::default(),
                     )
                     .await
                     .expect("the builtin composition should succeed");
@@ -29492,6 +29497,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell-only composition should succeed");
@@ -29570,6 +29576,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell-only composition should succeed");
@@ -29665,6 +29672,7 @@ auth_profile = "openai_key"
                 false,
                 Some(durable),
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell composition with a durable job runtime should succeed");
@@ -29766,6 +29774,7 @@ impl AgentFactory {
         brain_swap_realization_host_ready: bool,
         durable_shell_runtime: Option<meerkat_tools::builtin::shell::DurableShellJobRuntime>,
         shell_secret_slots: meerkat_tools::builtin::shell::ShellSecretSlots,
+        tool_discovery: &meerkat_core::ToolDiscovery,
     ) -> Result<Arc<dyn AgentToolDispatcher>, BuildAgentError> {
         let compose_image_generation =
             image_generation_visibility.resolve(false) && image_generation_machine.is_some();
@@ -29780,7 +29789,9 @@ impl AgentFactory {
             && !compose_web_search
         {
             // No builtins - return the external tools if provided, otherwise empty.
-            return Ok(external.unwrap_or_else(|| Arc::new(EmptyToolDispatcher)));
+            return Ok(
+                external.unwrap_or_else(|| EmptyToolDispatcher::for_tool_discovery(tool_discovery))
+            );
         }
 
         // Create a task store.

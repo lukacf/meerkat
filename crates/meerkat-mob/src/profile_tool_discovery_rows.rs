@@ -546,6 +546,40 @@ async fn a_final_build_that_says_inline_sends_every_tool_whatever_the_profile_as
     }
 }
 
+/// A member whose build has no tool family and no external tool starts from
+/// an empty base. A host's own tools beside it wait when the profile asks
+/// for the deferred catalog; with no choice the member is sent what it is
+/// sent without the key: every tool with every request and no control tool.
+#[tokio::test]
+async fn a_hosts_tools_over_an_empty_base_wait_only_when_the_profile_asks() {
+    for (discovery, expected) in [
+        ("", (names(&DEFERRABLE), Vec::<String>::new())),
+        (
+            "mode = \"deferred\"",
+            (Vec::<String>::new(), names(&CONTROL)),
+        ),
+    ] {
+        let mut member =
+            Member::built(&definition("", discovery), None, Vec::new(), None, |_| {}).await;
+        member.turn().await;
+        member.turn().await;
+        let requests = member.model.requests();
+        assert_eq!(requests.len(), 2, "one request a turn");
+        for request in &requests {
+            assert_eq!(
+                (sent(request, &DEFERRABLE), sent(request, &CONTROL)),
+                expected,
+                "`{discovery}`: what a member with only a host's tools is sent"
+            );
+            assert_eq!(
+                sent(request, &[STATUS]),
+                Vec::<String>::new(),
+                "`{discovery}`: the member has no external tool"
+            );
+        }
+    }
+}
+
 /// CONTROL. A pin that names no tool of the member pins nothing and changes
 /// nothing.
 #[tokio::test]

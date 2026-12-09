@@ -25,12 +25,12 @@ use meerkat_mob_mcp::{AgentMobToolSurface, DetachedCompletionDelivery, MobMcpSta
 use serde_json::{Value, json};
 use support::{ScriptedCouncilClient, ScriptedTurn, last_user_text, role_in_request};
 
-const LOADED: &str = "row11_loaded_callback";
-const UNLOADED: &str = "row11_unloaded_callback";
-const SOURCE_TASK: &str = "ROW11-SOURCE-LOAD";
-const CHILD_TASK: &str = "ROW11-CHILD-PROBE";
-const FORK_TASK: &str = "ROW11-STOCK-FORK-OFF";
-const COUNCIL_ROLE: &str = "row11-local-participant";
+const LOADED: &str = "fork_catalogue_loaded_callback";
+const UNLOADED: &str = "fork_catalogue_unloaded_callback";
+const SOURCE_TASK: &str = "FORK_CATALOGUE-SOURCE-LOAD";
+const CHILD_TASK: &str = "FORK_CATALOGUE-CHILD-PROBE";
+const FORK_TASK: &str = "FORK_CATALOGUE-STOCK-FORK-OFF";
+const COUNCIL_ROLE: &str = "fork_catalogue-local-participant";
 
 struct HostTools {
     definitions: Arc<[Arc<ToolDef>]>,
@@ -61,7 +61,7 @@ impl HostTools {
     fn provenance() -> ToolProvenance {
         ToolProvenance {
             kind: ToolSourceKind::Callback,
-            source_id: "row11-host".into(),
+            source_id: "fork_catalogue-host".into(),
             artifact: None,
         }
     }
@@ -93,7 +93,12 @@ impl AgentToolDispatcher for HostTools {
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
         assert_eq!(call.name, LOADED, "only the selected callback may execute");
         self.effects.fetch_add(1, Ordering::SeqCst);
-        Ok(ToolResult::new(call.id.to_string(), "row11 callback executed".into(), false).into())
+        Ok(ToolResult::new(
+            call.id.to_string(),
+            "fork_catalogue callback executed".into(),
+            false,
+        )
+        .into())
     }
 }
 
@@ -170,20 +175,20 @@ fn script(
                 .unwrap()
                 .child
                 .push(Request::capture(request, &host));
-            if result(&request.messages, "row11-child-before").is_none() {
-                return call("row11-child-before", LOADED, json!({}));
+            if result(&request.messages, "fork_catalogue-child-before").is_none() {
+                return call("fork_catalogue-child-before", LOADED, json!({}));
             }
-            if result(&request.messages, "row11-child-load").is_none() {
+            if result(&request.messages, "fork_catalogue-child-load").is_none() {
                 return call(
-                    "row11-child-load",
+                    "fork_catalogue-child-load",
                     "tool_catalog_load",
                     json!({"names":[LOADED]}),
                 );
             }
-            if result(&request.messages, "row11-child-after").is_none() {
-                return call("row11-child-after", LOADED, json!({}));
+            if result(&request.messages, "fork_catalogue-child-after").is_none() {
+                return call("fork_catalogue-child-after", LOADED, json!({}));
             }
-            return ScriptedTurn::Text("row11 child finished".into());
+            return ScriptedTurn::Text("fork_catalogue child finished".into());
         }
         if user.contains(FORK_TASK) {
             trace
@@ -191,17 +196,17 @@ fn script(
                 .unwrap()
                 .stock_fork
                 .push(Request::capture(request, &host));
-            if result(&request.messages, "row11-stock-fork").is_none() {
+            if result(&request.messages, "fork_catalogue-stock-fork").is_none() {
                 return call(
-                    "row11-stock-fork",
+                    "fork_catalogue-stock-fork",
                     "fork_off",
                     json!({
-                        "member_id":"row11-child", "task":CHILD_TASK,
-                        "result_label":"row11-fork", "max_text_bytes":4096,
+                        "member_id":"fork_catalogue-child", "task":CHILD_TASK,
+                        "result_label":"fork_catalogue-fork", "max_text_bytes":4096,
                     }),
                 );
             }
-            return ScriptedTurn::Text("row11 source fork finished".into());
+            return ScriptedTurn::Text("fork_catalogue source fork finished".into());
         }
         assert!(
             user.contains(SOURCE_TASK),
@@ -212,14 +217,14 @@ fn script(
             .unwrap()
             .source
             .push(Request::capture(request, &host));
-        if result(&request.messages, "row11-source-load").is_none() {
+        if result(&request.messages, "fork_catalogue-source-load").is_none() {
             call(
-                "row11-source-load",
+                "fork_catalogue-source-load",
                 "tool_catalog_load",
                 json!({"names":[LOADED]}),
             )
         } else {
-            ScriptedTurn::Text("row11 source loaded".into())
+            ScriptedTurn::Text("fork_catalogue source loaded".into())
         }
     }
 }
@@ -248,7 +253,7 @@ impl Scene {
             state.with_external_tools_provider(Some(Arc::new(move || Some(Arc::clone(&external)))))
         });
         state.set_detached_completion_delivery(DetachedCompletionDelivery::Unavailable);
-        let mob_id = MobId::from(format!("row11-{}", uuid::Uuid::new_v4().simple()));
+        let mob_id = MobId::from(format!("fork_catalogue-{}", uuid::Uuid::new_v4().simple()));
         let definition = MobDefinition::from_toml(&format!(
             r#"
 [mob]
@@ -323,7 +328,7 @@ mode = "deferred"
             assert!(loaded.names.iter().any(|name| name == LOADED));
             assert!(!loaded.names.iter().any(|name| name == UNLOADED));
             assert!(
-                !result(&loaded.messages, "row11-source-load")
+                !result(&loaded.messages, "fork_catalogue-source-load")
                     .unwrap()
                     .is_error
             );
@@ -354,7 +359,7 @@ mode = "deferred"
                 .any(|name| name == LOADED || name == UNLOADED)
         );
         assert_eq!(first.effects, 0);
-        let refused = result(&trace.child[1].messages, "row11-child-before").unwrap();
+        let refused = result(&trace.child[1].messages, "fork_catalogue-child-before").unwrap();
         assert!(refused.is_error, "the unrequested child call is refused");
         assert!(
             refused.text_content().contains("access_denied"),
@@ -364,12 +369,12 @@ mode = "deferred"
             trace.child[1].effects, 0,
             "the refused call has no host effect"
         );
-        let load = result(&trace.child[2].messages, "row11-child-load").unwrap();
+        let load = result(&trace.child[2].messages, "fork_catalogue-child-load").unwrap();
         assert!(!load.is_error, "child load succeeds: {load:?}");
         assert!(trace.child[2].names.iter().any(|name| name == LOADED));
         assert!(!trace.child[2].names.iter().any(|name| name == UNLOADED));
         assert_eq!(trace.child[2].effects, 0);
-        let called = result(&trace.child[3].messages, "row11-child-after").unwrap();
+        let called = result(&trace.child[3].messages, "fork_catalogue-child-after").unwrap();
         assert!(
             !called.is_error,
             "the loaded child tool executes: {called:?}"
@@ -393,7 +398,7 @@ mode = "deferred"
             "the pre-fork committed transcript is retained verbatim"
         );
         eprintln!(
-            "ROW11_TRACE {}",
+            "FORK_CATALOGUE_TRACE {}",
             json!({
                 "route":route, "source_prefix_messages":self.source_prefix.len(),
                 "source_requests":trace.source.iter().map(Request::receipt).collect::<Vec<_>>(),
@@ -421,7 +426,7 @@ mode = "deferred"
 }
 
 async fn run(handle: &MobHandle, member: &str, task: &str) {
-    let spec = BoundedResultSpec::new("row11", 4096).unwrap();
+    let spec = BoundedResultSpec::new("fork_catalogue", 4096).unwrap();
     let work = handle
         .start_work_for_identity_bounded(
             AgentIdentity::from(member),
@@ -444,7 +449,7 @@ async fn stock_fork_off_child_loads_its_own_deferred_callback() {
     {
         let trace = scene.trace.lock().unwrap();
         assert_eq!(trace.stock_fork.len(), 2);
-        let answer = result(&trace.stock_fork[1].messages, "row11-stock-fork").unwrap();
+        let answer = result(&trace.stock_fork[1].messages, "fork_catalogue-stock-fork").unwrap();
         assert!(
             !answer.is_error,
             "actual stock fork_off succeeded: {answer:?}"
@@ -461,13 +466,16 @@ async fn stock_fork_member_child_loads_its_own_deferred_callback() {
         .handle
         .fork_member(
             &AgentIdentity::from("source"),
-            SpawnMemberSpec::new("worker", AgentIdentity::from("row11-child")),
+            SpawnMemberSpec::new("worker", AgentIdentity::from("fork_catalogue-child")),
             None,
         )
         .await
         .unwrap();
-    assert_eq!(child.agent_identity, AgentIdentity::from("row11-child"));
-    run(&scene.handle, "row11-child", CHILD_TASK).await;
+    assert_eq!(
+        child.agent_identity,
+        AgentIdentity::from("fork_catalogue-child")
+    );
+    run(&scene.handle, "fork_catalogue-child", CHILD_TASK).await;
     scene.assert_child("public MobHandle::fork_member then child turn");
     scene.finish().await;
 }
@@ -513,7 +521,7 @@ async fn stock_local_council_child_loads_its_own_deferred_callback() {
     }).to_string()).unwrap();
     let answer = surface
         .dispatch(ToolCallView {
-            id: "row11-council",
+            id: "fork_catalogue-council",
             name: "council",
             args: &args,
         })
@@ -540,7 +548,7 @@ async fn stock_fork_off_keeps_cached_builtin_definitions_and_session_loads_separ
     let client = Arc::new(ScriptedCouncilClient::new(move |request| {
         let mut turn = route_script(request);
         if let ScriptedTurn::ToolCall { id, args, .. } = &mut turn
-            && id.as_str() == "row11-child-load"
+            && id.as_str() == "fork_catalogue-child-load"
         {
             // UNLOADED is selected only by the child. The parent's next
             // request must still omit it after the child has finished.
@@ -553,7 +561,10 @@ async fn stock_fork_off_keeps_cached_builtin_definitions_and_session_loads_separ
         state.with_external_tools_provider(Some(Arc::new(move || Some(Arc::clone(&external)))))
     });
     state.set_detached_completion_delivery(DetachedCompletionDelivery::Unavailable);
-    let mob_id = MobId::from(format!("row11-cache-{}", uuid::Uuid::new_v4().simple()));
+    let mob_id = MobId::from(format!(
+        "fork_catalogue-cache-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
     let definition = MobDefinition::from_toml(&format!(
         r#"
 [mob]
@@ -636,7 +647,7 @@ mode = "deferred"
                 .iter()
                 .any(|name| name == LOADED || name == UNLOADED)
         );
-        let refused = result(&captured.child[1].messages, "row11-child-before").unwrap();
+        let refused = result(&captured.child[1].messages, "fork_catalogue-child-before").unwrap();
         assert!(refused.is_error && refused.text_content().contains("access_denied"));
         assert_eq!(first_child.effects, 0);
         assert_eq!(
@@ -644,7 +655,7 @@ mode = "deferred"
             "the refused call never entered the host"
         );
         assert!(
-            !result(&loaded_child.messages, "row11-child-load")
+            !result(&loaded_child.messages, "fork_catalogue-child-load")
                 .unwrap()
                 .is_error
         );
@@ -652,14 +663,14 @@ mode = "deferred"
         assert!(loaded_child.names.iter().any(|name| name == UNLOADED));
         assert_eq!(loaded_child.effects, 0);
         assert!(
-            !result(&captured.child[3].messages, "row11-child-after")
+            !result(&captured.child[3].messages, "fork_catalogue-child-after")
                 .unwrap()
                 .is_error
         );
         assert_eq!(captured.child[3].effects, 1);
         assert_eq!(host.effects.load(Ordering::SeqCst), 1);
         assert!(
-            !result(&returned_source.messages, "row11-stock-fork")
+            !result(&returned_source.messages, "fork_catalogue-stock-fork")
                 .unwrap()
                 .is_error
         );
@@ -701,7 +712,7 @@ mode = "deferred"
             "the committed source transcript prefix is retained"
         );
         eprintln!(
-            "ROW11_CACHE_TRACE {}",
+            "FORK_CATALOGUE_CACHE_TRACE {}",
             json!({
                 "route":"stock fork_off with real builtins",
                 "source_prefix_messages":source_prefix.len(),

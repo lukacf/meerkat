@@ -2116,7 +2116,7 @@ rust_test(
 )
 
 rust_test(
-    name = "stock_fork_catalogue_row11_test",
+    name = "stock_fork_catalogue_inheritance_test",
     aliases = aliases(
         package_name = "crates/meerkat-mob-mcp",
         normal = True,
@@ -2124,8 +2124,8 @@ rust_test(
         proc_macro = True,
         proc_macro_dev = True,
     ),
-    crate_name = "stock_fork_catalogue_row11",
-    crate_root = "tests/stock_fork_catalogue_row11.rs",
+    crate_name = "stock_fork_catalogue_inheritance",
+    crate_root = "tests/stock_fork_catalogue_inheritance.rs",
     crate_features = [
         "openai-live",
     ],
@@ -2138,14 +2138,14 @@ rust_test(
         "src/public_mcp.rs",
     ],
     srcs = [
-        "tests/stock_fork_catalogue_row11.rs",
+        "tests/stock_fork_catalogue_inheritance.rs",
         "tests/support/commit_gate.rs",
         "tests/support/mod.rs",
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
         "CARGO_PKG_VERSION": "0.9.21",
-        "CARGO_BIN_NAME": "stock_fork_catalogue_row11",
+        "CARGO_BIN_NAME": "stock_fork_catalogue_inheritance",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mob-mcp",
     },
     tags = [
@@ -2785,7 +2785,7 @@ test_suite(
         ":profile_tools_public_input_test",
         ":public_spawn_metadata_stdio_test",
         ":seat_record_doors_test",
-        ":stock_fork_catalogue_row11_test",
+        ":stock_fork_catalogue_inheritance_test",
         ":stop_after_turn_reaches_model_test",
         ":stop_cancels_a_staged_run_test",
         ":survivor_after_seating_member_retired_test",

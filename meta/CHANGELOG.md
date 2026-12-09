@@ -163,6 +163,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Storage doctor: the finding for a registered backup
+  (`*.pre-<version>-<timestamp>`) or a quarantined file
+  (`*.corrupt-<digits>`) now gives the file's size and age, the two numbers
+  `meta_gateway storage-prune` prints for it, and names that verb with the
+  state directory to give it. For such a file in the directory of the
+  hosted mobs' stores (`mobs/`), which the verb does not list, the finding
+  says so. The findings' codes (`backup-artifact`, `quarantine-artifact`)
+  and severity are unchanged; only the message text is new.
 - Python and TypeScript SDKs, `agent_memory` / `agentMemory`: a memory
   stage (`distiller`, `steward`, `hygienist`) that is given its
   output-token ceiling under both spellings, `maxOutputTokens` and
@@ -302,8 +310,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   from the moment the pass takes the session's slot, so it holds the wait
   for a pass permit and for the session's projection lock; the rule spaces
   a session's passes and promises neither a share of a processor nor a
-  time by which a pass ends. An event's own frame is shown at once, and a
-  timeline read is answered at once from the stored frames, as before.
+  time by which a pass ends. While a session's slot waits it holds nothing
+  of its runtime's registration, so a runtime that is shut down can be
+  opened again in the same process at once. An event's own frame is shown
+  at once, and a timeline read is answered at once from the stored frames,
+  as before.
   What a pass adds (history lines restored from the session, a notice's
   settlement, the assistant history snapshot) is shown by the next pass,
   after that wait.
@@ -509,6 +520,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `last_failure` that says what the record waits for. What is promised
   about when an instruction takes effect is unchanged. Core's changelog has
   the detail.
+
+- A gateway start names the agents whose stored record it cannot read.
+  When a mob's store holds an agent's record in a form the running build
+  does not know (a later build wrote it, and the deployment went back to
+  this one), or one whose content fails the record's own checks, Meerkat
+  reads the record as unreadable for that agent alone: the mob starts, its
+  other agents are restored, and the agent's name stays reserved with
+  nothing acting on it. The gateway took no notice of such an agent. One
+  that no roster lists (an agent created while the mob ran) was absent from
+  the identity bootstrap, from the ready report, from `meta/status` and
+  from the log, so it was found only by a call that named it. The
+  `meta/init` result and `meta/status` now carry `unreadable_identities`:
+  each such agent by name, with what its record says of why it does not
+  read. The gateway logs one warning at ready with their count and up to 8
+  names, and the `/healthz` JSON summary reads `degraded` and carries
+  `unreadable_identity_count` while there is one, naming none.
+  - Which records are named: a row that is still JSON and still states its
+    schema version as a number, 2 or later, and that this build cannot read
+    or that fails its checks (a later version, a value this build does not
+    know, a digest that does not match, the wrong mob or key), and a row
+    stored in the wrong storage class, whatever it holds. A row stored as it
+    should be that is no longer JSON, or that has lost its schema version,
+    is not recognised as an agent's record: it is not named, and the start
+    says nothing of it.
+  - A start that reads every record reports exactly what it reported
+    before: the fields are absent, and `/healthz` answers as it did.
+  - A readiness check that requires `ok` in the `/healthz` JSON summary
+    now fails while the mob holds such an agent, as it does for a broken
+    member. The plain-text answer stays `ok`.
+  - The `meta/init` result, the warning and `/healthz` speak of the
+    gateway's own mob. The two fields are in the JSON the gateway answers;
+    the Python and TypeScript SDKs' typed readers of the init result and of
+    the status do not carry them yet.
+  - Nothing else changes for the agent. Its record is kept as stored and
+    reads again under a build that knows its form, and reading the list
+    builds no member and wakes none. A candidate launch names the same
+    agents and writes nothing to do so.
+  - This holds for an agent's record. A journal row or a flow run record
+    that the running build cannot read still stops its whole mob, as
+    before: a hosted mob is kept quarantined with the cause, and when it
+    is the gateway's own mob the start fails with that cause.
+  - `unreadable_identities_error` replaces the list when the read of the
+    mob's identity entries is refused: whether the mob holds such an agent
+    is then not known.
+  - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
+
 - **Memory stage prompts are made in one pass, and a distill call sends its
   evidence once.** Two defects in how the distiller, the memory steward and
   the hygienist made a prompt from their prompt bundle are fixed.
@@ -545,6 +602,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - An open usage-audit verdict is settled when its record is rewritten or forgotten, in the transaction that changes the record and whoever changes it: the member's `memory` tool, a host call, the memory panel or the steward. Before, it stayed open, and the list of open verdicts (`meta/memory/panel/audit_verdicts`) kept naming records that no longer held the judged text. An update that is held for review settles nothing until it is released. A verdict queued on a revision that was already replaced or forgotten is stored settled. A settled verdict records what happened, who did it and when; the memory database keeps its schema version.
 - A second save of a run's verdict on a record (`StewardStore::save_dream_audit_verdicts` with a run id and a record it was given before) rewrites the verdict, its rationale and its time and leaves what settled it in place. Before, it opened a settled verdict again. The steward saves each run's verdicts once.
 - When the launch that speaks for its composition (the authoritative launch) opens a realm's memory database, open verdicts on records that were rewritten or forgotten earlier are settled from the record's status: at most 4,096 per open, the oldest first, with one log line that says how many. This is the one change a deployment sees without anybody acting, and it applies to a store an earlier release wrote. No verdict on a record that is still active is changed by it. Only a store that such a launch has told it serves it settles them: the stdio gateway tells the store it opens, and the library builder the store it opens and a bundled store it is given (a storage provider's, or one its host opened and handed to `agent_memory()`). Every other open counts them, says how many in one log line and writes nothing: a candidate launch's, a host's own open of the store, a store inside a host's own provider type, which the launch cannot tell, and the offline `storage migrate` verb. Their verdicts stay open until the authoritative launch that serves that store opens the realm.
+- `meta_gateway identity-census` copies only the files it reads. Its
+  scratch copy held every top-level file of the state directory but the
+  registered backups, the quarantined files and the `-shm` indexes, so it
+  also copied the stores the census never opens: the Console log and the
+  metadata, schedule, WorkGraph, council, mob announcement and
+  extension-state stores, each with its log. On a directory with a large
+  Console log the scratch location needed that much room, and the run took
+  the time of the copy. Those stores are now left out, each with its `-wal`
+  and `-journal`; `runtime.sqlite`, the mob store, the continuity and
+  sessions databases and the directory's other files are copied as before,
+  and the report is unchanged. A Console log the census cannot read no
+  longer refuses it (`scratch_copy_failed`).
+  - A run that is killed leaves its scratch directory behind, as it always
+    did: `meta-identity-census-*` in the temporary directory, or
+    `.meta-identity-census-*` under `--scratch-dir`. The same holds for
+    `meta_gateway storage-migrate-native` (`.meta-storage-migrate-native-*`
+    in the state directory's parent, or under `--scratch-dir`). The verbs'
+    usage texts and the
+    [0.9.4 upgrade guide](docs/guides/upgrading-to-0-9-4.mdx) now say so.
+  - [Back up or move a gateway state directory](docs/guides/deployment.mdx#back-up-or-move-a-gateway-state-directory)
+    now says to look at the registered backups with
+    `meta_gateway storage-prune` before copying a state directory: a copy
+    of the whole directory copies them too.
 - **A profile's own prompt bundle must hold each placeholder below the
   comment it opens with.** This concerns a host that loads a distiller or
   hygienist calibration profile from a file (`DistillerProfile::load`,

@@ -1230,7 +1230,7 @@ This adds no arithmetic assumption about native `u64` overflow and no new
 invariant. All twelve pairs remain in the baseline, attributed to the named
 invariant. With the playback, supervisor epoch and placed-binding helper gaps
 removed and the supersession attribution below, the baseline has 195 entries:
-95 invariant-attributed and 100 unproven, including the custody and
+108 invariant-attributed and 87 unproven, including the custody, kickoff-phase and
 retained-correlation attributions below.
 
 Three supersession pairs use the existing
@@ -1311,7 +1311,7 @@ controls require quantified-domain membership from the original guards and
 remove each necessary premise. Two independent finite interpretations cover
 16 membership assignments each, for two obligations and two identities.
 The 25 pairs stay in the baseline. Starting-versus-Cancelled phase exclusions
-are not inferred from these custody invariants; those pairs remain unproven.
+use the separate kickoff-phase invariant below.
 
 The kickoff supplement requires 88 original checked actions, from recovery
 of an autonomous placed member through kickoff, host outcomes, cancellation,
@@ -1365,6 +1365,66 @@ measured after the supervisor epoch proofs. Nightly runs the three helper
 controls only in the Mob group and reserves 50 more local seconds. The
 projected 3,985.48 seconds fit the new 70-minute budget; hosted timing remains
 unmeasured.
+
+Thirteen more Mob pairs use `kickoff_starting_excludes_pending_and_cancelled`:
+one Pending/Starting pair and twelve Starting/Cancelled pairs. Their original
+guards establish membership for the same identity; removing either guard
+premise, the invariant or its needed clause prevents the conditional proof.
+The pairs remain in the baseline, now attributed to that invariant. All 60
+remaining Mob pairs have invariant attributions; the separate action census
+still records two with neither arm firing.
+
+An induction audit checks all 2,102 declared transitions and the three empty
+initial sets. Each of the 25 expanded insertion arms clears the conflicting
+sets for the exact same immutable input identity. The audit accepts at most
+one insertion per arm, allows nested deletions, and rejects other writes that
+its argument does not cover. Removing a required clear or changing its key
+must fail. A separate two-identity oracle checks all 64 membership assignments.
+No transition guard, update or dispatch priority changes.
+
+Declaring the invariant also adds a generated debug assertion and recovered
+authority-state validation. Starting together with Pending or Cancelled for
+the same identity is now rejected during recovery. A generated-Rust control
+checks 64 constructed authority states: 25 accepted and 39 rejected with the
+exact invariant error. Different identities remain independent, and this
+invariant does not prohibit Pending together with Cancelled.
+
+The released Mob definitions at `v0.9.20` and `v0.9.21` share blob
+`7e01bdfa164a83d0e7163dab2d5c259a4c1b7cd3`; `v0.9.10` uses
+`b8a25cb17778b5e68127d447dfd26001bf65dc0e`. Parsing those original definitions
+and auditing every update gives 2,102, 2,102 and 1,903 expanded transitions,
+respectively. Each has the same 13 source insertion arms (25 after phase
+expansion), each clearing conflicting sets at the same input identity. All
+three start with empty phase sets, and 32 removed-clear or wrong-key controls
+per release reject. This establishes preservation from each released
+machine's initial state; it does not validate arbitrary edited snapshots or
+run a historical disk-store migration.
+
+Mob resume constructs a new authority and replays durable events; a
+`MemberKickoffUpdated` event carries one `MobMemberKickoffPhase` and is applied
+through `RecoverMemberKickoff`. Generated `MobMachineState` is an in-memory
+state, without Serde serialization. The new recovery check is encountered
+when flow preview, frame classification, flow recovery preparation or
+supervisor provisioning clones that state through `recover_from_state`.
+An overlap returns `RecoveredStateInvariantRejected` with invariant
+`kickoff_starting_excludes_pending_and_cancelled`; these runtime callers
+surface it as `MobError::Internal` with their operation context. The failed
+recovery does not repair or rewrite the supplied state. Preserve the durable
+store and diagnostic, then restart/resume to rebuild through normal event
+replay. A repeated refusal needs investigation of the producer or replay;
+there is no supported command to delete a conflicting phase or bypass the
+invariant. Custom Rust callers must reconstruct a valid state from their
+source of truth before retrying.
+
+The original kickoff witness retains all 88 checked actions. A cancellation
+that incorrectly keeps Starting must violate the new state invariant; with
+only that invariant removed, the same defect must still violate
+`NoAmbiguousTransition`. Keeping Pending when marking Starting is a separate
+state-invariant control. Nine real TLC runs and the profile contract passed in
+75.17 local test seconds; the integrated full Mob sweep passed in 113.42
+seconds with the separate helper proof included. Nightly reserves 25 more local
+seconds: the projected 4,054.70 seconds fit its 70-minute Mob budget. Hosted
+timing remains unmeasured.
 
 A supervisor epoch matched as `Some(epoch)` cannot also be strictly older or
 newer than that same epoch. The checker now propagates a known `Some` payload

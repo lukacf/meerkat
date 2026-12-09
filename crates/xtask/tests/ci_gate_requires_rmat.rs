@@ -1330,7 +1330,7 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
             "mob",
             70,
             1,
-            19.25 + 100.0 + 100.0 + 75.0 + 75.0 + 75.0 + 100.0 + 50.0,
+            19.25 + 100.0 + 100.0 + 75.0 + 75.0 + 75.0 + 100.0 + 50.0 + 25.0,
         ),
         ("workgraph", 100, 1, 889.06 + 300.0),
         ("session_document", 80, 1, 709.41 + 145.0),

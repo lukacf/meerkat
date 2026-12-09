@@ -969,15 +969,20 @@ async fn final_inline_overrides_a_precomposed_exact_local_operator() {
                 assert!(!operator_tools.is_empty());
             } else {
                 // Disabling the mob family hides the session-bound operator
-                // without changing its declaration. Only the final Inline layer
-                // forces the opted composition nonexact with no AgentMob leaf.
+                // without changing its declaration. The opted composition stays
+                // exact without an AgentMob leaf; the final Inline choice keeps
+                // every eligible host tool inline and mounts no controls.
                 assert!(operator_tools.is_empty());
             }
             assert_eq!(
                 operator.tool_catalog_capabilities().exact_catalog,
                 operator_exact
             );
-            assert!(!agent.tool_catalog_view().unwrap().exact_catalog);
+            assert_eq!(
+                agent.tool_catalog_view().unwrap().exact_catalog,
+                operator_exact && !mob,
+                "the final Inline choice preserves the composed sources' exactness"
+            );
             agent
                 .run("Call the inline stock report.".into())
                 .await

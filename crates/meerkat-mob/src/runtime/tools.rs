@@ -997,15 +997,13 @@ pub(crate) fn attach_declared_bundle_tools(
 /// tools its profile opts into, its registered bundles, and the host's
 /// per-spawn and default external tools.
 ///
-/// `_tool_discovery` is the member build's own tool discovery choice, as
-/// [`crate::build::member_tool_discovery`] resolves it for the member's role
-/// (the role's current profile where the role resolves, `profile` where it
-/// does not): the same choice the build that follows carries, never
-/// `profile`'s own sub-table. Every caller resolves it and hands it over; no
-/// source composed here reads it yet.
+/// `tool_discovery` is the role-resolved choice supplied by
+/// [`crate::build::member_tool_discovery`], never a second reading of
+/// `profile`'s own sub-table. The local operator keeps that typed choice for
+/// its catalogue capability; its tools and dispatch authority stay live.
 pub(super) fn compose_external_tools_for_profile(
     profile: &crate::profile::Profile,
-    _tool_discovery: &crate::build::MemberToolDiscovery,
+    tool_discovery: &crate::build::MemberToolDiscovery,
     tool_bundles: &BTreeMap<String, Arc<dyn AgentToolDispatcher>>,
     mob_handle: MobHandle,
     default_external_tools: Option<Arc<dyn AgentToolDispatcher>>,
@@ -1056,7 +1054,7 @@ pub(super) fn compose_external_tools_for_profile(
             profile.tools.mob,
             authority_context.clone(),
         )
-        .with_tool_discovery(profile.tools.discovery.to_build());
+        .with_tool_discovery(tool_discovery.as_build().clone());
         if bind_persisted_context {
             dispatcher.bind_session_mob_tool_authority(Some(Arc::new(std::sync::RwLock::new(
                 authority_context,

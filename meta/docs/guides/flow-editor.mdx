@@ -145,7 +145,7 @@ Validation names them. For each profile that holds such keys it lists one inform
 
 A draft made from a running mob's flow or profile does not carry those keys, so it can be less restricted than the profile it was made from, or run on another provider or credential: add them to its exported `mob.toml` before deploying it. A draft that an earlier release saved from a pack with such keys, and that has a flow, was rewritten from its members at its first save: the keys are gone from the draft and from its stored `mob.toml`, and the pack has to be imported again. A saved draft without a flow still holds them in its stored `mob.toml`, and its members take them from there the next time the draft is validated, edited or exported.
 
-Three tables of the definition itself are not carried through the editor: a pack's own model entries (`[models.<id>]`), its `[runtime]` table and the definition's `image_generation_provider`. A pack whose profile runs a model defined only under `[models.<id>]` is refused at import as naming an unknown model; the other two are dropped by an export without a diagnostic.
+Three things the definition itself holds are not carried through the editor: a pack's own model entries (`[models.<id>]`), its `[runtime]` table and the definition's `image_generation_provider`. A pack whose profile runs a model defined only under `[models.<id>]` is refused at import as naming an unknown model; the other two, and a model entry no profile runs, are dropped by an export without a diagnostic.
 
 Authoring is server-authoritative: the client never mutates the document locally. Every edit is sent as `meta/mobpacks/apply_operation`, and the editor re-renders from the document the server returns.
 

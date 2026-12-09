@@ -200,22 +200,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   it restarts. The steps are in "Going Back To A Release Without Segments"
   of Core's host store reference (`docs/reference/host-store-spi.mdx`).
 
-- Validation of a pack names, for each profile, the keys it holds that the
-  pack editor shows no control for. One diagnostic of severity `info` per
-  such profile, `profile_holds_unshown_keys` at `profiles.<name>`, lists the
-  keys of its tools table as `tools.<key>` (a deny list, a grant gate, an MCP
-  server table, opted bundles, the web search key) and the keys of its own
-  table (a provider, a credential binding, fallback models and the like), so
-  a person who deploys a draft sees what a profile carries beside what the
-  editor shows. It names keys and never a value, and it says nothing where a
-  key is no longer there. It is read from the pack the validation parsed,
-  which is what an export writes, and it is added last: a failing validation
-  keeps its first error first, and a pack that validates still reports that
-  first. `severity` so gains the value `info` beside `error` and `warning`;
-  the editor's validation sheet lists the row and counts it with the
-  warnings in its title. See
-  [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
-
 - A host callback tool can wait behind a member's deferred tool catalog.
   `register_tool(..., discovery="deferred")` in Python and
   `registerTool(..., { discovery: "deferred" })` in TypeScript mark one
@@ -325,6 +309,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `IdentityRuntime::launch_preview`.
   - See
     [`meta/identity/launch_preview`](docs/api/rpc.mdx#meta%2Fidentity%2Flaunch_preview).
+
+- Validation of a pack names, for each profile, the keys it holds that the
+  pack editor shows no control for. One diagnostic of severity `info` per
+  such profile, `profile_holds_unshown_keys` at `profiles.<name>`, lists the
+  keys of its tools table as `tools.<key>` (a deny list, a grant gate, an MCP
+  server table, opted bundles, the web search key) and the keys of its own
+  table (a provider, a credential binding, fallback models and the like), so
+  a person who deploys a draft sees what a profile carries beside what the
+  editor shows. It names keys and never a value, and it says nothing where a
+  key is no longer there. It is read from the pack the validation parsed,
+  which is what an export writes, and it is added last: a failing validation
+  keeps its first error first, and a pack that validates still reports that
+  first. `severity` so gains the value `info` beside `error` and `warning`;
+  the editor's validation sheet lists the row and counts it with the
+  warnings in its title. See
+  [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
+
 - Question sets and alerts: a reply that is at fault in one field can be
   corrected without starting again. `meta/gating/decide` for an open
   question set or alert still refuses such a request `-32602` with its
@@ -1061,8 +1062,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `mob.toml` it is checked against
   (`editor_profile_other_profile_keys_mismatch`).
   - In `otherToolKeys` and in `otherProfileKeys` a key that the tools table
-    or the profile does not declare is refused. It was written into the
-    pack before, where it was dropped with a warning.
+    or the profile does not declare is refused.
   - A draft an earlier release saved whose stored `mob.toml` is still its
     source (it has no flow projection) takes the keys from that text the
     next time it is sent to the editor. A draft that rendered from its

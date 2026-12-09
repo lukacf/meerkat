@@ -1430,6 +1430,130 @@ export interface RosterContext {
 }
 ```
 
+## Member hosts
+
+A mob can place agents on other machines, each running a member host
+(`rkat mob host`; see
+[Multi-Host Placement](https://docs.rkat.ai/guides/mobs#multi-host-placement)).
+A handle binds, lists and revokes the member hosts of its mob while the mob
+runs: the mob is not recreated, and its agents keep their sessions.
+
+```typescript
+import { readFileSync } from "node:fs";
+
+const mob = rt.mobHandle();                // or rt.mob(mobId)
+
+// The file the member host wrote (rkat mob host --descriptor-out). It holds
+// the host's one-time bootstrap token: read it when you bind, keep no copy.
+const descriptor = JSON.parse(readFileSync("worker-west.host.json", "utf8"));
+const bound = await mob.bindHost(descriptor);
+console.log(bound.hostId, bound.capabilities.engineVersion);
+
+for (const host of await mob.hosts()) {
+  console.log(host.hostId, host.bindPhase, host.materializedMemberCount);
+}
+
+const revoked = await mob.revokeHost(bound.hostId);
+console.log(revoked.releasedMembers);      // the agents the host ended
+```
+
+| Method | Resolves | Description |
+|--------|----------|-------------|
+| `hosts()` | `MobHostStatus[]` | The member hosts the mob tracks (`meta/mob_hosts/list`): one entry for each host a bind was started for. Asks no host anything and changes nothing. A mob no host was bound to answers an empty array |
+| `bindHost(descriptor)` | `MobBindHostResult` | Bind a member host (`meta/mob_hosts/bind`). `descriptor` is the object of the host's binding descriptor file. The result's `hostId` is the `placement` of an agent to be placed on the host, with the host's declared `capabilities` and the binding's `authorityEpoch` |
+| `revokeHost(hostId)` | `MobRevokeHostResult` | Revoke a member host (`meta/mob_hosts/revoke`). A bound host is told first and ends the agents the mob placed on it; `releasedMembers` names them, and their placement stays recorded. A host that is only `requested` is cleared without a word to any host |
+
+A `MobHostStatus` has `hostId`, `bindPhase` (`"bound"` or `"requested"`;
+`bound` is true for the first) and `materializedMemberCount`. A bound host
+also has `endpoint`, `authorityEpoch` and `capabilities` (a
+`MobHostCapabilities`: the protocol range, the engine version and what the
+host can run), and once the mob has observed it `controlReachability`,
+`lastSeenMs` and `freshnessReason`. A requested host, whose bind is open,
+was refused or is unfinished, has `null` for all of them.
+
+- **The token.** The descriptor holds the host's one-time bootstrap token.
+  The SDK sends it once, in the bind request, and keeps nothing of it: no
+  property, no cache, no log line, and no error quotes it. An argument that
+  is not an object (the file's text, for one) is refused with a `TypeError`
+  that quotes nothing. The host writes a new descriptor once a bind has used
+  its token, so read the file again for a later bind.
+- **Access.** The calls reach what the gateway's own connection may already
+  do with the mob and no more. What the mob answers rejects with the
+  `RpcError` the gateway answered, with the mob's code, data and message. A
+  candidate launch refuses `bindHost` and `revokeHost` with
+  `AnnouncementRefusedError` (`-32047`, `kind` `candidate_launch`) and still
+  answers `hosts()`. The Console serves none of the three.
+- **A refusal changes nothing on the host, and the mob keeps running.** Its
+  agents and their sessions are as they were. Read `code` and `data`:
+  - `-32026` with `data` `{host: hostId}`: the request made no connection to
+    the host's address, and nothing was sent. After a bind the host is
+    listed as `requested` until `revokeHost` clears it; bind again once the
+    host listens, with the descriptor it then holds, or with the descriptor
+    that names the right address. After a revoke the host stays `bound` and
+    the revoke is owed: a bind of that host is refused until it has gone
+    through, so send the same `revokeHost` again once the host serves
+    again. A gateway that is started again sends the owed revoke itself,
+    and tries again while nothing takes a connection at the host's address
+    (started while the host is down, it still lists it `bound`, with the
+    revoke still owed).
+  - `-32026` with `data` `{timeout_ms}` and no host: the mob could not send
+    the request within its wait. Nothing was sent, and the mob holds what it
+    holds after the refusal above.
+  - `-32602` with no data, for a bind the host rejected: the token is not
+    the host's or was already used, or another mob of the same id holds the
+    host. The host is listed as `requested`; `revokeHost` clears it.
+  - `-32028`: the host has since ended the binding the mob's `requested`
+    entry was made against. `revokeHost` the entry, then bind again.
+  - Binding a host that is already bound to this mob answers the same
+    binding.
+- **Waits.** The gateway waits for the member host before it answers, so the
+  transport waits at least 90 seconds for a bind and 150 for a revoke (and
+  its own request timeout when that is longer). The mob takes no other
+  command while it waits: a `send` to a member is answered only when the
+  bind or the revoke has ended, and `hosts()`, the roster and the status
+  still answer. A caller whose wait ends first reads `hosts()` to learn what
+  the mob holds.
+- **An outcome that is not known** is not a refusal. When the host's address
+  took a bind or a revoke and no usable answer came, the call rejects with
+  `MobHostOutcomeUncertainError` (an `RpcError`, `-32602`): `command` is
+  `"bind_host"` or `"revoke_host"`, `hostId` names the host and
+  `actorStopped` is `true`. The mob's actor has stopped: `hosts()` and
+  `listMembers()` still answer, sends and host changes are refused, and
+  `shutdown()` rejects because the gateway cannot complete its own. Start
+  the gateway again. After a bind the mob runs, the host is listed as
+  `requested`, and a bind of the same host at the same address, with the
+  descriptor it holds now, settles it. After a revoke the gateway sends the
+  revoke again itself: once the host answers it, the host leaves the
+  listing; while nothing listens at the host's address, the mob runs and the
+  revoke stays owed; while the host takes connections and does not answer,
+  the mob does not run. See
+  [When the outcome is not known](/api/rpc#when-the-outcome-is-not-known)
+  for what to do when the host is gone or hangs.
+
+```typescript
+import { MobHostOutcomeUncertainError, RpcError } from "@rkat/meta-sdk";
+
+try {
+  await mob.bindHost(descriptor);
+} catch (error) {
+  if (error instanceof MobHostOutcomeUncertainError) {
+    // Not a refusal: the mob stopped. Restart the gateway, then bind again.
+  } else if (error instanceof RpcError && error.code === -32026) {
+    // Nothing listens at the descriptor's address; nothing was sent.
+  }
+  throw error;
+}
+```
+
+A binding is the mob's durable state: a gateway started again on the same
+state directory lists the hosts as the mob left them.
+
+The three methods need a gateway that serves them (`meta/capabilities` lists
+them): upgrade the gateway before the SDKs that call them. The parsers
+`parseMobHosts`, `parseMobHostStatus`, `parseMobHostCapabilities`,
+`parseMobBindHostResult` and `parseMobRevokeHostResult` are exported for a
+host that reads the wire itself.
+
 ## More than one mob on a gateway
 
 A gateway hosts the mob its launch names and can host more. `rt.mobHandle()`

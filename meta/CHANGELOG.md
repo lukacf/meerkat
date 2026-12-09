@@ -440,6 +440,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `IdentityRuntime::launch_preview`.
   - See
     [`meta/identity/launch_preview`](docs/api/rpc.mdx#meta%2Fidentity%2Flaunch_preview).
+- Member hosts on a running mob, from the SDKs: a host binds, lists and
+  revokes the member hosts (`rkat mob host`) of a mob while the mob runs.
+  The mob is not recreated and its agents keep their sessions. Python:
+  `MobHandle.hosts()`, `bind_host(descriptor)` and `revoke_host(host_id)`.
+  TypeScript: `MobHandle.hosts()`, `bindHost(descriptor)` and
+  `revokeHost(hostId)`. Both work on the handle of the launch's mob and on
+  the handle of a named mob, and return typed results (`MobHostStatus`,
+  `MobBindHostResult`, `MobRevokeHostResult`). The stdio gateway serves
+  them as `meta/mob_hosts/list`, `meta/mob_hosts/bind` and
+  `meta/mob_hosts/revoke`: each is one call of the mob's own handle, and
+  the answers are Meerkat's wire types for the same verbs.
+  - No access is added. The methods reach what the gateway's own
+    connection may already do with the mob, and what the mob answers is
+    passed on with the code, data and message Meerkat's own RPC gives it.
+    The Console does not serve them (`-32601`) and no agent tool reaches
+    them. A candidate launch refuses the bind and the revoke (`-32047`
+    `candidate_launch`) and answers the listing.
+  - The binding descriptor holds the member host's one-time bootstrap
+    token. The SDK sends it once, in the bind request, and keeps nothing of
+    it. The gateway stores nothing of it, and no answer, error or log line
+    carries it. A bind whose params do not read is refused without quoting
+    them.
+  - A refusal changes nothing on the host, and the mob keeps running: a
+    host whose address takes no connection (`-32026` with the host named;
+    nothing was sent), a host that rejects the token or that another mob of
+    the same id holds (`-32602`), a host that has since ended the binding
+    the mob's entry names (`-32028`). After a refused bind the host is
+    listed as `requested` and a revoke clears it. A revoke of a bound host
+    that is down is refused the same way (`-32026`): the host stays bound
+    and the revoke stays owed, also after the gateway is started again
+    while the host is down. The same revoke goes through once the host
+    serves again, and a gateway that is started again sends it itself.
+  - An outcome that is not known is not a refusal. When the host's address
+    took a bind or a revoke and no usable answer came, the answer is
+    `-32602` with the mob's data `kind`
+    `mob_host_command_outcome_uncertain` (`MobHostOutcomeUncertainError` in
+    both SDKs), and the mob's actor has stopped until the gateway is
+    started again. A bind of the same host at the same address then
+    settles a bind. A revoke is sent again by the gateway that is started
+    again; while the host still takes connections and does not answer,
+    the mob does not run.
+  - A binding is the mob's durable state: a gateway started again on the
+    same state directory lists the hosts as the mob left them.
+  - The SDK transports wait at least 90 seconds for the answer of a bind
+    and 150 for that of a revoke, because the gateway waits for the member
+    host first. While it waits the mob takes no other command: a send to
+    one of its members is answered when the bind or the revoke has ended,
+    and the listing of hosts, the roster and the status still answer.
+  - A deployment that calls none of the three methods is unchanged. See
+    [Member hosts of a mob](docs/api/rpc.mdx#member-hosts-of-a-mob-stdio-gateway).
 
 - Validation of a pack names, for each profile, the keys it holds that the
   pack editor shows no control for. One diagnostic of severity `info` per

@@ -393,16 +393,31 @@ impl MobActor {
                 // The rebuild request carries the overlay the member is rebuilt
                 // with (see `recustomized_rebuild_overlay`), and the continuity
                 // intent its incarnation was spawned with, read before the
-                // recipe takes its provision owner.
+                // recipe takes its provision owner. The recipe composes the
+                // member's local tool sources under the tool discovery choice
+                // its build carries, resolved here for its role.
                 let recipe = match profile {
-                    Ok(profile) => Box::pin(self.recorded_member_continuity_intent(
-                        &work.rebuild.entry,
-                        &work.rebuild.bridge_session_id,
-                    ))
-                    .await
-                    .and_then(|continuity_intent| {
-                        self.explicit_resume_provision_recipe(&work, *profile, continuity_intent)
-                    }),
+                    Ok(profile) => {
+                        let continuity_intent = Box::pin(self.recorded_member_continuity_intent(
+                            &work.rebuild.entry,
+                            &work.rebuild.bridge_session_id,
+                        ))
+                        .await;
+                        match continuity_intent {
+                            Ok(continuity_intent) => self
+                                .member_tool_discovery(&work.rebuild.entry.role, &profile.profile)
+                                .await
+                                .and_then(|tool_discovery| {
+                                    self.explicit_resume_provision_recipe(
+                                        &work,
+                                        *profile,
+                                        &tool_discovery,
+                                        continuity_intent,
+                                    )
+                                }),
+                            Err(error) => Err(error),
+                        }
+                    }
                     Err(error) => Err(error),
                 };
                 match recipe {
@@ -465,6 +480,7 @@ impl MobActor {
         &mut self,
         work: &ExplicitResumeMemberWork,
         tooling: super::super::identity_change::RebuildToolProfile,
+        tool_discovery: &crate::build::MemberToolDiscovery,
         continuity_intent: crate::runtime::SpawnContinuityIntent,
     ) -> Result<Box<DeferredResumeProvision>, MobError> {
         let super::super::identity_change::RebuildToolProfile { profile, handoff } = tooling;
@@ -477,6 +493,7 @@ impl MobActor {
         )?;
         let external_tools = self.external_tools_for_profile(
             &profile,
+            tool_discovery,
             work.rebuild.restore_spec.external_tools.clone(),
         )?;
         let identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);

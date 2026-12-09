@@ -16335,6 +16335,26 @@ async fn provision_durable_member_restore_body(
         &profile,
     )
     .await?;
+    // The tool discovery choice the member's build carries, for the
+    // composition of its local tool sources. A failure to read the role's
+    // realm profile here is the failure the build itself would meet.
+    let tool_discovery = match build::member_tool_discovery(
+        definition,
+        &entry.role,
+        &build_profile,
+        ctx.realm_profile_store,
+    )
+    .await
+    {
+        Ok(tool_discovery) => tool_discovery,
+        Err(error) => {
+            return Ok(MemberRestoreProvision::failed(
+                profile,
+                PROFILE_CONTEXT,
+                member_restore_failure(bridge_session_id, error.to_string()),
+            ));
+        }
+    };
     let resumed_config = build::build_resumed_agent_config(build::BuildResumedAgentConfigParams {
         base: build::BuildAgentConfigParams {
             mob_id: &definition.id,
@@ -16345,6 +16365,7 @@ async fn provision_durable_member_restore_body(
             realm_profile_store: ctx.realm_profile_store,
             external_tools: compose_external_tools_for_profile(
                 &profile,
+                &tool_discovery,
                 ctx.tool_bundles,
                 ctx.tool_handle.clone(),
                 default_ext,
@@ -16836,6 +16857,15 @@ async fn provision_fresh_member_session(
         profile,
     )
     .await?;
+    // The tool discovery choice the member's build carries, for the
+    // composition of its local tool sources.
+    let tool_discovery = build::member_tool_discovery(
+        definition,
+        &entry.role,
+        &build_profile,
+        ctx.realm_profile_store,
+    )
+    .await?;
     let mut config = build::build_agent_config(build::BuildAgentConfigParams {
         mob_id: &definition.id,
         profile_name: &entry.role,
@@ -16845,6 +16875,7 @@ async fn provision_fresh_member_session(
         realm_profile_store: ctx.realm_profile_store,
         external_tools: compose_external_tools_for_profile(
             profile,
+            &tool_discovery,
             ctx.tool_bundles,
             ctx.tool_handle.clone(),
             default_ext_fresh,

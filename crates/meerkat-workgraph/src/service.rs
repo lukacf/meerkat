@@ -4502,8 +4502,8 @@ impl WorkGraphService {
     ///
     /// A reader an audience could hide something from reads them as a
     /// reader of every audience does, in one read of the store cut at the
-    /// limit, where the store then says that it never held an audience
-    /// ([`Self::read_unjudged_first`]), and is judged otherwise.
+    /// limit, where the store then says that it never held an audience,
+    /// and is judged otherwise.
     pub async fn events(
         &self,
         filter: WorkGraphEventFilter,
@@ -4538,8 +4538,7 @@ impl WorkGraphService {
     ///
     /// A reader an audience could hide something from reads the page and
     /// its mark as a reader of every audience does where the store then
-    /// says that it never held an audience
-    /// ([`Self::read_unjudged_first`]), and is judged otherwise.
+    /// says that it never held an audience, and is judged otherwise.
     pub async fn events_page(
         &self,
         filter: WorkGraphEventFilter,
@@ -4618,8 +4617,7 @@ impl WorkGraphService {
     ///
     /// A reader an audience could hide something from reads the feed and
     /// its mark as a reader of every audience does where the store then
-    /// says that it never held an audience
-    /// ([`Self::read_unjudged_first`]), and is judged otherwise.
+    /// says that it never held an audience, and is judged otherwise.
     pub async fn events_page_in_feed(
         &self,
         filter: WorkGraphEventFilter,

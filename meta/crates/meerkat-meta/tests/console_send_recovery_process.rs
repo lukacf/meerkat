@@ -1536,7 +1536,8 @@ fn resource_at(source: &str, skill: &str, path: &str) -> Value {
 }
 
 /// What one call of a skill resource tool came to: the tools the model was
-/// offered when it made the call, and the text of the result it was sent.
+/// offered in the request that carried the call's result (the next request
+/// of that turn), and the text of that result.
 struct ResourceAnswer {
     offered: Vec<String>,
     text: String,

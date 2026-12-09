@@ -128,7 +128,10 @@ impl ProtectedMetadataState {
 
     /// Decode one message of a server. A message that uses a key in the
     /// namespace the JSON layer reserves for itself is not decoded: an
-    /// object keyed that way is not read back as the object it is.
+    /// object keyed that way is not read back as the object it is. Nor is a
+    /// message whose arrays and objects nest deeper than
+    /// [`meerkat_core::MAX_JSON_NESTING`]: what it carries would be kept
+    /// inside documents that nest it deeper than the JSON layer reads.
     pub(crate) fn parse(&self, bytes: &[u8]) -> io::Result<ServerJsonRpcMessage> {
         if bytes.len() > MAX_FRAME_BYTES {
             return Err(invalid_frame());
@@ -632,7 +635,10 @@ impl ProtectedInputCodec {
         // Asked of the line's bytes before anything of it is decoded: an
         // object keyed in the namespace the JSON layer reserves for itself
         // is not read back as the object it is, so a line that uses such a
-        // key is not decoded at all.
+        // key is not decoded at all. Nor is a line whose arrays and objects
+        // nest deeper than the bound on nesting: what it carries would be
+        // kept inside documents that nest it deeper than the JSON layer
+        // reads.
         if meerkat_core::ReservedJsonKey::in_request_bytes(bytes).is_some() {
             return Some(InputFrame::undecoded(bytes));
         }
@@ -917,8 +923,9 @@ pub(crate) fn protected_sse_stream(
                 Err(error) => Some(Err(error)),
                 // Asked of a message event's data before anything of it is
                 // decoded, here or by rmcp: an event that uses a key in the
-                // namespace the JSON layer reserves for itself is not
-                // decoded at all. An answer ends its request with the fixed
+                // namespace the JSON layer reserves for itself, or whose
+                // arrays and objects nest deeper than the bound on nesting,
+                // is not decoded at all. An answer ends its request with the fixed
                 // error in its place; of any other such event the data is
                 // dropped, logged by its size, and no request ends. The
                 // event itself is handed on either way, so that its id
@@ -932,7 +939,7 @@ pub(crate) fn protected_sse_stream(
                 Ok(mut event)
                     if (!preserve_endpoint || state.has_protected_calls())
                         && carries_a_message(&event)
-                        && uses_a_reserved_key(&event) =>
+                        && is_refused_before_it_is_decoded(&event) =>
                 {
                     let data = event.data.take().unwrap_or_default();
                     match answer_for_undecoded(data.as_bytes())
@@ -973,9 +980,10 @@ fn carries_a_message(event: &sse_stream::Sse) -> bool {
             .is_some_and(|data| !data.trim().is_empty())
 }
 
-/// Whether an object in `event`'s data uses a key in the namespace the JSON
-/// layer reserves for itself.
-fn uses_a_reserved_key(event: &sse_stream::Sse) -> bool {
+/// Whether `event`'s data is refused before it is decoded: an object in it
+/// uses a key in the namespace the JSON layer reserves for itself, or its
+/// arrays and objects nest deeper than [`meerkat_core::MAX_JSON_NESTING`].
+fn is_refused_before_it_is_decoded(event: &sse_stream::Sse) -> bool {
     event.data.as_deref().is_some_and(|data| {
         meerkat_core::ReservedJsonKey::in_request_bytes(data.as_bytes()).is_some()
     })

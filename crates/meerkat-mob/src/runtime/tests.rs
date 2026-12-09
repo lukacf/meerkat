@@ -69898,6 +69898,151 @@ async fn test_plain_text_step_output_can_skip_json_parsing() {
     );
 }
 
+/// A member that answers a JSON step with text in which an object uses a
+/// key that begins with `$serde_json::private::` gets the step's output
+/// fault, the one malformed JSON gets: the run fails, the fault names the
+/// namespace, and the run record holds no value with such a key and reads
+/// back.
+#[tokio::test]
+async fn a_json_step_output_with_a_key_the_json_layer_reserves_is_the_steps_output_fault() {
+    // The dollar sign as a `u` escape, built here so that this file holds no
+    // such escape itself.
+    let escaped_dollar = ["\\", "u", "0024"].concat();
+    for (case, answer) in [
+        (
+            "the key behind another key",
+            r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+        ),
+        (
+            "the key behind another key, its first character written as an escape",
+            format!(
+                r#"{{"item":"private-notes","{escaped_dollar}serde_json::private::RawValue":"{{}}"}}"#
+            ),
+        ),
+        (
+            "the key behind another key inside an array",
+            r#"{"items":[1,{"item":"private-notes","$serde_json::private::RawValue":"x"}]}"#
+                .to_string(),
+        ),
+        (
+            "another key of the namespace inside a code fence",
+            "```json\n{\"item\":\"private-notes\",\"$serde_json::private::Other\":1}\n```"
+                .to_string(),
+        ),
+        // The JSON layer reads an object whose one key is its own key for
+        // raw values as the JSON that key's string holds: the text is the
+        // fault, not that JSON.
+        (
+            "the key alone, its string JSON",
+            r#"{"$serde_json::private::RawValue":"{\"approved\":true}"}"#.to_string(),
+        ),
+        (
+            "the key alone in a nested object, inside a code fence",
+            "```json\n{\"verdict\":{\"$serde_json::private::RawValue\":\"{\\\"approved\\\":true}\"}}\n```"
+                .to_string(),
+        ),
+        (
+            "the key first with another key",
+            r#"{"$serde_json::private::RawValue":"{}","item":"private-notes"}"#.to_string(),
+        ),
+    ] {
+        // A mob of its own for each case: a mob's name is held for as long
+        // as the mob lives.
+        let (handle, service) = create_test_mob(with_unique_mob_id(
+            sample_definition_with_single_step_flow(500, 8),
+            "reserved-key-output",
+        ))
+        .await;
+        handle
+            .spawn(
+                ProfileName::from("worker"),
+                AgentIdentity::from("w-1"),
+                None,
+            )
+            .await
+            .expect("spawn worker");
+        service.set_flow_turn_completed_result(&answer).await;
+
+        let run_id = handle
+            .run_flow(FlowId::from("demo"), serde_json::json!({}))
+            .await
+            .expect("run flow");
+        let terminal = wait_for_run_terminal(&handle, &run_id, Duration::from_secs(3)).await;
+        assert_eq!(
+            terminal.status,
+            MobRunStatus::Failed,
+            "{case}: the step has an output fault; its ledger holds {:?}",
+            terminal.step_ledger
+        );
+        assert!(
+            terminal.failure_ledger.iter().any(|entry| {
+                entry.reason.contains("malformed JSON output")
+                    && entry
+                        .reason
+                        .contains("a key that begins with `$serde_json::private::`")
+            }),
+            "{case}: the step's output fault names the namespace: {:?}",
+            terminal.failure_ledger
+        );
+
+        let written = serde_json::to_string(&terminal).expect("the run record is written");
+        let read_back: serde_json::Value = serde_json::from_str(&written)
+            .unwrap_or_else(|error| panic!("{case}: the run record reads back: {error}"));
+        assert!(
+            meerkat_core::ToolArgumentsRefusal::of_value(&read_back).is_none(),
+            "{case}: the run record holds no value with such a key: {written}"
+        );
+        let _: crate::run::MobRun = serde_json::from_str(&written)
+            .unwrap_or_else(|error| panic!("{case}: the run record decodes: {error}"));
+    }
+}
+
+/// A JSON step output that only resembles such a key is taken as before:
+/// shorter prefixes of the namespace, another case, and the key's text
+/// inside a string value.
+#[tokio::test]
+async fn a_json_step_output_that_only_resembles_a_reserved_key_is_taken() {
+    for answer in [
+        r#"{"$serde_json":1,"$serde_json::private":2,"$serde_json::private:":3}"#,
+        r#"{"$SERDE_JSON::PRIVATE::RawValue":4}"#,
+        r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
+    ] {
+        // A mob of its own for each case: a mob's name is held for as long
+        // as the mob lives.
+        let (handle, service) = create_test_mob(with_unique_mob_id(
+            sample_definition_with_single_step_flow(500, 8),
+            "resembling-output",
+        ))
+        .await;
+        handle
+            .spawn(
+                ProfileName::from("worker"),
+                AgentIdentity::from("w-1"),
+                None,
+            )
+            .await
+            .expect("spawn worker");
+        service.set_flow_turn_completed_result(answer).await;
+
+        let run_id = handle
+            .run_flow(FlowId::from("demo"), serde_json::json!({}))
+            .await
+            .expect("run flow");
+        let terminal = wait_for_run_terminal(&handle, &run_id, Duration::from_secs(3)).await;
+        assert_eq!(terminal.status, MobRunStatus::Completed, "{answer}");
+        let value: serde_json::Value = serde_json::from_str(answer).expect("the answer is JSON");
+        assert!(
+            terminal.step_ledger.iter().any(|entry| {
+                entry.step_id == "start"
+                    && entry.status == StepRunStatus::Completed
+                    && entry.output == Some(serde_json::json!({ "w-1": value }))
+            }),
+            "{answer}: the output is kept as the member wrote it: {:?}",
+            terminal.step_ledger
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_spawn_rejects_reserved_flow_member_prefix() {
     let (handle, _service) = create_test_mob(sample_definition()).await;

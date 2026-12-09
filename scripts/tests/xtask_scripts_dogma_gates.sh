@@ -49,6 +49,15 @@ fail=0
 ok()  { printf '  OK:   %s\n' "$*"; pass=$((pass + 1)); }
 bad() { printf '  FAIL: %s\n' "$*"; fail=$((fail + 1)); }
 
+# The synthetic receipts below exercise wiring, not model reachability. The
+# parser's independent negative controls must still reject a wrong observation,
+# a missing receipt and an action label that is not the operator invoked.
+if python3 specs/machines/meerkat_machine/test_audit_admission_trace.py; then
+  ok "admission witness receipt parser refuses missing and mismatched evidence"
+else
+  bad "admission witness receipt parser controls failed"
+fi
+
 # pipe_has ARGS...: `grep -q ARGS` for the end of a pipe. It reads its input
 # to the end. A `grep -q` there leaves at the first match while the command
 # before it may still be writing; that command then dies of SIGPIPE, and
@@ -1937,6 +1946,14 @@ printf '%s\n' \
   'echo "Error: Invariant AuditACreatedSessionIsOwedAtItsFirstRun is violated."' \
   'echo "Error: Invariant AuditFirstRunIsOwedOnlyToACreatedSession is violated."' \
   'echo "State 1: <Initial predicate>"' \
+  'case "$*" in *peer_message_supersede_audit.tla|*starter_continuation_chain_audit*.tla)' \
+  '  echo '\''/\ phase = "Idle"'\''' \
+  '  echo '\''/\ audit_admission = [tag |-> "none", value |-> "none"]'\''' \
+  '  echo "State 2: <Synthetic admission receipt for the harness contract only>"' \
+  '  echo '\''/\ phase = "Idle"'\''' \
+  '  echo '\''/\ audit_admission = [arm |-> "ResolveAdmissionPlanDefaultQueueKindIdle", phase |-> "Idle", running |-> FALSE, boundary |-> FALSE]'\''' \
+  '  ;;' \
+  'esac' \
   > "$tlc_env_tmp/tlc"
 chmod +x "$tlc_env_tmp/tlc"
 

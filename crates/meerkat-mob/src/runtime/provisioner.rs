@@ -20242,19 +20242,24 @@ impl MobProvisioner for MultiBackendProvisioner {
                             ));
                         }
                     };
-                self.external_member_ref(
-                    req.create_session,
-                    owner_bridge_session_id,
-                    ops_registry,
-                    ExternalBindingTarget {
-                        peer_name: req.peer_name,
-                        peer_id,
-                        address,
-                        bootstrap_token,
-                        pubkey,
-                        direct_member_incarnation,
-                    },
-                )
+                // Built in a frame of its own, as the session arm is. Awaited
+                // in place, this arm's future was held by value in a frame
+                // that lies beneath every session-bound provision too.
+                meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    self.external_member_ref(
+                        req.create_session,
+                        owner_bridge_session_id,
+                        ops_registry,
+                        ExternalBindingTarget {
+                            peer_name: req.peer_name,
+                            peer_id,
+                            address,
+                            bootstrap_token,
+                            pubkey,
+                            direct_member_incarnation,
+                        },
+                    )
+                })
                 .await
             }
             RuntimeBinding::HostMaterialized { host } => Err(MobError::Internal(format!(

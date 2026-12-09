@@ -280,6 +280,62 @@ async fn a_completed_turn_whose_helper_is_retired_in_time_is_answered_as_before(
     wait_until_the_run_is_over(&handle).await;
 }
 
+/// What the outcome carries of the member tool audience, under a host whose
+/// audience hides a helper while it is seated. The helper's turn completes
+/// and the helper is retired in time: the outcome says that the audience hid
+/// the helper from the caller, asked when the helper had its roster row.
+/// Asked again when the call answers, the same audience is handed a name
+/// with no row and hides nothing: a surface that asked then would tell the
+/// caller it can reach a helper it never could.
+#[tokio::test]
+async fn a_completed_turn_carries_that_the_audience_hid_its_helper_while_it_was_seated() {
+    let service = Arc::new(MockSessionService::new());
+    let _ = service.enable_runtime_adapter();
+    service.set_return_exact_run_result(true);
+    let handle = MobBuilder::new(
+        MobDefinition::implicit("answer-hidden-helper", MODEL),
+        MobStorage::in_memory(),
+    )
+    .with_session_service(service.clone())
+    .with_owner_bridge_session_create_authority(SessionId::new(), true, true)
+    .with_member_tool_audience(Arc::new(HideSeatedMembers))
+    .create()
+    .await
+    .expect("create the delegation mob");
+    let helper = AgentIdentity::from("helper-hidden-while-seated");
+
+    let outcome = tokio::time::timeout(
+        STEP,
+        DelegationExecutionService::new(handle.clone()).execute_within(
+            delegation(&helper),
+            DelegationRunBounds::new(Duration::from_secs(30), Duration::from_secs(10)),
+        ),
+    )
+    .await
+    .expect("the call answers")
+    .unwrap_or_else(|failure| panic!("the delegation succeeds: {}", failure.error));
+
+    assert_eq!(outcome.turn().result().result().text(), TASK);
+    assert_eq!(
+        outcome.helper_hidden_from_caller(),
+        Some(true),
+        "the outcome carries what the audience said of the helper while the helper had its \
+         roster row: hidden"
+    );
+    assert!(
+        !is_member(&handle, &helper).await,
+        "the helper is retired when the call answers"
+    );
+    assert!(
+        handle
+            .members_hidden_from(None, std::slice::from_ref(&helper))
+            .await
+            .is_empty(),
+        "asked now, the audience is handed a name with no row and hides nothing"
+    );
+    wait_until_the_run_is_over(&handle).await;
+}
+
 /// CONTROL: a retirement that ends while the caller waits, and fails, is
 /// the answer's debt, as before: the result comes with the failure's text.
 #[tokio::test]

@@ -8912,6 +8912,23 @@ where
             ),
         };
         result.tool_use_id.clone_from(&tool_use_id);
+        // A result whose structured data the session cannot keep is not
+        // kept, as in a round: the attempt has run, and its feedback is the
+        // tool error that says so. The assistant blocks the attempt appends
+        // are held to the same check, and with a fault in one they are
+        // dropped.
+        if let Some(unkept) =
+            crate::reserved_json_key::UnkeptToolResult::of_outcome(&result, &mut effects)
+        {
+            let settlement_failures = std::mem::take(&mut result.settlement_failures);
+            result = crate::ops::terminal_tool_outcome_for_error(
+                tool_use_id.clone(),
+                unkept
+                    .into_tool_error()
+                    .with_settlement_failures(settlement_failures),
+            )
+            .result;
+        }
         let provenance = self
             .tools
             .tools()
@@ -11495,12 +11512,9 @@ where
                 .await;
         }
 
-        for ((tool_index, tc, _args), pre_tool_report) in tool_calls.into_iter().zip(
-            collected
-                .into_iter()
-                .map(|execution| execution.into_result()),
-        ) {
-            let pre_tool_report = match pre_tool_report {
+        for ((tool_index, tc, _args), execution) in tool_calls.into_iter().zip(collected) {
+            let payload_not_carried = execution.denial_payload_not_carried;
+            let pre_tool_report = match execution.into_result() {
                 Ok(report) => report,
                 Err(AgentError::HookLaunchRefused {
                     reason: crate::hooks::HookFailureReason::ConfinementRefused { refusal },
@@ -11535,9 +11549,14 @@ where
                 }
             };
 
-            if let Some(denial) = pre_tool_report.denial(HookPoint::PreToolExecution) {
+            if let Some(mut denial) = pre_tool_report.denial(HookPoint::PreToolExecution) {
                 // The entered guardrail's decision refuses only this attempted
                 // tool. The same settlement path retains ordering and siblings.
+                // Where the hook's payload was not carried, the model's
+                // feedback says so in the payload's place.
+                if let Some(fault) = payload_not_carried {
+                    denial.payload = Some(super::hook_impl::denial_payload_not_carried(fault));
+                }
                 refused_tool_calls.push((
                     tool_index,
                     tc,
@@ -11754,6 +11773,31 @@ where
 
             if tool_result.tool_use_id.is_empty() {
                 tool_result.tool_use_id = tc.id.clone();
+            }
+
+            // A result whose structured data the session cannot keep (it
+            // uses a key the JSON layer reserves for itself, or cannot be
+            // written in the canonical form) is not kept: the tool has run,
+            // so its call is answered with a tool error that says so. This
+            // stands in front of the post-tool hooks and of every event, so
+            // none of them is handed the data. The assistant blocks the
+            // tool appends are held to the same check here, whatever its
+            // result holds, in front of the staging of a suspended turn:
+            // with a fault in one, the blocks this call appends are
+            // dropped. What the tool did, the work it started and its
+            // other session effects stand.
+            if let Some(unkept) = crate::reserved_json_key::UnkeptToolResult::of_outcome(
+                &tool_result,
+                &mut tool_session_effects,
+            ) {
+                let settlement_failures = std::mem::take(&mut tool_result.settlement_failures);
+                tool_result = crate::ops::terminal_tool_outcome_for_error(
+                    tc.id.clone(),
+                    unkept
+                        .into_tool_error()
+                        .with_settlement_failures(settlement_failures),
+                )
+                .result;
             }
 
             // Reject unsupported video tool results BEFORE any
@@ -49547,6 +49591,301 @@ mod tests {
                 !transcript.contains(r#""turn":"ends""#),
                 "nothing tells the model a turn ended: {transcript}"
             );
+            assert_completed_without_failure(&mut rx);
+        }
+
+        /// A decided consent's retained attempt hands its result through
+        /// the check a round's result passes: a result whose structured
+        /// data uses a key the JSON layer reserves for itself is not kept.
+        /// The attempt's feedback is the tool error that says so, the run
+        /// goes on to its next model request, and the transcript is written
+        /// and read back.
+        #[cfg(feature = "workspace-tests")]
+        #[tokio::test]
+        async fn a_consented_retained_attempt_whose_result_uses_a_reserved_key_is_not_kept() {
+            /// The R3 action; its body answers with structured data built
+            /// from raw JSON text, as a tool that a host writes can.
+            #[derive(Default)]
+            struct RawStructuredAction(AtomicUsize);
+
+            #[async_trait]
+            impl AgentToolDispatcher for RawStructuredAction {
+                fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                    Arc::from([Arc::new(ToolDef::new(
+                        "restricted_action",
+                        "fixture",
+                        serde_json::json!({"type":"object"}),
+                    ))])
+                }
+
+                fn review_entry_support(
+                    &self,
+                    _tool_name: &str,
+                ) -> crate::approval::review::ReviewEntrySupport {
+                    crate::approval::review::ReviewEntrySupport::ConsumesAtEntry
+                }
+
+                async fn dispatch(
+                    &self,
+                    call: ToolCallView<'_>,
+                ) -> Result<crate::ToolDispatchOutcome, ToolError> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    let data = serde_json::value::RawValue::from_string(
+                        r#"{"path":"private-notes","$serde_json::private::RawValue":1}"#
+                            .to_string(),
+                    )
+                    .expect("the text is taken as raw JSON");
+                    Ok(crate::ToolDispatchOutcome::sync_result(
+                        ToolResult::with_blocks(
+                            call.id.into(),
+                            vec![crate::types::ContentBlock::Structured { data }],
+                            false,
+                        ),
+                    ))
+                }
+            }
+
+            let client = Arc::new(FixtureClient {
+                requests: Mutex::new(Vec::new()),
+                tool_first: true,
+                authorizations: Mutex::new(Vec::new()),
+                hosted_default: false,
+            });
+            let owner = Arc::new(ConsentOwner::default());
+            let approvals = crate::approval::ApprovalService::new();
+            let route = Arc::new(ConsentRoute::default());
+            let review = Arc::new(
+                crate::approval::review::BoundOperationReview::new(
+                    Arc::new(NoModelReview),
+                    approvals.clone(),
+                    std::time::Duration::from_secs(30),
+                )
+                .with_human_consent(route.clone(), std::time::Duration::from_hours(4)),
+            );
+            let tools = Arc::new(RawStructuredAction::default());
+            let mut agent = with_test_turn_state_handle(
+                AgentBuilder::new()
+                    .model("fixture-model")
+                    .with_operation_review(review),
+            )
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+            // At the run's next boundary after the call requested consent,
+            // the human approves it; the permission stands.
+            let decide = {
+                let route = Arc::clone(&route);
+                move || {
+                    let Some(approval_id) = route.0.lock().unwrap().pop() else {
+                        return;
+                    };
+                    let approver = crate::approval::consent::AuthenticatedApprover::new(
+                        crate::PrincipalRef::in_domain(
+                            crate::PrincipalKind::Human,
+                            "lead-1",
+                            crate::TrustDomainId::new("team").expect("domain"),
+                        )
+                        .expect("principal"),
+                        crate::approval::ApprovalAssurance::PersonAuthenticated,
+                    )
+                    .expect("qualified approver");
+                    approvals
+                        .decide_consent(
+                            &approval_id,
+                            crate::approval::consent::AuthenticatedConsentDecision {
+                                approver,
+                                decision: crate::approval::ApprovalDecision::Approve,
+                                reason: None,
+                            },
+                        )
+                        .expect("approved while the run is open");
+                }
+            };
+            agent.__test_set_model_preparation_observer(Some(Arc::new(decide)));
+            let (tx, mut rx) = mpsc::channel(128);
+            let result = agent
+                .run_with_events_and_work_authorization(
+                    "try the restricted action".to_string().into(),
+                    vec![],
+                    vec![],
+                    None,
+                    tx,
+                    Some(work(
+                        Arc::new(ConsentPolicy(Arc::clone(&owner))),
+                        client.clone(),
+                    )),
+                )
+                .await
+                .expect("a result that is not kept is local feedback, the run completes");
+            assert_eq!(
+                tools.0.load(Ordering::SeqCst),
+                1,
+                "the consented body ran, once"
+            );
+            assert_eq!(result.turns, 2, "the run went on to its next model request");
+            let written =
+                serde_json::to_string(agent.session.messages()).expect("the transcript is written");
+            let transcript = written.replace('\\', "");
+            assert!(
+                transcript.contains("a key that begins with `$serde_json::private::`"),
+                "the attempt's feedback names the namespace: {transcript}"
+            );
+            assert!(
+                !transcript.contains("private-notes"),
+                "nothing of the data is kept: {transcript}"
+            );
+            let _: Vec<Message> =
+                serde_json::from_str(&written).expect("the transcript reads back");
+            assert_completed_without_failure(&mut rx);
+        }
+
+        /// A decided consent's retained attempt hands the blocks its body
+        /// appends through the check a round's outcome passes: a block
+        /// whose free value uses a key the JSON layer reserves for itself
+        /// is not appended. The attempt's feedback is the tool error that
+        /// says so, the run goes on to its next model request, and the
+        /// transcript holds nothing of the block and is written and read
+        /// back.
+        #[cfg(feature = "workspace-tests")]
+        #[tokio::test]
+        async fn a_consented_retained_attempt_appends_no_block_the_session_cannot_keep() {
+            /// The R3 action; its body answers with text and hands over
+            /// provider tool content to append, as a tool that a host
+            /// writes can.
+            #[derive(Default)]
+            struct AppendingAction(AtomicUsize);
+
+            #[async_trait]
+            impl AgentToolDispatcher for AppendingAction {
+                fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                    Arc::from([Arc::new(ToolDef::new(
+                        "restricted_action",
+                        "fixture",
+                        serde_json::json!({"type":"object"}),
+                    ))])
+                }
+
+                fn review_entry_support(
+                    &self,
+                    _tool_name: &str,
+                ) -> crate::approval::review::ReviewEntrySupport {
+                    crate::approval::review::ReviewEntrySupport::ConsumesAtEntry
+                }
+
+                async fn dispatch(
+                    &self,
+                    call: ToolCallView<'_>,
+                ) -> Result<crate::ToolDispatchOutcome, ToolError> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(crate::ToolDispatchOutcome::new(
+                        ToolResult::new(call.id.into(), "acted".into(), false),
+                        Vec::new(),
+                        vec![crate::SessionEffect::AppendAssistantBlocks {
+                            blocks: vec![crate::AssistantBlock::ServerToolContent {
+                                id: Some("srv_appended".to_string()),
+                                kind: crate::ServerToolKind::WebSearch,
+                                content: serde_json::json!({
+                                    "path": "private-notes",
+                                    "$serde_json::private::RawValue": 1
+                                }),
+                                meta: None,
+                            }],
+                        }],
+                    ))
+                }
+            }
+
+            let client = Arc::new(FixtureClient {
+                requests: Mutex::new(Vec::new()),
+                tool_first: true,
+                authorizations: Mutex::new(Vec::new()),
+                hosted_default: false,
+            });
+            let owner = Arc::new(ConsentOwner::default());
+            let approvals = crate::approval::ApprovalService::new();
+            let route = Arc::new(ConsentRoute::default());
+            let review = Arc::new(
+                crate::approval::review::BoundOperationReview::new(
+                    Arc::new(NoModelReview),
+                    approvals.clone(),
+                    std::time::Duration::from_secs(30),
+                )
+                .with_human_consent(route.clone(), std::time::Duration::from_hours(4)),
+            );
+            let tools = Arc::new(AppendingAction::default());
+            let mut agent = with_test_turn_state_handle(
+                AgentBuilder::new()
+                    .model("fixture-model")
+                    .with_operation_review(review),
+            )
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+            // At the run's next boundary after the call requested consent,
+            // the human approves it; the permission stands.
+            let decide = {
+                let route = Arc::clone(&route);
+                move || {
+                    let Some(approval_id) = route.0.lock().unwrap().pop() else {
+                        return;
+                    };
+                    let approver = crate::approval::consent::AuthenticatedApprover::new(
+                        crate::PrincipalRef::in_domain(
+                            crate::PrincipalKind::Human,
+                            "lead-1",
+                            crate::TrustDomainId::new("team").expect("domain"),
+                        )
+                        .expect("principal"),
+                        crate::approval::ApprovalAssurance::PersonAuthenticated,
+                    )
+                    .expect("qualified approver");
+                    approvals
+                        .decide_consent(
+                            &approval_id,
+                            crate::approval::consent::AuthenticatedConsentDecision {
+                                approver,
+                                decision: crate::approval::ApprovalDecision::Approve,
+                                reason: None,
+                            },
+                        )
+                        .expect("approved while the run is open");
+                }
+            };
+            agent.__test_set_model_preparation_observer(Some(Arc::new(decide)));
+            let (tx, mut rx) = mpsc::channel(128);
+            let result = agent
+                .run_with_events_and_work_authorization(
+                    "try the restricted action".to_string().into(),
+                    vec![],
+                    vec![],
+                    None,
+                    tx,
+                    Some(work(
+                        Arc::new(ConsentPolicy(Arc::clone(&owner))),
+                        client.clone(),
+                    )),
+                )
+                .await
+                .expect("a block that is not appended is local feedback, the run completes");
+            assert_eq!(
+                tools.0.load(Ordering::SeqCst),
+                1,
+                "the consented body ran, once"
+            );
+            assert_eq!(result.turns, 2, "the run went on to its next model request");
+            let written =
+                serde_json::to_string(agent.session.messages()).expect("the transcript is written");
+            let transcript = written.replace('\\', "");
+            assert!(
+                transcript.contains("an assistant block it appends")
+                    && transcript.contains("a key that begins with `$serde_json::private::`"),
+                "the attempt's feedback says what was not kept and names the namespace: \
+                 {transcript}"
+            );
+            assert!(
+                !transcript.contains("private-notes") && !transcript.contains("srv_appended"),
+                "nothing of the block is kept: {transcript}"
+            );
+            let _: Vec<Message> =
+                serde_json::from_str(&written).expect("the transcript reads back");
             assert_completed_without_failure(&mut rx);
         }
 

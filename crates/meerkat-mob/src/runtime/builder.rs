@@ -10817,14 +10817,19 @@ impl MobBuilder {
                 Some(gate) => runtime_provisioner.with_durable_resume_gate(gate),
                 None => runtime_provisioner,
             });
-            drive_recovered_placed_carrier_cleanup(
-                initial_dsl_authority.as_mut(),
-                &storage.runtime_metadata,
-                &definition.id,
-                &placed_recovery,
-                runtime_provisioner.as_ref(),
-                Arc::clone(&supervisor_bridge),
-            )
+            // Built in a frame of its own: awaited in place, this future was
+            // held by value in the frame of this block, which lies beneath
+            // every member the resume restores.
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                drive_recovered_placed_carrier_cleanup(
+                    initial_dsl_authority.as_mut(),
+                    &storage.runtime_metadata,
+                    &definition.id,
+                    &placed_recovery,
+                    runtime_provisioner.as_ref(),
+                    Arc::clone(&supervisor_bridge),
+                )
+            })
             .await?;
 
             // The epoch replay below sees only the events after the last
@@ -11382,14 +11387,19 @@ impl MobBuilder {
             // Persisted flow seeds are recovery facts, not fresh origin. Rebuild
             // them while the authority is still in its open seed phase, before a
             // recovered lifecycle intent closes every fresh RunFlow/Create* arm.
-            seed_mob_authority_sync_from_flow_runs(
-                &mut wiring.dsl_authority,
-                storage.runs.clone(),
-                storage.events.clone(),
-                &definition.id,
-                repaired_epoch_events,
-                &deferred_remote_intent_runs,
-            )
+            // Built in a frame of its own, as the placed carrier cleanup above
+            // is: this block's frame lies beneath every member the resume
+            // restores.
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                seed_mob_authority_sync_from_flow_runs(
+                    &mut wiring.dsl_authority,
+                    storage.runs.clone(),
+                    storage.events.clone(),
+                    &definition.id,
+                    repaired_epoch_events,
+                    &deferred_remote_intent_runs,
+                )
+            })
             .await?;
             if resumed_state == MobState::Running {
                 apply_recovered_placed_completion_lifecycle_intent(
@@ -12544,17 +12554,23 @@ impl MobBuilder {
                     // key, that breaks this member alone, as a refused
                     // registration below does; every other refusal fails
                     // the start, as before.
-                    let recovered_event = match append_recovered_session_binding(
-                        dsl_authority,
-                        &tool_handle.events,
-                        &definition.id,
-                        entry,
-                        bridge_session_id,
-                        Some(spec.clone()),
-                        "resume_upgrade_recovered_member_peer_endpoint",
-                    )
-                    .await
-                    {
+                    // The append is built in a frame of its own: awaited in
+                    // place, its future was held by value in this function's
+                    // frame, which lies beneath every member the resume
+                    // restores.
+                    let appended = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                        append_recovered_session_binding(
+                            dsl_authority,
+                            &tool_handle.events,
+                            &definition.id,
+                            entry,
+                            bridge_session_id,
+                            Some(spec.clone()),
+                            "resume_upgrade_recovered_member_peer_endpoint",
+                        )
+                    })
+                    .await;
+                    let recovered_event = match appended {
                         Ok(event) => event,
                         Err(error) => {
                             let Some(reason) = seeded_member_endpoint_key_held_reason(
@@ -12616,14 +12632,17 @@ impl MobBuilder {
                         .await?;
                         continue;
                     }
-                } else if let Err(detail) = record_first_seeded_member_endpoint(
-                    dsl_authority,
-                    roster,
-                    tool_handle,
-                    &definition.id,
-                    entry,
-                    &spec,
-                )
+                } else if let Err(detail) = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    // Built in a frame of its own, as the append above is.
+                    record_first_seeded_member_endpoint(
+                        dsl_authority,
+                        roster,
+                        tool_handle,
+                        &definition.id,
+                        entry,
+                        &spec,
+                    )
+                })
                 .await
                 {
                     let reason = seeded_member_endpoint_refused_reason(

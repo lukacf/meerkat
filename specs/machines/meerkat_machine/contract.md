@@ -3335,6 +3335,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `transcript_carried`
   - `held_effort_inspected`
   - `held_effort_not_refused`
+  - `approval_unavailable_not_selected`
+  - `approval_denial_not_selected`
   - `scoped_conflict`
   - `request_not_pending`
 - Emits: `SwitchTurnDenied`
@@ -3348,6 +3350,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `transcript_carried`
   - `held_effort_inspected`
   - `held_effort_not_refused`
+  - `approval_unavailable_not_selected`
+  - `approval_denial_not_selected`
   - `scoped_conflict`
   - `request_not_pending`
 - Emits: `SwitchTurnDenied`
@@ -3361,6 +3365,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `transcript_carried`
   - `held_effort_inspected`
   - `held_effort_not_refused`
+  - `approval_unavailable_not_selected`
+  - `approval_denial_not_selected`
   - `scoped_conflict`
   - `request_not_pending`
 - Emits: `SwitchTurnDenied`

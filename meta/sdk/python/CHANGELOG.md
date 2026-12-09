@@ -66,6 +66,23 @@ All notable changes to the Python SDK are documented here.
   the value as written; the gateway checks it at init and refuses a text
   that is longer, empty, no string or holds a marker of its own section.
   See the Meta changelog.
+- A review-by time on an agent's memory records: the time after which a
+  record is due for a second look. `remember_agent_memory` takes
+  `review_by_ms` (milliseconds since the Unix epoch).
+  `update_agent_memory` takes `review_by_ms` to set or move the time and
+  `clear_review_by=True` to clear it; an update that names neither keeps
+  the time as it is, and one that names both raises `ValueError` before
+  anything is sent. `AgentMemoryRecord`, `AgentMemoryUpdateResult` and
+  `AgentMemoryRecordMeta` carry `review_by_ms`, the time the record holds
+  (`None` where it holds none), so a recall and a manifest show it. The
+  record is written first and its time second: where the time could not
+  be stored the write stands, and `review_by_not_stored` on
+  `AgentMemoryRecord` and `AgentMemoryUpdateResult` says why, with
+  `review_by_not_stored_kind` as its token (`held`,
+  `storage_of_a_later_version`, `not_supported`, `refused` or `failed`; a
+  token of a newer gateway is kept as it is). A gateway that keeps no
+  review-by times ignores the param, and its answer names none of these
+  members.
 - `handle.list_agent_memory_verdicts(identity, *, realm=None, cursor=None, limit=None)`
   reads the records of an identity that an open usage-audit verdict of the
   memory steward stands against (`meta/agent_memory/verdicts`). It returns

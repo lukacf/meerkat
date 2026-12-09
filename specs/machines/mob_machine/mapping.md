@@ -7126,6 +7126,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `placed_completion_custody_is_input_and_sequence_injective`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `kickoff_starting_excludes_pending_and_cancelled`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `placed_kickoff_custody_sets_are_disjoint`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)

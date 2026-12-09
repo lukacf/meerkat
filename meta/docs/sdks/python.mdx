@@ -1821,6 +1821,18 @@ newest = await handle.recall_agent_memory(
 )
 ```
 
+A record can hold a review-by time, after which it is due for a second look:
+it is still recalled and listed, after the records that are not past theirs
+(see [Review-by times](/concepts/memory#review-by-times)).
+`remember_agent_memory(..., review_by_ms=...)` sets it, in milliseconds
+since the Unix epoch. `update_agent_memory(..., review_by_ms=...)` sets or
+moves it, `clear_review_by=True` clears it, and an update that names neither
+keeps it. `review_by_ms` on a recalled record, a manifest row and the two
+results is the time the record holds. Where a time the call named could not
+be stored, the record write stands and the result's `review_by_not_stored`
+says why, with `review_by_not_stored_kind` as its token (the
+[RPC reference](/api/rpc#review-by-times) lists the tokens).
+
 **Storage durability declarations.** The gateway is fail-closed about
 durable storage: a store that cannot open is a startup error, never a
 silent in-memory fallback. The `config.runtime_store` and
@@ -2977,10 +2989,10 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 | `gating_alerts()` | `list[GatingAlert]` | List the open alerts agents raised with `alert_user` |
 | `gating_acknowledge(pending_id, *, approver_id, presented_digest)` | `GatingAlertResult` | Acknowledge an open alert: the agent is told that it was acknowledged and when, never by whom |
 | `memory_query(filters)` | `MemoryQueryResult` | Query the assertion ledger by `entity`, `topic`, and `store` filters |
-| `remember_agent_memory(identity, ...)` | `AgentMemoryRecord` | Persist durable memory for an identity |
+| `remember_agent_memory(identity, ...)` | `AgentMemoryRecord` | Persist durable memory for an identity; `review_by_ms` gives the record a [review-by time](/concepts/memory#review-by-times) |
 | `recall_agent_memory(identity, *, selection, query_text, query_terms, max_entries, realm)` | `list[AgentMemoryRecord]` | Select active records of the identity: `"contextual"` (default) returns the ones that match the query, `"always"` the most recently updated; at most `max_entries` (default 8, at most 64), no cursor. Not a listing: see [Reading agent memory](/concepts/memory#reading-agent-memory) |
 | `manifest_agent_memory(identity, *, tier, k, realm)` | `list[AgentMemoryRecordMeta]` | List the identity's active records as metadata, never bodies: `tier="full"` returns all of them, `"working_set"` (default) a bounded set |
-| `update_agent_memory(identity, memory_id, *, title, body, tags, realm)` | `AgentMemoryUpdateResult` | Replace an active record; the result names the new record (`memory_id`) and the one it replaced (`supersedes`) |
+| `update_agent_memory(identity, memory_id, *, title, body, tags, realm, review_by_ms, clear_review_by)` | `AgentMemoryUpdateResult` | Replace an active record; the result names the new record (`memory_id`) and the one it replaced (`supersedes`). `review_by_ms` sets or moves the record's review-by time and `clear_review_by=True` clears it |
 | `forget_agent_memory(identity, memory_id)` | `AgentMemoryForgetResult` | Withdraw a record from the agent: it is no longer recalled, injected or listed. Not an erasure: the bundled store keeps the record's text until it is purged with `purge_agent_memory`, a call of its own that a release before it does not have (see [`meta/agent_memory/forget`](/api/rpc#meta%2Fagent_memory%2Fforget)) |
 | `forget_agent_memory_in_scope(scope_kind, memory_id, scope_key=...)` | `AgentMemoryForgetResult` | Retire a record of a shared scope (`"mob"` with the mob id as `scope_key`, or `"realm"`) |
 | `purge_agent_memory(scope_kind, memory_id, scope_key=...)` | `AgentMemoryPurgeResult` | Blank the content of a retired record and of the earlier versions it replaced (`"identity"`, `"mob"` or `"realm"`) |

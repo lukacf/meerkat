@@ -16,6 +16,12 @@
 //! read as it was, and the facts a write records are the facts the Memory
 //! store records for the same writes, which reads everything it holds.
 //!
+//! The one question about the rest of the namespace is held to the same. A
+//! record that cannot be read does not fail it while an open item answers
+//! it: the close beside open work is made, and does not say that the
+//! namespace is done. Where no open item is left, the answer would have to
+//! stand on that record, and the close fails and writes nothing.
+//!
 //! A new edge is not among the writes of these rows: it is judged by what
 //! can be reached from its ends, and its write still reads its namespace.
 
@@ -546,6 +552,116 @@ async fn a_joined_item_in_an_earlier_record_form_is_read_as_it_was() {
         "the close that ends the work of the namespace says so: {:?}",
         last.facts
     );
+}
+
+/// The item of the file that the store's own order holds as written last.
+fn written_last(path: &Path) -> String {
+    rusqlite::Connection::open(path)
+        .expect("the row's own connection")
+        .query_row(
+            "SELECT item_id FROM workgraph_items ORDER BY updated_at_utc DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the item written last")
+}
+
+/// A record that cannot be read does not fail the one question about the
+/// rest of the namespace while an open item answers it. A finished item
+/// that this build cannot decode, joined to nothing and written after every
+/// open item, is the first record the question meets: the close of another
+/// item beside open work is made, and it does not say that the namespace is
+/// done.
+#[tokio::test]
+async fn a_record_that_cannot_be_read_fails_no_close_beside_open_work() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let service = service_over(&path);
+    let open = created(&service, "still open").await;
+    let closing = created(&service, "to be closed").await;
+    // Finished after both were made: the record written last.
+    let finished = finished_and_unlinked(&service, 1).await;
+    make_undecodable(&path, &finished[0]);
+    assert_eq!(
+        written_last(&path),
+        finished[0].id.as_str(),
+        "the record that cannot be read is met before every open item"
+    );
+    let open = stored(&service, &open).await;
+
+    let closed = closed_as(&service, &closing, "completed")
+        .await
+        .expect("the close beside open work");
+    assert_eq!(
+        stored(&service, &closing).await.revision,
+        closed.revision,
+        "the close is stored"
+    );
+    let events = service
+        .events(WorkGraphEventFilter::default())
+        .await
+        .expect("the events");
+    let last = events.last().expect("the last event");
+    assert_eq!(last.kind, WorkGraphEventKind::Closed);
+    assert_eq!(last.item_id.as_ref(), Some(&closing.id));
+    assert!(
+        !last
+            .facts
+            .iter()
+            .any(|fact| matches!(fact, WorkGraphFact::NamespaceTerminal { .. })),
+        "an item is still open: {:?}",
+        last.facts
+    );
+    assert_eq!(
+        stored(&service, &open).await,
+        open,
+        "the open item is as it was"
+    );
+}
+
+/// Where no open item is left to answer the question, a record that cannot
+/// be read would have to: the close that would end the work of the
+/// namespace fails, and it writes nothing. So it is whether that record is
+/// the newest of the other items, with finished items that do read behind
+/// it, or the oldest of them.
+#[tokio::test]
+async fn a_record_that_cannot_be_read_fails_the_close_that_would_end_the_work_of_its_namespace() {
+    for newest in [true, false] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("workgraph.sqlite3");
+        let service = service_over(&path);
+        let last_open = created(&service, "the last open item").await;
+        let finished = finished_and_unlinked(&service, 3).await;
+        make_undecodable(&path, if newest { &finished[2] } else { &finished[0] });
+        if newest {
+            assert_eq!(written_last(&path), finished[2].id.as_str());
+        }
+        let events = async || {
+            service
+                .events(WorkGraphEventFilter::default())
+                .await
+                .expect("the events")
+                .len()
+        };
+        let events_before = events().await;
+        let before = stored(&service, &last_open).await;
+
+        let answered = closed_as(&service, &last_open, "completed").await;
+        assert!(
+            matches!(answered, Err(WorkGraphError::Store(_))),
+            "newest: {newest}: {answered:?}"
+        );
+        assert_eq!(
+            stored(&service, &last_open).await,
+            before,
+            "newest: {newest}: the item is as it was"
+        );
+        assert_eq!(
+            events().await,
+            events_before,
+            "newest: {newest}: no event was recorded"
+        );
+    }
 }
 
 /// What the store reads for a write of one item, edge by edge and item by

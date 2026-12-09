@@ -12,7 +12,7 @@
  * gateway.
  */
 import React from "react";
-import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { WORK_ORDER_REFUSED_CODE, type WorkOrderDoor, type WorkOrderWrite } from "../lib/work-orders";
@@ -752,6 +752,114 @@ describe("mock: the pages of the list", () => {
     await waitFor(() => expect(of.titleReads).toEqual(["item-9", "item-9"]));
     await quiet(view);
     expect(view.queryByTestId("work-order-detail:order-77")).toBeNull();
+  });
+
+  /** One of the caller's own orders, about a work item the console holds no title for. */
+  const own = () => wireOrder({ kind: "transfer", subject: { item: { item_id: "item-1", item_revision: 1 } } });
+  const BOTH_WORDS = { ...ITEM_WORDS, "item-1": { title: "Count the vault", description: "Before the audit." } };
+  const DENIED_ADMIN = gatewayError(-32030, "access_denied", "access denied: runtime.admin");
+  /** The page rests: whatever was due has run. */
+  const rested = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 300)); });
+  const sorted = (values: readonly string[]) => [...values].sort();
+
+  it("mock: names the caller's own order by its item again after a next page of the list of every order is refused for access, also where no order of that list was about another item", async () => {
+    const of = script({
+      door: OPERATOR,
+      pending: [own()],
+      // Every order of the team: the caller's own, and one of two members that is about no item.
+      every: (cursor?: string) => {
+        if (cursor === undefined) return { orders: [own(), foreign()], next_cursor: "c-2" };
+        throw DENIED_ADMIN;
+      },
+      titles: BOTH_WORDS,
+    });
+    const view = await shown(of);
+    await waitFor(() => expect(titleOf(rowOf(view, "acceptor:order-1"))).toBe("Count the vault"));
+    expect(of.titleReads).toEqual(["item-1"]);
+    fireEvent.click(view.getByTestId("work-orders-more"));
+    await waitFor(() => expect(view.queryByTestId("work-order:operator:order-77")).toBeNull());
+    // What was read as an operator is forgotten, and the item of the caller's own order is read again as the
+    // caller's, right behind the refused page: the order is named by its item, not by a neutral word.
+    await waitFor(() => expect(of.titleReads).toEqual(["item-1", "item-1"]));
+    await waitFor(() => expect(titleOf(rowOf(view, "acceptor:order-1"))).toBe("Count the vault"));
+    // Once: nothing more is read while the page rests.
+    await rested();
+    expect(of.titleReads).toEqual(["item-1", "item-1"]);
+    expect(titleOf(rowOf(view, "acceptor:order-1"))).toBe("Count the vault");
+  });
+
+  it("mock: names the caller's own order by its item again after a reread of the list of every order is refused for access", async () => {
+    const of = script({ door: OPERATOR, pending: [own()], every: [own(), foreign()], titles: BOTH_WORDS });
+    const view = await shown(of);
+    await waitFor(() => expect(titleOf(rowOf(view, "acceptor:order-1"))).toBe("Count the vault"));
+    of.every = { reject: DENIED_ADMIN };
+    fireEvent.click(view.getByTestId("work-orders-reread"));
+    await waitFor(() => expect(view.queryByTestId("work-order:operator:order-77")).toBeNull());
+    await quiet(view);
+    await waitFor(() => expect(of.titleReads).toEqual(["item-1", "item-1"]));
+    await waitFor(() => expect(titleOf(rowOf(view, "acceptor:order-1"))).toBe("Count the vault"));
+    await rested();
+    expect(of.titleReads).toEqual(["item-1", "item-1"]);
+  });
+
+  it("mock: keeps nothing it read as an operator when the door no longer says that the caller is one: the page's store forgets the item of an order of others, and the caller's own order is named by its item from a read of its own", async () => {
+    const of = script({ door: OPERATOR, pending: [own()], every: [own(), others()], titles: BOTH_WORDS });
+    // One page: the store the app keeps for one caller and one team, and the same keys, whatever the door says.
+    const store = createWorkOrderItemTitles();
+    const page = { readTitles: store, actKeys: new Map() };
+    const view = await shown(of, page);
+    await waitFor(() => expect(titleOf(rowOf(view, "operator:order-77"))).toBe("Ship the fix"));
+    await waitFor(() => expect(titleOf(rowOf(view, "acceptor:order-1"))).toBe("Count the vault"));
+    expect(sorted(of.titleReads)).toEqual(["item-1", "item-9"]);
+    await detailOf(view, "operator:order-77");
+
+    // The capabilities are read again and name the list of every order no more.
+    of.door = ALL;
+    view.rerender(panelOf(of, page));
+    await waitFor(() => expect(rowsOf(view)).toEqual(["work-order:acceptor:order-1"]));
+    await quiet(view);
+    expect(view.queryByTestId("work-order-detail:order-77")).toBeNull();
+    // The words of the other order's item are in the store no more, and the own order's item is read again.
+    await waitFor(() => expect(sorted(of.titleReads)).toEqual(["item-1", "item-1", "item-9"]));
+    await waitFor(() => expect(titleOf(rowOf(view, "acceptor:order-1"))).toBe("Count the vault"));
+    expect([store.titleOf("item-9"), store.descriptionOf("item-9")]).toEqual([undefined, undefined]);
+    await rested();
+    expect(sorted(of.titleReads)).toEqual(["item-1", "item-1", "item-9"]);
+
+    // The door says operator again: the other order's item is read again, and its detail does not open by itself.
+    of.door = OPERATOR;
+    view.rerender(panelOf(of, page));
+    await waitFor(() => expect(view.queryByTestId("work-order:operator:order-77")).toBeTruthy());
+    await waitFor(() => expect(sorted(of.titleReads)).toEqual(["item-1", "item-1", "item-9", "item-9"]));
+    await quiet(view);
+    expect(view.queryByTestId("work-order-detail:order-77")).toBeNull();
+  });
+
+  it("mock: a panel built again over the page's store keeps nothing an earlier one read as an operator, when the list of every order is refused at its first read", async () => {
+    const of = script({ door: OPERATOR, pending: [own()], every: [own(), others()], titles: BOTH_WORDS });
+    // The store the app keeps for one caller and one team, for the session of the page: it outlives a panel.
+    const store = createWorkOrderItemTitles();
+    const first = await shown(of, { readTitles: store });
+    await waitFor(() => expect(titleOf(rowOf(first, "operator:order-77"))).toBe("Ship the fix"));
+    await waitFor(() => expect(titleOf(rowOf(first, "acceptor:order-1"))).toBe("Count the vault"));
+    expect(sorted(of.titleReads)).toEqual(["item-1", "item-9"]);
+    // The pane is closed. The caller is an operator no more; the door's word is as it was (the capabilities were
+    // not read again). The pane is opened again.
+    first.unmount();
+    of.every = { reject: DENIED_ADMIN };
+    const second = await shown(of, { readTitles: store });
+    expect(rowsOf(second)).toEqual(["work-order:acceptor:order-1"]);
+    // Nothing read as an operator is kept: the other order's item is in the store no more, and the own order's
+    // item is read again, as the caller's.
+    await waitFor(() => expect(sorted(of.titleReads)).toEqual(["item-1", "item-1", "item-9"]));
+    await waitFor(() => expect(titleOf(rowOf(second, "acceptor:order-1"))).toBe("Count the vault"));
+    expect([store.titleOf("item-9"), store.descriptionOf("item-9")]).toEqual([undefined, undefined]);
+    // A second refused read finds nothing to drop and reads nothing twice.
+    fireEvent.click(second.getByTestId("work-orders-reread"));
+    await waitFor(() => expect(of.reads).toHaveLength(12));
+    await quiet(second);
+    await rested();
+    expect(sorted(of.titleReads)).toEqual(["item-1", "item-1", "item-9"]);
   });
 
   it("mock: keeps the list of every order as it is shown when its next page gets no answer: its rows, the open detail and what was read of an item stay, and the next page is offered again", async () => {

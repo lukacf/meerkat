@@ -103,6 +103,42 @@ describe("what a Work orders panel reads for itself of work items", () => {
     expect(calls).toHaveLength(4 + ITEM_READS_AT_ONCE);
   });
 
+  it("forgets what it holds when the caller is an operator no more, where it was told that the caller was one, and only once", async () => {
+    const titles = createWorkOrderItemTitles();
+    const { calls, read } = heldRead();
+    let told = 0;
+    titles.subscribe(() => { told += 1; });
+    titles.read(["item-1"], read);
+    calls[0].answer(titled("Count the vault"));
+    await settled();
+    const before = titles.clearings();
+    // Never told that the caller was an operator: nothing is dropped, and nobody is told anything.
+    expect(titles.dropOperator()).toBe(false);
+    expect(titles.titleOf("item-1")).toBe("Count the vault");
+    expect(titles.clearings()).toBe(before);
+    expect(told).toBe(1);
+    // Told so: everything it holds is dropped, the clearing is counted, and the listeners are told.
+    titles.markOperator();
+    expect(titles.titleOf("item-1")).toBe("Count the vault");
+    expect(titles.dropOperator()).toBe(true);
+    expect(titles.titleOf("item-1")).toBeUndefined();
+    expect(titles.clearings()).toBe(before + 1);
+    expect(told).toBe(2);
+    // The mark went with what was dropped: a second time drops nothing, and counts nothing.
+    expect(titles.dropOperator()).toBe(false);
+    expect(titles.clearings()).toBe(before + 1);
+    // A read that ends does not count as a clearing.
+    titles.read(["item-1"], read);
+    calls[1].answer(titled("Count the vault"));
+    await settled();
+    expect(titles.clearings()).toBe(before + 1);
+    // A clearing takes the mark away too.
+    titles.markOperator();
+    titles.clear();
+    expect(titles.clearings()).toBe(before + 2);
+    expect(titles.dropOperator()).toBe(false);
+  });
+
   it("keeps that the gateway gave no item or no words, and does not ask again", async () => {
     const titles = createWorkOrderItemTitles();
     const { calls, read } = heldRead();

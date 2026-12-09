@@ -43,6 +43,9 @@ import type {
 // checks exist so plain-JS callers fail loud on typos the way TS callers do
 // at compile time.
 
+/** The shortest console log retention a gateway takes: one hour. */
+const CONSOLE_LOG_MIN_RETENTION_MS = 60 * 60 * 1_000;
+
 const AGENT_MEMORY_KEYS = new Set([
   "enabled",
   "realm",
@@ -186,6 +189,8 @@ export interface MetaBuilderConfig {
   consoleReadOnly: boolean | null;
   /** `runtime_options.console_list_nested_mobs`; `null` sends nothing. */
   consoleListNestedMobs: boolean | null;
+  /** `runtime_options.console_log.retention_ms`; `null` sends nothing. */
+  consoleLogRetentionMs: number | null;
   consoleFetchTimeoutMs: number | null;
   demoLlm: boolean;
   memberCommsAddress: string | null;
@@ -257,6 +262,7 @@ function defaultConfig(): MetaBuilderConfig {
     consoleRequireAppAuth: null,
     consoleReadOnly: null,
     consoleListNestedMobs: null,
+    consoleLogRetentionMs: null,
     consoleFetchTimeoutMs: null,
     demoLlm: false,
     memberCommsAddress: null,
@@ -620,6 +626,35 @@ export class MetaBuilder {
    */
   consoleListNestedMobs(listed: boolean): this {
     this._config.consoleListNestedMobs = listed;
+    return this;
+  }
+
+  /**
+   * Declare how long the console log keeps the frames retention removes.
+   *
+   * Emitted as `runtime_options.console_log = { retention_ms }`, a whole
+   * number of milliseconds, at least 3600000 (one hour). The gateway then
+   * removes, at its start and every hour, the console log's frames older
+   * than that from the old end of the log, and keeps the frames a person
+   * looks back for however old they are: send records, private replies,
+   * agent lifecycle records, app locators and the record of each removal.
+   * Without this call nothing is sent and the console log keeps every
+   * frame. A gateway older than the option refuses the launch as an
+   * unsupported runtime option.
+   */
+  consoleLog(options: { retentionMs: number }): this {
+    const retentionMs = options?.retentionMs;
+    if (typeof retentionMs !== "number" || !Number.isSafeInteger(retentionMs)) {
+      throw new Error(
+        "consoleLog retentionMs must be a whole number of milliseconds",
+      );
+    }
+    if (retentionMs < CONSOLE_LOG_MIN_RETENTION_MS) {
+      throw new Error(
+        `consoleLog retentionMs must be at least ${CONSOLE_LOG_MIN_RETENTION_MS} (one hour)`,
+      );
+    }
+    this._config.consoleLogRetentionMs = retentionMs;
     return this;
   }
 

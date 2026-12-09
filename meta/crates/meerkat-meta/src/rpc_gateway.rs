@@ -124,6 +124,10 @@ struct GatewayRuntimeOptions {
     /// gateway serves lists the mobs nested under its own mob. Absent, it
     /// does.
     console_nested_mobs: crate::console_aggregator::NestedMobListing,
+    /// `runtime_options.console_log = {"retention_ms": N}`: how long the
+    /// console log keeps the frames retention removes. Absent, or an object
+    /// without `retention_ms`, the log keeps every frame.
+    console_log_retention: Option<crate::console_aggregator::ConsoleLogRetention>,
     access: Option<crate::AccessController>,
     /// `runtime_options.decisions`: the decision ingresses whose attested
     /// people decide durable decisions on this stdio host.
@@ -536,6 +540,7 @@ impl Default for GatewayRuntimeOptions {
             console_read_only: None,
             console_fetch_timeout_ms: None,
             console_nested_mobs: crate::console_aggregator::NestedMobListing::default(),
+            console_log_retention: None,
             access: None,
             decision_ingresses: None,
             mcp_accounts: None,
@@ -777,18 +782,19 @@ fn uncatalogued_provider_annotated_model_warnings(
 }
 
 /// `meta/init` params that are `runtime_options` fields on this binary: the
-/// first five are top-level init params on `meta_gateway`, and the member
+/// first six are top-level init params on `meta_gateway`, and the member
 /// route options exist only here. A host that sends one at the top level is
 /// told so, with the field's home named, instead of being bound to loopback
-/// with the default config (or its members to the default binding) in
-/// silence: the same refuse-only rule `meta_gateway` applies to a
-/// `runtime_options` object.
-const RUNTIME_OPTIONS_ONLY_KEYS: [&str; 7] = [
+/// with the default config (or its members to the default binding, or its
+/// console log to no retention) in silence: the same refuse-only rule
+/// `meta_gateway` applies to a `runtime_options` object.
+const RUNTIME_OPTIONS_ONLY_KEYS: [&str; 8] = [
     "http_listen",
     "allow_remote",
     "http_public_base_url",
     "meerkat_config_path",
     "provider_credentials_root",
+    "console_log",
     "native_realm",
     "member_auth_binding",
 ];
@@ -11865,6 +11871,7 @@ fn parse_gateway_runtime_options(
         "console_read_only",
         "console_fetch_timeout_ms",
         "console_list_nested_mobs",
+        "console_log",
         "demo_llm",
         "member_comms_address",
         "contacts_toml",
@@ -12139,6 +12146,13 @@ fn parse_gateway_runtime_options(
             crate::console_aggregator::NestedMobListing::from_listed(value.as_bool().ok_or_else(
                 || "runtime_options.console_list_nested_mobs must be a boolean".to_string(),
             )?);
+    }
+    if let Some(value) = runtime_options.get("console_log") {
+        parsed.console_log_retention =
+            crate::console_aggregator::ConsoleLogRetention::from_launch_options(
+                value,
+                "runtime_options.console_log",
+            )?;
     }
     if let Some(value) = runtime_options.get("console_fetch_timeout_ms") {
         if !value.is_null() {
@@ -21512,7 +21526,10 @@ external_addressable = true
     let mob_store_was_there = persistent_state.is_some()
         && !gateway_options.mob.mob_storage_ephemeral
         && storage_layout.event_log_db().exists();
-    let mut start_missing_trust = crate::unified_runtime::cross_mob::StartMissingTrust::default();
+    // The signing key's path, when this start mints the key over a state
+    // directory that was already in use: set where the key is loaded, and
+    // handed to the report of the trust this start is missing.
+    let mut minted_key_over_used_state: Option<PathBuf> = None;
     // One Meta runtime per state directory: claim it before any store opens
     // in it. The claim lives with this run's resources, which drop after the
     // runtime is shut down.
@@ -23307,6 +23324,18 @@ external_addressable = true
             })?);
         runtime.set_console_log_store(console_log_store);
     }
+    // The console log's retention, declared over the store the runtime
+    // holds now: a store that cannot remove frames by age refuses the
+    // launch, so no host runs with a retention that removes nothing.
+    if let Some(retention) = gateway_options.console_log_retention
+        && let Err(error) = runtime.set_console_log_retention(retention)
+    {
+        return Err(fail_init(
+            &request_id,
+            -32602,
+            format!("runtime_options.console_log.retention_ms: {error}"),
+        ));
+    }
 
     for route in gateway_options.routing_routes.iter().cloned() {
         if let Err(err) = runtime.add_runtime_route(route).await {
@@ -24460,13 +24489,9 @@ external_addressable = true
                 Ok(keys) => {
                     // A key minted over a directory that was already in use
                     // replaces one that peers may have pinned. The mint is
-                    // as it was; the start now says that it happened.
+                    // as it was; the start's report says that it happened.
                     if !key_was_there && mob_store_was_there {
-                        start_missing_trust.entries.push(
-                            crate::unified_runtime::cross_mob::MissingTrust::GatewayKeyMintedOverExistingState {
-                                path: key_path.display().to_string(),
-                            },
-                        );
+                        minted_key_over_used_state = Some(key_path);
                     }
                     Some(keys)
                 }
@@ -24484,17 +24509,13 @@ external_addressable = true
         }
         None => Some(crate::GatewayPeerKeys::ephemeral()),
     };
+    // Installing the keys loads the paired runtime hosts' file: a refused
+    // file leaves no pairing in force, which the start's report says. A
+    // candidate launch that found no key installed none and loaded no such
+    // file: a directory that holds pairings and no key is refused above.
     if let Some(gateway_peer_keys) = gateway_peer_keys {
         runtime.set_gateway_peer_keys(gateway_peer_keys);
     }
-    // The load of the paired runtime hosts' file, which installing the keys
-    // just made: a refused file leaves no pairing in force, and until now
-    // said so to nobody. A candidate launch that found no key installed
-    // none and loaded no such file: a directory that holds pairings and no
-    // key is refused above.
-    start_missing_trust
-        .entries
-        .extend(runtime.runtime_host_pairings_missing_trust());
     let control_listen_address = match control_listen.as_ref() {
         Some(addr) => {
             let authorizer = Arc::new(ControlAuthorizer::with_grants_for_audience(
@@ -25031,15 +25052,13 @@ external_addressable = true
     // Present only when there is an entry, so a start that misses none
     // writes the result it always wrote; links whose list, or whose own
     // document, could not be read are said to be unknown, never written as
-    // none. Wire-additive.
-    let recorded_links = crate::unified_runtime::cross_mob::unreadable_cross_gateway_links(
-        runtime.persistent_metadata(),
-    )
-    .await;
-    start_missing_trust.entries.extend(recorded_links.links);
-    start_missing_trust.links_not_read = recorded_links.not_read;
+    // none. Wire-additive. The observations are the runtime's, the same
+    // `meta_gateway` reports by; the warnings are written below, once this
+    // init goes on to report ready.
+    let start_missing_trust = runtime
+        .observe_start_missing_trust(minted_key_over_used_state.as_deref())
+        .await;
     start_missing_trust.write_into(&mut init_result);
-    runtime.record_start_missing_trust(start_missing_trust.clone());
     // The decisions the connection tells its host of without a list are
     // read here, before Ready is published: the list of the open decisions
     // is so not made right after Ready, when another owner of the store may
@@ -25097,31 +25116,7 @@ external_addressable = true
         ),
     }
     // Under the same rule: kinds and counts only, no path, key or name.
-    if !start_missing_trust.entries.is_empty() {
-        tracing::warn!(
-            missing_trust_count = start_missing_trust.entries.len(),
-            kinds = %start_missing_trust.kinds_for_log(),
-            "the start found trust it is missing: nothing is refused, repaired or sent again \
-             for it (`missing_trust` in the init result and in `meta/status` names each)"
-        );
-    }
-    match &start_missing_trust.links_not_read {
-        None => {}
-        Some(crate::unified_runtime::cross_mob::LinksNotRead::List { error }) => tracing::warn!(
-            %error,
-            "the recorded cross-gateway links could not be listed at ready: whether one of them \
-             is unreadable is not known (`missing_trust_error` in the init result)"
-        ),
-        Some(crate::unified_runtime::cross_mob::LinksNotRead::Documents {
-            documents,
-            first_error,
-        }) => tracing::warn!(
-            documents,
-            error = %first_error,
-            "recorded cross-gateway link documents could not be read at ready: whether one of \
-             them is unreadable is not known (`missing_trust_error` in the init result)"
-        ),
-    }
+    start_missing_trust.log_at_ready();
     // The dispatch loop's one SIGINT/SIGTERM listener, registered before any
     // work is admitted and held across every admission below. A signal that
     // lands while the loop handles a request is kept for the next admission;
@@ -28686,6 +28681,11 @@ mod host_app_routes_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[path = "gateway_console_log_option_tests.rs"]
+mod gateway_console_log_option_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]

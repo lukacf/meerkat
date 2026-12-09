@@ -583,6 +583,22 @@ fn boot_as(
     fault: Option<&str>,
     candidate: bool,
 ) -> Gateway {
+    let more = if candidate {
+        json!({ "mob_composition": { "authority": "candidate" } })
+    } else {
+        json!({})
+    };
+    boot_with(label, state, host_config, fault, &more)
+}
+
+/// [`boot`], with the runtime options of `more` beside the launch's own.
+fn boot_with(
+    label: &str,
+    state: &Path,
+    host_config: &Path,
+    fault: Option<&str>,
+    more: &Value,
+) -> Gateway {
     let mut gateway = Gateway::start(label, fault);
     let mut runtime_options = json!({
         "meerkat_config_path": host_config,
@@ -594,8 +610,8 @@ fn boot_as(
             "email_allowlist": [U1_EMAIL, U2_EMAIL]
         }
     });
-    if candidate {
-        runtime_options["mob_composition"] = json!({ "authority": "candidate" });
+    for (option, value) in more.as_object().into_iter().flatten() {
+        runtime_options[option.as_str()] = value.clone();
     }
     let response = gateway.request(
         "meta/init",
@@ -750,6 +766,249 @@ fn a_candidate_startup_leaves_an_interrupted_console_send_for_the_authoritative_
         "{recovered}"
     );
     boot_c.shutdown_and_reap();
+}
+
+/// Frame kinds a turn leaves in the Console store that retention removes
+/// once they are old, as a condition on a row of that store. A sample of
+/// the kinds the rule names, not the rule.
+const REMOVED_BY_RETENTION: &str = "kind IN ('text_delta', 'text_complete', 'run_started', \
+     'run_completed', 'turn_started', 'turn_completed', 'runtime_notice_snapshot', \
+     'assistant_history_snapshot')";
+
+/// One number read from the Console store under `state`. None while the
+/// store cannot be read.
+fn console_store_number(state: &Path, sql: &str) -> Option<i64> {
+    let connection = rusqlite::Connection::open_with_flags(
+        state.join("meta_console.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+    connection.query_row(sql, [], |row| row.get(0)).ok()
+}
+
+/// A frame of the Console store as a comparison holds it: its cursor, key,
+/// time, kind, status, version and payload.
+type ConsoleFrameRow = (i64, String, i64, String, String, i64, String);
+
+/// The frames the Console store under `state` holds, in cursor order, read
+/// once the gateway exited.
+fn console_frame_rows(state: &Path) -> Vec<ConsoleFrameRow> {
+    let connection = rusqlite::Connection::open_with_flags(
+        state.join("meta_console.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open the Console store read-only");
+    let mut statement = connection
+        .prepare(
+            "SELECT cursor_seq, dedupe_key, timestamp_ms, kind, status, frame_version, \
+             payload_json FROM console_frames ORDER BY cursor_seq",
+        )
+        .expect("prepare the frame query");
+    statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })
+        .expect("query the frames")
+        .collect::<Result<Vec<ConsoleFrameRow>, _>>()
+        .expect("read the frames")
+}
+
+/// The number a candidate's census line gives for `would_remove`, once the
+/// line is in `lines`.
+fn census_would_remove(lines: &[String]) -> Option<i64> {
+    let line = lines
+        .iter()
+        .find(|line| line.contains("candidate launch census") && line.contains("would_remove="))?;
+    let number = line.split("would_remove=").nth(1)?;
+    number
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
+/// A launch that declares a console log retention removes the frames older
+/// than it and keeps the send's record. A candidate launch over the same
+/// state, with the same retention, removes none: its startup census counts
+/// what the authoritative launch will remove, and every frame the store
+/// held is there as it was when it exits, with no record of a run.
+#[test]
+fn a_console_log_retention_removes_old_frames_and_a_candidate_launch_removes_none() {
+    const HOUR_MS: i64 = 60 * 60 * 1_000;
+    const KEY: &str = "retention-key-1";
+    let state = tempfile::tempdir().expect("state dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let host_config = config_dir.path().join("config.toml");
+    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+    let u1 = token("user-one-subject", U1_EMAIL);
+
+    // Boot A declares no retention: a send runs a turn, and the log holds
+    // the send's record and the turn's rows.
+    let mut boot_a = boot("retention-a", state.path(), &host_config, None);
+    let (status, sent) = boot_a
+        .http("/console/send", &u1, &send_body(U1_TEXT, KEY))
+        .expect("the send answers");
+    assert_eq!(status, 200, "{sent}");
+    assert!(
+        eventually(SETTLE_TIMEOUT, || {
+            boot_a
+                .console_rpc(&u1, "meta/console/recover_send", recover_params(KEY))
+                .is_some_and(|response| response["result"]["status"] == "delivered")
+        }),
+        "the send is delivered\n{}",
+        boot_a.stderr_tail()
+    );
+    assert!(
+        eventually(SETTLE_TIMEOUT, || model_saw(&log, "U1-ALPHA")),
+        "the member's turn ran\n{}",
+        boot_a.stderr_tail()
+    );
+    boot_a.shutdown_and_reap();
+    drop(boot_a);
+
+    // With the gateway stopped, every frame of the log is made two hours
+    // older: older than the retention the next launches declare.
+    let aged_before_ms = {
+        let connection = rusqlite::Connection::open(state.path().join("meta_console.sqlite3"))
+            .expect("open the Console store");
+        connection
+            .execute(
+                "UPDATE console_frames SET timestamp_ms = timestamp_ms - ?1",
+                [2 * HOUR_MS],
+            )
+            .expect("age the frames");
+        connection
+            .query_row(
+                "SELECT MAX(timestamp_ms) + 1 FROM console_frames",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("the newest aged frame")
+    };
+    let old_of_a_removed_kind = format!(
+        "SELECT COUNT(*) FROM console_frames \
+         WHERE timestamp_ms < {aged_before_ms} AND {REMOVED_BY_RETENTION}"
+    );
+    assert!(
+        console_store_number(state.path(), &old_of_a_removed_kind).expect("read the store") > 0,
+        "the turn left rows retention removes"
+    );
+    let sends = send_frame_statuses(state.path());
+    assert_eq!(
+        sends.len(),
+        1,
+        "the store holds the send's record: {sends:?}"
+    );
+    let held = console_frame_rows(state.path());
+
+    // Boot B, a candidate with a retention of one hour: it counts and
+    // removes nothing.
+    let retention = json!({ "retention_ms": HOUR_MS });
+    let mut candidate = boot_with(
+        "retention-b",
+        state.path(),
+        &host_config,
+        None,
+        &json!({
+            "mob_composition": { "authority": "candidate" },
+            "console_log": retention
+        }),
+    );
+    let mut would_remove = None;
+    let census = eventually(SETTLE_TIMEOUT, || {
+        would_remove = candidate
+            .stderr
+            .lock()
+            .ok()
+            .and_then(|lines| census_would_remove(&lines));
+        would_remove.is_some()
+    });
+    assert!(
+        census,
+        "the candidate logs its census\n{}",
+        candidate.stderr_tail()
+    );
+    let would_remove = would_remove.expect("asserted above");
+    assert!(
+        would_remove > 0,
+        "the census counts frames the authoritative launch will remove"
+    );
+    candidate.shutdown_and_reap();
+    drop(candidate);
+    let recorded = "SELECT COUNT(*) FROM console_frames WHERE kind = 'console_log_pruned'";
+    let after_candidate = console_frame_rows(state.path());
+    for frame in &held {
+        assert!(
+            after_candidate.contains(frame),
+            "the candidate removed or changed the frame {} ({})",
+            frame.1,
+            frame.3
+        );
+    }
+    assert_eq!(
+        console_store_number(state.path(), recorded),
+        Some(0),
+        "the candidate leaves no record of a run"
+    );
+
+    // Boot C, authoritative with the same retention: its first run removes
+    // the old rows and leaves its record.
+    let mut boot_c = boot_with(
+        "retention-c",
+        state.path(),
+        &host_config,
+        None,
+        &json!({ "console_log": retention }),
+    );
+    assert!(
+        eventually(SETTLE_TIMEOUT, || {
+            console_store_number(state.path(), recorded).is_some_and(|records| records > 0)
+        }),
+        "the launch's first run leaves its record\n{}",
+        boot_c.stderr_tail()
+    );
+    boot_c.shutdown_and_reap();
+    drop(boot_c);
+    assert_eq!(
+        console_store_number(state.path(), &old_of_a_removed_kind),
+        Some(0),
+        "no row of a removed kind that is older than the retention is left"
+    );
+    assert_eq!(
+        console_store_number(
+            state.path(),
+            "SELECT json_extract(payload_json, '$.removed') FROM console_frames \
+             WHERE kind = 'console_log_pruned' ORDER BY cursor_seq LIMIT 1",
+        ),
+        Some(would_remove),
+        "the record counts what the run removed, which is what the candidate counted"
+    );
+    let left: Vec<i64> = console_frame_rows(state.path())
+        .into_iter()
+        .map(|frame| frame.0)
+        .collect();
+    let gone = held.iter().filter(|frame| !left.contains(&frame.0)).count();
+    assert_eq!(
+        i64::try_from(gone).ok(),
+        Some(would_remove),
+        "as many of the frames the store held are gone"
+    );
+    assert_eq!(
+        send_frame_statuses(state.path()),
+        sends,
+        "the send's record is kept as it was"
+    );
 }
 
 #[test]

@@ -5688,6 +5688,87 @@ mod tests {
         assert!(matches!(err, LlmError::InvalidRequest { .. }));
     }
 
+    /// A hosted-tool item whose content was kept as text (a string) is not
+    /// sent again, and nothing is left half by it: a step that held only its
+    /// reasoning item and that item sends neither, and a step that also has
+    /// a message sends its reasoning item and the message.
+    #[test]
+    fn replay_leaves_out_a_hosted_tool_item_kept_as_text_and_nothing_half()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let kept_as_text = Value::String(
+            r#"{"$serde_json::private::RawValue":"{}","id":"ws_1","note":"private-notes","type":"web_search_call"}"#
+                .to_string(),
+        );
+        let reasoning = || AssistantBlock::Reasoning {
+            text: "encrypted reasoning".to_string(),
+            meta: Some(Box::new(ProviderMeta::OpenAi {
+                id: "rs_1".to_string(),
+                encrypted_content: Some("ciphertext".to_string()),
+                phase: Some("reasoning".to_string()),
+                response_id: None,
+            })),
+        };
+        let kept = || AssistantBlock::ServerToolContent {
+            id: Some("ws_1".to_string()),
+            kind: ServerToolKind::WebSearch,
+            content: kept_as_text.clone(),
+            meta: None,
+        };
+
+        for (case, blocks, reasoning_sent) in [
+            (
+                "a step of a reasoning item and the item kept as text",
+                vec![reasoning(), kept()],
+                false,
+            ),
+            (
+                "the same step with a message after them",
+                vec![
+                    reasoning(),
+                    kept(),
+                    AssistantBlock::Text {
+                        text: "answer".to_string(),
+                        meta: None,
+                    },
+                ],
+                true,
+            ),
+        ] {
+            let messages = vec![
+                Message::User(UserMessage::text("search")),
+                Message::BlockAssistant(BlockAssistantMessage::new(blocks, StopReason::EndTurn)),
+                Message::User(UserMessage::text("and then?")),
+            ];
+            let client = OpenAiClient::new("test-key".to_string()).having_received(&messages);
+            let projected = client.project_replay_messages(&messages)?;
+            let body = client.build_request_body(&LlmRequest::new("gpt-5.4", projected))?;
+            let input = body["input"].as_array().expect("input array");
+
+            assert!(
+                !body.to_string().contains("private-notes"),
+                "{case}: nothing of the item kept as text is sent"
+            );
+            assert!(
+                input.iter().all(Value::is_object),
+                "{case}: every input item is an object: {input:?}"
+            );
+            assert!(
+                !input
+                    .iter()
+                    .any(|item| item.get("type").and_then(Value::as_str) == Some("web_search_call")),
+                "{case}: no web search item is sent"
+            );
+            assert_eq!(
+                input
+                    .iter()
+                    .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning")),
+                reasoning_sent,
+                "{case}: the reasoning item is sent only with an item of the step after it"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn replay_projection_drops_openai_provider_items_for_chat_completions()
     -> Result<(), Box<dyn std::error::Error>> {

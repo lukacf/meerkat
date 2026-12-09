@@ -5437,7 +5437,9 @@ fn parse_cli_control_scope(
     let wire: meerkat_contracts::WireControlScope =
         serde_json::from_value(serde_json::Value::String(raw.to_string())).map_err(|_| {
             anyhow::anyhow!(
-                "invalid scope '{raw}' (expected one of: list, read_history,                  subscribe_events, send_command, cancel, retire, wire_topology,                  live, admin_host, admin_grants)"
+                "invalid scope '{raw}' (expected one of: list, read_history, \
+                 subscribe_events, send_command, cancel, retire, wire_topology, \
+                 live, admin_host, admin_grants)"
             )
         })?;
     Ok(meerkat_mob::machines::mob_machine::ControlScope::from(wire))

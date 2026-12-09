@@ -43,6 +43,8 @@ mod image_admission;
 mod image_terminal;
 mod live_context_deferral;
 mod live_token;
+#[cfg(test)]
+mod mob_generation_recovery;
 mod mob_member_removal;
 mod mob_placed_completion_custody;
 mod mob_placed_kickoff_custody;
@@ -5788,7 +5790,7 @@ fn check_exclusivity_action_ratchet(
     // Initial measured CI allowance. Lower this after improving coverage.
     // Deep runs use the same ceiling: they must not lose checked pairs.
     let ceiling = match schema.machine.as_str() {
-        "MeerkatMachine" => 21,
+        "MeerkatMachine" => 12,
         "MobMachine" => 7,
         _ => 0,
     };

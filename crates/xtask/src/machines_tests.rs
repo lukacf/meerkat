@@ -2657,7 +2657,7 @@ fn meerkat_rotation_witness_tlc_controls() {
     let census = exclusivity_action_census(&schema, &baseline, &coverage);
     // Pin this witness's coverage, not the unrelated baseline pairs that
     // shrink as other guards are proved exclusive. Report those below.
-    assert_eq!(census.both, 78);
+    assert_eq!(census.both, 72);
     eprintln!("Meerkat rotation positive: {census:?}");
 
     let (witness, witness_config) =
@@ -2768,7 +2768,7 @@ fn meerkat_rotation_witness_tlc_controls() {
 fn exclusivity_action_ratchet_checks_each_machine_boundary() {
     for schema in canonical_machine_schemas() {
         let ceiling = match schema.machine.as_str() {
-            "MeerkatMachine" => 21,
+            "MeerkatMachine" => 12,
             "MobMachine" => 7,
             _ => 0,
         };

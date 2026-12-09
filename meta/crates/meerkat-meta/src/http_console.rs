@@ -25,6 +25,12 @@ mod every_mob_tests;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod host_lists_tests;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod memory_dream_run_guidance_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod memory_panel_audit_verdict_tests;
+#[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod mobs_selector_tests;
 
@@ -11022,6 +11028,12 @@ fn console_rpc_access_requirements(
             ACTION_AGENT_VIEW,
             ConsoleRequirementTarget::SomeAgentOfTheMob,
         )]),
+        // The preview of the mob's next start is a list too: it names no
+        // agent, and its handler answers the agents the caller may view. It
+        // is judged on no agent, as it was written: whether it follows the
+        // list to a caller who views some agents by a selector is not
+        // decided here.
+        crate::rpc::identity_methods::IDENTITY_LAUNCH_PREVIEW => one(ACTION_AGENT_VIEW, None),
         // Recovering a send answers only the caller's own sends to the
         // identity, so it needs exactly what sending there needs.
         "meta/console/send" | "meta/console/recover_send" => one(ACTION_AGENT_SEND, identity),
@@ -11544,7 +11556,8 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         | crate::rpc::identity_methods::IDENTITY_DIRECTORY
         | crate::rpc::identity_methods::IDENTITY_OPERATION
         | crate::rpc::identity_methods::IDENTITY_WITHDRAW
-        | crate::rpc::identity_methods::IDENTITY_CHANGES_HOLD => NO_MEMBER,
+        | crate::rpc::identity_methods::IDENTITY_CHANGES_HOLD
+        | crate::rpc::identity_methods::IDENTITY_LAUNCH_PREVIEW => NO_MEMBER,
         // The voice and live channel methods name the member they speak
         // for.
         method
@@ -20224,6 +20237,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                     "meta/inspect_identity",
                     "meta/send_status",
                     "meta/input_facts",
+                    "meta/identity/launch_preview",
                 ]);
                 // The grant family, derived from its registry and split by its
                 // own classifier, as the member declarations are.
@@ -24655,6 +24669,34 @@ async fn handle_console_runtime_rpc_with_visibility(
                     Some(crate::rpc::identity_json_rpc_error(&err)),
                 ),
             }
+        })
+        .await,
+        // What the next start of the mob would do with each of its agents
+        // the caller may view, and where each one's session stands: a read
+        // that starts nothing, served by a candidate launch too. Its handler
+        // decides the agents on the caller's view and answers no trace of
+        // one the view does not show.
+        "meta/identity/launch_preview" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            let Some(identity_runtime) = &identity_runtime else {
+                return response_value(
+                    response_id,
+                    None,
+                    Some(JsonRpcError {
+                        code: -32601,
+                        message: "Method not found".to_string(),
+                        data: None,
+                    }),
+                );
+            };
+            let response = crate::rpc::identity_methods::handle_identity_launch_preview(
+                &runtime.handle(),
+                identity_runtime,
+                crate::rpc::identity_methods::LaunchPreviewCaller::Console(access_view),
+                response_id.clone(),
+                &request.params,
+            )
+            .await;
+            response_value(response_id, response.result, response.error)
         })
         .await,
         // The console plane carries its own dispatch; a method wired only in

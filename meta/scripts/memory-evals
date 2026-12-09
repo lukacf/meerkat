@@ -335,6 +335,57 @@ def check_string(data, key, where, violations, required=True):
     return value
 
 
+# ── prompt bundles ────────────────────────────────────────────
+
+
+def bundle_parts_as_sent(text):
+    """The text of a prompt bundle that a stage sends: what stands before
+    the comment the bundle opens with, and what stands after it.
+
+    The comment is for the people who maintain the bundle and is not sent.
+    It is the HTML comment that begins the first line that is neither blank
+    nor a Markdown heading (the bundle's title). With it go the rest of the
+    line it ends on, where that is blank, and the blank lines that follow.
+    A comment that is never closed is no comment, and a comment further
+    down is the bundle's own text. A bundle without one is all "before".
+
+    The stage's profile loader reads a bundle the same way, so a
+    placeholder counts only where it stands in one of the two parts.
+    """
+    offset = 0
+    while offset < len(text):
+        newline = text.find("\n", offset)
+        line_end = len(text) if newline < 0 else newline + 1
+        line = text[offset:line_end].strip()
+        if not line or line.startswith("#"):
+            offset = line_end
+            continue
+        if not line.startswith("<!--"):
+            break
+        close = text.find("-->", offset)
+        if close < 0:
+            break
+        after = text[close + len("-->"):]
+        while "\n" in after:
+            rest_of_line, below = after.split("\n", 1)
+            if rest_of_line.strip():
+                break
+            after = below
+        return text[:offset], after
+    return text, ""
+
+
+def missing_bundle_placeholders(text, placeholders):
+    """The placeholders of `placeholders` that the bundle `text` does not
+    hold where it is sent."""
+    parts = bundle_parts_as_sent(text)
+    return [
+        placeholder
+        for placeholder in placeholders
+        if not any(placeholder in part for part in parts)
+    ]
+
+
 # ── profiles ──────────────────────────────────────────────────
 
 
@@ -370,13 +421,16 @@ def validate_profile(path, violations):
         "hygienist": HYGIENIST_PROMPT_PLACEHOLDERS,
     }
     if stage in stage_placeholders:
-        text = bundle.read_text()
-        for placeholder in stage_placeholders[stage]:
-            if placeholder not in text:
-                violations.append(
-                    f"{rel(bundle)}: {stage} prompt bundle missing "
-                    f"placeholder `{placeholder}`"
-                )
+        # A placeholder counts where the bundle is sent: the comment a
+        # bundle opens with is not, and the stage's loader refuses a bundle
+        # that names a placeholder there alone.
+        for placeholder in missing_bundle_placeholders(
+            bundle.read_text(), stage_placeholders[stage]
+        ):
+            violations.append(
+                f"{rel(bundle)}: {stage} prompt bundle missing "
+                f"placeholder `{placeholder}` in the text it sends"
+            )
     if stage == "steward":
         text = bundle.read_text()
         for phase, placeholders in STEWARD_PROMPT_PHASES.items():

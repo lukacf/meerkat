@@ -92,6 +92,23 @@ them.
   reachable paths; the structural baseline remains 218 pairs. The measured
   Meerkat action-coverage limit tightens from 36 to 27 pairs with neither arm
   executed; the original CI profile's 117 empty-domain pairs stay visible.
+
+- Cargo feature `transition-exclusivity-checks`, off by default, on
+  `meerkat-runtime`, `meerkat-mob`, `meerkat-authorization`,
+  `meerkat-machine-kernels`, `meerkat-machine-schema` and
+  `meerkat-machine-dsl`, which forward it to the generator in
+  `meerkat-machine-dsl-core`. Generated machine dispatch takes the first
+  transition arm whose guard holds, also where several arms accept the same
+  state and input. With the feature on, a build with debug assertions
+  evaluates the guard of every arm of the trigger on the state as it was,
+  and where more than one arm is enabled a debug assertion fails before any
+  arm changes the state, naming the machine, the trigger, the phase and the
+  enabled arms. A build with the feature off, and any build without debug
+  assertions (a release build), dispatches as before. The switch holds for
+  a whole Cargo invocation: where one selected package enables it, every
+  machine the generator expands is checked. It checks the transitions a run
+  takes and says nothing of states and inputs that were not executed.
+
 - `MobHandle::preview_declared_roster(roster)` (`meerkat-mob`) answers what
   `apply_declared_roster` would decide for each identity a roster declares,
   without applying it. Each identity is answered a `DeclaredEntryPreview`:
@@ -227,22 +244,6 @@ them.
   storage still holds the mob. `MobBuilder::create` is unchanged for such a
   failure: it leaves the mob created and not started, and a retry is
   `MobBuilder::resume`.
-
-- Cargo feature `transition-exclusivity-checks`, off by default, on
-  `meerkat-runtime`, `meerkat-mob`, `meerkat-authorization`,
-  `meerkat-machine-kernels`, `meerkat-machine-schema` and
-  `meerkat-machine-dsl`, which forward it to the generator in
-  `meerkat-machine-dsl-core`. Generated machine dispatch takes the first
-  transition arm whose guard holds, also where several arms accept the same
-  state and input. With the feature on, a build with debug assertions
-  evaluates the guard of every arm of the trigger on the state as it was,
-  and where more than one arm is enabled a debug assertion fails before any
-  arm changes the state, naming the machine, the trigger, the phase and the
-  enabled arms. A build with the feature off, and any build without debug
-  assertions (a release build), dispatches as before. The switch holds for
-  a whole Cargo invocation: where one selected package enables it, every
-  machine the generator expands is checked. It checks the transitions a run
-  takes and says nothing of states and inputs that were not executed.
 
 - The SQLite WorkGraph store says in the host's log when one of its calls
   was slow. A call that took one second or longer writes one WARN line once

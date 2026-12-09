@@ -1617,6 +1617,8 @@ impl AgentToolDispatcher for CompositeDispatcher {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod builtin_owner_tests;
+#[cfg(all(test, feature = "skills", not(target_arch = "wasm32")))]
+mod kept_definition_rows;
 
 #[cfg(all(test, unix))]
 mod shell_beside_file_tools_tests;
@@ -1909,6 +1911,89 @@ mod tests {
             blob_store: Arc::new(TestBlobStore::default()),
             executor: Arc::new(NeverImageExecutor),
         }
+    }
+
+    /// A planner whose provider documentation the row changes.
+    struct DocumentingImagePlanner(std::sync::Mutex<Vec<String>>);
+
+    impl meerkat_core::image_generation::ImageGenerationPlanner for DocumentingImagePlanner {
+        fn resolve_image_generation_plan(
+            &self,
+            _status: &meerkat_core::image_generation::SessionModelRoutingStatus,
+            _operation_id: meerkat_core::ImageOperationId,
+            _request: &meerkat_core::image_generation::GenerateImageRequest,
+        ) -> Result<
+            meerkat_core::image_generation::ImageGenerationResolvedPlan,
+            meerkat_core::image_generation::ImageOperationDenialReason,
+        > {
+            unreachable!("the row plans no image")
+        }
+
+        fn infer_provider_for_model(
+            &self,
+            _model: &str,
+        ) -> Option<meerkat_core::image_generation::ProviderId> {
+            None
+        }
+
+        fn provider_documentation(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// The image tool's description names what the host's planner documents
+    /// at the moment the tools are listed, so its definition is built at
+    /// every listing: a planner that documents something else is shown at
+    /// the next listing.
+    #[test]
+    fn the_image_tool_definition_follows_its_planner_at_every_listing() {
+        let planner = Arc::new(DocumentingImagePlanner(std::sync::Mutex::new(vec![
+            "first provider parameters".to_string(),
+        ])));
+        let mut dispatcher = CompositeDispatcher::new(
+            Arc::new(MemoryTaskStore::new()),
+            &BuiltinToolConfig::default(),
+            Some(test_project_root()),
+            None,
+            None,
+            None,
+        )
+        .expect("composite dispatcher");
+        dispatcher.register_image_generation_tool(
+            crate::builtin::image_generation::ImageGenerationToolRuntime {
+                planner: Arc::clone(&planner)
+                    as Arc<dyn meerkat_core::image_generation::ImageGenerationPlanner>,
+                ..rejecting_image_runtime("unused by the row")
+            },
+            ToolCategoryOverride::Enable,
+        );
+        let described = |dispatcher: &CompositeDispatcher| {
+            let in_catalog = dispatcher
+                .tool_catalog()
+                .iter()
+                .find(|entry| entry.tool.name == "generate_image")
+                .map(|entry| entry.tool.description.clone())
+                .expect("generate_image is in the catalogue");
+            let in_tools = dispatcher
+                .tools()
+                .iter()
+                .find(|tool| tool.name == "generate_image")
+                .map(|tool| tool.description.clone())
+                .expect("generate_image is in the tool list");
+            assert_eq!(in_catalog, in_tools);
+            in_catalog
+        };
+
+        for _ in 0..3 {
+            assert!(described(&dispatcher).contains("first provider parameters"));
+        }
+        *planner.0.lock().unwrap() = vec!["second provider parameters".to_string()];
+        let later = described(&dispatcher);
+        assert!(
+            later.contains("second provider parameters")
+                && !later.contains("first provider parameters"),
+            "the listing after the planner changed shows what it documents now: {later}"
+        );
     }
 
     struct MarkerWebSearchExecutor {

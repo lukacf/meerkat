@@ -517,6 +517,9 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod kept_definition_rows;
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {

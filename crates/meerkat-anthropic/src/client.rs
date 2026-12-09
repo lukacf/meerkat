@@ -847,6 +847,21 @@ fn project_anthropic_assistant_blocks(
     message: meerkat_core::ReplayMessageIndex,
     blocks: &[AssistantBlock],
 ) -> Result<Vec<AssistantBlock>, LlmError> {
+    // Provider tool content that was kept as text (a string in place of the
+    // provider's object) is not sent again, and neither is the block it
+    // pairs with: a use without its result, or a result without its use, is
+    // a request Anthropic refuses. The id on the block pairs the two.
+    let kept_as_text: std::collections::BTreeSet<&str> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            AssistantBlock::ServerToolContent {
+                id: Some(id),
+                content: Value::String(_),
+                ..
+            } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
     blocks
         .iter()
         .enumerate()
@@ -881,8 +896,9 @@ fn project_anthropic_assistant_blocks(
                     ),
                     _ => None,
                 },
-                AssistantBlock::ServerToolContent { content, .. }
-                    if anthropic_server_tool_content_replayable(content) =>
+                AssistantBlock::ServerToolContent { id, content, .. }
+                    if anthropic_server_tool_content_replayable(content)
+                        && !id.as_deref().is_some_and(|id| kept_as_text.contains(id)) =>
                 {
                     Some(
                         meerkat_core::ReplayWireFamily::Anthropic
@@ -2869,6 +2885,25 @@ impl AnthropicClient {
                                 Some("server_tool_use") => {
                                     let input = if accumulated_server_tool_input.is_empty() {
                                         serde_json::json!({})
+                                    } else if meerkat_core::ReservedJsonKey::in_json_text(
+                                        &accumulated_server_tool_input,
+                                    )
+                                    .is_some()
+                                    {
+                                        // The model writes this input. Read as a
+                                        // value, an object in it that uses a key
+                                        // the JSON layer reserves for itself would
+                                        // not be read back as it was written, so
+                                        // the input is kept as its text, like
+                                        // input that is no JSON.
+                                        tracing::warn!(
+                                            input_bytes = accumulated_server_tool_input.len(),
+                                            "the input of a server tool uses a key the JSON layer \
+                                             reserves for itself; it is kept as its text"
+                                        );
+                                        serde_json::json!({
+                                            "partial_json": accumulated_server_tool_input
+                                        })
                                     } else {
                                         serde_json::from_str(&accumulated_server_tool_input)
                                             .unwrap_or_else(|_| serde_json::json!({

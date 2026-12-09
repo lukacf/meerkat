@@ -7,8 +7,8 @@ use futures::StreamExt;
 use meerkat_core::lifecycle::run_primitive::{ProviderParamsOverride, ProviderTag};
 use meerkat_core::schema::{CompiledSchema, SchemaError};
 use meerkat_core::{
-    AgentError, AgentEvent, AgentLlmClient, AgentLlmRequestAttempt, AssistantMessageId,
-    LlmStreamResult, Message, OutputSchema, Provider, RefusedToolArguments,
+    AgentError, AgentEvent, AgentLlmClient, AgentLlmRequestAttempt, AssistantBlock,
+    AssistantMessageId, LlmStreamResult, Message, OutputSchema, Provider, RefusedToolArguments,
     RequestAttemptAuthority, StopReason, ToolDef, Usage,
 };
 use std::sync::Arc;
@@ -460,6 +460,10 @@ impl LlmClientAdapter {
         // Completed tool calls whose arguments could not be carried into
         // their blocks. The caller answers each in place of dispatching it.
         let mut refused_tool_arguments = Vec::new();
+        // The ids of the blocks whose provider tool content was kept as its
+        // JSON text when its event arrived. Final blocks that carry such
+        // content again are settled without a second warning.
+        let mut content_kept_as_text: Vec<Option<String>> = Vec::new();
         let mut reasoning_started = false;
         let mut stop_reason = StopReason::EndTurn;
         let mut stop_detail = None;
@@ -470,7 +474,12 @@ impl LlmClientAdapter {
             self.stream_activity.fetch_add(1, Ordering::SeqCst);
             match result {
                 Ok(event) => match event {
-                    LlmEvent::AssistantOutput { blocks } => {
+                    LlmEvent::AssistantOutput { mut blocks } => {
+                        keep_final_provider_tool_content_as_text(
+                            &mut blocks,
+                            &mut content_kept_as_text,
+                        )
+                        .map_err(provider_tool_content_not_kept)?;
                         assembler = BlockAssembler::from_final_blocks(blocks);
                         reasoning_started = false;
                         // The final blocks replace what was assembled so
@@ -564,9 +573,25 @@ impl LlmClientAdapter {
                     LlmEvent::ServerToolContent {
                         id,
                         kind,
-                        content,
+                        mut content,
                         meta,
                     } => {
+                        // Content that uses a key the JSON layer reserves
+                        // for itself is kept as its JSON text before
+                        // anything carries it: the block and the published
+                        // event hold the same string.
+                        if let Some(content_bytes) =
+                            meerkat_core::ReservedJsonKey::keep_provider_tool_content_as_text(
+                                &mut content,
+                            )
+                            .map_err(provider_tool_content_not_kept)?
+                        {
+                            meerkat_core::ReservedJsonKey::warn_provider_tool_content_kept_as_text(
+                                &kind,
+                                content_bytes,
+                            );
+                            content_kept_as_text.push(id.clone());
+                        }
                         let event_id = id.clone();
                         assembler.on_server_tool_content(id, kind.clone(), content.clone(), meta);
                         self.publish(AgentEvent::ServerToolContent {
@@ -661,6 +686,52 @@ fn carried_tool_arguments(
     }
     serde_json::value::to_raw_value(args)
         .map_err(|_| RefusedToolArguments::not_json(tool_use_id, args))
+}
+
+/// Keep the provider tool content of a response's final blocks as its JSON
+/// text where it uses a key the JSON layer reserves for itself
+/// ([`meerkat_core::ReservedJsonKey::keep_provider_tool_content_as_text`]).
+///
+/// `already_warned` holds the ids of the blocks whose content was kept as
+/// text when its event arrived. A final block that carries such content
+/// again takes its id from there and is settled without a second warning;
+/// any other block kept as text here is logged once.
+fn keep_final_provider_tool_content_as_text(
+    blocks: &mut [AssistantBlock],
+    already_warned: &mut Vec<Option<String>>,
+) -> Result<(), serde_json::Error> {
+    for block in blocks {
+        let AssistantBlock::ServerToolContent {
+            id, kind, content, ..
+        } = block
+        else {
+            continue;
+        };
+        let Some(content_bytes) =
+            meerkat_core::ReservedJsonKey::keep_provider_tool_content_as_text(content)?
+        else {
+            continue;
+        };
+        match already_warned.iter().position(|warned| warned == id) {
+            Some(position) => {
+                already_warned.swap_remove(position);
+            }
+            None => meerkat_core::ReservedJsonKey::warn_provider_tool_content_kept_as_text(
+                kind,
+                content_bytes,
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Provider tool content could not be written as the JSON text it is kept
+/// as. A JSON value is always written, so this is a fault of the process,
+/// and nothing of the response is carried on.
+fn provider_tool_content_not_kept(error: serde_json::Error) -> AgentError {
+    AgentError::InternalError(format!(
+        "failed to keep provider tool content as its JSON text: {error}"
+    ))
 }
 
 struct LlmClientAdapterAttempt {

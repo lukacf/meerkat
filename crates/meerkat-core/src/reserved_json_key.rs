@@ -7,7 +7,10 @@
 //! its way back, or cannot be read back at all. JSON from outside is checked
 //! for such a key where it enters, before it is parsed: a request at a
 //! surface, an input at the runtime's admission, and what a model or a tool
-//! server writes that is kept as a free value.
+//! server writes that is kept as a free value. What a provider returns for a
+//! tool it runs itself cannot be refused, since the turn it belongs to has
+//! happened: such content is kept as its JSON text
+//! ([`ReservedJsonKey::keep_provider_tool_content_as_text`]).
 //!
 //! The check is the walk that tool-call arguments are checked with
 //! ([`crate::ToolArgumentsRefusal`]): one pass over the text or the value,
@@ -17,6 +20,8 @@ use std::fmt;
 
 use serde::Serialize;
 use serde_json::Value;
+
+use crate::types::ServerToolKind;
 
 /// The namespace of object keys the JSON layer reserves for itself.
 pub const RESERVED_JSON_KEY_NAMESPACE: &str = "$serde_json::private::";
@@ -58,6 +63,49 @@ impl ReservedJsonKey {
     pub fn in_serialized<T: Serialize + ?Sized>(value: &T) -> Option<Self> {
         let text = serde_json::to_vec(value).ok()?;
         Self::in_request_bytes(&text)
+    }
+
+    /// Keep provider tool content that uses such a key as its JSON text.
+    ///
+    /// The content of a tool that a provider runs itself is kept with the
+    /// session as a free value, and it is written by the provider or, for
+    /// such a tool's input, by the model. With such a key the value would
+    /// not be read back as it was written. It is replaced by the JSON text
+    /// it is written as, in a string: nothing of it is lost, and whatever
+    /// reads the session later finds a string.
+    ///
+    /// Returns the size of that text in bytes when the content was
+    /// replaced, and `None` when it holds no such key. It logs nothing:
+    /// [`Self::warn_provider_tool_content_kept_as_text`] is the warning
+    /// for it.
+    pub fn keep_provider_tool_content_as_text(
+        content: &mut Value,
+    ) -> Result<Option<usize>, serde_json::Error> {
+        if Self::in_json_value(content).is_none() {
+            return Ok(None);
+        }
+        let text = serde_json::to_string(content)?;
+        let content_bytes = text.len();
+        *content = Value::String(text);
+        Ok(Some(content_bytes))
+    }
+
+    /// Log that provider tool content was kept as its JSON text
+    /// ([`Self::keep_provider_tool_content_as_text`]): the kind of tool and
+    /// the size of the text, and nothing that the provider or the model
+    /// wrote.
+    pub fn warn_provider_tool_content_kept_as_text(kind: &ServerToolKind, content_bytes: usize) {
+        let tool = match kind {
+            ServerToolKind::WebSearch => "web_search",
+            ServerToolKind::GoogleSearch => "google_search",
+            ServerToolKind::ProviderNative { .. } => "provider_native",
+        };
+        tracing::warn!(
+            tool,
+            content_bytes,
+            "provider tool content uses a key the JSON layer reserves for itself; it is kept \
+             as its JSON text"
+        );
     }
 }
 
@@ -249,6 +297,48 @@ mod tests {
         let unwritable = std::collections::BTreeMap::from([((1_u8, 2_u8), "x")]);
         assert!(serde_json::to_vec(&unwritable).is_err());
         assert_eq!(ReservedJsonKey::in_serialized(&unwritable), None);
+    }
+
+    /// Provider tool content with such a key becomes the JSON text it is
+    /// written as, in a string, and that text reads as the content again.
+    /// Content without one is left as the value it is.
+    #[test]
+    fn provider_tool_content_with_a_reserved_key_becomes_its_json_text() {
+        for content in [
+            serde_json::json!({ "query": "x", "$serde_json::private::RawValue": "{}" }),
+            serde_json::json!({ "!query": "x", "$serde_json::private::RawValue": "{}" }),
+            serde_json::json!({ "results": [{ "$serde_json::private::Other": 1 }] }),
+        ] {
+            let written = serde_json::to_string(&content).expect("a value is written as text");
+            let mut kept = content.clone();
+            assert_eq!(
+                ReservedJsonKey::keep_provider_tool_content_as_text(&mut kept)
+                    .expect("a value is written as text"),
+                Some(written.len()),
+                "{content}"
+            );
+            assert_eq!(kept, Value::String(written.clone()), "{content}");
+            // A second pass finds a string and leaves it.
+            assert_eq!(
+                ReservedJsonKey::keep_provider_tool_content_as_text(&mut kept)
+                    .expect("a string is left as it is"),
+                None,
+                "{content}"
+            );
+            assert_eq!(kept, Value::String(written), "{content}");
+        }
+
+        for text in TEXTS_WITHOUT_A_RESERVED_KEY {
+            let content: Value = serde_json::from_str(text).expect("the text parses");
+            let mut kept = content.clone();
+            assert_eq!(
+                ReservedJsonKey::keep_provider_tool_content_as_text(&mut kept)
+                    .expect("a value without the key is left as it is"),
+                None,
+                "{text}"
+            );
+            assert_eq!(kept, content, "{text}");
+        }
     }
 
     #[test]

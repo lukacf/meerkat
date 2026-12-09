@@ -542,6 +542,26 @@ them.
   transition pairs across Idle, Attached and Running without changing the
   terminal outcomes returned by ordinary dispatch.
 
+- A released member whose next wake arrives while its previous session is
+  still ending is woken. A release (`MobHandle::release_member`, the
+  `mob_release_member` tool) answers once the member's registration is
+  closed, and the member's session actor ends a moment later; until then
+  its agent holds the session's identity. A wake in that stretch, such as a
+  scheduled delivery to a member that had just been released, restored the
+  member cold: its build was refused with `Session identity already active`,
+  the member was left Broken, and every later wake of it answered that
+  recorded failure. A scheduled delivery answered `DeliveryRepairDeferred`,
+  a retry of it met the same refusal, and only a restart of the process
+  brought the member back. The restore now waits for the previous session
+  actor to end before it reads the session. The wait has a bound, a
+  retirement's budget of 30 seconds. A restore still waiting there, on a
+  wake or at a mob's start, ends for a retry: the wake's caller gets the
+  retryable `ResumeGateUnavailable` refusal (`WakeTimedOut` when the mob's
+  wake bound, `MobBuilder::with_member_wake_timeout`, ends first), a start
+  goes on and answers, a warning names the member and the session, and the
+  member stays Dormant with no restore failure recorded: its next wake asks
+  again. In 0.9.21 and earlier.
+
 - A `delegate` whose helper finished its turn no longer loses the result
   when the helper's retirement is slow. The call waits for that retirement
   only as long as its own wait allows (its wait, plus the time it gives a

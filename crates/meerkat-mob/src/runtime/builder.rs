@@ -15315,6 +15315,40 @@ async fn apply_member_restore_step(
     apply_member_restore_plan(ctx, commit, successors, &candidate.entry, plan).await
 }
 
+/// Join the exit of the session actor that a release, a retirement or a stop
+/// of the member removed in this process, before the member's durable
+/// session `bridge_session_id` is resumed. In a process that removed no
+/// actor of the session (a boot) the service retains none and the join
+/// returns at once, as it does on a service that retains no removed actor.
+///
+/// The join is bounded by a retirement's whole budget
+/// ([`super::provisioner::MEMBER_RETIRE_TOTAL_TIMEOUT`]), the time the
+/// removal itself was given. `Some(reason)` says the actor was still ending
+/// at the bound: the member's restore ends retryable
+/// ([`RetryableRestoreCause::RestoreUnavailable`]) with no resume verdict
+/// read and nothing provisioned, and the member's next wake joins the exit
+/// again. A wake holds its member's effect slot while it waits here, and
+/// nothing of the mob's actor.
+#[cfg(feature = "runtime-adapter")]
+async fn previous_session_actor_still_ending(
+    session_service: &dyn MobSessionService,
+    bridge_session_id: &SessionId,
+) -> Option<String> {
+    let bound = super::provisioner::MEMBER_RETIRE_TOTAL_TIMEOUT;
+    tokio::time::timeout(
+        bound,
+        session_service.await_removed_actor_exit(bridge_session_id),
+    )
+    .await
+    .is_err()
+    .then(|| {
+        format!(
+            "the previous session actor of durable session '{bridge_session_id}' was still \
+             ending after {bound:?}; the session is resumed once it has ended"
+        )
+    })
+}
+
 /// Restore one member up to and including its provision, writing nothing
 /// another member's restore reads. Its MobMachine inputs are applied to its
 /// own fork of `base`; the plan says what its turn writes.
@@ -15775,9 +15809,26 @@ async fn restore_resumed_member_body(
         row_tool_overrides,
     };
 
-    let outcome = if matches!(entry.member_ref, MemberRef::Session { .. })
-        && session_service.supports_persistent_sessions()
-    {
+    let persistent_session = matches!(entry.member_ref, MemberRef::Session { .. })
+        && session_service.supports_persistent_sessions();
+    // A release, a retirement and a stop of the member answer once its
+    // registration is closed. The session actor they removed ends afterwards,
+    // and until its task has ended its agent still holds the session's
+    // identity claim: a restore that built the session in that stretch (the
+    // wake of a member released a moment earlier) was refused the identity
+    // with no live session to adopt. The restore joins that exit first, before
+    // it reads the session's resume verdict.
+    let previous_actor_still_ending = if persistent_session {
+        previous_session_actor_still_ending(session_service.as_ref(), &bridge_session_id).await
+    } else {
+        None
+    };
+    let outcome = if let Some(reason) = previous_actor_still_ending {
+        SeatedMemberRestoreOutcome::Retryable {
+            reason,
+            cause: RetryableRestoreCause::RestoreUnavailable,
+        }
+    } else if persistent_session {
         use super::session_service::ResumeRejectionKind;
 
         // Typed observation FIRST: Active and Revivable both flow into the

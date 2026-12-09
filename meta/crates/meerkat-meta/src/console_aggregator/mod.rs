@@ -4103,6 +4103,15 @@ impl MetaConsoleAggregator {
         }
     }
 
+    /// Ask for a forced pass over the session history of every member of
+    /// every registered runtime, and wait for them. A pass over a session
+    /// nothing moved in since its last complete pass reads its member's
+    /// status and the session's committed boundary, and ends: it reads no
+    /// document. Every other pass reads its session's document and projects
+    /// it. A session is read in full again after a restart, after its
+    /// runtime is registered again, and after
+    /// [`Self::clear_timeline_frames`]; and a pass reads in full by itself
+    /// where frames of its member went from the log.
     pub async fn refresh_session_history(&self) -> ConsoleLogResult<()> {
         let runtime_keys = self
             .inner

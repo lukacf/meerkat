@@ -567,6 +567,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   steward runs under that ceiling, and a value the gateway refuses
   (anything but a positive integer) fails `meta/init`. The hygienist is
   parked, so its ceiling travels on its disabled form and nothing reads it.
+- `MetaConsoleAggregator::refresh_session_history` no longer reads the
+  document of a session nothing moved in since its last complete pass:
+  its pass over such a session reads the member's status and, before
+  and after it, the session's committed boundary (two bounded reads of
+  the runtime store, as many as a complete pass made), and ends, as
+  described under Fixed. A host that needs a session read in full
+  although nothing moved has three ways, none of which leaves both the log
+  and the registration as they are: a restart of the process; a new
+  registration of the runtime (`unregister_runtime`, then registering it
+  again), since what a registration's passes keep goes with it; and
+  `clear_timeline_frames`, which removes the stored frames of the default
+  mob with what the passes keep, after which the passes store the history
+  again. A log that lost frames of a member needs none of them: the next
+  pass that the method, a request for the member's newest page or an event
+  at the end of a stretch of the session asks for notices it, reads the
+  session in full and stores the missing history again. No call repairs a
+  frame whose payload was rewritten in place under its key, before this
+  change or after it.
 
 ### Fixed
 
@@ -786,19 +804,108 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   pass of the session in flight, or the wait after one, asks nothing of it,
   so such a change can wait one sweep more, about ten seconds after the
   pass before it ended.
-  What stands: every pass still builds the whole list of a session's
-  settled appends and writes it into each notice snapshot; a session that
-  left the cache of 16 sessions is scanned again from its stored frames;
-  the first pass of a session after a gateway start asks about each
-  recorded append once; and a commit to the Console log by a connection
-  other than the gateway's (a truncating checkpoint, ANALYZE, optimize,
-  VACUUM or a write from outside) still makes every session's pass run
-  again, now no more often than the floor allows. One change in what the
-  Console shows: a notice whose append a pass read as final stays settled
-  until its runtime is registered again or the gateway restarts, where a
-  later read that could not answer (a degraded session, a failed store
-  read, a governed input whose result may no longer be disclosed) used to
-  turn it provisional again.
+  What stands: every pass that reads its session still builds the whole
+  list of the session's settled appends and writes it into each notice
+  snapshot; a session that left the cache of 16 sessions is scanned again
+  from its stored frames; and the first pass of a session after a gateway
+  start asks about each recorded append once. A pass over a session
+  nothing moved in, and what a commit to the Console log by a connection
+  other than the gateway's costs, are the next two entries. One change in
+  what the Console shows: a notice whose append a pass read as final stays
+  settled until its runtime is registered again or the gateway restarts,
+  where a later read that could not answer (a degraded session, a failed
+  store read, a governed input whose result may no longer be disclosed)
+  used to turn it provisional again.
+
+- Console: a pass over a member's session history that finds nothing of
+  the session moved since its last complete pass no longer reads the
+  session. A read of a member's newest timeline page asks for such a pass
+  once the newest history frame the log holds of the member is two seconds
+  old, and so does every event that ends a stretch of the member's session
+  (the end or failure of a run or of an extraction, a truncated stream, a
+  completed compaction, a committed transcript rewrite). Each of them read
+  the session's whole document and projected it again, to find that the
+  Console log already held its frames: work that grew with the session and
+  was done again at every such read and event, also for a member that had
+  been idle since the pass before. A client that asks for a member's
+  newest page in a loop kept the gateway reading that session.
+  Such a pass now reads the member's status and ends there, with no read
+  of the session's document and no page of the member's stored frames,
+  when the member is settled and all of this holds: the session's
+  committed boundary is the one the last complete pass read, and still is
+  after the status has answered; the Console log holds no notice, answer
+  or boundary append of the session after the ones that pass verified;
+  every boundary append the log holds for the session was read on a
+  finalized input, and the notice snapshot published last names each of
+  them settled; and no earlier pass left the read of the settled member
+  owed. It reads the committed boundary twice, as a complete pass did.
+  Read as before: a session with a boundary append that can still settle;
+  a member that is not settled, or whose status is not read because an
+  earlier read of it did not answer; a session that was committed while
+  the pass asked for the status; the first pass of a session after a
+  gateway start, after its runtime is registered again and after the
+  session left the cache of 16 sessions; the pass after the Console log
+  was cleared or a mob's frames were removed from it, and after a commit
+  to it by another connection that took a frame of the member (the next
+  entry); a session of a runtime with no durable runtime store, where
+  nothing says whether the session committed; and the passes that a sweep
+  or any other event asks for, a delivery during a run among them.
+  A pass that ends this way stores no frame and does not refresh the time
+  of the session's history watermark, and a session whose document cannot
+  be read is reported by the next pass that reads it. A session that
+  changes with no event is found by the next sweep, as before.
+
+- Console: a commit to the SQLite Console log by a connection other than
+  the gateway's (a truncating checkpoint, ANALYZE, optimize, VACUUM, a
+  write from outside) no longer makes a session history pass read its
+  member's stored frames from the first, and no longer fails a pass it
+  falls into. A pass keeps what it read of a member's frames and its
+  place in them, and reads only behind that place while the log's
+  revision stands. The SQLite log's revision holds the file's data
+  version, which moves at every commit of another connection, whatever
+  that commit stored: at each one a pass dropped what it kept and read
+  every frame the member ever stored again, and a commit that fell
+  between two of a pass's reads of the revision failed the pass (`retry
+  required` in the gateway's log) to be run again. Beside a writer that
+  commits every second, the passes over a member with tens of thousands
+  of frames did little else.
+  A pass that finds the revision moved now asks the log how many frames
+  of the member it holds up to the place, which the member's index
+  answers alone, and whether the frame it keeps as its anchor is still
+  stored at its cursor. The log gives a new frame a cursor above every
+  cursor it gave before, so an equal count says that no frame below the
+  place went, and the pass keeps its place and reads the frames behind
+  it. A lower count can be the gateway's own removal of a streamed
+  block's delta rows, which moves no revision: the pass then counts the
+  member's frames that are no delta rows, and keeps its place when those
+  all stand. In every other case it reads from the first as before: a
+  frame of the member went, the log was cleared or a mob's frames were
+  removed through the gateway, the anchor's frame is gone or stored at
+  another cursor (a log that names no mob gives its cursors out again
+  once it is cleared, also by another holder of its file), the gateway
+  started, or the log is a host's own store that does not count. The
+  counts are read on a blocking thread, as the pages are.
+  Not told apart by the count and the anchor, where every commit of
+  another connection used to cost the place: frames that another holder
+  of the file clears and stores again under the same keys at the same
+  cursors, and a frame it rewrites in place. The gateway's own in-place
+  updates touch a send's records only, which a pass does not read.
+  The search for a member's stored witness keeps its own mark by the
+  revision and is unchanged: for a session with no stored witness and no
+  live member it still reads the member's frames from the first after
+  such a commit.
+  For the author of a host store: the new provided method
+  `ConsoleLogStore::member_frames_through` lets a store whose
+  `history_prefix_revision` moves more often than frames go keep its
+  passes in place, by answering how many frames of one member it holds at
+  or below a cursor (with the member's streamed delta rows, and without
+  them when a pass asks a second time because the first count was lower)
+  and nothing once frames were removed or cursors given out again through
+  it since the revision the pass names (the pass also reads the frame it
+  keeps as its anchor by its key, as before), while a store that keeps
+  the default answers nothing and is read from the first at every moved
+  revision, as before.
+
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made

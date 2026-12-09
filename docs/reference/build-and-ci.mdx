@@ -925,7 +925,9 @@ runs locally: `make workflow-lint`.
 
 `scripts/install-actionlint.sh` installs the one release the check runs,
 verified against a pinned sha256, on Linux and macOS; without that binary the
-target fails and says so.
+target fails and says so. The lint script needs Bash 4 or newer (it reads the
+files with `mapfile`) and refuses an older one the same way: on macOS, where
+`/bin/bash` is 3.2, a newer bash has to come first in `PATH`.
 
 What the lint does not read: the steps inside a composite action (the linter
 checks an action's metadata and the inputs passed to it); `run:` scripts

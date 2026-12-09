@@ -1541,9 +1541,9 @@ async fn an_event_that_names_no_request_ends_no_call_over_legacy_sse() {
 }
 
 /// The legacy SSE transport decodes the data of every event, whatever its
-/// kind. An answer that uses a reserved key ends its call there too when it
-/// comes in an event of a kind that is not the protocol's: it is not decoded
-/// for being of another kind.
+/// kind. An answer that uses a reserved key and comes in an event of a kind
+/// that is not the protocol's is not decoded either, and ends its call the
+/// same way.
 #[tokio::test]
 async fn an_answer_that_uses_a_reserved_key_ends_its_call_in_an_event_of_another_kind() {
     every_answer_ends_its_call_on(Road::LegacySseOtherKind, keyed_tools()).await;
@@ -1563,8 +1563,8 @@ async fn an_event_of_another_kind_that_names_no_request_ends_no_call_over_legacy
 
 /// As before, over legacy SSE: an event of another kind that uses no
 /// reserved key is a message when its data decodes as one, and is passed
-/// over without a word when it does not. Such an event is not this
-/// transport's to judge, so it ends no call, even where its data has the
+/// over without a word when it does not. Nothing says that such an event
+/// was meant as a message, so it ends no call, even where its data has the
 /// shape of an answer.
 #[tokio::test]
 async fn an_event_of_another_kind_without_a_reserved_key_is_read_as_before_over_legacy_sse() {

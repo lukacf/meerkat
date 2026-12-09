@@ -5079,6 +5079,149 @@ default_binding = "local"
         Ok(())
     }
 
+    /// One route behind the gateway's walk that answers the JSON body it
+    /// was handed and counts that it ran, as a route of a host's own
+    /// application would. `limit` is the body limit the route's router
+    /// sets for itself, where it sets one.
+    fn echo_behind_the_walk(
+        limit: Option<usize>,
+    ) -> (axum::Router, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let handled = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&handled);
+        let router = axum::Router::new().route(
+            "/echo",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let counted = std::sync::Arc::clone(&counted);
+                async move {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    body
+                }
+            }),
+        );
+        let router = match limit {
+            Some(limit) => router.layer(axum::extract::DefaultBodyLimit::max(limit)),
+            None => router,
+        };
+        (
+            crate::reserved_json_keys::refusing_reserved_json_keys(router),
+            handled,
+        )
+    }
+
+    /// POST `text` as a JSON body to the echo route, in one piece or in
+    /// pieces of 64 KiB, and answer the status and the answer's bytes.
+    async fn post_echo(router: &axum::Router, text: &str, in_pieces: bool) -> (u16, Vec<u8>) {
+        use tower::ServiceExt as _;
+
+        let body = if in_pieces {
+            let pieces: Vec<Result<axum::body::Bytes, std::io::Error>> = text
+                .as_bytes()
+                .chunks(64 * 1024)
+                .map(|piece| Ok(axum::body::Bytes::copy_from_slice(piece)))
+                .collect();
+            axum::body::Body::from_stream(futures::stream::iter(pieces))
+        } else {
+            axum::body::Body::from(text.to_string())
+        };
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/echo")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .expect("a request");
+        let response = router.clone().oneshot(request).await.expect("an answer");
+        let status = response.status().as_u16();
+        let answer = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the answer's body");
+        (status, answer.to_vec())
+    }
+
+    /// A JSON body longer than the walk buffers is passed on whole: a route
+    /// that takes a longer body is handed it byte for byte, in one piece or
+    /// in many.
+    #[tokio::test]
+    async fn the_reserved_key_walk_of_the_http_door_passes_a_longer_clean_body_on_whole() {
+        let (router, handled) = echo_behind_the_walk(Some(8 * 1024 * 1024));
+        let body = format!(
+            r#"{{"text":"{}","more":[1,2,{{"deep":"café ü"}}]}}"#,
+            "x".repeat(3 * 1024 * 1024)
+        );
+        for in_pieces in [false, true] {
+            let (status, answer) = post_echo(&router, &body, in_pieces).await;
+            assert_eq!(status, 200, "in pieces: {in_pieces}");
+            assert!(
+                answer == body.as_bytes(),
+                "in pieces: {in_pieces}: the handler is handed the body whole ({} of {} bytes)",
+                answer.len(),
+                body.len()
+            );
+        }
+        assert_eq!(handled.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Where a route takes a longer body, the walk follows the body to its
+    /// end as it passes: a reserved key anywhere in it, in front of the
+    /// walk's own limit or behind it, ends the body, so its handler is
+    /// never handed it. The answer names the namespace and holds nothing of
+    /// the body. Under the default limit such a body is its route's to
+    /// answer, as too large.
+    #[tokio::test]
+    async fn the_reserved_key_walk_of_the_http_door_follows_a_longer_body_to_its_end() {
+        let padding = " ".repeat(3 * 1024 * 1024);
+        let long_text = "x".repeat(3 * 1024 * 1024);
+        let object = r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#;
+        let bodies = [
+            (
+                "the key in front of the walk's limit, a long text behind it",
+                format!(r#"{{"first":{object},"text":"{long_text}"}}"#),
+            ),
+            (
+                "the key behind a long text",
+                format!(r#"{{"text":"{long_text}","last":{object}}}"#),
+            ),
+            (
+                "the key behind padding",
+                format!(r#"{padding}{{"wrapped":[1,{object}]}}"#),
+            ),
+        ];
+
+        let (router, handled) = echo_behind_the_walk(Some(8 * 1024 * 1024));
+        for (case, body) in &bodies {
+            for in_pieces in [false, true] {
+                let (status, answer) = post_echo(&router, body, in_pieces).await;
+                let said = String::from_utf8_lossy(&answer).into_owned();
+                let start: String = said.chars().take(200).collect();
+                assert_eq!(status, 400, "{case}, in pieces: {in_pieces}: {start}");
+                assert!(
+                    said.contains("a key that begins with `$serde_json::private::`"),
+                    "{case}, in pieces: {in_pieces}: the answer names the namespace: {start}"
+                );
+                assert!(
+                    !said.contains("private-notes") && !said.contains("RawValue"),
+                    "{case}, in pieces: {in_pieces}: the answer holds nothing of the body"
+                );
+            }
+        }
+        assert_eq!(
+            handled.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no handler is handed a body with a reserved key"
+        );
+
+        let (router, handled) = echo_behind_the_walk(None);
+        for (case, body) in &bodies {
+            for in_pieces in [false, true] {
+                let (status, _answer) = post_echo(&router, body, in_pieces).await;
+                assert_eq!(
+                    status, 413,
+                    "{case}, in pieces: {in_pieces}: under the default limit the route answers"
+                );
+            }
+        }
+        assert_eq!(handled.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     /// A host that serves the reference routes itself, on a listener of its
     /// own, has the same walk in front of them as a gateway's listener: a
     /// request whose JSON body uses a key that begins with

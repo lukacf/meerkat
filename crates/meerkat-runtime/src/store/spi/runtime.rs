@@ -1235,10 +1235,14 @@ impl SpiRuntimeStore {
                     .join(", ")
             );
             for id in &stray {
-                match self.realm.cell(id).try_lock() {
+                match self.realm.cell(id).try_lock_owned() {
                     Ok(mut state) => {
                         self.realm
                             .poison_scope(&mut state, ScopePoisonCause::StrayTouch, &cause);
+                        // Through the realm's record, as every scope a call
+                        // holds: a call that queued for this one meanwhile
+                        // is handed it where it can run.
+                        self.realm.handoff().release(vec![state], None);
                     }
                     Err(_) => return Err(self.realm.poison_all(cause)),
                 }

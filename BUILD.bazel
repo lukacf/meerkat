@@ -768,6 +768,7 @@ test_suite(
         "//crates/meerkat-machine-schema:draining_registration_fence_test",
         "//crates/meerkat-machine-schema:durable_decision_machine_test",
         "//crates/meerkat-machine-schema:empty_resume_keep_inputs_test",
+        "//crates/meerkat-machine-schema:finite_switch_native_priority_test",
         "//crates/meerkat-machine-schema:forked_participant_lifecycle_machine_test",
         "//crates/meerkat-machine-schema:generation_guard_call_sites_test",
         "//crates/meerkat-machine-schema:gpt_live_authority_contract_test",

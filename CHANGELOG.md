@@ -995,6 +995,7 @@ them.
 
 ### Fixed
 
+- Finite model-switch approval refusals retain their existing priority over scoped conflicts, with explicit disjoint guards and native and bounded model-check regression controls.
 - Reject lossy phase/data guard lowering and align the admission and archive models with existing Rust behavior.
 - A mob can resume after a host is revoked and bound again, or after any later
   bind attempt for that host. Previously, the next start could refuse recovery
@@ -1176,9 +1177,12 @@ them.
   no longer runs. One answer can come later than before: when the helper is
   gone before the cancelled turn's end has reached the call, the call answers
   when that end is delivered or when its own wait ends, where before it gave
-  up on that end a quarter of a second after the helper was gone. A finished
-  turn whose end reaches the call in the very instant its own wait ends is
-  answered as a result too.
+  up on that end a quarter of a second after the helper was gone. What
+  reaches the call in the very instant its own wait ends is its answer too:
+  a finished turn is answered as a result, a failed turn as its failure, and
+  a run that ended at its limit with the end its helper came to. Before, the
+  call answered `reason: max_run_elapsed` in that instant, and what had
+  reached it was in no log.
 
 - A `delegate` that returns its helper's result with the helper's end still
   under way (`helper: "end_pending"`) no longer waits for the record of the
@@ -1240,14 +1244,19 @@ them.
   record, so the change takes no session slot and frees none. A release of
   the dormant member finds nothing to release, and once a wake has bound
   the kept session the member serves but its release keeps answering the
-  retryable refusal (`MobError::LifecycleOperationPending`) until the member
-  is retired or the process restarts; a registration reload does not change
-  that. A member woken again on its live session can be released as before,
-  unless that wake itself ended at the wake bound. A route a host registered
-  to the member's inbox in another namespace is not closed. A run that was
-  queued while the mob was stopped starts when the resume releases the
-  mob's run starts, which can be before the member's next wake; it runs
-  once.
+  retryable refusal (`MobError::LifecycleOperationPending`) until the
+  process restarts or Core retires the member, which ends its session as
+  any member's; a registration reload does not change that. Meta's `retire`
+  and scoped retire of an identity release the member, so they answer the
+  retryable refusal at every call for it. Every declared apply path that
+  waits for the member to be idle is answered deferred for it, and a role
+  move's hold keeps the member's run starts held meanwhile. A restart of
+  the process clears it. A member woken again on its live session can be
+  released as before, unless that wake itself ended at the wake bound. A
+  route a host registered to the member's inbox in another namespace is not
+  closed. A run that was queued while the mob was stopped starts when the
+  resume releases the mob's run starts, which can be before the member's
+  next wake; it runs once.
 
 - A durable host could stop making progress when many operations ended at
   once. An operation's end waited for its durable write on a runtime worker

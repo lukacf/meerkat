@@ -15478,6 +15478,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "held_effort_not_refused" {
                 target_reasoning_effort != Some(TargetReasoningEffortVerdict::Refused)
             }
+            // Preserve the earlier approval arms' first-match priority. The
+            // baseline and reason boundaries must still reach scoped conflict.
+            guard "approval_unavailable_not_selected" {
+                !(self.model_routing_baseline_model != None
+                    && requires_approval && !approval_available)
+            }
+            guard "approval_denial_not_selected" {
+                !(requires_approval && approval_available && approval_denied
+                    && approval_reason != None)
+            }
             guard "scoped_conflict" {
                 self.model_routing_turn_override_id != None
                 || self.model_routing_operation_override_id != None

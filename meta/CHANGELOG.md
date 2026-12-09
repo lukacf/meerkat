@@ -1832,6 +1832,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A read of a Meta document on a host store realm lets its scope go the way
   a write does. A call queued behind such a read is no longer left behind a
   task that ended the read and then blocked its worker thread.
+- An agent that misses the five seconds of its readiness check at a mob
+  start or an explicit resume is no longer left broken until a restart
+  (Core's changelog has the detail), with limits that show here: once a
+  wake has bound the session kept for such an agent, `meta/retire` and a
+  scoped retire of the identity, which release its member, answer their
+  retryable refusal (`-32052`, and `Retire(IdentityWakeRetryable)` for the
+  scoped retire) at every call for it, and a roster declaration that waits
+  for the agent to be idle (a label or runtime mode restamp, a role move or
+  rotation, a fresh life) is answered deferred at every pass for it; a
+  restart of the process clears it.
 - A candidate launch settles no promotion. Its steward was told of the end
   of a gate as any launch's is, so a gate whose deadline passed while a
   candidate ran expired the promotion in the store of the launch the

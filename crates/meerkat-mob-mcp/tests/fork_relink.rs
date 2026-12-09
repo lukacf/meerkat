@@ -5279,26 +5279,33 @@ const STORED_MEMBER_RESUME_STACK_CHILD_TEST: &str =
 /// This scenario has a target of its own, above the other scenarios', because
 /// its path is the longest here: the state's resume of the mob, the mob
 /// builder's resume and its reconciliation run beneath the member's restore.
-/// What is left on that path is not a callee's future held by value, which a
-/// frame of its own takes off it: it is the poll frames of those long bodies
-/// themselves, and at opt-level 0 every temporary of a body has its own stack
-/// slot. In a debug build of this package alone (`cargo test -p
-/// meerkat-mob-mcp --test fork_relink`) the scenario needs 1,519,616 bytes
-/// (1,515,520 overflows, in the member's provision), 24,576 under this target
-/// and 53,248 under the budget. It needed 2,650,112, more than the 2 MiB an
-/// embedding host gives its tokio runtime, before the restore's steps and
-/// the builder's resume were built in frames of their own.
+/// At opt-level 0 every temporary of a body has its own stack slot, and a
+/// future awaited in place is held by value in the frame of the body that
+/// awaits it, whether or not that await is on the path. In a debug build of
+/// this package alone (`cargo test -p meerkat-mob-mcp --test fork_relink`)
+/// the scenario needs 1,306,624 bytes (1,302,528 overflows, in the recovery
+/// of the session's durable tail that the member's resume verdict runs),
+/// 237,568 under this target and 266,240 under the budget. It needed
+/// 2,650,112, more than the 2 MiB an embedding host gives its tokio runtime,
+/// before the restore's steps and the builder's resume were built in frames
+/// of their own.
 ///
-/// One page of the need is not this row's cure's: the cure left 1,515,520,
-/// and the changes to the mob crate that landed between main's commits
-/// 826f78dc1c and 47c318b402 put 4,096 bytes more on this path (the builder's
-/// start is among them). The wake and the restart re-link did not move.
+/// At main's commit 0cb67f42ca it needed 1,552,384, 8,192 past this target,
+/// and overflowed in the member's provision. Four frames beneath that point
+/// held eight futures by value, all but one of them of work that is not on
+/// this path: the three arms of the resume preparation's advance, the
+/// peer-only arm of the provisioner, the two endpoint journal appends of the
+/// reconciliation, and the placed carrier cleanup and the flow run seeding
+/// of the builder's start. They are built in frames of their own now. This
+/// target was left where it was, so the scenario keeps the 237,568 bytes
+/// under it; a later change may lower it toward the need.
 ///
 /// A change that takes the need past this target has spent headroom the
 /// budget row cannot see: take the growth off the path where it arose, or
 /// raise this target in the same change and say what the headroom was spent
-/// on. Splitting the long bodies on this path into steps built in their own
-/// frames lowers the need, and this target with it.
+/// on. What is left on the path is the poll frames of its long bodies, with
+/// the values they move and the futures they still await in place; building
+/// those in frames of their own lowers the need further.
 const STORED_MEMBER_RESUME_STACK_HEADROOM_TARGET: usize = 1_544_192;
 /// The worker stack, 1.5 MiB, that the stack-budget tests give their child
 /// processes. It is below the 2 MiB an embedding host gives its tokio

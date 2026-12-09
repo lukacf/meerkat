@@ -889,20 +889,33 @@ impl SessionActorMaterializationRoute {
         self,
         prepared: &meerkat_runtime::PreparedSessionMaterialization,
     ) -> Result<Self, SessionError> {
+        // Each arm's advance is built in a frame of its own. Awaited in
+        // place, the three futures were held by value in this function's
+        // frame, which lies beneath the store read the advance makes: a
+        // deep point of a member's provision at opt-level 0.
         match self {
             Self::Fresh => Ok(Self::Fresh),
             Self::Resume { preparation } => Ok(Self::Resume {
-                preparation: preparation.advance_after_machine_prepare(prepared).await?,
+                preparation: meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    preparation.advance_after_machine_prepare(prepared)
+                })
+                .await?,
             }),
             Self::Revivable {
                 authorization,
                 preparation,
             } => Ok(Self::Revivable {
                 authorization,
-                preparation: preparation.advance_after_machine_prepare(prepared).await?,
+                preparation: meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    preparation.advance_after_machine_prepare(prepared)
+                })
+                .await?,
             }),
             Self::AttachedActorRecovery { preparation } => Ok(Self::AttachedActorRecovery {
-                preparation: preparation.advance_after_machine_prepare(prepared).await?,
+                preparation: meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    preparation.advance_after_machine_prepare(prepared)
+                })
+                .await?,
             }),
         }
     }

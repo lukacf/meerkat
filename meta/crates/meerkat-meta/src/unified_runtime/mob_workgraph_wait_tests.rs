@@ -5516,71 +5516,68 @@ struct KeyFormsWake {
 }
 
 /// A member owner key reaches the member the lane judged, or nobody,
-/// whatever form its id takes. A lane's delivery reads a key's id in both
-/// forms a member id has (a name, and the name's encoding), and so does its
-/// answer of who can hold work under the key. In the launch mob and in a
-/// second mob the host serves, one item is claimed under each form of id: a
-/// name that is no member id, an encoded id and a marked id that is no
-/// encoding. For each, a member private to a person is seated where another
-/// reading of the id than the delivery's would land. The wake reaches the
-/// shared member the id names, or nobody: where the id's two readings are
-/// two members nobody is woken, a shared member seated under a marked id
-/// that is no encoding is reached by no delivery of the lane, and no member
-/// private to a person takes a turn in any case.
+/// whatever form its id takes: what the waits of the row's cases came to
+/// through `lane`, and what the row wants of them.
 ///
-/// Every wait is opened before any is read: the waits end at their
-/// deadlines while the later ones are opened, and the requests the members'
-/// model was sent are read once for all of them, when it is sent nothing
-/// more.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_member_key_reaches_the_member_it_was_judged_for_or_nobody_in_every_form_of_its_id() {
-    let launch_definition = definition("keyed-holder-forms");
+/// A lane's delivery reads a key's id in both forms a member id has (a
+/// name, and the name's encoding), and so does its answer of who can hold
+/// work under the key. In the mob of `lane` one item is claimed under each
+/// form of id: a name that is no member id, an encoded id and a marked id
+/// that is no encoding. For each, a member private to a person is seated
+/// where another reading of the id than the delivery's would land. The wake
+/// reaches the shared member the id names, or nobody: where the id's two
+/// readings are two members nobody is woken, a shared member seated under
+/// a marked id that is no encoding is reached by no delivery of the lane,
+/// and no member private to a person takes a turn in any case.
+///
+/// Every wait is opened before the first of them ends: the members' model
+/// answers eight sessions at a time, and a seat that finds all eight busy
+/// fails, so no member is seated while wakes are delivered. The requests
+/// the model was sent are then read once for all the waits, when it is sent
+/// nothing more.
+async fn wakes_of_every_form_of_a_keys_id(
+    slug: &str,
+    lane: Lane,
+) -> (Vec<KeyFormsWake>, Vec<KeyFormsWake>) {
+    let launch_definition = definition(slug);
     let launch_id = launch_definition.id.clone();
     let stored = StoredHost::of(launch_definition);
     let model = Arc::new(Scripted::default());
     let launch = launched(&stored, &launch_id, &model, Speaks::ForTheComposition).await;
-    let second = second_mob(&launch.host, definition("keyed-holder-forms-second")).await;
+    let second = second_mob(&launch.host, definition(&format!("{slug}-second"))).await;
     let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
         .expect("the second mob has a realm")
         .expect("the launch's store has a WorkGraph");
+    let (mob, mob_id, service) = match lane {
+        Lane::OfTheLaunchMob => ("launch", &launch_id, &launch.workgraph),
+        Lane::OfAServedMob => ("second", &second, &of_the_second),
+    };
 
     let mut cases = Vec::new();
-    for (mob, mob_id, service) in [
-        ("launch", &launch_id, &launch.workgraph),
-        ("second", &second, &of_the_second),
-    ] {
-        for form in key_forms() {
-            let shared = match &form.shared_at {
-                Some(id) => Some(seat(&launch.host, mob_id, id).await),
-                None => None,
-            };
-            let mut seated_as_the_case_says = true;
-            if let Some(id) = &form.shared_at {
-                seated_as_the_case_says &= !holds_as_private(&launch.host, mob_id, id).await;
-            }
-            if let Some(id) = &form.private_at {
-                seated(&launch.host, mob_id, id, private_to_a_person()).await;
-                seated_as_the_case_says &= holds_as_private(&launch.host, mob_id, id).await;
-            }
-            let waited_for = a_member_waits_for_what_is_held_under_the_key_of(
-                &launch,
-                &model,
-                service,
-                mob_id,
-                mob,
-                (&form.key_id, form.tag),
-                chrono::Duration::seconds(4),
-            )
-            .await;
-            cases.push((
-                mob,
-                service,
-                form,
-                shared,
-                seated_as_the_case_says,
-                waited_for,
-            ));
+    for form in key_forms() {
+        let shared = match &form.shared_at {
+            Some(id) => Some(seat(&launch.host, mob_id, id).await),
+            None => None,
+        };
+        let mut seated_as_the_case_says = true;
+        if let Some(id) = &form.shared_at {
+            seated_as_the_case_says &= !holds_as_private(&launch.host, mob_id, id).await;
         }
+        if let Some(id) = &form.private_at {
+            seated(&launch.host, mob_id, id, private_to_a_person()).await;
+            seated_as_the_case_says &= holds_as_private(&launch.host, mob_id, id).await;
+        }
+        let waited_for = a_member_waits_for_what_is_held_under_the_key_of(
+            &launch,
+            &model,
+            service,
+            mob_id,
+            mob,
+            (&form.key_id, form.tag),
+            chrono::Duration::seconds(16),
+        )
+        .await;
+        cases.push((form, shared, seated_as_the_case_says, waited_for));
     }
     // Each waiter's wake, by its words, then the turn of each holder a case
     // says is woken; then every request since the first wait was opened.
@@ -5589,7 +5586,7 @@ async fn a_member_key_reaches_the_member_it_was_judged_for_or_nobody_in_every_fo
             .first_showing(&told_the_deadline_passed(&waited_for.id))
             .await;
     }
-    for (_, _, form, .., waited_for) in &cases {
+    for (form, .., waited_for) in &cases {
         if form.wakes_the_shared_member {
             let _ = model
                 .first_showing(&told_the_holder_the_deadline_passed(&waited_for.id))
@@ -5601,8 +5598,7 @@ async fn a_member_key_reaches_the_member_it_was_judged_for_or_nobody_in_every_fo
 
     let mut wakes = Vec::new();
     let mut wanted = Vec::new();
-    for (mob, service, form, shared, seated_as_the_case_says, waited_for) in &cases {
-        let mob = *mob;
+    for (form, shared, seated_as_the_case_says, waited_for) in &cases {
         let to_the_holder = told_the_holder_the_deadline_passed(&waited_for.id);
         let turns_of_the_holder = since_the_first_wait
             .iter()
@@ -5647,7 +5643,29 @@ async fn a_member_key_reaches_the_member_it_was_judged_for_or_nobody_in_every_fo
         });
     }
     launch.ended(&[&second]).await;
+    (wakes, wanted)
+}
 
+/// In the launch mob, a member owner key reaches the member the launch
+/// mob's lane judged, or nobody, in every form its id takes
+/// ([`wakes_of_every_form_of_a_keys_id`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_key_reaches_the_member_it_was_judged_for_or_nobody_in_every_form_of_its_id() {
+    let (wakes, wanted) =
+        wakes_of_every_form_of_a_keys_id("keyed-holder-forms", Lane::OfTheLaunchMob).await;
+    assert_eq!(
+        wakes, wanted,
+        "a wake of a holder named by a member owner key reaches another member than the shared \
+         one its id names, or a member private to a person takes a turn"
+    );
+}
+
+/// The same in another mob the host serves, through that mob's lane.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_key_of_a_served_mob_reaches_the_member_it_was_judged_for_or_nobody_in_every_form_of_its_id()
+ {
+    let (wakes, wanted) =
+        wakes_of_every_form_of_a_keys_id("keyed-holders-forms", Lane::OfAServedMob).await;
     assert_eq!(
         wakes, wanted,
         "a wake of a holder named by a member owner key reaches another member than the shared \

@@ -408,6 +408,67 @@ describe("createAlertResource", () => {
     failing.resource.dispose();
   });
 
+  it.each([
+    ["subject_changed", false, () => refusedError("subject_changed")],
+    ["subject_changed", true, () => refusedError("subject_changed")],
+    ["not_accepted", false, () => notPending()],
+    ["not_accepted", true, () => notPending()],
+    ["field_invalid", false, () => rpcError(-32602, { kind: "decision_field_invalid", field: { name: "presented_digest" }, reason: "malformed" }, "invalid presented_digest: not a digest")],
+    ["field_invalid", true, () => rpcError(-32602, { kind: "decision_field_invalid", field: { name: "presented_digest" }, reason: "malformed" }, "invalid presented_digest: not a digest")],
+  ] as const)("shows a refusal that waited for its read (%s) only once its acknowledgement is over, so that one pressed in the moment it is shown goes out (a refresh asked for during that read: %s)", async (kind, refreshed, refuse) => {
+    // The read that follows the refused acknowledgement is held. With a
+    // refresh asked for meanwhile (the page became visible again, or a host
+    // asked) the list is read once more after it, and that read is held too.
+    let releaseSecond: (() => void) | undefined; let releaseThird: (() => void) | undefined;
+    const held = resourceOver({
+      decide: (params) => {
+        if (held.state.sent.length === 1) throw refuse();
+        return acknowledged(params.pending_id);
+      },
+      load: async () => {
+        if (held.state.loads === 2) await new Promise<void>((resolve) => { releaseSecond = resolve; });
+        if (refreshed && held.state.loads === 3) await new Promise<void>((resolve) => { releaseThird = resolve; });
+        return { alerts: held.state.sent.length < 2 ? held.state.list : [] };
+      },
+    });
+    // The person presses Acknowledge in the very moment the card shows the
+    // refusal: the earliest press a card can take.
+    let pressed: Promise<void> | undefined; let shown: string | undefined;
+    held.resource.subscribe(() => {
+      const decision = held.resource.getSnapshot().decisions[PENDING_ID];
+      if (pressed || decision?.phase !== "refused") return;
+      shown = decision.refusal?.kind;
+      pressed = held.resource.acknowledge(PENDING_ID);
+    });
+    await tick();
+    const refused = held.resource.acknowledge(PENDING_ID);
+    await tick();
+    expect(held.state.loads).toBe(2);
+    expect(pressed).toBeUndefined();
+    const asked = refreshed ? held.resource.refresh() : Promise.resolve();
+    await tick();
+    releaseSecond?.();
+    await tick(); await tick(); await tick();
+    if (refreshed) {
+      // The first of the two reads was applied. The refused acknowledgement
+      // waits for the second and is not over: the card still reads as
+      // sending, and shows no refusal whose press would be handed to it.
+      expect(held.state.loads).toBe(3);
+      expect(held.resource.getSnapshot().decisions[PENDING_ID]).toEqual({ phase: "submitting" });
+      expect(pressed).toBeUndefined();
+      releaseThird?.();
+    }
+    await refused; await asked;
+    await tick(); await tick(); await tick();
+    // The refusal was shown, the press went out, and the gateway took it.
+    expect(shown).toBe(kind);
+    expect(pressed).toBeDefined();
+    await pressed;
+    expect(held.state.sent).toHaveLength(2);
+    expect(held.resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "acknowledged" });
+    held.resource.dispose();
+  });
+
   it("holds every card read-only once the gateway says the person may not decide", async () => {
     const { resource } = resourceOver({ list: [wire(), wire(OTHER_ID)], decide: () => { throw rpcError(-32030, "access_denied"); } });
     await tick();

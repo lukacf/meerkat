@@ -1218,6 +1218,72 @@ describe("createQuestionSetResource", () => {
     resource.dispose();
   });
 
+  it.each([
+    ["subject_changed", false, () => refusedError("subject_changed")],
+    ["subject_changed", true, () => refusedError("subject_changed")],
+    ["not_accepted", false, () => rpcError(-32602, undefined, "gating decision failed")],
+    ["not_accepted", true, () => rpcError(-32602, undefined, "gating decision failed")],
+  ] as const)("shows a refusal that waited for its read (%s) only once its reply is over, so that a Send pressed in the moment it is shown goes out (a refresh asked for during that read: %s)", async (kind, refreshed, refuse) => {
+    const c = clock(); const sent: unknown[] = [];
+    let reads = 0; let releaseSecond: (() => void) | undefined; let releaseThird: (() => void) | undefined;
+    const resource = createQuestionSetResource({
+      scopeKey: "a", environment: c.environment,
+      // The read that follows the refused reply is held. With a refresh
+      // asked for meanwhile (the page became visible again, or a host
+      // asked) the list is read once more after it, and that read is held
+      // too. The gateway lists the set until it took a reply.
+      load: async () => {
+        reads++;
+        if (reads === 2) await new Promise<void>((resolve) => { releaseSecond = resolve; });
+        if (refreshed && reads === 3) await new Promise<void>((resolve) => { releaseThird = resolve; });
+        return { question_sets: sent.length < 2 ? [wire()] : [] };
+      },
+      decide: async (params) => {
+        sent.push(params);
+        if (sent.length === 1) throw refuse();
+        return accepted("answered");
+      },
+    });
+    const answers = { q1: { kind: "choice", choiceId: "eu" } } as const;
+    // The person presses Send in the very moment the card shows the
+    // refusal: the earliest press a card can take.
+    let pressed: Promise<void> | undefined; let shown: string | undefined;
+    resource.subscribe(() => {
+      const decision = resource.getSnapshot().decisions[PENDING_ID];
+      if (pressed || decision?.phase !== "refused") return;
+      shown = decision.refusal?.kind;
+      pressed = resource.answer(PENDING_ID, answers);
+    });
+    await tick();
+    const refusedReply = resource.answer(PENDING_ID, answers);
+    await tick();
+    expect(reads).toBe(2);
+    expect(pressed).toBeUndefined();
+    const asked = refreshed ? resource.refresh() : Promise.resolve();
+    await tick();
+    releaseSecond?.();
+    await tick(); await tick(); await tick();
+    if (refreshed) {
+      // The first of the two reads was applied. The refused reply waits for
+      // the second and is not over: the card still reads as sending, and
+      // shows no refusal whose Send would be handed to that reply.
+      expect(reads).toBe(3);
+      expect(resource.getSnapshot().decisions[PENDING_ID]).toEqual({ phase: "submitting", action: "answer", answers });
+      expect(pressed).toBeUndefined();
+      releaseThird?.();
+    }
+    await refusedReply; await asked;
+    await tick(); await tick(); await tick();
+    // The refusal was shown, the press went out, and the gateway took it.
+    expect(shown).toBe(kind);
+    expect(pressed).toBeDefined();
+    await pressed;
+    expect(sent).toHaveLength(2);
+    expect(resource.getSnapshot().decisions[PENDING_ID]).toMatchObject({ phase: "answered" });
+    expect(resource.getSnapshot().closed.map((entry) => [entry.set.pendingId, entry.outcome])).toEqual([[PENDING_ID, "answered"]]);
+    resource.dispose();
+  });
+
   it("shows a reply a later gateway refused by a rule this console does not know as not accepted, as it did before fields were named", async () => {
     const c = clock(); const sent: unknown[] = [];
     const resource = createQuestionSetResource({

@@ -385,7 +385,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     that item alone with everything that blocks it and everything it
     blocks, across goals: the picture opens whole, and on a pane too narrow
     to hold the drawer beside it (under 900 px) the drawer closes as it
-    opens; a click on a card opens that item's drawer again. Fit shows the whole picture down to a quarter of
+    opens and the keyboard focus moves to the item's card; a click on a
+    card, or Enter on it, opens that item's drawer again. Fit shows the whole picture down to a quarter of
     full size, and the top of a picture that is taller than that. The wheel scrolls
     the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed
     before. When more items are shown than the 300 cards the Graph draws,

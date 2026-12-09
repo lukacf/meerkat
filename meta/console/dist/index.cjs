@@ -90515,7 +90515,7 @@ function WorkGraphGraphView({
   const selection = import_react93.default.useMemo(() => selectedId ? [selectedId] : [], [selectedId]);
   const pendingReveal = import_react93.default.useRef(null);
   const focusKey = graph.focus?.id ?? null;
-  const shownFocus = import_react93.default.useRef(focusKey);
+  const shownFocus = import_react93.default.useRef(null);
   import_react93.default.useEffect(() => {
     if (shownFocus.current === focusKey) return void 0;
     const leaving = focusKey === null;
@@ -90525,11 +90525,16 @@ function WorkGraphGraphView({
       if (selectedId) pendingReveal.current = selectedId;
       return void 0;
     }
-    graphRef.current?.fitAll();
+    const show = () => {
+      graphRef.current?.fitAll();
+      const focusLost = typeof document !== "undefined" && (document.activeElement === null || document.activeElement === document.body);
+      if (!selectedId && focusLost) graphRef.current?.focusNode(focusKey);
+    };
+    show();
     if (typeof requestAnimationFrame !== "function") return void 0;
     let frames = 2;
     let frame2 = requestAnimationFrame(function again() {
-      graphRef.current?.fitAll();
+      show();
       frames -= 1;
       if (frames > 0) frame2 = requestAnimationFrame(again);
     });
@@ -101994,7 +101999,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c15e2ee5871e".trim() : "";
+  const named = true ? "0968f2524076".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

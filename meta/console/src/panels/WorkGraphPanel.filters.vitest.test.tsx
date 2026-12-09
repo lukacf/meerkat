@@ -1,5 +1,5 @@
 import React from "react";
-import { fireEvent, render, within } from "@testing-library/react";
+import { fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { WorkGraphWireEdge, WorkGraphWireItem } from "../types";
@@ -424,6 +424,72 @@ describe("WorkGraph panel, the drawer when an item's dependencies open", () => {
     fireEvent.click(view.getByTestId("workgraph-focus-item"));
     expect(view.getByTestId("workgraph-focus").textContent?.includes("Sign the binaries")).toBe(true);
     expect(drawerOpen(view)).toBe(true);
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+
+  /// The item whose card holds the keyboard focus, if a card does.
+  const focusedCard = () => document.activeElement?.closest("[data-item-id]")?.getAttribute("data-item-id") ?? null;
+
+  it("hands the keyboard focus to the item's card when the drawer that held it gives way", async () => {
+    const view = panel();
+    rest(view);
+    lay({ left: 520, width: 340 }, { left: 0, width: 860 });
+
+    // From the Graph's own drawer: the button that is pressed holds the focus.
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    view.getByTestId("workgraph-focus-item").focus();
+    expect(document.activeElement).toBe(view.getByTestId("workgraph-focus-item"));
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(drawerOpen(view)).toBe(false);
+    // The button went with the drawer. The item's card has the focus, as
+    // when a drawer is closed: Enter opens the drawer again, and the picture
+    // stays.
+    expect(focusedCard()).toBe("sign");
+    fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
+    expect(drawerOpen(view)).toBe(true);
+    expect(view.queryByTestId("workgraph-focus")).not.toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "Close details" }));
+
+    // From the Outline's drawer the Graph is built anew on the picture and
+    // draws its cards a frame later: the same holds then.
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    view.getByTestId("workgraph-focus-item").focus();
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(drawerOpen(view)).toBe(false);
+    await waitFor(() => expect(focusedCard()).toBe("sign"));
+    fireEvent.click(view.getByTestId("workgraph-focus-exit"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+
+  it("leaves the keyboard focus where it is when the drawer stays, and when nothing lost it", () => {
+    const view = panel();
+    rest(view);
+    // A pane of 1,020 px: the drawer stays beside the picture, and so does
+    // the focus on the button that was pressed in it.
+    lay({ left: 680, width: 340 }, { left: 0, width: 680 });
+    fireEvent.click(view.getByTestId("workgraph-panel-item:sign"));
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    view.getByTestId("workgraph-focus-item").focus();
+    fireEvent.click(view.getByTestId("workgraph-focus-item"));
+    expect(drawerOpen(view)).toBe(true);
+    expect(focusedCard()).toBeNull();
+
+    // A person who changes the view while the picture is shown keeps the
+    // focus on the control they used: the Graph that is built anew takes
+    // nothing from it.
+    fireEvent.click(view.getByRole("button", { name: "Close details" }));
+    const toOutline = view.getByTestId("workgraph-view-toggle:tree");
+    toOutline.focus();
+    fireEvent.click(toOutline);
+    const toGraph = view.getByTestId("workgraph-view-toggle:graph");
+    toGraph.focus();
+    fireEvent.click(toGraph);
+    expect(view.queryByTestId("workgraph-focus")).not.toBeNull();
+    expect(document.activeElement).toBe(view.getByTestId("workgraph-view-toggle:graph"));
     fireEvent.click(view.getByTestId("workgraph-focus-exit"));
     fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
   });

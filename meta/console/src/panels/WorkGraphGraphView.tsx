@@ -1009,7 +1009,10 @@ export function WorkGraphGraphView({
   // room. Back among all work the picture opens from its start, and the
   // item the person came from is brought into view.
   const focusKey = graph.focus?.id ?? null;
-  const shownFocus = React.useRef<string | null>(focusKey);
+  // Nothing was shown before the first render: a view that is built on one
+  // item's dependencies (they were asked for in the Outline) opens them
+  // whole as well.
+  const shownFocus = React.useRef<string | null>(null);
   React.useEffect(() => {
     if (shownFocus.current === focusKey) return undefined;
     const leaving = focusKey === null;
@@ -1019,11 +1022,22 @@ export function WorkGraphGraphView({
       if (selectedId) pendingReveal.current = selectedId;
       return undefined;
     }
-    graphRef.current?.fitAll();
+    // A drawer that gave way took the keyboard focus with it: the button
+    // that was pressed was in it. The item's own card takes the focus, as
+    // when a drawer is closed, so Enter opens the drawer again. A focus that
+    // rests on a control that is still there is left alone. A view that was
+    // just built draws its cards a frame later: the frames below try again.
+    const show = () => {
+      graphRef.current?.fitAll();
+      const focusLost = typeof document !== "undefined"
+        && (document.activeElement === null || document.activeElement === document.body);
+      if (!selectedId && focusLost) graphRef.current?.focusNode(focusKey);
+    };
+    show();
     if (typeof requestAnimationFrame !== "function") return undefined;
     let frames = 2;
     let frame = requestAnimationFrame(function again() {
-      graphRef.current?.fitAll();
+      show();
       frames -= 1;
       if (frames > 0) frame = requestAnimationFrame(again);
     });

@@ -65,6 +65,16 @@ All notable changes to the Python SDK are documented here.
   longer lists is not in it. The call takes no roster. A candidate launch
   answers it too; it wakes no agent and writes nothing.
 
+### Changed
+
+- `agent_memory`: a stage (`distiller`, `steward`, `hygienist`) that is
+  given `max_output_tokens` and `maxOutputTokens` with different values is
+  refused with a `ValueError` (`agent_memory <stage> got max_output_tokens
+  and maxOutputTokens with different values`). Such a call passed until
+  now, and `max_output_tokens` won without a word. The same value under
+  both spellings is forwarded, and either spelling alone is forwarded as
+  before.
+
 ## 0.9.21
 
 A gateway with the next-run instruction change answers `applies_at_next_run`

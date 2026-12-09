@@ -955,7 +955,8 @@ impl IdentityRuntime {
                     .map_err(|error| {
                         tracing::warn!(
                             %error,
-                            "the mob's instruction records could not be read; the next                              registration reads them again"
+                            "the mob's instruction records could not be read; the next \
+                             registration reads them again"
                         );
                     })?
                     .desired;

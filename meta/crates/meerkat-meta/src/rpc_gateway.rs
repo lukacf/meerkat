@@ -12096,10 +12096,9 @@ fn parse_gateway_runtime_options(
                 }
             }
             _ => {
-                return Err(
-                    "runtime_options.live must be a boolean or an object                      ({enabled?, public_base_url?, seed_max_chars?})"
-                        .to_string(),
-                );
+                return Err("runtime_options.live must be a boolean or an object \
+                     ({enabled?, public_base_url?, seed_max_chars?})"
+                    .to_string());
             }
         };
     }

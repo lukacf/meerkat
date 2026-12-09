@@ -923,3 +923,66 @@ async fn a_read_that_leaves_the_gates_queue_is_named_as_waiting_no_more() {
     );
     drop(inside);
 }
+
+// The key of a continuation key binding holds the binding's owner and a key
+// that a caller supplied. A line about a wait for such a scope names the
+// scope by its family alone: neither the line that reports the wait, nor
+// the line that ends it, nor any other line the wait writes carries the key.
+#[tokio::test(start_paused = true)]
+async fn a_line_about_a_wait_for_a_key_binding_leaves_its_key_out() {
+    let (lines, _capturing) = capture();
+    let host = Arc::new(TestHost::new());
+    let (_realm, store) = open(&host).await;
+    let store = Arc::new(store);
+    let scope = ScopeId::new(
+        crate::store::spi::runtime::KEY_BINDING_FAMILY,
+        "9:the-ownerthe-callers-key",
+    );
+
+    let held = store
+        .locked_for_test(std::slice::from_ref(&scope))
+        .await
+        .expect("the scope locks");
+    let waiting = tokio::spawn({
+        let store = Arc::clone(&store);
+        let scope = scope.clone();
+        async move {
+            store
+                .locked_for_test(std::slice::from_ref(&scope))
+                .await
+                .map(|_| ())
+        }
+    });
+    tokio::time::sleep(
+        meerkat_core::slow_await::SLOW_AWAIT_WARN_AFTER + Duration::from_millis(100),
+    )
+    .await;
+
+    let reported = still_pending(&lines);
+    assert!(
+        reported
+            .iter()
+            .any(|line| line.contains("scope=a ck scope held by locked_for_test for ")),
+        "no line names the scope by its family, with the call that holds it: {reported:?}"
+    );
+
+    drop(held);
+    waiting
+        .await
+        .unwrap()
+        .expect("the waiting call has the scope");
+    let ended = ended_after_a_report(&lines);
+    assert!(
+        ended
+            .iter()
+            .any(|line| line.contains("scope=a ck scope step=\"host store: wait for a scope\"")),
+        "the line that ends the wait does not name the scope by its family alone: {ended:?}"
+    );
+    let every = lines_with(&lines, "");
+    assert!(
+        !every
+            .iter()
+            .any(|line| line.contains("the-owner") || line.contains("the-callers-key")),
+        "a line carries the key of a key-binding scope: {every:?}"
+    );
+}

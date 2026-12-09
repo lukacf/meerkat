@@ -42607,6 +42607,28 @@ depends_on = ["plan"]
         }
     }
 
+    #[test]
+    fn a_server_table_with_headers_and_environment_values_is_in_the_pack_after_an_edit() {
+        // An HTTP server with headers and a stdio server with environment
+        // values: the two places of a server table that hold values a pack
+        // must not lose or mix up.
+        let (before, after) = planner_tools_around_an_edit(
+            "\n[[profiles.planner.tools.mcp_servers]]\nname = \"tracker\"\nurl = \"https://tracker.example/mcp\"\nheaders = { \"X-Team\" = \"planning\", \"X-Region\" = \"north\" }\n\n[[profiles.planner.tools.mcp_servers]]\nname = \"tickets\"\ncommand = \"tickets-mcp\"\nargs = [\"--stdio\"]\nenv = { TICKETS_REGION = \"north\", TICKETS_MODE = \"read\" }\n",
+        );
+        assert_eq!(before.mcp_servers.len(), 2, "{:?}", before.mcp_servers);
+        let names = before
+            .mcp_servers
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["tracker", "tickets"]);
+        assert_eq!(
+            after.mcp_servers, before.mcp_servers,
+            "the profile's MCP server table, headers and environment included"
+        );
+        assert_eq!(after, before, "the profile's tools table");
+    }
+
     /// The lines of a profile's tools table in a rendered mob.toml.
     fn tools_table_lines(rendered: &str, profile: &str) -> Vec<String> {
         let header = format!("[profiles.{profile}.tools]");
@@ -42762,8 +42784,9 @@ depends_on = ["plan"]
         );
 
         // A key the editor shows as a tool id is written from the tool ids,
-        // so a second copy here would be written twice.
-        for shown in ["comms", "mcp", "rust_bundles"] {
+        // so a second copy here would be written twice; a key no tools table
+        // declares would be written into the pack and dropped there.
+        for shown in ["comms", "mcp", "rust_bundles", "no_such_key"] {
             let mut keys = serde_json::Map::new();
             keys.insert("deny".to_string(), json!(["mob_wire", "mob_unwire"]));
             keys.insert(shown.to_string(), json!(true));
@@ -43424,8 +43447,16 @@ depends_on = ["plan"]
         }
 
         // A key the editor writes from the member's own fields would be
-        // written twice.
-        for shown in ["model", "tools", "skills", "peer_description", "durable"] {
+        // written twice; a key no profile declares would be written into the
+        // pack and dropped there.
+        for shown in [
+            "model",
+            "tools",
+            "skills",
+            "peer_description",
+            "durable",
+            "no_such_key",
+        ] {
             let mut keys = serde_json::Map::new();
             keys.insert("provider".to_string(), json!("openai"));
             keys.insert(shown.to_string(), json!(true));
@@ -43524,6 +43555,131 @@ depends_on = ["plan"]
         assert_eq!(
             member(&document, "planner")["otherProfileKeys"],
             json!({ "provider": "openai" })
+        );
+    }
+
+    /// The information rows of a validation: code, path and message.
+    fn information_rows(validation: &Value) -> Vec<(String, String, String)> {
+        validation["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .filter(|diagnostic| diagnostic["severity"] == "info")
+            .map(|diagnostic| {
+                let text = |key: &str| diagnostic[key].as_str().unwrap_or_default().to_string();
+                (text("code"), text("path"), text("message"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn validation_names_the_keys_a_profile_holds_that_the_editor_does_not_show() {
+        // The planner holds two keys of its own table and two of its tools
+        // table; the reviewer holds none.
+        let mob_toml = pack(&format!(
+            "{PROVIDER}\nauth_binding = {{ realm = \"team\", binding = \"openai-team\" }}"
+        ))
+        .replace(
+            "[profiles.planner.tools]\ncomms = true",
+            "[profiles.planner.tools]\ncomms = true\ndeny = [\"mob_wire\"]\n\n[[profiles.planner.tools.mcp_servers]]\nname = \"tickets\"\ncommand = \"tickets-mcp\"",
+        );
+        let result = import_mobpack(&json!({ "mob_toml": mob_toml })).expect("import");
+        let validation = &result["validation"];
+        assert_eq!(validation["ok"], true, "{validation}");
+        assert_eq!(
+            information_rows(validation),
+            vec![(
+                "profile_holds_unshown_keys".to_string(),
+                "profiles.planner".to_string(),
+                "profile 'planner' holds keys the editor shows no control for: \
+                 auth_binding, provider, tools.deny, tools.mcp_servers"
+                    .to_string()
+            )],
+            "one row, for the one profile that holds such keys"
+        );
+
+        // Names and never a value.
+        let text = validation.to_string();
+        for value in ["tickets-mcp", "mob_wire", "openai-team"] {
+            assert!(!text.contains(value), "{value} is in no row: {text}");
+        }
+
+        // The row is shown as information, after every other row.
+        let last = validation["display_rows"]
+            .as_array()
+            .and_then(|rows| rows.last())
+            .expect("a display row");
+        assert_eq!(last["kind"], "info", "{validation}");
+        assert_eq!(last["head"], "profile_holds_unshown_keys");
+
+        // A pack without such keys gets no such row.
+        let plain = import_mobpack(&json!({ "mob_toml": pack("") })).expect("import");
+        assert_eq!(information_rows(&plain["validation"]), Vec::new());
+
+        // A failing validation keeps its error first; the information row
+        // comes after it.
+        let mut document = mob_toml_sourced();
+        document.members[0]["otherProfileKeys"] = json!({ "provider": "gemini" });
+        let failing = serde_json::to_value(validate_document(&document)).expect("validation");
+        assert_eq!(failing["ok"], false, "{failing}");
+        let kinds = failing["display_rows"]
+            .as_array()
+            .expect("display rows")
+            .iter()
+            .map(|row| row["kind"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, ["crit", "info"], "{failing}");
+    }
+
+    #[test]
+    fn a_pack_that_validates_says_so_first_also_when_information_rows_follow() {
+        let diagnostic = |severity: &str, code: &str| MobpackDiagnostic {
+            severity: severity.to_string(),
+            code: code.to_string(),
+            message: "a message".to_string(),
+            path: None,
+        };
+        let kinds = |ok: bool, diagnostics: &[MobpackDiagnostic]| {
+            validation_display_rows(ok, diagnostics, "a source")
+                .into_iter()
+                .map(|row| row.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(true, &[]), ["ok"], "as before");
+        assert_eq!(
+            kinds(true, &[diagnostic("warning", "a_warning")]),
+            ["warn"],
+            "as before"
+        );
+        assert_eq!(
+            kinds(false, &[diagnostic("error", "an_error")]),
+            ["crit"],
+            "as before"
+        );
+        assert_eq!(
+            kinds(true, &[diagnostic("info", "profile_holds_unshown_keys")]),
+            ["ok", "info"]
+        );
+        assert_eq!(
+            kinds(
+                true,
+                &[
+                    diagnostic("warning", "a_warning"),
+                    diagnostic("info", "profile_holds_unshown_keys")
+                ]
+            ),
+            ["warn", "info"],
+            "a warning is still what a person reads first"
+        );
+        assert_eq!(
+            kinds(
+                false,
+                &[
+                    diagnostic("error", "an_error"),
+                    diagnostic("info", "profile_holds_unshown_keys")
+                ]
+            ),
+            ["crit", "info"]
         );
     }
 

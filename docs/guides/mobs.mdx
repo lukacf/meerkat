@@ -468,7 +468,7 @@ exact catalog; permitted mob and comms tools stay inline. Without that mode,
 members that mount mob tools keep their previous offering. Meta announcement
 and remote/upcall tool compositions remain unsupported for deferred discovery.
 
-When WorkGraph is enabled and its governance tools are permitted and unpinned, `mode = "deferred"` with an exact composed catalog also defers `workgraph_attention_reassign` and `workgraph_policy_escalate` and mounts `tool_catalog_search` and `tool_catalog_load` even without MCP or host tools; calls to those governance tools are refused until they are loaded, while the other permitted mob and comms tools remain inline.
+When WorkGraph is enabled and its governance tools are permitted and unpinned, `mode = "deferred"` with an exact composed catalog also defers `workgraph_attention_reassign` and `workgraph_policy_escalate` and mounts `tool_catalog_search` and `tool_catalog_load` even without MCP or host tools; calls to those governance tools are refused until they are loaded, while the other permitted mob and comms tools remain inline. For one tool call and preparation of the next request, excluding construction and first-request listing, the stock-factory control measured 60 source reads by default and 66 with deferred discovery when WorkGraph was enabled (+6, 10% higher); with WorkGraph disabled both modes used 54 reads at composition depth zero, and deferred depths 0–6 used `[54, 60, 66, 72, 78, 84, 90]`, with one dispatch in every case, so opting in does not promise a read-cost improvement.
 
 The local operator receives the role-resolved typed choice when its member's
 tools are composed; a custom host hook that rewrites the choice afterward

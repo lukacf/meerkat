@@ -713,8 +713,8 @@ async fn explicit_local_profile_has_exact_catalogues_and_additive_factory_call_c
     }
     opted.handle.destroy().await.unwrap();
     assert!(
-        reads[0] < before,
-        "exact local catalogue reduces real-call reads: {before} -> {reads:?}"
+        reads[0] <= before,
+        "exact local catalogue must not increase inline depth-zero reads: {before} -> {reads:?}"
     );
     let first_step = reads[1].saturating_sub(reads[0]);
     assert!(

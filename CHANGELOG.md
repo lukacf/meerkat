@@ -173,7 +173,8 @@ them.
   own acquires returned must pass, and so must handles that void the
   grant of an acquire their caller dropped, whenever they void it. Whether
   a store may void such a grant is for the contract to say, not for the
-  row. Where the handle's acquire waits before its read, as an acquire
+  row: it may, as the host store entry under Changed in this section
+  says. Where the handle's acquire waits before its read, as an acquire
   behind a network does, those handles pass at the first wait and fail at a
   further drop point, and a drop after a time reaches the `Unavailable`
   branch.
@@ -212,14 +213,65 @@ them.
   first one is unfinished. This spells out what `Unavailable` and
   `FencedOut` already mean for such a store, and their own texts say it
   now: `FencedOut` names a token the store granted, and `Unavailable` means
-  that nothing of a batch was applied and that an acquire was granted no
-  token. A renew that answers `Unavailable` gives its caller no lease; a
+  that nothing of a batch was applied and that an acquire holds no token
+  (a grant its call had written is voided, as the host store entry under
+  Changed in this section says). A renew that answers `Unavailable` gives
+  its caller no lease; a
   lease the store recorded before it refused the renew may still count for
   other processes, for no longer than the declared lease.
   `HostStore::renew_fence` names the renews a store refuses in the same
   words.
 
 ### Changed
+
+- `meerkat-core`, host store implementers: statements about the fence that
+  the host store contract did not make before, in the documentation of
+  `HostStore::acquire_fence`, `HostStore::renew_fence`,
+  `HostStoreError::FencedOut`, `HostStoreError::Held` and
+  `FenceGrant::superseded_lease`, and in the host store reference.
+  - A grant that no call returned (its call was dropped, or answered an
+    error after the grant was written, or voided the grant itself and went
+    on to a higher token, as a takeover that meets a higher claim may) is
+    held by nobody, and a store may void it. A void takes back that one
+    grant: its token is never granted again and is named in no later
+    answer, every later grant is above it, no batch is applied and no lease
+    recorded under it, a lower token that was answered `FencedOut` stays
+    refused (`Unavailable` while no token above it is granted), and the
+    lease recorded for a lower token counts to its own end. A lower token
+    that was never answered `FencedOut` may be served again or stay
+    refused. A grant that a call returned is never voided.
+  - New, for a store that can leave a grant standing after an acquire that
+    answered an error: it voids that grant at once where it can, and
+    otherwise no later than that handle's next acquire, and a store that
+    cannot tell whether the grant was written treats it as written. Until
+    it is voided the grant stands, held by nobody, and other handles may
+    answer `Held` for it until its lease lapses or a higher grant
+    supersedes it. A stopped writer of Core acquires again on the handle
+    it was opened with, and takes a holder it does not know for another
+    writer unless an acquire of its own timed out.
+  - `FencedOut` and `Held` name the highest token whose grant stands when
+    the answer is made. They do not say that anyone holds it. A
+    `FencedOut` is final for the token it refused, whatever becomes of the
+    token it named: the store never again applies a batch under it or
+    gives its holder a lease.
+  - Relaxed: on a handle whose acquire did not return the token, a store
+    may refuse, as `Invalid`, a renew of the current token, and a commit
+    under any token, superseded or not. Releases up to 0.9.21 said, with
+    no word about handles, that a renew of the current token succeeds and
+    that a commit under a superseded token answers `FencedOut`. Core
+    presents a token only on the handle that was returned it. A renew of a
+    superseded token still answers `FencedOut` naming the current one on
+    every handle, and for a commit `FencedOut` binds on the handle that
+    was returned the batch's token.
+  - `FenceGrant::superseded_lease` on an exclusive grant is zero, with two
+    exceptions, each for a lease that nobody holds. Where the highest
+    granted token's own lease has lapsed and the store still counts a lease
+    for a token below it (a renew it wrote before it refused it), the grant
+    may carry what remains of that lease. And where the acquire voids a
+    grant that an earlier call on the same handle was not returned, the
+    grant may carry what remains of the voided grant's lease; the
+    dropped-acquire row of `meerkat-store-conformance` does not accept
+    that second answer yet. Core waits it out at an open.
 
 - Transition-exclusivity checking now connects strict and tolerant map reads
   at known keys and carries equality through pure map reads and set membership.

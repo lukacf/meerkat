@@ -1385,10 +1385,11 @@ async fn an_app_result_whose_host_data_uses_a_reserved_key_is_answered_with_a_to
     }
 }
 
-/// Host data whose arrays and objects nest deeper than a value is kept is
-/// answered like host data with a reserved key: the call gets a tool error
-/// that names the bound, nothing of the result is kept, and the tool ran
-/// once. Host data nested well within the bound is kept as before.
+/// An app result's host data is held to the bound as it is kept: in the map
+/// of host data that holds it. Host data nested to the bound is kept. One
+/// level more, and well past it, is answered like host data with a reserved
+/// key: the call gets a tool error that names the bound, nothing of the
+/// result is kept, and the tool ran once.
 #[tokio::test]
 async fn an_app_result_whose_host_data_nests_past_the_bound_is_answered_with_a_tool_error() {
     /// The deepest nesting of arrays and objects that is taken.
@@ -1403,23 +1404,40 @@ async fn an_app_result_whose_host_data_nests_past_the_bound_is_answered_with_a_t
         json!({ "io.example/private": value })
     }
 
-    // The host data holds the metadata some levels down, so the metadata
-    // is nested well past the bound and well within it.
-    for (case, meta, refused) in [
-        (
-            "metadata nested past the bound",
-            meta_nested(NESTING_BOUND + 14),
-            true,
-        ),
-        (
-            "metadata nested to half the bound",
-            meta_nested(NESTING_BOUND / 2),
-            false,
-        ),
-    ] {
+    /// How deep the arrays and objects of a JSON text nest.
+    fn nesting_of(text: &str) -> usize {
+        let (mut open, mut deepest, mut in_string, mut escaped) = (0_usize, 0_usize, false, false);
+        for byte in text.bytes() {
+            if in_string {
+                match byte {
+                    _ if escaped => escaped = false,
+                    b'\\' => escaped = true,
+                    b'"' => in_string = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match byte {
+                b'"' => in_string = true,
+                b'[' | b'{' => {
+                    open += 1;
+                    deepest = deepest.max(open);
+                }
+                b']' | b'}' => open = open.saturating_sub(1),
+                _ => {}
+            }
+        }
+        deepest
+    }
+
+    /// What one call answers when the server's result carries `meta`: how
+    /// deep the host data nests as it is kept with the result, or the tool
+    /// error's text.
+    async fn call_answering(case: &str, meta: serde_json::Value) -> Result<usize, String> {
         let fixture = Fixture::start().await;
         *fixture.server.result_meta.lock().unwrap() = Some(meta);
         let router = fixture.router(true).await;
+        let mut seen = None;
         let result = AssertUnwindSafe(async {
             let args = serde_json::value::to_raw_value(&json!({})).unwrap();
             let outcome = tokio::time::timeout(
@@ -1435,40 +1453,62 @@ async fn an_app_result_whose_host_data_nests_past_the_bound_is_answered_with_a_t
             )
             .await
             .unwrap();
-            if refused {
-                let error = match outcome {
-                    Err(error) => error,
-                    Ok(_) => panic!("{case}: the call is answered with a tool error, not kept"),
-                };
-                let said = error.to_string();
-                assert!(
-                    said.contains(&format!(
-                        "arrays and objects nested more than {NESTING_BOUND} deep"
-                    )),
-                    "{case}: the error names the bound: {said}"
-                );
-                assert!(
-                    !said.contains("host-only-secret"),
-                    "{case}: the error holds nothing of the host data: {said}"
-                );
-            } else {
-                let result = outcome
-                    .unwrap_or_else(|error| panic!("{case}: the result is kept: {error}"))
-                    .result;
-                assert!(
-                    result.host_metadata.contains_key(MCP_APPS_EXTENSION),
-                    "{case}: the host data is kept"
-                );
-            }
             assert_eq!(
                 fixture.server.calls.lock().unwrap().len(),
                 1,
                 "{case}: the tool was called once"
             );
+            seen = Some(match outcome {
+                Ok(outcome) => {
+                    let host_data = &outcome.result.host_metadata;
+                    assert!(
+                        host_data.contains_key(MCP_APPS_EXTENSION),
+                        "{case}: the host data is kept"
+                    );
+                    Ok(nesting_of(&serde_json::to_string(host_data).unwrap()))
+                }
+                Err(error) => Err(error.to_string()),
+            });
         })
         .catch_unwind()
         .await;
         router.shutdown().await;
         fixture.finish(result).await;
+        seen.expect("the call answered")
+    }
+
+    // The host data holds the server's metadata some levels down. A probe
+    // well under the bound measures those levels.
+    let probe = NESTING_BOUND / 2;
+    let levels_around = call_answering("a probe", meta_nested(probe))
+        .await
+        .expect("the probe's host data is kept")
+        - probe;
+
+    let at_the_bound = NESTING_BOUND - levels_around;
+    assert_eq!(
+        call_answering("host data nested to the bound", meta_nested(at_the_bound)).await,
+        Ok(NESTING_BOUND),
+        "host data nested to the bound is kept"
+    );
+
+    for depth in [at_the_bound + 1, at_the_bound + 14] {
+        let case = format!("host data nested {} deep", depth + levels_around);
+        let said = match call_answering(&case, meta_nested(depth)).await {
+            Err(said) => said,
+            Ok(kept) => panic!(
+                "{case}: the call is answered with a tool error; host data nested {kept} deep was kept"
+            ),
+        };
+        assert!(
+            said.contains(&format!(
+                "arrays and objects nested more than {NESTING_BOUND} deep"
+            )),
+            "{case}: the error names the bound: {said}"
+        );
+        assert!(
+            !said.contains("host-only-secret"),
+            "{case}: the error holds nothing of the host data: {said}"
+        );
     }
 }

@@ -1126,3 +1126,83 @@ async fn rest_holds_an_event_to_the_bound_of_nesting() {
         "the later event under the refused events' key is queued as a first delivery"
     );
 }
+
+/// A turn whose prompt holds structured data. The door counts the body and
+/// the admission behind it counts the input the handler builds, and both put
+/// the same levels around the data: the document, its list of blocks and the
+/// block. So no depth is taken by the door and refused behind it: a body
+/// nested to the bound is taken by both (the turn's input is admitted and
+/// stays active while the model, which never answers a second turn in this
+/// fixture, is asked), and one level more is the door's `400`, with nothing
+/// admitted.
+#[tokio::test]
+async fn rest_takes_a_prompt_nested_to_the_bound_at_the_door_and_at_the_admission() {
+    let (app, session_id, runtime_adapter, _temp) = keyed_rest_fixture().await;
+    let parsed = meerkat::SessionId::parse(&session_id).expect("session id");
+    let uri = format!("/sessions/{session_id}/messages");
+    // A turn request whose body nests `depth` deep: the body, the prompt's
+    // list of blocks and the block are three of the levels.
+    let turn = |depth: usize| {
+        format!(
+            r#"{{"session_id":"{session_id}","prompt":[{{"type":"text","text":"again"}},{{"type":"structured","data":{}1{}}}]}}"#,
+            "[".repeat(depth - 3),
+            "]".repeat(depth - 3)
+        )
+    };
+
+    for depth in [NESTING_BOUND + 1, 126, 127, 128] {
+        let case = format!("a prompt in a body nested {depth} deep");
+        let (status, body) = post_text(&app, &uri, &turn(depth)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {body}");
+        let answer = body.to_string();
+        assert!(
+            answer.contains(&format!(
+                "arrays and objects nested more than {NESTING_BOUND} deep"
+            )),
+            "{case}: the answer names the bound: {answer}"
+        );
+        assert!(
+            runtime_adapter
+                .list_active_inputs(&parsed)
+                .await
+                .expect("active inputs")
+                .is_empty(),
+            "{case}: nothing is admitted"
+        );
+    }
+
+    let at_the_bound = turn(NESTING_BOUND);
+    let request = tokio::spawn({
+        let app = app.clone();
+        let uri = uri.clone();
+        async move { post_text(&app, &uri, &at_the_bound).await }
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let admitted = !runtime_adapter
+            .list_active_inputs(&parsed)
+            .await
+            .expect("active inputs")
+            .is_empty();
+        if admitted {
+            break;
+        }
+        if request.is_finished() {
+            // The turn ended before its input was seen active: it was taken
+            // only if the answer is no refusal.
+            let (status, body) = request.await.expect("the request's task");
+            assert!(
+                status.is_success(),
+                "a prompt in a body nested to the bound is taken by the door and by the \
+                 admission behind it, got {status}: {body}"
+            );
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a prompt in a body nested to the bound is admitted within the wait"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    request.abort();
+}

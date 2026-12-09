@@ -19005,11 +19005,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
-        // 17. Destroy: from all non-Destroyed bound runtime phases → Destroyed.
+        // 17. Destroy: every phase but Destroyed moves to Destroyed;
+        // Initializing only with a whole runtime binding. A destroyed runtime
+        // is announced by its id and its fence, so only a registration that
+        // holds both announces one: the binding guards are the Retire arms'.
         transition DestroyInitializing {
             on input Destroy { session_id }
             guard { self.lifecycle_phase == Phase::Initializing }
-            guard "runtime_is_bound" { self.active_runtime_id != None }
+            guard "runtime_binding_present" {
+                self.active_runtime_id != None && self.active_fence_token != None
+            }
             update {
                 self.current_run_id = None;
                 self.pre_run_phase = None;
@@ -19028,6 +19033,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.lifecycle_phase == Phase::Running
                 || self.lifecycle_phase == Phase::Retired
                 || self.lifecycle_phase == Phase::Stopped
+            }
+            guard "runtime_binding_present" {
+                self.active_runtime_id != None && self.active_fence_token != None
             }
             update {
                 self.input_live_boundary_join_run = EmptyMap;
@@ -19048,6 +19056,39 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             to Destroyed
             emit RuntimeDestroyed { agent_runtime_id: self.active_runtime_id.get("value"), fence_token: self.active_fence_token.get("value") }
+        }
+        // Without the runtime id, or without the fence, there is no runtime
+        // to name: the registration is destroyed by the same state change
+        // and nothing is announced.
+        transition DestroyUnbound {
+            on input Destroy { session_id }
+            guard {
+                self.lifecycle_phase == Phase::Idle
+                || self.lifecycle_phase == Phase::Attached
+                || self.lifecycle_phase == Phase::Running
+                || self.lifecycle_phase == Phase::Retired
+                || self.lifecycle_phase == Phase::Stopped
+            }
+            guard "runtime_binding_absent" {
+                self.active_runtime_id == None || self.active_fence_token == None
+            }
+            update {
+                self.input_live_boundary_join_run = EmptyMap;
+                self.input_live_boundary_join_phase = EmptyMap;
+                self.current_run_id = None;
+                self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
+                self.silent_intent_overrides = EmptySet;
+                self.registration_phase = RegistrationPhase::Queuing;
+                // As in Destroy: no open drain obligation outlives it.
+                self.unregister_runtime_loop_drain_pending = false;
+                self.unregister_comms_drain_exit_pending = false;
+                self.unregister_completion_waiter_drain_pending = false;
+                self.unregister_teardown_retains_snapshot = false;
+                self.unregister_queued_inputs = UnregisterQueuedInputsDisposition::Stop;
+                self.unregister_requeue_max_age_ms = 0;
+            }
+            to Destroyed
         }
 
         // 18. Recover: preserve coarse phase while replaying runtime state.
@@ -42734,6 +42775,39 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.supervisor_binding_kind != SupervisorBindingKind::Bound
                 || sender_peer_id != self.supervisor_bound_peer_id
                 || sender_signing_public_key != self.supervisor_bound_signing_public_key
+            }
+            // A revoke clears the rotation in flight and keeps the terminal
+            // receipts, and so does a later bind. A replay that matches a
+            // retained receipt is answered by that receipt (the two Existing
+            // terminal arms), whoever is bound now, so it is not refused
+            // here. These are the Conflict arm's own terminal exclusions: an
+            // operation id that is only known, with another target or from
+            // another sender, is still refused.
+            guard "not_exact_authorized_terminal" {
+                !((self.supervisor_rotation_terminal_phases.get_copied(operation_id)
+                            == Some(SupervisorRotationPhase::Completed)
+                        && self.supervisor_rotation_terminal_next_names.get_cloned(operation_id) == Some(next_name)
+                        && self.supervisor_rotation_terminal_next_peer_ids.get_cloned(operation_id) == Some(next_peer_id)
+                        && self.supervisor_rotation_terminal_next_addresses.get_cloned(operation_id) == Some(next_address)
+                        && self.supervisor_rotation_terminal_next_signing_public_keys.get_cloned(operation_id) == Some(next_signing_public_key)
+                        && self.supervisor_rotation_terminal_next_epochs.get_copied(operation_id) == Some(next_epoch)
+                        && ((sender_peer_id == self.supervisor_rotation_terminal_next_peer_ids.get_cloned(operation_id)
+                                && sender_signing_public_key == self.supervisor_rotation_terminal_next_signing_public_keys.get_cloned(operation_id))
+                            || (self.supervisor_binding_kind == SupervisorBindingKind::Bound
+                                && sender_peer_id == self.supervisor_bound_peer_id
+                                && sender_signing_public_key == self.supervisor_bound_signing_public_key)))
+                    || (self.supervisor_rotation_terminal_phases.get_copied(operation_id)
+                            == Some(SupervisorRotationPhase::Rejected)
+                        && self.supervisor_rotation_terminal_next_names.get_cloned(operation_id) == Some(next_name)
+                        && self.supervisor_rotation_terminal_next_peer_ids.get_cloned(operation_id) == Some(next_peer_id)
+                        && self.supervisor_rotation_terminal_next_addresses.get_cloned(operation_id) == Some(next_address)
+                        && self.supervisor_rotation_terminal_next_signing_public_keys.get_cloned(operation_id) == Some(next_signing_public_key)
+                        && self.supervisor_rotation_terminal_next_epochs.get_copied(operation_id) == Some(next_epoch)
+                        && ((sender_peer_id == self.supervisor_rotation_terminal_previous_peer_ids.get_cloned(operation_id)
+                                && sender_signing_public_key == self.supervisor_rotation_terminal_previous_signing_public_keys.get_cloned(operation_id))
+                            || (self.supervisor_binding_kind == SupervisorBindingKind::Bound
+                                && sender_peer_id == self.supervisor_bound_peer_id
+                                && sender_signing_public_key == self.supervisor_bound_signing_public_key))))
             }
             update {}
             to Idle

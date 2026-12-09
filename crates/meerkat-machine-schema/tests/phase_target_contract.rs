@@ -46,6 +46,9 @@ const ALLOWED: &[(&str, &str, Reason)] = &[
     // emits ReleaseMemberRunStarts.
     ("MobMachine", "ResetToRunning", Reason::Restart),
     ("MeerkatMachine", "Destroy", Reason::LifecycleExit),
+    // The destroy of a registration with no whole runtime binding: the same
+    // exit, with no destroyed runtime to announce.
+    ("MeerkatMachine", "DestroyUnbound", Reason::LifecycleExit),
     (
         "MeerkatMachine",
         "RetireRequestedFromIdle",

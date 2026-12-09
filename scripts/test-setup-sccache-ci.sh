@@ -10,6 +10,12 @@
 #   anonymous try did, leaves the lane without sccache instead of failing it:
 #   RUSTC_WRAPPER empty (no wrapper for Cargo), a warning that names both
 #   causes, installed=false;
+# - a job whose RUSTC_WRAPPER is not sccache itself keeps it without sccache:
+#   the Clippy lanes' scripts/ci-clippy-sccache-wrapper gives the lint of
+#   meerkat-meta's library test target its dependency graph, without which
+#   the compiler aborts, so an empty RUSTC_WRAPPER there would turn a missing
+#   cache into a failed lint. For such a job SCCACHE_PATH names a pass-through
+#   that runs the compiler command the wrapper hands it;
 # - an archive whose sha256 does not match the pin, tampered or truncated and
 #   from either path, still fails the lane before the binary reaches PATH or
 #   runs;
@@ -133,9 +139,10 @@ case_dir=""
 
 # Runs the step the way a composite bash step runs: the step's env plus the
 # runner's files, the release's sha256 pinned. <token> is "token" when the
-# job token is in the step's env.
+# job token is in the step's env. <wrapper>, when given, is the job's own
+# RUSTC_WRAPPER, which a step of the job sees in its environment.
 run_step() {
-  local label="$1" token="$2" gh_mode="$3" gh_serve="$4" curl_mode="$5" curl_serve="$6"
+  local label="$1" token="$2" gh_mode="$3" gh_serve="$4" curl_mode="$5" curl_serve="$6" wrapper="${7:-}"
   case_dir="$TEST_ROOT/case-$label"
   mkdir -p "$case_dir/runner-temp"
   : > "$case_dir/github-env"
@@ -143,8 +150,10 @@ run_step() {
   : > "$case_dir/github-output"
   local token_env=()
   if [[ "$token" == token ]]; then token_env=(GH_TOKEN=job-token); fi
+  local wrapper_env=()
+  if [[ -n "$wrapper" ]]; then wrapper_env=(RUSTC_WRAPPER="$wrapper"); fi
   local rc=0
-  env -i PATH="$TEST_ROOT/stub-bin:$PATH" "${token_env[@]}" \
+  env -i PATH="$TEST_ROOT/stub-bin:$PATH" "${token_env[@]}" "${wrapper_env[@]}" \
     RUNNER_OS=Linux RUNNER_ARCH=X64 RUNNER_TEMP="$case_dir/runner-temp" \
     GITHUB_ENV="$case_dir/github-env" GITHUB_PATH="$case_dir/github-path" \
     GITHUB_OUTPUT="$case_dir/github-output" \
@@ -228,6 +237,49 @@ fails_closed() {
   check "$1: no sccache binary ran" never_ran
 }
 
+# A job with a wrapper of its own, left without sccache: the wrapper stays
+# the job's RUSTC_WRAPPER and SCCACHE_PATH names a pass-through. The wrapper
+# is the Clippy lanes' own script, run here over that pass-through with
+# stand-ins for clippy-driver and rustc that print the arguments they ran
+# with: the lint of meerkat-meta's library test target still gets its
+# dependency graph, and a crate Clippy does not lint still compiles as rustc.
+CLIPPY_WRAPPER="$REPO_ROOT/scripts/ci-clippy-sccache-wrapper"
+mkdir -p "$TEST_ROOT/toolchain/bin"
+for tool in clippy-driver rustc; do
+  cat > "$TEST_ROOT/toolchain/bin/$tool" <<EOF
+#!/usr/bin/env bash
+printf '$tool ran: %s\n' "\$*"
+EOF
+  chmod +x "$TEST_ROOT/toolchain/bin/$tool"
+done
+clippy_no_deps='--no-deps__CLIPPY_HACKERY__-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__'
+pass_through() { printf '%s' "$case_dir/runner-temp/sccache-install/bin/no-sccache"; }
+names_pass_through() { has_line github-env "SCCACHE_PATH=$(pass_through)"; }
+pass_through_runs_a_command() {
+  [[ -x "$(pass_through)" && "$("$(pass_through)" printf '%s|' one "two words")" == "one|two words|" ]]
+}
+wrapper_lints_meta_with_the_graph() {
+  local deps="$case_dir/target/debug/deps" graph="$case_dir/target/debug/incremental" ran
+  ran="$(env CARGO_PRIMARY_PACKAGE=1 CLIPPY_ARGS="$clippy_no_deps" SCCACHE_PATH="$(pass_through)" \
+    "$CLIPPY_WRAPPER" "$TEST_ROOT/toolchain/bin/clippy-driver" rustc --crate-name meerkat_meta src/lib.rs --test --out-dir "$deps")"
+  [[ "$ran" == "clippy-driver ran: rustc --crate-name meerkat_meta src/lib.rs --test --out-dir $deps -C incremental=$graph" ]]
+}
+wrapper_compiles_a_dependency() {
+  local ran
+  ran="$(env -u CARGO_PRIMARY_PACKAGE CLIPPY_ARGS="$clippy_no_deps" SCCACHE_PATH="$(pass_through)" \
+    "$CLIPPY_WRAPPER" "$TEST_ROOT/toolchain/bin/clippy-driver" "$TEST_ROOT/toolchain/bin/rustc" --crate-name dep src/lib.rs)"
+  [[ "$ran" == "rustc ran: --crate-name dep src/lib.rs" ]]
+}
+keeps_its_wrapper() {
+  check "$1: the lane does not fail" exit_is 0
+  check "$1: RUSTC_WRAPPER is left to the job" lacks_prefix github-env "RUSTC_WRAPPER="
+  check "$1: SCCACHE_PATH names a pass-through" names_pass_through
+  check "$1: the pass-through runs the command it is given" pass_through_runs_a_command
+  check "$1: the Clippy wrapper still lints meerkat-meta's library test target with the dependency graph" \
+    wrapper_lints_meta_with_the_graph
+  check "$1: the Clippy wrapper still compiles a crate it does not lint as rustc" wrapper_compiles_a_dependency
+}
+
 run_step gh token serve "$TEST_ROOT/release.tar.gz" 403 ""
 check "gh: the release comes from gh release download with the job token" asked_gh_for_release
 check "gh: the anonymous URL is not tried" curl_not_called
@@ -252,6 +304,21 @@ not_installed both-403
 run_step no-token-403 none 403 "" 403 ""
 check "no-token-403: the warning says there was no token" warns_no_token_403
 not_installed no-token-403
+
+# The same failed download in a job that names its wrapper: sccache itself
+# is emptied as above, the Clippy lanes' wrapper stays.
+run_step both-403-sccache token 403 "" 403 "" sccache
+check "both-403-sccache: the warning names both causes" warns_both_403s
+not_installed both-403-sccache
+
+run_step both-403-clippy token 403 "" 403 "" "$CLIPPY_WRAPPER"
+check "both-403-clippy: the warning names both causes" warns_both_403s
+check "both-403-clippy: it reports installed=false" has_line github-output "installed=false"
+check "both-403-clippy: nothing reaches PATH" is_empty github-path
+check "both-403-clippy: no sccache setting is exported" lacks_prefix github-env "SCCACHE_IGNORE_SERVER_IO_ERROR="
+check "both-403-clippy: no partial archive is left" no_archive_left
+check "both-403-clippy: no sccache binary ran" never_ran
+keeps_its_wrapper both-403-clippy
 
 run_step gh-tampered token serve "$TEST_ROOT/tampered.tar.gz" 403 ""
 check "gh-tampered: the anonymous URL is not tried" curl_not_called
@@ -310,13 +377,17 @@ EOF
 chmod +x "$TEST_ROOT/start-bin/sleep" "$TEST_ROOT/start-bin/sccache"
 
 run_start() {
-  local label="$1" mode="$2" backend="$3" rw_mode="$4"
+  local label="$1" mode="$2" backend="$3" rw_mode="$4" wrapper="${5:-}"
   case_dir="$TEST_ROOT/start-$label"
-  mkdir -p "$case_dir"
+  # The directory the install step unpacked the binary into.
+  mkdir -p "$case_dir/runner-temp/sccache-install/bin"
   : > "$case_dir/github-env"
   : > "$case_dir/sccache.log"
+  local wrapper_env=()
+  if [[ -n "$wrapper" ]]; then wrapper_env=(RUSTC_WRAPPER="$wrapper"); fi
   local rc=0
-  env -i PATH="$TEST_ROOT/start-bin:$PATH" GITHUB_ENV="$case_dir/github-env" \
+  env -i PATH="$TEST_ROOT/start-bin:$PATH" "${wrapper_env[@]}" GITHUB_ENV="$case_dir/github-env" \
+    RUNNER_TEMP="$case_dir/runner-temp" \
     BACKEND="$backend" RW_MODE="$rw_mode" SCCACHE_ERROR_LOG="$case_dir/sccache.log" \
     STUB_SCCACHE_MODE="$mode" STUB_STARTS="$case_dir/starts" \
     bash --noprofile --norc -eo pipefail "$TEST_ROOT/start.sh" \
@@ -335,6 +406,19 @@ check "start never: a server that never starts does not fail the lane" exit_is 0
 check "start never: every attempt was made" starts_are 6
 check "start never: the warning names the cause" warns_no_server
 check "start never: it empties RUSTC_WRAPPER for the later steps" has_line github-env "RUSTC_WRAPPER="
+check "start never: no SCCACHE_PATH is exported" lacks_prefix github-env "SCCACHE_PATH="
+
+# The same server in a job that names its wrapper: sccache itself is emptied
+# as above, the Clippy lanes' wrapper stays over a pass-through.
+run_start never-sccache never local READ_ONLY sccache
+check "start never-sccache: the lane does not fail" exit_is 0
+check "start never-sccache: it empties RUSTC_WRAPPER for the later steps" has_line github-env "RUSTC_WRAPPER="
+check "start never-sccache: no SCCACHE_PATH is exported" lacks_prefix github-env "SCCACHE_PATH="
+
+run_start never-clippy never local READ_ONLY "$CLIPPY_WRAPPER"
+check "start never-clippy: every attempt was made" starts_are 6
+check "start never-clippy: the warning names the cause" warns_no_server
+keeps_its_wrapper "start never-clippy"
 
 run_start second second local READ_ONLY
 check "start second: a server that starts on the second attempt is used" exit_is 0

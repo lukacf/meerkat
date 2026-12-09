@@ -295,6 +295,9 @@ pub struct Launch<'a> {
     /// The Console's sign-in configuration (`runtime_options.auth_config`);
     /// `None` for an Open Console.
     pub auth_config: Option<Value>,
+    /// Whether the launch is a candidate: one that does not speak for the
+    /// composition (`runtime_options.mob_composition.authority`).
+    pub candidate: bool,
 }
 
 pub struct Gateway {
@@ -384,6 +387,9 @@ impl Gateway {
             // configuration and does not say so requires a token no caller
             // can hold.
             None => runtime_options["console_require_app_auth"] = json!(false),
+        }
+        if launch.candidate {
+            runtime_options["mob_composition"] = json!({ "authority": "candidate" });
         }
         let response = gateway.request(
             "meta/init",

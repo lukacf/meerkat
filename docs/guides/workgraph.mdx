@@ -523,9 +523,22 @@ the kind principal. When the mark names nobody, the caller above is recorded.
   carries the label when it closes has its close in that label's feed. An
   event with no item is in no label's feed.
 
-Both are kept by WorkGraph itself: it reads on until a page is full, so a
-page that says `truncated: true` is full, `next_after_seq` continues it, and
-a filtered read is never answered with an event outside its filters. The two
+Both are kept by WorkGraph itself, so a filtered read is never answered with
+an event outside its filters. One call of a filtered read examines a bounded
+stretch of the feed: at most 1,024 events, counted as the events the caller
+is given (an event an audience hides from the caller is passed over and is
+not counted). On the SQLite store a call also ends at 32 MiB of those events
+as the store holds them. That bound is soft: the call ends with the event
+that reaches it. The memory store, and a store of your own that does not
+override the bounded read (`read_public_event_records_for_reader` of
+`WorkGraphAttributedStore`), report no size, so a call on them is bounded by
+the 1,024 events alone. A page that says `truncated: true` is therefore
+either full, with its last event as `next_after_seq`, or it ended at that
+bound: then it holds the events the call kept, which may be fewer than
+`limit` or none, and its `next_after_seq` is the last event the call
+examined. Either way the call from `next_after_seq` reads on where this one
+ended, and a caller that follows it until `truncated` is false has read the
+whole filtered feed. The two
 filters are arguments of the `workgraph_events` tool (in Rust,
 `WorkGraphFeedFilter` with `WorkGraphService::events_page_in_feed`, which
 answers each event as a `WorkGraphEventRecord`: the event, its `actor` and

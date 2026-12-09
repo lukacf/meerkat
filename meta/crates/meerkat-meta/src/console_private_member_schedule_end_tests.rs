@@ -3254,6 +3254,16 @@ async fn opt_ins_over(
     opt_ins
 }
 
+/// The file of the metadata store in the state directory `dir`, where the
+/// storage layout places it: the layout owns the file's name, so a row asks
+/// it and spells no name of its own.
+fn metadata_store_file(dir: &std::path::Path) -> std::path::PathBuf {
+    crate::storage_layout::MetaStorageLayout::with_injected_roots(dir.to_path_buf(), None)
+        .metadata_db()
+        .expect("the layout places the metadata store of a new state directory")
+        .path
+}
+
 /// The members whose idle-retire opt-in `store` holds.
 async fn stored_opt_ins(store: &Arc<dyn crate::PersistentMetadataStore>) -> Vec<String> {
     store
@@ -3288,7 +3298,7 @@ async fn a_pump_that_does_not_speak_leaves_the_cursor_and_the_opt_ins_to_the_one
     const MEMBER: &str = "beta";
     let launch = boot("cursor").await;
     let stores = tempfile::tempdir().expect("a directory for the metadata store");
-    let path = stores.path().join("meta_metadata.sqlite3");
+    let path = metadata_store_file(stores.path());
     let cursors: Arc<dyn PersistentMetadataStore> =
         Arc::new(crate::SqliteMetadataStore::open(&path).expect("the metadata store"));
 
@@ -3488,7 +3498,7 @@ async fn metadata_store_across_a_launch(
 
     const MEMBER: &str = "worker-1";
     let stores = tempfile::tempdir().expect("a state directory");
-    let path = stores.path().join("meta_metadata.sqlite3");
+    let path = metadata_store_file(stores.path());
     // The store holds the mob's event cursor before the launch, as a launch
     // before it left it: a pump started on a stored cursor is shown every
     // later event, whenever it comes to subscribe.

@@ -676,11 +676,11 @@ calls a set timed out by the browser's clock.
 | The card says | When |
 |---------------|------|
 | **Answer needed** | The set is open and you can answer it |
-| **Sending** | Your answers, or your dismissal, are on their way; both buttons are disabled |
+| **Sending** | Your answers, or your dismissal, are on their way; both buttons are disabled. Where the gateway refused them, or its answer was lost, the card stays so until the Console has tried to read the questions again, and while another reply from this page is on its way, until that one is over too; on a slow read that takes as long as the read. If the set is still listed the card then says **Not confirmed** where the answer was lost, and **Not accepted** where the reply was refused (after a read that failed, **May be out of date** first, until the questions are read again). Three refusals are shown at once: a set that was already answered, closed or timed out (its card leaves), a part of the reply that the gateway named, and what the gateway said of you ("only a signed-in person can answer", "you no longer have permission") |
 | **Answered** ("Your answers were sent to" the agent, "which continues with them.") | The gateway confirmed your answers; the card lists what was chosen for each question |
 | **Dismissed** ("Dismissed: no answer is coming, and" the agent "was told so.") | The gateway confirmed your dismissal |
 | **Not accepted**, with one sentence that says why and what to do | The reply did not reach the agent and the set is still listed. You can change the answers and send again as soon as the card offers Send: at once, except after "only a signed-in person can answer" and "you no longer have permission", when every card stays locked until the Console has read the questions again (its next successful read; it reads every 15 seconds while the page is visible). The sentences: part of the reply was not accepted (the gateway named the part at fault: [correct it and send again](#correcting-an-answer)); the questions changed after you opened them (read them again, then answer); you are not one of the people who can answer this question; only a signed-in person can answer (sign in as yourself, then send again); you no longer have permission to answer questions here (ask an administrator for the permission to decide); this browser is now signed in as someone else, or your sign-in ended (nothing was changed); the reply was not accepted and nothing was changed (the request was stopped before the gateway took it up: sign in again if you are asked to, then send again); the gateway did not accept the reply (its own sentence is under **Details**) or did not take it (the kind of its refusal is under **Details**) |
-| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your answer, or your dismissal, arrived. If the question is still listed after the next refresh, send or dismiss it again. A retry that is stopped before the gateway takes it up leaves the card as it is: it says nothing about the first reply, which may have arrived. A caller who can no longer reply on the card is told why instead |
+| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your answer, or your dismissal, arrived. The card says so once the Console has tried to read the questions again and no other reply from this page is on its way. If the question is still listed after the next refresh, send or dismiss it again: the buttons work as soon as the questions have been read, and are disabled while they cannot be read, since nothing is sent on a list that may be out of date. A retry that is stopped before the gateway takes it up puts the card back to **Not confirmed**: it says nothing about the first reply, which may have arrived. A caller who can no longer reply on the card is told why instead |
 | **May be out of date** | The list is not current. Either a read failed ("The Console could not read the questions again just now ... It keeps trying"), or no list was read for a while, as while a reply is on its way or when the tab just came back ("The Console has not read the questions for a while ... It is reading them again"). A caller who can answer is told they can once it has |
 | **Sign in to answer** | The caller is not a signed-in person: the questions are shown and nothing can be sent. Sign in as yourself |
 | **No permission** | The gateway said you may no longer decide: no card offers Send until the Console has read the questions again. Ask an administrator for the permission to decide |
@@ -772,10 +772,10 @@ the presented digest are under **Technical details**.
 | The card says | When |
 |---------------|------|
 | **Needs acknowledgement** | The alert is open and you can acknowledge it |
-| **Sending** | Your acknowledgement is on its way; the button is disabled |
+| **Sending** | Your acknowledgement is on its way; the button is disabled. Where the gateway refused it, or its answer was lost, the card stays so until the Console has tried to read the alerts again, and while another acknowledgement from this page is on its way, until that one is over too; on a slow read that takes as long as the read. If the alert is still listed the card then says **Not confirmed** where the answer was lost, and **Not accepted** where the acknowledgement was refused (after a read that failed, **May be out of date** first, until the alerts are read again). Two refusals are shown at once: an alert that was already acknowledged, closed or timed out (its card leaves), and what the gateway said of you ("only a signed-in person can acknowledge", "you no longer have permission") |
 | **Acknowledged** ("You acknowledged this alert at" the time) | The gateway confirmed your acknowledgement, with its own time |
 | **Not accepted**, with one sentence that says why and what to do | The acknowledgement was not taken and the alert is still listed: the alert changed after you opened it; you are not one of the people who can acknowledge it; only a signed-in person can acknowledge; you no longer have permission; this browser is now signed in as someone else, or your sign-in ended; the request was stopped before the gateway took it up. The gateway's own sentence, where it gave one, is under **Details** |
-| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your acknowledgement arrived. If the alert is still listed after the next refresh, acknowledge it again |
+| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your acknowledgement arrived. The card says so once the Console has tried to read the alerts again and no other acknowledgement from this page is on its way. If the alert is still listed after the next refresh, acknowledge it again: the button works as soon as the alerts have been read, and is disabled while they cannot be read, since nothing is sent on a list that may be out of date |
 | **May be out of date** | The list of alerts is not current; the button is disabled until the Console has read it again |
 | **Sign in to acknowledge** | The caller is not a signed-in person: the alert is shown and nothing can be sent |
 | **No permission** | The gateway said you may no longer decide. Ask an administrator for the permission to decide |
@@ -1519,9 +1519,137 @@ checks a five-second summary budget while retaining exact context values:
 
 The right column shows user-meaningful signals: requests, assistant replies, peer messages, image events, relevant tool activity, and alert levels. Low-level transport envelopes, scaffold prompts, raw checksum tokens, and raw tool metadata are filtered out before reaching the user-facing view.
 
-### WorkGraph panel - Tree and Graph views
+### WorkGraph panel - Outline and Graph views
 
-The WorkGraph panel (sidebar nav entry, visible when the runtime wires a WorkGraph service) reads `meta/workgraph/snapshot` and offers two views of the same data via the Tree | Graph toggle in the panel head. Tree is the default: an indented item list with claim/close actions plus the attention-binding and recent-event sections. Graph draws a read-only layered DAG - roots leftmost, one column per parent-edge depth, solid arrows into parents, dashed amber `blocks` edges, node borders/dots in the item-status palette (pulsing blue in progress, green completed, red failed, amber blocked, struck-through cancelled). Drag to pan, wheel to zoom, Fit resets, clicking a node shows its id/status/owner detail underneath. The view caps at 200 nodes and reports the overflow; all mutations stay in the tree and attention sections.
+The WorkGraph panel (sidebar nav entry, visible when the runtime wires a
+WorkGraph service) shows the shared work ledger in two views, switched by the
+Graph | Outline toggle in the panel head. Both views show the same items.
+
+**What is shown.** The panel opens on open work: items that are open, in
+progress or blocked. Completed, cancelled and failed items are hidden, and
+the panel does not read them: the gateway counts them. The line under the
+filters says how many items are shown, how many finished ones are hidden and
+how many of those failed ("7 finished items hidden (1 failed)"), and **Show
+finished** reads and shows them, then counted by status (**Hide finished**
+hides them again). The choice holds while the page is open; a reload starts
+from the default. "Show finished items" on a goal's card reads the finished
+items too and opens that goal's in place. The figures in the strip above the
+filters count the whole ledger, whatever is shown: in progress, blocked,
+ready, to finish, and first "Finished N of M" while finished items are
+hidden (the gateway says how many finished, not how each one ended) or
+"Done N of M" with them shown. While finished items are hidden, a goal's card
+and frame say how many of its items are open ("3 open"); with them shown
+they say how many are done ("1 of 4 done"). An item is ready when the gateway
+calls it ready at the read, unless a link among the items read shows it as
+still blocked; the blocker count an item stores, which the runtime writes
+when it checks that item, is not read.
+
+While finished items are hidden the panel holds none of them, and three
+things read differently than with them shown. An open item that waits on a
+failed or cancelled item, which still holds it back, cannot name that item:
+its row, card and drawer say "Waits on an item that is not shown". The panel
+says so for an open item the gateway did not call ready when nothing it holds
+says why (no blocker among the items, every child done, its time window open
+at the time of the read); it does not say it for an item in
+progress or one whose own status is blocked. The item it waits on is most
+often a failed or cancelled one, and may also be one the signed-in person is
+not shown, or one beyond a read that was cut: the drawer names the likely
+cause as likely. An unfinished
+item under a finished goal is listed without that goal, among the other
+work. And "To finish" counts unfinished steps only, where a failed item on
+the way counted as a step. **Show finished** brings all three back. The item
+a person has open is the exception: it stays in its drawer when it finishes,
+and a link from another panel to a finished item opens it, because the panel
+reads that one item by its ID.
+
+**Filters.** The filter row narrows both views: a search over title,
+description, label, holder name and item ID; status chips with counts (In
+progress, Blocked and Ready, and Completed, Cancelled and Failed once
+finished items are shown); a Holder menu by name, with Unassigned; and a
+Label menu. Filters combine, and Clear removes them. When an item matches and
+its goal does not, the goal stays in view as a quiet context row. A filter
+only narrows what the gateway answered for the signed-in person: it cannot
+show an item that person was not given.
+
+**Outline.** Goals are cards, the ones in progress first, then blocked, open
+and (when shown) finished ones. Under a goal its items are listed by status
+and then age. A row reads the item's title, what it waits on, its priority,
+who holds it (or Unassigned), its status and its age. A row, or a goal's
+title, opens the item's drawer beside the list: its description, what blocks
+it and what it unblocks, its holder and timing, evidence, activity and
+actions. Claim and Done are on the rows too; the agents on a goal and the
+activity have their own sections. The Outline lists 200 rows and
+offers the rest with "Show all".
+
+**Graph.** Each goal is a frame holding its items. Items that depend on one
+another read left to right along their `blocks` links; items with no
+dependency wrap in rows across the pane. A link between items of two goals
+is not drawn until one of them is selected: the number on a card's corner
+counts such links, and "Draw every link between goals" in the panel menu
+draws them all. Selecting a card opens the same drawer. **Show its
+dependencies** in the drawer (from either view) redraws the picture as that
+one item with everything that blocks it and everything it blocks, across
+goals. That picture opens as Fit shows it.
+On a pane too narrow to hold the drawer beside it (under 900 px) the drawer
+closes as the picture opens; on a wider pane the drawer stays beside the
+picture. **Back to all work** returns, with the item brought back into view.
+The keyboard focus follows each way: to the item's card, or to the drawer
+where one opens with the picture. A click on a card, or Enter on it, opens
+that item's drawer again. The wheel scrolls the picture, Ctrl
+or Cmd with the wheel zooms, dragging the background pans, and Fit shows the
+whole picture down to a quarter of full size (of a picture taller than that,
+its top). The Graph draws at most 300 cards: when more are shown it
+draws the most pressing first (in progress, blocked, the critical path,
+ready) and says how many it left out, and the filters bring the rest within
+reach.
+
+**Activity.** The ledger's events are read on request, never with the items.
+**Show activity** (under the Graph, and in the Outline's Activity section)
+reads the newest 200 events and shows a week of created and closed items,
+the latest events and the full list; **Read again** reads them anew, and so
+does a person's own refresh (the refresh button, a change made in the panel,
+docking the panel) once activity was asked for. Opening an item
+reads them for its drawer, unless they were read in the last 30 seconds. When
+the gateway cuts a page of events, the panel follows it for up to four pages
+and otherwise says that newer activity may exist; a read that was cut is
+never shown as "No activity yet". A read that found no event says "No
+activity in the recent window." unless it began at the start of the ledger:
+the window is the newest 200 sequence numbers, and those also count events
+the panel does not list.
+
+**What the panel reads, and when.** By default: the unfinished items
+(`meta/workgraph/snapshot`, up to 1,000), and the number of all items and of
+failed ones in two reads that return no item (each read is a pass over the
+ledger on the gateway, which is why there are two and not one for each
+status). The counts
+are read again when an item joined or left the unfinished ones, and for a
+person's own refresh: the refresh button, a change they make in the panel,
+docking the panel. An item that is created and finished between two reads
+never joins the unfinished ones as the panel sees them: it is counted with the
+next count. While signals that the ledger changed keep coming, the finished
+items are counted again once the last count is a minute old; the refresh
+button counts at once. A change of the layout while the panel stays on screen
+reads the unfinished items once. With finished items shown: the 1,000 most recently updated
+items of every status and, when the ledger holds more, the unfinished items
+in a second read, so that open work is never left out for a long history; a
+notice then says which finished items the panel holds. Hiding finished items
+again, or closing the last WorkGraph pane, reads nothing: the rows that are
+held are hidden, and the next refresh reads the unfinished items. An item a person has
+open that the read does not hold is read by its ID (`meta/workgraph/get`) at
+each refresh while it is open. When the WorkGraph answers that read with its
+own error the drawer closes: the gateway answers an ID no item holds, an item
+the signed-in person is not shown and a fault of the WorkGraph's store alike.
+When the read fails without the WorkGraph's answer, the item stays as an
+earlier read by its ID gave it; where no such read was made yet (the item
+finished while it was open) the drawer closes until a read gives the item,
+and then opens again by itself. When more than 1,000
+items are open the panel says that it shows a part of them. While the panel
+is docked, a change of the ledger (a WorkGraph frame, a completed WorkGraph
+tool call) reads the items again a quarter of a second later, with at most
+one read under way and one owed, and at least 2 seconds, or four times as
+long as the last read took, between two. Other activity in the Console owes
+the panel a read at most every 15 seconds. The refresh button and a
+person's own change read at once.
 
 ## Agent grouping
 

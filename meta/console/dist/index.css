@@ -23270,7 +23270,7 @@ button.memory-flow__hit:focus-visible {
   flex: none;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 4px 12px;
   min-height: 36px;
   padding: 4px var(--_cc-panel-pad-x);

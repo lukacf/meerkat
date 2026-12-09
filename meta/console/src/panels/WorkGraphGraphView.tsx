@@ -1090,6 +1090,12 @@ export function WorkGraphGraphView({
     <div className="workgraph-graph__main">
       {graph.focus ? (
         <div className="workgraph-graph__focus" data-testid="workgraph-focus" data-focus-id={graph.focus.id}>
+          {/* The way back comes first: on a pane too narrow to hold the
+              item's drawer beside the picture, the drawer lies over the
+              right of this bar. */}
+          <Button size="sm" data-testid="workgraph-focus-exit" onClick={() => onFocus?.(null)}>
+            Back to all work
+          </Button>
           <span className="workgraph-graph__focus-text">
             <span className="workgraph-graph__focus-label">Dependencies of</span>
             {" "}
@@ -1101,9 +1107,6 @@ export function WorkGraphGraphView({
               )}
             </span>
           </span>
-          <Button size="sm" data-testid="workgraph-focus-exit" onClick={() => onFocus?.(null)}>
-            Back to all work
-          </Button>
         </div>
       ) : null}
       <div className="workgraph-graph__canvas" ref={canvasRef}>

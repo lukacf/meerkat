@@ -488,6 +488,8 @@ async function runBrowserChecks(page, baseUrl, seeded) {
   await focusBar.waitFor({ timeout: 5_000 });
   await nodeCount(2);
   assert.ok(((await focusBar.textContent()) ?? "").includes("1 before it"), "the focus says what comes before the item");
+  // The item's drawer is still open, and on a pane of this width it lies
+  // over the right of the picture: the way back is on the left, beside it.
   await page.click('[data-testid="workgraph-focus-exit"]');
   await focusBar.waitFor({ state: "detached", timeout: 5_000 });
   await nodeCount(6);

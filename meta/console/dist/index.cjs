@@ -90488,6 +90488,7 @@ function WorkGraphGraphView({
   ) }) : null;
   const main = /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)("div", { className: "workgraph-graph__main", children: [
     graph.focus ? /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)("div", { className: "workgraph-graph__focus", "data-testid": "workgraph-focus", "data-focus-id": graph.focus.id, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(Button, { size: "sm", "data-testid": "workgraph-focus-exit", onClick: () => onFocus?.(null), children: "Back to all work" }),
       /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)("span", { className: "workgraph-graph__focus-text", children: [
         /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("span", { className: "workgraph-graph__focus-label", children: "Dependencies of" }),
         " ",
@@ -90496,8 +90497,7 @@ function WorkGraphGraphView({
           graph.focus.blockers ? "".concat(graph.focus.blockers, " before it") : "nothing before it",
           graph.focus.dependents ? "".concat(graph.focus.dependents, " after it") : "nothing after it"
         ) })
-      ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(Button, { size: "sm", "data-testid": "workgraph-focus-exit", onClick: () => onFocus?.(null), children: "Back to all work" })
+      ] })
     ] }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("div", { className: "workgraph-graph__canvas", ref: canvasRef, children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
       GraphView,
@@ -101876,7 +101876,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "e00445e5fe6e".trim() : "";
+  const named = true ? "77449b689a0b".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -4984,15 +4984,17 @@ fn a_candidate_launch_changes_the_state_directory_only_as_documented() {
             .all(|row| !row.contains(CANDIDATE_CUSTOMIZER_TOOL)),
         "a tool record names the tool of the candidate's customizer: {tool_records_after:?}"
     );
-    // Core restores live the one member that owes work (the specialist's
-    // held turn and the input behind it) and holds its run starts. A
-    // candidate publishes that member's customizer tools once, in its own
-    // process: one build asked of the host's customizer, for a member that
-    // runs nothing here. Nothing of it reaches the directory.
+    // Core holds the one member that owes work (the specialist's held turn
+    // and the input behind it) for its unpublished customizer tools, with
+    // its run starts held. A candidate publishes that member's customizer
+    // tools once, in its own process: one build asked of the host's
+    // customizer, for a member that runs nothing here. No session of the
+    // member is live in a candidate, and nothing of the build reaches the
+    // directory.
     assert_eq!(
         builds_of_the_candidate, 1,
         "a candidate launch asks the host's customizer for the build of the one member Core \
-         restored live, once"
+         holds for its unpublished tools, once"
     );
 }
 

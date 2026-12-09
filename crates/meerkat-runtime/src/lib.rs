@@ -796,6 +796,14 @@ pub use session_quiescence::{
     SessionQuiescenceUnavailable, StandingMemberOperation,
 };
 
+/// How often the admission walked the input `input` for a reserved JSON
+/// key, for the rows that pin how many times one admission walks its input.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn test_reserved_json_key_walks(input: &meerkat_core::lifecycle::InputId) -> usize {
+    crate::input::reserved_json_key_walks::of(input)
+}
+
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
 #[doc(hidden)]
 pub fn test_peer_comms_handle() -> Arc<dyn meerkat_core::handles::PeerCommsHandle> {

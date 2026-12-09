@@ -626,3 +626,45 @@ pub(crate) fn open_disk_store(
         Some(Arc::new(DiskOperationFence(path))),
     ))
 }
+
+/// Which store a launch was given for its state directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateDirectoryStore {
+    /// The database of the state directory.
+    Database,
+    /// A store kept in memory: the launch is a candidate and its state
+    /// directory holds no mob announcement database.
+    InMemoryOfACandidate,
+}
+
+/// Open the mob announcement store of a state directory, whose database is
+/// at `path`, for a launch that speaks for its composition or for a
+/// candidate launch.
+///
+/// A launch that speaks for its composition opens the database, and makes
+/// it where there is none. A candidate launch makes nothing in the
+/// directory it shares with the authoritative launch. Where the database
+/// is not there it is given a store in memory, under the current schema
+/// and with no maintenance fence (there is no file to fence): reads answer
+/// an empty store, and nothing reaches the directory. Where the database
+/// is there a candidate opens it as every launch does.
+pub(crate) fn open_state_directory_store(
+    path: PathBuf,
+    speaks_for_composition: bool,
+) -> std::result::Result<(SqliteAnnouncementStore, StateDirectoryStore), String> {
+    if !speaks_for_composition && !path.exists() {
+        return open_memory_store().map(|store| (store, StateDirectoryStore::InMemoryOfACandidate));
+    }
+    open_disk_store(path).map(|store| (store, StateDirectoryStore::Database))
+}
+
+/// A mob announcement store in memory, under the current schema.
+fn open_memory_store() -> std::result::Result<SqliteAnnouncementStore, String> {
+    let connection = rusqlite::Connection::open_in_memory().map_err(|error| error.to_string())?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    initialize_current(&transaction).map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(SqliteAnnouncementStore::from_connection(connection, None))
+}

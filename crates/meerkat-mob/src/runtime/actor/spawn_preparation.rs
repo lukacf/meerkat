@@ -110,10 +110,16 @@ pub(super) struct ResumeMountSources {
 }
 
 type BundleVocabulary = BTreeMap<meerkat_core::ToolVocabularySource, meerkat_core::ToolNameSet>;
-type MountedTools = (
-    Result<Option<Arc<dyn AgentToolDispatcher>>, MobError>,
-    BundleVocabulary,
-);
+
+/// A member's composed local tool sources, with the tool discovery choice
+/// they were composed under. The member's build carries that choice, so the
+/// composition and the build hold one, from one read of the role.
+pub(super) struct LocalTools {
+    pub(super) external_tools: Option<Arc<dyn AgentToolDispatcher>>,
+    pub(super) tool_discovery: crate::build::MemberToolDiscovery,
+}
+
+type MountedTools = (Result<LocalTools, MobError>, BundleVocabulary);
 
 pub(super) enum LocalToolMounts {
     Ready(MountedTools),
@@ -141,14 +147,17 @@ impl LocalToolMounts {
                 overlay,
             }))
         } else {
-            let external_tools = match actor.member_tool_discovery(role, profile).await {
-                Ok(tool_discovery) => {
-                    actor.external_tools_for_profile(profile, &tool_discovery, overlay)
-                }
+            let local_tools = match actor.member_tool_discovery(role, profile).await {
+                Ok(tool_discovery) => actor
+                    .external_tools_for_profile(profile, &tool_discovery, overlay)
+                    .map(|external_tools| LocalTools {
+                        external_tools,
+                        tool_discovery,
+                    }),
                 Err(error) => Err(error),
             };
             Self::Ready((
-                external_tools,
+                local_tools,
                 super::super::tools::resolve_profile_bundle_tools(profile, &actor.tool_bundles),
             ))
         }
@@ -168,7 +177,7 @@ impl LocalToolMounts {
         match self {
             Self::Ready(mounts) => mounts,
             Self::FromSession(sources) => {
-                let external_tools = match crate::build::member_tool_discovery(
+                let local_tools = match crate::build::member_tool_discovery(
                     definition,
                     role,
                     profile,
@@ -184,11 +193,15 @@ impl LocalToolMounts {
                         sources.default_provider.and_then(|provider| provider()),
                         sources.overlay,
                         None,
-                    ),
+                    )
+                    .map(|external_tools| LocalTools {
+                        external_tools,
+                        tool_discovery,
+                    }),
                     Err(error) => Err(error),
                 };
                 (
-                    external_tools,
+                    local_tools,
                     super::super::tools::resolve_profile_bundle_tools(profile, &sources.bundles),
                 )
             }

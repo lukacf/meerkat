@@ -2155,3 +2155,727 @@ async fn shared_document_on_disk_without_a_declaration_changes_no_answer() {
     }
     assert_not_found(&source, &beta, "shared/docs/common.md").await;
 }
+
+#[cfg(unix)]
+mod shared_document_refusal_controls {
+    use super::{markdown, names, resource_key, resource_source, write_skill};
+    use meerkat_core::skills::{SkillArtifactContent, SkillError, SkillKey, SkillSource};
+    use meerkat_skills::{FilesystemSkillSource, SharedSkillDocument, SharedSkillDocumentRefusal};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    const CONTENT: &str = "# Shared control\nApproved for named skills.\n";
+    const LISTED: &str = "shared/docs/common.md";
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let fixture_root = temp.path().canonicalize().unwrap().join("plugin");
+            for name in ["alpha", "beta", "unnamed"] {
+                write_skill(&fixture_root.join("skills"), name, "fixture skill");
+            }
+            fs::create_dir_all(fixture_root.join("docs")).unwrap();
+            fs::write(fixture_root.join("docs/common.md"), CONTENT).unwrap();
+            Self {
+                _temp: temp,
+                root: fixture_root,
+            }
+        }
+
+        fn source(&self) -> FilesystemSkillSource {
+            resource_source(&self.root.join("skills"))
+        }
+
+        fn declaration(&self, document: &str, skills: &[&str]) -> SharedSkillDocument {
+            declaration(&self.root, document, skills)
+        }
+    }
+
+    fn declaration(root: &Path, document: &str, skills: &[&str]) -> SharedSkillDocument {
+        SharedSkillDocument::new(root, document, names(skills)).unwrap()
+    }
+
+    // Keep the host's addition at one call site: declaration validation and
+    // adding a declaration are separate public operations.
+    fn add(source: FilesystemSkillSource, document: SharedSkillDocument) -> FilesystemSkillSource {
+        source
+            .with_shared_document(document)
+            .expect("nonconflicting declaration must be accepted")
+    }
+
+    async fn assert_loaded(source: &FilesystemSkillSource, skill: &str) -> SkillKey {
+        let key = resource_key(skill);
+        assert_eq!(
+            source
+                .load(&key)
+                .await
+                .expect("fixture skill must load")
+                .descriptor
+                .key,
+            key,
+            "fixture must reach resource authorization for a real skill"
+        );
+        key
+    }
+
+    async fn assert_read(
+        source: &FilesystemSkillSource,
+        key: &SkillKey,
+        path: &str,
+        content: &str,
+    ) {
+        assert_eq!(
+            source
+                .read_artifact(key, path)
+                .await
+                .expect("approved resource must read"),
+            SkillArtifactContent {
+                path: path.to_owned(),
+                mime_type: "text/markdown".to_owned(),
+                content: content.to_owned(),
+            }
+        );
+    }
+
+    async fn assert_load_refusal(source: &FilesystemSkillSource, key: &SkillKey, path: &str) {
+        let result = source.read_artifact(key, path).await;
+        assert!(
+            matches!(result, Err(SkillError::Load(_))),
+            "resource refusal for {path:?} must be Load, got {result:?}"
+        );
+    }
+
+    async fn assert_not_found(source: &FilesystemSkillSource, key: &SkillKey, path: &str) {
+        for result in [
+            source.list_artifacts(key).await.map(|_| ()),
+            source.read_artifact(key, path).await.map(|_| ()),
+        ] {
+            match result {
+                Err(SkillError::NotFound { key: refused }) => assert_eq!(refused, *key),
+                other => panic!("unnamed key must remain NotFound, got {other:?}"),
+            }
+        }
+    }
+
+    // A refused document must disappear from discovery as well as fail a
+    // read. A directory can fail an OS read even without the regular-file
+    // guard, so asserting the listing is essential to that control.
+    async fn assert_omitted_and_refused(
+        source: &FilesystemSkillSource,
+        key: &SkillKey,
+        path: &str,
+    ) {
+        let listed = source
+            .list_artifacts(key)
+            .await
+            .expect("named skill must list");
+        assert!(
+            listed.iter().all(|artifact| artifact.path != path),
+            "refused resource {path:?} was listed: {listed:?}"
+        );
+        assert_load_refusal(source, key, path).await;
+    }
+
+    #[tokio::test]
+    async fn two_named_skills_list_and_read_exactly_the_approved_document() {
+        let fixture = Fixture::new();
+        let source = add(
+            fixture.source(),
+            fixture.declaration("docs/common.md", &["alpha", "beta"]),
+        );
+        for skill in ["alpha", "beta"] {
+            let key = assert_loaded(&source, skill).await;
+            assert_eq!(
+                source.list_artifacts(&key).await.unwrap(),
+                vec![markdown(LISTED, CONTENT)]
+            );
+            assert_read(&source, &key, LISTED, CONTENT).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unnamed_skill_of_the_same_plugin_gets_no_grant() {
+        let fixture = Fixture::new();
+        let source = add(
+            fixture.source(),
+            fixture.declaration("docs/common.md", &["alpha", "beta"]),
+        );
+        let alpha = assert_loaded(&source, "alpha").await;
+        assert_read(&source, &alpha, LISTED, CONTENT).await;
+        let unnamed = assert_loaded(&source, "unnamed").await;
+        assert_not_found(&source, &unnamed, LISTED).await;
+    }
+
+    #[tokio::test]
+    async fn the_same_named_skill_of_another_plugin_gets_no_grant() {
+        let approved = Fixture::new();
+        let other = Fixture::new();
+        // Both sources deliberately use the same source UUID. A foreign UUID
+        // refusal must not mask a missing plugin-membership check.
+        let source = add(
+            other.source(),
+            approved.declaration("docs/common.md", &["alpha"]),
+        );
+        let key = assert_loaded(&source, "alpha").await;
+        assert_omitted_and_refused(&source, &key, LISTED).await;
+        let approved_source = add(
+            approved.source(),
+            approved.declaration("docs/common.md", &["alpha"]),
+        );
+        assert_read(&approved_source, &key, LISTED, CONTENT).await;
+    }
+
+    #[tokio::test]
+    async fn another_real_path_under_the_root_is_not_a_resource() {
+        let fixture = Fixture::new();
+        fs::write(fixture.root.join("docs/other.md"), "not approved").unwrap();
+        let source = add(
+            fixture.source(),
+            fixture.declaration("docs/common.md", &["alpha"]),
+        );
+        let key = assert_loaded(&source, "alpha").await;
+        assert_read(&source, &key, LISTED, CONTENT).await;
+        assert_eq!(
+            source.list_artifacts(&key).await.unwrap(),
+            vec![markdown(LISTED, CONTENT)]
+        );
+        assert_load_refusal(&source, &key, "shared/docs/other.md").await;
+    }
+
+    #[test]
+    fn dot_dot_declarations_are_refused_before_any_file_lookup() {
+        let fixture = Fixture::new();
+        // These paths can normalize to a real file. Refusal is about the
+        // declaration's spelling, not a missing file in the fixture.
+        fs::write(fixture.root.join("common.md"), CONTENT).unwrap();
+        for document in [
+            "docs/../common.md",
+            "../plugin/docs/common.md",
+            "docs/../../plugin/docs/common.md",
+        ] {
+            let result = SharedSkillDocument::new(&fixture.root, document, names(&["alpha"]));
+            let error = result.expect_err("dot-dot declaration must be refused");
+            assert_eq!(
+                error.kind(),
+                SharedSkillDocumentRefusal::DocumentPath,
+                "declaration {document:?} must have the path refusal"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn alternate_read_spellings_cannot_select_the_declared_document() {
+        let fixture = Fixture::new();
+        let source = add(
+            fixture.source(),
+            fixture.declaration("docs/common.md", &["alpha"]),
+        );
+        let key = assert_loaded(&source, "alpha").await;
+        assert_read(&source, &key, LISTED, CONTENT).await;
+        for path in [
+            "shared/docs/../docs/common.md",
+            "shared/./docs/common.md",
+            "shared/docs//common.md",
+            "../../docs/common.md",
+            "docs/common.md",
+        ] {
+            assert_load_refusal(&source, &key, path).await;
+        }
+        assert_load_refusal(
+            &source,
+            &key,
+            fixture.root.join("docs/common.md").to_str().unwrap(),
+        )
+        .await;
+    }
+
+    async fn linked_document_is_refused(outside: bool) {
+        let fixture = Fixture::new();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = if outside {
+            elsewhere.path().join("target.md")
+        } else {
+            fixture.root.join("docs/target.md")
+        };
+        fs::write(&target, "linked content which must not be served").unwrap();
+        symlink(&target, fixture.root.join("docs/link.md")).unwrap();
+        let source = add(
+            add(
+                fixture.source(),
+                fixture.declaration("docs/common.md", &["alpha"]),
+            ),
+            fixture.declaration("docs/link.md", &["alpha"]),
+        );
+        let key = assert_loaded(&source, "alpha").await;
+        assert_read(&source, &key, LISTED, CONTENT).await;
+        assert_omitted_and_refused(&source, &key, "shared/docs/link.md").await;
+    }
+
+    #[tokio::test]
+    async fn a_document_symlink_outside_the_root_is_not_followed() {
+        linked_document_is_refused(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_document_symlink_inside_the_root_is_not_followed() {
+        linked_document_is_refused(false).await;
+    }
+
+    async fn linked_parent_is_refused(outside: bool) {
+        let fixture = Fixture::new();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = if outside {
+            elsewhere.path().join("real")
+        } else {
+            fixture.root.join("real")
+        };
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("common.md"), "behind a linked directory").unwrap();
+        symlink(&target, fixture.root.join("linked")).unwrap();
+        let source = add(
+            add(
+                fixture.source(),
+                fixture.declaration("docs/common.md", &["alpha"]),
+            ),
+            fixture.declaration("linked/common.md", &["alpha"]),
+        );
+        let key = assert_loaded(&source, "alpha").await;
+        assert_read(&source, &key, LISTED, CONTENT).await;
+        assert_omitted_and_refused(&source, &key, "shared/linked/common.md").await;
+    }
+
+    #[tokio::test]
+    async fn an_intermediate_symlink_outside_the_root_is_not_followed() {
+        linked_parent_is_refused(true).await;
+    }
+
+    #[tokio::test]
+    async fn an_intermediate_symlink_inside_the_root_is_not_followed() {
+        linked_parent_is_refused(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_directory_in_the_document_place_is_not_listed_or_read() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.root.join("docs/directory.md")).unwrap();
+        let source = add(
+            add(
+                fixture.source(),
+                fixture.declaration("docs/common.md", &["alpha"]),
+            ),
+            fixture.declaration("docs/directory.md", &["alpha"]),
+        );
+        let key = assert_loaded(&source, "alpha").await;
+        assert_read(&source, &key, LISTED, CONTENT).await;
+        assert_omitted_and_refused(&source, &key, "shared/docs/directory.md").await;
+    }
+
+    #[tokio::test]
+    async fn source_root_above_the_plugin_is_valid_for_a_skill_in_the_plugin() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_root = temp.path().canonicalize().unwrap();
+        write_skill(&source_root, "alpha", "fixture skill");
+        let plugin = source_root.join("alpha");
+        fs::write(plugin.join("common.md"), CONTENT).unwrap();
+        // load() addresses a direct child skill. The plugin root is that
+        // child's directory, so the source is above the plugin while the
+        // actual loaded skill remains within it.
+        let source = add(
+            resource_source(&source_root),
+            declaration(&plugin, "common.md", &["alpha"]),
+        );
+        let key = assert_loaded(&source, "alpha").await;
+        assert_eq!(
+            source.list_artifacts(&key).await.unwrap(),
+            vec![markdown("shared/common.md", CONTENT)]
+        );
+        assert_read(&source, &key, "shared/common.md", CONTENT).await;
+    }
+
+    #[tokio::test]
+    async fn source_root_equal_to_the_plugin_is_valid() {
+        let fixture = Fixture::new();
+        write_skill(&fixture.root, "direct", "fixture skill");
+        let source = add(
+            resource_source(&fixture.root),
+            fixture.declaration("docs/common.md", &["direct"]),
+        );
+        let key = assert_loaded(&source, "direct").await;
+        assert_read(&source, &key, LISTED, CONTENT).await;
+    }
+
+    #[tokio::test]
+    async fn a_named_skill_outside_the_plugin_is_refused_even_when_source_is_above_both() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_root = temp.path().canonicalize().unwrap();
+        write_skill(&source_root, "alpha", "approved skill");
+        write_skill(&source_root, "beta", "outside skill");
+        let plugin = source_root.join("alpha");
+        fs::write(plugin.join("common.md"), CONTENT).unwrap();
+        let source = add(
+            resource_source(&source_root),
+            declaration(&plugin, "common.md", &["alpha", "beta"]),
+        );
+        let alpha = assert_loaded(&source, "alpha").await;
+        let beta = assert_loaded(&source, "beta").await;
+        assert_read(&source, &alpha, "shared/common.md", CONTENT).await;
+        assert_omitted_and_refused(&source, &beta, "shared/common.md").await;
+    }
+
+    #[tokio::test]
+    async fn nested_plugin_roots_do_not_grant_an_outer_skill_an_inner_document() {
+        let fixture = Fixture::new();
+        let inner = fixture.root.join("skills/alpha");
+        fs::write(inner.join("inner.md"), "inner only").unwrap();
+        let source = add(
+            add(
+                fixture.source(),
+                fixture.declaration("docs/common.md", &["alpha", "beta"]),
+            ),
+            declaration(&inner, "inner.md", &["alpha", "beta"]),
+        );
+        let alpha = assert_loaded(&source, "alpha").await;
+        let beta = assert_loaded(&source, "beta").await;
+        assert_read(&source, &alpha, LISTED, CONTENT).await;
+        assert_read(&source, &beta, LISTED, CONTENT).await;
+        assert_read(&source, &alpha, "shared/inner.md", "inner only").await;
+        assert_omitted_and_refused(&source, &beta, "shared/inner.md").await;
+    }
+
+    #[tokio::test]
+    async fn repeated_same_file_declarations_join_the_named_skills() {
+        let fixture = Fixture::new();
+        for order in [["alpha", "beta"], ["beta", "alpha"]] {
+            let source = add(
+                add(
+                    add(
+                        fixture.source(),
+                        fixture.declaration("docs/common.md", &[order[0]]),
+                    ),
+                    fixture.declaration("docs/common.md", &[order[1]]),
+                ),
+                fixture.declaration("docs/common.md", &[order[0]]),
+            );
+            for skill in ["alpha", "beta"] {
+                let key = assert_loaded(&source, skill).await;
+                assert_eq!(
+                    source.list_artifacts(&key).await.unwrap(),
+                    vec![markdown(LISTED, CONTENT)],
+                    "duplicate declaration must neither replace a grant nor duplicate a listing"
+                );
+                assert_read(&source, &key, LISTED, CONTENT).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hard_linked_skill_file_does_not_make_an_outside_directory_a_plugin_member() {
+        use std::os::unix::fs::MetadataExt;
+        let approved = Fixture::new();
+        let other = Fixture::new();
+        let inside_dir = approved.root.join("skills/alpha");
+        let outside_dir = other.root.join("skills/alpha");
+        let inside_file = inside_dir.join("SKILL.md");
+        let outside_file = outside_dir.join("SKILL.md");
+        fs::remove_file(&outside_file).unwrap();
+        fs::hard_link(&inside_file, &outside_file).unwrap();
+        let identity = |path: &Path| {
+            let metadata = fs::metadata(path).unwrap();
+            (metadata.dev(), metadata.ino())
+        };
+        assert_eq!(
+            identity(&inside_file),
+            identity(&outside_file),
+            "fixture must share the SKILL file"
+        );
+        assert_ne!(
+            identity(&inside_dir),
+            identity(&outside_dir),
+            "fixture must retain different skill directories"
+        );
+        let source = add(
+            other.source(),
+            approved.declaration("docs/common.md", &["alpha"]),
+        );
+        let key = assert_loaded(&source, "alpha").await;
+        assert_omitted_and_refused(&source, &key, LISTED).await;
+    }
+
+    async fn differently_spelled_roots_use_directory_identity(first: &str, second: &str) {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let declared_root = base.join(first);
+        let source_plugin = base.join(second);
+        write_skill(&declared_root.join("skills"), "alpha", "fixture skill");
+        write_skill(&source_plugin.join("skills"), "alpha", "fixture skill");
+        fs::write(declared_root.join("common.md"), CONTENT).unwrap();
+        let identity = |path: &Path| {
+            let metadata = fs::metadata(path).unwrap();
+            (metadata.dev(), metadata.ino())
+        };
+        let same_directory = identity(&declared_root) == identity(&source_plugin);
+        let source = add(
+            resource_source(&source_plugin.join("skills")),
+            declaration(&declared_root, "common.md", &["alpha"]),
+        );
+        let key = assert_loaded(&source, "alpha").await;
+        if same_directory {
+            // A folding filesystem can give both spellings the same actual
+            // directory. This is the approved root, not a foreign plugin.
+            assert_read(&source, &key, "shared/common.md", CONTENT).await;
+        } else {
+            assert_omitted_and_refused(&source, &key, "shared/common.md").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn roots_differing_only_in_case_use_actual_directory_identity() {
+        differently_spelled_roots_use_directory_identity("plugin", "PLUGIN").await;
+    }
+
+    #[tokio::test]
+    async fn roots_differing_only_in_unicode_normalization_use_actual_directory_identity() {
+        differently_spelled_roots_use_directory_identity("caf\u{e9}", "cafe\u{301}").await;
+    }
+
+    #[tokio::test]
+    async fn different_files_with_the_same_listing_are_allowed_for_disjoint_skills() {
+        let fixture = Fixture::new();
+        let inner = fixture.root.join("skills");
+        fs::write(fixture.root.join("common.md"), "outer alpha").unwrap();
+        fs::write(inner.join("common.md"), "inner beta").unwrap();
+        let source = add(
+            add(
+                fixture.source(),
+                fixture.declaration("common.md", &["alpha"]),
+            ),
+            declaration(&inner, "common.md", &["beta"]),
+        );
+        for (skill, content) in [("alpha", "outer alpha"), ("beta", "inner beta")] {
+            let key = assert_loaded(&source, skill).await;
+            assert_eq!(
+                source.list_artifacts(&key).await.unwrap(),
+                vec![markdown("shared/common.md", content)]
+            );
+            assert_read(&source, &key, "shared/common.md", content).await;
+        }
+    }
+
+    async fn assert_skill_path_refused(source: &FilesystemSkillSource, key: &SkillKey) {
+        match source.list_artifacts(key).await {
+            Ok(listed) => assert!(
+                listed.iter().all(|artifact| artifact.path != LISTED),
+                "linked skill must not gain shared discovery: {listed:?}"
+            ),
+            Err(SkillError::Load(_)) => {}
+            other => panic!(
+                "a loaded skill with a forbidden path must be omitted or Load-refused: {other:?}"
+            ),
+        }
+        assert_load_refusal(source, key, LISTED).await;
+    }
+
+    #[tokio::test]
+    async fn a_linked_skill_directory_below_the_plugin_root_is_refused() {
+        for outside in [false, true] {
+            let fixture = Fixture::new();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let original = fixture.root.join("skills/alpha");
+            let moved = if outside {
+                elsewhere.path().join("real-alpha")
+            } else {
+                fixture.root.join("real-alpha")
+            };
+            fs::rename(&original, &moved).unwrap();
+            symlink(&moved, &original).unwrap();
+            let source = add(
+                fixture.source(),
+                fixture.declaration("docs/common.md", &["alpha", "beta"]),
+            );
+            let beta = assert_loaded(&source, "beta").await;
+            assert_read(&source, &beta, LISTED, CONTENT).await;
+            // Ordinary skill loading permits this link; shared-resource
+            // authorization independently refuses the linked directory.
+            let alpha = assert_loaded(&source, "alpha").await;
+            assert_skill_path_refused(&source, &alpha).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_linked_skill_file_keeps_existing_load_and_untrusted_path_rules() {
+        for outside in [false, true] {
+            let fixture = Fixture::new();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let original = fixture.root.join("skills/alpha/SKILL.md");
+            let moved = if outside {
+                elsewhere
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .join("alpha-skill.md")
+            } else {
+                fixture.root.join("docs/alpha-skill.md")
+            };
+            fs::rename(&original, &moved).unwrap();
+            symlink(&moved, &original).unwrap();
+            let source = add(
+                fixture.source(),
+                fixture.declaration("docs/common.md", &["alpha", "beta"]),
+            );
+            let beta = assert_loaded(&source, "beta").await;
+            assert_read(&source, &beta, LISTED, CONTENT).await;
+            // The shared grant binds the skill's real directory. Its
+            // SKILL.md leaf keeps the source's existing loading policy.
+            let alpha = assert_loaded(&source, "alpha").await;
+            assert_eq!(
+                source.list_artifacts(&alpha).await.unwrap(),
+                vec![markdown(LISTED, CONTENT)]
+            );
+            assert_read(&source, &alpha, LISTED, CONTENT).await;
+
+            if outside {
+                let untrusted_target = moved.clone();
+                let guarded = add(
+                    fixture.source().with_untrusted_targets(std::sync::Arc::new(
+                        move |path: &Path, _subtree: bool| path == untrusted_target,
+                    )),
+                    fixture.declaration("docs/common.md", &["alpha", "beta"]),
+                );
+                match guarded.load(&alpha).await {
+                    Err(SkillError::NotFound { key }) => assert_eq!(key, alpha),
+                    other => panic!("untrusted linked SKILL target must not load: {other:?}"),
+                }
+                assert_not_found(&guarded, &alpha, LISTED).await;
+                let beta = assert_loaded(&guarded, "beta").await;
+                assert_read(&guarded, &beta, LISTED, CONTENT).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn case_and_unicode_variants_do_not_alias_the_exact_listed_resource_key() {
+        let fixture = Fixture::new();
+        for document in ["docs/COMMON.md", "docs/caf\u{e9}.md", "docs/cafe\u{301}.md"] {
+            fs::write(fixture.root.join(document), CONTENT).unwrap();
+        }
+        let source = add(
+            add(
+                fixture.source(),
+                fixture.declaration("docs/common.md", &["alpha"]),
+            ),
+            fixture.declaration("docs/caf\u{e9}.md", &["alpha"]),
+        );
+        let key = assert_loaded(&source, "alpha").await;
+        assert_read(&source, &key, LISTED, CONTENT).await;
+        assert_read(&source, &key, "shared/docs/caf\u{e9}.md", CONTENT).await;
+        // Both wrong spellings resolve to real fixture files, whether or
+        // not this filesystem folds them onto the approved file. The
+        // public resource name still must equal the declared listing key.
+        assert_load_refusal(&source, &key, "shared/docs/COMMON.md").await;
+        assert_load_refusal(&source, &key, "shared/docs/cafe\u{301}.md").await;
+    }
+
+    #[tokio::test]
+    async fn a_second_declaration_with_a_conflicting_listing_is_refused_when_added() {
+        let fixture = Fixture::new();
+        let inner = fixture.root.join("skills");
+        fs::write(fixture.root.join("common.md"), "outer document").unwrap();
+        fs::write(inner.join("common.md"), "inner document").unwrap();
+        let outer_grant = fixture.declaration("common.md", &["alpha"]);
+        let inner_grant = declaration(&inner, "common.md", &["alpha"]);
+        for (first, second, first_content) in [
+            (outer_grant.clone(), inner_grant.clone(), "outer document"),
+            (inner_grant, outer_grant, "inner document"),
+        ] {
+            let source = add(fixture.source(), first);
+            let key = assert_loaded(&source, "alpha").await;
+            assert_read(&source, &key, "shared/common.md", first_content).await;
+            // Both files exist, both roots contain this loaded skill, and
+            // the first declaration works. Only the conflicting second
+            // addition is expected to fail, before any subsequent read.
+            match source.with_shared_document(second) {
+                Err(error) => {
+                    assert_eq!(error.kind(), SharedSkillDocumentRefusal::NameForTwoFiles);
+                    assert!(
+                        error.to_string().contains("shared/common.md"),
+                        "collision error must identify its listing: {error}"
+                    );
+                }
+                Ok(_) => panic!("second conflicting declaration was accepted"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shared_declaration_does_not_consume_the_sixty_four_own_resource_slots() {
+        let fixture = Fixture::new();
+        let references = fixture.root.join("skills/alpha/references");
+        fs::create_dir_all(&references).unwrap();
+        let own: Vec<(String, String)> = (0..64)
+            .map(|index| {
+                (
+                    format!("references/r{index:02}.md"),
+                    format!("own resource {index}\n"),
+                )
+            })
+            .collect();
+        for (path, content) in &own {
+            fs::write(fixture.root.join("skills/alpha").join(path), content).unwrap();
+        }
+        let own_source = fixture.source().with_skill_resources(names(&["alpha"]));
+        let key = assert_loaded(&own_source, "alpha").await;
+        let own_listing: Vec<_> = own
+            .iter()
+            .map(|(path, content)| markdown(path, content))
+            .collect();
+        assert_eq!(own_source.list_artifacts(&key).await.unwrap(), own_listing);
+        let source = add(
+            own_source,
+            fixture.declaration("docs/common.md", &["alpha"]),
+        );
+        let mut expected = own_listing;
+        expected.push(markdown(LISTED, CONTENT));
+        assert_eq!(source.list_artifacts(&key).await.unwrap(), expected);
+        for (path, content) in &own {
+            assert_read(&source, &key, path, content).await;
+        }
+        assert_read(&source, &key, LISTED, CONTENT).await;
+    }
+
+    #[tokio::test]
+    async fn shared_document_size_boundary_and_utf8_are_enforced() {
+        let fixture = Fixture::new();
+        let limit = 262_144_usize;
+        let exact = "x".repeat(limit);
+        fs::write(fixture.root.join("exact.md"), &exact).unwrap();
+        fs::write(fixture.root.join("large.md"), vec![b'x'; limit + 1]).unwrap();
+        fs::write(fixture.root.join("binary.md"), [0xff, 0xfe, 0x00]).unwrap();
+        let mut source = fixture.source();
+        for document in ["exact.md", "large.md", "binary.md"] {
+            source = add(source, fixture.declaration(document, &["alpha"]));
+        }
+        let key = assert_loaded(&source, "alpha").await;
+        assert_read(&source, &key, "shared/exact.md", &exact).await;
+        let listed = source.list_artifacts(&key).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|a| (a.path.as_str(), a.byte_length))
+                .collect::<Vec<_>>(),
+            vec![
+                ("shared/binary.md", 3),
+                ("shared/exact.md", limit),
+                ("shared/large.md", limit + 1)
+            ]
+        );
+        assert_load_refusal(&source, &key, "shared/large.md").await;
+        assert_load_refusal(&source, &key, "shared/binary.md").await;
+    }
+}

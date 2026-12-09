@@ -904,6 +904,73 @@ pub(crate) fn validate_directed_flow_step_correlation(input: &Input) -> Result<(
     }
 }
 
+/// Refuse an input that holds a key that begins with
+/// `$serde_json::private::` anywhere in what a store writes of it (in a
+/// free value it carries, or as a key of one of its typed maps), or whose
+/// arrays and objects, as the input is written, nest deeper than
+/// [`meerkat_core::MAX_JSON_NESTING`]. The JSON layer keeps that namespace
+/// for itself: a value with such a key is not read back as it was written,
+/// so the row a store writes for the input could not be read again. And the
+/// layer reads a document only to a fixed depth, while the row a store
+/// writes nests the input deeper: an input nested near that depth is
+/// written into a row that cannot be read again, and a runtime with such a
+/// row does not recover its inputs after a restart. The input is walked as
+/// it would be written, which covers every member of every input kind
+/// without a list of them, and the depth is that of the whole written
+/// input.
+///
+/// A surface refuses such a request where it enters; this is the guard for
+/// an input that reaches the runtime another way, from a host in process.
+/// It runs once for an admission, in the resolution: the accept and its
+/// preview take the resolution as their proof, as they take its input id.
+///
+/// An input that cannot be written as JSON at all is refused here too: a
+/// content block of structured data whose canonical form the JSON layer
+/// refuses is one, and no store could keep the input or the turn it starts.
+pub(crate) fn refuse_reserved_json_key(input: &Input) -> Result<(), crate::RuntimeDriverError> {
+    #[cfg(any(test, feature = "test-support"))]
+    reserved_json_key_walks::count(input.id());
+    let Ok(written) = serde_json::to_vec(input) else {
+        return Err(crate::RuntimeDriverError::ValidationFailed {
+            reason: "the input cannot be written as JSON; it was not admitted".to_string(),
+        });
+    };
+    match meerkat_core::JsonEntryFault::in_request_bytes(&written) {
+        Some(found) => Err(crate::RuntimeDriverError::ValidationFailed {
+            reason: format!("the input holds {found}; it was not admitted"),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// How often each input was walked by [`refuse_reserved_json_key`], for the
+/// rows that pin how many times an admission walks its input. Test support
+/// only: no shipped build counts.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod reserved_json_key_walks {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use meerkat_core::lifecycle::InputId;
+
+    static WALKS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn count(input: &InputId) {
+        if let Ok(mut walks) = WALKS.lock() {
+            *walks.entry(input.to_string()).or_default() += 1;
+        }
+    }
+
+    /// The walks counted for the input `input` so far.
+    pub(crate) fn of(input: &InputId) -> usize {
+        WALKS
+            .lock()
+            .ok()
+            .and_then(|walks| walks.get(&input.to_string()).copied())
+            .unwrap_or_default()
+    }
+}
+
 /// Validate and return the runtime-tracked interaction identity carried by an
 /// input. Both tracked flow steps and placed supervisor-bridge peer deliveries
 /// use the same terminal-publication machinery; every other input returns

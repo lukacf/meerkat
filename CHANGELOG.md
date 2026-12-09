@@ -37,6 +37,9 @@ them.
 
 ### Breaking
 
+- **Rust hosts (behavior change):** recovering a host-constructed or copied full machine state now returns `RecoveredStateInvariantRejected` naming `live_closed_channels_are_revoked_and_unbound` when a closed live channel is not revoked or remains bound to a session.
+- **Rust hosts (behavior change):** recovering a host-constructed or copied full machine state that combines a pending finite routing switch with an active finite override now returns `RecoveredStateInvariantRejected`, while pending until-changed switches remain valid.
+
 - **Custom callers of `MobMachineAuthority::recover_from_state` (behavior
   change):** recovery now rejects an in-memory
   `MobMachineState` that marks the same identity as Starting and also Pending
@@ -227,7 +230,8 @@ them.
 
 - `meerkat-core`: `ToolArgumentsRefusal` and `RefusedToolArguments`, for a
   tool call whose arguments are refused where they enter a session.
-  `ToolArgumentsRefusal` is the reason (`ReservedKey`, `NotJson`; the enum
+  `ToolArgumentsRefusal` is the reason (`ReservedKey`, `NestedTooDeep`,
+  `NotJson`; the enum
   is `#[non_exhaustive]`), and its text is what the model reads in the tool
   error. `RefusedToolArguments` is one refused call: its id, the reason and
   the size of its arguments in bytes; it holds nothing of the arguments. An
@@ -312,12 +316,33 @@ them.
   them a holder named by a member owner key is woken, deferred or ended
   exactly as before. A host that wraps a mob host that defines the method
   forwards it.
+- `meerkat-core`: `JsonEntryFault` (`ReservedJsonKey` is a second name for
+  it), `RESERVED_JSON_KEY_NAMESPACE` and `MAX_JSON_NESTING`, the one check
+  of JSON that comes from outside: for an
+  object key that begins with `$serde_json::private::`, a namespace the
+  JSON layer keeps for itself, and for arrays and objects nested more than
+  `MAX_JSON_NESTING` (96) deep. It reads request bytes
+  (`in_request_bytes`), JSON text (`in_json_text`), a JSON value
+  (`in_json_value`; `in_json_value_kept_under` counts it with the levels
+  it is kept under) or a typed value as it would be written
+  (`in_serialized`), and its text is a phrase a refusal can end with; it
+  holds nothing of what it read. `JsonEntryWalk` is the same check
+  for JSON text that arrives in pieces, as a request body read as a stream
+  does. `keep_provider_tool_content_as_text`
+  replaces provider tool content that has such a fault by its JSON text, and
+  `warn_provider_tool_content_kept_as_text` is the warning for it. A host
+  with a transport of its own can call the check where its requests enter.
+  `meerkat`: `surface::RefusedJsonRpcLine` and
+  `surface::RefusedJsonRpcLineKind`, for a surface that reads JSON-RPC
+  lines: the refusal of a line that uses such a key, with the line's id and
+  kind read without building a value of the rest of it, and the JSON-RPC
+  error that answers it.
 
 - `tool_catalog_search` reads a query of several words. The query is split at whitespace and read without regard to case, and a deferred tool that holds at least one of the words in its name or description is found. A tool that holds the whole query as one phrase is listed first, then the tools that hold more of its words; tools that match alike keep catalog order. The limit is applied after that order, and `total_matches` counts every match. Until now the whole query was matched as one substring, so a query such as `calendar event` found a tool only where those two words stood next to each other. A query of one word answers what it answered before, in the same order. A query of several words separated by single spaces still lists first, in catalog order, the tools that hold it as one phrase, which are the rows it answered before; the tools that hold only some of its words follow. A query of whitespace alone lists every deferred tool, as an empty or absent query does; it used to match nothing. The search tool's description and the description of its `query` argument tell the model so. A mob member whose profile sets `mob = true` has no deferred catalog unless its `[profiles.<name>.tools.discovery]` section sets `mode = "deferred"`. Marking a callback tool deferred does not opt the member in. With the profile setting, eligible MCP tools and callbacks can wait under the existing thresholds while permitted mob and comms tools stay inline. Without it, the member is sent its previous tool definitions in every request. Meta announcement and remote/upcall tool compositions remain unsupported for deferred discovery. For a Rust host, `ToolScope::staged_session_filters` (`meerkat-core`) is new: it returns the session's staged tool filters composed, for a caller that asks about several names, and `staged_session_filters_allow_name` asks it for one.
 - Rust hosts can use the new `meerkat_tools::EmptyToolDispatcher::for_tool_discovery(&ToolDiscovery)` constructor to obtain an empty dispatcher whose catalog is exact only for an explicit deferred choice. The public unit struct and its default behavior are unchanged.
 - When WorkGraph is enabled and its governance tools are permitted and unpinned, `mode = "deferred"` with an exact composed catalog also defers `workgraph_attention_reassign` and `workgraph_policy_escalate` and mounts `tool_catalog_search` and `tool_catalog_load` even without MCP or host tools; calls to those governance tools are refused until they are loaded, while the other permitted mob and comms tools remain inline. For one tool call and preparation of the next request, excluding construction and first-request listing, the stock-factory control measured 60 source reads by default and 66 with deferred discovery when WorkGraph was enabled (+6, 10% higher); with WorkGraph disabled both modes used 54 reads at composition depth zero, and deferred depths 0–6 used `[54, 60, 66, 72, 78, 84, 90]`, with one dispatch in every case, so opting in does not promise a read-cost improvement.
 - Deferred discovery makes the supported local mob tool sources exact. When every composed source reports an exact catalog, live bridge admission checks every usable tool's execution contract and refuses the bridge if any tool is not Fast-only, including shell tools that support Fast and Detached. A pin or an inline offering does not change that contract.
-- **A mob profile states how its members' tools are offered.** The sub-table `[profiles.<name>.tools.discovery]` holds `mode` and `inline`. `mode = "inline"` sends every tool a member may use with every request and mounts no catalog control tool, whatever its tool sources report; while an MCP server is still connecting the member is told so in the same words as before, and the server's tools are in the request that follows its connection. `inline = [...]` names tools that are sent with every request although their source lets them wait behind the deferred tool catalog (an MCP server's tools, a host's own tools that it declares as deferrable); the rest of the member's tools that may wait still wait by the catalog's own rule (a single very small tool left over is sent with every request too), and a profile that pins every such tool leaves nothing behind the catalog. `mode = "deferred"` opts supported locally hosted mob members into deferred discovery: eligible MCP and host tools may wait when every composed source reports an exact catalog, while permitted mob and comms tools stay inline. Without that mode, members that mount mob tools keep their previous offering; Meta announcement and remote/upcall tool compositions remain unsupported for deferred discovery. The sub-table decides how a tool is offered and nothing about who may use it: `deny`, the grant gate and a spawn's tool policy apply as without it, and a tool they keep from the member is in no request, in no search answer and refused at load, while `read_only` leaves the member's tools listed and refuses a call of a tool that is not read-only, as without it. In a member whose build has a tool policy (a deny list, `read_only`, a spawn's tool policy or an application's tool policy), a dispatch admission or a grant gate, how a tool is offered is part of what the tool declares: a pin of it, or `mode = "inline"`, changes that tool's declaration digest there, and an approval held for a call of it while the member is built again under the changed sub-table is withdrawn and asked again. A name that no tool of the member carries pins nothing and is no error; a `mode` other than the two words refuses the definition, so a definition stored with a word that a later release adds cannot be read by 0.9.22 until the word is taken out; an unknown key of the sub-table is reported as an ignored key in a TOML definition and ignored without a report in JSON. The choice is the profile's as the mob definition holds it: every build of a member, a resume included, reads it from the member's profile in the definition as it stands then, whatever profile the member itself was built from (a spawn with a profile of its own, a profile recorded for the member, the portable form an adopted identity is sealed in), as for the deny list; only a member whose profile is not in the definition keeps what the profile it was built from says. A profile that states nothing is stored without the key. It is a host's declaration. These carry it: a TOML definition handed to a Meta gateway; a mobpack's `definition.json`, which carries what its author wrote, and whoever installs the pack reads it; a profile stored with `mob/profile/create` or `mob/profile/update`, and a tooling source that names a realm profile carries what the host stored; a definition a Rust host builds; the definition JSON handed to the browser runtime's `mob_create` (a host's call, not a model's). No agent can write it: the profile an agent hands to the mob tools refuses the key as an unknown field, as do the MCP mob tools, a definition sent as an object to `mob/create` and a profile handed to `mob/spawn`, and an adaptive layer decision whose inline profile carries the sub-table is refused (`AdaptiveError::InvalidAdaptiveIdentity`, field `inline profile tools.discovery`), while a profile template of the host keeps its sub-table. The wire view of a profile does not show it (a limit of this release), so a client that reads a realm profile with `mob/profile/get` and writes back what it read stores the profile without the choice, and an agent's `mob_profile_update` replaces the stored profile with the one the agent wrote, so it removes a choice the host stored, as it removes the host's servers and bundles. The Console's pack editor shows no control for it and carries it unshown, so a pack that states it keeps it through an export or a deploy, while a draft made from a running mob's flow or profile does not carry it. In 0.9.22 a member placed on another host is built without the choice, because that host's definition is made from the portable form of the profile, which does not carry the key. Another limit of 0.9.22: a member that had loaded a tool from the catalog and is built again in the same process, on a runtime registration that outlived its session's task, under `mode = "inline"` or a pin of that tool is refused that build, with the catalog's refusal, until the process is restarted; a cold start builds it. The same limit applies to a member with mob tools that loaded a tool under `mode = "deferred"` and is rebuilt on that kept registration after the mode is removed. Only recovery paths leave such a registration (a session task that ended by a fault, a failed hot-swap rollback, a restore over a registration without an owner). A role bound to a realm profile that is rewritten while one of its members is being built can give that one build a tool composition made under the old sub-table and a session built under the new one, or the reverse; the member's next build reads once more. A Rust host that builds sessions itself states the same choice with `SessionBuildOptions::tool_discovery` or `AgentBuildConfig::tool_discovery` (see Breaking); the value is not stored with the session, so a build that a session service recovers from storage states none until its host sets it on that build, while a mob states it at every build of a member; the facade exports `ToolDiscovery` and `ToolDiscoveryMode`, and `meerkat_mob` exports `ToolDiscoveryMode` beside its `ToolDiscoveryConfig`. See [Tool discovery per profile](docs/guides/mobs.mdx#tool-discovery-per-profile).
+- **A mob profile states how its members' tools are offered.** The sub-table `[profiles.<name>.tools.discovery]` holds `mode` and `inline`. `mode = "inline"` sends every tool a member may use with every request and mounts no catalog control tool, whatever its tool sources report; while an MCP server is still connecting the member is told so in the same words as before, and the server's tools are in the request that follows its connection. `inline = [...]` names tools that are sent with every request although their source lets them wait behind the deferred tool catalog (an MCP server's tools, a host's own tools that it declares as deferrable); the rest of the member's tools that may wait still wait by the catalog's own rule (a single very small tool left over is sent with every request too), and a profile that pins every such tool leaves nothing behind the catalog. `mode = "deferred"` opts supported locally hosted mob members into deferred discovery: eligible MCP and host tools may wait when every composed source reports an exact catalog, while permitted mob and comms tools stay inline. Without that mode, members that mount mob tools keep their previous offering; Meta announcement and remote/upcall tool compositions remain unsupported for deferred discovery. The sub-table decides how a tool is offered and nothing about who may use it: `deny`, the grant gate and a spawn's tool policy apply as without it, and a tool they keep from the member is in no request, in no search answer and refused at load, while `read_only` leaves the member's tools listed and refuses a call of a tool that is not read-only, as without it. In a member whose build has a tool policy (a deny list, `read_only`, a spawn's tool policy or an application's tool policy), a dispatch admission or a grant gate, how a tool is offered is part of what the tool declares: a pin of it, or `mode = "inline"`, changes that tool's declaration digest there, and an approval held for a call of it while the member is built again under the changed sub-table is withdrawn and asked again. A name that no tool of the member carries pins nothing and is no error; a `mode` other than the two words refuses the definition, so a definition stored with a word that a later release adds cannot be read by 0.9.22 until the word is taken out; an unknown key of the sub-table is reported as an ignored key in a TOML definition and ignored without a report in JSON. The choice is the profile's as the mob definition holds it: every build of a member, a resume included, reads it from the member's profile in the definition as it stands then, whatever profile the member itself was built from (a spawn with a profile of its own, a profile recorded for the member, the portable form an adopted identity is sealed in), as for the deny list; only a member whose profile is not in the definition keeps what the profile it was built from says. A profile that states nothing is stored without the key. It is a host's declaration. These carry it: a TOML definition handed to a Meta gateway; a mobpack's `definition.json`, which carries what its author wrote, and whoever installs the pack reads it; a profile stored with `mob/profile/create` or `mob/profile/update`, and a tooling source that names a realm profile carries what the host stored; a definition a Rust host builds; the definition JSON handed to the browser runtime's `mob_create` (a host's call, not a model's). No agent can write it: the profile an agent hands to the mob tools refuses the key as an unknown field, as do the MCP mob tools, a definition sent as an object to `mob/create` and a profile handed to `mob/spawn`, and an adaptive layer decision whose inline profile carries the sub-table is refused (`AdaptiveError::InvalidAdaptiveIdentity`, field `inline profile tools.discovery`), while a profile template of the host keeps its sub-table. The wire view of a profile does not show it (a limit of this release), so a client that reads a realm profile with `mob/profile/get` and writes back what it read stores the profile without the choice, and an agent's `mob_profile_update` replaces the stored profile with the one the agent wrote, so it removes a choice the host stored, as it removes the host's servers and bundles. The Console's pack editor shows no control for it and carries it unshown, so a pack that states it keeps it through an export or a deploy, while a draft made from a running mob's flow or profile does not carry it. In 0.9.22 a member placed on another host is built without the choice, because that host's definition is made from the portable form of the profile, which does not carry the key. Another limit of 0.9.22: a member that had loaded a tool from the catalog and is built again in the same process, on a runtime registration that outlived its session's task, under `mode = "inline"` or a pin of that tool is refused that build, with the catalog's refusal, until the process is restarted; a cold start builds it. The same limit applies to a member with mob tools that loaded a tool under `mode = "deferred"` and is rebuilt on that kept registration after the mode is removed. Only recovery paths leave such a registration (a session task that ended by a fault, a failed hot-swap rollback, a restore over a registration without an owner). A Rust host that builds sessions itself states the same choice with `SessionBuildOptions::tool_discovery` or `AgentBuildConfig::tool_discovery` (see Breaking); the value is not stored with the session, so a build that a session service recovers from storage states none until its host sets it on that build, while a mob states it at every build of a member; the facade exports `ToolDiscovery` and `ToolDiscoveryMode`, and `meerkat_mob` exports `ToolDiscoveryMode` beside its `ToolDiscoveryConfig`. See [Tool discovery per profile](docs/guides/mobs.mdx#tool-discovery-per-profile).
 - `MobBuilder::create_or_destroy` (`meerkat-mob`): a create that destroys
   the mob it created when it fails after it wrote the mob's creation. The
   mob is resumed only to be torn down, with its destroy admitted before
@@ -616,6 +641,63 @@ them.
     (stored state that cannot be decoded, for one) and every other resume
     refusal.
 
+- A wake that answers a caller and finds every place under the session
+  limit taken no longer breaks its member, and the limit's refusal is typed.
+  For hosts of mobs, and for Rust embedders that matched the refusal.
+  - A session service admits `max_sessions` sessions with live work at a
+    time: a session being created, a first turn that waits to start, a turn
+    that runs or has been admitted. Up to 0.9.21 a seated member whose wake
+    met that limit was recorded broken, as after a failed restore, and
+    stayed broken although the limit clears as soon as such work ends. Now
+    a wake that answers a caller ends retryable there, for a member the mob
+    owes no boot work: a host's or a peer's delivery, or a call that asks
+    for the member itself (`MobHandle::ensure_member_live`, the revival of
+    a member that a host's call finds not live, a peer message that is to
+    leave from the member). The caller is refused
+    (`MobError::MemberWakeRefused` with `resume_gate_unavailable`; a peer
+    sender is told `peer_wake_refused` with that kind and
+    `retryable: true`), nothing of a delivery is accepted or queued, and
+    the member stays dormant and not broken. The caller asks again: a later
+    wake builds the member once a place is free. This holds wherever the
+    wake gets the member's session: created at the wake (a seat's first
+    wake, a member recreated on a new session) or resumed from the session
+    the member already has. Each refused wake writes one WARN line to the
+    host's log with the member, the cause and `Max sessions reached`.
+  - A start is unchanged, and so is every wake the mob opens or owes
+    itself, with one exception below. A member that a start's restore
+    pass, the lift of a stopped mob, the retry of owed boot work or the
+    wiring of a placed peer cannot build for the limit is recorded broken,
+    with `Max sessions reached` in its reason, and so is a member that owes
+    boot work when a caller wakes it first. Such work answers no caller, so
+    the mob itself would repeat it for as long as the limit held, and every
+    member a start builds keeps its place until its first run.
+  - The exception: right after a start, the mob recovers a member the
+    start left out because its runtime registration needed a reload, and
+    it wakes that member as a host would. Past the limit the member is
+    left dormant until its next delivery, where it was recorded broken.
+    Nothing repeats that wake, and its warning names the member and the
+    limit.
+  - One case ends broken although its caller was told to ask again: a
+    member that is wired to a member placed on a member host. The refused
+    wake itself leaves the mob owing that member a wake, and that one wake
+    of the mob's own records the member broken while the limit holds.
+  - A turn of a member that is already live is unchanged. It is accepted,
+    offered three times, and when no place is free it ends failed; a caller
+    that holds the turn is told `turn abandoned: Max sessions reached
+    (<taken>/<limit>)`.
+  - The refusal is `SessionError::session_limit_reached`, a
+    `SessionError::FailedWithData` whose data is
+    `{"kind": "session_limit_reached", "active": <taken>, "max_sessions":
+    <limit>}`, read with `SessionError::is_session_limit_reached()`. It was
+    `SessionError::Agent(AgentError::InternalError(..))`: a Rust host that
+    matched that variant matches the reader now. Every code is the one the
+    refusal had: `SessionError::code()` is `AGENT_ERROR`, JSON-RPC answers
+    `-32603`, the wire error envelope and the browser runtime's envelope
+    say `AGENT_ERROR`. JSON-RPC and the browser runtime now carry the data
+    with it. Its message is `Max sessions reached (<taken>/<limit>)` and no
+    longer begins `agent error: Internal error: `; a failed turn's text
+    names it without `Internal error: `.
+
 - **A tool's definition is built once, not at every listing of the
   tools.** A session's tools are listed several times for each tool call
   (to resolve the call's plan, to validate it and to route it) and once for
@@ -813,6 +895,8 @@ them.
 
 ### Fixed
 
+- Finite model-switch approval refusals retain their existing priority over scoped conflicts, with explicit disjoint guards and native and bounded model-check regression controls.
+- Reject lossy phase/data guard lowering and align the admission and archive models with existing Rust behavior.
 - A mob can resume after a host is revoked and bound again, or after any later
   bind attempt for that host. Previously, the next start could refuse recovery
   and quarantine the mob because its durable generation records disagreed.
@@ -853,6 +937,13 @@ them.
   job's 60 on the next with no finding printed, so the row gave no verdict.
   The job, which runs on a push or a dispatch only, now has 90 minutes. CI
   only.
+
+- A push's `Integration tests` and `Closure tests` jobs get longer limits:
+  the integration job 150 minutes on a push or a dispatch (was 110; a pull
+  request keeps 30) and both waves of the closure tests 180 (was 120),
+  after `Integration tests (connect-console-composition)` was cancelled at
+  110 minutes in the second its tests had passed and the two Connect
+  closure-test rows reached 107 to 115 minutes of 120. CI only.
 
 - A mob that is stopped or completed keeps its actor when a bound member host
   declares another capability record. Every status answer of a member host
@@ -986,7 +1077,9 @@ them.
   no longer runs. One answer can come later than before: when the helper is
   gone before the cancelled turn's end has reached the call, the call answers
   when that end is delivered or when its own wait ends, where before it gave
-  up on that end a quarter of a second after the helper was gone.
+  up on that end a quarter of a second after the helper was gone. A finished
+  turn whose end reaches the call in the very instant its own wait ends is
+  answered as a result too.
 
 - A `delegate` that returns its helper's result with the helper's end still
   under way (`helper: "end_pending"`) no longer waits for the record of the
@@ -1000,17 +1093,67 @@ them.
   helper with the member tools from what the host's member tool audience
   said when the helper was seated, where it asked again about a helper that
   could have left its roster. A deployment that configures nothing sees a
-  pending result sooner when its mob is slow, and nothing else. For Rust
-  callers, `DelegationExecutionOutcome::helper_hidden_from_caller()` carries
-  the audience's answer, and a retirement that returns in the instant the
-  caller's wait ends is part of the outcome (`helper_retirement()` answers
-  `Retired` or `Failed`) where it was neither in the outcome nor in the log.
+  pending result sooner when its mob is slow, and one answer that differs: a
+  retirement that returns in the very instant the call's wait ends is in the
+  result, which then has no `helper` field and names a failed retirement's
+  error in `retirement_error`, where it said `helper: "end_pending"`. For
+  Rust callers, `DelegationExecutionOutcome::helper_hidden_from_caller()`
+  carries the audience's answer, and such a retirement is part of the
+  outcome (`helper_retirement()` answers `Retired` or `Failed`) where it was
+  neither in the outcome nor in the log.
 
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
   complete member state and topology epoch unchanged. The first recovery
   still marks the member retiring and advances the epoch once. This corrects
   a latent behavior of the public machine API; the runtime currently has no
   caller of this signal.
+
+- A member whose readiness check does not finish in time at a mob start or
+  at an explicit resume is no longer left broken until the next restart. A
+  start and an explicit resume give each member five seconds for its
+  readiness (its runtime state and its comms drain; an autonomous member's
+  host loop too). On a slow host a member could miss that, and it was
+  recorded broken although nothing was wrong with it: every delivery to it
+  was refused `member_broken` until the process was restarted. Missing the
+  five seconds now says nothing about the member. A member the start
+  restored, or the resume rebuilt, goes back to dormant with the session
+  built for it kept. A delivery wakes it at once, and that wake binds the
+  session that is there and builds nothing. The mob also wakes it again by
+  itself, on its wake retry backoff, where the member owes its boot work:
+  every member a start restores, and a dormant member a resume's plan
+  selected. A member that was live before a stop and that the resume
+  rebuilt owes no boot work, so after its readiness check misses the five
+  seconds it is dormant with its session kept and no retry is armed; its
+  next delivery wakes it at once. A caller that waited for the member is
+  answered the retryable `wake_timed_out`. A member that was already live
+  when its check was cut (in the pass an explicit resume runs over its live
+  members after it rebuilt others, or recovered right after a start) is
+  woken again on its live session. One warning per member says so in the
+  host's log. Every other readiness failure is recorded as before. While
+  such a member is dormant its in-process route is closed, so a peer's
+  message does not reach its inbox behind the mob's back: the message wakes
+  the member and is delivered once, or is refused retryably. The route is
+  closed the same way at every wake that ends retryably with a session
+  still live. A deployment that configures nothing sees members that were
+  broken after a slow start come back by themselves, and members that were
+  broken after a slow resume serve their next delivery. Limits:
+  the session of such a member stays in memory, as it did under the broken
+  record, so the change takes no session slot and frees none. A release of
+  the dormant member finds nothing to release, and once a wake has bound
+  the kept session the member serves but its release keeps answering the
+  retryable refusal (`MobError::LifecycleOperationPending`) until the
+  process restarts or Core retires the member, which ends its session as
+  any member's; a registration reload does not change that. Meta's `retire`
+  and scoped retire of an identity release the member, so they answer the
+  retryable refusal at every call for it. Every declared apply path that
+  waits for the member to be idle is answered deferred for it, and a role
+  move's hold keeps the member's run starts held meanwhile. A restart of
+  the process clears it. A member woken again on its live session can be
+  released as before, unless that wake itself ended at the wake bound. A
+  route a host registered to the member's inbox in another namespace is not
+  closed. A run that was queued while the mob was stopped starts when the
+  resume releases the mob's run starts, which can be before the member's
+  next wake; it runs once.
 
 - A durable host could stop making progress when many operations ended at
   once. An operation's end waited for its durable write on a runtime worker
@@ -1704,29 +1847,31 @@ them.
   Nothing of the answer is in the error or in a log line, nothing is
   written back to the server, and the connection goes on serving. An answer
   in which an object uses a key that begins with `$serde_json::private::`,
-  the namespace the JSON layer keeps for itself, is not decoded at all and
-  ends its call the same way. An answer to the handshake or to tool
-  discovery that this host does not decode fails the setup at once, and
-  the setup failure of a stdio server reports it as a protocol error. A
-  line that names no request this host can end (a line that is no JSON, a
-  request id that is neither an integer nor a string, a request or a
-  notification of the server's own) is refused with a parse error as
-  before and ends no call. The first such line of a connection is now
-  logged as a warning with the server's name and the line's size, and
+  the namespace the JSON layer keeps for itself, or whose arrays and
+  objects nest more than 96 deep (`meerkat_core::MAX_JSON_NESTING`), is
+  not decoded at all and ends its call the same way. An answer to the
+  handshake or to tool discovery that this host does not decode fails the
+  setup at once, and the setup failure of a stdio server reports it as a
+  protocol error. A line that names no request this host can end (a line
+  that is no JSON, a request id that is neither an integer nor a string, a
+  request or a notification of the server's own) is refused with a parse
+  error as before and ends no call. The first such line of a connection is
+  now logged as a warning with the server's name and the line's size, and
   nothing of the line; later ones are logged at debug, as all of them were.
   Over streamable HTTP and SSE the same holds. An answer with such a key
-  ends its call at once with the same text. So does any other answer this
-  host cannot decode where it decodes the answer itself: a streamable HTTP
-  JSON body, which until now failed its call with the transport's own
-  text, and an SSE message event, which was dropped while its call waited.
-  On a streamable HTTP event stream, an event without such a key that
-  cannot be decoded for another reason is still dropped, and its call ends
-  at its time limit. An event that names no request ends no call and is
-  logged as such a line is; a JSON body that names no request, or another
-  request than the one it answers, fails its call as before. For a Rust
-  host, `ReservedJsonKey::in_request_bytes` (`meerkat-core`) is new: the
-  check for such a key in the bytes of JSON text, before the text is
-  parsed.
+  or such nesting ends its call at once with the same text. So does any
+  other answer this host cannot decode where it decodes the answer itself:
+  a streamable HTTP JSON body, which until now failed its call with the
+  transport's own text, and an SSE message event, which was dropped while
+  its call waited. On a streamable HTTP event stream, an event without
+  such a key or such nesting that cannot be decoded for another reason is
+  still dropped, and its call ends at its time limit. An event that names
+  no request ends no call and is logged as such a line is; a JSON body
+  that names no request, or another request than the one it answers,
+  fails its call as before. The check the transports ask is
+  `ReservedJsonKey::in_request_bytes` (`meerkat-core`), of the bytes of
+  JSON text before the text is parsed; `ReservedJsonKey` is a second name
+  of `JsonEntryFault` (see Added).
 
 - Destroying a session whose runtime registration holds no runtime binding
   no longer announces a destroyed runtime. `MeerkatMachine` answered
@@ -1782,6 +1927,119 @@ them.
   moment. The queued call is now answered with its `timeout` and is not
   started. See Changed (one start for a batch, a floor at the dispatch
   slot).
+- JSON from outside: a value in which an object uses a key that begins with
+  `$serde_json::private::`, a namespace the JSON layer keeps for itself, was
+  taken and kept, and a store could then not read it back as it was
+  written. Such a value is now refused where it enters, before it is parsed
+  or kept, wherever the key stands in its object and at any depth. The RPC
+  server answers a message that uses such a key with `-32600`, under the
+  message's own id (a null id when none can be read; a notification gets no
+  answer; a refused response fails the callback it answers). The REST
+  server refuses the request with `400` before any handler is handed its
+  body. A body longer than its route takes is answered by the route as
+  too large, as before, and is read no further; where a host raises the
+  body limit over the router, such a key or such nesting anywhere in a
+  longer body ends the reading of the body with an error, and the request
+  is answered `400` in plain text, its handler not run. On the two webhook
+  routes the secret is asked for first, as before. The MCP
+  server and the mob's public MCP surface refuse the arguments of a tool
+  call with `-32602`, and their stdio loops refuse a message as the RPC
+  server does. The runtime's admission refuses an input that holds such a
+  key, in a free value or as the key of a typed map: nothing is stored for
+  it, its idempotency key is not recorded, and the session takes its next
+  input. This is the check for an input that reaches the runtime without
+  one of these surfaces, from a host in process. A structured output reply
+  with such a key is an invalid output, and the model is asked again
+  (`docs/guides/structured-output.mdx`). A flow step's JSON output with one
+  is the step's malformed-output fault (`docs/guides/mobs.mdx`). The host
+  data of an MCP app result with one is a tool error that says the result
+  was not kept, and a call to an app tool whose arguments would put one
+  into that host data is refused before the tool is called. A key that only
+  resembles the namespace (a shorter prefix, another case, the text inside a
+  string value) is taken as before.
+- Provider tool content (the content of a tool a provider runs itself, and
+  the input a model writes for one) in which an object uses such a key
+  cannot be refused, since the provider has run its tool. It is now kept as
+  the JSON text it is written as, in a string, in the transcript and in the
+  event published for it, so the session is stored and read back; one
+  warning is logged for the block, with the kind of tool and the size of
+  the text and nothing that the provider wrote. The Anthropic client keeps
+  a server tool's input with such a key as its text and leaves a provider
+  pair out of the next request when either of its blocks was kept as text.
+- Tool results: a tool's structured data that uses such a key, or that
+  cannot be written in the canonical form a session keeps it in (a number
+  the JSON layer cannot hold is one case), was taken, and the round's
+  commit and the event that carries the result could then not be written.
+  Such a result is no longer kept. The tool has run, so its call is
+  answered with a tool error that says the result was not kept and that
+  nothing is undone; the round's other results are kept and the turn goes
+  on. The host data of a result (`ToolResult::host_metadata`, kept with
+  the result and never shown to a model) is held to the same check. So is
+  a callback tool's result handed to a suspended turn, where it is staged
+  and where it is applied: one the session cannot keep is replaced by that
+  tool error, and the stored session never holds it. So are the assistant
+  blocks a tool appends beside its result, as a session effect of its
+  outcome. A block of provider tool content, or a tool use block's
+  arguments, with such a key or such nesting was appended to the
+  transcript as it was handed over, and a turn suspended for a callback
+  kept it in the session document. A tool use block whose arguments
+  cannot be written in that canonical form was appended too, and the
+  round's commit and the session could then not be written at all. The
+  blocks are now checked for these three things where the tool's outcome
+  enters; where one is found the blocks that call appends are dropped and
+  the call is answered with that tool error. A tool that a host writes
+  can hand over such data and such blocks; no tool of this workspace
+  appends a block that holds a free value. The runtime's admission
+  refuses an input that cannot be written as JSON, which a content block
+  with such data makes it.
+- Hooks: the payload a hook hands over with a denial was carried as it
+  was, into the `hook_denied` event and, for a denial in front of a tool
+  call, into the feedback the model is given for the call. A payload in
+  which an object uses a key that begins with `$serde_json::private::`,
+  or whose arrays and objects nest more than 96 deep
+  (`meerkat_core::MAX_JSON_NESTING`), counted alone, made an event that a
+  store could not read back as it was written, or not at all. Such a
+  payload is no longer carried: the event, and the error of a run that
+  the denial ends, hold no payload, and the model's feedback holds one
+  fixed sentence in the payload's place that names the fault. The payload
+  is dropped and not kept as text, so a consumer that reads a payload as
+  an object does not get a string in its place. The denial stands with
+  its hook, its reason code and its message, and one warning is logged
+  with the hook's id, the point and the kind of fault. A payload within
+  the bound is carried as before. Hooks are the host's configuration: a
+  payload comes from its in-process hook, from the command it names or
+  from the HTTP endpoint it names.
+- JSON from outside: a value whose arrays and objects nest near the depth
+  the JSON layer reads (127) was taken and then kept inside a document
+  that nests it deeper, a row, a message or an event, and that document
+  could not be read back. JSON from outside is now taken only when its
+  arrays and objects nest no deeper than 96
+  (`meerkat_core::MAX_JSON_NESTING`), counted from the root of the
+  document that is checked: a request body or a line at a surface, an
+  input as the runtime's admission writes it, the arguments of a tool
+  call, a tool result's structured data, its host data, the free value
+  of a block a tool appends, the payload of a hook's denial. The count is
+  of that whole document, so the deepest value a door takes is the bound
+  less the levels its document puts around the value: a parameter of a
+  JSON-RPC request may nest 94 deep, the arguments of a tool call 96. The
+  arguments of a call to an MCP app tool are also kept with its result, two
+  levels down in the result's host data, and are held to the bound there
+  before the tool is called: they may nest 94 deep. Deeper JSON is
+  refused where a reserved key is refused, with the same answers
+  (`-32600`, `400`, `-32602`, a validation failure at the admission, an
+  invalid-arguments tool error for a tool call) and a text that names the
+  bound. A tool result whose structured data or host data nests deeper is
+  answered with a tool error and not kept, a structured output reply is
+  an invalid output, a flow step's JSON output is the step's
+  malformed-output fault, and provider tool content is kept as its JSON
+  text. The bound leaves room for every document that keeps a value: the
+  deepest adds 12 levels around it. A value that the server itself wraps
+  for another party (a member's structured output inside a peer response)
+  is checked again where it enters next, so a value nested within a few
+  levels of the bound can be taken at one place and refused at the next.
+  Stored documents are not checked when they are read. A call staged
+  before a restart whose arguments nest deeper than the bound is answered
+  as interrupted when its run is resumed, as one with a reserved key is.
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.
   Callers keep the existing answers: `MemberNotFound` for retirement and

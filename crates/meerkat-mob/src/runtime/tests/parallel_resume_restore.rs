@@ -1421,6 +1421,70 @@ async fn a_wake_whose_new_session_create_fails_with_structured_data_keeps_it() {
     resumed.shutdown().await.expect("shut the resume down");
 }
 
+/// On a session service that keeps no durable sessions a member left
+/// Dormant is recreated on a new session at its wake. A create the service
+/// refuses because its session limit is reached ends that wake for a retry:
+/// the caller gets the retryable `ResumeGateUnavailable`, the member is
+/// Dormant and not Broken, and once a place is free its next wake creates
+/// the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_new_session_create_is_refused_for_the_session_limit_is_retried() {
+    let mob = RecreatableMob::spawn(1).await;
+    let resumed = tokio::time::timeout(
+        STEP,
+        Box::pin(
+            MobBuilder::for_resume(mob.storage.clone())
+                .with_session_service(mob.service.clone())
+                .allow_ephemeral_sessions(true)
+                .notify_orchestrator_on_resume(false)
+                .resume(),
+        ),
+    )
+    .await
+    .expect("the resume answers")
+    .expect("the resume succeeds");
+    let (identity, _) = mob.sessions[0].clone();
+    mob.service
+        .fail_session_mints_with(session_limit_refusal)
+        .await;
+
+    let refused = tokio::time::timeout(STEP, resumed.ensure_member_live(&identity))
+        .await
+        .expect("the wake answers")
+        .expect_err("the wake meets the session limit");
+    let status = resumed
+        .member_status(&identity)
+        .await
+        .expect("read the member's status");
+    let phase = resumed.member_materialization_for_test(&identity);
+    assert!(
+        matches!(
+            &refused,
+            MobError::MemberWakeRefused {
+                refusal: crate::MemberWakeRefusal::ResumeGateUnavailable,
+                ..
+            }
+        ) && status.status != crate::runtime::handle::MobMemberStatus::Broken
+            && status.error.is_none()
+            && phase == Some(crate::machines::mob_machine::MemberMaterializationPhase::Dormant),
+        "a wake refused for the session limit is retried, and its member is not broken: the \
+         wake answered {refused:?} (the retryable ResumeGateUnavailable expected) and left the \
+         member {status:?} in phase {phase:?} (Dormant, not Broken, with no error, expected)"
+    );
+
+    mob.service.stop_failing_session_mints().await;
+    tokio::time::timeout(STEP, resumed.ensure_member_live(&identity))
+        .await
+        .expect("the next wake answers")
+        .expect("the wake after a place is free creates the session");
+    assert_eq!(
+        resumed.member_materialization_for_test(&identity),
+        Some(crate::machines::mob_machine::MemberMaterializationPhase::Live),
+        "the member is live"
+    );
+    resumed.shutdown().await.expect("shut the resume down");
+}
+
 /// The future of the public [`MobBuilder::resume`] keeps its auto traits: it
 /// is `Send`, and it is not `Sync`. The function builds its body in a frame
 /// of its own, behind a boxed `dyn Future + Send`. A later change of that

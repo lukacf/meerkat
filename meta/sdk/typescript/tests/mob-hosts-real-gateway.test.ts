@@ -21,9 +21,9 @@
  *   ends the binding. A bind whose proof the host rejects, and one with a
  *   descriptor whose token was already used, bind nothing. The other rows
  *   are what an application meets when a host or a bind is not as it
- *   expected: a host another mob holds, a host that takes the bind and does
- *   not answer, a bound host that is down when it is revoked, and a gateway
- *   that starts again on the state a bind and a revoke left.
+ *   expected: a host another mob holds, a host that takes a bind or a revoke
+ *   and does not answer, a bound host that is down when it is revoked, and a
+ *   gateway that starts again on the state a bind and a revoke left.
  *
  * The gateway of every row logs at `debug` into a file, and keeps its home
  * under the row's scratch directory: the rows that hand it a bootstrap token
@@ -35,8 +35,7 @@
  * starts no candidate launch, so that refusal is a row of the gateway's own
  * suite (`-32047`, `candidate_launch`) and of `mob-hosts.test.ts` (the SDK's
  * reading of it). A member placed on the bound host running a turn: the
- * member host would need a model. A revoke whose outcome is not known: no
- * row makes a bound host take a revoke and not answer it.
+ * member host would need a model.
  */
 
 import { describe, it } from "node:test";
@@ -1111,6 +1110,77 @@ describe("a mob's member hosts on a real gateway", () => {
           },
           address,
         );
+      });
+    },
+  );
+
+  it(
+    "a revoke the host takes and does not answer is settled when the gateway starts again",
+    { skip: skipMemberHost },
+    async () => {
+      // A bound host's address takes the revoke and no answer comes: the
+      // outcome is not known, the SDK throws `MobHostOutcomeUncertainError`
+      // for the revoke, and the mob's actor has stopped. The host is still
+      // listed as bound: nothing says the binding ended. A gateway started
+      // again settles the revoke itself, with no revoke from the caller, and
+      // the host can then be bound again.
+      await inScratch(async (dir) => {
+        await withMemberHost(join(dir, "member-host"), async (host) => {
+          const descriptor = await host.descriptor();
+          const shutdown: unknown[] = [];
+          let hostId = "";
+          try {
+            await withGateway(
+              dir,
+              async (runtime) => {
+                const mob = runtime.mobHandle();
+                const bound = await mob.bindHost(descriptor);
+                hostId = bound.hostId;
+
+                host.signal("SIGSTOP");
+                const unknown = await refused(mob.revokeHost(hostId));
+                assert.ok(unknown instanceof MobHostOutcomeUncertainError, String(unknown));
+                assert.equal(unknown.code, -32602);
+                assert.equal(unknown.command, "revoke_host");
+                assert.equal(unknown.hostId, hostId);
+                assert.equal(unknown.actorStopped, true);
+
+                const listed = await mob.hosts();
+                assert.equal(listed.length, 1);
+                assert.equal(listed[0].hostId, hostId);
+                assert.equal(listed[0].bound, true);
+                const stopped = await refused(runtime.send("scout", "say one word"));
+                assert.equal(stopped.code, -32603, String(stopped));
+              },
+              shutdown,
+            );
+          } finally {
+            host.signal("SIGCONT");
+          }
+          assert.equal(shutdown.length, 1);
+          assert.notEqual(shutdown[0], null);
+
+          await withGateway(dir, async (runtime) => {
+            const mob = runtime.mobHandle();
+            const deadline = Date.now() + 150_000;
+            while ((await mob.hosts()).length > 0) {
+              assert.ok(Date.now() < deadline, "the revoke was not settled");
+              await new Promise((resolve) => setTimeout(resolve, 1000));
+            }
+            assert.deepEqual(
+              (await mob.listMembers()).map((member) => member.agentIdentity).sort(),
+              [...AGENTS].sort(),
+            );
+
+            const again = await mob.bindHost(await host.descriptor());
+            assert.equal(again.hostId, hostId);
+            const listed = await mob.hosts();
+            assert.equal(listed.length, 1);
+            assert.equal(listed[0].bound, true);
+            await mob.revokeHost(again.hostId);
+            assert.deepEqual(await mob.hosts(), []);
+          });
+        });
       });
     },
   );

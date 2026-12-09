@@ -17,9 +17,9 @@ Two kinds of rows:
   revoke ends the binding. A bind whose proof the host rejects, and one
   with a descriptor whose token was already used, bind nothing. The other
   rows are what an application meets when a host or a bind is not as it
-  expected: a host another mob holds, a host that takes the bind and does
-  not answer, a bound host that is down when it is revoked, and a gateway
-  that starts again on the state a bind and a revoke left.
+  expected: a host another mob holds, a host that takes a bind or a revoke
+  and does not answer, a bound host that is down when it is revoked, and a
+  gateway that starts again on the state a bind and a revoke left.
 
 The gateway of every row logs at ``debug`` into a file, and keeps its home
 under the row's scratch directory: the rows that hand it a bootstrap token
@@ -31,8 +31,7 @@ What these rows do not show. A candidate launch's refusal: the SDK builder
 starts no candidate launch, so that refusal is a row of the gateway's own
 suite (``-32047``, ``candidate_launch``) and of ``test_mob_hosts.py`` (the
 SDK's reading of it). A member placed on the bound host running a turn: the
-member host would need a model. A revoke whose outcome is not known: no row
-makes a bound host take a revoke and not answer it.
+member host would need a model.
 
 Run:
     scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway
@@ -869,5 +868,56 @@ async def test_a_gateway_started_again_sends_an_owed_revoke_once_the_host_is_bac
 
             again = await mob.bind_host(await host.descriptor())
             assert again.host_id == bound.host_id
+            await mob.revoke_host(again.host_id)
+            assert await mob.hosts() == []
+
+
+@needs_a_member_host
+async def test_a_revoke_the_host_takes_and_does_not_answer_is_settled_when_the_gateway_starts_again(scratch):
+    """A bound host's address takes the revoke and no answer comes: the
+    outcome is not known, the SDK raises ``MobHostOutcomeUncertainError``
+    for the revoke, and the mob's actor has stopped. The host is still
+    listed as bound: nothing says the binding ended. A gateway started
+    again settles the revoke itself, with no revoke from the caller, and
+    the host can then be bound again."""
+    with member_host(scratch / "member-host") as host:
+        descriptor = await host.descriptor()
+        assert host.process is not None
+        shutdown: list = []
+        try:
+            async with gateway(scratch, shutdown_outcome=shutdown) as runtime:
+                mob = runtime.mob_handle()
+                bound = await mob.bind_host(descriptor)
+
+                host.process.send_signal(signal.SIGSTOP)
+                with pytest.raises(MobHostOutcomeUncertainError) as raised:
+                    await mob.revoke_host(bound.host_id)
+                unknown = raised.value
+                assert unknown.code == -32602
+                assert unknown.command == "revoke_host"
+                assert unknown.host_id == bound.host_id
+                assert unknown.actor_stopped is True
+
+                (listed,) = await mob.hosts()
+                assert listed.host_id == bound.host_id and listed.bound
+                with pytest.raises(RpcError) as raised:
+                    await runtime.send("scout", "say one word")
+                assert raised.value.code == -32603, raised.value
+        finally:
+            host.process.send_signal(signal.SIGCONT)
+        assert len(shutdown) == 1 and shutdown[0] is not None, shutdown
+
+        async with gateway(scratch) as runtime:
+            mob = runtime.mob_handle()
+            deadline = time.monotonic() + 150
+            while await mob.hosts():
+                assert time.monotonic() < deadline, "the revoke was not settled"
+                await asyncio.sleep(1)
+            assert sorted(member.agent_identity for member in await mob.list_members()) == sorted(_AGENTS)
+
+            again = await mob.bind_host(await host.descriptor())
+            assert again.host_id == bound.host_id
+            (listed,) = await mob.hosts()
+            assert listed.bound
             await mob.revoke_host(again.host_id)
             assert await mob.hosts() == []

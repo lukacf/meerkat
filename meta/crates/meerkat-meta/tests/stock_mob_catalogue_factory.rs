@@ -349,9 +349,20 @@ async fn stock_agent_with_mob(
 async fn stock_agent_with_discovery(
     stock: &Stock,
     label: &str,
+    build: AgentBuildConfig,
+    mob: bool,
+    discovery: meerkat_core::ToolDiscovery,
+) -> meerkat::DynAgent {
+    stock_agent_with_discovery_and_workgraph(stock, label, build, mob, discovery, true).await
+}
+
+async fn stock_agent_with_discovery_and_workgraph(
+    stock: &Stock,
+    label: &str,
     mut build: AgentBuildConfig,
     mob: bool,
     discovery: meerkat_core::ToolDiscovery,
+    with_workgraph: bool,
 ) -> meerkat::DynAgent {
     let grant = meerkat_core::service::WorkGraphNamespaceGrant::new(
         "stock-catalogue".to_owned(),
@@ -371,7 +382,7 @@ async fn stock_agent_with_discovery(
         .shell(true)
         .comms(true)
         .schedule(true)
-        .workgraph(true)
+        .workgraph(with_workgraph)
         .memory(true)
         .mob(mob)
         .with_comms_runtime(Arc::new(
@@ -397,8 +408,10 @@ async fn stock_agent_with_discovery(
             meerkat_schedule::MemoryScheduleStore::default(),
         )),
     )));
-    build.workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(workgraph)));
-    build.workgraph_namespace_grant = Some(grant);
+    build.workgraph_tools = with_workgraph.then(|| {
+        Arc::new(meerkat::WorkGraphToolSurface::new(workgraph)) as Arc<dyn AgentToolDispatcher>
+    });
+    build.workgraph_namespace_grant = with_workgraph.then_some(grant);
     factory
         .build_agent(build, &Config::default())
         .await
@@ -527,7 +540,11 @@ async fn default_and_explicit_inline_factories_preserve_original_offering_bytes(
 /// Same actual session-bound constructor in both modes. Source reads for one
 /// catalogue projection are separate from the full fenced-call measurement:
 /// resolving ownership at every composition level can still add call overhead.
-async fn session_bound_factory_round(stock: &Stock, levels: usize) -> (usize, Vec<u8>) {
+async fn session_bound_factory_round(
+    stock: &Stock,
+    levels: usize,
+    with_workgraph: bool,
+) -> (usize, Vec<u8>) {
     let counts = Arc::new(Counts::default());
     let capture = Arc::new(ModelCapture::default());
     let (operator, authority) = stock
@@ -560,9 +577,9 @@ async fn session_bound_factory_round(stock: &Stock, levels: usize) -> (usize, Ve
             );
         }
     }
-    let mut agent = stock_agent(
+    let mut agent = stock_agent_with_discovery_and_workgraph(
         stock,
-        &format!("supported-{exact}-{levels}"),
+        &format!("supported-{exact}-workgraph-{with_workgraph}-{levels}"),
         AgentBuildConfig {
             llm_client_override: Some(Arc::new(CallThenDone {
                 counts: counts.clone(),
@@ -572,6 +589,9 @@ async fn session_bound_factory_round(stock: &Stock, levels: usize) -> (usize, Ve
             mob_tool_authority_context: Some(authority),
             ..AgentBuildConfig::new(MODEL)
         },
+        true,
+        stock.discovery.clone(),
+        with_workgraph,
     )
     .await;
     assert_eq!(agent.tool_catalog_view().unwrap().exact_catalog, exact);
@@ -579,13 +599,30 @@ async fn session_bound_factory_round(stock: &Stock, levels: usize) -> (usize, Ve
         .run("Call the stock catalogue probe once.".into())
         .await
         .unwrap();
-    assert_eq!(counts.dispatches.load(Ordering::SeqCst), 1);
     let offerings = capture.offerings.lock().unwrap();
+    let reads = capture.counted_round.load(Ordering::SeqCst);
+    let label = format!("supported-{exact}-workgraph-{with_workgraph}-{levels}");
+    for (index, offering) in offerings.iter().enumerate() {
+        capture_bytes(&format!("{label}-offering-{index}.json"), offering);
+    }
+    for (index, request) in capture.requests.lock().unwrap().iter().enumerate() {
+        capture_bytes(&format!("{label}-request-{index}.json"), request);
+    }
+    capture_bytes(
+        &format!("{label}-counts.json"),
+        &serde_json::to_vec(
+            &json!({"reads": reads, "dispatches": counts.dispatches.load(Ordering::SeqCst)}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(counts.dispatches.load(Ordering::SeqCst), 1);
     assert_eq!(offerings.len(), 2);
     assert_eq!(offerings[0], offerings[1]);
-    // This source has no deferred tools: opt-in does not invent controls.
     let defs: Vec<Arc<ToolDef>> = serde_json::from_slice(&offerings[0]).unwrap();
     let offered = names(&defs);
+    println!(
+        "STOCK_SUPPORTED exact={exact} workgraph={with_workgraph} depth={levels} asks={reads} offered={offered:?}"
+    );
     for required in [
         PROBE,
         "spawn_member",
@@ -594,31 +631,72 @@ async fn session_bound_factory_round(stock: &Stock, levels: usize) -> (usize, Ve
         "shell",
         "send_message",
         "meerkat_schedule_create",
-        "workgraph_list",
         "memory_search",
     ] {
         assert!(offered.contains(required), "native family: {required}");
     }
-    assert!(!offered.contains(SEARCH) && !offered.contains(LOAD));
-    let reads = capture.counted_round.load(Ordering::SeqCst);
-    capture_bytes(&format!("supported-{exact}-{levels}.json"), &offerings[0]);
-    println!("STOCK_SUPPORTED exact={exact} depth={levels} asks={reads}");
+    assert_eq!(offered.contains("workgraph_list"), with_workgraph);
+    if exact && with_workgraph {
+        // The real WorkGraph source has two deferred governance tools and
+        // advertises that it may need catalogue controls. Exactness exposes
+        // that existing behavior; it is not an all-inline workload.
+        assert!(
+            offered.contains(SEARCH) && offered.contains(LOAD),
+            "{offered:?}"
+        );
+        for name in DEFERRED_WORKGRAPH_TOOLS {
+            assert!(!offered.contains(name), "deferred WorkGraph tool: {name}");
+        }
+    } else {
+        // Default nonexact compositions stay inline. The opted-in case here
+        // has only inline sources because WorkGraph is disabled.
+        assert!(
+            !offered.contains(SEARCH) && !offered.contains(LOAD),
+            "{offered:?}"
+        );
+    }
     (reads, offerings[0].clone())
 }
 
 #[tokio::test]
 async fn explicit_local_profile_has_exact_catalogues_and_additive_factory_call_cost() {
     let default = Stock::new().await;
-    let (before, default_offering) = session_bound_factory_round(&default, 0).await;
+    let (_, full_default_offering) = session_bound_factory_round(&default, 0, true).await;
     // Pin the supported layout to the pre-C1 raw offering too. The original
     // baseline's fixed helper and this production session-bound helper must
     // produce the same vocabulary before claiming comparable counts.
-    compare_baseline("inline-false-false-0.json", &default_offering);
-    default.handle.destroy().await.unwrap();
+    compare_baseline("inline-false-false-0.json", &full_default_offering);
     let opted = Stock::from_profile_mode(Some("deferred")).await;
+    let (_, full_opted_offering) = session_bound_factory_round(&opted, 0, true).await;
+    let full_default: Vec<Arc<ToolDef>> = serde_json::from_slice(&full_default_offering).unwrap();
+    let full_opted: Vec<Arc<ToolDef>> = serde_json::from_slice(&full_opted_offering).unwrap();
+    for name in DEFERRED_WORKGRAPH_TOOLS {
+        assert!(
+            names(&full_default).contains(name),
+            "baseline WorkGraph tool: {name}"
+        );
+    }
+    let expected_session_tools: Vec<_> = full_default
+        .iter()
+        .filter(|tool| !DEFERRED_WORKGRAPH_TOOLS.contains(&tool.name.as_str()))
+        .collect();
+    let actual_session_tools: Vec<_> = full_opted
+        .iter()
+        .filter(|tool| tool.name.as_str() != SEARCH && tool.name.as_str() != LOAD)
+        .collect();
+    assert_eq!(
+        serde_json::to_vec(&actual_session_tools).unwrap(),
+        serde_json::to_vec(&expected_session_tools).unwrap(),
+        "all other full-stock definitions keep their order and complete bytes"
+    );
+
+    // Measure the same first tool round with genuinely inline-only sources in
+    // both modes. Full-stock WorkGraph discovery is checked separately above.
+    let (before, default_offering) = session_bound_factory_round(&default, 0, false).await;
+    default.handle.destroy().await.unwrap();
     let mut reads = Vec::new();
     for levels in 0..=6 {
-        let (count, offering) = session_bound_factory_round(&opted, levels).await;
+        let (count, offering) = session_bound_factory_round(&opted, levels, false).await;
         assert_eq!(
             offering, default_offering,
             "same inline workload at depth {levels}"
@@ -647,6 +725,8 @@ async fn explicit_local_profile_has_exact_catalogues_and_additive_factory_call_c
     );
 }
 
+const DEFERRED_WORKGRAPH_TOOLS: [&str; 2] =
+    ["workgraph_attention_reassign", "workgraph_policy_escalate"];
 const SEARCH: &str = "tool_catalog_search";
 const LOAD: &str = "tool_catalog_load";
 const DEFERRED: &str = "host_stock_weekly_report";

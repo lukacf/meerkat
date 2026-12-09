@@ -3703,11 +3703,17 @@ async fn a_forced_pass_that_finds_its_member_unsettled_goes_on_as_before() -> Co
     fixture.passes_read_nothing(1).await?;
 
     let documents = fixture.document_reads();
+    let statuses = fixture.status_reads.load(Ordering::SeqCst);
     fixture.pass(RefreshGate::Pending).await?;
     assert_eq!(
         fixture.document_reads(),
         documents + 1,
         "a pass that finds its member unsettled reads the session, as before"
+    );
+    assert_eq!(
+        fixture.status_reads.load(Ordering::SeqCst),
+        statuses + 1,
+        "its member's status is read once for the pass"
     );
     assert!(fixture.retry_kept()?, "and keeps the settled read as owed");
 

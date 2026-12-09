@@ -2855,7 +2855,7 @@ impl AccessView {
     /// alone, as the door decides a spawn under a name no member holds.
     ///
     /// The rules decide no other bare name differently, so the answer is
-    /// exact for the names no member holds, and reads the rules alone: no
+    /// exact for the names no entry describes, and reads the rules alone: no
     /// record of an agent. A list of methods (`meta/capabilities`) asks it
     /// of a method that makes the member its request names. A name a member
     /// already holds is judged on that member's record when the spawn is

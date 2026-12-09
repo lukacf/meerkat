@@ -1862,7 +1862,9 @@ role or for a label gives no fork, since the side chat has a new name and
 neither a role nor a label when the spawn is judged.
 `runtime_capabilities.can_spawn_members`, in `GET /console/experience` and
 in the Console's `meta/capabilities`, is that answer for a name no rule
-lists, so it says whether the caller can open side chats. A
+lists: it says whether the caller may make a side chat's member at all. The
+fork of one agent is still decided on that agent, and needs `agent.view`
+and `agent.send` on it. A
 refused check answers `-32030` naming the action, as does an agent whose
 lineage already fills the access rules' walk (the agent and seven
 ancestors; `reason: "lineage_too_deep"`), since no one but an admin could

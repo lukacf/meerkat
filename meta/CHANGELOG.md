@@ -453,13 +453,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     changes of one agent in the entry above: to a caller an allow rule
     gives the spawn, whatever the rule selects, unless a `deny` with no
     selector takes it. It was listed only by a rule with no selector.
-  - Listed and refused, as before the list changed: `meta/ensure_member`
-    for a new name, to a caller whose rule gives the spawn for a role, a
-    label or another mob, or whom a `deny` with a selector keeps from
-    every name; and a fork or a helper under a name an allow rule lists,
-    where a member already holds that name. A Console whose access rules
-    are not enforced, or that has no access configuration, answers as
-    before.
+  - Listed, though the gateway refuses the call as it did:
+    `meta/ensure_member` for a new name, to a caller whose rule gives the
+    spawn for a role, a label or another mob, or whom a `deny` with a
+    selector keeps from every name; and a fork or a helper under a name an
+    allow rule lists, where a member already holds that name. A Console
+    whose access rules are not enforced, or that has no access
+    configuration, answers as before.
 
 - Console: a caller whose access rule gives `agent.view` on some agents
   through a resource selector (`agents`, `roles`, `match_labels` or `mobs`)

@@ -67,7 +67,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     The mob is previewed as after its resume and stays stopped.
   - It is a read. Nothing is declared, seated, moved or woken, no build is
     composed, no first-boot row is carried out, and no store is written.
-    The bootstrap status is unchanged.
+    The bootstrap status is unchanged, except on a launch that had not read
+    its first-boot manifest yet: the preview reads it, as the roster pass
+    would, and the status then lists its pending rows. That change is in
+    the gateway's own process, and nothing is written for it.
   - It promises nothing about a later start, which decides again on the
     state it finds, and it names the listed agents only: a stored agent the
     roster no longer lists is not in the answer.

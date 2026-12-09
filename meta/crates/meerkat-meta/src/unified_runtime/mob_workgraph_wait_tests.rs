@@ -5375,6 +5375,13 @@ struct KeyForm {
 /// The cases: a name that is no member id, an encoded member id and a
 /// marked id that is no encoding, each with the members seated where
 /// another reading of the id than the one the delivery takes would land.
+///
+/// A lane delivers under the encoding of the name an id spells. For a name
+/// and for an encoded id that is the member the id names. A marked id that
+/// is no encoding spells itself, so its delivery lands under its own
+/// encoding: a member seated under such an id as it is written is reached
+/// by no delivery of the lane, before this change or after it, and a member
+/// seated under the id's encoding is the one a delivery reaches.
 fn key_forms() -> Vec<KeyForm> {
     let encoded = |name: &str| meerkat_mob::ids::member_id_for_name(name).into_owned();
     vec![
@@ -5419,12 +5426,13 @@ fn key_forms() -> Vec<KeyForm> {
             wakes_the_shared_member: false,
         },
         KeyForm {
-            case: "a marked id that is no encoding and seats a shared member",
+            case: "a marked id that is no encoding and seats a shared member, and its encoding \
+                   nobody",
             tag: "form-6",
             key_id: "mk--a_z".to_string(),
             shared_at: Some("mk--a_z".to_string()),
             private_at: None,
-            wakes_the_shared_member: true,
+            wakes_the_shared_member: false,
         },
         KeyForm {
             case: "a marked id that is no encoding and seats a shared member, and its encoding a \
@@ -5507,8 +5515,14 @@ struct KeyFormsWake {
 /// encoding. For each, a member private to a person is seated where another
 /// reading of the id than the delivery's would land. The wake reaches the
 /// shared member the id names, or nobody: where the id's two readings are
-/// two members nobody is woken, and no member private to a person takes a
-/// turn in any case.
+/// two members nobody is woken, a shared member seated under a marked id
+/// that is no encoding is reached by no delivery of the lane, and no member
+/// private to a person takes a turn in any case.
+///
+/// Every wait is opened before any is read: the waits end at their
+/// deadlines while the later ones are opened, and the requests the members'
+/// model was sent are read once for all of them, when it is sent nothing
+/// more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_key_reaches_the_member_it_was_judged_for_or_nobody_in_every_form_of_its_id() {
     let launch_definition = definition("keyed-holder-forms");
@@ -5521,13 +5535,11 @@ async fn a_member_key_reaches_the_member_it_was_judged_for_or_nobody_in_every_fo
         .expect("the second mob has a realm")
         .expect("the launch's store has a WorkGraph");
 
-    let mut wakes = Vec::new();
-    let mut wanted = Vec::new();
+    let mut cases = Vec::new();
     for (mob, mob_id, service) in [
         ("launch", &launch_id, &launch.workgraph),
         ("second", &second, &of_the_second),
     ] {
-        let mut cases = Vec::new();
         for form in key_forms() {
             let shared = match &form.shared_at {
                 Some(id) => Some(seat(&launch.host, mob_id, id).await),
@@ -5548,60 +5560,82 @@ async fn a_member_key_reaches_the_member_it_was_judged_for_or_nobody_in_every_fo
                 mob_id,
                 mob,
                 (&form.key_id, form.tag),
-                chrono::Duration::seconds(16),
+                chrono::Duration::seconds(4),
             )
             .await;
-            cases.push((form, shared, seated_as_the_case_says, waited_for));
+            cases.push((
+                mob,
+                service,
+                form,
+                shared,
+                seated_as_the_case_says,
+                waited_for,
+            ));
         }
-        for (form, shared, seated_as_the_case_says, waited_for) in &cases {
-            let to_the_waiter = told_the_deadline_passed(&waited_for.id);
-            let to_the_holder = told_the_holder_the_deadline_passed(&waited_for.id);
-            let _ = model.first_showing(&to_the_waiter).await;
-            if form.wakes_the_shared_member {
-                let _ = model.first_showing(&to_the_holder).await;
+    }
+    // Each waiter's wake, by its words, then the turn of each holder a case
+    // says is woken; then every request since the first wait was opened.
+    for (.., waited_for) in &cases {
+        let _ = model
+            .first_showing(&told_the_deadline_passed(&waited_for.id))
+            .await;
+    }
+    for (_, _, form, .., waited_for) in &cases {
+        if form.wakes_the_shared_member {
+            let _ = model
+                .first_showing(&told_the_holder_the_deadline_passed(&waited_for.id))
+                .await;
+        }
+    }
+    let first_mark = cases.first().map_or(0, |(.., waited_for)| waited_for.mark);
+    let since_the_first_wait = model.sent_after(first_mark, STARTS_WITHIN).await;
+
+    let mut wakes = Vec::new();
+    let mut wanted = Vec::new();
+    for (mob, service, form, shared, seated_as_the_case_says, waited_for) in &cases {
+        let mob = *mob;
+        let to_the_holder = told_the_holder_the_deadline_passed(&waited_for.id);
+        let turns_of_the_holder = since_the_first_wait
+            .iter()
+            .filter(|sent| sent.messages.contains(&to_the_holder))
+            .count();
+        // Read only where the case says the shared member is woken: a turn
+        // that went to another member is not in its session.
+        let in_the_shared_members_session = match shared {
+            Some(session) if form.wakes_the_shared_member && turns_of_the_holder > 0 => {
+                transcript_showing(&launch.sessions, session, &to_the_holder)
+                    .await
+                    .contains(&to_the_holder)
             }
-            let turns_of_the_holder = model
-                .sent_after(waited_for.mark, STARTS_WITHIN)
-                .await
-                .iter()
-                .filter(|sent| sent.messages.contains(&to_the_holder))
-                .count();
-            let in_the_shared_members_session = match shared {
-                Some(session) if turns_of_the_holder > 0 => {
-                    transcript_showing(&launch.sessions, session, &to_the_holder)
-                        .await
-                        .contains(&to_the_holder)
-                }
-                _ => false,
-            };
-            wakes.push(KeyFormsWake {
+            _ => false,
+        };
+        wakes.push(KeyFormsWake {
+            mob,
+            case: form.case,
+            seated_as_the_case_says: *seated_as_the_case_says,
+            turns_of_the_holder,
+            in_the_shared_members_session,
+            owner_wake: wait_read(service, &waited_for.wait_id).await["owner_wake"].clone(),
+        });
+        wanted.push(if form.wakes_the_shared_member {
+            KeyFormsWake {
                 mob,
                 case: form.case,
-                seated_as_the_case_says: *seated_as_the_case_says,
-                turns_of_the_holder,
-                in_the_shared_members_session,
-                owner_wake: wait_read(service, &waited_for.wait_id).await["owner_wake"].clone(),
-            });
-            wanted.push(if form.wakes_the_shared_member {
-                KeyFormsWake {
-                    mob,
-                    case: form.case,
-                    seated_as_the_case_says: true,
-                    turns_of_the_holder: 1,
-                    in_the_shared_members_session: true,
-                    owner_wake: json!("delivered"),
-                }
-            } else {
-                KeyFormsWake {
-                    mob,
-                    case: form.case,
-                    seated_as_the_case_says: true,
-                    turns_of_the_holder: 0,
-                    in_the_shared_members_session: false,
-                    owner_wake: json!("owed"),
-                }
-            });
-        }
+                seated_as_the_case_says: true,
+                turns_of_the_holder: 1,
+                in_the_shared_members_session: true,
+                owner_wake: json!("delivered"),
+            }
+        } else {
+            KeyFormsWake {
+                mob,
+                case: form.case,
+                seated_as_the_case_says: true,
+                turns_of_the_holder: 0,
+                in_the_shared_members_session: false,
+                owner_wake: json!("owed"),
+            }
+        });
     }
     launch.ended(&[&second]).await;
 

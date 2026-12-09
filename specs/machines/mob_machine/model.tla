@@ -13673,6 +13673,69 @@ RevokeHost(host_id, binding_generation) ==
     /\ UnchangedFrame_6ddda7cc1848cd16
 
 
+RevokeHostNotRunningStopped(host_id, binding_generation) ==
+    /\ phase = "Stopped"
+    /\ (IF ((host_id \in DOMAIN host_bind_phase) = TRUE) THEN TRUE ELSE ((host_id \in DOMAIN replacement_host_bind_endpoints) = TRUE))
+    /\ (IF ((IF (host_id \in DOMAIN host_binding_generations) THEN Some((IF host_id \in DOMAIN host_binding_generations THEN host_binding_generations[host_id] ELSE 0)) ELSE None) = Some(binding_generation)) THEN TRUE ELSE ((IF (host_id \in DOMAIN replacement_host_binding_generations) THEN Some((IF host_id \in DOMAIN replacement_host_binding_generations THEN replacement_host_binding_generations[host_id] ELSE 0)) ELSE None) = Some(binding_generation)))
+    /\ mob_machine_placed_kickoff_custody_absent_for_host(pending_placed_kickoff_outcomes, resolved_placed_kickoff_outcomes, host_id)
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ mob_hosts' = (mob_hosts \ {host_id})
+    /\ host_public_keys' = MapRemove(host_public_keys, host_id)
+    /\ host_endpoints' = MapRemove(host_endpoints, host_id)
+    /\ host_authority_epochs' = MapRemove(host_authority_epochs, host_id)
+    /\ host_binding_generations' = MapRemove(host_binding_generations, host_id)
+    /\ confirmed_host_binding_revocations' = (confirmed_host_binding_revocations \cup {mob_machine_host_binding_generation_tombstone(host_id, binding_generation)})
+    /\ replacement_host_bind_endpoints' = MapRemove(replacement_host_bind_endpoints, host_id)
+    /\ replacement_host_binding_generations' = MapRemove(replacement_host_binding_generations, host_id)
+    /\ host_bind_phase' = MapRemove(host_bind_phase, host_id)
+    /\ host_protocol_min' = MapRemove(host_protocol_min, host_id)
+    /\ host_protocol_max' = MapRemove(host_protocol_max, host_id)
+    /\ host_engine_versions' = MapRemove(host_engine_versions, host_id)
+    /\ host_durable_sessions' = MapRemove(host_durable_sessions, host_id)
+    /\ host_autonomous_members' = MapRemove(host_autonomous_members, host_id)
+    /\ host_hard_cancel_member' = MapRemove(host_hard_cancel_member, host_id)
+    /\ host_tracked_input_cancel' = MapRemove(host_tracked_input_cancel, host_id)
+    /\ host_memory_store' = MapRemove(host_memory_store, host_id)
+    /\ host_mcp' = MapRemove(host_mcp, host_id)
+    /\ host_resolvable_providers' = MapRemove(host_resolvable_providers, host_id)
+    /\ host_approval_forwarding' = MapRemove(host_approval_forwarding, host_id)
+    /\ host_live_endpoints' = MapRemove(host_live_endpoints, host_id)
+    /\ UnchangedFrame_6ddda7cc1848cd16
+
+
+RevokeHostNotRunningCompleted(host_id, binding_generation) ==
+    /\ phase = "Completed"
+    /\ (destroy_admitted = TRUE)
+    /\ (IF ((host_id \in DOMAIN host_bind_phase) = TRUE) THEN TRUE ELSE ((host_id \in DOMAIN replacement_host_bind_endpoints) = TRUE))
+    /\ (IF ((IF (host_id \in DOMAIN host_binding_generations) THEN Some((IF host_id \in DOMAIN host_binding_generations THEN host_binding_generations[host_id] ELSE 0)) ELSE None) = Some(binding_generation)) THEN TRUE ELSE ((IF (host_id \in DOMAIN replacement_host_binding_generations) THEN Some((IF host_id \in DOMAIN replacement_host_binding_generations THEN replacement_host_binding_generations[host_id] ELSE 0)) ELSE None) = Some(binding_generation)))
+    /\ mob_machine_placed_kickoff_custody_absent_for_host(pending_placed_kickoff_outcomes, resolved_placed_kickoff_outcomes, host_id)
+    /\ phase' = "Completed"
+    /\ model_step_count' = model_step_count + 1
+    /\ mob_hosts' = (mob_hosts \ {host_id})
+    /\ host_public_keys' = MapRemove(host_public_keys, host_id)
+    /\ host_endpoints' = MapRemove(host_endpoints, host_id)
+    /\ host_authority_epochs' = MapRemove(host_authority_epochs, host_id)
+    /\ host_binding_generations' = MapRemove(host_binding_generations, host_id)
+    /\ confirmed_host_binding_revocations' = (confirmed_host_binding_revocations \cup {mob_machine_host_binding_generation_tombstone(host_id, binding_generation)})
+    /\ replacement_host_bind_endpoints' = MapRemove(replacement_host_bind_endpoints, host_id)
+    /\ replacement_host_binding_generations' = MapRemove(replacement_host_binding_generations, host_id)
+    /\ host_bind_phase' = MapRemove(host_bind_phase, host_id)
+    /\ host_protocol_min' = MapRemove(host_protocol_min, host_id)
+    /\ host_protocol_max' = MapRemove(host_protocol_max, host_id)
+    /\ host_engine_versions' = MapRemove(host_engine_versions, host_id)
+    /\ host_durable_sessions' = MapRemove(host_durable_sessions, host_id)
+    /\ host_autonomous_members' = MapRemove(host_autonomous_members, host_id)
+    /\ host_hard_cancel_member' = MapRemove(host_hard_cancel_member, host_id)
+    /\ host_tracked_input_cancel' = MapRemove(host_tracked_input_cancel, host_id)
+    /\ host_memory_store' = MapRemove(host_memory_store, host_id)
+    /\ host_mcp' = MapRemove(host_mcp, host_id)
+    /\ host_resolvable_providers' = MapRemove(host_resolvable_providers, host_id)
+    /\ host_approval_forwarding' = MapRemove(host_approval_forwarding, host_id)
+    /\ host_live_endpoints' = MapRemove(host_live_endpoints, host_id)
+    /\ UnchangedFrame_6ddda7cc1848cd16
+
+
 RecoverOrdinaryHostBindRequestRunning(host_id, expected_endpoint, binding_generation, replacement) ==
     /\ phase = "Running"
     /\ (replacement = FALSE)
@@ -30084,6 +30147,8 @@ Next ==
     \/ (phase = "Running") /\ \E host_id \in HostIdValues : \E epoch \in 0..2 : \E binding_generation \in 0..2 : \E protocol_min \in 0..2 : \E protocol_max \in 0..2 : \E engine_version \in StringValues : \E durable_sessions \in BOOLEAN : \E autonomous_members \in BOOLEAN : \E hard_cancel_member \in BOOLEAN : \E tracked_input_cancel \in BOOLEAN : \E memory_store \in BOOLEAN : \E mcp \in BOOLEAN : \E resolvable_providers \in SetOfStringValues : \E approval_forwarding \in BOOLEAN : \E live_endpoint \in OptionLiveWsEndpointUrlValues : HostRebound(host_id, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint)
     \/ (phase = "Running") /\ \E host_id \in HostIdValues : \E epoch \in 0..2 : \E binding_generation \in 0..2 : \E protocol_min \in 0..2 : \E protocol_max \in 0..2 : \E engine_version \in StringValues : \E durable_sessions \in BOOLEAN : \E autonomous_members \in BOOLEAN : \E hard_cancel_member \in BOOLEAN : \E tracked_input_cancel \in BOOLEAN : \E memory_store \in BOOLEAN : \E mcp \in BOOLEAN : \E resolvable_providers \in SetOfStringValues : \E approval_forwarding \in BOOLEAN : \E live_endpoint \in OptionLiveWsEndpointUrlValues : RefreshHostCapabilities(host_id, epoch, binding_generation, protocol_min, protocol_max, engine_version, durable_sessions, autonomous_members, hard_cancel_member, tracked_input_cancel, memory_store, mcp, resolvable_providers, approval_forwarding, live_endpoint)
     \/ (phase = "Running") /\ \E host_id \in HostIdValues : \E binding_generation \in 0..2 : RevokeHost(host_id, binding_generation)
+    \/ (phase = "Stopped") /\ \E host_id \in HostIdValues : \E binding_generation \in 0..2 : RevokeHostNotRunningStopped(host_id, binding_generation)
+    \/ (phase = "Completed") /\ \E host_id \in HostIdValues : \E binding_generation \in 0..2 : RevokeHostNotRunningCompleted(host_id, binding_generation)
     \/ (phase = "Running") /\ \E host_id \in HostIdValues : \E expected_endpoint \in PeerAddressValues : \E binding_generation \in 0..2 : RecoverOrdinaryHostBindRequestRunning(host_id, expected_endpoint, binding_generation, FALSE)
     \/ (phase = "Stopped") /\ \E host_id \in HostIdValues : \E expected_endpoint \in PeerAddressValues : \E binding_generation \in 0..2 : RecoverOrdinaryHostBindRequestStopped(host_id, expected_endpoint, binding_generation, FALSE)
     \/ (phase = "Completed") /\ \E host_id \in HostIdValues : \E expected_endpoint \in PeerAddressValues : \E binding_generation \in 0..2 : RecoverOrdinaryHostBindRequestCompleted(host_id, expected_endpoint, binding_generation, FALSE)

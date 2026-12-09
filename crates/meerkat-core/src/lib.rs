@@ -169,6 +169,7 @@ pub mod realtime_transcript_revision;
 pub mod realtime_transcript_sidecar;
 pub mod reasoning_effort;
 pub mod redact;
+mod reserved_json_key;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod resume_identity_cases;
@@ -590,6 +591,7 @@ pub use reasoning_effort::{
     UnknownReasoningEffortCause, direct_route_observation, resolve_reasoning_effort,
     supported_reasoning_levels,
 };
+pub use reserved_json_key::ReservedJsonKey;
 pub use retry::{
     DEFAULT_STREAM_INACTIVITY_TIMEOUT, LlmRetryFailure, LlmRetryFailureKind, LlmRetryPlan,
     LlmRetrySchedule, MIN_MODEL_STREAM_INACTIVITY_TIMEOUT, RetryPolicy, select_retry_delay,

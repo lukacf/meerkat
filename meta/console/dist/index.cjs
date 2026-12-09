@@ -26895,11 +26895,11 @@ function agentMobId(agent, primaryMobId) {
   return fromRow || primaryMobId?.trim() || void 0;
 }
 function listedMobOf(agent, listed2, primaryMobId) {
-  const own7 = agentMobId(agent, primaryMobId);
-  if (own7 && listed2.has(own7)) return own7;
+  const own8 = agentMobId(agent, primaryMobId);
+  if (own8 && listed2.has(own8)) return own8;
   const primary = primaryMobId?.trim();
   if (primary && listed2.has(primary)) return primary;
-  return listed2.values().next().value ?? own7;
+  return listed2.values().next().value ?? own8;
 }
 function topologyInMobs(args) {
   const { nodes, agents, mobIds, primaryMobId, listedMobIds } = args;
@@ -27060,18 +27060,18 @@ function memberRowsOf(experience, table4) {
   }
   return rows2;
 }
-function memberDoor(rowKey2, table4, rows2 = NO_MEMBER_ROWS) {
-  const row = rows2.get(rowKey2);
+function memberDoor(rowKey, table4, rows2 = NO_MEMBER_ROWS) {
+  const row = rows2.get(rowKey);
   if (row) return { mobId: row.door, identity: row.atDoor };
-  const parsed = parseNestedMemberIdentity(rowKey2);
+  const parsed = parseNestedMemberIdentity(rowKey);
   const door = parsed ? table4.doors.get(parsed.mobId) : void 0;
-  if (!parsed || !door) return { mobId: null, identity: rowKey2 };
-  return door === parsed.mobId ? { mobId: door, identity: parsed.name } : { mobId: door, identity: rowKey2 };
+  if (!parsed || !door) return { mobId: null, identity: rowKey };
+  return door === parsed.mobId ? { mobId: door, identity: parsed.name } : { mobId: door, identity: rowKey };
 }
-function memberMobId(rowKey2, table4, rows2 = NO_MEMBER_ROWS) {
-  const row = rows2.get(rowKey2);
+function memberMobId(rowKey, table4, rows2 = NO_MEMBER_ROWS) {
+  const row = rows2.get(rowKey);
   if (row) return row.memberMobId === table4.launchMobId || !table4.doors.has(row.memberMobId) ? null : row.memberMobId;
-  const parsed = parseNestedMemberIdentity(rowKey2);
+  const parsed = parseNestedMemberIdentity(rowKey);
   if (!parsed || !table4.doors.has(parsed.mobId)) return null;
   if (table4.doors.get(parsed.mobId) !== parsed.mobId) return parsed.mobId;
   const nested = parseNestedMemberIdentity(parsed.name);
@@ -27101,8 +27101,8 @@ function memberRowKey(member, table4) {
   const name2 = nested && nested.mobId === mob ? nested.name : identity;
   return memberRowKeyOf(mob, name2, table4) ?? identity;
 }
-function memberMobNotLoaded(rowKey2, table4, rows2 = NO_MEMBER_ROWS) {
-  const mob = memberMobId(rowKey2, table4, rows2);
+function memberMobNotLoaded(rowKey, table4, rows2 = NO_MEMBER_ROWS) {
+  const mob = memberMobId(rowKey, table4, rows2);
   if (!mob) return false;
   const door = table4.doors.get(mob);
   return table4.notLoaded.has(mob) || (door ? table4.notLoaded.has(door) : false);
@@ -27306,8 +27306,8 @@ function createConsoleMobAddressing() {
       }
       rebuild();
     },
-    door: (rowKey2) => memberDoor(rowKey2, table4, rows2),
-    sharedKey: (rowKey2) => rows2.get(rowKey2) === null,
+    door: (rowKey) => memberDoor(rowKey, table4, rows2),
+    sharedKey: (rowKey) => rows2.get(rowKey) === null,
     behindTheLaunchDoor(name2) {
       const row = rows2.get(name2);
       if (row) return row.door === null;
@@ -27330,7 +27330,7 @@ function createConsoleMobAddressing() {
       };
     },
     everyMob: () => enabled ? { [CONSOLE_MOBS_SELECTOR_PARAM]: CONSOLE_MOBS_SELECTOR_EVERY } : {},
-    heldBack: (rowKey2) => memberMobNotLoaded(rowKey2, table4, rows2),
+    heldBack: (rowKey) => memberMobNotLoaded(rowKey, table4, rows2),
     onChange(listener) {
       listeners2.add(listener);
       return () => {
@@ -58282,8 +58282,8 @@ function agentDirectoryBehindDoor(base, doorMobId, table4) {
     lookup(key) {
       const trimmed = typeof key === "string" ? key.trim() : "";
       if (!trimmed) return void 0;
-      const own7 = base.lookup(trimmed);
-      if (own7 && behind(own7.id)) return own7;
+      const own8 = base.lookup(trimmed);
+      if (own8 && behind(own8.id)) return own8;
       const keyed = memberRowKey({ mob_id: doorMobId, identity: trimmed }, table4);
       const member = keyed ? base.lookup(keyed) : void 0;
       return member && behind(member.id) ? member : void 0;
@@ -59010,8 +59010,7 @@ function workGraphBindingTrailer(bindings, directory, now3) {
   const text18 = joinMeta(target?.name ?? "", paused ? workGraphBindingStateText(live, now3) : workGraphModeWord(live.mode));
   return text18 ? { text: text18, ...target?.name ? { avatar: agentInitial(target.name) } : {} } : null;
 }
-function drawPriority(entry, selectedId) {
-  if (entry.id === selectedId) return 0;
+function drawPriority(entry) {
   if (entry.frameId === entry.id) return 1;
   if (entry.status === "in_progress") return 2;
   if (entry.status === "blocked") return 3;
@@ -59175,7 +59174,7 @@ function buildWorkGraphGraph(model, options = {}) {
   const position3 = new Map(model.order.map((id, index3) => [id, index3]));
   const frameOrder = (entry) => frameRank.get(entry.frameId ?? "") ?? Number.MAX_SAFE_INTEGER;
   if (filtered) {
-    candidates.sort((a2, b2) => drawPriority(a2, selectedId) - drawPriority(b2, selectedId) || (position3.get(a2.id) ?? 0) - (position3.get(b2.id) ?? 0));
+    candidates.sort((a2, b2) => drawPriority(a2) - drawPriority(b2) || (position3.get(a2.id) ?? 0) - (position3.get(b2.id) ?? 0));
   } else {
     candidates.sort((a2, b2) => {
       const aHeader = a2.frameId === a2.id ? 0 : 1;
@@ -65812,13 +65811,13 @@ function createHttpConsoleTransport2({
     },
     subscribeTimeline: (input, onFrame, options) => {
       const door = doorOf(input.identity);
-      const own7 = door?.mobId ? input.identity?.trim() : void 0;
+      const own8 = door?.mobId ? input.identity?.trim() : void 0;
       return subscribeTimelineEvents2(
         baseUrl,
-        own7 ? { ...input, identity: void 0, everyMob: () => mobs.enabled } : { ...input, everyMob: door ? false : () => mobs.enabled },
+        own8 ? { ...input, identity: void 0, everyMob: () => mobs.enabled } : { ...input, everyMob: door ? false : () => mobs.enabled },
         (frame2) => {
           const keyed = mobs.frame(frame2);
-          if (keyed && (!own7 || keyed.identity === own7)) onFrame(keyed);
+          if (keyed && (!own8 || keyed.identity === own8)) onFrame(keyed);
         },
         { signal: input.signal, onTransportState: input.onTransportState, ...options }
       );
@@ -65880,8 +65879,8 @@ function createHttpConsoleTransport2({
       if (aboutDoor?.mobId) doors.add(aboutDoor.mobId);
       let behindTheLaunchDoor = aboutDoor !== null && aboutDoor.mobId === null;
       for (const member of members) {
-        const own7 = mobs.door(member).mobId;
-        if (own7) doors.add(own7);
+        const own8 = mobs.door(member).mobId;
+        if (own8) doors.add(own8);
         else if (aboutDoor?.mobId ? memberMobId(member, mobs.table) !== null : mobs.behindTheLaunchDoor(member)) behindTheLaunchDoor = true;
       }
       if (params.mob_id === void 0 && (doors.size > 1 || doors.size === 1 && behindTheLaunchDoor)) {
@@ -65898,8 +65897,8 @@ function createHttpConsoleTransport2({
       const doorMob = params.mob_id === void 0 ? aboutDoor?.mobId ?? [...doors][0] ?? null : null;
       if (doorMob) {
         const asTheDoorKnowsIt = (name2) => {
-          const own7 = mobs.door(name2);
-          return own7.mobId === doorMob ? own7.identity : name2;
+          const own8 = mobs.door(name2);
+          return own8.mobId === doorMob ? own8.identity : name2;
         };
         for (const path2 of memberPaths) params = mapAtPath(params, path2, asTheDoorKnowsIt);
         params = { ...params, ...mobIdParam2(doorMob) };
@@ -72940,18 +72939,18 @@ function phaseTone(phase2) {
       return "neutral";
   }
 }
-function DecisionCard({ card, now: now3, own: own7 }) {
+function DecisionCard({ card, now: now3, own: own8 }) {
   const open = card.phase === "open";
   const presentations = card.presentations ?? [];
   const identityChange = isIdentityChangeDecision(card.kind);
-  const withdrawable = open && identityChange && own7?.decisionIds.has(card.decisionId) === true;
+  const withdrawable = open && identityChange && own8?.decisionIds.has(card.decisionId) === true;
   const [busy, setBusy] = import_react63.default.useState(false);
   const [refusal, setRefusal] = import_react63.default.useState(null);
   const withdraw = async () => {
-    if (!own7) return;
+    if (!own8) return;
     setBusy(true);
     setRefusal(null);
-    const refused2 = await own7.withdraw(card.decisionId);
+    const refused2 = await own8.withdraw(card.decisionId);
     setBusy(false);
     if (refused2) setRefusal(refused2);
   };
@@ -73023,7 +73022,7 @@ function DecisionCard({ card, now: now3, own: own7 }) {
     }
   );
 }
-function DecisionCardList({ cards, signedIn = false, nextAfter, onLoadMore, loadingMore = false, own: own7 }) {
+function DecisionCardList({ cards, signedIn = false, nextAfter, onLoadMore, loadingMore = false, own: own8 }) {
   const deadlines = cards.map((card) => card.phase === "open" ? card.deadlineAtMs : void 0);
   const now3 = useApprovalClock(deadlines);
   const more = nextAfter !== void 0 && onLoadMore !== void 0 ? { after: nextAfter, load: onLoadMore } : null;
@@ -73036,7 +73035,7 @@ function DecisionCardList({ cards, signedIn = false, nextAfter, onLoadMore, load
       "data-signed-in": signedIn ? "true" : "false",
       "data-testid": "decision-card-list",
       children: [
-        cards.map((card) => /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(DecisionCard, { card, now: now3, own: own7 }, card.decisionId)),
+        cards.map((card) => /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(DecisionCard, { card, now: now3, own: own8 }, card.decisionId)),
         more ? /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(
           "button",
           {
@@ -73978,14 +73977,14 @@ function ruleActions(rule, catalog) {
   return catalog.filter((action) => ruleMatchesAction(rule, action) && !allowGivesNothing(rule, action));
 }
 function ruleCoverage(rule, rules, catalog) {
-  const own7 = ruleActions(rule, catalog);
+  const own8 = ruleActions(rule, catalog);
   if (rule.effect === "deny") {
-    const overrides = rules.filter((other) => other.id !== rule.id && other.effect !== "deny" && denyCoversScope(rule, other)).map((other) => ({ rule: other, actions: ruleActions(other, catalog).filter((action) => own7.includes(action) && denyTakes(rule, other, action)) })).filter((overlap) => overlap.actions.length > 0);
+    const overrides = rules.filter((other) => other.id !== rule.id && other.effect !== "deny" && denyCoversScope(rule, other)).map((other) => ({ rule: other, actions: ruleActions(other, catalog).filter((action) => own8.includes(action) && denyTakes(rule, other, action)) })).filter((overlap) => overlap.actions.length > 0);
     return { shadowed: false, deniedBy: [], overrides };
   }
-  const deniedBy = rules.filter((other) => other.id !== rule.id && other.effect === "deny" && denyCoversScope(other, rule)).map((other) => ({ rule: other, actions: own7.filter((action) => ruleActions(other, catalog).includes(action) && denyTakes(other, rule, action)) })).filter((overlap) => overlap.actions.length > 0);
+  const deniedBy = rules.filter((other) => other.id !== rule.id && other.effect === "deny" && denyCoversScope(other, rule)).map((other) => ({ rule: other, actions: own8.filter((action) => ruleActions(other, catalog).includes(action) && denyTakes(other, rule, action)) })).filter((overlap) => overlap.actions.length > 0);
   const denied = new Set(deniedBy.flatMap((overlap) => overlap.actions));
-  return { shadowed: own7.length > 0 && own7.every((action) => denied.has(action)), deniedBy, overrides: [] };
+  return { shadowed: own8.length > 0 && own8.every((action) => denied.has(action)), deniedBy, overrides: [] };
 }
 function accessApprovers(config2) {
   const raw = config2?.approvers;
@@ -80964,18 +80963,18 @@ function toolAddedIn(draft, entry) {
   return addedTools(draft).includes(entry.name);
 }
 function withToolAdded(section, draft, entry) {
-  const own7 = entryNamed(section, entry.name);
-  if (!own7 || toolAddedIn(draft, own7)) return draft;
-  const held = addedTools(heldOf(section)).includes(own7.name);
-  if (!held && !entryAllows(section, own7, "add")) return draft;
-  return overridesOf(draft.families, [...addedTools(draft), own7.name], draft.rest);
+  const own8 = entryNamed(section, entry.name);
+  if (!own8 || toolAddedIn(draft, own8)) return draft;
+  const held = addedTools(heldOf(section)).includes(own8.name);
+  if (!held && !entryAllows(section, own8, "add")) return draft;
+  return overridesOf(draft.families, [...addedTools(draft), own8.name], draft.rest);
 }
 function withToolHandedBack(section, draft, entry) {
-  const own7 = entryNamed(section, entry.name);
-  if (!own7 || !toolAddedIn(draft, own7)) return draft;
-  const held = addedTools(heldOf(section)).includes(own7.name);
-  if (held && !entryAllows(section, own7, "hand_back")) return draft;
-  return overridesOf(draft.families, addedTools(draft).filter((name2) => name2 !== own7.name), draft.rest);
+  const own8 = entryNamed(section, entry.name);
+  if (!own8 || !toolAddedIn(draft, own8)) return draft;
+  const held = addedTools(heldOf(section)).includes(own8.name);
+  if (held && !entryAllows(section, own8, "hand_back")) return draft;
+  return overridesOf(draft.families, addedTools(draft).filter((name2) => name2 !== own8.name), draft.rest);
 }
 function toolsNotOffered(section, draft) {
   if (isReset(section, draft)) return [];
@@ -81992,8 +81991,8 @@ function identityRefusalOf(error48) {
   return refusalOf(rpc2.data, rpc2.message);
 }
 function answeredRefusalOf(error48) {
-  const own7 = identityRefusalOf(error48);
-  if (own7) return own7;
+  const own8 = identityRefusalOf(error48);
+  if (own8) return own8;
   const failure2 = error48;
   const rpc2 = failure2?.rpcError ?? failure2?.responseRpcError;
   if (rpc2) {
@@ -82135,8 +82134,8 @@ function refusalFormField(change, path2) {
   if (!path2) return null;
   const member = path2.replace(/\[\d+\]$/, "");
   if (change === "create") {
-    const own7 = /^agents\[0\]\.(.+)$/.exec(member);
-    return own7 ? CREATE_FIELDS[own7[1]] ?? null : null;
+    const own8 = /^agents\[0\]\.(.+)$/.exec(member);
+    return own8 ? CREATE_FIELDS[own8[1]] ?? null : null;
   }
   if (change === "update") return UPDATE_FIELDS[member] ?? null;
   return null;
@@ -87366,8 +87365,8 @@ function Agenda({
     onSelect(item.kind === "run" ? item.run : item.band, row);
   };
   const onKeyDown = (event) => {
-    const own7 = event.target?.getAttribute?.("data-agenda-key") ?? null;
-    const here = locate(own7 ?? focusKey ?? tabKey);
+    const own8 = event.target?.getAttribute?.("data-agenda-key") ?? null;
+    const here = locate(own8 ?? focusKey ?? tabKey);
     if (!here) return;
     const lane = lanes[here.lane];
     const item = lane.items[here.index];
@@ -88404,6 +88403,9 @@ function decisionBy(decisions, input) {
   }
   return null;
 }
+function parseWorkOrderParty(value) {
+  return partyOf(value);
+}
 function partyOf(value) {
   const raw = rawOf3(value);
   if (raw?.kind === "local") {
@@ -88480,25 +88482,6 @@ function parseWorkOrderRead(value) {
     ...terminalAtMs !== void 0 ? { terminalAtMs } : {}
   };
 }
-function parseWorkOrdersPage(value, before) {
-  const raw = rawOf3(value);
-  if (!raw || !Array.isArray(raw.orders)) return null;
-  const orders = before ? [...before.orders] : [];
-  const listed2 = new Set(orders.map((order2) => order2.id));
-  let unreadable = before?.unreadable ?? 0;
-  let repeated = before?.repeated ?? 0;
-  for (const entry of raw.orders) {
-    const order2 = parseWorkOrderRead(entry);
-    if (!order2) unreadable += 1;
-    else if (listed2.has(order2.id)) repeated += 1;
-    else {
-      listed2.add(order2.id);
-      orders.push(order2);
-    }
-  }
-  const nextCursor = textOf8(raw.next_cursor);
-  return { orders, unreadable, repeated, ...nextCursor ? { nextCursor } : {} };
-}
 function workOrdersNotShownWords(page) {
   return {
     ...page.unreadable > 0 ? { unreadable: page.unreadable === 1 ? "1 work order of the answer could not be read and is not shown." : "".concat(page.unreadable, " work orders of the answer could not be read and are not shown.") } : {},
@@ -88547,9 +88530,12 @@ function severCauseWords(order2, cause) {
 var DECLINE_REASON_WORDS = {
   offer_expired: "It was declined; the reason given: the offer's time ran out."
 };
-function endedLine(order2) {
+function endedLine(order2, side) {
   const named = order2.state === "severed" && order2.severCause ? severCauseWords(order2, order2.severCause) : order2.state === "declined" && order2.declineReason ? wordsOf2(DECLINE_REASON_WORDS, order2.declineReason) : void 0;
-  return named ?? wordsOf2(ENDED_WORDS, order2.state)?.line ?? "";
+  if (named) return named;
+  const own8 = wordsOf2(OWN_END_WORDS, order2.state);
+  if (own8 && own8.side === side) return own8.line;
+  return wordsOf2(ENDED_WORDS, order2.state)?.line ?? "";
 }
 var CLOSE_OUTCOME_WORDS = {
   completed: "Closed as completed.",
@@ -88584,6 +88570,24 @@ var KIND_WORDS2 = {
     assign: "You asked for this work: an acceptance creates the item for the acceptor."
   }
 };
+var KIND_WORDS_BEHIND = {
+  operator: {
+    transfer: "An item was offered, whole.",
+    assign: "New work was asked for."
+  },
+  acceptor: {
+    transfer: "You were offered this item, whole.",
+    assign: "You were asked to take on this work."
+  },
+  offerer: {
+    transfer: "You offered this item, whole.",
+    assign: "You asked for this work."
+  }
+};
+var OWN_END_WORDS = {
+  declined: { side: "acceptor", line: "You declined it." },
+  withdrawn: { side: "offerer", line: "You withdrew it." }
+};
 function spanWords(seconds) {
   const units = [[86400, "day"], [3600, "hour"], [60, "minute"]];
   for (const [size, name2] of units) {
@@ -88599,10 +88603,10 @@ function workOrderTermsLines(order2, formatTime2) {
   if (note) lines.push("Note from the offerer: ".concat(note));
   return lines;
 }
-function workOrderShown(order2, side, formatTime2) {
+function standingLines(order2, side, formatTime2, withResult) {
   const mark2 = workOrderMark(order2);
   const lines = [];
-  const kind = wordsOf2(KIND_WORDS2[side], order2.kind);
+  const kind = wordsOf2((mark2 === "offered" ? KIND_WORDS2 : KIND_WORDS_BEHIND)[side], order2.kind);
   if (kind) lines.push(kind);
   switch (mark2) {
     case "offered":
@@ -88619,7 +88623,7 @@ function workOrderShown(order2, side, formatTime2) {
       break;
     case "closed":
       lines.push(order2.closure ? wordsOf2(CLOSE_OUTCOME_WORDS, order2.closure.outcome) ?? "Closed." : "Closed.");
-      if (order2.closure?.outcome === "completed" && order2.closure.result) lines.push("Result from the holder: ".concat(order2.closure.result));
+      if (withResult && order2.closure?.outcome === "completed" && order2.closure.result) lines.push("Result from the holder: ".concat(order2.closure.result));
       if (order2.closure && order2.closure.evidence > 0) {
         lines.push(order2.closure.evidence === 1 ? "The closure names 1 piece of evidence." : "The closure names ".concat(order2.closure.evidence, " pieces of evidence."));
       }
@@ -88628,21 +88632,24 @@ function workOrderShown(order2, side, formatTime2) {
       lines.push("How this order stands is not known to this console. Nothing is offered for it.");
       break;
     default:
-      lines.push(endedLine(order2));
+      lines.push(endedLine(order2, side));
   }
   if (order2.state === "offered" && side !== "acceptor" && order2.acceptor.kind === "counterpart" && order2.carried !== void 0) {
     lines.push(typeof order2.carried === "string" ? DELIVERY_LINES[order2.carried] : "The host returned a delivery status this console does not recognize.");
   }
+  return lines;
+}
+function workOrderShown(order2, side, formatTime2) {
+  const mark2 = workOrderMark(order2);
+  const lines = standingLines(order2, side, formatTime2, true);
   if (mark2 === "offered") lines.push(...workOrderTermsLines(order2, formatTime2));
   else if (order2.terms.note) lines.push("Note from the offerer: ".concat(order2.terms.note));
   return { mark: mark2, ...MARK_WORDS2[mark2], lines: lines.filter(Boolean) };
 }
-var PARTY_WITHOUT_A_TITLE = "Another party";
-function workOrderPartyWords(party, titleOf) {
-  if (party.kind === "local") return titleOf(party.ownerId) || PARTY_WITHOUT_A_TITLE;
-  if (party.kind === "counterpart") return "Another team, through a declared exchange";
-  return "Not known";
+function workOrderStandingLines(order2, side, formatTime2) {
+  return standingLines(order2, side, formatTime2, false).filter(Boolean);
 }
+var PARTY_WITHOUT_A_TITLE = "Another party";
 function workOrderSubjectTitle(subject, titleOf) {
   if (subject.kind === "proposed") return subject.title;
   if (subject.kind === "item") return titleOf(subject.itemId) ?? "A work item";
@@ -88765,62 +88772,6 @@ function workOrderOperatorSeverRequest(order2, door, key) {
   if (!operationKey) return { ok: false, why: NO_KEY };
   return { ok: true, params: { ...content3, operation_key: operationKey } };
 }
-function workOrderIdOf(typed) {
-  const id = typed.trim();
-  return id.length > 0 ? id : null;
-}
-function emptyOfferDraft() {
-  return { kind: "assign", acceptor: "", title: "", description: "", itemId: "", itemRevision: null, offerExpiresAtMs: null, holderLeaseSeconds: "", note: "" };
-}
-var MAX_HOLDER_LEASE_SECONDS = 365 * 24 * 60 * 60;
-var LEASE_OUT_OF_BOUNDS = "The lease is a whole number of seconds, from 1 to ".concat(MAX_HOLDER_LEASE_SECONDS, " (365 days).");
-function offerClosedWords(door) {
-  return doorClosedWords(door);
-}
-function offerRequest(draft, door, key, nowMs) {
-  const closed = offerClosedWords(door);
-  if (closed) return { ok: false, errors: {}, why: closed };
-  const errors = {};
-  const acceptor = draft.acceptor.trim();
-  if (!acceptor) errors.acceptor = "Choose who the work is offered to.";
-  let subject = null;
-  if (draft.kind === "assign") {
-    const title = draft.title.trim();
-    const description = draft.description.trim();
-    if (!title) errors.title = "Say what the work is, in a title.";
-    else subject = { proposed: { title, ...description ? { description } : {} } };
-  } else {
-    const itemId2 = draft.itemId.trim();
-    if (!itemId2) errors.item = "Choose the item to hand over.";
-    else if (draft.itemRevision === null) errors.item = "The console did not show this item's version, so it cannot be offered. Read the item again.";
-    else subject = { item: { item_id: itemId2, item_revision: draft.itemRevision } };
-  }
-  const terms = {};
-  if (draft.offerExpiresAtMs !== null) {
-    if (!Number.isFinite(draft.offerExpiresAtMs) || draft.offerExpiresAtMs <= nowMs) errors.offer_expires_at = "The time the offer stands until must be later than now.";
-    else terms.offer_expires_at = new Date(draft.offerExpiresAtMs).toISOString();
-  }
-  const lease = draft.holderLeaseSeconds.trim();
-  if (lease) {
-    if (!/^[1-9][0-9]*$/.test(lease) || !(Number(lease) <= MAX_HOLDER_LEASE_SECONDS)) errors.holder_lease_seconds = LEASE_OUT_OF_BOUNDS;
-    else terms.holder_lease_seconds = Number(lease);
-  }
-  const note = draft.note.trim();
-  if (note) terms.note = note;
-  if (Object.keys(errors).length > 0 || !subject) return { ok: false, errors };
-  const content3 = {
-    kind: draft.kind,
-    acceptor: { kind: "member", member: acceptor },
-    subject,
-    ...Object.keys(terms).length ? { terms } : {}
-  };
-  const operationKey = keyOf(key, content3);
-  if (!operationKey) return { ok: false, errors: {}, why: NO_KEY };
-  return { ok: true, params: { operation_key: operationKey, ...content3 } };
-}
-function offerStatedTimeWords(draft, formatTime2) {
-  return draft.offerExpiresAtMs === null || !Number.isFinite(draft.offerExpiresAtMs) ? null : "The offer stands until ".concat(formatTime2(draft.offerExpiresAtMs), ". After that it can no longer be accepted.");
-}
 function parseWorkOrderOutcome(value) {
   const raw = rawOf3(value);
   if (raw?.outcome === "conflict") return { kind: "conflict" };
@@ -88832,7 +88783,6 @@ function parseWorkOrderOutcome(value) {
   return { kind: raw.outcome, orderId, ...state ? { state } : {} };
 }
 var DONE_WORDS = {
-  offer: { offered: "The work was offered. It waits for the acceptor's answer." },
   accept: { accepted: "Accepted. You hold the item under this work order." },
   decline: { declined: "Declined." },
   withdraw: { withdrawn: "Withdrawn. The offer no longer stands." },
@@ -88892,14 +88842,14 @@ var INVALID_PARAMS_CODE = -32602;
 var GATEWAY_REQUEST_NOT_READ_WORDS = "The gateway could not read the request as this console wrote it. Nothing was changed: reload the console, and tell the host's operator if it stays.";
 var FORM_VALUE_NOT_TAKEN_WORDS = "The host did not take a value of the form. Nothing was changed: the details say which value, so change it and send it again.";
 var FORM_VALUE_NOT_TAKEN_NO_DETAIL_WORDS = "The host did not take a value of the form. Nothing was changed: check the values, then send it again.";
-var WRITES_WITH_TYPED_VALUES = ["offer", "decline", "close"];
+var WRITES_WITH_TYPED_VALUES = ["decline", "close"];
 function gatewayKindOf(refusal) {
   if (wordsOf2(GATEWAY_WORDS, refusal.kind)) return refusal.kind;
   return refusal.code === ACCESS_DENIED_CODE ? "access_denied" : "";
 }
 function gatewayWords(refusal, write) {
-  const own7 = wordsOf2(GATEWAY_WORDS, gatewayKindOf(refusal));
-  if (own7) return own7.write;
+  const own8 = wordsOf2(GATEWAY_WORDS, gatewayKindOf(refusal));
+  if (own8) return own8.write;
   if (refusal.code !== INVALID_PARAMS_CODE) return GATEWAY_ERROR_WORDS;
   if (!write || !WRITES_WITH_TYPED_VALUES.includes(write)) return GATEWAY_REQUEST_NOT_READ_WORDS;
   return refusal.detail ? FORM_VALUE_NOT_TAKEN_WORDS : FORM_VALUE_NOT_TAKEN_NO_DETAIL_WORDS;
@@ -88936,11 +88886,6 @@ var REFUSAL_WORDS2 = {
 };
 var REFUSALS_WITH_A_SENTENCE = [...Object.keys(REFUSAL_WORDS2), GENERIC_REFUSAL];
 var REFUSAL_WORDS_OF_A_WRITE = {
-  offer: {
-    item_revision_moved: "The item changed since this form showed it. Nothing was changed: read the item again, then offer it as it is now.",
-    old_owner_mismatch: "You do not hold this item, so you cannot hand it over. Nothing was changed.",
-    old_owner_lease_expired: "Your hold on this item has run out, so you cannot hand it over. Nothing was changed."
-  },
   accept: {
     attention_target_occupied: "You are attending to other work now. Nothing was changed: try again later."
   },
@@ -88965,6 +88910,9 @@ var WORK_ORDERS_READ_REFUSED = "The host did not answer this read of work orders
 function workOrdersUnavailableBy(refusal) {
   return refusal.origin === "gateway" && gatewayKindOf(refusal) === "workgraph_unavailable";
 }
+function workOrdersAccessDeniedBy(refusal) {
+  return refusal.origin === "gateway" && gatewayKindOf(refusal) === "access_denied";
+}
 function workOrderReadRefusalWords(refusal) {
   if (refusal.origin === "console") return WORK_ORDERS_READ_NOT_SENT;
   if (refusal.origin === "gateway") return wordsOf2(GATEWAY_WORDS, gatewayKindOf(refusal))?.read ?? WORK_ORDERS_READ_REFUSED;
@@ -88981,109 +88929,467 @@ function workOrderRefusalSettles(refusal) {
   return refusal.kind !== "authority_not_known" && REFUSALS_WITH_A_SENTENCE.includes(refusal.kind);
 }
 
+// src/lib/work-orders-list.ts
+function rawOf4(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+function textOf9(value) {
+  return typeof value === "string" && value.length > 0 ? value : void 0;
+}
+function instantOf2(value) {
+  const text18 = textOf9(value);
+  if (!text18) return void 0;
+  const ms = Date.parse(text18);
+  return Number.isFinite(ms) ? ms : void 0;
+}
+function wordsOf3(table4, key) {
+  return Object.hasOwn(table4, key) ? table4[key] : void 0;
+}
+var NO_STATED_CAUSE = "unspecified";
+function stepsOf(decisions) {
+  if (!Array.isArray(decisions)) return [];
+  const steps = [];
+  for (const entry of decisions) {
+    const decision = rawOf4(entry);
+    const input = textOf9(decision?.input);
+    if (!decision || !input) continue;
+    const actor = rawOf4(decision.actor);
+    const atMs = instantOf2(decision.at);
+    const reason = rawOf4(decision.reason);
+    const reasonCode = textOf9(reason?.code);
+    const note = textOf9(reason?.note);
+    steps.push({
+      input,
+      ...actor ? { actor: parseWorkOrderParty(actor.party) } : {},
+      ...atMs !== void 0 ? { atMs } : {},
+      ...reasonCode && reasonCode !== NO_STATED_CAUSE ? { reasonCode } : {},
+      ...note ? { note } : {}
+    });
+  }
+  return steps;
+}
+function parseReadWorkOrder(value) {
+  const order2 = parseWorkOrderRead(value);
+  if (!order2) return null;
+  return { order: order2, steps: stepsOf(rawOf4(value)?.decisions) };
+}
+function parseWorkOrderListPage(value, before) {
+  const raw = rawOf4(value);
+  if (!raw || !Array.isArray(raw.orders)) return null;
+  const orders = before ? [...before.orders] : [];
+  const listed2 = new Set(orders.map((read) => read.order.id));
+  let unreadable = before?.unreadable ?? 0;
+  let repeated = before?.repeated ?? 0;
+  for (const entry of raw.orders) {
+    const read = parseReadWorkOrder(entry);
+    if (!read) unreadable += 1;
+    else if (listed2.has(read.order.id)) repeated += 1;
+    else {
+      listed2.add(read.order.id);
+      orders.push(read);
+    }
+  }
+  const nextCursor = textOf9(raw.next_cursor);
+  return { orders, unreadable, repeated, ...nextCursor ? { nextCursor } : {} };
+}
+var SIDE_ASKED = {
+  pending: "acceptor",
+  taken: "acceptor",
+  offered: "offerer",
+  all: null
+};
+var MERGED = ["pending", "taken", "offered", "all"];
+function workOrderWaitsForCaller(listed2) {
+  return listed2.sides.includes("acceptor") && workOrderMark(listed2.order) === "offered";
+}
+function listedWorkOrders(pages) {
+  const byId = /* @__PURE__ */ new Map();
+  for (const key of MERGED) {
+    const side = SIDE_ASKED[key];
+    for (const read of pages[key]?.orders ?? []) {
+      const listed2 = byId.get(read.order.id);
+      if (!listed2) {
+        byId.set(read.order.id, { order: read.order, steps: read.steps, sides: side ? [side] : [] });
+        continue;
+      }
+      if (side && !listed2.sides.includes(side)) listed2.sides.push(side);
+      if (read.order.version > listed2.order.version) {
+        listed2.order = read.order;
+        listed2.steps = read.steps;
+      }
+    }
+  }
+  const merged = [...byId.values()];
+  const place = new Map(merged.map((listed2, index3) => [listed2.order.id, index3]));
+  return merged.sort((left, right) => {
+    const waits = Number(workOrderWaitsForCaller(right)) - Number(workOrderWaitsForCaller(left));
+    if (waits !== 0) return waits;
+    const offered = (right.order.createdAtMs ?? Number.NEGATIVE_INFINITY) - (left.order.createdAtMs ?? Number.NEGATIVE_INFINITY);
+    if (offered !== 0 && !Number.isNaN(offered)) return offered;
+    return place.get(left.order.id) - place.get(right.order.id);
+  });
+}
+function workOrderViewerOf(listed2) {
+  return listed2.sides[0] ?? "operator";
+}
+var PRINCIPAL = "principal";
+var HOST_PRINCIPAL = "host";
+function memberOfKey(ownerId) {
+  const match = /^mob\/[^/]+\/agent\/(.+)$/.exec(ownerId.trim());
+  if (!match) return void 0;
+  const member = match[1].split("/").filter(Boolean).pop();
+  return member || void 0;
+}
+function workOrderPartyName(party, titleOf) {
+  if (party.kind === "counterpart") return "Another team";
+  if (party.kind !== "local") return "Not known";
+  const title = titleOf(party.ownerId)?.trim();
+  if (title) return title;
+  if (party.ownerKind === PRINCIPAL) return party.ownerId === HOST_PRINCIPAL ? "The host" : party.ownerId;
+  const member = memberOfKey(party.ownerId);
+  return (member ? agentDisplayName(member) : "") || PARTY_WITHOUT_A_TITLE;
+}
+function workOrderTaken(read) {
+  return read.steps.some((step) => step.input === "accept") || read.order.state === "accepted" || read.order.state === "closed";
+}
+var CALLER = "you";
+function workOrderPartiesWords(listed2, titleOf) {
+  const offerer = listed2.sides.includes("offerer") ? CALLER : workOrderPartyName(listed2.order.offerer, titleOf);
+  const acceptor = listed2.sides.includes("acceptor") ? CALLER : workOrderPartyName(listed2.order.acceptor, titleOf);
+  return workOrderTaken(listed2) ? "Offered by ".concat(offerer, ", taken by ").concat(acceptor) : "Offered by ".concat(offerer, " to ").concat(acceptor);
+}
+var WORK_ORDER_GROUPS = ["waiting", "held", "ended"];
+var GROUP_OF_MARK = {
+  offered: "waiting",
+  // An offer whose time ran out waits for nobody, though no input has
+  // recorded its end yet.
+  run_out: "ended",
+  accepted: "held",
+  stale_accepted: "held",
+  closed: "ended",
+  declined: "ended",
+  withdrawn: "ended",
+  replaced: "ended",
+  expired: "ended",
+  ended: "ended",
+  // A state or a standing this console does not know is in no group: such
+  // an order is listed while no group is chosen, and counted in none.
+  not_known: null
+};
+function workOrderGroup(order2) {
+  return GROUP_OF_MARK[workOrderMark(order2)];
+}
+var NO_WORK_ORDER_FILTER = { groups: [], mine: false };
+function own7(listed2) {
+  return listed2.sides.length > 0;
+}
+function workOrdersShownBy(orders, filter) {
+  return orders.filter((listed2) => {
+    if (filter.mine && !own7(listed2)) return false;
+    if (filter.groups.length === 0) return true;
+    const group = workOrderGroup(listed2.order);
+    return group !== null && filter.groups.includes(group);
+  });
+}
+function workOrderFilterCounts(orders, filter) {
+  const counts = { waiting: 0, held: 0, ended: 0, mine: 0 };
+  for (const listed2 of orders) {
+    if (own7(listed2)) counts.mine += 1;
+    if (filter.mine && !own7(listed2)) continue;
+    const group = workOrderGroup(listed2.order);
+    if (group) counts[group] += 1;
+  }
+  return counts;
+}
+var WORK_ORDER_GROUP_LABELS = {
+  waiting: "Waiting for an answer",
+  held: "In progress",
+  ended: "Ended"
+};
+var NO_ORDERS_IN_GROUP = {
+  waiting: "No offer waits for an answer.",
+  held: "No work is held under a work order now.",
+  ended: "No work order has ended yet."
+};
+function workOrdersNoneShownWords(filter) {
+  if (filter.groups.length === 1 && !filter.mine) return NO_ORDERS_IN_GROUP[filter.groups[0]];
+  if (filter.groups.length === 0 && filter.mine) return "You are no party of a work order here.";
+  return "No work order matches these filters.";
+}
+function workOrderListFigures(orders) {
+  const waiting = orders.filter((listed2) => workOrderWaitsForCaller(listed2)).length;
+  return {
+    total: orders.length === 1 ? "1 work order" : "".concat(orders.length, " work orders"),
+    ...waiting > 0 ? { waitingForCaller: waiting === 1 ? "1 waits for your answer" : "".concat(waiting, " wait for your answer") } : {}
+  };
+}
+var CLOSED_AS = {
+  completed: "as completed",
+  failed: "as failed",
+  cancelled: "as cancelled"
+};
+var STEP_WORDS = {
+  offer: { by: (who) => "".concat(who, " offered the work"), alone: "The work was offered" },
+  accept: { by: (who) => "".concat(who, " accepted it"), alone: "It was accepted" },
+  decline: { by: (who) => "".concat(who, " declined it"), alone: "It was declined" },
+  withdraw: { by: (who) => "".concat(who, " withdrew the offer"), alone: "The offer was withdrawn" },
+  supersede: { by: (who) => "".concat(who, " replaced it with a later offer"), alone: "A later offer replaced it" },
+  close: { by: (who) => "".concat(who, " closed it"), alone: "It was closed" },
+  hand_over: { by: (who) => "".concat(who, " handed the work on under a later work order"), alone: "The work was handed on under a later work order" },
+  expire: { by: () => "The offer's time ran out", alone: "The offer's time ran out" },
+  lapse: { by: (who) => "".concat(who, " asked for its end: its holder no longer held the item"), alone: "It ended: its holder no longer held the item" },
+  sever: { by: (who) => "".concat(who, " ended it"), alone: "The host ended it" },
+  take_back: { by: (who) => "".concat(who, " asked to take the offer back"), alone: "The offerer asked to take the offer back" }
+};
+var STEP_NOT_KNOWN = "A step this console has no words for";
+var REASON_WORDS2 = {
+  offer_expired: "Reason given: the offer's time ran out.",
+  protocol_unsupported: "Reason given: it speaks another version of work orders."
+};
+function workOrderHistory(read, titleOf) {
+  return read.steps.map((step) => {
+    const words3 = wordsOf3(STEP_WORDS, step.input);
+    let text18 = words3 ? step.actor ? words3.by(workOrderPartyName(step.actor, titleOf)) : words3.alone : STEP_NOT_KNOWN;
+    if (step.input === "close" && read.order.closure) {
+      const closedAs = wordsOf3(CLOSED_AS, read.order.closure.outcome);
+      if (closedAs) text18 = "".concat(text18, " ").concat(closedAs);
+    }
+    const reason = step.reasonCode ? wordsOf3(REASON_WORDS2, step.reasonCode) : void 0;
+    return {
+      text: text18,
+      ...step.atMs !== void 0 ? { atMs: step.atMs } : {},
+      ...reason ? { reason } : {},
+      ...step.note ? { note: step.note } : {}
+    };
+  });
+}
+function workOrderLastChangeMs(order2) {
+  return order2.terminalAtMs ?? order2.updatedAtMs ?? order2.createdAtMs;
+}
+
+// src/lib/work-order-item-titles.ts
+var ITEM_READS_AT_ONCE = 4;
+var NOTHING_READABLE = { title: null, description: null };
+function createWorkOrderItemTitles() {
+  const kept = /* @__PURE__ */ new Map();
+  const asked = /* @__PURE__ */ new Set();
+  const waiting = [];
+  const listeners2 = /* @__PURE__ */ new Set();
+  let reading = 0;
+  let version2 = 0;
+  let cleared = 0;
+  let operator = false;
+  const tell = () => {
+    version2 += 1;
+    for (const listener of [...listeners2]) listener();
+  };
+  const clear = () => {
+    cleared += 1;
+    operator = false;
+    kept.clear();
+    asked.clear();
+    waiting.length = 0;
+    tell();
+  };
+  const ended = (itemId2, madeIn) => {
+    if (madeIn === cleared) asked.delete(itemId2);
+    reading -= 1;
+    tell();
+    next();
+  };
+  const next = () => {
+    while (reading < ITEM_READS_AT_ONCE && waiting.length > 0) {
+      const { itemId: itemId2, readItem } = waiting.shift();
+      const madeIn = cleared;
+      reading += 1;
+      let answer;
+      try {
+        answer = Promise.resolve(readItem(itemId2));
+      } catch (error48) {
+        answer = Promise.reject(error48);
+      }
+      answer.then(
+        (words3) => {
+          if (madeIn === cleared) {
+            kept.set(itemId2, words3 ? { title: textOrNull(words3.title), description: textOrNull(words3.description) } : NOTHING_READABLE);
+          }
+          ended(itemId2, madeIn);
+        },
+        // No answer: nothing is known of the item, and it may be asked for again.
+        () => ended(itemId2, madeIn)
+      );
+    }
+  };
+  return {
+    titleOf: (itemId2) => kept.get(itemId2)?.title,
+    descriptionOf: (itemId2) => kept.get(itemId2)?.description,
+    read: (itemIds, readItem) => {
+      for (const itemId2 of itemIds) {
+        if (!itemId2 || kept.has(itemId2) || asked.has(itemId2)) continue;
+        asked.add(itemId2);
+        waiting.push({ itemId: itemId2, readItem });
+      }
+      next();
+    },
+    clear,
+    markOperator: () => {
+      operator = true;
+    },
+    dropOperator: () => {
+      if (!operator) return false;
+      clear();
+      return true;
+    },
+    clearings: () => cleared,
+    subscribe: (listener) => {
+      listeners2.add(listener);
+      return () => {
+        listeners2.delete(listener);
+      };
+    },
+    version: () => version2
+  };
+}
+function textOrNull(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+function workOrderItemWordsIn(answer) {
+  const item = answer?.item;
+  return { title: textOrNull(item?.title), description: textOrNull(item?.description) };
+}
+function workOrderItemsWithoutTitle(orders, titled) {
+  const ids = [];
+  for (const { subject } of orders) {
+    const itemId2 = subject.kind === "item" ? subject.itemId : void 0;
+    if (itemId2 && titled(itemId2) === void 0 && !ids.includes(itemId2)) ids.push(itemId2);
+  }
+  return ids;
+}
+
 // src/panels/WorkOrdersPanel.tsx
 var import_jsx_runtime117 = require("react/jsx-runtime");
 var TONE2 = { ok: "ok", warn: "warn", crit: "crit", neutral: "neutral" };
-var LISTS = [
+var OWN_LISTS = [
   { key: "pending", asked: { list: "pending", side: "acceptor" } },
   { key: "offered", asked: { list: "mine", side: "offerer" } },
   { key: "taken", asked: { list: "mine", side: "acceptor" } }
 ];
-function rowKey(order2, side) {
-  return "".concat(side, ":").concat(order2.id);
+var OPERATOR_LISTS = [...OWN_LISTS, { key: "all", asked: { list: "all" } }];
+var GROUP_TONE = { waiting: "warn", held: "ok", ended: void 0 };
+function ownerOf(party) {
+  return party.kind === "local" ? party.ownerId : void 0;
 }
-function PartyLine({ label: label2, party, memberTitle }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("span", { className: "work-orders__party", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__party-label", children: label2 }),
-    /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__party-name", children: workOrderPartyWords(party, memberTitle) }),
-    party.kind === "local" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalId, { value: party.ownerId, label: "Owner", copy: false, className: "work-orders__id" }) : null
-  ] });
+function placeOf(order2, viewer) {
+  return "".concat(viewer, ":").concat(order2.id);
 }
 var PAGE_ACT_KEYS = /* @__PURE__ */ new Map();
+var PAGE_ITEM_TITLES = createWorkOrderItemTitles();
 function WorkOrdersPanel({
   api,
-  members,
-  heldItems = [],
   memberTitle = () => void 0,
   itemTitle = () => void 0,
-  now: now3 = Date.now,
+  readTitles = PAGE_ITEM_TITLES,
   newKey = () => createConsoleId("work-order"),
-  actKeys = PAGE_ACT_KEYS
+  actKeys = PAGE_ACT_KEYS,
+  teamControl,
+  teamNote,
+  now: now3
 }) {
   const [loads, setLoads] = import_react90.default.useState({});
+  const [inFlight, setInFlight] = import_react90.default.useState(0);
+  const [readAtMs, setReadAtMs] = import_react90.default.useState(void 0);
+  const [more, setMore] = import_react90.default.useState("idle");
+  const [filter, setFilter] = import_react90.default.useState(NO_WORK_ORDER_FILTER);
+  const [selected, setSelected] = import_react90.default.useState(null);
   const [said, setSaid] = import_react90.default.useState({});
   const [busy, setBusy] = import_react90.default.useState(null);
   const [opened, setOpened] = import_react90.default.useState(null);
   const [note, setNote] = import_react90.default.useState("");
   const [close, setClose] = import_react90.default.useState({ outcome: "completed", evidence: "" });
-  const [offer, setOffer] = import_react90.default.useState(emptyOfferDraft);
-  const [until, setUntil] = import_react90.default.useState("");
-  const [offerErrors, setOfferErrors] = import_react90.default.useState({});
-  const [operatorId, setOperatorId] = import_react90.default.useState("");
-  const [operatorLoad, setOperatorLoad] = import_react90.default.useState({ kind: "idle" });
-  const readOne = import_react90.default.useRef(api.readOne);
-  readOne.current = api.readOne;
-  const operatorTurn = import_react90.default.useRef(0);
-  const readOperatorOrder = import_react90.default.useCallback((orderId) => {
-    const ask = readOne.current;
-    if (!ask) return;
-    const mine = operatorTurn.current += 1;
-    const settle = (load) => {
-      if (operatorTurn.current === mine) setOperatorLoad(load);
-    };
-    settle({ kind: "reading" });
-    void ask(orderId).then(
-      (answer) => {
-        const order2 = parseWorkOrderRead(answer);
-        settle(order2 && order2.id === orderId ? { kind: "order", order: order2 } : { kind: "unreadable" });
-      },
-      (error48) => {
-        const refusal = workOrderRefusalOf(error48);
-        settle(refusal ? { kind: "refused", refusal } : { kind: "unreadable" });
-      }
-    );
-  }, []);
+  const [density, setDensity] = usePanelDensity("work-orders");
+  const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("work-orders");
+  const operator = api.door?.operator === true;
+  const lists = operator ? OPERATOR_LISTS : OWN_LISTS;
+  const asked = import_react90.default.useRef(lists);
+  asked.current = lists;
   const read = import_react90.default.useRef(api.read);
   read.current = api.read;
+  const clock3 = import_react90.default.useRef(now3 ?? Date.now);
+  clock3.current = now3 ?? Date.now;
+  const titles = import_react90.default.useRef(readTitles);
+  titles.current = readTitles;
+  const ownIds = import_react90.default.useRef(/* @__PURE__ */ new Set());
   const turn = import_react90.default.useRef(0);
   const reload = import_react90.default.useCallback(() => {
     const mine = turn.current += 1;
-    setLoads(Object.fromEntries(LISTS.map(({ key }) => [key, { kind: "reading" }])));
-    for (const { key, asked } of LISTS) {
+    const reading = asked.current;
+    setInFlight(reading.length);
+    setMore("idle");
+    setLoads((before) => Object.fromEntries(reading.flatMap(({ key }) => before[key] ? [[key, before[key]]] : [])));
+    for (const { key, asked: question } of reading) {
       const settle = (load) => {
-        if (turn.current === mine) setLoads((before) => ({ ...before, [key]: load }));
+        if (turn.current !== mine) return;
+        setLoads((before) => ({ ...before, [key]: load }));
+        setInFlight((count3) => Math.max(0, count3 - 1));
+        setReadAtMs(clock3.current());
       };
-      void read.current(asked).then(
+      void read.current(question).then(
         (answer) => {
-          const page = parseWorkOrdersPage(answer);
+          const page = parseWorkOrderListPage(answer);
+          if (turn.current === mine && key === "all" && page) titles.current.markOperator();
           settle(page ? { kind: "page", page } : { kind: "unreadable" });
         },
         (error48) => {
-          const refusal = workOrderRefusalOf(error48);
-          settle(refusal ? { kind: "refused", refusal } : { kind: "unreadable" });
+          const refusal2 = workOrderRefusalOf(error48);
+          settle(refusal2 ? { kind: "refused", refusal: refusal2 } : { kind: "unreadable" });
         }
       );
     }
   }, []);
   import_react90.default.useEffect(() => {
     reload();
-  }, [reload]);
-  const showMore = (key, asked) => {
+  }, [reload, operator]);
+  const pageOf = (key) => {
     const load = loads[key];
-    if (load?.kind !== "page" || !load.page.nextCursor || load.more === "reading") return;
+    return load?.kind === "page" ? load.page : void 0;
+  };
+  ownIds.current = new Set(lists.flatMap(({ key }) => key === "all" ? [] : (pageOf(key)?.orders ?? []).map((own8) => own8.order.id)));
+  const noOperator = !operator || loads.all?.kind === "refused" && workOrdersAccessDeniedBy(loads.all.refusal);
+  import_react90.default.useEffect(() => {
+    if (!noOperator) return;
+    readTitles.dropOperator();
+    setSelected((id) => id !== null && !ownIds.current.has(id) ? null : id);
+  }, [noOperator, readTitles]);
+  const withMore = lists.filter(({ key }) => pageOf(key)?.nextCursor);
+  const showMore = () => {
+    if (!withMore.length || more === "reading" || inFlight > 0) return;
     const mine = turn.current;
-    const before = load.page;
-    const settle = (next) => {
-      if (turn.current === mine) setLoads((all2) => ({ ...all2, [key]: next }));
+    let left = withMore.length;
+    let unread = false;
+    setMore("reading");
+    const one3 = () => {
+      left -= 1;
+      if (left === 0) setMore(unread ? "unread" : "idle");
     };
-    settle({ kind: "page", page: before, more: "reading" });
-    void read.current(asked, before.nextCursor).then(
-      (answer) => {
-        const page = parseWorkOrdersPage(answer, before);
-        settle(page ? { kind: "page", page } : { kind: "page", page: before, more: "unread" });
-      },
-      () => settle({ kind: "page", page: before, more: "unread" })
-    );
+    for (const { key, asked: question } of withMore) {
+      const before = pageOf(key);
+      void read.current(question, before.nextCursor).then(
+        (answer) => {
+          if (turn.current !== mine) return;
+          const page = parseWorkOrderListPage(answer, before);
+          if (page) setLoads((all2) => ({ ...all2, [key]: { kind: "page", page } }));
+          else unread = true;
+          one3();
+        },
+        (error48) => {
+          if (turn.current !== mine) return;
+          const refusal2 = workOrderRefusalOf(error48);
+          if (refusal2 && workOrdersAccessDeniedBy(refusal2)) setLoads((all2) => ({ ...all2, [key]: { kind: "refused", refusal: refusal2 } }));
+          else unread = true;
+          one3();
+        }
+      );
+    }
   };
   const keys2 = import_react90.default.useRef(actKeys);
   keys2.current = actKeys;
@@ -89105,33 +89411,32 @@ function WorkOrdersPanel({
     try {
       answer = await api.send(write, params);
     } catch (error48) {
-      const refusal = workOrderRefusalOf(error48);
+      const refusal2 = workOrderRefusalOf(error48);
       setBusy(null);
-      if (!refusal) {
+      if (!refusal2) {
         setSaid((before) => ({ ...before, [at]: { tone: "warn", text: WORK_ORDER_ANSWER_UNREADABLE } }));
         reload();
-        return false;
+        return;
       }
-      if (workOrderRefusalSettles(refusal)) keys2.current.delete(act2);
-      setSaid((before) => ({ ...before, [at]: { tone: "crit", text: workOrderRefusalWords(refusal, write), ...refusal.detail ? { detail: refusal.detail } : {} } }));
+      if (workOrderRefusalSettles(refusal2)) keys2.current.delete(act2);
+      setSaid((before) => ({ ...before, [at]: { tone: "crit", text: workOrderRefusalWords(refusal2, write), ...refusal2.detail ? { detail: refusal2.detail } : {} } }));
       reload();
-      return false;
+      return;
     }
     setBusy(null);
     const outcome = parseWorkOrderOutcome(answer);
     if (!outcome) {
       setSaid((before) => ({ ...before, [at]: { tone: "warn", text: WORK_ORDER_ANSWER_UNREADABLE } }));
       reload();
-      return false;
+      return;
     }
     const words3 = workOrderOutcomeWords(write, outcome, orderId);
     if (words3.settled) keys2.current.delete(act2);
     setSaid((before) => ({ ...before, [at]: { tone: TONE2[words3.tone] ?? "neutral", text: words3.text } }));
     reload();
-    return words3.done;
   };
   const act = (order2, side, action, input = {}) => {
-    const at = rowKey(order2, side);
+    const at = placeOf(order2, side);
     const actId = "".concat(at, ":").concat(action);
     const request = workOrderActionRequest(action, order2, side, api.door, keyOf2(actId), input);
     if (request.ok === false) {
@@ -89142,7 +89447,7 @@ function WorkOrdersPanel({
     void send(at, actId, action, request.params, order2.id);
   };
   const endAsOperator = (order2) => {
-    const at = "operator:".concat(order2.id);
+    const at = placeOf(order2, "operator");
     const actId = "".concat(at, ":sever");
     const request = workOrderOperatorSeverRequest(order2, api.door, keyOf2(actId));
     if (request.ok === false) {
@@ -89150,22 +89455,7 @@ function WorkOrdersPanel({
       return;
     }
     setOpened(null);
-    void send(at, actId, "sever", request.params, order2.id).then(() => readOperatorOrder(order2.id));
-  };
-  const submitOffer = (event) => {
-    event.preventDefault();
-    const request = offerRequest(offer, api.door, keyOf2("offer"), now3());
-    if (request.ok === false) {
-      setOfferErrors(request.errors);
-      if (request.why) setSaid((before) => ({ ...before, offer: { tone: "warn", text: request.why ?? "" } }));
-      return;
-    }
-    setOfferErrors({});
-    void send("offer", "offer", "offer", request.params).then((done) => {
-      if (!done) return;
-      setOffer(emptyOfferDraft());
-      setUntil("");
-    });
+    void send(at, actId, "sever", request.params, order2.id);
   };
   const notice = (at) => {
     const line = said[at];
@@ -89175,55 +89465,99 @@ function WorkOrdersPanel({
       line.detail ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, testId: "work-order-said-details:".concat(at), children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: line.detail }) }) : null
     ] }, at);
   };
-  const row = (order2, side) => {
-    const at = rowKey(order2, side);
-    const shown = workOrderShown(order2, side, formatAbsoluteTime);
-    const actions = workOrderActions(order2, side, api.door);
-    const none = workOrderNoActionWords(order2, side, api.door);
-    const withheld = workOrderWithheldWords(order2, side, api.door);
-    const hinted = actions.filter((offered) => offered.hint);
-    const open = opened?.row === at ? opened.action : null;
+  const firstLoad = lists.some(({ key }) => !loads[key]);
+  const refreshing = inFlight > 0;
+  const orders = listedWorkOrders(Object.fromEntries(lists.map(({ key }) => [key, pageOf(key)])));
+  const anyPage = lists.some(({ key }) => loads[key]?.kind === "page");
+  const everyOrderListed = operator && loads.all?.kind === "page";
+  const failures = lists.flatMap(({ key }) => {
+    const load = loads[key];
+    if (!load || load.kind === "page") return [];
+    if (key === "all" && load.kind === "refused" && workOrdersAccessDeniedBy(load.refusal)) return [];
+    return [load.kind === "refused" ? load.refusal : null];
+  });
+  const refusal = failures.find((failure2) => failure2 !== null) ?? null;
+  const failureWords2 = refusal ? workOrderReadRefusalWords(refusal) : "These work orders could not be read.";
+  const noLedger = failures.find((failure2) => failure2 !== null && workOrdersUnavailableBy(failure2)) ?? null;
+  const shownBy = { groups: filter.groups, mine: filter.mine && everyOrderListed };
+  const shownOrders = workOrdersShownBy(orders, shownBy);
+  const counts = workOrderFilterCounts(orders, shownBy);
+  const figures = workOrderListFigures(orders);
+  const notShown = lists.reduce(
+    (sum, { key }) => ({ unreadable: sum.unreadable + (pageOf(key)?.unreadable ?? 0), repeated: sum.repeated + (pageOf(key)?.repeated ?? 0) }),
+    { unreadable: 0, repeated: 0 }
+  );
+  const notShownWords = workOrdersNotShownWords(notShown);
+  const open = selected ? orders.find((listed2) => listed2.order.id === selected) ?? null : null;
+  const locked = busy !== null || refreshing;
+  import_react90.default.useSyncExternalStore(readTitles.subscribe, readTitles.version, readTitles.version);
+  const titleOf = (itemId2) => itemTitle(itemId2) ?? readTitles.titleOf(itemId2) ?? void 0;
+  const openSubject = open?.order.subject;
+  const openItem = openSubject?.kind === "item" ? openSubject.itemId : void 0;
+  const untitled = workOrderItemsWithoutTitle(orders.map((listed2) => listed2.order), itemTitle);
+  const wanted = openItem && !untitled.includes(openItem) ? [...untitled, openItem] : untitled;
+  const toRead = import_react90.default.useRef(wanted);
+  toRead.current = wanted;
+  const readItem = import_react90.default.useRef(api.readItem);
+  readItem.current = api.readItem;
+  const wantedKey = JSON.stringify(wanted);
+  const holdsEvery = import_react90.default.useRef(everyOrderListed);
+  holdsEvery.current = everyOrderListed;
+  const clearings = readTitles.clearings();
+  import_react90.default.useEffect(() => {
+    const read2 = readItem.current;
+    if (!read2 || refreshing || toRead.current.length === 0) return;
+    if (holdsEvery.current) readTitles.markOperator();
+    readTitles.read(toRead.current, read2);
+  }, [readTitles, refreshing, wantedKey, clearings]);
+  const listedPlaces = new Set(orders.flatMap((listed2) => (listed2.sides.length ? listed2.sides : ["operator"]).map((viewer) => placeOf(listed2.order, viewer))));
+  const unlisted = firstLoad || refreshing ? [] : Object.keys(said).filter((at) => !listedPlaces.has(at));
+  const reread = () => {
+    setSaid((before) => Object.fromEntries(Object.entries(before).filter(([at]) => listedPlaces.has(at))));
+    reload();
+  };
+  const select = (orderId) => {
+    setSelected(orderId);
+    setOpened(null);
+  };
+  const actionsAt = (at, offered, words3, sendAction) => {
+    const answer = notice(at);
+    if (!offered.length && !words3.none && !words3.withheld.length && !answer) return null;
+    const openHere = opened?.at === at ? opened.action : null;
     const closeProblem = closeDraftProblem(close);
-    const severStep = actions.find((offered) => offered.action === "sever")?.confirm;
-    return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("li", { className: "work-orders__row", "data-testid": "work-order:".concat(at), "data-mark": shown.mark, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("span", { className: "work-orders__head", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__title", children: workOrderSubjectTitle(order2.subject, itemTitle) }),
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", variant: "quiet", testId: "work-order-state", children: shown.label })
-      ] }),
-      order2.subject.kind === "proposed" && order2.subject.description ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line", children: order2.subject.description }) : null,
-      side === "acceptor" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(PartyLine, { label: "Offered by", party: order2.offerer, memberTitle }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(PartyLine, { label: "Offered to", party: order2.acceptor, memberTitle }),
-      shown.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line", children: line }, index3)),
-      actions.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "cc-btn-row", children: actions.map(({ action, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
+    const severStep = offered.find((entry) => entry.action === "sever")?.confirm;
+    return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__actions", "data-testid": "work-order-actions:".concat(at), children: [
+      offered.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "cc-btn-row", children: offered.map(({ action, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
         Button,
         {
           size: "sm",
           variant: action === "accept" ? "primary" : "default",
-          disabled: busy !== null,
+          disabled: locked,
           "data-testid": "work-order-action:".concat(at, ":").concat(action),
           onClick: () => {
             if (action === "decline" || action === "close" || action === "sever") {
               setNote("");
               setClose({ outcome: "completed", evidence: "" });
-              setOpened({ row: at, action });
-            } else act(order2, side, action);
+              setOpened({ at, action });
+            } else sendAction(action);
           },
           children: label2
         },
         action
-      )) }) : none ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-order-no-action:".concat(at), children: none }) : null,
-      hinted.map(({ action, hint }) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-order-action-hint:".concat(at, ":").concat(action), children: hint }, action)),
-      withheld.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-order-withheld:".concat(at), children: line }, index3)),
-      open === "decline" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-decline:".concat(at), children: [
+      )) }) : words3.none ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-no-action:".concat(at), children: words3.none }) : null,
+      offered.filter((entry) => entry.hint).map(({ action, hint }) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-action-hint:".concat(at, ":").concat(action), children: hint }, action)),
+      words3.withheld.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-withheld:".concat(at), children: line }, index3)),
+      openHere === "decline" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-decline:".concat(at), children: [
         /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "A note for the offerer (optional)" }),
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("textarea", { value: note, onChange: (event) => setNote(event.target.value), "data-testid": "work-order-decline-note:".concat(at) })
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "cc-btn-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: busy !== null, onClick: () => act(order2, side, "decline", { note }), "data-testid": "work-order-decline-send:".concat(at), children: "Decline the offer" }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: locked, onClick: () => sendAction("decline", { note }), "data-testid": "work-order-decline-send:".concat(at), children: "Decline the offer" }),
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => setOpened(null), children: "Cancel" })
         ] })
       ] }) : null,
-      open === "close" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-close:".concat(at), children: [
+      openHere === "close" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-close:".concat(at), children: [
         /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "How the work ended" }),
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("select", { value: close.outcome, onChange: (event) => setClose({ ...close, outcome: event.target.value }), "data-testid": "work-order-close-outcome:".concat(at), children: CLOSE_OUTCOMES.map((outcome) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("option", { value: outcome.value, children: outcome.label }, outcome.value)) })
@@ -89236,224 +89570,273 @@ function WorkOrdersPanel({
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Result for the offerer (optional)" }),
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("textarea", { value: close.result ?? "", onChange: (event) => setClose({ ...close, result: event.target.value }), "data-testid": "work-order-close-result:".concat(at) })
         ] }) : null,
-        closeProblem ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-order-close-problem:".concat(at), children: closeProblem }) : null,
+        closeProblem ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-close-problem:".concat(at), children: closeProblem }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "cc-btn-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: busy !== null || closeProblem !== null, onClick: () => act(order2, side, "close", { close }), "data-testid": "work-order-close-send:".concat(at), children: "Close the work order" }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: locked || closeProblem !== null, onClick: () => sendAction("close", { close }), "data-testid": "work-order-close-send:".concat(at), children: "Close the work order" }),
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => setOpened(null), children: "Cancel" })
         ] })
       ] }) : null,
-      open === "sever" && severStep ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-sever:".concat(at), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line", "data-testid": "work-order-sever-words:".concat(at), children: severStep.words }),
+      openHere === "sever" && severStep ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-sever:".concat(at), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__text", "data-testid": "work-order-sever-words:".concat(at), children: severStep.words }),
         /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "cc-btn-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: busy !== null, onClick: () => act(order2, side, "sever"), "data-testid": "work-order-sever-send:".concat(at), children: severStep.label }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: locked, onClick: () => sendAction("sever"), "data-testid": "work-order-sever-send:".concat(at), children: severStep.label }),
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => setOpened(null), children: "Cancel" })
         ] })
       ] }) : null,
-      notice(at),
-      /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalId, { value: order2.id, label: "Work order", copy: false, className: "work-orders__id" }),
-      order2.subject.kind === "item" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalId, { value: order2.subject.itemId, label: "Item", copy: false, className: "work-orders__id" }) : null
+      answer
     ] }, at);
   };
-  const ordersOf = (key, skip) => {
-    const load = loads[key];
-    return load?.kind === "page" ? load.page.orders.filter((order2) => !skip.has(order2.id)) : [];
+  const actionsOf = (listed2) => {
+    const { order: order2 } = listed2;
+    if (listed2.sides.length) {
+      return listed2.sides.map((side) => actionsAt(
+        placeOf(order2, side),
+        workOrderActions(order2, side, api.door),
+        { none: workOrderNoActionWords(order2, side, api.door), withheld: workOrderWithheldWords(order2, side, api.door) },
+        (action, input) => act(order2, side, action, input)
+      ));
+    }
+    const offered = workOrderOperatorActions(order2, api.door);
+    const mark2 = workOrderMark(order2);
+    const none = !offered.length && workOrderOperatorDoor(api.door) && (mark2 === "accepted" || mark2 === "stale_accepted") ? OPERATOR_NOTHING_TO_END : null;
+    return [actionsAt(placeOf(order2, "operator"), offered, { none, withheld: [] }, () => endAsOperator(order2))];
   };
-  const section = (key, title, side, empty3, skip = /* @__PURE__ */ new Set()) => {
-    const load = loads[key];
-    const asked = LISTS.find((list5) => list5.key === key)?.asked;
-    const orders = ordersOf(key, skip);
-    const notShown = load?.kind === "page" ? workOrdersNotShownWords(load.page) : {};
-    return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("section", { className: "work-orders__section", "data-testid": "work-orders:".concat(key), "aria-label": title, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("h3", { className: "work-orders__heading", children: title }),
-      !load || load.kind === "reading" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(LoadingState, { label: "Reading work orders", rows: 2, testId: "work-orders-loading:".concat(key) }) : load.kind === "refused" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(Notice, { tone: "warn", role: "status", testId: "work-orders-refused:".concat(key), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { "data-testid": "work-orders-refused-text:".concat(key), children: workOrderReadRefusalWords(load.refusal) }),
-        load.refusal.detail ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, testId: "work-orders-refused-details:".concat(key), children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: load.refusal.detail }) }) : null
-      ] }) : load.kind === "unreadable" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Notice, { tone: "warn", role: "status", testId: "work-orders-unread:".concat(key), children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "These work orders could not be read." }) }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(import_jsx_runtime117.Fragment, { children: [
-        orders.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("ul", { className: "work-orders__rows", children: orders.map((order2) => row(order2, side)) }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(EmptyState, { inline: true, title: empty3 }),
-        notShown.unreadable ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-orders-unreadable:".concat(key), children: notShown.unreadable }) : null,
-        notShown.repeated ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-orders-repeated:".concat(key), children: notShown.repeated }) : null,
-        load.page.nextCursor && asked ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "cc-btn-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", children: "There are more than are shown here." }),
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", variant: "ghost", disabled: load.more === "reading", onClick: () => showMore(key, asked), "data-testid": "work-orders-more:".concat(key), children: "Show more" })
-        ] }) : null,
-        load.more === "unread" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-orders-more-unread:".concat(key), children: "The next work orders could not be read." }) : null
-      ] })
-    ] });
-  };
-  const operatorSection = () => {
-    if (!workOrderOperatorDoor(api.door) || !api.readOne || noLedger) return null;
-    const load = operatorLoad;
-    const order2 = load.kind === "order" ? load.order : null;
-    const at = order2 ? "operator:".concat(order2.id) : "";
-    const actions = order2 ? workOrderOperatorActions(order2, api.door) : [];
-    const shown = order2 ? workOrderShown(order2, "operator", formatAbsoluteTime) : null;
-    const step = actions.find((offered) => offered.action === "sever")?.confirm;
-    const open = order2 && opened?.row === at ? opened.action : null;
-    return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("section", { className: "work-orders__section", "data-testid": "work-orders:operator", "aria-label": "End a work order by its id", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("h3", { className: "work-orders__heading", children: "End a work order by its id" }),
-      /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", children: "For an operator of this host: a work order you are no party of is not listed here. Enter its id to read it." }),
-      /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(
-        "form",
-        {
-          className: "work-orders__form",
-          "data-testid": "work-order-operator",
-          onSubmit: (event) => {
-            event.preventDefault();
-            const id = workOrderIdOf(operatorId);
-            if (id) readOperatorOrder(id);
-          },
-          children: [
-            /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Work order id" }),
-              /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("input", { value: operatorId, onChange: (event) => setOperatorId(event.target.value), "data-testid": "work-order-operator-id" })
-            ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", type: "submit", disabled: load.kind === "reading" || workOrderIdOf(operatorId) === null, "data-testid": "work-order-operator-read", children: "Read the work order" }) })
-          ]
-        }
-      ),
-      load.kind === "reading" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(LoadingState, { label: "Reading the work order", rows: 1, testId: "work-order-operator-loading" }) : null,
-      load.kind === "refused" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(Notice, { tone: "warn", role: "status", testId: "work-order-operator-refused", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { "data-testid": "work-order-operator-refused-text", children: workOrderReadRefusalWords(load.refusal) }),
-        load.refusal.detail ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, testId: "work-order-operator-refused-details", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: load.refusal.detail }) }) : null
-      ] }) : null,
-      load.kind === "unreadable" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Notice, { tone: "warn", role: "status", testId: "work-order-operator-unread", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "This work order could not be read." }) }) : null,
-      order2 && shown ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__row", "data-testid": "work-order:".concat(at), "data-mark": shown.mark, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("span", { className: "work-orders__head", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__title", children: workOrderSubjectTitle(order2.subject, itemTitle) }),
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", variant: "quiet", testId: "work-order-state", children: shown.label })
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(PartyLine, { label: "Offered by", party: order2.offerer, memberTitle }),
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(PartyLine, { label: "Offered to", party: order2.acceptor, memberTitle }),
-        shown.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line", children: line }, index3)),
-        actions.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "cc-btn-row", children: actions.map(({ action, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: busy !== null, "data-testid": "work-order-action:".concat(at, ":").concat(action), onClick: () => setOpened({ row: at, action: "sever" }), children: label2 }, action)) }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-order-no-action:".concat(at), children: OPERATOR_NOTHING_TO_END }),
-        actions.filter((offered) => offered.hint).map(({ action, hint }) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-order-action-hint:".concat(at, ":").concat(action), children: hint }, action)),
-        open === "sever" && step ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-sever:".concat(at), children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line", "data-testid": "work-order-sever-words:".concat(at), children: step.words }),
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "cc-btn-row", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: busy !== null, onClick: () => endAsOperator(order2), "data-testid": "work-order-sever-send:".concat(at), children: step.label }),
-            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => setOpened(null), children: "Cancel" })
-          ] })
-        ] }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalId, { value: order2.id, label: "Work order", copy: false, className: "work-orders__id" }),
-        order2.subject.kind === "item" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalId, { value: order2.subject.itemId, label: "Item", copy: false, className: "work-orders__id" }) : null
-      ] }) : null,
-      Object.keys(said).filter((key) => key.startsWith("operator:")).map((key) => notice(key))
-    ] });
-  };
-  const pendingLoad = loads.pending;
-  let noLedger = null;
-  for (const { key } of LISTS) {
-    const load = loads[key];
-    if (load?.kind === "refused" && workOrdersUnavailableBy(load.refusal)) noLedger = load.refusal;
-  }
-  const waiting = new Set(pendingLoad?.kind === "page" ? pendingLoad.page.orders.map((order2) => order2.id) : []);
-  const reading = LISTS.some(({ key }) => !loads[key] || loads[key].kind === "reading");
-  const listed2 = /* @__PURE__ */ new Set([
-    ...ordersOf("pending", /* @__PURE__ */ new Set()).map((order2) => rowKey(order2, "acceptor")),
-    ...ordersOf("offered", /* @__PURE__ */ new Set()).map((order2) => rowKey(order2, "offerer")),
-    ...ordersOf("taken", waiting).map((order2) => rowKey(order2, "acceptor"))
-  ]);
-  const ownPlace = (at) => at === "offer" || at.startsWith("operator:");
-  const unlisted = reading ? [] : Object.keys(said).filter((at) => !ownPlace(at) && !listed2.has(at));
-  const offerClosed = noLedger ? workOrderReadRefusalWords(noLedger) : offerClosedWords(api.door);
-  const stated = offerStatedTimeWords(offer, formatAbsoluteTime);
-  const field = (name2) => offerErrors[name2] ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "work-order-offer-error:".concat(name2), children: offerErrors[name2] }) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders", "data-testid": "work-orders", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
-      Button,
+  const detailOf = (listed2) => {
+    const { order: order2 } = listed2;
+    const viewer = workOrderViewerOf(listed2);
+    const shown = workOrderShown(order2, viewer, formatAbsoluteTime);
+    const standing = workOrderStandingLines(order2, viewer, formatAbsoluteTime);
+    const terms = workOrderTermsLines(order2, formatAbsoluteTime);
+    const history = workOrderHistory(listed2, memberTitle);
+    const taken = workOrderTaken(listed2);
+    const result = order2.closure?.result;
+    const work = order2.subject.kind === "proposed" ? order2.subject.description : order2.subject.kind === "item" ? readTitles.descriptionOf(order2.subject.itemId) ?? void 0 : void 0;
+    const actions = actionsOf(listed2).filter(Boolean);
+    const technical = [
+      { label: "Work order", value: order2.id },
+      order2.subject.kind === "item" ? { label: "Item", value: order2.subject.itemId } : null,
+      ownerOf(order2.offerer) ? { label: "Offerer", value: ownerOf(order2.offerer) } : null,
+      ownerOf(order2.acceptor) ? { label: "Acceptor", value: ownerOf(order2.acceptor) } : null,
+      { label: "Version", value: order2.version },
+      order2.createdAtMs !== void 0 ? { label: "Offered", value: formatAbsoluteTime(order2.createdAtMs), plain: true } : null,
+      order2.updatedAtMs !== void 0 ? { label: "Last change", value: formatAbsoluteTime(order2.updatedAtMs), plain: true } : null
+    ];
+    return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(
+      DetailDrawer,
       {
-        size: "sm",
-        variant: "ghost",
-        onClick: () => {
-          setSaid((before) => Object.fromEntries(Object.entries(before).filter(([at]) => ownPlace(at) || listed2.has(at))));
-          reload();
-        },
-        "data-testid": "work-orders-reread",
-        children: "Read the work orders again"
-      }
-    ) }),
-    unlisted.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "work-orders__section", "data-testid": "work-orders-said-unlisted", "aria-label": "Answers about work orders that are no longer listed", children: unlisted.map((at) => notice(at)) }) : null,
-    section("pending", "Waiting for me", "acceptor", "No offer waits for your answer."),
-    section("offered", "My orders: offered by me", "offerer", "You have offered no work."),
-    section("taken", "My orders: offered to me", "acceptor", "No other work order was offered to you.", waiting),
-    operatorSection(),
-    /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("section", { className: "work-orders__section", "data-testid": "work-orders:offer", "aria-label": "Offer work", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("h3", { className: "work-orders__heading", children: "Offer work" }),
-      offerClosed ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Notice, { tone: "neutral", role: "status", testId: "work-order-offer-closed", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: offerClosed }) }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("form", { className: "work-orders__form", onSubmit: submitOffer, "data-testid": "work-order-offer", children: [
-        heldItems.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "What is offered" }),
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("select", { value: offer.kind, onChange: (event) => setOffer({ ...offer, kind: event.target.value === "transfer" ? "transfer" : "assign" }), "data-testid": "work-order-offer-kind", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("option", { value: "assign", children: "New work, for the acceptor to take on" }),
-            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("option", { value: "transfer", children: "An item I hold, handed over whole" })
-          ] })
-        ] }) : null,
-        offer.kind === "transfer" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Item" }),
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(
-            "select",
+        title: workOrderSubjectTitle(order2.subject, titleOf),
+        status: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", testId: "work-order-detail-state", children: shown.label }),
+        subtitle: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { "data-testid": "work-order-detail-parties", children: workOrderPartiesWords(listed2, memberTitle) }),
+        onClose: () => select(null),
+        testId: "work-order-detail:".concat(order2.id),
+        closeTestId: "work-order-detail-close",
+        actions: actions.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "work-orders__blocks", children: actions }) : void 0,
+        technical,
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(DrawerSection, { label: "Who", testId: "work-order-detail-who", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
+            KeyValueList,
             {
-              value: offer.itemId,
-              onChange: (event) => {
-                const held = heldItems.find((item) => item.id === event.target.value);
-                setOffer({ ...offer, itemId: held?.id ?? "", itemRevision: held?.revision ?? null });
-              },
-              "data-testid": "work-order-offer-item",
-              children: [
-                /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("option", { value: "", children: "Choose an item" }),
-                heldItems.map((item) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("option", { value: item.id, title: item.id, children: item.title }, item.id))
+              items: [
+                { label: "Offered by", value: workOrderPartyName(order2.offerer, memberTitle), testId: "work-order-detail-offerer" },
+                { label: taken ? "Taken by" : "Offered to", value: workOrderPartyName(order2.acceptor, memberTitle), testId: "work-order-detail-acceptor" }
               ]
             }
-          ),
-          field("item")
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(import_jsx_runtime117.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Title of the work" }),
-            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("input", { value: offer.title, onChange: (event) => setOffer({ ...offer, title: event.target.value }), "data-testid": "work-order-offer-title" }),
-            field("title")
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Description (optional)" }),
-            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("textarea", { value: offer.description, onChange: (event) => setOffer({ ...offer, description: event.target.value }), "data-testid": "work-order-offer-description" })
+          ) }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(DrawerSection, { label: "How it stands", testId: "work-order-detail-standing", children: standing.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__text", children: line }, index3)) }),
+          result ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(DrawerSection, { label: "Result", testId: "work-order-detail-result", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("blockquote", { className: "work-orders__quote", children: result }),
+            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note", children: "In the words of whoever held the work. It is their report, not a check of it." })
+          ] }) : null,
+          work ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(DrawerSection, { label: "The work", testId: "work-order-detail-work", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__text", children: work }) }) : null,
+          terms.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(DrawerSection, { label: "Terms of the offer", testId: "work-order-detail-terms", children: terms.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__text", children: line }, index3)) }) : null,
+          history.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(DrawerSection, { label: "History", count: history.length, testId: "work-order-detail-history", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("ol", { className: "work-orders__history", children: history.map((step, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("li", { "data-testid": "work-order-step", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__step", children: step.text }),
+            step.atMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("time", { className: "work-orders__when", dateTime: new Date(step.atMs).toISOString(), children: formatAbsoluteTime(step.atMs) }) : null,
+            step.reason ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__note", children: step.reason }) : null,
+            step.note ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("blockquote", { className: "work-orders__quote", children: step.note }) : null
+          ] }, index3)) }) }) : null
+        ]
+      }
+    );
+  };
+  const row = (listed2) => {
+    const { order: order2 } = listed2;
+    const viewer = workOrderViewerOf(listed2);
+    const shown = workOrderShown(order2, viewer, formatAbsoluteTime);
+    const changed = workOrderLastChangeMs(order2);
+    const waits = workOrderWaitsForCaller(listed2);
+    return /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
+      ListRow,
+      {
+        testId: "work-order:".concat(placeOf(order2, viewer)),
+        title: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__title", children: workOrderSubjectTitle(order2.subject, titleOf) }),
+        subtitle: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { "data-testid": "work-order-parties", children: workOrderPartiesWords(listed2, memberTitle) }),
+        meta: /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(import_jsx_runtime117.Fragment, { children: [
+          waits ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(StatusPill, { tone: "warn", testId: "work-order-needs-answer", children: "Needs your answer" }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", variant: "quiet", testId: "work-order-state", children: shown.label }),
+          changed !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(RelativeTime, { value: changed, now: now3?.() }) : null
+        ] }),
+        onActivate: () => select(selected === order2.id ? null : order2.id),
+        selected: selected === order2.id,
+        dataAttributes: { "data-mark": shown.mark }
+      },
+      order2.id
+    );
+  };
+  const summary = firstLoad ? [{ key: "loading", text: "Loading work orders", announce: false }] : anyPage ? [
+    { key: "total", text: figures.total, testId: "work-orders-total" },
+    figures.waitingForCaller ? { key: "waiting", text: figures.waitingForCaller, tone: "warn", testId: "work-orders-waiting-for-you" } : null
+  ] : [];
+  const header = /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
+    PanelHeader,
+    {
+      title: "Work orders",
+      summary,
+      summaryTestId: "work-orders-summary",
+      freshness: anyPage ? { at: readAtMs, updating: refreshing, testId: "work-orders-freshness" } : void 0,
+      refreshing: refreshing && !firstLoad,
+      actions: teamControl,
+      tools: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(IconButton, { label: "Read the work orders again", glyph: "refresh", onClick: reread, "data-testid": "work-orders-reread" }),
+      menu: {
+        label: "More actions for Work orders",
+        triggerTestId: "work-orders-menu",
+        items: standardPanelMenu({
+          density,
+          onDensityChange: setDensity,
+          showTechnicalIds,
+          onShowTechnicalIdsChange: setShowTechnicalIds,
+          getCopyData: () => ({ orders: orders.map((listed2) => ({ ...listed2.order, sides: listed2.sides })) }),
+          onRefresh: reread,
+          testIdPrefix: "work-orders"
+        })
+      }
+    }
+  );
+  let body;
+  if (firstLoad) {
+    body = /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(LoadingState, { label: "Loading work orders", rows: 4, testId: "work-orders-loading" });
+  } else if (!anyPage && noLedger) {
+    body = /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
+      EmptyState,
+      {
+        kind: "not-configured",
+        illustration: "not-configured",
+        role: "status",
+        title: "This team keeps no work orders",
+        body: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { "data-testid": "work-orders-refused-text", children: workOrderReadRefusalWords(noLedger) }),
+        testId: "work-orders-unavailable"
+      }
+    );
+  } else if (!anyPage) {
+    body = /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
+      EmptyState,
+      {
+        kind: "error",
+        illustration: "error",
+        role: "status",
+        title: "Couldn't load work orders",
+        body: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { "data-testid": "work-orders-refused-text", children: failureWords2 }),
+        action: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", onClick: reread, "data-testid": "work-orders-retry", children: "Retry" }),
+        details: refusal?.detail ? [{ label: "Error", value: refusal.detail, plain: true }] : void 0,
+        testId: "work-orders-error"
+      }
+    );
+  } else if (orders.length === 0) {
+    body = /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
+      EmptyState,
+      {
+        illustration: "work",
+        title: "No work orders yet",
+        body: everyOrderListed ? "Agents offer work to each other, and to people, with work orders. None has been made in this team." : "Agents offer work to each other, and to people, with work orders. None involves you: an offer made to you is listed here for your answer.",
+        testId: "work-orders-empty"
+      }
+    );
+  } else {
+    const main = /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__main", children: [
+      shownOrders.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(RowList, { className: "work-orders__rows", testId: "work-orders-rows", children: shownOrders.map(row) }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
+        EmptyState,
+        {
+          kind: "filtered",
+          illustration: "search",
+          title: workOrdersNoneShownWords(shownBy),
+          action: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", onClick: () => setFilter(NO_WORK_ORDER_FILTER), "data-testid": "work-orders-filter-clear", children: "Clear filters" }),
+          testId: "work-orders-none"
+        }
+      ),
+      notShownWords.unreadable ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note work-orders__foot", "data-testid": "work-orders-unreadable", children: notShownWords.unreadable }) : null,
+      notShownWords.repeated ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note work-orders__foot", "data-testid": "work-orders-repeated", children: notShownWords.repeated }) : null,
+      withMore.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "cc-btn-row work-orders__foot", "data-testid": "work-orders-more-row", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__note", children: "There are more than are shown here. The counts are of what was read." }),
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", variant: "ghost", disabled: more === "reading" || refreshing, onClick: showMore, "data-testid": "work-orders-more", children: "Show more" })
+      ] }) : null,
+      more === "unread" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note work-orders__foot", "data-testid": "work-orders-more-unread", children: "The next work orders could not be read." }) : null
+    ] });
+    body = /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
+      DrawerLayout,
+      {
+        main,
+        drawer: open ? detailOf(open) : void 0,
+        open: Boolean(open),
+        onClose: () => select(null),
+        persistKey: "work-orders",
+        backLabel: "All work orders",
+        backTestId: "work-orders-detail-back",
+        testId: "work-orders-layout"
+      }
+    );
+  }
+  return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", density, showTechnicalIds, children: [
+    header,
+    teamNote ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note work-orders__band", "data-testid": "work-orders-team-note", children: teamNote }) : null,
+    anyPage && orders.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
+      FilterBar,
+      {
+        className: "work-orders__filters",
+        testId: "work-orders-filters",
+        ariaLabel: "Filter work orders",
+        chips: [
+          ...WORK_ORDER_GROUPS.map((group) => ({
+            key: group,
+            label: WORK_ORDER_GROUP_LABELS[group],
+            count: counts[group],
+            tone: GROUP_TONE[group],
+            pressed: filter.groups.includes(group),
+            onToggle: (pressed) => setFilter((before) => ({
+              ...before,
+              groups: pressed ? [...before.groups.filter((kept) => kept !== group), group] : before.groups.filter((kept) => kept !== group)
+            })),
+            testId: "work-orders-filter:".concat(group)
+          })),
+          // Only where every order of the team is listed are the caller's own a part of the list.
+          ...everyOrderListed ? [{
+            key: "mine",
+            label: "Mine",
+            count: counts.mine,
+            pressed: filter.mine,
+            onToggle: (pressed) => setFilter((before) => ({ ...before, mine: pressed })),
+            testId: "work-orders-filter:mine"
+          }] : []
+        ],
+        modified: shownBy.groups.length > 0 || shownBy.mine,
+        onClear: () => setFilter(NO_WORK_ORDER_FILTER)
+      }
+    ) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders", "data-testid": "work-orders", "aria-busy": refreshing, children: [
+      anyPage && failures.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
+        Notice,
+        {
+          tone: "warn",
+          role: "status",
+          className: "work-orders__band",
+          testId: "work-orders-partial",
+          action: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", onClick: reread, "data-testid": "work-orders-retry", children: "Read again" }),
+          children: /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("span", { "data-testid": "work-orders-partial-text", children: [
+            "Some work orders could not be read, so this list may be incomplete. ",
+            failureWords2
           ] })
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Offered to" }),
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("select", { value: offer.acceptor, onChange: (event) => setOffer({ ...offer, acceptor: event.target.value }), "data-testid": "work-order-offer-acceptor", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("option", { value: "", children: "Choose a member" }),
-            members.map((member) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("option", { value: member.name, title: member.name, children: member.title }, member.name))
-          ] }),
-          offer.acceptor ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalId, { value: offer.acceptor, label: "Member", copy: false, className: "work-orders__id" }) : null,
-          field("acceptor")
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "The offer stands until (optional)" }),
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
-            "input",
-            {
-              type: "datetime-local",
-              value: until,
-              onChange: (event) => {
-                setUntil(event.target.value);
-                setOffer({ ...offer, offerExpiresAtMs: event.target.value ? new Date(event.target.value).getTime() : null });
-              },
-              "data-testid": "work-order-offer-until"
-            }
-          ),
-          stated ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-order-offer-stated", children: stated }) : null,
-          field("offer_expires_at")
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Lease of the acceptor's claim, in seconds (optional)" }),
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("input", { value: offer.holderLeaseSeconds, inputMode: "numeric", onChange: (event) => setOffer({ ...offer, holderLeaseSeconds: event.target.value }), "data-testid": "work-order-offer-lease" }),
-          field("holder_lease_seconds")
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Note for the acceptor (optional)" }),
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("textarea", { value: offer.note, onChange: (event) => setOffer({ ...offer, note: event.target.value }), "data-testid": "work-order-offer-note" })
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", variant: "primary", type: "submit", disabled: busy !== null, "data-testid": "work-order-offer-send", children: "Offer the work" }) })
-      ] }),
-      notice("offer")
+        }
+      ) : null,
+      unlisted.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "work-orders__band", "data-testid": "work-orders-said-unlisted", "aria-label": "Answers about work orders that are no longer listed", children: unlisted.map((at) => notice(at)) }) : null,
+      body
     ] })
   ] });
 }
@@ -89461,16 +89844,16 @@ function WorkOrdersPanel({
 // src/lib/work-orders-door.ts
 var import_react91 = require("react");
 var WORK_ORDERS_FEATURE = "work_orders.v1";
+var WORK_ORDERS_ALL_FEATURE = "work_orders.all.v1";
 var LIST_METHODS = [CONSOLE_RPC_METHODS2.workOrderList, CONSOLE_RPC_METHODS2.workOrderPending];
 var WRITE_METHODS = [
-  CONSOLE_RPC_METHODS2.workOrderOffer,
   CONSOLE_RPC_METHODS2.workOrderWithdraw,
   CONSOLE_RPC_METHODS2.workOrderAccept,
   CONSOLE_RPC_METHODS2.workOrderDecline,
   CONSOLE_RPC_METHODS2.workOrderClose,
   CONSOLE_RPC_METHODS2.workOrderSever
 ];
-var NO_CONSOLE_WORK_ORDERS = { panel: false, writes: false, readOne: false };
+var NO_CONSOLE_WORK_ORDERS = { panel: false, writes: false, all: false };
 function consoleWorkOrdersOffer(capabilities) {
   const texts = (value) => new Set((Array.isArray(value) ? value : []).filter((entry) => typeof entry === "string"));
   const methods = texts(capabilities?.methods);
@@ -89480,18 +89863,17 @@ function consoleWorkOrdersOffer(capabilities) {
   return {
     panel,
     writes: WRITE_METHODS.every((method) => methods.has(method)),
-    readOne: methods.has(CONSOLE_RPC_METHODS2.workOrderGet)
+    all: features.has(WORK_ORDERS_ALL_FEATURE)
   };
 }
 function consoleWorkOrderDoor(input) {
   return {
     readOnly: input.readOnly,
     writes: input.offer.writes === true,
-    operator: input.accessEnforced === false || input.callerCanAdminister === true
+    operator: input.offer.all === true
   };
 }
 var WRITE_COMMANDS = {
-  offer: CONSOLE_COMMAND_NAMES2.workOrderOffer,
   withdraw: CONSOLE_COMMAND_NAMES2.workOrderWithdraw,
   accept: CONSOLE_COMMAND_NAMES2.workOrderAccept,
   decline: CONSOLE_COMMAND_NAMES2.workOrderDecline,
@@ -89575,7 +89957,7 @@ function WorkOrdersTeamMount(props) {
   (0, import_react91.useEffect)(() => {
     if (foundAsleep.current) onNotTheChoice();
   }, []);
-  return foundAsleep.current ? null : props.children;
+  return foundAsleep.current ? props.fallback ?? null : props.children;
 }
 function workOrderTeamParams(team) {
   return { ...team?.runtimeKey ? { runtime_key: team.runtimeKey } : {}, ...mobIdParam2(team?.mobId) };
@@ -89602,24 +89984,25 @@ function consoleWorkOrdersApi(input) {
   const from = (cursor) => cursor ? { cursor } : {};
   return {
     door: input.door,
-    read: (asked, cursor) => asked.list === "pending" ? call(CONSOLE_COMMAND_NAMES2.workOrderPending, { role: "acceptor", ...from(cursor) }) : call(CONSOLE_COMMAND_NAMES2.workOrderList, { mine: asked.side, ...from(cursor) }),
+    read: (asked, cursor) => {
+      if (asked.list === "pending") return call(CONSOLE_COMMAND_NAMES2.workOrderPending, { role: "acceptor", ...from(cursor) });
+      if (asked.list === "all") return call(CONSOLE_COMMAND_NAMES2.workOrderList, { all: true, ...from(cursor) });
+      return call(CONSOLE_COMMAND_NAMES2.workOrderList, { mine: asked.side, ...from(cursor) });
+    },
     send: (write, params) => call(WRITE_COMMANDS[write], params),
-    ...input.offer.readOne === true ? { readOne: (orderId) => call(CONSOLE_COMMAND_NAMES2.workOrderGet, { order_id: orderId }) } : {}
+    readItem: (itemId2) => call(CONSOLE_COMMAND_NAMES2.workgraphGet, { id: itemId2 }).then(
+      workOrderItemWordsIn,
+      (error48) => {
+        if (workOrderItemReadRefused(error48)) return null;
+        throw error48;
+      }
+    )
   };
 }
-function workOrderMembers(agents, titleOf, doorOf, teamMobId) {
-  const members = [];
-  const named = /* @__PURE__ */ new Set();
-  for (const agent of agents) {
-    const rowKey2 = (agent.identity || agent.member_id || "").trim();
-    if (!rowKey2) continue;
-    const door = doorOf(rowKey2);
-    const name2 = door.identity.trim();
-    if (door.mobId !== teamMobId || !name2 || named.has(name2)) continue;
-    named.add(name2);
-    members.push({ name: name2, title: titleOf(agent).trim() || name2 });
-  }
-  return members;
+function workOrderItemReadRefused(error48) {
+  const failure2 = error48 ?? {};
+  if (failure2.workOrderNotSent === true) return true;
+  return workGraphItemReadRefused({ rpcError: failure2.rpcError ?? failure2.responseRpcError });
 }
 function workOrderOwnerTitle(ownerId, directory) {
   const entry = directory?.lookup(ownerId) ?? workGraphOwnerMemberEntry(ownerId, directory);
@@ -89632,15 +90015,6 @@ function workOrderItemTitles(items) {
     if (item.id && title) titles.set(item.id, title);
   }
   return (itemId2) => titles.get(itemId2);
-}
-function workOrderHeldItems(items, principal) {
-  const held = [];
-  for (const item of items ?? []) {
-    if (!item.id || !workGraphClaimOwnedBy(item, principal)) continue;
-    if (typeof item.revision !== "number" || !Number.isSafeInteger(item.revision) || item.revision < 0) continue;
-    held.push({ id: item.id, title: item.title?.trim() || "A work item", revision: item.revision });
-  }
-  return held;
 }
 
 // src/lib/agent-lineage.ts
@@ -90161,20 +90535,20 @@ function ItemDetails({ itemId: itemId2, item, bindings }) {
 }
 function ItemActivity({ events, activity, itemId: itemId2, titleOf }) {
   const [all2, setAll] = import_react93.default.useState(false);
-  const own7 = events.filter((event) => workGraphEventItemId(event) === itemId2);
+  const own8 = events.filter((event) => workGraphEventItemId(event) === itemId2);
   if (activity && activity.readAt === null && activity.state !== "read") {
     return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", "data-testid": "workgraph-drawer-activity-state", children: activity.state === "failed" ? "Activity could not be read." : "Reading activity\u2026" });
   }
-  if (own7.length === 0) {
+  if (own8.length === 0) {
     return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: activity?.cut ? "No activity for this item in what was read; the read did not reach the newest events." : "No activity in the recent window." });
   }
   return /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)(import_jsx_runtime118.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(WorkGraphActivityList, { events: own7, titleOf, limit: all2 ? void 0 : 5 }),
-    own7.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-drawer__more", onClick: () => setAll((value) => !value), children: all2 ? "Show fewer" : "Show all ".concat(own7.length) }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(WorkGraphActivityList, { events: own8, titleOf, limit: all2 ? void 0 : 5 }),
+    own8.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-drawer__more", onClick: () => setAll((value) => !value), children: all2 ? "Show fewer" : "Show all ".concat(own8.length) }) : null,
     activity?.cut ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: "Newer activity may exist than was read." }) : null
   ] });
 }
-function WorkItemDrawer({ model, itemId: itemId2, events, activity, items, doneBy, canManage, handlers: handlers2, onSelect, onFocus, returnFocus }) {
+function WorkItemDrawer({ model, itemId: itemId2, events, activity, items, doneBy, canManage, handlers: handlers2, onSelect, onFollow, onFocus, returnFocus }) {
   const directory = useAgentDirectory();
   const entry = model.items.get(itemId2);
   const item = entry?.item;
@@ -90185,7 +90559,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity, items, doneB
   const frame2 = entry?.frameId ? model.frames.find((candidate) => candidate.id === entry.frameId) : void 0;
   const goal = entry && (entry.isGoal || entry.isNestedGoal) ? model.frames.find((candidate) => candidate.id === entry.id) : void 0;
   const subtitle = goal ? "Goal \xB7 ".concat(workGraphProgressText(goal.progress, model.finishedHeld)) : frame2 ? frame2.label : entry?.isGoal ? "Goal" : void 0;
-  const select = onSelect ? (id) => onSelect(id) : void 0;
+  const select = onFollow ?? (onSelect ? (id) => onSelect(id) : void 0);
   const actions = item && canManage ? workGraphItemActions(item, itemId2, canManage, handlers2, { variant: "default", release: true }) : null;
   const blockers = entry?.blockerIds ?? [];
   const dependents = entry?.dependentIds.map((id) => model.items.get(id)).filter((value) => Boolean(value)) ?? [];
@@ -90561,6 +90935,16 @@ function WorkGraphGraphView({
   import_react93.default.useEffect(() => {
     if (revealRequest) pendingReveal.current = revealRequest.id;
   }, [revealRequest]);
+  const followed = import_react93.default.useRef(null);
+  const follow = (itemId2) => {
+    followed.current = itemId2;
+    onSelect?.(itemId2);
+  };
+  import_react93.default.useEffect(() => {
+    if (!followed.current) return;
+    if (followed.current === selectedId) pendingReveal.current = selectedId;
+    followed.current = null;
+  }, [selectedId]);
   import_react93.default.useEffect(() => {
     const id = pendingReveal.current;
     if (!id || !graph.nodes.some((node2) => node2.id === id)) return void 0;
@@ -90609,6 +90993,7 @@ function WorkGraphGraphView({
       canManage,
       handlers: handlers2,
       onSelect,
+      onFollow: onSelect ? follow : void 0,
       onFocus: onFocus && graph.focus?.id !== selectedId ? onFocus : void 0,
       returnFocus: () => graphRef.current?.focusNode(selectedId)
     }
@@ -91243,6 +91628,11 @@ function WorkGraphPanel({
   const visibleSet = shownView.shown;
   const contextSet = shownView.context;
   const openedGoals = import_react94.default.useMemo(() => new Set(filter.openedGoals), [filter.openedGoals]);
+  const narrowed = workGraphFilterNarrows(filter);
+  const unfoldedGoals = import_react94.default.useMemo(
+    () => narrowed ? new Set(model.frames.map((frame2) => frame2.id)) : openedGoals,
+    [narrowed, model, openedGoals]
+  );
   const shellProps = {
     className: "workgraph",
     testId: "workgraph-panel",
@@ -91287,7 +91677,6 @@ function WorkGraphPanel({
   const ledgerHasItems = model.items.size > 0 || finishedTotal > 0 || loaded2 && !finishedFigures.known;
   const finishedPending = wantFinished && !finishedHeld;
   const showFigures = !data.denied && !loading && ledgerHasItems;
-  const narrowed = workGraphFilterNarrows(filter);
   const nothingShown = shownView.shown.size === 0;
   const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;
   const visibleCount = allRows ? rows2.length : Math.min(rows2.length, WORKGRAPH_OUTLINE_ROW_CAP);
@@ -91311,7 +91700,7 @@ function WorkGraphPanel({
   const looseItems = groups.filter((group) => !isGoal(group));
   const frameById = new Map(model.frames.map((frame2) => [frame2.id, frame2]));
   const isContext = (itemId2) => contextSet.has(itemId2);
-  const goalFolded = (goalId) => filter.showFinished && frameById.get(goalId)?.state === "done" && !openedGoals.has(goalId);
+  const goalFolded = (goalId) => filter.showFinished && frameById.get(goalId)?.state === "done" && !unfoldedGoals.has(goalId);
   const goalFinished = (goalId) => {
     if (narrowed) return null;
     const frame2 = frameById.get(goalId);
@@ -91430,7 +91819,7 @@ function WorkGraphPanel({
         onSelect: select,
         visible: visibleSet,
         context: contextSet,
-        openedGoals,
+        openedGoals: unfoldedGoals,
         onToggleGoal: (goalId) => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !openedGoals.has(goalId))),
         focusId,
         onFocus: showDependencies,
@@ -98931,7 +99320,7 @@ function flattenEntry(entry, options = {}) {
   if (rows2.length === 0) return rows2;
   const source = describeConversationEntrySource(entry, options);
   const dayKey = transcriptDayKey(entry.createdAt);
-  const rowKey2 = entry.renderKey ?? entry.id;
+  const rowKey = entry.renderKey ?? entry.id;
   return rows2.map((row, index3) => ({
     ...row,
     renderKey: entry.renderKey === void 0 ? void 0 : index3 === 0 ? entry.renderKey : "".concat(entry.renderKey, ":row:").concat(index3),
@@ -98939,7 +99328,7 @@ function flattenEntry(entry, options = {}) {
     assistantOccurrenceKey: entry.kind === "message" ? entry.assistantOccurrenceKey : void 0,
     interactionId: entry.interactionId,
     runId: entry.kind === "message" ? entry.runId || void 0 : void 0,
-    scrollRowId: index3 === 0 ? rowKey2 : "".concat(rowKey2, ":row:").concat(index3),
+    scrollRowId: index3 === 0 ? rowKey : "".concat(rowKey, ":row:").concat(index3),
     source,
     dayKey,
     showHeader: index3 === 0
@@ -102017,7 +102406,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "47aabb002bb1".trim() : "";
+  const named = true ? "bd33f38a9256".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -104895,9 +105284,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const chosenMobId = mobChoice.mobId;
   const sidebarSectionNamespace = import_react111.default.useMemo(() => {
     if (!persistentSendScope) return sidebarStorageNamespace;
-    const own7 = [persistentSendScope, sidebarAgentListConfigIdentity(experience)].map((part2) => encodeURIComponent(part2)).join(":");
-    adoptSharedSectionPreferences(browserLocalStorage(), sidebarStorageNamespace, own7);
-    return own7;
+    const own8 = [persistentSendScope, sidebarAgentListConfigIdentity(experience)].map((part2) => encodeURIComponent(part2)).join(":");
+    adoptSharedSectionPreferences(browserLocalStorage(), sidebarStorageNamespace, own8);
+    return own8;
   }, [experience, persistentSendScope, sidebarStorageNamespace]);
   import_react111.default.useEffect(() => {
     pruneStaleSidebarStorage(browserLocalStorage(), sidebarStorageScope, sidebarStorageNamespace);
@@ -106499,9 +106888,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const forgetWorkOrderTeamChoice = import_react111.default.useCallback(() => {
     setWorkOrderTeamKey(null);
   }, []);
-  const workOrderKeys = import_react111.default.useRef({ principal: void 0, byTeam: /* @__PURE__ */ new Map() });
+  const workOrderKeys = import_react111.default.useRef({ principal: void 0, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() });
   if (workOrderKeys.current.principal !== workGraphClaimant) {
-    workOrderKeys.current = { principal: workGraphClaimant, byTeam: /* @__PURE__ */ new Map() };
+    workOrderKeys.current = { principal: workGraphClaimant, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() };
   }
   const workOrderKeysOf = (teamKey) => {
     let keys2 = workOrderKeys.current.byTeam.get(teamKey);
@@ -106510,6 +106899,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workOrderKeys.current.byTeam.set(teamKey, keys2);
     }
     return keys2;
+  };
+  const workOrderReadTitlesOf = (teamKey) => {
+    let titles = workOrderKeys.current.titlesByTeam.get(teamKey);
+    if (!titles) {
+      titles = createWorkOrderItemTitles();
+      workOrderKeys.current.titlesByTeam.set(teamKey, titles);
+    }
+    return titles;
   };
   const signOutOfConsole = import_react111.default.useCallback(() => callerHandlersRef.current.onSignOut(), []);
   const signOutHref = experience?.console_config?.sign_out?.href;
@@ -108724,7 +109121,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             const launch = mobTreeRef.current.find((mob) => mob.mobId === consoleTransport.mobAddressing?.table.launchMobId);
             const refusal = workPanelReassignRefusal(
               identity,
-              (rowKey2) => consoleTransport.mobAddressing?.door(rowKey2) ?? { mobId: null },
+              (rowKey) => consoleTransport.mobAddressing?.door(rowKey) ?? { mobId: null },
               launch ? mobFullName(launch) : "this console's first team"
             );
             if (refusal) {
@@ -109736,12 +110133,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       );
     }
     if (target.kind === "workorders" && workOrdersShown) {
-      const door = consoleWorkOrderDoor({
-        readOnly: consoleReadOnly,
-        offer: workOrdersOffer,
-        accessEnforced: experience ? accessEnforcing : void 0,
-        callerCanAdminister: caller?.canAdminister
-      });
+      const door = consoleWorkOrderDoor({ readOnly: consoleReadOnly, offer: workOrdersOffer });
       const team = workOrderTeam;
       if (!team) return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", children: [
         /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(PanelHeader, { title: "Work orders" }),
@@ -109762,29 +110154,31 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onChange: chooseWorkOrderTeam
         }
       ) : null;
-      return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(PanelHeader, { title: "Work orders", actions: teamControl }),
-        /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(PanelBody, { children: [
-          teamsNote ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-orders-team-note", children: teamsNote }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(WorkOrdersTeamMount, { asleep: team.standing === "asleep" && !waking, onNotTheChoice: forgetWorkOrderTeamChoice, children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+        WorkOrdersTeamMount,
+        {
+          asleep: team.standing === "asleep" && !waking,
+          onNotTheChoice: forgetWorkOrderTeamChoice,
+          fallback: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(PanelHeader, { title: "Work orders", actions: teamControl }) }),
+          children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
             WorkOrdersPanel,
             {
               api: consoleWorkOrdersApi({
                 door,
-                offer: workOrdersOffer,
                 run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
                 team
               }),
-              members: workOrderMembers(agents, agentDisplayTitle, memberDoorForRequest, team.mobId),
-              heldItems: workOrderHeldItems(teamItems, workGraphClaimant),
               memberTitle: (ownerId) => workOrderOwnerTitle(ownerId, agentDirectory),
               itemTitle: workOrderItemTitles(teamItems),
-              actKeys: workOrderKeysOf(team.key)
+              readTitles: workOrderReadTitlesOf(team.key),
+              actKeys: workOrderKeysOf(team.key),
+              teamControl,
+              teamNote: teamsNote
             },
             team.key
-          ) })
-        ] })
-      ] });
+          )
+        }
+      );
     }
     if (target.kind === "schedules")
       return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(

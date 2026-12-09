@@ -64,6 +64,22 @@
   - An answer that says both `kept` and `notApplied` is refused.
   - The six types are exported, with `ListAgentMemoryVerdictsOptions` and
     `KeepAgentMemoryOptions`.
+- The time limit of a host tool call is readable and its cut is typed.
+  `MetaRuntime.hostToolCallTimeLimitMs` is the limit the gateway advertised
+  (120000 with the stock gateway; `null` from a gateway that advertises
+  none). A tool handler's optional third argument is a `HostToolCall`:
+  `tool`, `timeLimitMs` (what the call had left when the gateway sent it)
+  and `signal`. When the gateway tells the host that it stopped waiting for
+  a call (`callback/call_tool/cut`), the SDK aborts `call.signal` with a
+  `HostToolCallCutError` (`reason`, `limitMs`, `tool`) and writes no answer,
+  not even a late one. The SDK's own 125-second wait for a handler stays as
+  the backstop under a gateway that tells of no cut, and aborts the signal
+  with the reason `host_completion_deadline`. `HostToolCallCutError`,
+  `HOST_TOOL_CALL_CUT_REASONS`, `parseHostToolCallCut` and the types
+  `HostToolCall` and `HostToolCallCut` are exported. Every tool handler is
+  now called with that third positional argument: a JavaScript handler that
+  declares an optional third parameter of its own receives the call there,
+  and TypeScript reports the mismatch at compile time.
 
 - `identities.launchPreview()` reads what the next start of the mob would
   do with each agent of the launch's roster, without starting anything

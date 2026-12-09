@@ -221,7 +221,8 @@ them.
 
 - `meerkat-core`: `ToolArgumentsRefusal` and `RefusedToolArguments`, for a
   tool call whose arguments are refused where they enter a session.
-  `ToolArgumentsRefusal` is the reason (`ReservedKey`, `NotJson`; the enum
+  `ToolArgumentsRefusal` is the reason (`ReservedKey`, `NestedTooDeep`,
+  `NotJson`; the enum
   is `#[non_exhaustive]`), and its text is what the model reads in the tool
   error. `RefusedToolArguments` is one refused call: its id, the reason and
   the size of its arguments in bytes; it holds nothing of the arguments. An
@@ -234,16 +235,20 @@ them.
   `LlmStreamResult` that ignores the report gets, for such a call, a block
   whose arguments are not an object and cannot be dispatched.
 
-- `meerkat-core`: `ReservedJsonKey` and `RESERVED_JSON_KEY_NAMESPACE`, the one
-  check for an object key that begins with `$serde_json::private::`, a
-  namespace the JSON layer keeps for itself. It reads request bytes
+- `meerkat-core`: `JsonEntryFault` (`ReservedJsonKey` is a second name for
+  it), `RESERVED_JSON_KEY_NAMESPACE` and `MAX_JSON_NESTING`, the one check
+  of JSON that comes from outside: for an
+  object key that begins with `$serde_json::private::`, a namespace the
+  JSON layer keeps for itself, and for arrays and objects nested more than
+  `MAX_JSON_NESTING` (96) deep. It reads request bytes
   (`in_request_bytes`), JSON text (`in_json_text`), a JSON value
-  (`in_json_value`) or a typed value as it would be written
+  (`in_json_value`; `in_json_value_kept_under` counts it with the levels
+  it is kept under) or a typed value as it would be written
   (`in_serialized`), and its text is a phrase a refusal can end with; it
-  holds nothing of what it read. `ReservedJsonKeyWalk` is the same check
+  holds nothing of what it read. `JsonEntryWalk` is the same check
   for JSON text that arrives in pieces, as a request body read as a stream
   does. `keep_provider_tool_content_as_text`
-  replaces provider tool content that uses such a key by its JSON text, and
+  replaces provider tool content that has such a fault by its JSON text, and
   `warn_provider_tool_content_kept_as_text` is the warning for it. A host
   with a transport of its own can call the check where its requests enter.
   `meerkat`: `surface::RefusedJsonRpcLine` and
@@ -1383,8 +1388,12 @@ them.
   message's own id (a null id when none can be read; a notification gets no
   answer; a refused response fails the callback it answers). The REST
   server refuses the request with `400` before any handler is handed its
-  body, whatever the body's length; on its two webhook routes the secret
-  is asked for first, as before. The MCP
+  body. A body longer than its route takes is answered by the route as
+  too large, as before, and is read no further; where a host's own route
+  takes a longer body, such a key anywhere in it ends the reading of the
+  body with an error, and the request is answered `400` with its handler
+  not run. On the two webhook routes the secret is asked for first, as
+  before. The MCP
   server and the mob's public MCP surface refuse the arguments of a tool
   call with `-32602`, and their stdio loops refuse a message as the RPC
   server does. The runtime's admission refuses an input that holds such a
@@ -1408,15 +1417,48 @@ them.
   a server tool's input with such a key as its text and leaves a provider
   pair out of the next request when either of its blocks was kept as text.
 - Tool results: a tool's structured data that uses such a key, or that
-  cannot be written in the canonical form a session keeps it in (data
-  nested deeper than the JSON layer reads a value is one case), was taken,
-  and the round's commit and the event that carries the result could then
-  not be written. Such a result is no longer kept. The tool has run, so
-  its call is answered with a tool error that says the result was not
-  kept and that nothing is undone; the round's other results are kept and
-  the turn goes on. A tool that a host writes can hand over such data. The
-  runtime's admission refuses an input that cannot be written as JSON,
-  which a content block with such data makes it.
+  cannot be written in the canonical form a session keeps it in (a number
+  the JSON layer cannot hold is one case), was taken, and the round's
+  commit and the event that carries the result could then not be written.
+  Such a result is no longer kept. The tool has run, so its call is
+  answered with a tool error that says the result was not kept and that
+  nothing is undone; the round's other results are kept and the turn goes
+  on. The host data of a result (`ToolResult::host_metadata`, kept with
+  the result and never shown to a model) is held to the same check. So is
+  a callback tool's result handed to a suspended turn, where it is staged
+  and where it is applied: one the session cannot keep is replaced by that
+  tool error, and the stored session never holds it. A tool that a host
+  writes can hand over such data. The runtime's admission refuses an
+  input that cannot be written as JSON, which a content block with such
+  data makes it.
+- JSON from outside: a value whose arrays and objects nest near the depth
+  the JSON layer reads (127) was taken and then kept inside a document
+  that nests it deeper, a row, a message or an event, and that document
+  could not be read back. JSON from outside is now taken only when its
+  arrays and objects nest no deeper than 96
+  (`meerkat_core::MAX_JSON_NESTING`), counted from the root of the
+  document that is checked: a request body or a line at a surface, an
+  input as the runtime's admission writes it, the arguments of a tool
+  call, a tool result's structured data, its host data. The count is of
+  that whole document, so the deepest value a door takes is the bound
+  less the levels its document puts around the value: a parameter of a
+  JSON-RPC request may nest 94 deep, the arguments of a tool call 96.
+  Deeper JSON is
+  refused where a reserved key is refused, with the same answers
+  (`-32600`, `400`, `-32602`, a validation failure at the admission, an
+  invalid-arguments tool error for a tool call) and a text that names the
+  bound. A tool result whose structured data or host data nests deeper is
+  answered with a tool error and not kept, a structured output reply is
+  an invalid output, a flow step's JSON output is the step's
+  malformed-output fault, and provider tool content is kept as its JSON
+  text. The bound leaves room for every document that keeps a value: the
+  deepest adds 12 levels around it. A value that the server itself wraps
+  for another party (a member's structured output inside a peer response)
+  is checked again where it enters next, so a value nested within a few
+  levels of the bound can be taken at one place and refused at the next.
+  Stored documents are not checked when they are read. A call staged
+  before a restart whose arguments nest deeper than the bound is answered
+  as interrupted when its run is resumed, as one with a reserved key is.
 - Mob work-submission refusal guards no longer overlap when a request names
   a stale session and the member is retiring or lacks a delivery route.
   Callers keep the existing answers: `MemberNotFound` for retirement and

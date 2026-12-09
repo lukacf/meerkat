@@ -1163,11 +1163,12 @@ absent. Close results use a boolean, unlike a read's `status: "closed"`.
 ## Tool reference
 
 A tool call whose arguments use an object key that begins with
-`$serde_json::private::`, a namespace the JSON layer keeps for itself, is
-refused before its tool runs: the call fails with `-32602` (invalid params)
-and a message that names the namespace. The server's stdio loop refuses a
-JSON-RPC message that uses such a key anywhere with `-32600`, under the
-message's own `id` when that can be read.
+`$serde_json::private::`, a namespace the JSON layer keeps for itself, or
+nest arrays and objects more than 96 deep, is refused before its tool runs:
+the call fails with `-32602` (invalid params) and a message that names the
+namespace or the bound. The server's stdio loop refuses a JSON-RPC message
+that uses such a key anywhere, or that nests more than 96 deep, with
+`-32600`, under the message's own `id` when that can be read.
 
 ### meerkat_run
 

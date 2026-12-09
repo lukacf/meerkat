@@ -3516,6 +3516,13 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         }
     }
     let persistent_sessions = params.persistent_sessions.unwrap_or(false);
+    // Whether this state directory was in use before this start: the durable
+    // mob store's file is there now, before any store opens. Read here,
+    // because every later moment finds the file this start itself made. A
+    // launch without persistent sessions keeps its mob in memory, and the
+    // question has no such answer. It is read for the report of the trust
+    // this start is missing and decides nothing.
+    let mob_store_was_there = persistent_sessions && layout.event_log_db().exists();
     let provider_credentials_root = params.provider_credentials_root.clone();
     // Host-level compaction policy: validated once here so a typo or a zero
     // threshold is an init error, not a dead knob or a compaction storm.
@@ -4408,12 +4415,21 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     // already survives across runs. Cross-process peers fetch the
     // resulting pubkey via `meta/peer_pubkey`; inproc-only deployments
     // never use it but it's cheap to keep one ready.
+    //
+    // Whether the key is there is read before the load, which mints one when
+    // it finds none: a key minted over a state directory that was already in
+    // use replaces one that peers may have pinned, and the start's report
+    // says so.
+    let peer_key_path = gateway_home.join(meerkat_meta::GATEWAY_PEER_KEY_FILE);
+    let peer_key_was_there = peer_key_path.exists();
     let peer_keys = GatewayPeerKeys::load_or_create(&gateway_home).with_context(|| {
         format!(
             "failed to load or mint gateway peer key under {}",
             gateway_home.display()
         )
     })?;
+    let minted_key_over_used_state =
+        (!peer_key_was_there && mob_store_was_there).then_some(peer_key_path);
     runtime.set_gateway_peer_keys(peer_keys);
 
     // The work order exchange declaration the launch carries is taken
@@ -4707,20 +4723,33 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     // Before anything is served: console sends a previous process accepted
     // and did not see settle are settled from the runtime's evidence.
     runtime.reconcile_interrupted_console_sends().await;
+    // The trust this start is missing: a signing key minted over a state
+    // directory in use, a file of paired runtime hosts that did not load,
+    // recorded links to other gateways this build cannot read. The
+    // observations, the warnings and the members are the stdio gateway's,
+    // by the same call. A report only: it refuses nothing and repairs
+    // nothing, and a start that misses nothing answers what it always did.
+    let missing_trust = runtime
+        .report_start_missing_trust(minted_key_over_used_state.as_deref())
+        .await;
     // Listen for SIGINT and SIGTERM before the init response announces the
     // gateway: a stop signal from then on, also one that lands before the run
     // loop below first waits, runs the graceful shutdown. Registered by that
     // first wait instead, a signal in between found no handler installed and
     // its default action ended the process with the executor lease held.
     let shutdown = meerkat_meta::shutdown_signal::shutdown_signal();
-    print_json_line(&init_response(
+    let mut init_answer = init_response(
         request_id,
         &runtime_id,
         &http_base_url,
         "created",
         control_listen_address.as_deref(),
         http_public_base_url.as_deref(),
-    ));
+    );
+    if let Some(result) = init_answer.get_mut("result").and_then(Value::as_object_mut) {
+        result.extend(missing_trust);
+    }
+    print_json_line(&init_answer);
     let mut http_server = http_binding.serve(app);
 
     // `meta_gateway` serves the console/admin API over HTTP. It is NOT the

@@ -70,15 +70,15 @@ build cannot read says so as well: the result then carries
 every record reads. See [`meta/status`](#meta%2Fstatus), which carries the
 same entries and says what such an agent can and cannot do.
 
-A stdio gateway (`rpc_gateway`) that is ready while it is missing trust it
-had says so too: the result then carries `missing_trust`, one entry for each
-thing the start found (a signing key minted over a state directory that was
-already in use, a file of paired runtime hosts that did not load, a recorded
-link to another gateway that does not read). The field is absent when the
-start found none. It is a report: no start is refused for an entry, and
-nothing is repaired, paired or sent again because of one. See
-[`meta/status`](#meta%2Fstatus), which carries the same entries.
-`meta_gateway` makes no such report: there the field's absence says nothing.
+A gateway that is ready while it is missing trust it had says so too: the
+result then carries `missing_trust`, one entry for each thing the start
+found (a signing key minted over a state directory that was already in use,
+a file of paired runtime hosts that did not load, a recorded link to another
+gateway that does not read). The field is absent when the start found none.
+It is a report: no start is refused for an entry, and nothing is repaired,
+paired or sent again because of one. See [`meta/status`](#meta%2Fstatus),
+which carries the same entries on the stdio gateway. `meta_gateway` answers
+the same members in its one init answer.
 
 #### Accepted then settled (opt-in)
 
@@ -10246,16 +10246,21 @@ never an empty list in that case.
 | `detail` | `string?` | What the agent's stored record says of why it does not read: for a record of a later form, the member this build does not know. Absent when the mob's store holds no record of the name that says so, or when the record could not be read when the list was made; an agent the roster lists is named without it, and is counted `broken` in the identity bootstrap as well. Text for a person: do not match on it. It is the reader's own error text and can quote a value of the stored record |
 </Accordion>
 
-`missing_trust` is the stdio gateway's (`rpc_gateway`) report of the trust
-its start found missing: something another gateway or a runtime host has to
-recognise this gateway by, or that this gateway recognises one of them by,
-and that this start does not hold. It is present only when the start found
-an entry. The common case is again a return to an earlier release, or a
-state directory restored without one of its files. Each entry says what the
-start itself observed, and nothing it would have to guess. `meta_gateway`
-makes no such report: its start does not look for these things, and neither
-its init answer nor its `meta/status` carries the field, so on that gateway
-the field's absence says nothing.
+`missing_trust` is a gateway's report of the trust its start found missing:
+something another gateway or a runtime host has to recognise this gateway
+by, or that this gateway recognises one of them by, and that this start does
+not hold. It is present only when the start found an entry. The common case
+is again a return to an earlier release, or a state directory restored
+without one of its files. Each entry says what the start itself observed,
+and nothing it would have to guess. Both gateways make the report, by the
+same observations. The stdio gateway (`rpc_gateway`) answers it in its
+`meta/init` result and in `meta/status`. `meta_gateway` answers it in its
+one init answer, with the same members, and writes the same warnings; it
+serves no `meta/status` that carries the report, so there the init answer
+and the log are where it is read. On both gateways `/healthz` reports the
+number of entries in JSON (`missing_trust_count`), names none, and leaves
+its `status` as it is; a read of the recorded links that the store refused
+(`missing_trust_error`) is no entry and is not counted there.
 
 It is a report. The start is not refused for an entry, the gateway serves
 its mob as it would without one, and nothing is repaired, paired or sent
@@ -10289,7 +10294,7 @@ added.
 
 | `kind` | Other fields | What the start found, and what follows |
 |--------|--------------|----------------------------------------|
-| `gateway_key_minted_over_existing_state` | `path` | The state directory already held this gateway's mob store and no signing key, so the start minted a new key at `path`, as a gateway always has. A gateway or a runtime host that pinned the key this gateway had refuses it until it is paired again. A start over an empty state directory mints its first key and reports nothing; so does a launch that keeps its mob's store in memory, for which the question has no answer. Only the start that minted the key reports this entry: the next start finds that key and reports nothing, and `meta/status` answers the entry for that process alone, so keep the report (the init result, or the warning in the log, which names the kind) before the gateway is started again. The entry never stands beside the two pairing entries: a state directory that holds the file of paired runtime hosts and no signing key refuses the start, as before |
+| `gateway_key_minted_over_existing_state` | `path` | The state directory already held this gateway's mob store and no signing key, so the start minted a new key at `path`, as a gateway always has (`meta_gateway` keeps its key and its file of paired runtime hosts in its gateway home, the stdio gateway in its state directory: `path` says where). A gateway or a runtime host that pinned the key this gateway had refuses it until it is paired again. A start over an empty state directory mints its first key and reports nothing; so does a launch that keeps its mob's store in memory, for which the question has no answer. Only the start that minted the key reports this entry: the next start finds that key and reports nothing, and `meta/status` answers the entry for that process alone, so keep the report (the init result, or the warning in the log, which names the kind) before the gateway is started again. The entry never stands beside the two pairing entries: a state directory that holds the file of paired runtime hosts and no signing key refuses the start, as before |
 | `runtime_host_pairings_unreadable` | `path`, `detail` | The file of the runtime hosts this gateway has paired, at `path`, did not load; `detail` is the load's own error. The file is refused whole and kept as it is, as before: no pairing is in force, a placement on a runtime host is refused, and no new pairing is taken over the file |
 | `runtime_host_pairing_unreadable` | `host_key`, `detail` | One record of that file does not decode in this build: its host key as the file writes it, and the decode's own reason (for a record of a later form, the member or the value this build does not know). Listed after the file's own entry. A record this build reads is not listed |
 | `cross_gateway_link_unreadable` | `key`, and `mob_id`, `member`, `peer_name` when the key has the form this build writes | A recorded link from `member` of the mob `mob_id` to the member `peer_name` of another gateway does not read in this build (a later form, or a document that does not decode). The document is kept as it is, and the wake contact it holds is not given to the mob until the document reads. A document the store itself refuses to read is not listed here: `missing_trust_error` says that it was not read |

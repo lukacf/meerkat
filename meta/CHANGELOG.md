@@ -183,6 +183,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `DistillerEngine::with_options` and `StewardEngine::with_options`, with
   `guidance()` on both engines. `DistillerConfig`, `StewardConfig` and
   `MemoryEnginesConfig` keep their members.
+
+- Rust API of `meerkat-meta`, for a gateway binary:
+  `UnifiedRuntime::report_start_missing_trust` makes the report of the trust
+  a start is missing (see Fixed). A gateway binary calls it once, when it is
+  ready to answer its launcher and after `set_gateway_peer_keys`, with the
+  path of its signing key when this start minted the key over a state
+  directory that was already in use. The call adds what the load of the
+  paired runtime hosts' file left missing and the recorded links this build
+  cannot read, keeps the report for `meta/status`, writes the ready-time
+  warnings, and answers the members for the init answer. `meta_gateway`
+  calls it. The stdio gateway makes the same observations and writes the
+  same warnings by the same code in two steps, because it writes them only
+  once its init goes on to report ready. Nothing else becomes public, and
+  no wire type or stored data changes.
+
 - Host store realms: a host whose store declared segmented session documents
   (Core's `HostStore::session_document_layout`) can save them whole again
   before it goes back to a release that cannot read them.
@@ -1076,7 +1091,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     is then not known.
   - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
 
-- A stdio gateway's start says which trust it is missing. A start that found
+- A gateway's start says which trust it is missing. A start that found
   no signing key in a state directory that was already in use minted a new
   one without a word, although every gateway and runtime host that had
   pinned the old key refuses the new one. A file of paired runtime hosts
@@ -1093,9 +1108,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     repaired, paired or sent again because of one. The pairing file is
     still refused whole and kept as it is: honouring the records of it
     that do read is not part of this change.
-  - It is the stdio gateway's (`rpc_gateway`) report. `meta_gateway` makes
-    none, at its start or in `meta/status`: there the field's absence says
-    nothing.
+  - Both gateways make the report, by the same observations. The stdio
+    gateway (`rpc_gateway`) answers it in its `meta/init` result and in
+    `meta/status`. `meta_gateway` answers the same members in its one init
+    answer and writes the same warnings; it serves no `meta/status` that
+    carries the report, so there the init answer and the log are where it
+    is read. `meta_gateway` keeps its signing key and its file of paired
+    runtime hosts in its gateway home, the stdio gateway in its state
+    directory: an entry's `path` says where.
+  - On both gateways the `/healthz` JSON summary carries
+    `missing_trust_count`, the number of entries the start reported. It
+    names none, and the summary's `status` is not changed for it. A read
+    of the recorded links that the store refused is no entry and is not
+    counted.
   - A start that is missing nothing reports exactly what it reported
     before: the field is absent.
   - The minted key is reported by the one start that minted it. The next

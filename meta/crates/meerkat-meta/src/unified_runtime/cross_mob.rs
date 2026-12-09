@@ -3045,7 +3045,7 @@ impl UnifiedRuntime {
     /// Keep what this start found of the trust it is missing, for
     /// `meta/status` to answer with what the init result carried. The
     /// first report stays: a start reports once.
-    pub(crate) fn record_start_missing_trust(&self, report: StartMissingTrust) {
+    fn record_start_missing_trust(&self, report: StartMissingTrust) {
         let _ = self.start_missing_trust.set(report);
     }
 
@@ -3053,6 +3053,69 @@ impl UnifiedRuntime {
     /// recorded it: `None` for a runtime no gateway start reported for.
     pub(crate) fn start_missing_trust(&self) -> Option<&StartMissingTrust> {
         self.start_missing_trust.get()
+    }
+
+    /// Report the trust this gateway's start is missing: the call a gateway
+    /// binary makes once, when it is ready to answer its launcher, after
+    /// [`Self::set_gateway_peer_keys`].
+    ///
+    /// `minted_key_over_used_state` is the path of the gateway's signing key
+    /// when this start minted the key although its state directory was
+    /// already in use, and `None` otherwise. The caller reads both facts
+    /// itself, before it loads the key and before any store opens: the
+    /// runtime cannot tell a key this start minted from one it found.
+    ///
+    /// The call adds what the load of the paired runtime hosts' file left
+    /// missing when the keys were installed, and the recorded cross-gateway
+    /// links this build cannot read. It keeps the report for `meta/status`,
+    /// writes the ready-time warnings (one with each kind and its count,
+    /// and one more when the store refused a read of the links), and
+    /// answers the members a gateway adds to its init answer:
+    /// `missing_trust` when there is an entry, `missing_trust_error` when
+    /// the read of the links is not whole, and no member for a start that
+    /// is missing nothing.
+    ///
+    /// It is a report: nothing is refused, repaired, paired or sent again
+    /// because of it. A start reports once: a second call answers the first
+    /// call's report and writes its warnings again.
+    pub async fn report_start_missing_trust(
+        &self,
+        minted_key_over_used_state: Option<&std::path::Path>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let report = self
+            .observe_start_missing_trust(minted_key_over_used_state)
+            .await;
+        report.log_at_ready();
+        report.members()
+    }
+
+    /// The observations of [`Self::report_start_missing_trust`], kept for
+    /// `meta/status` and answered as the report, with no warning written:
+    /// the stdio gateway writes the warnings itself, once its init goes on
+    /// to report ready.
+    pub(crate) async fn observe_start_missing_trust(
+        &self,
+        minted_key_over_used_state: Option<&std::path::Path>,
+    ) -> StartMissingTrust {
+        if let Some(recorded) = self.start_missing_trust() {
+            return recorded.clone();
+        }
+        let mut report = StartMissingTrust::default();
+        if let Some(path) = minted_key_over_used_state {
+            report
+                .entries
+                .push(MissingTrust::GatewayKeyMintedOverExistingState {
+                    path: path.display().to_string(),
+                });
+        }
+        report
+            .entries
+            .extend(self.runtime_host_pairings_missing_trust());
+        let links = unreadable_cross_gateway_links(self.persistent_metadata()).await;
+        report.entries.extend(links.links);
+        report.links_not_read = links.not_read;
+        self.record_start_missing_trust(report.clone());
+        report
     }
 
     /// Wire a local member to a member in an external mob.
@@ -4003,17 +4066,64 @@ pub(crate) struct StartMissingTrust {
 }
 
 impl StartMissingTrust {
-    /// Add the report's members to `result`, the init result or the
-    /// `meta/status` answer: `missing_trust` only when there is an entry,
-    /// `missing_trust_error` only when the read of the links is not whole.
-    /// A start that has nothing to report adds no member.
-    pub(crate) fn write_into(&self, result: &mut serde_json::Value) {
+    /// The report's members, as a gateway adds them to its init answer and
+    /// as `meta/status` answers them: `missing_trust` only when there is an
+    /// entry, `missing_trust_error` only when the read of the links is not
+    /// whole. A start that has nothing to report has no member.
+    pub(crate) fn members(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut members = serde_json::Map::new();
         if !self.entries.is_empty() {
-            result["missing_trust"] =
-                serde_json::Value::Array(self.entries.iter().map(MissingTrust::to_json).collect());
+            members.insert(
+                "missing_trust".to_string(),
+                serde_json::Value::Array(self.entries.iter().map(MissingTrust::to_json).collect()),
+            );
         }
         if let Some(not_read) = &self.links_not_read {
-            result["missing_trust_error"] = serde_json::Value::String(not_read.to_string());
+            members.insert(
+                "missing_trust_error".to_string(),
+                serde_json::Value::String(not_read.to_string()),
+            );
+        }
+        members
+    }
+
+    /// Add the report's members ([`Self::members`]) to `result`, the init
+    /// result or the `meta/status` answer.
+    pub(crate) fn write_into(&self, result: &mut serde_json::Value) {
+        for (name, value) in self.members() {
+            result[name.as_str()] = value;
+        }
+    }
+
+    /// Write the report's ready-time warnings: one for the entries, with
+    /// each kind and its count and nothing of an entry's path, key or name,
+    /// and one when the store refused a read of the recorded links. A start
+    /// that has nothing to report writes none.
+    pub(crate) fn log_at_ready(&self) {
+        if !self.entries.is_empty() {
+            tracing::warn!(
+                missing_trust_count = self.entries.len(),
+                kinds = %self.kinds_for_log(),
+                "the start found trust it is missing: nothing is refused, repaired or sent again \
+                 for it (`missing_trust` in the init result names each)"
+            );
+        }
+        match &self.links_not_read {
+            None => {}
+            Some(LinksNotRead::List { error }) => tracing::warn!(
+                %error,
+                "the recorded cross-gateway links could not be listed at ready: whether one of them \
+                 is unreadable is not known (`missing_trust_error` in the init result)"
+            ),
+            Some(LinksNotRead::Documents {
+                documents,
+                first_error,
+            }) => tracing::warn!(
+                documents,
+                error = %first_error,
+                "recorded cross-gateway link documents could not be read at ready: whether one of \
+                 them is unreadable is not known (`missing_trust_error` in the init result)"
+            ),
         }
     }
 
@@ -4050,7 +4160,10 @@ pub(crate) struct UnreadableCrossGatewayLinks {
 /// a document that does not decode as a [`CrossGatewayLink`], one of another
 /// format version, or one that names another mob than its key, which is how
 /// [`supply_recorded_wake_contacts`] judges a document before it hands the
-/// mob its contact. Sorted by key.
+/// mob its contact, for every key of the form this build writes. (A key
+/// under a mob's prefix that lacks the member part, which no write of this
+/// build makes, is read as naming no mob here, while the supply still
+/// compares its document's mob with the prefix's.) Sorted by key.
 ///
 /// It only reads. A read the store refuses is said, never passed over: a
 /// refused list leaves every link not known, and a refused document leaves

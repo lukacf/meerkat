@@ -340,8 +340,18 @@ async fn stock_agent(stock: &Stock, label: &str, build: AgentBuildConfig) -> mee
 async fn stock_agent_with_mob(
     stock: &Stock,
     label: &str,
+    build: AgentBuildConfig,
+    mob: bool,
+) -> meerkat::DynAgent {
+    stock_agent_with_discovery(stock, label, build, mob, stock.discovery.clone()).await
+}
+
+async fn stock_agent_with_discovery(
+    stock: &Stock,
+    label: &str,
     mut build: AgentBuildConfig,
     mob: bool,
+    discovery: meerkat_core::ToolDiscovery,
 ) -> meerkat::DynAgent {
     let grant = meerkat_core::service::WorkGraphNamespaceGrant::new(
         "stock-catalogue".to_owned(),
@@ -374,9 +384,9 @@ async fn stock_agent_with_mob(
         .mob_tools_factory(Arc::new(CapturingMobFactory {
             inner: AgentMobToolSurfaceFactory::new(stock.state.clone()),
             label: label.to_owned(),
-            expected_discovery: stock.discovery.clone(),
+            expected_discovery: discovery.clone(),
         }));
-    build.tool_discovery = stock.discovery.clone();
+    build.tool_discovery = discovery;
     build.override_mob = if mob {
         meerkat_core::ToolCategoryOverride::Enable
     } else {
@@ -894,6 +904,120 @@ fn json_result(request: &LlmRequest, id: &str) -> serde_json::Value {
     let result = result_of(request, id);
     assert!(!result.is_error, "{id}: {}", result.text_content());
     serde_json::from_str(&result.text_content()).unwrap()
+}
+
+/// A direct factory control for a post-composition build rewrite. The local
+/// operator is real and captures the profile before the factory receives the
+/// final Inline choice; this does not exercise Meta's SessionHook routing.
+#[tokio::test]
+async fn final_inline_overrides_a_precomposed_exact_local_operator() {
+    for mob in [false, true] {
+        let mut baseline = None;
+        for (profile_mode, discovery) in [
+            (None, meerkat_core::ToolDiscovery::default()),
+            (
+                Some("deferred"),
+                meerkat_core::ToolDiscovery::with_mode(Some(
+                    meerkat_core::ToolDiscoveryMode::Inline,
+                )),
+            ),
+        ] {
+            let stock = Stock::from_profile_mode(profile_mode).await;
+            let (operator, authority) = stock
+                .handle
+                .session_bound_member_operator_tools_for_test(stock.discovery.clone())
+                .unwrap();
+            let operator_exact = stock.discovery.asks_for_deferral();
+            assert_eq!(
+                operator.tool_catalog_capabilities().exact_catalog,
+                operator_exact
+            );
+            let host = Arc::new(DeferredHost {
+                calls: AtomicUsize::new(0),
+                pending: false,
+            });
+            let model = Arc::new(ScriptedModel {
+                requests: Mutex::new(Vec::new()),
+                calls: vec![("host", DEFERRED, json!({}))],
+                boundaries: Vec::new(),
+            });
+            let mut agent = stock_agent_with_discovery(
+                &stock,
+                if mob {
+                    "final-inline-visible-operator"
+                } else {
+                    "final-inline-hidden-operator"
+                },
+                AgentBuildConfig {
+                    external_tools: Some(Arc::new(DynamicToolComposite::new(vec![
+                        host.clone(),
+                        operator.clone(),
+                    ]))),
+                    llm_client_override: Some(model.clone()),
+                    mob_tool_authority_context: Some(authority),
+                    ..AgentBuildConfig::new(MODEL)
+                },
+                mob,
+                discovery,
+            )
+            .await;
+            let operator_tools = operator.tools();
+            if mob {
+                // This variant proves the visible operator's full schemas stay
+                // inline. AgentMob can also make the composition nonexact, so
+                // this variant alone does not isolate the final Inline layer.
+                assert!(!operator_tools.is_empty());
+            } else {
+                // Disabling the mob family hides the session-bound operator
+                // without changing its declaration. Only the final Inline layer
+                // forces the opted composition nonexact with no AgentMob leaf.
+                assert!(operator_tools.is_empty());
+            }
+            assert_eq!(
+                operator.tool_catalog_capabilities().exact_catalog,
+                operator_exact
+            );
+            assert!(!agent.tool_catalog_view().unwrap().exact_catalog);
+            agent
+                .run("Call the inline stock report.".into())
+                .await
+                .unwrap();
+            assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+            let requests = model.requests.lock().unwrap().clone();
+            assert_eq!(requests.len(), 2);
+            let mut offerings = Vec::new();
+            for request in requests {
+                let offered = names(&request.tools);
+                assert!(offered.contains(DEFERRED) && offered.contains(OTHER_DEFERRED));
+                assert!(!offered.contains(SEARCH) && !offered.contains(LOAD));
+                for expected in operator_tools.iter() {
+                    let actual = request
+                        .tools
+                        .iter()
+                        .find(|tool| tool.name == expected.name)
+                        .unwrap_or_else(|| {
+                            panic!("visible operator schema missing: {}", expected.name)
+                        });
+                    assert_eq!(
+                        serde_json::to_vec(actual).unwrap(),
+                        serde_json::to_vec(expected).unwrap(),
+                        "the full visible operator schema stays inline in every request"
+                    );
+                }
+                offerings.push(serde_json::to_vec(&request.tools).unwrap());
+            }
+            assert_eq!(offerings[0], offerings[1]);
+            if let Some(previous) = &baseline {
+                assert_eq!(
+                    &offerings, previous,
+                    "final Inline preserves the default request bytes"
+                );
+            } else {
+                baseline = Some(offerings);
+            }
+            stock.handle.destroy().await.unwrap();
+        }
+    }
 }
 
 #[tokio::test]

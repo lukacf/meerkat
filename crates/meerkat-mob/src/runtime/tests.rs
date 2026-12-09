@@ -55,6 +55,10 @@ mod member_wake_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod operation_owner_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod operator_discovery_handover;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod operator_discovery_resume;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod owed_lifecycle_intent;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod parallel_resume_restore;

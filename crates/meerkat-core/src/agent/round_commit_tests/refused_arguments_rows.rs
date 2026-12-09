@@ -2,7 +2,10 @@
 //! itself, through the real agent loop: the call is answered with an
 //! ordinary tool error that names the reserved namespace and is never
 //! dispatched, its sibling runs, the turn goes on, and nothing of the
-//! refused arguments is staged or stored.
+//! refused arguments is staged or stored. A call staged before a restart is
+//! checked again when its run is resumed: with such a key it is answered as
+//! a call whose outcome is unknown, whatever its class, and is not
+//! dispatched again.
 
 use super::*;
 use crate::agent::refusal_warning_capture::RefusalWarnings;
@@ -513,15 +516,129 @@ async fn one_warning_is_logged_for_a_refused_call_dispatched_outside_a_round() {
     assert_states_the_refusal_and_its_size_only(warning, RESERVED_ARGUMENTS.len());
 }
 
+/// A run stopped inside the first round of `calls`, with the staged
+/// arguments of `call-1` replaced by `staged` and its tail written and read
+/// back, as a restart finds it in a store.
+async fn stopped_with_staged_arguments(
+    calls: Vec<(&'static str, &'static str, &'static str)>,
+    tool_defs: Vec<ToolDef>,
+    hang_on: &'static str,
+    staged: &str,
+) -> StoppedRun {
+    let mut stopped = stop_inside_first_round(calls, tool_defs, hang_on).await;
+    let RunResumePoint::ToolsPending { assistant_message } = &mut stopped.cursor.resume_point
+    else {
+        panic!("the first commit staged the round");
+    };
+    for block in &mut assistant_message.blocks {
+        if let AssistantBlock::ToolUse { id, args, .. } = block
+            && id == "call-1"
+        {
+            *args = RawValue::from_string(staged.to_string())
+                .expect("the staged arguments are JSON text");
+        }
+    }
+    let mut tail = stopped.tail.clone();
+    tail.set_run_cursor(&stopped.cursor)
+        .unwrap_or_else(|error| panic!("the cursor is recorded: {error:?}"));
+    let written = serde_json::to_string(&tail).expect("the tail serializes");
+    stopped.tail = serde_json::from_str(&written)
+        .unwrap_or_else(|error| panic!("the tail reads back: {error}"));
+    stopped.cursor = cursor_of(&stopped.tail).expect("the cursor reads back");
+    stopped
+}
+
+/// Resume `stopped` over `tools`, with the process custody evidence
+/// `interrupted`, to the run's end. The model is asked once, after the
+/// round.
+async fn resume_to_its_end(
+    stopped: &StoppedRun,
+    tools: &Arc<RecordingTools>,
+    checkpointer: Arc<RecordingCheckpointer>,
+    interrupted: Vec<crate::tool_process::InterruptedToolCall>,
+) -> TestAgent {
+    let client = ScriptedClient::new(vec![Step::Answer("done")]);
+    let mut agent = build_agent(
+        stopped.tail.clone(),
+        &client,
+        tools,
+        Some(checkpointer),
+        false,
+        None,
+    )
+    .await;
+    let result = agent
+        .resume_run(
+            stopped.cursor.clone(),
+            stopped.receipt.clone(),
+            None,
+            None,
+            interrupted,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("the resumed run goes on to its end: {error}"));
+    assert_eq!(result.text, "done");
+    assert_eq!(client.calls(), 1, "the model is asked after the round only");
+    agent
+}
+
+/// What a resumed run answers for the staged call `call-1` whose staged
+/// arguments hold a reserved key, whatever the call's class: an uncertain
+/// outcome that names the reserved namespace and holds nothing of the
+/// arguments. The run that staged the call may have dispatched it, so the
+/// answer does not say that the call was not run. The call is not dispatched
+/// again, no execution plan is resolved from its arguments, and the
+/// transcript keeps an empty argument object for it.
+fn assert_call_1_is_answered_as_uncertain(case: &str, agent: &TestAgent, tools: &RecordingTools) {
+    assert!(
+        !tools
+            .dispatched()
+            .iter()
+            .any(|(call_id, _)| call_id == "call-1"),
+        "{case}: the staged call is not dispatched again: {:?}",
+        tools.dispatched()
+    );
+    let results = tool_results(agent.session());
+    let answer = result_of(&results, "call-1");
+    assert!(
+        answer.is_error,
+        "{case}: the answer is an error result: {answer:?}"
+    );
+    let text = answer.text_content();
+    assert!(
+        text.contains("outcome_uncertain"),
+        "{case}: the model is told that the call may have taken effect before the restart: {text}"
+    );
+    assert!(
+        !text.contains("the call was not run"),
+        "{case}: the answer does not say that the call never ran: {text}"
+    );
+    assert_names_the_reserved_key_only(&text);
+    assert!(
+        !tools
+            .plans_resolved()
+            .iter()
+            .any(|call_id| call_id == "call-1"),
+        "{case}: no execution plan is resolved from the refused arguments: {:?}",
+        tools.plans_resolved()
+    );
+    assert_eq!(
+        stored_arguments(agent.session(), "call-1"),
+        "{}",
+        "{case}: the transcript keeps an empty argument object for the call"
+    );
+}
+
 /// A call staged by a round's first commit is checked again when its run is
 /// resumed. A staged call whose arguments hold a reserved key, in each form
-/// a cursor can hold, is answered with the tool error and is not dispatched;
-/// the call staged beside it is dispatched again under its call id; the
-/// transcript keeps an empty argument object for the refused call; one
-/// warning is logged for it; and every commit of the resumed run reads back
-/// without a reserved key.
+/// a cursor can hold, is not dispatched again, although a resume would run
+/// this call again without the key: it is answered as a call whose outcome
+/// is unknown, with the reserved namespace named. The call staged beside it
+/// is dispatched again under its call id; the transcript keeps an empty
+/// argument object for the refused call; one warning is logged for it; and
+/// every commit of the resumed run reads back without a reserved key.
 #[tokio::test]
-async fn a_staged_call_with_a_reserved_key_is_refused_when_its_run_is_resumed() {
+async fn a_staged_call_with_a_reserved_key_is_answered_as_uncertain_when_its_run_is_resumed() {
     for (case, staged) in [
         (
             "the reserved key behind a key that sorts before it",
@@ -536,54 +653,24 @@ async fn a_staged_call_with_a_reserved_key_is_refused_when_its_run_is_resumed() 
             r#"{"q":[1,{"!path":"private-notes.txt","$serde_json::private::RawValue":"x"}]}"#,
         ),
     ] {
-        let mut stopped = stop_inside_first_round(
+        let stopped = stopped_with_staged_arguments(
             vec![
                 ("call-1", "probe", r#"{"q":1}"#),
                 ("call-2", "probe2", r#"{"r":2}"#),
             ],
             RecordingTools::probes(),
             "probe2",
+            staged,
         )
         .await;
-        let RunResumePoint::ToolsPending { assistant_message } = &mut stopped.cursor.resume_point
-        else {
-            panic!("{case}: the first commit staged the round");
-        };
-        for block in &mut assistant_message.blocks {
-            if let AssistantBlock::ToolUse { id, args, .. } = block
-                && id == "call-1"
-            {
-                *args = RawValue::from_string(staged.to_string())
-                    .expect("the staged arguments are JSON text");
-            }
-        }
-        let mut tail = stopped.tail.clone();
-        tail.set_run_cursor(&stopped.cursor)
-            .unwrap_or_else(|error| panic!("{case}: the cursor is recorded: {error:?}"));
-        let written = serde_json::to_string(&tail).expect("the tail serializes");
-        let tail: Session = serde_json::from_str(&written)
-            .unwrap_or_else(|error| panic!("{case}: the tail reads back: {error}"));
-        let cursor = cursor_of(&tail).expect("the cursor reads back");
 
         let (warnings, _installed) = RefusalWarnings::install();
-        let client = ScriptedClient::new(vec![Step::Answer("done")]);
         let tools = RecordingTools::new(RecordingTools::probes(), None);
         let checkpointer = RecordingCheckpointer::new();
-        let mut agent = build_agent(
-            tail,
-            &client,
-            &tools,
-            Some(Arc::clone(&checkpointer)),
-            false,
-            None,
-        )
-        .await;
-        let result = agent
-            .resume_run(cursor, stopped.receipt.clone(), None, None, Vec::new())
-            .await
-            .unwrap_or_else(|error| panic!("{case}: the run continues to its end: {error}"));
-        assert_eq!(result.text, "done", "{case}");
+        let agent =
+            resume_to_its_end(&stopped, &tools, Arc::clone(&checkpointer), Vec::new()).await;
 
+        assert_call_1_is_answered_as_uncertain(case, &agent, &tools);
         assert_eq!(
             tools
                 .dispatched()
@@ -591,26 +678,10 @@ async fn a_staged_call_with_a_reserved_key_is_refused_when_its_run_is_resumed() 
                 .map(|(call_id, _)| call_id)
                 .collect::<Vec<_>>(),
             vec!["call-2".to_string()],
-            "{case}: the refused staged call is not dispatched, the call beside it is"
-        );
-        assert_eq!(
-            client.calls(),
-            1,
-            "{case}: the model is asked after the round only"
+            "{case}: the call staged beside it is dispatched again"
         );
         let results = tool_results(agent.session());
-        let refused = result_of(&results, "call-1");
-        assert!(
-            refused.is_error,
-            "{case}: the refusal is an error result: {refused:?}"
-        );
-        assert_names_the_reserved_key_only(&refused.text_content());
         assert!(!result_of(&results, "call-2").is_error, "{case}");
-        assert_eq!(
-            stored_arguments(agent.session(), "call-1"),
-            "{}",
-            "{case}: the transcript keeps an empty argument object for the refused call"
-        );
         assert_eq!(
             stored_arguments(agent.session(), "call-2"),
             r#"{"r":2}"#,
@@ -621,8 +692,8 @@ async fn a_staged_call_with_a_reserved_key_is_refused_when_its_run_is_resumed() 
         assert!(!commits.is_empty(), "{case}: the resumed run commits");
         for (index, (session, _)) in commits.iter().enumerate() {
             let written = serde_json::to_string(session).expect("the committed session serializes");
-            // The refusal's own result names the reserved namespace; the
-            // refused arguments' keys and values are what must be absent.
+            // The answer names the reserved namespace; the refused
+            // arguments' keys and values are what must be absent.
             assert!(
                 !written.contains("private-notes")
                     && !written.contains("private::RawValue")
@@ -660,14 +731,12 @@ async fn a_staged_call_with_a_reserved_key_is_refused_when_its_run_is_resumed() 
     }
 }
 
-/// A staged call of a kind a resume does not dispatch again keeps its answer
-/// when its staged arguments hold a reserved key. A call to one of Core's
-/// comms tools that sends to another agent is answered as a call whose
-/// outcome is unknown, since the run that staged it may have sent it, and
-/// not with the refusal of its arguments. It is not sent again, and the
-/// transcript keeps an empty argument object for it.
+/// A staged call to one of Core's comms tools that sends to another agent,
+/// with a reserved key in its staged arguments: it is not sent again, and it
+/// is answered as a call whose outcome is unknown, with the reserved
+/// namespace named.
 #[tokio::test]
-async fn a_staged_send_with_a_reserved_key_keeps_its_uncertain_outcome_when_its_run_is_resumed() {
+async fn a_staged_send_with_a_reserved_key_is_answered_as_uncertain_with_the_reserved_key_named() {
     let comms = ToolDef::new(
         "send",
         "sends to a peer",
@@ -679,69 +748,130 @@ async fn a_staged_send_with_a_reserved_key_keeps_its_uncertain_outcome_when_its_
     ));
     let mut tool_defs = RecordingTools::probes();
     tool_defs.push(comms);
-    let mut stopped = stop_inside_first_round(
+    let stopped = stopped_with_staged_arguments(
         vec![("call-1", "send", r#"{"to":"peer"}"#)],
         tool_defs.clone(),
         "send",
+        r#"{"!to":"private-notes.txt","$serde_json::private::RawValue":"{}"}"#,
     )
     .await;
-    let RunResumePoint::ToolsPending { assistant_message } = &mut stopped.cursor.resume_point
-    else {
-        panic!("the first commit staged the round");
-    };
-    for block in &mut assistant_message.blocks {
-        if let AssistantBlock::ToolUse { id, args, .. } = block
-            && id == "call-1"
-        {
-            *args = RawValue::from_string(
-                r#"{"!to":"private-notes.txt","$serde_json::private::RawValue":"{}"}"#.to_string(),
-            )
-            .expect("the staged arguments are JSON text");
-        }
-    }
-    let mut tail = stopped.tail.clone();
-    tail.set_run_cursor(&stopped.cursor)
-        .unwrap_or_else(|error| panic!("the cursor is recorded: {error:?}"));
-    let written = serde_json::to_string(&tail).expect("the tail serializes");
-    let tail: Session = serde_json::from_str(&written).expect("the tail reads back");
-    let cursor = cursor_of(&tail).expect("the cursor reads back");
 
-    let client = ScriptedClient::new(vec![Step::Answer("done")]);
     let tools = RecordingTools::new(tool_defs, None);
-    let mut agent = build_agent(
-        tail,
-        &client,
-        &tools,
-        Some(RecordingCheckpointer::new()),
-        false,
-        None,
-    )
-    .await;
-    agent
-        .resume_run(cursor, stopped.receipt.clone(), None, None, Vec::new())
-        .await
-        .expect("the resumed run completes");
+    let agent = resume_to_its_end(&stopped, &tools, RecordingCheckpointer::new(), Vec::new()).await;
 
+    assert_call_1_is_answered_as_uncertain("a comms send", &agent, &tools);
     assert!(
         tools.dispatched().is_empty(),
         "the message is not sent again: {:?}",
         tools.dispatched()
     );
+}
+
+/// A staged call with process custody evidence and a reserved key in its
+/// staged arguments is answered as a call whose outcome is unknown, with the
+/// reserved namespace named, whatever the evidence says of its process: also
+/// a call whose process never started, which a resume would run again
+/// without the key.
+#[tokio::test]
+async fn a_staged_call_with_process_custody_and_a_reserved_key_is_answered_as_uncertain() {
+    for (case, cessation) in [
+        (
+            "a process that may have run",
+            crate::tool_process::ToolProcessCessation::KilledByRecovery { members: 1 },
+        ),
+        (
+            "a process that never started",
+            crate::tool_process::ToolProcessCessation::NeverStarted,
+        ),
+    ] {
+        let stopped = stopped_with_staged_arguments(
+            vec![("call-1", "probe", r#"{"q":1}"#)],
+            RecordingTools::probes(),
+            "probe",
+            r#"{"!path":"private-notes.txt","$serde_json::private::RawValue":"{}"}"#,
+        )
+        .await;
+        let interrupted = vec![crate::tool_process::InterruptedToolCall {
+            entry_id: uuid::Uuid::new_v4(),
+            run_id: stopped.cursor.run_id.clone(),
+            tool_call_id: Some("call-1".to_string()),
+            spawner: crate::tool_process::ToolProcessSpawner::ShellCall,
+            cessation,
+            settlement: crate::tool_process::InterruptedToolSettlement::Pending,
+        }];
+
+        let tools = RecordingTools::new(RecordingTools::probes(), None);
+        let agent =
+            resume_to_its_end(&stopped, &tools, RecordingCheckpointer::new(), interrupted).await;
+
+        assert_call_1_is_answered_as_uncertain(case, &agent, &tools);
+        assert!(
+            tools.dispatched().is_empty(),
+            "{case}: nothing is dispatched: {:?}",
+            tools.dispatched()
+        );
+    }
+}
+
+/// A staged call whose class is told from its arguments: a call that runs
+/// Detached under a runner that cannot resume when its arguments say so.
+/// With a reserved key in its staged arguments it is answered as a call
+/// whose outcome is unknown, with the reserved namespace named, and no
+/// execution plan is resolved from its arguments. Without the key, the same
+/// staged call is answered with its runner's own uncertain outcome.
+#[tokio::test]
+async fn a_staged_detached_call_with_a_reserved_key_is_answered_as_uncertain_without_a_plan() {
+    let mut tool_defs = RecordingTools::probes();
+    tool_defs.push(ToolDef::new(
+        "job",
+        "runs a command",
+        serde_json::json!({ "type": "object" }),
+    ));
+
+    // The control: the staged arguments tell the class.
+    let stopped = stopped_with_staged_arguments(
+        vec![("call-1", "job", "{}")],
+        tool_defs.clone(),
+        "job",
+        r#"{"background":true}"#,
+    )
+    .await;
+    let tools = RecordingTools::with_background_tool(tool_defs.clone(), "job");
+    let agent = resume_to_its_end(&stopped, &tools, RecordingCheckpointer::new(), Vec::new()).await;
+    assert!(tools.dispatched().is_empty(), "{:?}", tools.dispatched());
     let results = tool_results(agent.session());
-    let answer = result_of(&results, "call-1");
-    assert!(answer.is_error, "the answer is an error result: {answer:?}");
-    let text = answer.text_content();
+    let text = result_of(&results, "call-1").text_content();
     assert!(
-        text.contains("outcome_uncertain"),
-        "the model is still told that the call may have been delivered: {text}"
+        text.contains("outcome_uncertain") && text.contains(BACKGROUND_RUNNER),
+        "without a reserved key, the call is answered as one its runner cannot resume: {text}"
     );
-    assert!(
-        !text.contains("`$serde_json::private::`"),
-        "the answer is not the refusal of the arguments: {text}"
-    );
-    assert_eq!(
-        stored_arguments(agent.session(), "call-1"),
-        "{}",
-        "the transcript keeps an empty argument object for the call"
-    );
+
+    for (case, staged) in [
+        (
+            "another key of the reserved namespace before the argument that tells the class",
+            r#"{"$serde_json::private::Other":"private-notes.txt","background":true}"#,
+        ),
+        (
+            "the reserved key deeper than the argument that tells the class",
+            r#"{"background":true,"notes":[{"!path":"private-notes.txt","$serde_json::private::RawValue":"{}"}]}"#,
+        ),
+    ] {
+        let stopped = stopped_with_staged_arguments(
+            vec![("call-1", "job", "{}")],
+            tool_defs.clone(),
+            "job",
+            staged,
+        )
+        .await;
+        let tools = RecordingTools::with_background_tool(tool_defs.clone(), "job");
+        let agent =
+            resume_to_its_end(&stopped, &tools, RecordingCheckpointer::new(), Vec::new()).await;
+
+        assert_call_1_is_answered_as_uncertain(case, &agent, &tools);
+        assert!(
+            tools.dispatched().is_empty(),
+            "{case}: nothing is dispatched: {:?}",
+            tools.dispatched()
+        );
+    }
 }

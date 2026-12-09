@@ -4966,7 +4966,7 @@ mod tests {
             mob_id: mob_id.to_string(),
             member: member.to_string(),
             peer_name: peer_name.to_string(),
-            peer_id: contact.peer_id.clone(),
+            peer_id: contact.peer_id,
             peer_address: contact.address.clone(),
             contact,
         }

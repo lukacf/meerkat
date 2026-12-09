@@ -569,9 +569,12 @@ These are ledger facts, not wake instructions. WorkGraph owns no timer.
 The facts of a write are derived from what its item is joined to. `item_ready`
 is decided by the edges that end at the item and the items they start from,
 its blockers and its children; a close also judges each parent of the item,
-by that parent's own children and blockers. The SQLite store reads those by
-key inside the write's transaction and reads no other item or edge of the
-namespace: a write does not cost more with the finished work its namespace
+by that parent's own children and blockers. The SQLite store reads those
+inside the write's transaction and decodes no other item or edge of the
+namespace. The key of each edge of the namespace is still passed over, once
+for each write and once more for each parent at a close: the edge table is
+keyed by an edge's kind and start, and the edges that end at an item are found
+by that pass. A write does not cost more with the finished items its namespace
 keeps, and a stored record that the build cannot decode fails a write only
 where the write is joined to it or would end the work of the namespace. What
 a write is joined to is read whole: a write of a parent reads each of its

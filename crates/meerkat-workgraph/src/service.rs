@@ -2468,8 +2468,30 @@ impl WorkGraphService {
 
     /// The body of [`Self::ready_page`]: the page and, when `targets` asks
     /// for them, the targets of its items from the same namespace
-    /// observation, one per item in the page's order.
+    /// observation, one per item in the page's order. A reader an audience
+    /// could hide something from reads the page as a reader of every
+    /// audience does, plain mark included, where the store then says that
+    /// it never held an audience ([`Self::read_unjudged_first`]), and is
+    /// judged otherwise.
     async fn read_ready_page(
+        &self,
+        filter: ReadyWorkFilter,
+        targets: ItemTargetsRead,
+    ) -> Result<(WorkGraphItemsResponse, Vec<WorkItemTargets>), WorkGraphError> {
+        let unjudged = self
+            .read_unjudged_first(|every| {
+                let filter = filter.clone();
+                async move { every.read_ready_page_judged(filter, targets).await }
+            })
+            .await?;
+        match unjudged {
+            Some(answer) => answer,
+            None => self.read_ready_page_judged(filter, targets).await,
+        }
+    }
+
+    /// [`Self::read_ready_page`] for the reader this service's grant names.
+    async fn read_ready_page_judged(
         &self,
         filter: ReadyWorkFilter,
         targets: ItemTargetsRead,
@@ -2627,8 +2649,36 @@ impl WorkGraphService {
     /// `filter` selects most recently updated first, after `cursor` and cut
     /// at `limit`, with their edges, attention bindings and ready ids; and,
     /// when `targets` asks for them, the targets of those items from the
-    /// same observation, one per item in the snapshot's order.
+    /// same observation, one per item in the snapshot's order. A reader an
+    /// audience could hide something from reads it as a reader of every
+    /// audience does, with the observation's own mark, where the store then
+    /// says that it never held an audience
+    /// ([`Self::read_unjudged_first`]), and is judged otherwise.
     async fn observe_snapshot(
+        &self,
+        filter: &WorkGraphSnapshotFilter,
+        cursor: Option<&PageCursor<UpdatedKey>>,
+        limit: usize,
+        targets: ItemTargetsRead,
+    ) -> Result<(WorkGraphSnapshot, Vec<WorkItemTargets>), WorkGraphError> {
+        let unjudged = self
+            .read_unjudged_first(|every| async move {
+                every
+                    .observe_snapshot_judged(filter, cursor, limit, targets)
+                    .await
+            })
+            .await?;
+        match unjudged {
+            Some(answer) => answer,
+            None => {
+                self.observe_snapshot_judged(filter, cursor, limit, targets)
+                    .await
+            }
+        }
+    }
+
+    /// [`Self::observe_snapshot`] for the reader this service's grant names.
+    async fn observe_snapshot_judged(
         &self,
         filter: &WorkGraphSnapshotFilter,
         cursor: Option<&PageCursor<UpdatedKey>>,
@@ -4440,7 +4490,29 @@ impl WorkGraphService {
 
     /// The public events after the filter's `after_seq`, in sequence order,
     /// cut at its `limit`. See [`Self::events_page`] for the continuation.
+    ///
+    /// A reader an audience could hide something from reads them as a
+    /// reader of every audience does, in one read of the store cut at the
+    /// limit, where the store then says that it never held an audience
+    /// ([`Self::read_unjudged_first`]), and is judged otherwise.
     pub async fn events(
+        &self,
+        filter: WorkGraphEventFilter,
+    ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
+        let unjudged = self
+            .read_unjudged_first(|every| {
+                let filter = filter.clone();
+                async move { every.events_judged(filter).await }
+            })
+            .await?;
+        match unjudged {
+            Some(answer) => answer,
+            None => self.events_judged(filter).await,
+        }
+    }
+
+    /// [`Self::events`] for the reader this service's grant names.
+    async fn events_judged(
         &self,
         filter: WorkGraphEventFilter,
     ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
@@ -4454,7 +4526,29 @@ impl WorkGraphService {
     /// that continues it (the last returned `seq`) and the ledger's
     /// `event_high_water_mark`. It reads one event past the page to tell
     /// whether the page ended early.
+    ///
+    /// A reader an audience could hide something from reads the page and
+    /// its mark as a reader of every audience does where the store then
+    /// says that it never held an audience
+    /// ([`Self::read_unjudged_first`]), and is judged otherwise.
     pub async fn events_page(
+        &self,
+        filter: WorkGraphEventFilter,
+    ) -> Result<WorkGraphEventsResponse, WorkGraphError> {
+        let unjudged = self
+            .read_unjudged_first(|every| {
+                let filter = filter.clone();
+                async move { every.events_page_judged(filter).await }
+            })
+            .await?;
+        match unjudged {
+            Some(answer) => answer,
+            None => self.events_page_judged(filter).await,
+        }
+    }
+
+    /// [`Self::events_page`] for the reader this service's grant names.
+    async fn events_page_judged(
         &self,
         filter: WorkGraphEventFilter,
     ) -> Result<WorkGraphEventsResponse, WorkGraphError> {
@@ -4510,7 +4604,31 @@ impl WorkGraphService {
     /// events is refused with [`WorkGraphError::UnsupportedBackend`]: it is
     /// never answered in part. `exclude_own` is also refused by a service
     /// value with no bound caller.
+    ///
+    /// A reader an audience could hide something from reads the feed and
+    /// its mark as a reader of every audience does where the store then
+    /// says that it never held an audience
+    /// ([`Self::read_unjudged_first`]), and is judged otherwise.
     pub async fn events_page_in_feed(
+        &self,
+        filter: WorkGraphEventFilter,
+        feed: &WorkGraphFeedFilter,
+    ) -> Result<WorkGraphFeedPage, WorkGraphError> {
+        let unjudged = self
+            .read_unjudged_first(|every| {
+                let filter = filter.clone();
+                async move { every.events_page_in_feed_judged(filter, feed).await }
+            })
+            .await?;
+        match unjudged {
+            Some(answer) => answer,
+            None => self.events_page_in_feed_judged(filter, feed).await,
+        }
+    }
+
+    /// [`Self::events_page_in_feed`] for the reader this service's grant
+    /// names.
+    async fn events_page_in_feed_judged(
         &self,
         filter: WorkGraphEventFilter,
         feed: &WorkGraphFeedFilter,
@@ -4521,7 +4639,7 @@ impl WorkGraphService {
                     self.store.kind().to_string(),
                 ));
             }
-            let page = self.events_page(filter).await?;
+            let page = self.events_page_judged(filter).await?;
             return Ok(WorkGraphFeedPage::new(
                 page.events
                     .into_iter()

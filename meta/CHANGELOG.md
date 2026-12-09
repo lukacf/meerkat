@@ -1000,6 +1000,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     import the pack again.
   - A draft made from a running mob's flow or profile carries none of
     these keys, as before.
+  - Not carried yet, inside what the editor writes itself: the supervisor
+    bridge endpoint of an external backend
+    (`[backend.external.supervisor_bridge]`), a flow node's
+    `failure_policy` (on a step, a step node of a frame and a repeat node;
+    without it the node escalates, so a failure the pack tolerated fails
+    the run), a skill source no profile lists (`[skills.<id>]`), and the
+    flow's own id, which is written as `main`. An export or a deploy from
+    the editor drops the first three without a diagnostic and renames the
+    flow. Add what is lost to the exported `mob.toml`, give the flow its
+    id back there if a caller runs it by that id, and deploy from that
+    file.
   - A model that only the pack defines is no entry of the editor's model
     catalog: a member that runs it keeps its `unknown_model_ref` warning.
     See [Authoring model](docs/guides/flow-editor.mdx#authoring-model).

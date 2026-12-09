@@ -1416,3 +1416,217 @@ async fn a_member_in_a_run_is_answered_only_the_tool_record_its_runtime_wrote() 
     );
     Ok(())
 }
+
+/// A tool record written before a build of the identity's member was
+/// prepared is not what the member offers once it is built again, so it is
+/// no answer for that member in a run: the preparation of a build drops what
+/// the runtime remembered, and the report of that build is remembered anew.
+/// The store keeps the earlier record meanwhile, as `resolved_tools` answers
+/// it for a dormant member.
+#[tokio::test]
+async fn a_record_written_before_the_members_latest_build_is_not_answered_for_a_member_in_a_run()
+-> TestResult {
+    let alice = identity("personal:alice");
+    let core = Arc::new(HoldingCore::default());
+    let (runtime, _registry) = runtime_with(&core, None).await?;
+    // A composition without an agent customizer: the preparation publishes
+    // nothing, so only the build itself can change what is remembered.
+    let preparer = IdentityBuildPreparer::new(false);
+    preparer.bind(&runtime, None).await;
+    let session = SessionId::new();
+
+    // The member's first build: prepared, built, reported.
+    let prepared = preparer
+        .prepare_identity_member(
+            &member_of(&alice),
+            alice.clone(),
+            Some(Arc::clone(&runtime)),
+            management(MemberIdentityManagement::CommandDriven),
+        )
+        .await;
+    assert_eq!(prepared, Ok(MemberBuildPrepared::Prepared));
+    preparer
+        .record_member_build(
+            &member_of(&alice),
+            session.clone(),
+            vec!["search".to_string()],
+        )
+        .await;
+    let first = runtime
+        .tool_record_of_session(&alice, &session)
+        .ok_or("the report of the member's build is remembered")?;
+    assert_eq!(first.tools, ["search".to_string()]);
+
+    // The member is built again on the session it keeps. Until that build
+    // is reported, the record of the build before is no answer.
+    let prepared = preparer
+        .prepare_identity_member(
+            &member_of(&alice),
+            alice.clone(),
+            Some(Arc::clone(&runtime)),
+            management(MemberIdentityManagement::CommandDriven),
+        )
+        .await;
+    assert_eq!(prepared, Ok(MemberBuildPrepared::Prepared));
+    assert_eq!(
+        runtime.tool_record_of_session(&alice, &session),
+        None,
+        "the record was written before the member's latest build was prepared"
+    );
+    assert_eq!(
+        runtime.last_built_tools(&alice).await?,
+        Some(first.clone()),
+        "the store keeps the record of the build before"
+    );
+
+    preparer
+        .record_member_build(
+            &member_of(&alice),
+            session.clone(),
+            vec!["search".to_string(), "lookup".to_string()],
+        )
+        .await;
+    let second = runtime
+        .tool_record_of_session(&alice, &session)
+        .ok_or("the report of the later build is remembered")?;
+    assert_eq!(second.tools, ["lookup".to_string(), "search".to_string()]);
+    assert_eq!(second.record_revision, first.record_revision + 1);
+    Ok(())
+}
+
+/// A runtime over `core` with a customizer, a preparer that publishes tools
+/// bound to it, and `alice`'s member live on a session, built held: the
+/// preparer answered its build `HoldUntilReleased` before the composition,
+/// and Core staged the hold. The composition has not run.
+async fn held_before_the_composition(
+    core: &Arc<HoldingCore>,
+    alice: &AgentIdentity,
+) -> Result<
+    (
+        Arc<IdentityRuntime>,
+        Arc<CustomizerToolRegistry>,
+        Arc<IdentityBuildPreparer>,
+        SessionId,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let session = SessionId::new();
+    bind_live(
+        &core.core,
+        alice,
+        &meerkat_mob::ProfileName::from("personal"),
+        1,
+        Some(session.clone()),
+    )?;
+    let (runtime, registry) =
+        runtime_with(core, Some(Arc::new(CountingCustomizer::default()))).await?;
+    let preparer = IdentityBuildPreparer::new(true);
+    preparer.bind(&runtime, None).await;
+    let prepared = preparer
+        .prepare_identity_member(
+            &member_of(alice),
+            alice.clone(),
+            Some(Arc::clone(&runtime)),
+            management(MemberIdentityManagement::CommandDriven),
+        )
+        .await;
+    assert_eq!(prepared, Ok(MemberBuildPrepared::HoldUntilReleased));
+    core.stage_hold(&member_of(alice));
+    Ok((runtime, registry, preparer, session))
+}
+
+/// A tool record written before the member's customizer tools were published
+/// does not list them, so it is no answer for that member in a run: the
+/// publication drops what the runtime remembered. Here a warm of the held
+/// member wrote its record before the composition published its tools. The
+/// publication of a held member's tools writes the record anew before it
+/// releases the hold; in this row that read of the member's live tools fails
+/// (the preparer has no session service), so nothing is remembered once the
+/// member may run, and the store keeps the earlier record.
+#[tokio::test]
+async fn a_record_written_before_the_members_tools_were_published_is_not_answered_for_a_member_in_a_run()
+-> TestResult {
+    let alice = identity("personal:alice");
+    let core = Arc::new(HoldingCore::default());
+    let (runtime, registry, _preparer, session) =
+        held_before_the_composition(&core, &alice).await?;
+
+    // What a warm of the held member writes: its tools as they are before
+    // the customizer's are published.
+    let before = runtime
+        .write_built_tools(&alice, &session, vec!["search".to_string()])
+        .await?;
+    assert_eq!(
+        runtime.tool_record_of_session(&alice, &session),
+        Some(before.clone()),
+        "the record the runtime wrote is remembered"
+    );
+
+    // The composition publishes the member's tools and releases its hold.
+    runtime
+        .register(spec(&alice))
+        .await
+        .expect("the identity registers");
+    runtime.compose_member_builds().await;
+    assert_eq!(
+        registry.ensure(&alice).generation(),
+        1,
+        "the composition published the member's tools"
+    );
+    assert_eq!(core.released(), vec![member_of(&alice).to_string()]);
+    assert_eq!(
+        runtime.tool_record_of_session(&alice, &session),
+        None,
+        "the record was written before the member's tools were published"
+    );
+    assert_eq!(
+        runtime.last_built_tools(&alice).await?,
+        Some(before),
+        "the read before the release failed, so the store keeps the earlier record"
+    );
+    Ok(())
+}
+
+/// The report of a build that was held for unpublished tools is written to
+/// the member's tool record and never remembered: Core read the member's
+/// tools for it at a time the runtime does not know, which may be before
+/// they were published. Here the report arrives after the composition
+/// published the member's tools and released its hold.
+#[tokio::test]
+async fn the_report_of_a_build_held_for_unpublished_tools_is_not_answered_for_a_member_in_a_run()
+-> TestResult {
+    let alice = identity("personal:alice");
+    let core = Arc::new(HoldingCore::default());
+    let (runtime, _registry, preparer, session) =
+        held_before_the_composition(&core, &alice).await?;
+    runtime
+        .register(spec(&alice))
+        .await
+        .expect("the identity registers");
+    runtime.compose_member_builds().await;
+    assert_eq!(core.released(), vec![member_of(&alice).to_string()]);
+
+    preparer
+        .record_member_build(
+            &member_of(&alice),
+            session.clone(),
+            vec!["search".to_string()],
+        )
+        .await;
+    assert_eq!(
+        runtime.tool_record_of_session(&alice, &session),
+        None,
+        "the report's tools may have been read before the member's tools were published"
+    );
+    let stored = runtime
+        .last_built_tools(&alice)
+        .await?
+        .ok_or("the report is written to the member's tool record")?;
+    assert_eq!(stored.tools, ["search".to_string()]);
+    assert_eq!(
+        core.released().len(),
+        1,
+        "the late report releases nothing again"
+    );
+    Ok(())
+}

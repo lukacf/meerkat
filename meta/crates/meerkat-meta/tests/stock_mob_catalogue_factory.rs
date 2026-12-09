@@ -666,6 +666,16 @@ async fn explicit_local_profile_has_exact_catalogues_and_additive_factory_call_c
     // baseline's fixed helper and this production session-bound helper must
     // produce the same vocabulary before claiming comparable counts.
     compare_baseline("inline-false-false-0.json", &full_default_offering);
+    // Finish both default layouts and release this fixed-name mob before the
+    // opted-in fixture registers the same supervisor name.
+    let (before, default_offering) = session_bound_factory_round(&default, 0, false).await;
+    let mut default_actor = default.handle.actor_task_watch();
+    default.handle.destroy().await.unwrap();
+    assert_eq!(
+        default_actor.wait().await,
+        meerkat_mob::MobActorTaskWait::Returned,
+        "the previous actor releases its supervisor route before reusing the mob name"
+    );
     let opted = Stock::from_profile_mode(Some("deferred")).await;
     let (_, full_opted_offering) = session_bound_factory_round(&opted, 0, true).await;
     let full_default: Vec<Arc<ToolDef>> = serde_json::from_slice(&full_default_offering).unwrap();
@@ -692,8 +702,6 @@ async fn explicit_local_profile_has_exact_catalogues_and_additive_factory_call_c
 
     // Measure the same first tool round with genuinely inline-only sources in
     // both modes. Full-stock WorkGraph discovery is checked separately above.
-    let (before, default_offering) = session_bound_factory_round(&default, 0, false).await;
-    default.handle.destroy().await.unwrap();
     let mut reads = Vec::new();
     for levels in 0..=6 {
         let (count, offering) = session_bound_factory_round(&opted, levels, false).await;

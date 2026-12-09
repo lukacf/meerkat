@@ -227,6 +227,29 @@ describe("MetaBuilder.agentMemory()", () => {
     });
   });
 
+  it("passes a stage's guidance through as given", () => {
+    const guidance = "Delivery dates belong in the order system, not in memory.";
+    const distiller = Meta.builder();
+    distiller.agentMemory({ distiller: { guidance } });
+    assert.deepEqual(distiller._config.agentMemoryConfig, {
+      distiller: { guidance },
+    });
+
+    const steward = Meta.builder();
+    steward.agentMemory({ steward: { guidance } });
+    assert.deepEqual(steward._config.agentMemoryConfig, {
+      steward: { guidance },
+    });
+
+    // A stage block without the key sends none.
+    const unset = Meta.builder();
+    unset.agentMemory({ distiller: { enabled: true }, steward: { enabled: true } });
+    assert.deepEqual(unset._config.agentMemoryConfig, {
+      distiller: { enabled: true },
+      steward: { enabled: true },
+    });
+  });
+
   it("passes the steward promotion gate through as promotion_gate", () => {
     const builder = Meta.builder();
     builder.agentMemory({

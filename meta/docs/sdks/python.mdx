@@ -2185,7 +2185,8 @@ when you return another id, and clearing the field changes nothing: the
 build stays on the session it was given. Leave it as it arrived unless the
 build is to resume a session. A builder can leave `additional_instructions`
 empty when `resume_session_id` is set: a resumed build ignores them, and the
-gateway logs a warning each time they are returned.
+gateway logs a warning each time they are returned. To update the existing conversation instead, see
+[Changing instructions on an existing conversation](https://docs.rkat.ai/reference/session-contracts#changing-instructions-on-an-existing-conversation).
 
 meerkat sets the fork lineage on the build that seats a durable fork
 (`fork_off` children, `fork_member` children, local council participants) and

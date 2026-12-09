@@ -505,7 +505,9 @@ too. Among the causes, each with its way out:
 - **The record has a format this build does not know** and is of the same
   boot (a later release wrote it, and the deployment went back to this
   one). Start the later release once to settle it, or confirm that the
-  process is gone and remove the file.
+  process is gone and remove the file. Where such a record is of another
+  boot it does not hold the member back: it is removed and nothing is kept
+  of it, so the member's interrupted command is run again.
 - **The kernel gives no exit notification** (Linux before 5.3, or a
   seccomp profile that blocks `pidfd_open`) and the command's group still
   runs. Nothing is signalled. End the group by hand and remove the record,
@@ -534,7 +536,8 @@ member's interrupted command is run again.
   run again.
 - **Another boot or another host.** A record names processes of one boot
   of one host. A start that finds a record of another boot signals nothing;
-  it does not run the command again, and tells the model. If the directory
+  where the record's format is one this build knows, it does not run the
+  command again, and tells the model. If the directory
   was moved to another host while the first host still ran the command,
   the command keeps running there. A copy that leaves
   `tool_process_custody` behind carries no record, and the command is run

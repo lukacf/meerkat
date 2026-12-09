@@ -661,6 +661,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     [When a record cannot be settled](docs/guides/deployment.mdx#when-a-record-cannot-be-settled)
     lists every cause and the way out of each. Removing a record's file is
     the last resort: the member's interrupted command is then run again.
+  - A record of another boot (after a reboot, or a state directory moved to
+    another host) is settled without a signal: the command is not run
+    again, and the model is told.
   - Going back is safe for the directory: a 0.9.21 stdio gateway does not
     read it and leaves it as it is.
 

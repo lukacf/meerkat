@@ -241,57 +241,58 @@ them.
   whose arguments are not an object and cannot be dispatched.
 
 - `meerkat-skills`: two skills of one plugin can read one shared Markdown
-  document under their own keys, with no copy of it in either skill. It is
-  an API for a host written in Rust that builds its own
-  `FilesystemSkillSource`: `with_shared_document` takes a
-  `SharedSkillDocument::new(plugin_root, document, skills)`, which states
-  the plugin root (an absolute path), one document by its path inside that
-  root, and the names of the skills that may read it. Each named skill the
-  source loads then lists the document through `skill_list_resources` as
-  `shared/<document>` and reads it through `skill_read_resource` by that
-  path. A skill's own resources are listed under `references/`, so the two
-  names cannot collide; the declaration serves nothing of a skill's own
-  directory and takes nothing from it. The grant is exact. A skill the
-  declaration does not name, of the same source or of another, answers what
-  it answered before. Only the listed path reads the document, compared as
-  it is written: no other file of the plugin is served, and the document's
-  location relative to the skill (a path with `..`) stays refused. Each
-  named skill is judged by where its own directory lies: it must be the
-  declared plugin root or lie below it, read from the directories themselves
-  (device and inode) and not from the text of the two paths, so the source
-  may be built over a directory inside the plugin root, over the root itself
-  or over one above it. The plugin root is opened by the declared path, so a
-  link in that path is followed; below the root none is, so what is read is
-  always a regular file inside the plugin root, and a document that is a
-  link, or that lies behind a directory that is a link, is not served,
-  wherever the link leads. The declaration names a path, not a content:
-  whoever can write under the plugin root decides what is read, and a hard
-  link to a file elsewhere cannot be told from a file. A source that judges
-  links by untrusted paths (`with_untrusted_targets`) serves no shared
-  document when those name the plugin root with what is under it, or the
-  document. A declared path with `..`, `.`, an empty part or a backslash,
-  one that does not end in a `.md` file name, and a plugin root that is not
-  absolute are refused when the declaration is built. Several declarations
-  may be made on one source; the same root and document declared again add
-  their skills, and `with_shared_document` refuses, with an error, a
-  declaration that would give a skill one listed name for two files or more
-  than `MAX_SKILL_RESOURCES` (64) shared documents. A declared document that
-  is not served (missing, no regular file, behind a link, the skill outside
-  the plugin root) is left out of the listing with a warning in the log, and
-  its read answers an error that names the cause; the skill's own resources,
-  its other shared documents, the other skills and the other sources answer
-  as before, and a skill named only in declarations whose documents are all
-  left out answers an empty listing. A read keeps the bounds of a read of a
-  skill's own resource: `MAX_SKILL_RESOURCE_BYTES` (256 KiB) of UTF-8.
-  Nothing is remembered between calls and nothing is stored with a session:
-  a resumed, rebuilt or forked session is served what its host's source
-  declares. The declaration is off by default and nothing else switches it
-  on: no configuration field, no marker in `SKILL.md`, and no CLI, REST,
-  JSON-RPC, MCP server or Web surface calls it, so a deployment of those,
-  and a Meta gateway, serves no filesystem skill resource, as before. A
-  source built without the declaration answers every call as before. On a
-  target that is neither Unix nor wasm32 nothing is served. See "Filesystem
-  skill resources" in `docs/guides/skills.mdx`.
+  document under their own keys, with no copy of it in either skill. The
+  declaration is made in Rust on a `FilesystemSkillSource`, by
+  `declare_shared_document` or, in a builder chain, `with_shared_document`.
+  It takes a `SharedSkillDocument::new(plugin_root, document, skills)`,
+  which states the plugin root (an absolute path), one document by its path
+  inside that root, and the names of the skills that may read it. Each
+  named skill the source loads then lists the document through
+  `skill_list_resources` as `shared/<document>` and reads it through
+  `skill_read_resource` by that path. A skill's own resources are listed
+  under `references/`, so the two names cannot collide; the declaration
+  serves nothing of a skill's own directory and takes nothing from it. The
+  grant is exact. A skill the declaration does not name, of the same source
+  or of another, answers what it answered before. Only the listed path
+  reads the document, compared as it is written: no other file of the
+  plugin is served, and the document's location relative to the skill (a
+  path with `..`) stays refused. Each named skill is judged by where its
+  own directory lies: it must be the declared plugin root or lie below it,
+  read from the directories themselves (device and inode) and not from the
+  text of the two paths, so the source may be built over a directory inside
+  the plugin root, over the root itself or over one above it. The plugin
+  root is opened by the declared path, so a link in that path is followed;
+  below the root none is, so what is read is always a regular file inside
+  the plugin root, and a document that is a link, or that lies behind a
+  directory that is a link, is not served, wherever the link leads. The
+  declaration names a path, not a content: whoever can write under the
+  plugin root decides what is read, and a hard link to a file elsewhere
+  cannot be told from a file. A source that judges links by untrusted paths
+  (`with_untrusted_targets`) serves no shared document when those name the
+  plugin root with what is under it, or the document. A declared path with
+  `..`, `.`, an empty part or a backslash, one that does not end in a `.md`
+  file name, and a plugin root that is not absolute are refused when the
+  declaration is built. Several declarations may be made on one source; the
+  same root and document declared again add their skills, and a declaration
+  that would give a skill one listed name for two files, or more than
+  `MAX_SKILL_RESOURCES` (64) shared documents, is refused with an error.
+  `declare_shared_document` leaves the source as it was when it refuses a
+  declaration; `with_shared_document` drops the source with the refusal. A
+  plugin root is compared as it is written when declarations are put
+  together, so declare a plugin root by one spelling. A declared document
+  that is not served (missing, no regular file, behind a link, the skill
+  outside the plugin root) is left out of the listing with a warning in the
+  log, and its read answers an error that names the cause; the skill's own
+  resources, its other shared documents, the other skills and the other
+  sources answer as before, and a skill named only in declarations whose
+  documents are all left out answers an empty listing. A read keeps the
+  bounds of a read of a skill's own resource: `MAX_SKILL_RESOURCE_BYTES`
+  (256 KiB) of UTF-8. Nothing is remembered between calls and nothing is
+  stored with a session: a resumed, rebuilt or forked session is served what
+  the source it is built over declares. A source on which no document is
+  declared answers every call as before. On a target that is neither Unix
+  nor wasm32 nothing is served. See "Filesystem skill resources" in
+  `docs/guides/skills.mdx`.
 
 - For a host: `SurfaceScheduleMobHost` (`meerkat`) has a new provided
   method, `member_keyed`, answered with `MobMemberNamed`. A mob host can

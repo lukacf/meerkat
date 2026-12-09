@@ -366,9 +366,8 @@ these implementations with `CompositeDispatcher`:
 
 Resource support depends on the source. The embedded source supports both
 tools for artifacts registered with the selected skill. A filesystem source
-serves only what the Rust host that builds it declares on it (see
-[Filesystem skill resources](#filesystem-skill-resources)); a filesystem
-repository resolved from `[[skills.repositories]]` serves no resources.
+serves what was declared on it when it was built, and nothing without a
+declaration (see [Filesystem skill resources](#filesystem-skill-resources)).
 
 All five implementations have `default_enabled: false`. A custom embedding must
 explicitly enable the desired names through `BuiltinToolConfig`. Current
@@ -383,16 +382,14 @@ skill introspection plus typed preload or `skill_refs` instead.
 
 ### Filesystem skill resources
 
-A filesystem source serves no resources until the host that builds it says
-which. Both declarations below are calls a host written in Rust makes on a
-`FilesystemSkillSource` it builds itself. No configuration key, no marker in
-`SKILL.md` and nothing an agent sends switches either on. Such a host
-composes the source into a `CompositeSkillSource`, hands it to
-`AgentFactory::skill_source`, and enables the two resource tools through
-`BuiltinToolConfig`. A stock `rkat`, REST, JSON-RPC or MCP server deployment,
-and a Meta gateway, build their filesystem sources from configuration: they
-serve no filesystem skill resource and are unchanged. Resources are served
-only for a skill the session may load, and only on Unix.
+A filesystem source serves no resources until a declaration says which.
+This section describes the two declarations as they are made in Rust, on
+the `FilesystemSkillSource`, by the code that builds it. A marker in
+`SKILL.md` is no declaration, and nothing an agent sends is one. A host
+that builds its own source composes it into a `CompositeSkillSource`, hands
+it to `AgentFactory::skill_source`, and enables the two resource tools
+through `BuiltinToolConfig`. Resources are served only for a skill the
+session may load, and only on Unix.
 
 **A skill's own resources.** `with_skill_resources(names)` lets each named
 skill list and read the Markdown files directly inside its own `references/`
@@ -472,11 +469,17 @@ when they name the plugin root with what is under it, or the document.
 
 Several declarations may be made on one source: for several documents, for
 several plugins, and for one skill more than once. The same plugin root and
-document declared again add their skills to those named before.
-`with_shared_document` refuses two kinds of declaration with an error: one
-that would give a skill one listed name for two files (the same document
-path under another plugin root), and one that would give a skill more than
-64 shared documents.
+document declared again add their skills to those named before. Two kinds
+of declaration are refused with an error: one that would give a skill one
+listed name for two files (the same document path under another plugin
+root), and one that would give a skill more than 64 shared documents.
+`with_shared_document` is the form for a builder chain, and a refusal there
+drops the source with it. `declare_shared_document` makes the same
+declaration on a source held by `&mut`: a refused declaration leaves the
+source as it was, so a host can declare in a loop and go on after a
+refusal. Declare a plugin root by one spelling: a root is compared as it is
+written when declarations are put together, so the same directory by another
+spelling is another root there.
 
 A declared document that is not served (it is missing, it is not a regular
 file, a link is on its path, the skill lies outside the plugin root) is left

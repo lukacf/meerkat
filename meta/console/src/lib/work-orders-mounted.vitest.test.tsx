@@ -58,7 +58,7 @@ const WAITING = {
 
 const REPO_B_TITLE = "Triage the backlog";
 
-function gateway(options: { features?: string[]; methods?: string[]; panelRuntimes?: unknown } = {}) {
+function gateway(options: { features?: string[]; methods?: string[]; panelRuntimes?: unknown; everyOrder?: unknown[] } = {}) {
   const commands: Array<{ command: string; params: Record<string, unknown>; launchDoor: unknown; target: unknown }> = [];
   const executeCommand = vi.fn(async (input: ConsoleCommandRequest) => {
     const params = input.params ?? {};
@@ -69,6 +69,8 @@ function gateway(options: { features?: string[]; methods?: string[]; panelRuntim
       case CONSOLE_COMMAND_NAMES.workOrderPending:
         return { command: input.command, accepted: true, result: { orders: [waiting], next_cursor: null } };
       case CONSOLE_COMMAND_NAMES.workOrderList:
+        // The list of every order of the team is asked in so many words, and names no side.
+        if (params.all === true) return { command: input.command, accepted: true, result: { orders: options.everyOrder ?? [], next_cursor: null } };
         return { command: input.command, accepted: true, result: { orders: params.mine === "acceptor" ? [waiting] : [], next_cursor: null } };
       case CONSOLE_COMMAND_NAMES.workOrderDecline:
         return { command: input.command, accepted: true, result: { outcome: "committed", receipt: { order_id: "order-1", step: "decision", order_version: 4, state: "declined" } } };
@@ -209,9 +211,19 @@ const sentTo = (twoRoot: TwoRootGateway, methods: string[]) =>
     const { expected_caller_scope: _scope, ...params } = request.params ?? {};
     return { method: request.method, params };
   });
-/** Decline the order that waits, with a note, and wait for the request. */
+/** Who offered an order and who took it, as its row says it. */
+const partiesOf = (row: HTMLElement | null) => row?.querySelector("[data-testid='work-order-parties']")?.textContent;
+/** The detail of the order that waits: its row is pressed where the detail is not open yet. */
+async function openWaiting() {
+  if (screen.queryByTestId("work-order-detail:order-1") === null) fireEvent.click(await screen.findByTestId("work-order:acceptor:order-1", undefined, PAGE));
+  return screen.findByTestId("work-order-detail:order-1", undefined, PAGE);
+}
+/** Decline the order that waits, in its detail, with a note, and wait for the request. */
 async function declineWaiting(note: string, sent: () => number) {
   const before = sent();
+  await openWaiting();
+  // No act is taken while the list is being read.
+  await waitFor(() => expect((screen.getByTestId("work-order-action:acceptor:order-1:decline") as HTMLButtonElement).disabled).toBe(false), PAGE);
   fireEvent.click(await screen.findByTestId("work-order-action:acceptor:order-1:decline", undefined, PAGE));
   fireEvent.change(await screen.findByTestId("work-order-decline-note:acceptor:order-1", undefined, PAGE), { target: { value: note } });
   fireEvent.click(screen.getByTestId("work-order-decline-send:acceptor:order-1"));
@@ -234,7 +246,8 @@ describe("the Work orders panel in the mounted app", () => {
     expect(screen.getByTestId("work-orders-panel") !== null).toBe(true);
     // A console of one team offers no choice of a team.
     expect(screen.queryByTestId("work-orders-team") === null).toBe(true);
-    // The three lists were asked of the launch mob's door, each in so many words, with nothing added.
+    // The caller's three lists were asked of the launch mob's door, each in so many words, with nothing added.
+    // The gateway names no feature of the list of every order to this caller, so that list is not asked.
     const reads = commands.filter((entry) => entry.command === CONSOLE_COMMAND_NAMES.workOrderPending || entry.command === CONSOLE_COMMAND_NAMES.workOrderList);
     expect(reads.map((entry) => [entry.command, entry.params])).toEqual([
       [CONSOLE_COMMAND_NAMES.workOrderPending, { role: "acceptor" }],
@@ -244,16 +257,21 @@ describe("the Work orders panel in the mounted app", () => {
     expect(reads.every((entry) => entry.launchDoor === true && entry.target === "meta/workgraph")).toBe(true);
     // The row leads with the work's title, and names the offerer by its title from the roster, never by its id.
     expect(row.querySelector(".work-orders__title")?.textContent).toBe("Review the release notes");
-    expect(row.querySelector(".work-orders__party-name")?.textContent).toBe("Scout, the reviewer");
+    expect(partiesOf(row)).toBe("Offered by Scout, the reviewer to you");
+    expect(row.textContent?.includes("mob/team/agent")).toBe(false);
+    // One list under the panel's one heading; the caller's own orders are all of it, so no filter for them is offered.
+    expect([...screen.getByTestId("work-orders-panel").querySelectorAll("h2, h3")].map((heading) => heading.textContent)).toEqual(["Work orders"]);
+    expect(screen.queryByTestId("work-orders-filter:mine") === null).toBe(true);
     // The offer that waits is shown once, where it waits.
     expect(document.querySelectorAll("[data-testid='work-order:acceptor:order-1']").length).toBe(1);
     // The console offers no work, though the gateway lists the method an agent's client offers with: no form, and no control of one.
     expect(screen.queryByTestId("work-order-offer") === null).toBe(true);
     expect(document.querySelectorAll("[data-testid^='work-order-offer']").length).toBe(0);
     expect(screen.getByTestId("work-orders-panel").querySelector("form[data-testid='work-order-offer']") === null).toBe(true);
-    // This host enforces no access control (its experience read names none), so every caller is an operator of it:
-    // the form that ends a work order by its id is there, with the read by id the gateway lists.
-    expect(screen.queryByTestId("work-orders:operator") !== null).toBe(true);
+    // The row opens the order's detail beside the list: who, how it stands, and what the caller may do.
+    const detail = await openWaiting();
+    expect(detail.querySelector("[data-testid='work-order-detail-parties']")?.textContent).toBe("Offered by Scout, the reviewer to you");
+    expect([...detail.querySelectorAll("[data-testid^='work-order-action:']")].map((button) => button.textContent)).toEqual(["Accept", "Decline"]);
     // Decline: the first click sends nothing, the form's button sends the decline.
     fireEvent.click(screen.getByTestId("work-order-action:acceptor:order-1:decline"));
     expect(commands.some((entry) => entry.command === CONSOLE_COMMAND_NAMES.workOrderDecline)).toBe(false);
@@ -269,6 +287,53 @@ describe("the Work orders panel in the mounted app", () => {
     expect(typeof declines[0]!.params.operation_key === "string" && (declines[0]!.params.operation_key as string).length > 0).toBe(true);
     expect(declines[0]!.launchDoor).toBe(true);
     expect((await screen.findByTestId("work-order-said-text:acceptor:order-1")).textContent).toBe("Declined.");
+  }, 20_000);
+
+  it("lists every order of the team beside the caller's own where the gateway names that feature to the caller, and shows who offered and who took each", async () => {
+    // An order between two agents: the signed-in person is no party of it.
+    const between = {
+      ...WAITING,
+      id: "order-9",
+      version: 6,
+      state: "accepted",
+      acceptor: { kind: "local", key: { kind: "agent", id: "mob/team/agent/clerk" }, seat: { mob_incarnation: "inc-1", member_generation: 4 } },
+      subject: { proposed: { title: "Count the vault", description: "Before the audit." } },
+      decisions: [
+        { step: "offer", input: "offer", actor: { party: WAITING.offerer, source: "mob_member" }, at: "2030-12-31T10:00:00Z" },
+        { step: "decision", input: "accept", actor: { party: { kind: "local", key: { kind: "agent", id: "mob/team/agent/clerk" } }, source: "mob_member" }, at: "2030-12-31T10:05:00Z" },
+      ],
+    };
+    const { transport, commands } = gateway({ features: ["work_orders.v1", "work_orders.all.v1"], everyOrder: [WAITING, between] });
+    render(<ConsoleApp baseUrl="" storageNamespace={`${NAMESPACE}/every-order`} transport={transport} />);
+    await settled();
+    await waitFor(() => expect(navEntry() !== null).toBe(true));
+    fireEvent.click(navEntry()!);
+    const row = await screen.findByTestId("work-order:operator:order-9");
+    // The caller's lists, then every order of the team: that read says `all`, names no side, and goes to the launch mob's door.
+    const reads = commands.filter((entry) => entry.command === CONSOLE_COMMAND_NAMES.workOrderPending || entry.command === CONSOLE_COMMAND_NAMES.workOrderList);
+    expect(reads.map((entry) => entry.params)).toEqual([{ role: "acceptor" }, { mine: "offerer" }, { mine: "acceptor" }, { all: true }]);
+    expect(reads.every((entry) => entry.launchDoor === true && entry.target === "meta/workgraph")).toBe(true);
+    // One list. The caller's own order is listed once, as its own; the agents' order names both agents, the names first.
+    expect([...document.querySelectorAll("[data-testid^='work-order:']")].map((listed) => listed.getAttribute("data-testid"))).toEqual(["work-order:acceptor:order-1", "work-order:operator:order-9"]);
+    expect(partiesOf(row)).toBe("Offered by Scout, the reviewer, taken by Clerk");
+    expect(row.querySelector(".work-orders__title")?.textContent).toBe("Count the vault");
+    expect(row.querySelector("[data-testid='work-order-state']")?.textContent).toBe("Accepted");
+    expect(row.textContent?.includes("mob/team/agent")).toBe(false);
+    // The caller's own orders are a part of the list: the filter for them is offered, and shows them alone.
+    fireEvent.click(screen.getByTestId("work-orders-filter:mine"));
+    expect([...document.querySelectorAll("[data-testid^='work-order:']")].map((listed) => listed.getAttribute("data-testid"))).toEqual(["work-order:acceptor:order-1"]);
+    fireEvent.click(screen.getByTestId("work-orders-filter:mine"));
+    // The detail of the agents' order: who, how it stands, the work and its history; the order's ids are technical details.
+    fireEvent.click(screen.getByTestId("work-order:operator:order-9"));
+    const detail = await screen.findByTestId("work-order-detail:order-9");
+    const valueOf = (testId: string) => detail.querySelector(`[data-testid='${testId}'] dd`)?.textContent;
+    expect([valueOf("work-order-detail-offerer"), valueOf("work-order-detail-acceptor")]).toEqual(["Scout, the reviewer", "Clerk"]);
+    expect(detail.querySelector("[data-testid='work-order-detail-work']")?.textContent?.includes("Before the audit.")).toBe(true);
+    expect([...detail.querySelectorAll("[data-testid='work-order-step'] .work-orders__step")].map((step) => step.textContent)).toEqual(["Scout, the reviewer offered the work", "Clerk accepted it"]);
+    // An operator answers no offer and closes nothing: the one act is the end of an accepted order whose holder may be gone, behind its second step.
+    expect([...detail.querySelectorAll("[data-testid^='work-order-action:']")].map((button) => button.textContent)).toEqual(["End it if the holder is gone"]);
+    // Opening and reading sent nothing but reads.
+    expect(commands.filter((entry) => entry.command.startsWith("workOrder")).every((entry) => entry.command === CONSOLE_COMMAND_NAMES.workOrderPending || entry.command === CONSOLE_COMMAND_NAMES.workOrderList)).toBe(true);
   }, 20_000);
 
   it("shows nothing of work orders in a pane kept from an earlier visit where the gateway no longer names the feature", async () => {
@@ -337,7 +402,7 @@ describe("the Work orders panel in the mounted app", () => {
       { method: "meta/workgraph/orders/list", params: { mine: "acceptor" } },
     ]);
     // The offerer is the launch team's reviewer, by its title there.
-    expect(screen.getByTestId("work-order:acceptor:order-1").querySelector(".work-orders__party-name")?.textContent).toBe("Launch reviewer");
+    expect(partiesOf(screen.getByTestId("work-order:acceptor:order-1"))).toBe("Offered by Launch reviewer to you");
 
     // The hosted team: every read names its mob.
     twoRoot.clear();
@@ -351,7 +416,7 @@ describe("the Work orders panel in the mounted app", () => {
       { method: "meta/workgraph/orders/list", params: { mine: "acceptor", mob_id: HOSTED_MOB } },
     ]);
     // Its own reviewer, by the title the hosted team's roster has for it.
-    expect(screen.getByTestId("work-order:acceptor:order-1").querySelector(".work-orders__party-name")?.textContent).toBe("Support reviewer");
+    expect(partiesOf(screen.getByTestId("work-order:acceptor:order-1"))).toBe("Offered by Support reviewer to you");
     // Its decline names its mob. The answer is lost: the console says that it does not know, and keeps the act's key.
     await declineWaiting("Not this week.", () => declines().length);
     const hostedDecline = declines()[0]!.params;
@@ -586,9 +651,7 @@ describe("the Work orders panel in the mounted app", () => {
     await waitingShown(LAUNCH_TITLE);
     const listReadsBefore = listReads();
     chooseTeam(SUPPORT_TEAM);
-    for (const list of ["pending", "offered", "taken"]) {
-      await waitFor(() => expect(screen.queryByTestId(`work-orders-refused-text:${list}`)?.textContent).toBe(NO_LEDGER), PAGE);
-    }
+    await waitFor(() => expect(screen.queryByTestId("work-orders-refused-text")?.textContent).toBe(NO_LEDGER), PAGE);
     expect(twoRoot.wakes()).toBe(1);
     // No frame is pushed: the refusal said that the team is awake, and the app read its lists for it.
     await hostedShownAs([SUPPORT_TEAM, TEAM_NAMES.hosted]);
@@ -612,8 +675,9 @@ describe("the Work orders panel in the mounted app", () => {
     await waitingShown(LAUNCH_TITLE);
     const listReadsBefore = listReads();
     chooseTeam(SUPPORT_TEAM);
-    // Its three lists say that they could not be read.
-    await waitFor(() => expect(screen.queryAllByText("These work orders could not be read.")).toHaveLength(3), PAGE);
+    // Its three lists were asked and none was answered: the panel says so once, in the list's place.
+    await waitFor(() => expect(screen.queryAllByText("These work orders could not be read.")).toHaveLength(1), PAGE);
+    expect(screen.queryByTestId("work-orders-error") !== null).toBe(true);
     expect(readsOfHosted()).toHaveLength(3);
     expect(teamPicker().value).toBe(SUPPORT_TEAM);
     // Nothing says that the team woke: the picker still calls it asleep, and the app read no list for it.
@@ -821,16 +885,17 @@ describe("the Work orders panel in the mounted app", () => {
   it("says of a hosted team without a work ledger what its reads answered, and offers no write there", async () => {
     const twoRoot = await startOnTwoTeams({ launch: [orderOf(LAUNCH_MOB, LAUNCH_TITLE)], hosted: "unavailable" });
     await waitingShown(LAUNCH_TITLE);
-    // The launch team has a ledger: an operator can end an order by its id.
-    expect(screen.queryByTestId("work-orders:operator") !== null).toBe(true);
+    // The launch team has a ledger: its order is listed, and can be answered.
+    await openWaiting();
+    expect(document.querySelectorAll("[data-testid^='work-order-action:']").length).toBe(2);
 
     twoRoot.clear();
     chooseTeam(SUPPORT_TEAM);
-    for (const list of ["pending", "offered", "taken"]) {
-      await waitFor(() => expect(screen.queryByTestId(`work-orders-refused-text:${list}`)?.textContent).toBe(NO_LEDGER), PAGE);
-    }
-    // The feature is the gateway's; this team's door has no ledger: nothing can be sent.
-    expect(screen.queryByTestId("work-orders:operator") === null).toBe(true);
+    // In the list's place, once: what the team's reads answered.
+    await waitFor(() => expect(screen.queryByTestId("work-orders-refused-text")?.textContent).toBe(NO_LEDGER), PAGE);
+    expect(screen.queryByTestId("work-orders-unavailable") !== null).toBe(true);
+    // The feature is the gateway's; this team's door has no ledger: nothing is listed, and nothing can be sent.
+    expect(document.querySelectorAll("[data-testid^='work-order:']").length).toBe(0);
     expect(document.querySelectorAll("[data-testid^='work-order-action:']").length).toBe(0);
     const asked = sentTo(twoRoot, twoRoot.requests.map((request) => request.method ?? "").filter((method) => method.startsWith("meta/workgraph/orders/")));
     expect(asked.map(({ method }) => method).sort()).toEqual(["meta/workgraph/orders/list", "meta/workgraph/orders/list", "meta/workgraph/orders/pending"]);
@@ -839,7 +904,7 @@ describe("the Work orders panel in the mounted app", () => {
     // The launch team is as it was.
     chooseTeam("");
     await waitingShown(LAUNCH_TITLE);
-    expect(screen.queryByTestId("work-orders:operator") !== null).toBe(true);
+    expect(screen.queryByTestId("work-orders-unavailable") === null).toBe(true);
   }, 120_000);
 
   it("titles an order's item only from the chosen team's own work graph: the launch team's items are not a hosted team's", async () => {

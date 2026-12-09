@@ -1,68 +1,80 @@
-/* The Work orders panel: the offers that wait for the caller and the
-   caller's own orders. */
+/* The Work orders panel: one list of the orders the gateway shows the
+   caller, and one order in a detail view beside it. */
 .work-orders {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  flex: 1 1 auto;
   min-width: 0;
+  min-height: 0;
 }
-.work-orders__section {
+.work-orders__main {
   display: flex;
   flex-direction: column;
-  gap: 6px;
   min-width: 0;
+  padding-bottom: var(--_cc-sp-8, 24px);
 }
-.work-orders__heading {
+/* A line or a notice that spans the panel above the list. */
+.work-orders__band { margin: var(--_cc-sp-4, 8px) var(--_cc-panel-pad-x) 0; }
+/* A line under the list. */
+.work-orders__foot { padding: var(--_cc-sp-4, 8px) var(--_cc-panel-pad-x) 0; }
+.work-orders__title { overflow-wrap: anywhere; }
+.work-orders__text {
   margin: 0;
   font-size: var(--_cc-panel-fs-body);
-  font-weight: 600;
+  line-height: 1.5;
   color: var(--_cc-foreground);
+  overflow-wrap: anywhere;
 }
-.work-orders__rows {
+.work-orders__note {
+  margin: 0;
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.4;
+  color: var(--_cc-foreground-meta);
+  overflow-wrap: anywhere;
+}
+/* Words of a party, shown as theirs: a result, a note. */
+.work-orders__quote {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 2px solid var(--_cc-border-strong);
+  border-radius: 0 var(--_cc-radius-sm) var(--_cc-radius-sm) 0;
+  background: var(--_cc-surface-soft);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--_cc-foreground);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.work-orders__history {
   display: flex;
   flex-direction: column;
+  gap: 8px;
   margin: 0;
   padding: 0;
   list-style: none;
-  border: 1px solid var(--_cc-border-soft);
-  border-radius: var(--_cc-radius-sm);
+  font-size: var(--_cc-panel-fs-body);
 }
-.work-orders__row {
+.work-orders__history li {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
   gap: 2px;
-  padding: 8px 10px;
   min-width: 0;
 }
-.work-orders__row + .work-orders__row { border-top: 1px solid var(--_cc-border-soft); }
-.work-orders__head,
-.work-orders__party {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
-}
-.work-orders__title {
-  font-size: var(--_cc-panel-fs-body);
-  font-weight: 600;
-  color: var(--_cc-foreground);
-}
-.work-orders__party-label,
-.work-orders__line--quiet {
-  color: var(--_cc-foreground-meta);
-}
-.work-orders__party,
-.work-orders__line {
+.work-orders__step { color: var(--_cc-foreground); overflow-wrap: anywhere; }
+.work-orders__when {
   font-size: var(--_cc-panel-fs-meta);
-  line-height: 1.4;
-  color: var(--_cc-foreground);
+  color: var(--_cc-foreground-meta);
+  font-variant-numeric: tabular-nums;
 }
-.work-orders__id { font-size: var(--_cc-panel-fs-meta); }
+/* What the caller may do to the order in the detail view: one block per
+   place it acts from. */
+.work-orders__blocks,
+.work-orders__actions,
 .work-orders__form {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   align-self: stretch;
   min-width: 0;
 }
@@ -73,3 +85,11 @@
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-meta);
 }
+/* A form's fields take the detail view's width. */
+.work-orders__field textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 64px;
+  resize: vertical;
+}
+.work-orders__field select { max-width: 100%; }

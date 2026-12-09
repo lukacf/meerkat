@@ -8067,12 +8067,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // Work orders: only where the gateway serves them to this caller. A
     // pane kept from an earlier visit shows nothing of them otherwise.
     if (target.kind === "workorders" && workOrdersShown) {
-      const door = consoleWorkOrderDoor({
-        readOnly: consoleReadOnly,
-        offer: workOrdersOffer,
-        accessEnforced: experience ? accessEnforcing : undefined,
-        callerCanAdminister: caller?.canAdminister,
-      });
+      const door = consoleWorkOrderDoor({ readOnly: consoleReadOnly, offer: workOrdersOffer });
       const team = workOrderTeam;
       // A shared console whose registry lists no team runtime has no team
       // to ask.
@@ -8102,29 +8097,33 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         />
       ) : null;
       return (
-        <PanelShell className="work-orders-panel" testId="work-orders-panel">
-          <PanelHeader title="Work orders" actions={teamControl} />
-          <PanelBody>
-            {teamsNote ? <p className="work-orders__line work-orders__line--quiet" data-testid="work-orders-team-note">{teamsNote}</p> : null}
-            <WorkOrdersTeamMount asleep={team.standing === "asleep" && !waking} onNotTheChoice={forgetWorkOrderTeamChoice}>
-            <WorkOrdersPanel
-              // One panel per team: its lists, its drafts and what it said are that team's.
-              key={team.key}
-              api={consoleWorkOrdersApi({
-                door,
-                offer: workOrdersOffer,
-                run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
-                team,
-              })}
-              // An owner's key names its mob: the roster reads it as the
-              // member of that mob, whichever team is shown.
-              memberTitle={(ownerId) => workOrderOwnerTitle(ownerId, agentDirectory)}
-              itemTitle={workOrderItemTitles(teamItems)}
-              actKeys={workOrderKeysOf(team.key)}
-            />
-            </WorkOrdersTeamMount>
-          </PanelBody>
-        </PanelShell>
+        <WorkOrdersTeamMount
+          asleep={team.standing === "asleep" && !waking}
+          onNotTheChoice={forgetWorkOrderTeamChoice}
+          // Nothing of a team that is not the person's choice is shown: the frame alone, which reads nothing.
+          fallback={(
+            <PanelShell className="work-orders-panel" testId="work-orders-panel">
+              <PanelHeader title="Work orders" actions={teamControl} />
+            </PanelShell>
+          )}
+        >
+          <WorkOrdersPanel
+            // One panel per team: its list, its drafts and what it said are that team's.
+            key={team.key}
+            api={consoleWorkOrdersApi({
+              door,
+              run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
+              team,
+            })}
+            // An owner's key names its mob: the roster reads it as the
+            // member of that mob, whichever team is shown.
+            memberTitle={(ownerId) => workOrderOwnerTitle(ownerId, agentDirectory)}
+            itemTitle={workOrderItemTitles(teamItems)}
+            actKeys={workOrderKeysOf(team.key)}
+            teamControl={teamControl}
+            teamNote={teamsNote}
+          />
+        </WorkOrdersTeamMount>
       );
     }
     if (target.kind === "schedules")

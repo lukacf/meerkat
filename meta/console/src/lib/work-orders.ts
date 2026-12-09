@@ -8,7 +8,8 @@
 // These rules hold everywhere in this file.
 //
 // A read is made for its reader: the gateway answers a caller about its own
-// orders and nobody else's. Which side of an order the caller is on is the
+// orders, and an operator of the host about every order of the team, as
+// that reader may have it. Which side of an order the caller is on is the
 // question that was asked (the orders offered TO me, the orders offered BY
 // me), never something worked out from the names in an answer. A member the
 // read does not carry is not shown, and nothing is filled in for it.
@@ -174,6 +175,11 @@ function decisionBy(decisions: unknown, input: string): Raw | null {
   return null;
 }
 
+/** A party as a read carries it: of an order, or of a step of its record. */
+export function parseWorkOrderParty(value: unknown): WorkOrderParty {
+  return partyOf(value);
+}
+
 function partyOf(value: unknown): WorkOrderParty {
   const raw = rawOf(value);
   if (raw?.kind === "local") {
@@ -261,45 +267,11 @@ export function parseWorkOrderRead(value: unknown): WorkOrderRead | null {
   };
 }
 
-/** The caller's orders as far as they were read. `unreadable` counts the
- * entries of the answers that are no order, `repeated` the entries that
- * name an order the list already holds: neither is shown, and both are
- * said. An order is listed once, so one row acts on it. */
-export interface WorkOrdersPage {
-  orders: WorkOrderRead[];
-  unreadable: number;
-  repeated: number;
-  /** Where the next page starts, where there is one. */
-  nextCursor?: string;
-}
-
-/** The answer of `orders/list` and `orders/pending`; null where it lists
- * nothing a list could be. `before` is what was read so far, where this
- * answer is the next page: its orders come first, and the cursor is the
- * new answer's. */
-export function parseWorkOrdersPage(value: unknown, before?: WorkOrdersPage): WorkOrdersPage | null {
-  const raw = rawOf(value);
-  if (!raw || !Array.isArray(raw.orders)) return null;
-  const orders: WorkOrderRead[] = before ? [...before.orders] : [];
-  const listed = new Set(orders.map((order) => order.id));
-  let unreadable = before?.unreadable ?? 0;
-  let repeated = before?.repeated ?? 0;
-  for (const entry of raw.orders) {
-    const order = parseWorkOrderRead(entry);
-    if (!order) unreadable += 1;
-    else if (listed.has(order.id)) repeated += 1;
-    else {
-      listed.add(order.id);
-      orders.push(order);
-    }
-  }
-  const nextCursor = textOf(raw.next_cursor);
-  return { orders, unreadable, repeated, ...(nextCursor ? { nextCursor } : {}) };
-}
-
-/** What a list says of the entries it does not show; nothing where it
- * shows every entry. */
-export function workOrdersNotShownWords(page: Pick<WorkOrdersPage, "unreadable" | "repeated">): { unreadable?: string; repeated?: string } {
+/** What a list says of the entries of its answers that it does not show:
+ * `unreadable` counts the entries that are no order, `repeated` the
+ * entries that name an order an answer already listed (an order is listed
+ * once, so one row acts on it). Nothing where it shows every entry. */
+export function workOrdersNotShownWords(page: { unreadable: number; repeated: number }): { unreadable?: string; repeated?: string } {
   return {
     ...(page.unreadable > 0
       ? { unreadable: page.unreadable === 1 ? "1 work order of the answer could not be read and is not shown." : `${page.unreadable} work orders of the answer could not be read and are not shown.` }
@@ -443,7 +415,7 @@ export interface WorkOrderShown {
 }
 
 /** Who looks at an order: a side of it, or an operator of the host that
- * read it by its id and is no party of it. */
+ * is no party of it. */
 export type WorkOrderViewer = WorkOrderSide | "operator";
 
 const KIND_WORDS: Readonly<Record<WorkOrderViewer, Readonly<Record<string, string>>>> = {
@@ -482,11 +454,10 @@ export function workOrderTermsLines(order: Pick<WorkOrderRead, "terms">, formatT
   return lines;
 }
 
-/**
- * What an order's row shows: one mark and the lines under it. `side` is
- * the side the caller asked about; `formatTime` writes an instant.
- */
-export function workOrderShown(order: WorkOrderRead, side: WorkOrderViewer, formatTime: (ms: number) => string): WorkOrderShown {
+/** What an order is and how it stands, in lines: only what the read
+ * carries. `withResult` adds the holder's own result of a completed
+ * closure. */
+function standingLines(order: WorkOrderRead, side: WorkOrderViewer, formatTime: (ms: number) => string, withResult: boolean): string[] {
   const mark = workOrderMark(order);
   const lines: string[] = [];
   const kind = wordsOf(KIND_WORDS[side], order.kind);
@@ -508,7 +479,7 @@ export function workOrderShown(order: WorkOrderRead, side: WorkOrderViewer, form
       break;
     case "closed":
       lines.push(order.closure ? wordsOf(CLOSE_OUTCOME_WORDS, order.closure.outcome) ?? "Closed." : "Closed.");
-      if (order.closure?.outcome === "completed" && order.closure.result) lines.push(`Result from the holder: ${order.closure.result}`);
+      if (withResult && order.closure?.outcome === "completed" && order.closure.result) lines.push(`Result from the holder: ${order.closure.result}`);
       if (order.closure && order.closure.evidence > 0) {
         lines.push(order.closure.evidence === 1 ? "The closure names 1 piece of evidence." : `The closure names ${order.closure.evidence} pieces of evidence.`);
       }
@@ -522,6 +493,16 @@ export function workOrderShown(order: WorkOrderRead, side: WorkOrderViewer, form
   if (order.state === "offered" && side !== "acceptor" && order.acceptor.kind === "counterpart" && order.carried !== undefined) {
     lines.push(typeof order.carried === "string" ? DELIVERY_LINES[order.carried] : "The host returned a delivery status this console does not recognize.");
   }
+  return lines;
+}
+
+/**
+ * What an order's row shows: one mark and the lines under it. `side` is
+ * the side the caller asked about; `formatTime` writes an instant.
+ */
+export function workOrderShown(order: WorkOrderRead, side: WorkOrderViewer, formatTime: (ms: number) => string): WorkOrderShown {
+  const mark = workOrderMark(order);
+  const lines = standingLines(order, side, formatTime, true);
   // The terms matter while the offer can still be answered, and are said
   // with a run-out offer's own line otherwise.
   if (mark === "offered") lines.push(...workOrderTermsLines(order, formatTime));
@@ -529,17 +510,17 @@ export function workOrderShown(order: WorkOrderRead, side: WorkOrderViewer, form
   return { mark, ...MARK_WORDS[mark], lines: lines.filter(Boolean) };
 }
 
-/** What a party is called where the console has no title for it. */
-export const PARTY_WITHOUT_A_TITLE = "Another party";
-
-/** A party in words: its title where `titleOf` has one for the owner's id,
- * and a neutral word otherwise. The id never leads: it stays a detail of
- * the row. */
-export function workOrderPartyWords(party: WorkOrderParty, titleOf: (ownerId: string) => string | undefined): string {
-  if (party.kind === "local") return titleOf(party.ownerId) || PARTY_WITHOUT_A_TITLE;
-  if (party.kind === "counterpart") return "Another team, through a declared exchange";
-  return "Not known";
+/** What an order is and how it stands, as {@link workOrderShown} says it,
+ * without the holder's result and the offer's terms: a detail view shows
+ * each of those in a place of its own. */
+export function workOrderStandingLines(order: WorkOrderRead, side: WorkOrderViewer, formatTime: (ms: number) => string): string[] {
+  return standingLines(order, side, formatTime, false).filter(Boolean);
 }
+
+/** What a party is called where the console has no name for it: an owner
+ * key never leads, it stays a technical detail (lib/work-orders-list.ts
+ * names a party). */
+export const PARTY_WITHOUT_A_TITLE = "Another party";
 
 /** What an order is about, in a title: the proposed item's own title, the
  * item's title where `titleOf` has one, and "A work item" otherwise (its
@@ -578,7 +559,8 @@ export interface WorkOrderDoor {
    * the host: the Console's own access view (the runtime's admin
    * permission; every caller where access is not enforced). No read
    * carries it and nothing here works it out; only `true` counts. An
-   * operator may read one order by its id and end it though no party. */
+   * operator is listed every order of the team, and may end one it is no
+   * party of. */
   operator?: boolean;
 }
 
@@ -822,7 +804,7 @@ export function workOrderActionRequest(
 }
 
 // ---------------------------------------------------------------------------
-// An operator's end of an order by its id
+// An operator's end of an order it is no party of
 // ---------------------------------------------------------------------------
 
 /** Whether the door says the caller is an operator, on a console that may
@@ -832,7 +814,7 @@ export function workOrderOperatorDoor(door: WorkOrderDoor | null | undefined): b
 }
 
 /**
- * What an operator may do with an order it read by its id: end an accepted
+ * What an operator may do with an order it is no party of: end an accepted
  * order whose holder is gone, exactly as its offerer may (plainly where
  * the read says the holder holds the item no longer; as a question to the
  * host where it reads as current and the read carries the holder's seat).
@@ -844,7 +826,7 @@ export function workOrderOperatorActions(order: WorkOrderRead, door: WorkOrderDo
   return admitted(order, "offerer").filter((action) => action === "sever").map(() => severOffered(order));
 }
 
-/** What the operator's form says of an order that offers no end. */
+/** What an operator is told of an accepted order that offers it no end. */
 export const OPERATOR_NOTHING_TO_END = "Nothing can be ended for this work order as it reads: only an accepted work order whose holder is gone is ended here.";
 
 /** The request of an operator's end of an order: built only where
@@ -856,13 +838,6 @@ export function workOrderOperatorSeverRequest(order: WorkOrderRead, door: WorkOr
   const operationKey = keyOf(key, content);
   if (!operationKey) return { ok: false, why: NO_KEY };
   return { ok: true, params: { ...content, operation_key: operationKey } };
-}
-
-/** The id an operator typed, as the door reads it: without the space
- * around it; null where nothing was typed. */
-export function workOrderIdOf(typed: string): string | null {
-  const id = typed.trim();
-  return id.length > 0 ? id : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1147,6 +1122,14 @@ export const WORK_ORDERS_READ_REFUSED = "The host did not answer this read of wo
  * be offered or changed there, and the panel offers no write. */
 export function workOrdersUnavailableBy(refusal: WorkOrderRefusal): boolean {
   return refusal.origin === "gateway" && gatewayKindOf(refusal) === "workgraph_unavailable";
+}
+
+/** Whether a refused read says that the host's access settings do not let
+ * the caller make it (the gateway's own answer, told by its kind or its
+ * code). The list of every order is refused so to a caller that is no
+ * operator at the door that was asked. */
+export function workOrdersAccessDeniedBy(refusal: WorkOrderRefusal): boolean {
+  return refusal.origin === "gateway" && gatewayKindOf(refusal) === "access_denied";
 }
 
 export function workOrderReadRefusalWords(refusal: WorkOrderRefusal): string {

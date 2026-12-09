@@ -10,6 +10,7 @@ import { CONSOLE_COMMAND_NAMES, ConsoleCapabilityUnavailableError } from "./head
 import { workOrderRefusalOf, workOrderRefusalWords } from "./work-orders";
 import {
   NO_CONSOLE_WORK_ORDERS,
+  WORK_ORDERS_ALL_FEATURE,
   WORK_ORDERS_FEATURE,
   consoleWorkOrderDoor,
   consoleWorkOrdersApi,
@@ -43,11 +44,14 @@ const WRITES = [
   CONSOLE_RPC_METHODS.workOrderClose,
   CONSOLE_RPC_METHODS.workOrderSever,
 ];
-const EVERYTHING: ConsoleWorkOrdersOffer = { panel: true, writes: true, readOne: true };
+/** What a gateway offers a person who may write and is no operator of the host, and what it offers an operator. */
+const PERSON: ConsoleWorkOrdersOffer = { panel: true, writes: true, all: false };
+const EVERYTHING: ConsoleWorkOrdersOffer = { panel: true, writes: true, all: true };
 
 describe("what the gateway's capabilities offer of work orders", () => {
-  it("names the feature the gateway names, and the door's own methods", () => {
+  it("names the features the gateway names, and the door's own methods", () => {
     expect(WORK_ORDERS_FEATURE).toBe("work_orders.v1");
+    expect(WORK_ORDERS_ALL_FEATURE).toBe("work_orders.all.v1");
     expect([GET, ...READS, ...WRITES]).toEqual([
       "meta/workgraph/orders/get", "meta/workgraph/orders/list", "meta/workgraph/orders/pending",
       "meta/workgraph/orders/withdraw", "meta/workgraph/orders/accept",
@@ -57,7 +61,7 @@ describe("what the gateway's capabilities offer of work orders", () => {
 
   it("offers the panel only where the answer names the feature and lists the two list reads", () => {
     const all = [GET, ...READS, ...WRITES];
-    expect(consoleWorkOrdersOffer({ methods: all, featureCapabilities: ["mob_addressing", "work_orders.v1"] })).toEqual(EVERYTHING);
+    expect(consoleWorkOrdersOffer({ methods: all, featureCapabilities: ["mob_addressing", "work_orders.v1"] })).toEqual(PERSON);
     // The methods without the feature: nothing. The gateway names the feature where its door serves work orders to this caller.
     expect(consoleWorkOrdersOffer({ methods: all, featureCapabilities: ["mob_addressing"] })).toEqual(NO_CONSOLE_WORK_ORDERS);
     expect(consoleWorkOrdersOffer({ methods: all })).toEqual(NO_CONSOLE_WORK_ORDERS);
@@ -71,48 +75,57 @@ describe("what the gateway's capabilities offer of work orders", () => {
     }
     expect(consoleWorkOrdersOffer({ methods: "meta/workgraph/orders/list", featureCapabilities: [WORK_ORDERS_FEATURE] })).toEqual(NO_CONSOLE_WORK_ORDERS);
     for (const none of [null, undefined, {}]) expect(consoleWorkOrdersOffer(none), String(none)).toEqual(NO_CONSOLE_WORK_ORDERS);
-    expect(NO_CONSOLE_WORK_ORDERS).toEqual({ panel: false, writes: false, readOne: false });
+    expect(NO_CONSOLE_WORK_ORDERS).toEqual({ panel: false, writes: false, all: false });
   });
 
-  it("offers the writes only where every write is listed, and the read by id only where it is listed", () => {
+  it("offers the writes only where every write is listed, whatever else is", () => {
     const featureCapabilities = [WORK_ORDERS_FEATURE];
     // The console sends no offer, so whether the gateway lists that method says nothing of its writes.
     expect(WRITES).not.toContain(CONSOLE_RPC_METHODS.workOrderOffer);
     expect(consoleWorkOrdersOffer({ methods: [...READS, ...WRITES, CONSOLE_RPC_METHODS.workOrderOffer], featureCapabilities }).writes).toBe(true);
     expect(consoleWorkOrdersOffer({ methods: [...READS, CONSOLE_RPC_METHODS.workOrderOffer], featureCapabilities }).writes).toBe(false);
-    expect(consoleWorkOrdersOffer({ methods: READS, featureCapabilities })).toEqual({ panel: true, writes: false, readOne: false });
-    expect(consoleWorkOrdersOffer({ methods: [...READS, GET], featureCapabilities })).toEqual({ panel: true, writes: false, readOne: true });
-    expect(consoleWorkOrdersOffer({ methods: [...READS, ...WRITES], featureCapabilities })).toEqual({ panel: true, writes: true, readOne: false });
+    expect(consoleWorkOrdersOffer({ methods: READS, featureCapabilities })).toEqual({ panel: true, writes: false, all: false });
+    // The panel reads no order by its id: whether the gateway lists that read says nothing here.
+    expect(consoleWorkOrdersOffer({ methods: [...READS, GET], featureCapabilities })).toEqual({ panel: true, writes: false, all: false });
+    expect(consoleWorkOrdersOffer({ methods: [...READS, ...WRITES], featureCapabilities })).toEqual(PERSON);
     for (const missing of WRITES) {
       expect(consoleWorkOrdersOffer({ methods: [...READS, GET, ...WRITES.filter((method) => method !== missing)], featureCapabilities }), missing)
-        .toEqual({ panel: true, writes: false, readOne: true });
+        .toEqual({ panel: true, writes: false, all: false });
+    }
+  });
+
+  it("offers the list of every order only where the answer names its feature beside the panel's", () => {
+    const all = [GET, ...READS, ...WRITES];
+    expect(consoleWorkOrdersOffer({ methods: all, featureCapabilities: [WORK_ORDERS_FEATURE, WORK_ORDERS_ALL_FEATURE] })).toEqual(EVERYTHING);
+    // A caller that may read and not write is still told that it is an operator.
+    expect(consoleWorkOrdersOffer({ methods: READS, featureCapabilities: [WORK_ORDERS_ALL_FEATURE, WORK_ORDERS_FEATURE] })).toEqual({ panel: true, writes: false, all: true });
+    // Its feature alone opens no panel, and a name that only resembles it opens no list.
+    expect(consoleWorkOrdersOffer({ methods: all, featureCapabilities: [WORK_ORDERS_ALL_FEATURE] })).toEqual(NO_CONSOLE_WORK_ORDERS);
+    for (const other of ["work_orders.all", "work_orders.all.v2", "WORK_ORDERS.ALL.V1", "work_orders.visible.v1"]) {
+      expect(consoleWorkOrdersOffer({ methods: all, featureCapabilities: [WORK_ORDERS_FEATURE, other] }), other).toEqual(PERSON);
     }
   });
 });
 
 describe("the door value the panel is handed", () => {
   it("says read-only as the console says it, and writes as the gateway lists them", () => {
-    expect(consoleWorkOrderDoor({ readOnly: false, offer: EVERYTHING, accessEnforced: true, callerCanAdminister: false })).toEqual({ readOnly: false, writes: true, operator: false });
-    expect(consoleWorkOrderDoor({ readOnly: true, offer: EVERYTHING, accessEnforced: true, callerCanAdminister: false }).readOnly).toBe(true);
-    expect(consoleWorkOrderDoor({ readOnly: false, offer: { panel: true, writes: false, readOne: true }, accessEnforced: true, callerCanAdminister: false }).writes).toBe(false);
+    expect(consoleWorkOrderDoor({ readOnly: false, offer: PERSON })).toEqual({ readOnly: false, writes: true, operator: false });
+    expect(consoleWorkOrderDoor({ readOnly: true, offer: PERSON }).readOnly).toBe(true);
+    expect(consoleWorkOrderDoor({ readOnly: false, offer: { panel: true, writes: false, all: false } }).writes).toBe(false);
     // Only `true` says the writes are listed.
-    expect(consoleWorkOrderDoor({ readOnly: false, offer: { panel: true, writes: "yes" as unknown as boolean, readOne: true }, accessEnforced: true, callerCanAdminister: false }).writes).toBe(false);
+    expect(consoleWorkOrderDoor({ readOnly: false, offer: { panel: true, writes: "yes" as unknown as boolean, all: false } }).writes).toBe(false);
   });
 
-  it("says the caller is an operator only where access is known not to be enforced, or the caller is a listed access admin", () => {
-    const operator = (accessEnforced: boolean | undefined, callerCanAdminister: boolean | undefined) =>
-      consoleWorkOrderDoor({ readOnly: false, offer: EVERYTHING, accessEnforced, callerCanAdminister }).operator;
-    expect(operator(false, false)).toBe(true);
-    expect(operator(false, undefined)).toBe(true);
-    expect(operator(true, true)).toBe(true);
-    expect(operator(undefined, true)).toBe(true);
-    // Access is enforced and the caller is no listed admin: not recognised, whatever a rule may give that caller.
-    expect(operator(true, false)).toBe(false);
-    expect(operator(true, undefined)).toBe(false);
-    // Whether access is enforced was not read: nobody is an operator by that.
-    expect(operator(undefined, false)).toBe(false);
-    expect(operator(undefined, undefined)).toBe(false);
-    expect(operator("no" as unknown as boolean, "yes" as unknown as boolean)).toBe(false);
+  it("says the caller is an operator only where the gateway names the feature of the list of every order to it", () => {
+    const operator = (offer: ConsoleWorkOrdersOffer, readOnly = false) => consoleWorkOrderDoor({ readOnly, offer }).operator;
+    expect(operator(EVERYTHING)).toBe(true);
+    // The gateway says who is one: a read-only console, and a caller that may not write, are told as any other.
+    expect(operator(EVERYTHING, true)).toBe(true);
+    expect(operator({ panel: true, writes: false, all: true })).toBe(true);
+    // A caller the feature is not named to is none, whatever else the console knows of it; only `true` counts.
+    expect(operator(PERSON)).toBe(false);
+    expect(operator({ panel: true, writes: true, all: "yes" as unknown as boolean })).toBe(false);
+    expect(operator(NO_CONSOLE_WORK_ORDERS)).toBe(false);
   });
 });
 
@@ -126,28 +139,33 @@ describe("the panel's api over the console's commands", () => {
 
   it("asks the lists in so many words, and continues a list from its cursor", async () => {
     const { calls, run } = recorded();
-    const api = consoleWorkOrdersApi({ door: DOOR, offer: EVERYTHING, run });
+    const api = consoleWorkOrdersApi({ door: DOOR, run });
     expect(api.door).toBe(DOOR);
     expect(await api.read({ list: "pending", side: "acceptor" })).toEqual({ answered: CONSOLE_COMMAND_NAMES.workOrderPending });
     await api.read({ list: "mine", side: "offerer" });
     await api.read({ list: "mine", side: "acceptor" });
+    await api.read({ list: "all" });
     await api.read({ list: "pending", side: "acceptor" }, "cursor-2");
     await api.read({ list: "mine", side: "offerer" }, "cursor-3");
     await api.read({ list: "mine", side: "acceptor" }, "");
+    await api.read({ list: "all" }, "cursor-4");
     expect(calls).toEqual([
       // The door's default part of a pending read is the offerer's: the offers that wait for the caller name the acceptor.
       { command: CONSOLE_COMMAND_NAMES.workOrderPending, params: { role: "acceptor" } },
       { command: CONSOLE_COMMAND_NAMES.workOrderList, params: { mine: "offerer" } },
       { command: CONSOLE_COMMAND_NAMES.workOrderList, params: { mine: "acceptor" } },
+      // Every order of the team: the word, and no side.
+      { command: CONSOLE_COMMAND_NAMES.workOrderList, params: { all: true } },
       { command: CONSOLE_COMMAND_NAMES.workOrderPending, params: { role: "acceptor", cursor: "cursor-2" } },
       { command: CONSOLE_COMMAND_NAMES.workOrderList, params: { mine: "offerer", cursor: "cursor-3" } },
       { command: CONSOLE_COMMAND_NAMES.workOrderList, params: { mine: "acceptor" } },
+      { command: CONSOLE_COMMAND_NAMES.workOrderList, params: { all: true, cursor: "cursor-4" } },
     ]);
   });
 
   it("sends a write as the door's method of that name, with the params as given and nothing added", async () => {
     const { calls, run } = recorded();
-    const api = consoleWorkOrdersApi({ door: DOOR, offer: EVERYTHING, run });
+    const api = consoleWorkOrdersApi({ door: DOOR, run });
     const params = { order_id: "order-1", expected_version: 3, operation_key: "key-1" };
     for (const write of ["withdraw", "accept", "decline", "close", "sever"] as const) await api.send(write, params);
     expect(calls.map((call) => call.command)).toEqual([
@@ -157,13 +175,11 @@ describe("the panel's api over the console's commands", () => {
     for (const call of calls) expect(call.params).toBe(params);
   });
 
-  it("hands in the read of one order by its id only where the gateway lists it", async () => {
+  it("is the two reads and the writes, and nothing else: no read of one order by its id, and no offer", async () => {
     const { calls, run } = recorded();
-    expect(consoleWorkOrdersApi({ door: DOOR, offer: { panel: true, writes: true, readOne: false }, run }).readOne).toBeUndefined();
-    expect("readOne" in consoleWorkOrdersApi({ door: DOOR, offer: { panel: true, writes: true, readOne: "yes" as unknown as boolean }, run })).toBe(false);
-    const api = consoleWorkOrdersApi({ door: DOOR, offer: EVERYTHING, run });
-    await api.readOne!("order-77");
-    expect(calls).toEqual([{ command: CONSOLE_COMMAND_NAMES.workOrderGet, params: { order_id: "order-77" } }]);
+    const api = consoleWorkOrdersApi({ door: DOOR, run });
+    expect(Object.keys(api).sort()).toEqual(["door", "read", "send"]);
+    expect(calls).toEqual([]);
   });
 
   it("passes an answered error on unchanged, so the panel tells the refusal by its code", async () => {
@@ -176,10 +192,10 @@ describe("the panel's api over the console's commands", () => {
     // No answer at all.
     const lost = Object.assign(new Error("timed out"), { transportFailure: "timeout" });
     for (const error of [refused, unauthenticated, lost, new Error("connection failed"), "text", null]) {
-      const api = consoleWorkOrdersApi({ door: DOOR, offer: EVERYTHING, run: async () => { throw error; } });
+      const api = consoleWorkOrdersApi({ door: DOOR, run: async () => { throw error; } });
       expect(await api.send("accept", {}).then(() => "answered", (thrown) => thrown)).toBe(error);
       expect(await api.read({ list: "mine", side: "offerer" }).then(() => "answered", (thrown) => thrown)).toBe(error);
-      expect(await api.readOne!("order-1").then(() => "answered", (thrown) => thrown)).toBe(error);
+      expect(await api.read({ list: "all" }).then(() => "answered", (thrown) => thrown)).toBe(error);
       expect(workOrderCommandError(error)).toBe(error);
     }
     expect(workOrderRefusalOf(refused)).toEqual({ kind: "stale_order_version", data: { kind: "stale_order_version", order_id: "order-1", expected: 3, current: 4 }, detail: "stale work order version" });
@@ -192,7 +208,7 @@ describe("the panel's api over the console's commands", () => {
     const callerUnknown = Object.assign(new Error("the console does not know its caller"), { transportFailure: "caller_unknown" });
     const signIn = Object.assign(new Error("sign in"), { transportFailure: "sign_in_redirect" });
     for (const error of [notListed, callerUnknown, signIn]) {
-      const api = consoleWorkOrdersApi({ door: DOOR, offer: EVERYTHING, run: async () => { throw error; } });
+      const api = consoleWorkOrdersApi({ door: DOOR, run: async () => { throw error; } });
       const thrown = await api.send("accept", {}).then(() => null, (caught) => caught as { workOrderNotSent?: unknown; cause?: unknown; message?: string });
       expect(thrown?.workOrderNotSent).toBe(true);
       expect(thrown?.cause).toBe(error);
@@ -520,29 +536,29 @@ describe("the teams whose work orders can be asked for", () => {
     const run = async (command: string, params: Record<string, unknown>) => { calls.push({ command, params }); return {}; };
     const DOOR = { readOnly: false, writes: true, operator: true };
     const team = (mobId: string | null, runtimeKey: string | null) => ({ key: "k", label: "L", mobId, runtimeKey, standing: "loaded" as const });
-    const hosted = consoleWorkOrdersApi({ door: DOOR, offer: EVERYTHING, run, team: team("support", null) });
+    const hosted = consoleWorkOrdersApi({ door: DOOR, run, team: team("support", null) });
     await hosted.read({ list: "pending", side: "acceptor" });
     await hosted.read({ list: "mine", side: "offerer" }, "cursor-2");
     await hosted.send("decline", { order_id: "order-1", expected_version: 3, operation_key: "key-1", reason: { code: "unspecified" } });
-    await hosted.readOne!("order-77");
+    await hosted.read({ list: "all" }, "cursor-9");
     // Nothing a request carries can name another team.
     await hosted.send("accept", { order_id: "order-1", mob_id: "billing", runtime_key: "repo-z" });
     expect(calls.map((call) => call.params)).toEqual([
       { role: "acceptor", mob_id: "support" },
       { mine: "offerer", cursor: "cursor-2", mob_id: "support" },
       { order_id: "order-1", expected_version: 3, operation_key: "key-1", reason: { code: "unspecified" }, mob_id: "support" },
-      { order_id: "order-77", mob_id: "support" },
+      { all: true, cursor: "cursor-9", mob_id: "support" },
       { order_id: "order-1", mob_id: "support", runtime_key: "repo-z" },
     ]);
     calls.length = 0;
-    const shared = consoleWorkOrdersApi({ door: DOOR, offer: EVERYTHING, run, team: team(null, "repo-a") });
+    const shared = consoleWorkOrdersApi({ door: DOOR, run, team: team(null, "repo-a") });
     await shared.read({ list: "mine", side: "acceptor" });
     await shared.send("withdraw", { order_id: "order-1", runtime_key: "repo-z" });
     expect(calls.map((call) => call.params)).toEqual([{ mine: "acceptor", runtime_key: "repo-a" }, { order_id: "order-1", runtime_key: "repo-a" }]);
     // The launch team of a console of one launch: the params as given, the same object.
     calls.length = 0;
     const params = { order_id: "order-1", expected_version: 3, operation_key: "key-1" };
-    for (const launch of [team(null, null), null, undefined]) await consoleWorkOrdersApi({ door: DOOR, offer: EVERYTHING, run, team: launch }).send("accept", params);
+    for (const launch of [team(null, null), null, undefined]) await consoleWorkOrdersApi({ door: DOOR, run, team: launch }).send("accept", params);
     for (const call of calls) expect(call.params).toBe(params);
   });
 

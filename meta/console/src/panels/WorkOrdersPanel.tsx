@@ -3,49 +3,87 @@ import React from "react";
 import { createConsoleId } from "../lib/id";
 import {
   CLOSE_OUTCOMES,
+  OPERATOR_NOTHING_TO_END,
   WORK_ORDER_ANSWER_UNREADABLE,
   closeDraftProblem,
   parseWorkOrderOutcome,
-  parseWorkOrdersPage,
   workOrderActionRequest,
   workOrderActions,
-  workOrderIdOf,
+  workOrderMark,
   workOrderNoActionWords,
   workOrderOperatorActions,
   workOrderOperatorDoor,
   workOrderOperatorSeverRequest,
-  workOrdersUnavailableBy,
-  OPERATOR_NOTHING_TO_END,
-  parseWorkOrderRead,
   workOrderOutcomeWords,
-  workOrderPartyWords,
   workOrderReadRefusalWords,
   workOrderRefusalOf,
   workOrderRefusalSettles,
   workOrderRefusalWords,
   workOrderShown,
+  workOrderStandingLines,
   workOrderSubjectTitle,
+  workOrderTermsLines,
   workOrderWithheldWords,
+  workOrdersAccessDeniedBy,
   workOrdersNotShownWords,
+  workOrdersUnavailableBy,
   type CloseDraft,
   type WorkOrderAction,
+  type WorkOrderActionOffered,
   type WorkOrderDoor,
   type WorkOrderParty,
   type WorkOrderRead,
   type WorkOrderRefusal,
   type WorkOrderSide,
   type WorkOrderWrite,
-  type WorkOrdersPage,
 } from "../lib/work-orders";
 import {
+  NO_WORK_ORDER_FILTER,
+  WORK_ORDER_GROUPS,
+  WORK_ORDER_GROUP_LABELS,
+  listedWorkOrders,
+  parseWorkOrderListPage,
+  workOrderFilterCounts,
+  workOrderHistory,
+  workOrderLastChangeMs,
+  workOrderListFigures,
+  workOrderPartiesWords,
+  workOrderPartyName,
+  workOrderTaken,
+  workOrderViewerOf,
+  workOrderWaitsForCaller,
+  workOrdersNoneShownWords,
+  workOrdersShownBy,
+  type ListedWorkOrder,
+  type WorkOrderGroup,
+  type WorkOrderListFilter,
+  type WorkOrderListKey,
+  type WorkOrderListPage,
+} from "../lib/work-orders-list";
+import {
   Button,
+  DetailDrawer,
+  DrawerLayout,
+  DrawerSection,
   EmptyState,
+  FilterBar,
+  IconButton,
+  KeyValueList,
+  ListRow,
   LoadingState,
   Notice,
+  PanelHeader,
+  PanelShell,
+  RelativeTime,
+  RowList,
   StatusPill,
   TechnicalDetails,
-  TechnicalId,
   formatAbsoluteTime,
+  standardPanelMenu,
+  usePanelDensity,
+  useShowTechnicalIds,
+  type SummaryFact,
+  type TechnicalDetail,
   type Tone,
 } from "../../../packages/console-components/src/panel-kit";
 
@@ -57,70 +95,65 @@ export type WorkOrdersAsked =
   /** The offers that wait for the caller's answer. */
   | { list: "pending"; side: "acceptor" }
   /** The caller's orders on one side, whatever their state. */
-  | { list: "mine"; side: WorkOrderSide };
+  | { list: "mine"; side: WorkOrderSide }
+  /** Every order of the team: the gateway serves it to an operator of the
+   * host, and the caller is asked about no side of them. */
+  | { list: "all" };
 
 /** What the panel needs of the gateway's order door. The panel sends
  * nothing else, and parses nothing but the answers of these two. */
 export interface WorkOrdersApi {
-  /** What this console's door takes: a read-only console sends no write. */
+  /** What this console's door takes: a read-only console sends no write,
+   * and only a door that says the caller is an operator is asked for
+   * every order of the team. */
   door: WorkOrderDoor;
-  /** Read one of the caller's lists: its first page, or the page that
-   * starts at `cursor` (the cursor an earlier answer of the same list
-   * gave). Resolves with the gateway's answer as it is; rejects with the
+  /** Read one of the lists: its first page, or the page that starts at
+   * `cursor` (the cursor an earlier answer of the same list gave).
+   * Resolves with the gateway's answer as it is; rejects with the
    * transport's error. */
   read: (asked: WorkOrdersAsked, cursor?: string) => Promise<unknown>;
   /** Send an action. Resolves with the gateway's answer as it is; rejects
    * with the transport's error. */
   send: (write: WorkOrderWrite, params: Record<string, unknown>) => Promise<unknown>;
-  /** Read one order by its id (the door answers any order of the team to
-   * an operator, and only the caller's own to anyone else). Absent where
-   * the host of the panel does not serve it: the operator's form is then
-   * not shown. */
-  readOne?: (orderId: string) => Promise<unknown>;
 }
 
-/** What the operator's form holds of the order it read by an id. */
-type OperatorLoad =
-  | { kind: "idle" }
-  | { kind: "reading" }
-  | { kind: "order"; order: WorkOrderRead }
-  | { kind: "refused"; refusal: WorkOrderRefusal }
-  /** No answer, or one that is no order. */
-  | { kind: "unreadable" };
-
 type Load =
-  | { kind: "reading" }
-  /** What was read so far. `more` says how the read of the next page
-   * stands, where one was asked for. */
-  | { kind: "page"; page: WorkOrdersPage; more?: "reading" | "unread" }
+  /** What was read of the list so far. */
+  | { kind: "page"; page: WorkOrderListPage }
   | { kind: "refused"; refusal: WorkOrderRefusal }
   /** No answer, or one that is no list. */
   | { kind: "unreadable" };
 
 type Said = { tone: Tone; text: string; detail?: string };
 
-const LISTS: readonly { key: string; asked: WorkOrdersAsked }[] = [
+type Question = { key: WorkOrderListKey; asked: WorkOrdersAsked };
+
+/** The reads of the caller's own orders, in the order they are asked. */
+const OWN_LISTS: readonly Question[] = [
   { key: "pending", asked: { list: "pending", side: "acceptor" } },
   { key: "offered", asked: { list: "mine", side: "offerer" } },
   { key: "taken", asked: { list: "mine", side: "acceptor" } },
 ];
 
+/** An operator's reads: its own orders, then every order of the team. */
+const OPERATOR_LISTS: readonly Question[] = [...OWN_LISTS, { key: "all", asked: { list: "all" } }];
+
 /** The actions that open a second step before anything is sent: a form,
  * or (for the end of an order, which cannot be taken back) a confirmation. */
 type Stepped = "decline" | "close" | "sever";
 
-function rowKey(order: WorkOrderRead, side: WorkOrderSide): string {
-  return `${side}:${order.id}`;
+const GROUP_TONE: Readonly<Record<WorkOrderGroup, Tone | undefined>> = { waiting: "warn", held: "ok", ended: undefined };
+
+/** The owner key of a party, where the read carries one: a technical
+ * detail, never a name. */
+function ownerOf(party: WorkOrderParty): string | undefined {
+  return party.kind === "local" ? party.ownerId : undefined;
 }
 
-function PartyLine({ label, party, memberTitle }: { label: string; party: WorkOrderParty; memberTitle: (ownerId: string) => string | undefined }): React.JSX.Element {
-  return (
-    <span className="work-orders__party">
-      <span className="work-orders__party-label">{label}</span>
-      <span className="work-orders__party-name">{workOrderPartyWords(party, memberTitle)}</span>
-      {party.kind === "local" ? <TechnicalId value={party.ownerId} label="Owner" copy={false} className="work-orders__id" /> : null}
-    </span>
-  );
+/** Where an order's acts and answers are kept: the caller's side of it, or
+ * "operator" for an order the caller is no party of. */
+function placeOf(order: WorkOrderRead, viewer: WorkOrderSide | "operator"): string {
+  return `${viewer}:${order.id}`;
 }
 
 /** The keys of the acts the door has not answered yet, by act, each with
@@ -134,16 +167,21 @@ export type WorkOrderActKeys = Map<string, { key: string; content: string }>;
 const PAGE_ACT_KEYS: WorkOrderActKeys = new Map();
 
 /**
- * Work orders: the offers that wait for the caller, and the caller's own
- * orders. The console offers no work: agents make work orders.
-
- * An operator of the host (the door value says who is one; no read does)
- * may also end an order it is no party of. The door lists no such order,
- * so that starts from an id the operator already has: the form reads the
- * one order by its id, shows it, and offers its end behind the same two
- * steps, naming the version that was read.
- * Every word of a row is the model's
- * (lib/work-orders.ts); the panel shows what a read carries and nothing
+ * Work orders: one list of the orders the gateway shows the caller, and
+ * one order in a detail view beside it. The console offers no work: agents
+ * make work orders.
+ *
+ * The list is the caller's own orders (the offers that wait for its answer
+ * first), and, where the door says the caller is an operator of the host,
+ * every order of the team. A row says what the work is, who offered it and
+ * who took it, and how it stands. The detail adds the result, the terms,
+ * the history, and what the caller may do: a party answers an offer made
+ * to it, takes back its own, closes what it holds and ends an order whose
+ * holder is gone; an operator ends an accepted order whose holder is gone,
+ * though no party of it.
+ *
+ * Every word of an order is the model's (lib/work-orders.ts and
+ * lib/work-orders-list.ts); the panel shows what a read carries and nothing
  * else, and offers an action only where the model does. A write names the
  * version of the order that was shown and the key of its act, and every
  * answer is said: an outcome, a refusal in a sentence, or that the console
@@ -155,6 +193,9 @@ export function WorkOrdersPanel({
   itemTitle = () => undefined,
   newKey = () => createConsoleId("work-order"),
   actKeys = PAGE_ACT_KEYS,
+  teamControl,
+  teamNote,
+  now,
 }: {
   api: WorkOrdersApi;
   /** A title for an owner's id, where the console has one. */
@@ -165,49 +206,56 @@ export function WorkOrdersPanel({
   /** The keys of the unanswered acts of this caller; the page's own store
    * where none is handed in. */
   actKeys?: WorkOrderActKeys;
+  /** The control that chooses the team whose orders are shown, where the
+   * console has more than one. */
+  teamControl?: React.ReactNode;
+  /** What the console says of the teams beside the chosen one. */
+  teamNote?: string | null;
+  /** A fixed clock (tests, snapshots); the console's own otherwise. */
+  now?: () => number;
 }): React.JSX.Element {
-  const [loads, setLoads] = React.useState<Record<string, Load>>({});
+  const [loads, setLoads] = React.useState<Partial<Record<WorkOrderListKey, Load>>>({});
+  const [inFlight, setInFlight] = React.useState(0);
+  const [readAtMs, setReadAtMs] = React.useState<number | undefined>(undefined);
+  const [more, setMore] = React.useState<"idle" | "reading" | "unread">("idle");
+  const [filter, setFilter] = React.useState<WorkOrderListFilter>(NO_WORK_ORDER_FILTER);
+  const [selected, setSelected] = React.useState<string | null>(null);
   const [said, setSaid] = React.useState<Record<string, Said>>({});
   const [busy, setBusy] = React.useState<string | null>(null);
-  const [opened, setOpened] = React.useState<{ row: string; action: Stepped } | null>(null);
+  const [opened, setOpened] = React.useState<{ at: string; action: Stepped } | null>(null);
   const [note, setNote] = React.useState("");
   const [close, setClose] = React.useState<CloseDraft>({ outcome: "completed", evidence: "" });
-  const [operatorId, setOperatorId] = React.useState("");
-  const [operatorLoad, setOperatorLoad] = React.useState<OperatorLoad>({ kind: "idle" });
-  const readOne = React.useRef(api.readOne);
-  readOne.current = api.readOne;
-  // One read by id at a time: an answer to an earlier id is dropped.
-  const operatorTurn = React.useRef(0);
-  const readOperatorOrder = React.useCallback((orderId: string) => {
-    const ask = readOne.current;
-    if (!ask) return;
-    const mine = (operatorTurn.current += 1);
-    const settle = (load: OperatorLoad) => { if (operatorTurn.current === mine) setOperatorLoad(load); };
-    settle({ kind: "reading" });
-    void ask(orderId).then(
-      (answer) => {
-        const order = parseWorkOrderRead(answer);
-        // The answer must be the order that was asked for: another order's read is no answer to this id.
-        settle(order && order.id === orderId ? { kind: "order", order } : { kind: "unreadable" });
-      },
-      (error) => {
-        const refusal = workOrderRefusalOf(error);
-        settle(refusal ? { kind: "refused", refusal } : { kind: "unreadable" });
-      },
-    );
-  }, []);
+  const [density, setDensity] = usePanelDensity("work-orders");
+  const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("work-orders");
+
+  // Only a door that says so in so many words is asked for every order.
+  const operator = api.door?.operator === true;
+  const lists = operator ? OPERATOR_LISTS : OWN_LISTS;
+  const asked = React.useRef(lists);
+  asked.current = lists;
   const read = React.useRef(api.read);
   read.current = api.read;
+  const clock = React.useRef(now ?? Date.now);
+  clock.current = now ?? Date.now;
   // One read of each list at a time: an answer to an earlier question is dropped.
   const turn = React.useRef(0);
   const reload = React.useCallback(() => {
     const mine = (turn.current += 1);
-    setLoads(Object.fromEntries(LISTS.map(({ key }) => [key, { kind: "reading" } as Load])));
-    for (const { key, asked } of LISTS) {
-      const settle = (load: Load) => { if (turn.current === mine) setLoads((before) => ({ ...before, [key]: load })); };
-      void read.current(asked).then(
+    const reading = asked.current;
+    setInFlight(reading.length);
+    setMore("idle");
+    // What is shown stays shown while it is read again; a list that is asked no longer is dropped.
+    setLoads((before) => Object.fromEntries(reading.flatMap(({ key }) => (before[key] ? [[key, before[key]]] : []))));
+    for (const { key, asked: question } of reading) {
+      const settle = (load: Load) => {
+        if (turn.current !== mine) return;
+        setLoads((before) => ({ ...before, [key]: load }));
+        setInFlight((count) => Math.max(0, count - 1));
+        setReadAtMs(clock.current());
+      };
+      void read.current(question).then(
         (answer) => {
-          const page = parseWorkOrdersPage(answer);
+          const page = parseWorkOrderListPage(answer);
           settle(page ? { kind: "page", page } : { kind: "unreadable" });
         },
         (error) => {
@@ -217,23 +265,36 @@ export function WorkOrdersPanel({
       );
     }
   }, []);
-  React.useEffect(() => { reload(); }, [reload]);
+  // Read at the mount, and again where the door's word of the caller changes: the lists asked are others then.
+  React.useEffect(() => { reload(); }, [reload, operator]);
 
-  /** Read the next page of a list and add it to what is shown. */
-  const showMore = (key: string, asked: WorkOrdersAsked) => {
+  const pageOf = (key: WorkOrderListKey): WorkOrderListPage | undefined => {
     const load = loads[key];
-    if (load?.kind !== "page" || !load.page.nextCursor || load.more === "reading") return;
+    return load?.kind === "page" ? load.page : undefined;
+  };
+  const withMore = lists.filter(({ key }) => pageOf(key)?.nextCursor);
+
+  /** Read the next page of every list that has one, and add it to what is shown. */
+  const showMore = () => {
+    if (!withMore.length || more === "reading" || inFlight > 0) return;
     const mine = turn.current;
-    const before = load.page;
-    const settle = (next: Load) => { if (turn.current === mine) setLoads((all) => ({ ...all, [key]: next })); };
-    settle({ kind: "page", page: before, more: "reading" });
-    void read.current(asked, before.nextCursor).then(
-      (answer) => {
-        const page = parseWorkOrdersPage(answer, before);
-        settle(page ? { kind: "page", page } : { kind: "page", page: before, more: "unread" });
-      },
-      () => settle({ kind: "page", page: before, more: "unread" }),
-    );
+    let left = withMore.length;
+    let unread = false;
+    setMore("reading");
+    for (const { key, asked: question } of withMore) {
+      const before = pageOf(key)!;
+      const done = (page: WorkOrderListPage | null) => {
+        if (turn.current !== mine) return;
+        if (page) setLoads((all) => ({ ...all, [key]: { kind: "page", page } }));
+        else unread = true;
+        left -= 1;
+        if (left === 0) setMore(unread ? "unread" : "idle");
+      };
+      void read.current(question, before.nextCursor).then(
+        (answer) => done(parseWorkOrderListPage(answer, before)),
+        () => done(null),
+      );
+    }
   };
 
   // The key of each act that the door has not answered yet. An act is one
@@ -256,7 +317,7 @@ export function WorkOrdersPanel({
 
   /** Send a write of the act `act`, say what came of it at `at`, and read
    * the lists again: after every answer, and after no answer. */
-  const send = async (at: string, act: string, write: WorkOrderWrite, params: Record<string, unknown>, orderId?: string): Promise<boolean> => {
+  const send = async (at: string, act: string, write: WorkOrderWrite, params: Record<string, unknown>, orderId: string): Promise<void> => {
     setBusy(at);
     setSaid((before) => { const { [at]: _gone, ...rest } = before; return rest; });
     let answer: unknown;
@@ -269,29 +330,29 @@ export function WorkOrdersPanel({
       if (!refusal) {
         setSaid((before) => ({ ...before, [at]: { tone: "warn", text: WORK_ORDER_ANSWER_UNREADABLE } }));
         reload();
-        return false;
+        return;
       }
       if (workOrderRefusalSettles(refusal)) keys.current.delete(act);
       setSaid((before) => ({ ...before, [at]: { tone: "crit", text: workOrderRefusalWords(refusal, write), ...(refusal.detail ? { detail: refusal.detail } : {}) } }));
       reload();
-      return false;
+      return;
     }
     setBusy(null);
     const outcome = parseWorkOrderOutcome(answer);
     if (!outcome) {
       setSaid((before) => ({ ...before, [at]: { tone: "warn", text: WORK_ORDER_ANSWER_UNREADABLE } }));
       reload();
-      return false;
+      return;
     }
     const words = workOrderOutcomeWords(write, outcome, orderId);
     if (words.settled) keys.current.delete(act);
     setSaid((before) => ({ ...before, [at]: { tone: TONE[words.tone] ?? "neutral", text: words.text } }));
     reload();
-    return words.done;
   };
 
+  /** A party's act on its own order. */
   const act = (order: WorkOrderRead, side: WorkOrderSide, action: WorkOrderAction, input: { note?: string; close?: CloseDraft } = {}) => {
-    const at = rowKey(order, side);
+    const at = placeOf(order, side);
     const actId = `${at}:${action}`;
     const request = workOrderActionRequest(action, order, side, api.door, keyOf(actId), input);
     if (request.ok === false) {
@@ -302,10 +363,9 @@ export function WorkOrdersPanel({
     void send(at, actId, action, request.params, order.id);
   };
 
-  /** The operator's end of the order it read by its id. After the answer
-   * the order is read by its id again, as the lists are. */
+  /** An operator's end of an order it is no party of. */
   const endAsOperator = (order: WorkOrderRead) => {
-    const at = `operator:${order.id}`;
+    const at = placeOf(order, "operator");
     const actId = `${at}:sever`;
     const request = workOrderOperatorSeverRequest(order, api.door, keyOf(actId));
     if (request.ok === false) {
@@ -313,7 +373,7 @@ export function WorkOrdersPanel({
       return;
     }
     setOpened(null);
-    void send(at, actId, "sever", request.params, order.id).then(() => readOperatorOrder(order.id));
+    void send(at, actId, "sever", request.params, order.id);
   };
 
   const notice = (at: string) => {
@@ -331,71 +391,112 @@ export function WorkOrdersPanel({
     );
   };
 
-  const row = (order: WorkOrderRead, side: WorkOrderSide) => {
-    const at = rowKey(order, side);
-    const shown = workOrderShown(order, side, formatAbsoluteTime);
-    const actions = workOrderActions(order, side, api.door);
-    const none = workOrderNoActionWords(order, side, api.door);
-    const withheld = workOrderWithheldWords(order, side, api.door);
-    const hinted = actions.filter((offered) => offered.hint);
-    const open = opened?.row === at ? opened.action : null;
+  // ── What is listed ──────────────────────────────────────────────────
+  const firstLoad = lists.some(({ key }) => !loads[key]);
+  const refreshing = inFlight > 0;
+  const orders = listedWorkOrders(Object.fromEntries(lists.map(({ key }) => [key, pageOf(key)])));
+  const anyPage = lists.some(({ key }) => loads[key]?.kind === "page");
+  // The gateway answered the list of every order: the caller's own orders are a part of what is listed.
+  const everyOrderListed = operator && loads.all?.kind === "page";
+  const failures = lists.flatMap(({ key }) => {
+    const load = loads[key];
+    if (!load || load.kind === "page") return [];
+    // The list of every order is refused so to a caller that is no operator
+    // at the door that was asked: the caller's own orders are the list.
+    if (key === "all" && load.kind === "refused" && workOrdersAccessDeniedBy(load.refusal)) return [];
+    return [load.kind === "refused" ? load.refusal : null];
+  });
+  const refusal = failures.find((failure): failure is WorkOrderRefusal => failure !== null) ?? null;
+  const failureWords = refusal ? workOrderReadRefusalWords(refusal) : "These work orders could not be read.";
+  // A read that was refused because there is no work ledger: there are no work orders to list.
+  const noLedger = failures.find((failure): failure is WorkOrderRefusal => failure !== null && workOrdersUnavailableBy(failure)) ?? null;
+  const shownBy: WorkOrderListFilter = { groups: filter.groups, mine: filter.mine && everyOrderListed };
+  const shownOrders = workOrdersShownBy(orders, shownBy);
+  const counts = workOrderFilterCounts(orders, shownBy);
+  const figures = workOrderListFigures(orders);
+  const notShown = lists.reduce(
+    (sum, { key }) => ({ unreadable: sum.unreadable + (pageOf(key)?.unreadable ?? 0), repeated: sum.repeated + (pageOf(key)?.repeated ?? 0) }),
+    { unreadable: 0, repeated: 0 },
+  );
+  const notShownWords = workOrdersNotShownWords(notShown);
+  const open = selected ? orders.find((listed) => listed.order.id === selected) ?? null : null;
+  const locked = busy !== null || refreshing;
+
+  // What was said of an order that is no longer listed stays on the
+  // screen: the sentence of an answer is never lost with its row.
+  const listedPlaces = new Set(orders.flatMap((listed) => (listed.sides.length ? listed.sides : (["operator"] as const)).map((viewer) => placeOf(listed.order, viewer))));
+  const unlisted = firstLoad || refreshing ? [] : Object.keys(said).filter((at) => !listedPlaces.has(at));
+
+  const reread = () => {
+    // A person who reads again has seen what was said of the orders that are no longer listed.
+    setSaid((before) => Object.fromEntries(Object.entries(before).filter(([at]) => listedPlaces.has(at))));
+    reload();
+  };
+
+  const select = (orderId: string | null) => {
+    setSelected(orderId);
+    setOpened(null);
+  };
+
+  // ── One order's actions ─────────────────────────────────────────────
+  /** What the caller may do to an order at one place, with the second step
+   * of an action that has one, and what was said of the last act there. */
+  const actionsAt = (
+    at: string,
+    offered: readonly WorkOrderActionOffered[],
+    words: { none: string | null; withheld: readonly string[] },
+    sendAction: (action: WorkOrderAction, input?: { note?: string; close?: CloseDraft }) => void,
+  ) => {
+    const answer = notice(at);
+    if (!offered.length && !words.none && !words.withheld.length && !answer) return null;
+    const openHere = opened?.at === at ? opened.action : null;
     const closeProblem = closeDraftProblem(close);
-    const severStep = actions.find((offered) => offered.action === "sever")?.confirm;
+    const severStep = offered.find((entry) => entry.action === "sever")?.confirm;
     return (
-      <li className="work-orders__row" key={at} data-testid={`work-order:${at}`} data-mark={shown.mark}>
-        <span className="work-orders__head">
-          <span className="work-orders__title">{workOrderSubjectTitle(order.subject, itemTitle)}</span>
-          <StatusPill tone={TONE[shown.tone] ?? "neutral"} variant="quiet" testId="work-order-state">{shown.label}</StatusPill>
-        </span>
-        {order.subject.kind === "proposed" && order.subject.description ? <span className="work-orders__line">{order.subject.description}</span> : null}
-        {/* The other side of the order: the caller knows its own. */}
-        {side === "acceptor"
-          ? <PartyLine label="Offered by" party={order.offerer} memberTitle={memberTitle} />
-          : <PartyLine label="Offered to" party={order.acceptor} memberTitle={memberTitle} />}
-        {shown.lines.map((line, index) => <span className="work-orders__line" key={index}>{line}</span>)}
-        {actions.length ? (
+      <div className="work-orders__actions" key={at} data-testid={`work-order-actions:${at}`}>
+        {offered.length ? (
           <div className="cc-btn-row">
-            {actions.map(({ action, label }) => (
+            {offered.map(({ action, label }) => (
               <Button
                 key={action}
                 size="sm"
                 variant={action === "accept" ? "primary" : "default"}
-                disabled={busy !== null}
+                disabled={locked}
                 data-testid={`work-order-action:${at}:${action}`}
                 onClick={() => {
                   if (action === "decline" || action === "close" || action === "sever") {
                     setNote("");
                     setClose({ outcome: "completed", evidence: "" });
-                    setOpened({ row: at, action });
-                  } else act(order, side, action);
+                    setOpened({ at, action });
+                  } else sendAction(action);
                 }}
               >
                 {label}
               </Button>
             ))}
           </div>
-        ) : none ? (
-          <span className="work-orders__line work-orders__line--quiet" data-testid={`work-order-no-action:${at}`}>{none}</span>
+        ) : words.none ? (
+          <p className="work-orders__note" data-testid={`work-order-no-action:${at}`}>{words.none}</p>
         ) : null}
-        {hinted.map(({ action, hint }) => (
-          <span className="work-orders__line work-orders__line--quiet" key={action} data-testid={`work-order-action-hint:${at}:${action}`}>{hint}</span>
+        {offered.filter((entry) => entry.hint).map(({ action, hint }) => (
+          <p className="work-orders__note" key={action} data-testid={`work-order-action-hint:${at}:${action}`}>{hint}</p>
         ))}
-        {withheld.map((line, index) => (
-          <span className="work-orders__line work-orders__line--quiet" key={index} data-testid={`work-order-withheld:${at}`}>{line}</span>
+        {words.withheld.map((line, index) => (
+          <p className="work-orders__note" key={index} data-testid={`work-order-withheld:${at}`}>{line}</p>
         ))}
-        {open === "decline" ? (
+        {openHere === "decline" ? (
           <div className="work-orders__form" data-testid={`work-order-decline:${at}`}>
             <label className="work-orders__field">
               <span>A note for the offerer (optional)</span>
               <textarea value={note} onChange={(event) => setNote(event.target.value)} data-testid={`work-order-decline-note:${at}`} />
             </label>
             <div className="cc-btn-row">
-              <Button size="sm" disabled={busy !== null} onClick={() => act(order, side, "decline", { note })} data-testid={`work-order-decline-send:${at}`}>Decline the offer</Button>
+              <Button size="sm" disabled={locked} onClick={() => sendAction("decline", { note })} data-testid={`work-order-decline-send:${at}`}>Decline the offer</Button>
               <Button size="sm" variant="ghost" onClick={() => setOpened(null)}>Cancel</Button>
             </div>
           </div>
         ) : null}
-        {open === "close" ? (
+        {openHere === "close" ? (
           <div className="work-orders__form" data-testid={`work-order-close:${at}`}>
             <label className="work-orders__field">
               <span>How the work ended</span>
@@ -413,213 +514,316 @@ export function WorkOrdersPanel({
                 <textarea value={close.result ?? ""} onChange={(event) => setClose({ ...close, result: event.target.value })} data-testid={`work-order-close-result:${at}`} />
               </label>
             ) : null}
-            {closeProblem ? <span className="work-orders__line work-orders__line--quiet" data-testid={`work-order-close-problem:${at}`}>{closeProblem}</span> : null}
+            {closeProblem ? <p className="work-orders__note" data-testid={`work-order-close-problem:${at}`}>{closeProblem}</p> : null}
             <div className="cc-btn-row">
-              <Button size="sm" disabled={busy !== null || closeProblem !== null} onClick={() => act(order, side, "close", { close })} data-testid={`work-order-close-send:${at}`}>Close the work order</Button>
+              <Button size="sm" disabled={locked || closeProblem !== null} onClick={() => sendAction("close", { close })} data-testid={`work-order-close-send:${at}`}>Close the work order</Button>
               <Button size="sm" variant="ghost" onClick={() => setOpened(null)}>Cancel</Button>
             </div>
           </div>
         ) : null}
-        {open === "sever" && severStep ? (
+        {openHere === "sever" && severStep ? (
           <div className="work-orders__form" data-testid={`work-order-sever:${at}`}>
-            <span className="work-orders__line" data-testid={`work-order-sever-words:${at}`}>{severStep.words}</span>
+            <p className="work-orders__text" data-testid={`work-order-sever-words:${at}`}>{severStep.words}</p>
             <div className="cc-btn-row">
-              <Button size="sm" disabled={busy !== null} onClick={() => act(order, side, "sever")} data-testid={`work-order-sever-send:${at}`}>{severStep.label}</Button>
+              <Button size="sm" disabled={locked} onClick={() => sendAction("sever")} data-testid={`work-order-sever-send:${at}`}>{severStep.label}</Button>
               <Button size="sm" variant="ghost" onClick={() => setOpened(null)}>Cancel</Button>
             </div>
           </div>
         ) : null}
-        {notice(at)}
-        <TechnicalId value={order.id} label="Work order" copy={false} className="work-orders__id" />
-        {order.subject.kind === "item" ? <TechnicalId value={order.subject.itemId} label="Item" copy={false} className="work-orders__id" /> : null}
-      </li>
+        {answer}
+      </div>
     );
   };
 
-  /** The orders a list shows: what was read of it, without the orders
-   * another list shows. */
-  const ordersOf = (key: string, skip: ReadonlySet<string>): WorkOrderRead[] => {
-    const load = loads[key];
-    return load?.kind === "page" ? load.page.orders.filter((order) => !skip.has(order.id)) : [];
+  /** The actions of an order: a party's on each side the caller asked
+   * about, and an operator's on an order the caller is no party of. */
+  const actionsOf = (listed: ListedWorkOrder) => {
+    const { order } = listed;
+    if (listed.sides.length) {
+      return listed.sides.map((side) => actionsAt(
+        placeOf(order, side),
+        workOrderActions(order, side, api.door),
+        { none: workOrderNoActionWords(order, side, api.door), withheld: workOrderWithheldWords(order, side, api.door) },
+        (action, input) => act(order, side, action, input),
+      ));
+    }
+    const offered = workOrderOperatorActions(order, api.door);
+    const mark = workOrderMark(order);
+    // An accepted order an operator cannot end says why; an order in another state has nothing to end.
+    const none = !offered.length && workOrderOperatorDoor(api.door) && (mark === "accepted" || mark === "stale_accepted") ? OPERATOR_NOTHING_TO_END : null;
+    return [actionsAt(placeOf(order, "operator"), offered, { none, withheld: [] }, () => endAsOperator(order))];
   };
 
-  const section = (key: string, title: string, side: WorkOrderSide, empty: string, skip: ReadonlySet<string> = new Set()) => {
-    const load = loads[key];
-    const asked = LISTS.find((list) => list.key === key)?.asked;
-    const orders = ordersOf(key, skip);
-    const notShown = load?.kind === "page" ? workOrdersNotShownWords(load.page) : {};
+  // ── One order in the detail view ────────────────────────────────────
+  const detailOf = (listed: ListedWorkOrder) => {
+    const { order } = listed;
+    const viewer = workOrderViewerOf(listed);
+    const shown = workOrderShown(order, viewer, formatAbsoluteTime);
+    const standing = workOrderStandingLines(order, viewer, formatAbsoluteTime);
+    const terms = workOrderTermsLines(order, formatAbsoluteTime);
+    const history = workOrderHistory(listed, memberTitle);
+    const taken = workOrderTaken(listed);
+    const result = order.closure?.result;
+    const actions = actionsOf(listed).filter(Boolean);
+    const technical: Array<TechnicalDetail | null> = [
+      { label: "Work order", value: order.id },
+      order.subject.kind === "item" ? { label: "Item", value: order.subject.itemId } : null,
+      ownerOf(order.offerer) ? { label: "Offerer", value: ownerOf(order.offerer) } : null,
+      ownerOf(order.acceptor) ? { label: "Acceptor", value: ownerOf(order.acceptor) } : null,
+      { label: "Version", value: order.version },
+      order.createdAtMs !== undefined ? { label: "Offered", value: formatAbsoluteTime(order.createdAtMs), plain: true } : null,
+      order.updatedAtMs !== undefined ? { label: "Last change", value: formatAbsoluteTime(order.updatedAtMs), plain: true } : null,
+    ];
     return (
-      <section className="work-orders__section" data-testid={`work-orders:${key}`} aria-label={title}>
-        <h3 className="work-orders__heading">{title}</h3>
-        {!load || load.kind === "reading" ? (
-          <LoadingState label="Reading work orders" rows={2} testId={`work-orders-loading:${key}`} />
-        ) : load.kind === "refused" ? (
-          <Notice tone="warn" role="status" testId={`work-orders-refused:${key}`}>
-            <span data-testid={`work-orders-refused-text:${key}`}>{workOrderReadRefusalWords(load.refusal)}</span>
-            {load.refusal.detail ? (
-              <TechnicalDetails summary="Details" inline={false} copyAll={false} showCount={false} testId={`work-orders-refused-details:${key}`}>
-                <span>{load.refusal.detail}</span>
-              </TechnicalDetails>
-            ) : null}
-          </Notice>
-        ) : load.kind === "unreadable" ? (
-          <Notice tone="warn" role="status" testId={`work-orders-unread:${key}`}>
-            <span>These work orders could not be read.</span>
-          </Notice>
-        ) : (
+      <DetailDrawer
+        title={workOrderSubjectTitle(order.subject, itemTitle)}
+        status={<StatusPill tone={TONE[shown.tone] ?? "neutral"} testId="work-order-detail-state">{shown.label}</StatusPill>}
+        subtitle={<span data-testid="work-order-detail-parties">{workOrderPartiesWords(listed, memberTitle)}</span>}
+        onClose={() => select(null)}
+        testId={`work-order-detail:${order.id}`}
+        closeTestId="work-order-detail-close"
+        actions={actions.length ? <div className="work-orders__blocks">{actions}</div> : undefined}
+        technical={technical}
+      >
+        <DrawerSection label="Who" testId="work-order-detail-who">
+          <KeyValueList
+            items={[
+              { label: "Offered by", value: workOrderPartyName(order.offerer, memberTitle), testId: "work-order-detail-offerer" },
+              { label: taken ? "Taken by" : "Offered to", value: workOrderPartyName(order.acceptor, memberTitle), testId: "work-order-detail-acceptor" },
+            ]}
+          />
+        </DrawerSection>
+        <DrawerSection label="How it stands" testId="work-order-detail-standing">
+          {standing.map((line, index) => <p className="work-orders__text" key={index}>{line}</p>)}
+        </DrawerSection>
+        {result ? (
+          <DrawerSection label="Result" testId="work-order-detail-result">
+            <blockquote className="work-orders__quote">{result}</blockquote>
+            <p className="work-orders__note">In the words of whoever held the work. It is their report, not a check of it.</p>
+          </DrawerSection>
+        ) : null}
+        {order.subject.kind === "proposed" && order.subject.description ? (
+          <DrawerSection label="The work" testId="work-order-detail-work">
+            <p className="work-orders__text">{order.subject.description}</p>
+          </DrawerSection>
+        ) : null}
+        {terms.length ? (
+          <DrawerSection label="Terms of the offer" testId="work-order-detail-terms">
+            {terms.map((line, index) => <p className="work-orders__text" key={index}>{line}</p>)}
+          </DrawerSection>
+        ) : null}
+        {history.length ? (
+          <DrawerSection label="History" count={history.length} testId="work-order-detail-history">
+            <ol className="work-orders__history">
+              {history.map((step, index) => (
+                <li key={index} data-testid="work-order-step">
+                  <span className="work-orders__step">{step.text}</span>
+                  {step.atMs !== undefined ? <time className="work-orders__when" dateTime={new Date(step.atMs).toISOString()}>{formatAbsoluteTime(step.atMs)}</time> : null}
+                  {step.reason ? <span className="work-orders__note">{step.reason}</span> : null}
+                  {step.note ? <blockquote className="work-orders__quote">{step.note}</blockquote> : null}
+                </li>
+              ))}
+            </ol>
+          </DrawerSection>
+        ) : null}
+      </DetailDrawer>
+    );
+  };
+
+  // ── One order in the list ───────────────────────────────────────────
+  const row = (listed: ListedWorkOrder) => {
+    const { order } = listed;
+    const viewer = workOrderViewerOf(listed);
+    const shown = workOrderShown(order, viewer, formatAbsoluteTime);
+    const changed = workOrderLastChangeMs(order);
+    const waits = workOrderWaitsForCaller(listed);
+    return (
+      <ListRow
+        key={order.id}
+        testId={`work-order:${placeOf(order, viewer)}`}
+        title={<span className="work-orders__title">{workOrderSubjectTitle(order.subject, itemTitle)}</span>}
+        subtitle={<span data-testid="work-order-parties">{workOrderPartiesWords(listed, memberTitle)}</span>}
+        meta={(
           <>
-            {orders.length ? <ul className="work-orders__rows">{orders.map((order) => row(order, side))}</ul> : <EmptyState inline title={empty} />}
-            {notShown.unreadable ? <span className="work-orders__line work-orders__line--quiet" data-testid={`work-orders-unreadable:${key}`}>{notShown.unreadable}</span> : null}
-            {notShown.repeated ? <span className="work-orders__line work-orders__line--quiet" data-testid={`work-orders-repeated:${key}`}>{notShown.repeated}</span> : null}
-            {load.page.nextCursor && asked ? (
-              <div className="cc-btn-row">
-                <span className="work-orders__line work-orders__line--quiet">There are more than are shown here.</span>
-                <Button size="sm" variant="ghost" disabled={load.more === "reading"} onClick={() => showMore(key, asked)} data-testid={`work-orders-more:${key}`}>Show more</Button>
-              </div>
-            ) : null}
-            {load.more === "unread" ? <span className="work-orders__line work-orders__line--quiet" data-testid={`work-orders-more-unread:${key}`}>The next work orders could not be read.</span> : null}
+            {waits
+              ? <StatusPill tone="warn" testId="work-order-needs-answer">Needs your answer</StatusPill>
+              : <StatusPill tone={TONE[shown.tone] ?? "neutral"} variant="quiet" testId="work-order-state">{shown.label}</StatusPill>}
+            {changed !== undefined ? <RelativeTime value={changed} now={now?.()} /> : null}
           </>
         )}
-      </section>
+        onActivate={() => select(selected === order.id ? null : order.id)}
+        selected={selected === order.id}
+        dataAttributes={{ "data-mark": shown.mark }}
+      />
     );
   };
 
-  /** The operator's form: read one order by its id, and end it where it
-   * reads as an accepted order whose holder is gone. Shown only where the
-   * door says the caller is an operator and the host serves the read. */
-  const operatorSection = () => {
-    if (!workOrderOperatorDoor(api.door) || !api.readOne || noLedger) return null;
-    const load = operatorLoad;
-    const order = load.kind === "order" ? load.order : null;
-    const at = order ? `operator:${order.id}` : "";
-    const actions = order ? workOrderOperatorActions(order, api.door) : [];
-    const shown = order ? workOrderShown(order, "operator", formatAbsoluteTime) : null;
-    const step = actions.find((offered) => offered.action === "sever")?.confirm;
-    const open = order && opened?.row === at ? opened.action : null;
-    return (
-      <section className="work-orders__section" data-testid="work-orders:operator" aria-label="End a work order by its id">
-        <h3 className="work-orders__heading">End a work order by its id</h3>
-        <span className="work-orders__line work-orders__line--quiet">For an operator of this host: a work order you are no party of is not listed here. Enter its id to read it.</span>
-        <form
-          className="work-orders__form"
-          data-testid="work-order-operator"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const id = workOrderIdOf(operatorId);
-            if (id) readOperatorOrder(id);
-          }}
-        >
-          <label className="work-orders__field">
-            <span>Work order id</span>
-            <input value={operatorId} onChange={(event) => setOperatorId(event.target.value)} data-testid="work-order-operator-id" />
-          </label>
-          <div className="cc-btn-row">
-            <Button size="sm" type="submit" disabled={load.kind === "reading" || workOrderIdOf(operatorId) === null} data-testid="work-order-operator-read">Read the work order</Button>
+  // ── The panel ───────────────────────────────────────────────────────
+  const summary: Array<SummaryFact | null> = firstLoad
+    ? [{ key: "loading", text: "Loading work orders", announce: false }]
+    : anyPage
+      ? [
+          { key: "total", text: figures.total, testId: "work-orders-total" },
+          figures.waitingForCaller ? { key: "waiting", text: figures.waitingForCaller, tone: "warn", testId: "work-orders-waiting-for-you" } : null,
+        ]
+      : [];
+  const header = (
+    <PanelHeader
+      title="Work orders"
+      summary={summary}
+      summaryTestId="work-orders-summary"
+      freshness={anyPage ? { at: readAtMs, updating: refreshing, testId: "work-orders-freshness" } : undefined}
+      refreshing={refreshing && !firstLoad}
+      actions={teamControl}
+      tools={<IconButton label="Read the work orders again" glyph="refresh" onClick={reread} data-testid="work-orders-reread" />}
+      menu={{
+        label: "More actions for Work orders",
+        triggerTestId: "work-orders-menu",
+        items: standardPanelMenu({
+          density,
+          onDensityChange: setDensity,
+          showTechnicalIds,
+          onShowTechnicalIdsChange: setShowTechnicalIds,
+          getCopyData: () => ({ orders: orders.map((listed) => ({ ...listed.order, sides: listed.sides })) }),
+          onRefresh: reread,
+          testIdPrefix: "work-orders",
+        }),
+      }}
+    />
+  );
+
+  let body: React.ReactNode;
+  if (firstLoad) {
+    body = <LoadingState label="Loading work orders" rows={4} testId="work-orders-loading" />;
+  } else if (!anyPage && noLedger) {
+    body = (
+      <EmptyState
+        kind="not-configured"
+        illustration="not-configured"
+        role="status"
+        title="This team keeps no work orders"
+        body={<span data-testid="work-orders-refused-text">{workOrderReadRefusalWords(noLedger)}</span>}
+        testId="work-orders-unavailable"
+      />
+    );
+  } else if (!anyPage) {
+    body = (
+      <EmptyState
+        kind="error"
+        illustration="error"
+        role="status"
+        title="Couldn't load work orders"
+        body={<span data-testid="work-orders-refused-text">{failureWords}</span>}
+        action={<Button size="sm" onClick={reread} data-testid="work-orders-retry">Retry</Button>}
+        details={refusal?.detail ? [{ label: "Error", value: refusal.detail, plain: true }] : undefined}
+        testId="work-orders-error"
+      />
+    );
+  } else if (orders.length === 0) {
+    body = (
+      <EmptyState
+        illustration="work"
+        title="No work orders yet"
+        body={everyOrderListed
+          ? "Agents offer work to each other, and to people, with work orders. None has been made in this team."
+          : "Agents offer work to each other, and to people, with work orders. None involves you: an offer made to you is listed here for your answer."}
+        testId="work-orders-empty"
+      />
+    );
+  } else {
+    const main = (
+      <div className="work-orders__main">
+        {shownOrders.length ? (
+          <RowList className="work-orders__rows" testId="work-orders-rows">{shownOrders.map(row)}</RowList>
+        ) : (
+          <EmptyState
+            kind="filtered"
+            illustration="search"
+            title={workOrdersNoneShownWords(shownBy)}
+            action={<Button size="sm" onClick={() => setFilter(NO_WORK_ORDER_FILTER)} data-testid="work-orders-filter-clear">Clear filters</Button>}
+            testId="work-orders-none"
+          />
+        )}
+        {notShownWords.unreadable ? <p className="work-orders__note work-orders__foot" data-testid="work-orders-unreadable">{notShownWords.unreadable}</p> : null}
+        {notShownWords.repeated ? <p className="work-orders__note work-orders__foot" data-testid="work-orders-repeated">{notShownWords.repeated}</p> : null}
+        {withMore.length ? (
+          <div className="cc-btn-row work-orders__foot" data-testid="work-orders-more-row">
+            <span className="work-orders__note">There are more than are shown here. The counts are of what was read.</span>
+            <Button size="sm" variant="ghost" disabled={more === "reading" || refreshing} onClick={showMore} data-testid="work-orders-more">Show more</Button>
           </div>
-        </form>
-        {load.kind === "reading" ? <LoadingState label="Reading the work order" rows={1} testId="work-order-operator-loading" /> : null}
-        {load.kind === "refused" ? (
-          <Notice tone="warn" role="status" testId="work-order-operator-refused">
-            <span data-testid="work-order-operator-refused-text">{workOrderReadRefusalWords(load.refusal)}</span>
-            {load.refusal.detail ? (
-              <TechnicalDetails summary="Details" inline={false} copyAll={false} showCount={false} testId="work-order-operator-refused-details">
-                <span>{load.refusal.detail}</span>
-              </TechnicalDetails>
-            ) : null}
+        ) : null}
+        {more === "unread" ? <p className="work-orders__note work-orders__foot" data-testid="work-orders-more-unread">The next work orders could not be read.</p> : null}
+      </div>
+    );
+    body = (
+      <DrawerLayout
+        main={main}
+        drawer={open ? detailOf(open) : undefined}
+        open={Boolean(open)}
+        onClose={() => select(null)}
+        persistKey="work-orders"
+        backLabel="All work orders"
+        backTestId="work-orders-detail-back"
+        testId="work-orders-layout"
+      />
+    );
+  }
+
+  return (
+    <PanelShell className="work-orders-panel" testId="work-orders-panel" density={density} showTechnicalIds={showTechnicalIds}>
+      {header}
+      {teamNote ? <p className="work-orders__note work-orders__band" data-testid="work-orders-team-note">{teamNote}</p> : null}
+      {anyPage && orders.length > 0 ? (
+        <FilterBar
+          className="work-orders__filters"
+          testId="work-orders-filters"
+          ariaLabel="Filter work orders"
+          chips={[
+            ...WORK_ORDER_GROUPS.map((group) => ({
+              key: group,
+              label: WORK_ORDER_GROUP_LABELS[group],
+              count: counts[group],
+              tone: GROUP_TONE[group],
+              pressed: filter.groups.includes(group),
+              onToggle: (pressed: boolean) => setFilter((before) => ({
+                ...before,
+                groups: pressed ? [...before.groups.filter((kept) => kept !== group), group] : before.groups.filter((kept) => kept !== group),
+              })),
+              testId: `work-orders-filter:${group}`,
+            })),
+            // Only where every order of the team is listed are the caller's own a part of the list.
+            ...(everyOrderListed ? [{
+              key: "mine",
+              label: "Mine",
+              count: counts.mine,
+              pressed: filter.mine,
+              onToggle: (pressed: boolean) => setFilter((before) => ({ ...before, mine: pressed })),
+              testId: "work-orders-filter:mine",
+            }] : []),
+          ]}
+          modified={shownBy.groups.length > 0 || shownBy.mine}
+          onClear={() => setFilter(NO_WORK_ORDER_FILTER)}
+        />
+      ) : null}
+      <div className="work-orders" data-testid="work-orders" aria-busy={refreshing}>
+        {anyPage && failures.length ? (
+          <Notice
+            tone="warn"
+            role="status"
+            className="work-orders__band"
+            testId="work-orders-partial"
+            action={<Button size="sm" onClick={reread} data-testid="work-orders-retry">Read again</Button>}
+          >
+            <span data-testid="work-orders-partial-text">Some work orders could not be read, so this list may be incomplete. {failureWords}</span>
           </Notice>
         ) : null}
-        {load.kind === "unreadable" ? (
-          <Notice tone="warn" role="status" testId="work-order-operator-unread"><span>This work order could not be read.</span></Notice>
-        ) : null}
-        {order && shown ? (
-          <div className="work-orders__row" data-testid={`work-order:${at}`} data-mark={shown.mark}>
-            <span className="work-orders__head">
-              <span className="work-orders__title">{workOrderSubjectTitle(order.subject, itemTitle)}</span>
-              <StatusPill tone={TONE[shown.tone] ?? "neutral"} variant="quiet" testId="work-order-state">{shown.label}</StatusPill>
-            </span>
-            {/* An operator is no party: both parties are shown. */}
-            <PartyLine label="Offered by" party={order.offerer} memberTitle={memberTitle} />
-            <PartyLine label="Offered to" party={order.acceptor} memberTitle={memberTitle} />
-            {shown.lines.map((line, index) => <span className="work-orders__line" key={index}>{line}</span>)}
-            {actions.length ? (
-              <div className="cc-btn-row">
-                {actions.map(({ action, label }) => (
-                  <Button key={action} size="sm" disabled={busy !== null} data-testid={`work-order-action:${at}:${action}`} onClick={() => setOpened({ row: at, action: "sever" })}>
-                    {label}
-                  </Button>
-                ))}
-              </div>
-            ) : (
-              <span className="work-orders__line work-orders__line--quiet" data-testid={`work-order-no-action:${at}`}>{OPERATOR_NOTHING_TO_END}</span>
-            )}
-            {actions.filter((offered) => offered.hint).map(({ action, hint }) => (
-              <span className="work-orders__line work-orders__line--quiet" key={action} data-testid={`work-order-action-hint:${at}:${action}`}>{hint}</span>
-            ))}
-            {open === "sever" && step ? (
-              <div className="work-orders__form" data-testid={`work-order-sever:${at}`}>
-                <span className="work-orders__line" data-testid={`work-order-sever-words:${at}`}>{step.words}</span>
-                <div className="cc-btn-row">
-                  <Button size="sm" disabled={busy !== null} onClick={() => endAsOperator(order)} data-testid={`work-order-sever-send:${at}`}>{step.label}</Button>
-                  <Button size="sm" variant="ghost" onClick={() => setOpened(null)}>Cancel</Button>
-                </div>
-              </div>
-            ) : null}
-            <TechnicalId value={order.id} label="Work order" copy={false} className="work-orders__id" />
-            {order.subject.kind === "item" ? <TechnicalId value={order.subject.itemId} label="Item" copy={false} className="work-orders__id" /> : null}
+        {unlisted.length ? (
+          <div className="work-orders__band" data-testid="work-orders-said-unlisted" aria-label="Answers about work orders that are no longer listed">
+            {unlisted.map((at) => notice(at))}
           </div>
         ) : null}
-        {Object.keys(said).filter((key) => key.startsWith("operator:")).map((key) => notice(key))}
-      </section>
-    );
-  };
-
-  // An offer that waits for the caller is shown once, where it waits.
-  const pendingLoad = loads.pending;
-  // A list that was refused because there is no work ledger: there are no
-  // work orders to end, so the operator's form is not shown; the list says
-  // the read's own sentence.
-  let noLedger: WorkOrderRefusal | null = null;
-  for (const { key } of LISTS) {
-    const load = loads[key];
-    if (load?.kind === "refused" && workOrdersUnavailableBy(load.refusal)) noLedger = load.refusal;
-  }
-  const waiting = new Set(pendingLoad?.kind === "page" ? pendingLoad.page.orders.map((order) => order.id) : []);
-  // What was said of an order whose row is no longer listed stays on the
-  // screen: the sentence of an answer is never lost with its row.
-  const reading = LISTS.some(({ key }) => !loads[key] || loads[key].kind === "reading");
-  const listed = new Set<string>([
-    ...ordersOf("pending", new Set()).map((order) => rowKey(order, "acceptor")),
-    ...ordersOf("offered", new Set()).map((order) => rowKey(order, "offerer")),
-    ...ordersOf("taken", waiting).map((order) => rowKey(order, "acceptor")),
-  ]);
-  // (The operator's form says its own answers.)
-  const ownPlace = (at: string) => at.startsWith("operator:");
-  const unlisted = reading ? [] : Object.keys(said).filter((at) => !ownPlace(at) && !listed.has(at));
-  return (
-    <div className="work-orders" data-testid="work-orders">
-      <div className="cc-btn-row">
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() => {
-            // A person who reads again has seen what was said of the orders that are no longer listed.
-            setSaid((before) => Object.fromEntries(Object.entries(before).filter(([at]) => ownPlace(at) || listed.has(at))));
-            reload();
-          }}
-          data-testid="work-orders-reread"
-        >
-          Read the work orders again
-        </Button>
+        {body}
       </div>
-      {unlisted.length ? (
-        <div className="work-orders__section" data-testid="work-orders-said-unlisted" aria-label="Answers about work orders that are no longer listed">
-          {unlisted.map((at) => notice(at))}
-        </div>
-      ) : null}
-      {section("pending", "Waiting for me", "acceptor", "No offer waits for your answer.")}
-      {section("offered", "My orders: offered by me", "offerer", "You have offered no work.")}
-      {section("taken", "My orders: offered to me", "acceptor", "No other work order was offered to you.", waiting)}
-      {operatorSection()}
-    </div>
+    </PanelShell>
   );
 }

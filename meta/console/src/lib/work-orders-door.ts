@@ -30,7 +30,15 @@ import type { WorkGraphWireItem } from "../types";
  * that read's sentence for it and offers no write there. */
 export const WORK_ORDERS_FEATURE = "work_orders.v1";
 
-/** The reads the panel's three lists make. */
+/** The feature a gateway names beside {@link WORK_ORDERS_FEATURE} where
+ * its door lists every order of a team to this caller: an operator of the
+ * host (the host's own door; a Console caller where access control is not
+ * enforced, or one who holds the runtime's admin permission). `orders/list`
+ * then takes `all: true`. A caller it is not named to is refused that
+ * list, and the panel does not ask for it. */
+export const WORK_ORDERS_ALL_FEATURE = "work_orders.all.v1";
+
+/** The reads the panel's lists make. */
 const LIST_METHODS: readonly string[] = [CONSOLE_RPC_METHODS.workOrderList, CONSOLE_RPC_METHODS.workOrderPending];
 
 /** Every order write the panel sends. The door's access check is one for
@@ -51,11 +59,12 @@ export interface ConsoleWorkOrdersOffer {
   panel: boolean;
   /** Every order write is listed. */
   writes: boolean;
-  /** The read of one order by its id is listed. */
-  readOne: boolean;
+  /** The list of every order of a team: the gateway names its feature to
+   * this caller, which says that the caller is an operator of the host. */
+  all: boolean;
 }
 
-export const NO_CONSOLE_WORK_ORDERS: ConsoleWorkOrdersOffer = { panel: false, writes: false, readOne: false };
+export const NO_CONSOLE_WORK_ORDERS: ConsoleWorkOrdersOffer = { panel: false, writes: false, all: false };
 
 /**
  * What `meta/capabilities` offers of work orders. The panel is offered only
@@ -74,7 +83,7 @@ export function consoleWorkOrdersOffer(
   return {
     panel,
     writes: WRITE_METHODS.every((method) => methods.has(method)),
-    readOne: methods.has(CONSOLE_RPC_METHODS.workOrderGet),
+    all: features.has(WORK_ORDERS_ALL_FEATURE),
   };
 }
 
@@ -83,27 +92,16 @@ export function consoleWorkOrdersOffer(
  * - `readOnly` is the console's own read-only flag.
  * - `writes` says whether the gateway lists the order writes for this
  *   caller.
- * - `operator` says whether the caller is an operator of the host, from the
- *   Console's own access view: access control is known not to be enforced
- *   (then every caller is one), or the caller is a listed access admin.
- *   A caller who holds the runtime's admin permission by a rule, without
- *   being a listed admin, is NOT recognised here: the console has no read
- *   that says so, and the operator's form is then not shown (fail closed;
- *   the gateway would still take that caller's request).
+ * - `operator` says whether the caller is an operator of the host. The
+ *   gateway says it, and nothing else does: it names the feature of the
+ *   list of every order to an operator and to nobody else. The console
+ *   works it out from no rule and no role of its own.
  */
-export function consoleWorkOrderDoor(input: {
-  readOnly: boolean;
-  offer: ConsoleWorkOrdersOffer;
-  /** Whether the host enforces access control; undefined where the console
-   * has not read it. */
-  accessEnforced: boolean | undefined;
-  /** `whoami`'s word that the caller is a listed access admin. */
-  callerCanAdminister: boolean | undefined;
-}): WorkOrderDoor {
+export function consoleWorkOrderDoor(input: { readOnly: boolean; offer: ConsoleWorkOrdersOffer }): WorkOrderDoor {
   return {
     readOnly: input.readOnly,
     writes: input.offer.writes === true,
-    operator: input.accessEnforced === false || input.callerCanAdminister === true,
+    operator: input.offer.all === true,
   };
 }
 
@@ -338,7 +336,14 @@ export function workOrderRunTelling(run: RunWorkOrderCommand, told: (answered: b
  * choice is waking at this moment: a mount in that time shows the team the
  * person chose, and reads it.
  */
-export function WorkOrdersTeamMount(props: { asleep: boolean; onNotTheChoice: () => void; children: ReactNode }): ReactNode {
+export function WorkOrdersTeamMount(props: {
+  asleep: boolean;
+  onNotTheChoice: () => void;
+  /** What stands in the panel's place while nothing of the team is shown:
+   * it reads nothing. */
+  fallback?: ReactNode;
+  children: ReactNode;
+}): ReactNode {
   // Whether this mount found its team asleep, until its team is one that is not.
   const foundAsleep = useRef(props.asleep);
   if (!props.asleep) foundAsleep.current = false;
@@ -348,7 +353,7 @@ export function WorkOrdersTeamMount(props: { asleep: boolean; onNotTheChoice: ()
     // Said once, for what this mount found.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  return foundAsleep.current ? null : props.children;
+  return foundAsleep.current ? props.fallback ?? null : props.children;
 }
 
 /** What a request for a team names beside its own params: the hosted
@@ -402,14 +407,15 @@ export function workOrderCommandError(error: unknown): unknown {
  * The panel's api over the console's commands, for one team: every request
  * names the team as {@link workOrderTeamParams} says (the launch team of a
  * console of one launch: nothing is added to the params).
- * - "Waiting for me" is `orders/pending` with `role: "acceptor"` in so
- *   many words (the door's default part is the offerer's).
- * - "My orders" on a side is `orders/list` with `mine` the side.
+ * - The offers that wait for the caller are `orders/pending` with
+ *   `role: "acceptor"` in so many words (the door's default part is the
+ *   offerer's).
+ * - The caller's orders on a side are `orders/list` with `mine` the side.
+ * - Every order of the team is `orders/list` with `all: true` and nothing
+ *   else: the gateway serves it to an operator of the host.
  * - A write is the door's method of that name, with the params as given.
- * - The read of one order by its id is handed in only where the gateway
- *   lists it.
  */
-export function consoleWorkOrdersApi(input: { door: WorkOrderDoor; offer: ConsoleWorkOrdersOffer; run: RunWorkOrderCommand; team?: WorkOrderTeam | null }): WorkOrdersApi {
+export function consoleWorkOrdersApi(input: { door: WorkOrderDoor; run: RunWorkOrderCommand; team?: WorkOrderTeam | null }): WorkOrdersApi {
   const named = workOrderTeamParams(input.team);
   // The team is named last: nothing a request carries can name another.
   const forTeam = (params: Record<string, unknown>) => (Object.keys(named).length > 0 ? { ...params, ...named } : params);
@@ -418,11 +424,12 @@ export function consoleWorkOrdersApi(input: { door: WorkOrderDoor; offer: Consol
   const from = (cursor: string | undefined) => (cursor ? { cursor } : {});
   return {
     door: input.door,
-    read: (asked: WorkOrdersAsked, cursor?: string) => asked.list === "pending"
-      ? call(CONSOLE_COMMAND_NAMES.workOrderPending, { role: "acceptor", ...from(cursor) })
-      : call(CONSOLE_COMMAND_NAMES.workOrderList, { mine: asked.side, ...from(cursor) }),
+    read: (asked: WorkOrdersAsked, cursor?: string) => {
+      if (asked.list === "pending") return call(CONSOLE_COMMAND_NAMES.workOrderPending, { role: "acceptor", ...from(cursor) });
+      if (asked.list === "all") return call(CONSOLE_COMMAND_NAMES.workOrderList, { all: true, ...from(cursor) });
+      return call(CONSOLE_COMMAND_NAMES.workOrderList, { mine: asked.side, ...from(cursor) });
+    },
     send: (write: WorkOrderWrite, params: Record<string, unknown>) => call(WRITE_COMMANDS[write], params),
-    ...(input.offer.readOne === true ? { readOne: (orderId: string) => call(CONSOLE_COMMAND_NAMES.workOrderGet, { order_id: orderId }) } : {}),
   };
 }
 

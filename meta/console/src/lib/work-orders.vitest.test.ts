@@ -34,10 +34,10 @@ import {
   SEVER_ASK_CONFIRM,
   SEVER_CONFIRM,
   WORK_ORDER_NOT_FOUND_BY_ID,
-  workOrderIdOf,
   workOrderOperatorActions,
   workOrderOperatorDoor,
   workOrderOperatorSeverRequest,
+  workOrdersAccessDeniedBy,
   workOrdersUnavailableBy,
   FORM_VALUE_NOT_TAKEN_NO_DETAIL_WORDS,
   REFUSALS_WITH_A_SENTENCE,
@@ -53,18 +53,18 @@ import {
   evidenceIdsOf,
   parseWorkOrderOutcome,
   parseWorkOrderRead,
-  parseWorkOrdersPage,
+  parseWorkOrderParty,
   workOrderActionRequest,
   workOrderActions,
   workOrderMark,
   workOrderNoActionWords,
   workOrderOutcomeWords,
-  workOrderPartyWords,
   workOrderReadRefusalWords,
   workOrderRefusalOf,
   workOrderRefusalSettles,
   workOrderRefusalWords,
   workOrderShown,
+  workOrderStandingLines,
   workOrderSubjectTitle,
   workOrderTermsLines,
   workOrderWithheldWords,
@@ -164,18 +164,16 @@ describe("the read of a work order", () => {
     expect(order({ acceptor: { kind: "counterpart", exchange: "partners", generation: 2, party_ref: "x" } }).acceptor).toEqual({ kind: "counterpart", exchange: "partners" });
   });
 
-  it("reads either half of an order between two teams as an order: the other team is a party in words on either side, and the other team's order id and a digest of its evidence name nothing here", () => {
+  it("reads either half of an order between two teams as an order: the other team is a party on either side, and the other team's order id and a digest of its evidence name nothing here", () => {
     // The party, the order id of the other side and the evidence by digest, as the gateway's read carries them.
     const ABROAD = { kind: "counterpart", exchange: "desk-to-elsewhere", generation: 3, party_ref: "elsewhere/desk" };
     const OTHER_SIDE = { counterpart_order: "order_remote_9" };
     const OPERATOR: WorkOrderDoor = { readOnly: false, operator: true };
-    const words = (party: WorkOrderRead["offerer"]) => workOrderPartyWords(party, () => undefined);
 
     // The receiving half: the other team offers, a member of this team is asked.
     const received = order({ ...OTHER_SIDE, offerer: ABROAD });
     expect(received.offerer).toEqual({ kind: "counterpart", exchange: "desk-to-elsewhere" });
     expect(received.acceptor).toEqual({ kind: "local", ownerKind: "agent", ownerId: "mob/team/agent/scout", seated: true });
-    expect(words(received.offerer)).toBe("Another team, through a declared exchange");
     // It is answered as any offer is, and nothing is withheld from its acceptor.
     expect(actionsOf(received, "acceptor")).toEqual(["accept", "decline"]);
     expect(workOrderWithheldWords(received, "acceptor", ALL)).toEqual([]);
@@ -378,37 +376,14 @@ describe("the read of a work order", () => {
     expect(order({ kind: undefined }).kind).toBe("not_known");
   });
 
-  it("reads a page of the caller's orders, counts what is no order, and says where more begins", () => {
-    const page = parseWorkOrdersPage({ orders: [wireOrder(), { id: "broken" }, wireOrder({ id: "order-2" }), "x"], next_cursor: "c-2" });
-    expect(page?.orders.map((read) => read.id)).toEqual(["order-1", "order-2"]);
-    expect(page?.unreadable).toBe(2);
-    expect(page?.nextCursor).toBe("c-2");
-    expect(page?.repeated).toBe(0);
-    expect(parseWorkOrdersPage({ orders: [], next_cursor: null })).toEqual({ orders: [], unreadable: 0, repeated: 0 });
-    for (const value of [null, {}, { orders: "none" }, []]) expect(parseWorkOrdersPage(value)).toBeNull();
-  });
-
-  it("lists an order once: an entry that names an order already listed is counted, not shown", () => {
-    const page = parseWorkOrdersPage({ orders: [wireOrder(), wireOrder({ version: 9 }), wireOrder({ id: "order-2" }), wireOrder()] });
-    expect(page?.orders.map((read) => [read.id, read.version])).toEqual([["order-1", 3], ["order-2", 3]]);
-    expect(page?.repeated).toBe(2);
-    expect(page?.unreadable).toBe(0);
-  });
-
-  it("adds the next page to what was read: the earlier orders first, the counts summed, the cursor the new answer's", () => {
-    const first = parseWorkOrdersPage({ orders: [wireOrder(), { id: "broken" }], next_cursor: "c-2" })!;
-    const second = parseWorkOrdersPage({ orders: [wireOrder({ id: "order-2" }), wireOrder({ version: 8 }), "x"], next_cursor: "c-3" }, first)!;
-    expect(second.orders.map((read) => [read.id, read.version])).toEqual([["order-1", 3], ["order-2", 3]]);
-    expect([second.unreadable, second.repeated, second.nextCursor]).toEqual([2, 1, "c-3"]);
-    // The last page has no cursor: the list then says of none that there is more.
-    const last = parseWorkOrdersPage({ orders: [wireOrder({ id: "order-3" })], next_cursor: null }, second)!;
-    expect(last.orders.map((read) => read.id)).toEqual(["order-1", "order-2", "order-3"]);
-    expect("nextCursor" in last).toBe(false);
-    // What the earlier pages did not show is still counted.
-    expect([last.unreadable, last.repeated]).toEqual([2, 1]);
-    // What was read is not changed by the page added to it, and an answer that is no list adds nothing.
-    expect(first.orders.map((read) => read.id)).toEqual(["order-1"]);
-    expect(parseWorkOrdersPage({ orders: "none" }, first)).toBeNull();
+  it("reads a party of an order or of a step of its record: an owner of this team's work, the other side of an exchange, and any other shape as not known", () => {
+    expect(parseWorkOrderParty({ kind: "local", key: { kind: "agent", id: "mob/team/agent/scout" }, seat: { mob_incarnation: "inc-1", member_generation: 2 } }))
+      .toEqual({ kind: "local", ownerKind: "agent", ownerId: "mob/team/agent/scout", seated: true });
+    expect(parseWorkOrderParty({ kind: "local", key: { kind: "principal", id: "ana@example.com" } })).toEqual({ kind: "local", ownerKind: "principal", ownerId: "ana@example.com" });
+    expect(parseWorkOrderParty({ kind: "counterpart", exchange: "partners", generation: 2, party_ref: "x" })).toEqual({ kind: "counterpart", exchange: "partners" });
+    for (const odd of [null, undefined, "scout", [], {}, { kind: "local" }, { kind: "local", key: { kind: "agent" } }, { kind: "counterpart" }, { kind: "guild", key: { kind: "agent", id: "x" } }]) {
+      expect(parseWorkOrderParty(odd), JSON.stringify(odd)).toEqual({ kind: "not_known" });
+    }
   });
 
   it("says the entries a list does not show, and nothing where it shows every entry", () => {
@@ -491,16 +466,8 @@ describe("how a work order stands", () => {
     expect(workOrderShown(order({ state: "lapsed" }), "offerer", at).lines).toContain("It ended without a closure: its holder no longer held the item.");
   });
 
-  it("names a party by its title, never by its id, and what it is about by its own title", () => {
-    const titles = (id: string) => (id === "mob/team/agent/scout" ? "Scout" : id === "mob/team/agent/blank" ? "" : undefined);
-    expect(workOrderPartyWords(order().acceptor, titles)).toBe("Scout");
-    // No title: a neutral word leads. The id is the row's detail and never the name.
+  it("names what an order is about by its own title, and has a neutral word for a party it has no name for", () => {
     expect(PARTY_WITHOUT_A_TITLE).toBe("Another party");
-    expect(workOrderPartyWords(order().offerer, titles)).toBe("Another party");
-    expect(workOrderPartyWords({ kind: "local", ownerKind: "agent", ownerId: "mob/team/agent/blank" }, titles)).toBe("Another party");
-    expect(workOrderPartyWords({ kind: "local", ownerKind: "principal", ownerId: "bo@example.com" }, () => undefined)).not.toContain("bo@example.com");
-    expect(workOrderPartyWords({ kind: "counterpart", exchange: "partners" }, titles)).toBe("Another team, through a declared exchange");
-    expect(workOrderPartyWords({ kind: "not_known" }, titles)).toBe("Not known");
     expect(workOrderSubjectTitle(order().subject, () => undefined)).toBe("Review the release notes");
     expect(workOrderSubjectTitle({ kind: "item", itemId: "item-7" }, (id) => (id === "item-7" ? "Ship the fix" : undefined))).toBe("Ship the fix");
     expect(workOrderSubjectTitle({ kind: "item", itemId: "item-7" }, () => undefined)).toBe("A work item");
@@ -682,7 +649,7 @@ describe("what a row offers", () => {
     }
   });
 
-  it("lets an operator end an order it read by its id, and nothing else, only where the door says the caller is one", () => {
+  it("lets an operator end an order it is no party of, and nothing else, only where the door says the caller is one", () => {
     const OPERATOR: WorkOrderDoor = { readOnly: false, operator: true };
     expect(workOrderOperatorDoor(OPERATOR)).toBe(true);
     // Only `true` says so, and only on a console that may write: no read carries it, and nothing works it out.
@@ -715,13 +682,35 @@ describe("what a row offers", () => {
     expect(workOrderActionRequest("accept", order(), "operator" as unknown as WorkOrderSide, OPERATOR, "key").ok).toBe(false);
     // The door's word gives the caller's own rows nothing more.
     expect(actionsOf(order(), "acceptor", OPERATOR)).toEqual(["accept", "decline"]);
-    // The request names the order and the version that was read by the id, and the key is asked with that content.
+    // The request names the order and the version that was read, and the key is asked with that content.
     const seen: unknown[] = [];
     expect(workOrderOperatorSeverRequest(gone, OPERATOR, (content) => { seen.push(content); return "key-7"; }))
       .toEqual({ ok: true, params: { order_id: "order-1", expected_version: 3, operation_key: "key-7" } });
     expect(seen).toEqual([{ order_id: "order-1", expected_version: 3 }]);
     expect(workOrderOperatorSeverRequest(gone, OPERATOR, " ")).toEqual({ ok: false, why: "The request has no key, so nothing was sent." });
     expect(OPERATOR_NOTHING_TO_END).toBe("Nothing can be ended for this work order as it reads: only an accepted work order whose holder is gone is ended here.");
+  });
+
+  it("says how an order stands without the holder's result and the offer's terms, for a view that shows each in a place of its own", () => {
+    const offered = order();
+    expect(workOrderStandingLines(offered, "acceptor", at)).toEqual([
+      "You are asked to take on this work: accepting creates the item, with you as its holder.",
+      "It waits for your answer.",
+    ]);
+    // The row's lines are these, then the terms of the offer.
+    expect(workOrderShown(offered, "acceptor", at).lines).toEqual([...workOrderStandingLines(offered, "acceptor", at), ...workOrderTermsLines(offered, at)]);
+    const closed = order({ state: "closed", closure: { outcome: "completed", evidence: [{ kind: "item", evidence_id: "e1" }], result: "Reviewed." } });
+    expect(workOrderStandingLines(closed, "offerer", at)).toEqual([
+      "You asked for this work: an acceptance creates the item for the acceptor.",
+      "Closed as completed.",
+      "The closure names 1 piece of evidence.",
+    ]);
+    expect(workOrderShown(closed, "offerer", at).lines).toContain("Result from the holder: Reviewed.");
+    // The delivery answer of an offer to another team is how it stands, and stays.
+    const abroad = order({ acceptor: { kind: "counterpart", exchange: "partners" }, carried: "not_yet" });
+    expect(workOrderStandingLines(abroad, "offerer", at)).toContain("The other team has not received the offer yet. Check this order again instead of sending another offer.");
+    // No line is empty, whatever the order.
+    for (const members of [{ state: "accepted", standing: "holder_asleep" }, { state: "paused" }, { kind: "lend" }]) expect(workOrderStandingLines(order(members), "operator", at).every((line) => line.length > 0)).toBe(true);
   });
 
   it("shows an order to an operator as to nobody's side: no 'you', the same marks and lines", () => {
@@ -735,11 +724,6 @@ describe("what a row offers", () => {
       // (Without the offerer's own note, which is the offerer's text and may say anything.)
       for (const line of workOrderShown(order({ ...members, terms: {} }), "operator", at).lines) expect(line, JSON.stringify(members)).not.toMatch(/\b[Yy]ou(r)?\b/);
     }
-  });
-
-  it("reads the id an operator typed without the space around it, and nothing as no id", () => {
-    expect(workOrderIdOf("  order-9 ")).toBe("order-9");
-    for (const none of ["", "   ", "\n"]) expect(workOrderIdOf(none), JSON.stringify(none)).toBeNull();
   });
 
   it("offers no write where the caller's listed methods hold no order write, and says that in its own sentence", () => {
@@ -1105,6 +1089,17 @@ describe("a refusal, in a sentence a person can act on", () => {
     expect(of("constructor", "sever")).toBe(UNKNOWN_REFUSAL_WORDS);
     // The generic refusal is one sentence under every write.
     for (const write of WRITES) expect(of(GENERIC_REFUSAL, write), write).toBe(GENERIC_REFUSAL_WORDS);
+  });
+
+  it("knows a refused read that says the caller's access does not allow it, by the gateway's kind or code and nothing else", () => {
+    const gateway = (code: number, kind?: string) => workOrderRefusalOf({ rpcError: { code, message: "access denied: runtime.admin", ...(kind ? { data: { kind } } : {}) } })!;
+    expect(workOrdersAccessDeniedBy(gateway(-32030, "access_denied"))).toBe(true);
+    // The code alone says it too, where the answer carries no kind.
+    expect(workOrdersAccessDeniedBy(gateway(-32030))).toBe(true);
+    // Another answer of the gateway, whatever its text says; a refusal of the order service; the console's own.
+    for (const other of [gateway(-32041, "workgraph_unavailable"), gateway(-32010, "read_only"), gateway(-32000), gateway(-32602)]) expect(workOrdersAccessDeniedBy(other)).toBe(false);
+    expect(workOrdersAccessDeniedBy(workOrderRefusalOf({ rpcError: { code: WORK_ORDER_REFUSED_CODE, message: "access denied", data: { kind: "access_denied" } } })!)).toBe(false);
+    expect(workOrdersAccessDeniedBy(workOrderRefusalOf({ workOrderNotSent: true, message: "access denied" })!)).toBe(false);
   });
 
   it("knows a refused read that says there is no work ledger, by the gateway's kind and nothing else", () => {

@@ -1503,10 +1503,14 @@ async fn every_answer_ends_its_call_on(road: Road, tools: Vec<String>) {
 
 /// Over a streamable HTTP event stream, a tool call whose answer uses a
 /// reserved key fails at once with the fixed text, whatever stands under the
-/// key and wherever the key is.
+/// key and wherever the key is. So does one whose answer nests deeper than
+/// the bound on nesting: this host refuses that event too before the
+/// protocol library is handed it.
 #[tokio::test]
 async fn an_answer_that_uses_a_reserved_key_ends_its_call_on_a_streamable_http_event_stream() {
-    every_answer_ends_its_call_on(Road::EventStream, keyed_tools()).await;
+    let mut tools = keyed_tools();
+    tools.push("nested_too_deep".to_string());
+    every_answer_ends_its_call_on(Road::EventStream, tools).await;
 }
 
 /// Over a streamable HTTP JSON body, which this host decodes itself, the
@@ -1535,17 +1539,14 @@ async fn an_answer_this_host_does_not_decode_ends_its_call_over_legacy_sse() {
 }
 
 /// A known limit, pinned: the events of a streamable HTTP event stream are
-/// decoded by the protocol library, and an event that uses no reserved key
-/// and that it cannot decode for another reason is dropped there, as before.
-/// Its call ends when its caller stops waiting.
+/// decoded by the protocol library, and an event that uses no reserved key,
+/// nests no deeper than the bound on nesting and that it cannot decode for
+/// another reason is dropped there, as before. Its call ends when its
+/// caller stops waiting.
 #[tokio::test]
 async fn an_event_the_protocol_library_cannot_decode_for_another_reason_still_ends_no_call() {
     let connection = http_connection(Road::EventStream).await;
-    let ended = ended_by_themselves(
-        &connection,
-        &["wrong_version", "nested_too_deep", "array_of_the_id"],
-    )
-    .await;
+    let ended = ended_by_themselves(&connection, &["wrong_version", "array_of_the_id"]).await;
     assert_eq!(ended, Vec::<String>::new());
     assert_still_serving(&connection).await;
     let _ = tokio::time::timeout(LIMIT, connection.close()).await;

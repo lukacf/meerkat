@@ -1608,8 +1608,10 @@ them.
   Nothing of the answer is in the error or in a log line, nothing is
   written back to the server, and the connection goes on serving. An answer
   in which an object uses a key that begins with `$serde_json::private::`,
-  the namespace the JSON layer keeps for itself, is not decoded at all and
-  ends its call the same way. An answer to the handshake or to tool
+  the namespace the JSON layer keeps for itself, or whose arrays and
+  objects nest more than 96 deep (`meerkat_core::MAX_JSON_NESTING`), is
+  not decoded at all and ends its call the same way. An answer to the
+  handshake or to tool
   discovery that this host does not decode fails the setup at once, and
   the setup failure of a stdio server reports it as a protocol error. A
   line that names no request this host can end (a line that is no JSON, a
@@ -1619,18 +1621,20 @@ them.
   logged as a warning with the server's name and the line's size, and
   nothing of the line; later ones are logged at debug, as all of them were.
   Over streamable HTTP and SSE the same holds. An answer with such a key
-  ends its call at once with the same text. So does any other answer this
+  or such nesting ends its call at once with the same text. So does any
+  other answer this
   host cannot decode where it decodes the answer itself: a streamable HTTP
   JSON body, which until now failed its call with the transport's own
   text, and an SSE message event, which was dropped while its call waited.
-  On a streamable HTTP event stream, an event without such a key that
-  cannot be decoded for another reason is still dropped, and its call ends
-  at its time limit. An event that names no request ends no call and is
+  On a streamable HTTP event stream, an event without such a key or such
+  nesting that cannot be decoded for another reason is still dropped, and
+  its call ends at its time limit. An event that names no request ends no
+  call and is
   logged as such a line is; a JSON body that names no request, or another
-  request than the one it answers, fails its call as before. For a Rust
-  host, `ReservedJsonKey::in_request_bytes` (`meerkat-core`) is new: the
-  check for such a key in the bytes of JSON text, before the text is
-  parsed.
+  request than the one it answers, fails its call as before. The check the
+  transports ask is `ReservedJsonKey::in_request_bytes` (`meerkat-core`),
+  of the bytes of JSON text before the text is parsed; `ReservedJsonKey`
+  is a second name of `JsonEntryFault` (see Added).
 
 - Destroying a session whose runtime registration holds no runtime binding
   no longer announces a destroyed runtime. `MeerkatMachine` answered

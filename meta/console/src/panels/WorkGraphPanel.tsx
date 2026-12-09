@@ -75,6 +75,7 @@ import {
   IconButton,
   KitGlyph,
   cx,
+  drawerLayoutCoversMain,
   formatAbsoluteTime,
   humanizeEnum,
   plural,
@@ -1032,6 +1033,15 @@ export function WorkGraphPanel({
     setSelectedId(itemId);
     if (itemId) setActivityOpen(false);
   };
+  // An item's dependencies, opened from its drawer. They are a picture, so
+  // the drawer gives way where it does not sit beside the picture: on a pane
+  // too narrow for both the drawer lies over the picture's right, or over
+  // all of it. Where there is room the drawer stays beside it. A card of the
+  // picture opens its item's drawer again.
+  const showDependencies = (itemId: string | null) => {
+    if (itemId !== null && drawerLayoutCoversMain(measureRef.current?.closest(".workgraph"))) select(null);
+    setFocusChoice(itemId);
+  };
   // A link elsewhere opened an item (spec A4.7): the Graph shows it selected,
   // with its drawer, and pans it into view.
   const [revealRequest, setRevealRequest] = React.useState<{ id: string } | null>(null);
@@ -1351,7 +1361,7 @@ export function WorkGraphPanel({
         openedGoals={openedGoals}
         onToggleGoal={(goalId) => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !openedGoals.has(goalId)))}
         focusId={focusId}
-        onFocus={setFocusChoice}
+        onFocus={showDependencies}
         crossFrameLinks={allLinks ? "all" : "selected"}
         highlightCriticalPath={highlightCriticalPath}
         // Narrow panes draw compact cards (168 x 36) whatever the density.
@@ -1488,8 +1498,8 @@ export function WorkGraphPanel({
             onSelect={select}
             // The dependencies are a picture: the Graph draws them.
             onFocus={(itemId) => {
+              showDependencies(itemId);
               setViewMode("graph");
-              setFocusChoice(itemId);
             }}
           />
         ) : null}

@@ -1002,17 +1002,60 @@ export function WorkGraphGraphView({
   // narrows the canvas.
   const pendingReveal = React.useRef<string | null>(null);
   // The focus on one item and the whole ledger are two pictures: entering
-  // or leaving the focus shows the new one from its start, wherever the
-  // person had moved the old one. Back among all work, the item they came
+  // or leaving the focus shows the new one, wherever the person had moved
+  // the old one. One item's dependencies open as Fit shows them, whole down
+  // to a quarter of full size (they are few, and what the item blocks is
+  // drawn at the far right): fitted now, and again over the next frames
+  // while a drawer that gave way lets the canvas take its room. Back among
+  // all work the picture opens from its start, and the item the person came
   // from is brought into view.
   const focusKey = graph.focus?.id ?? null;
-  const shownFocus = React.useRef<string | null>(focusKey);
+  // Nothing was shown before the first render: a view that is built on one
+  // item's dependencies (they were asked for in the Outline) opens them
+  // whole as well.
+  const shownFocus = React.useRef<string | null>(null);
   React.useEffect(() => {
-    if (shownFocus.current === focusKey) return;
+    if (shownFocus.current === focusKey) return undefined;
+    const from = shownFocus.current;
     const leaving = focusKey === null;
     shownFocus.current = focusKey;
-    graphRef.current?.fit();
-    if (leaving && selectedId) pendingReveal.current = selectedId;
+    // The button that was pressed is gone when the other picture is shown,
+    // and the keyboard focus went with it: "Back to all work" stood in the
+    // bar of the picture that was left; "Show its dependencies" in a drawer
+    // that gave way, or that stays and no longer offers it for the item the
+    // picture is of. A card takes the lost focus, as when a drawer is
+    // closed, so Enter opens that item's drawer again. A focus that rests on
+    // something that is still there (a control, a drawer that was just
+    // built) is left alone.
+    const focusLost = () => typeof document !== "undefined"
+      && (document.activeElement === null || document.activeElement === document.body);
+    if (leaving) {
+      graphRef.current?.fit();
+      // The item the person came from: the one whose drawer is open, else
+      // the one the picture was of, whose drawer gave way to it or was
+      // closed there.
+      const back = selectedId ?? (from && graph.nodes.some((node) => node.id === from) ? from : null);
+      if (back) {
+        pendingReveal.current = back;
+        if (focusLost()) graphRef.current?.focusNode(back);
+      }
+      return undefined;
+    }
+    // A view that was just built draws its cards a frame later: the frames
+    // below fit and hand the focus over again.
+    const show = () => {
+      graphRef.current?.fitAll();
+      if (focusLost()) graphRef.current?.focusNode(focusKey);
+    };
+    show();
+    if (typeof requestAnimationFrame !== "function") return undefined;
+    let frames = 2;
+    let frame = requestAnimationFrame(function again() {
+      show();
+      frames -= 1;
+      if (frames > 0) frame = requestAnimationFrame(again);
+    });
+    return () => cancelAnimationFrame(frame);
   }, [focusKey, selectedId]);
   React.useEffect(() => {
     if (revealRequest) pendingReveal.current = revealRequest.id;

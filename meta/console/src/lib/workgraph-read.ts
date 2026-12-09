@@ -186,6 +186,9 @@ export interface WorkGraphPanelReadMemory {
   /// count is held.
   countedIds: ReadonlySet<string> | null;
   finishedCounts: WorkGraphFinishedCounts | null;
+  /// When the counts were read, on the reader's clock; null or absent when
+  /// no count is held.
+  countedAt?: number | null;
   /// Items a person had open that the runtime did not give this reader by
   /// id: while they are still asked for they are not read again.
   unreadable?: ReadonlySet<string>;
@@ -237,6 +240,15 @@ export interface WorkGraphPanelReadOptions {
   /// "changed": a refresh after a signal counts them only when an item
   /// joined or left the working set since they were counted.
   counts: "always" | "changed";
+  /// Under "changed": count again as well when the last count is this old.
+  /// An item that is created and finished between two reads never joins the
+  /// working set as the panel sees it, so no change says to count it; a
+  /// refresh that answers a signal about the ledger names an age
+  /// (`WORKGRAPH_COUNT_AGE_MS`), and the count is then at most that old
+  /// while the ledger keeps changing. Absent: the age counts for nothing.
+  countsOlderThanMs?: number | null;
+  /// The clock the age is read on; the system's by default.
+  now?: () => number;
   previous: WorkGraphPanelReadMemory | null;
   /// Items a person has open. They are held whatever their status: one that
   /// the read of the items does not hold (it finished, or it was never
@@ -245,6 +257,12 @@ export interface WorkGraphPanelReadOptions {
   keep?: readonly string[];
   readItem?: WorkGraphItemReader;
 }
+
+/// How old the count of finished items may get while signals about the
+/// ledger keep coming: a refresh that answers one counts again once the last
+/// count is this old. Each count is two passes over the ledger on the
+/// gateway.
+export const WORKGRAPH_COUNT_AGE_MS = 60_000;
 
 function sameIds(left: ReadonlySet<string> | null, right: ReadonlySet<string>): boolean {
   if (!left || left.size !== right.size) return false;
@@ -320,24 +338,31 @@ export async function readWorkGraphPanel(
     return {
       ledger: held.ledger,
       finishedCounts: null,
-      memory: { countedIds: null, finishedCounts: null, unreadable: held.unreadable, keptItems: held.keptItems },
+      memory: { countedIds: null, finishedCounts: null, countedAt: null, unreadable: held.unreadable, keptItems: held.keptItems },
       kept: held.kept,
     };
   }
   const workingSet = await readWorkGraphWorkingSet(read, options.limit);
   const ids = idsOf(workingSet.items);
   const previous = options.previous;
+  const now = (options.now ?? Date.now)();
   // An item that finished left the working set and one that was created
   // joined it: either changes the counts. A change inside an unfinished item
-  // changes none.
-  const due = options.counts === "always" || !previous?.finishedCounts || !sameIds(previous.countedIds, ids);
+  // changes none. An item created and finished between two reads changes
+  // them unseen: for that, a count as old as the age the caller names is
+  // read again.
+  const aged = typeof options.countsOlderThanMs === "number"
+    && typeof previous?.countedAt === "number"
+    && now - previous.countedAt >= options.countsOlderThanMs;
+  const due = options.counts === "always" || !previous?.finishedCounts || !sameIds(previous.countedIds, ids) || aged;
   const finishedCounts = due ? await readWorkGraphFinishedCounts(read, workingSet.liveTotal) : previous.finishedCounts;
   const countedIds = due ? (finishedCounts ? ids : null) : previous.countedIds;
+  const countedAt = due ? (finishedCounts ? now : null) : previous.countedAt ?? null;
   const held = await keepItems(workingSet, options);
   return {
     ledger: held.ledger,
     finishedCounts,
-    memory: { countedIds, finishedCounts, unreadable: held.unreadable, keptItems: held.keptItems },
+    memory: { countedIds, finishedCounts, countedAt, unreadable: held.unreadable, keptItems: held.keptItems },
     kept: held.kept,
   };
 }

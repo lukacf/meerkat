@@ -909,10 +909,11 @@ export interface WorkGraphWireItem {
   not_before?: string;
   snoozed_until?: string;
   completion_policy?: WorkGraphWireCompletionPolicy;
-  /// The item's stored machine state. Only `unresolved_blocker_count` is
-  /// read, and only as a cross-check: the server refreshes it when it
-  /// observes readiness, so it can lag the edges (the snapshot's
-  /// `ready_item_ids` and its blocks edges are the current truth).
+  /// The item's stored machine state. The Console reads nothing of it:
+  /// `unresolved_blocker_count` is what the runtime counted when it last
+  /// checked the item (at a claim, or at a host's readiness sweep), so it
+  /// can lag the edges. The snapshot's `ready_item_ids` and its blocks
+  /// edges are the truth at the read.
   machine_state?: { unresolved_blocker_count?: number };
   created_at?: string;
   updated_at?: string;

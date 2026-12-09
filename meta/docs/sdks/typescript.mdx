@@ -1084,10 +1084,15 @@ key; its type is `ToolDiscovery`.
   that may wait are two or more, or together hold 160 bytes of name,
   description and schema. One short opted-in tool is sent with every
   request.
-- **A member whose profile mounts the mob tools has no deferred catalog.**
-  With `mob = true` under the profile's `tools`, the member is sent every
-  tool with every request, opted in or not, and is offered no
-  `tool_catalog_search`.
+- **Mob members opt in through their profile.** A member whose profile
+  mounts the mob tools has no deferred catalog unless its
+  `[profiles.<name>.tools.discovery]` section sets `mode = "deferred"`.
+  Without that profile setting it is sent every permitted tool with every
+  request, even when a callback tool is marked for deferred discovery, and
+  is offered no `tool_catalog_search`. With the profile setting, eligible
+  MCP tools and callbacks can wait under the thresholds above; permitted
+  mob and comms tools stay inline. Deferred discovery for Meta announcement
+  tools and remote/upcall members is not supported in 0.9.22.
 - **A build decides.** The catalog's two control tools are composed when a
   member is built. A live member that was built while none of its tools
   could wait is sent a tool that opts in later with every request, until

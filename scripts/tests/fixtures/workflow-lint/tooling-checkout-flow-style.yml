@@ -1,0 +1,14 @@
+# Workflow lint fixture: a step written in flow style takes a local action
+# through the release tooling checkout (`./.release-tooling/<path>`). The
+# lint removes that prefix only from a `uses: ./.release-tooling/<path>` on
+# one line, so the linter looks this step's action up under a directory the
+# tree does not hold and skips the step, the input it misspells included.
+# Expected finding: through the tooling checkout in a form the lint does not rewrite.
+name: Tooling checkout, flow style
+on:
+  workflow_dispatch: {}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - {uses: ./.release-tooling/scripts/tests/fixtures/workflow-lint/support/one-input-action, with: {componet: rustfmt}}

@@ -455,6 +455,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "StopRuntimeExecutorRetired",
                             "DestroyInitializing",
                             "Destroy",
+                            "DestroyUnbound",
                             "RecoverInitializing",
                             "RecoverRetired",
                             "RecoverStopped",
@@ -643,7 +644,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                 scenario(
                     "retire-reset-destroy",
                     "runtime retires, resets, stops, and destroys without reopening superseded work",
-                    CoverageClaims::none().transitions(&["Reset", "Destroy"]),
+                    CoverageClaims::none().transitions(&["Reset", "Destroy", "DestroyUnbound"]),
                 ),
                 scenario(
                     "staged_visibility_apply",
@@ -670,6 +671,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "PrepareBindingsRetired",
                             "DestroyInitializing",
                             "Destroy",
+                            "DestroyUnbound",
                             "RecoverInitializing",
                             "RecoverRetired",
                             "AttachSessionIngressRetired",

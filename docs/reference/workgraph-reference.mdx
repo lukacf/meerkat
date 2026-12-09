@@ -590,10 +590,12 @@ WorkGraph tools are wrapped in when the session is built
 another session do not wait for it, and neither do the other tools of the
 response. The time recorded for a WorkGraph call, and its deadline, run from
 the response's dispatch, so they include the call's wait for the WorkGraph
-calls before it. A call cut by its deadline lets the next one start while
-its write may still complete behind it. An agent that is handed the bare
-tool surface (`WorkGraphToolSurface`) without that adapter has the store
-work of a response's calls run at the same time.
+calls before it. A call that is cut by its deadline while a write of it is
+under way in the store keeps its place until that write has been made and
+told, so the session's next WorkGraph call is applied after it. A call cut
+at any other point lets the next one start at once. An agent that is handed
+the bare tool surface (`WorkGraphToolSurface`) without that adapter has the
+store work of a response's calls run at the same time.
 
 - A transaction is not interrupted. A caller that is dropped while its call
   runs (a tool call past its deadline, an aborted task) does not stop it:
@@ -625,6 +627,29 @@ transaction runs:
   claim is held and an order step is recorded although nobody read the
   answer. A tool call past its deadline is answered to the model as a
   timeout, whether or not its write was made by then.
+- The host is told of the write as of any other. A service write and its
+  notices are one unit: the notice to the commit observer for each item and
+  attention binding the write advanced, and for an order step the notice to
+  the host of each exchange that carries the order
+  (`WorkOrderHostFacts::exchange_order_moved`). When the caller is dropped,
+  the rest of the unit is moved to a task of its own on the runtime the
+  call began on, takes the store's answer there and gives the notices,
+  once, after the commit. It keeps the call's place among its session's
+  calls until then. Nothing is told for a write that was not made. A caller
+  dropped before its store write (while the call still reads, or asks its
+  host) leaves nothing running and writes nothing.
+- The same holds on every store. Where a store call can be dropped while it
+  waits without having begun its write (the Memory store waiting for its
+  own lock), the write of a cut call is now made and told, where it was not
+  made before.
+- A notice can be given after the caller is gone, and so after a host that
+  stopped by dropping its callers without waiting for their store work
+  owner. An observer is told identifiers and reads the rest from the store.
+- A unit that is dropped where nothing can run it on is dropped whole: one
+  that began with no tokio runtime in its context, or whose runtime is
+  shutting down. A transaction that had begun still runs to its end, and
+  nothing is told of it; the host's next start asks again, as after a
+  crash.
 - A repeat meets what the first write recorded. A write that names the
   revision it read (an update, a claim, a release, a close, added evidence)
   is refused as stale. An order step repeated under its input key writes
@@ -634,8 +659,9 @@ transaction runs:
 - The host can wait for the write. The store work of a task is counted by
   the store work owner the task chose
   (`meerkat_core::store_work::with_store_work_owner`) until the transaction
-  has returned, so a host that dropped the task awaits the owner's
-  `settled()` before it removes, restores or reopens the file.
+  has returned, and the rest of a write's unit is counted until its notices
+  are given, so a host that dropped the task awaits the owner's `settled()`
+  before it removes, restores or reopens the file.
 - When the runtime shuts down, a transaction that has begun runs to its end
   where the runtime waits for its blocking threads. A call whose work no
   blocking thread had begun is not run, and a caller still there is answered

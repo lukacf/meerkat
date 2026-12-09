@@ -1116,6 +1116,7 @@ test_suite(
         "//crates/meerkat:continuation_delivery_test",
         "//crates/meerkat:continuation_submit_test",
         "//crates/meerkat:credential_command_routes_test",
+        "//crates/meerkat:deferred_notice_mcp_audience_test",
         "//crates/meerkat:embedded_skill_registration_test",
         "//crates/meerkat:factory_build_agent_test",
         "//crates/meerkat:gemini_stop_reasons_test",

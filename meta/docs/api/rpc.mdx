@@ -42,6 +42,12 @@ is not Broken and is not in the list: read it from its member status. See
 [`meta/status`](#meta%2Fstatus), which carries the same entries whenever it is
 asked.
 
+A gateway that is ready while its mob holds agents whose stored record this
+build cannot read says so as well: the result then carries
+`unreadable_identities`, those agents by name. The field is absent when
+every record reads. See [`meta/status`](#meta%2Fstatus), which carries the
+same entries and says what such an agent can and cannot do.
+
 #### Accepted then settled (opt-in)
 
 Startup runs provider callbacks (roster, topology, agent builds), each
@@ -5000,6 +5006,15 @@ association `sid`, or of the token's digest when it carries none), never the
 token or the login itself. HTTP additionally accepts `"deny"` as an alias for
 `"reject"`; stdio does not.
 
+A request that names an approver (`requested_approver`) takes that approver's
+decision only, whatever the decision. On the stdio gateway a decision made as
+another `approver_id` is refused `-32602` with `data`
+`{"kind": "approver_mismatch"}` and nothing is decided. The message names both
+ids, as before; a client tells the refusal apart by the kind. The other
+`-32602` refusals of a gated action's decision (a `pending_id` that is not
+pending, the actor approving its own action, no escalation route) carry no
+`data`.
+
 #### Answering a question set
 
 From 0.9.15. A `pending_id` that
@@ -6105,6 +6120,36 @@ A keep recorded as the member's (`resolver: "member"`) follows the rule of that 
 | `settled` | `number` | The open verdicts the keep settled; `0` for a record no open verdict stood against and for a keep that was not applied |
 | `not_applied` | `object` | Present only when the keep was not applied: `{kind, reason}`. `kind` is `"writes_held"` (what the identity writes is held for review) and `reason` says why they are held. Keep a `kind` you do not know as not applied |
 </Accordion>
+
+### `meta/agent_memory/pending_promotions`
+
+`pending_promotions` below is a stdio gateway method on main after Meta 0.9.21, not a Console RPC method.
+
+List the promotions into shared memory that wait on a gating decision, oldest first, each with the gate it waits on and the source it would publish (see [Promotion gates](/concepts/memory#promotion-gates)). A gate's own text names little more than a note's title; this read gives the host that decides the steward's promotion gates what it takes to judge one. It is served over SDK/stdin and through `UnifiedRuntime::pending_agent_memory_promotions`, not on `POST /console/rpc` (the Console reviews the same queue in its Memory panel), and no agent reaches it. Advertised in `meta/capabilities`, after the methods earlier releases named, when the memory provider keeps gated promotions (the bundled SQLite store does).
+
+<Accordion title="Parameters">
+| Param | Type | Required | Description |
+|-------|------|----------|-------------|
+| `realm` | `string` | no | Memory realm, default `"default"`. A request that names another mob of the host with `mob_id` and no `realm` reads that mob's own memory realm |
+</Accordion>
+
+<Accordion title="Result">
+| Field | Type | Description |
+|-------|------|-------------|
+| `realm` | `string` | The realm that was read |
+| `promotions` | `object[]` | The promotions that wait, oldest first |
+| `promotions[].pending_id` | `string` | The gate's id: what `meta/gating/decide` names |
+| `promotions[].record_id` | `string` | Id of the source: the record, or the proposal, that would be published |
+| `promotions[].scope_kind`, `scope_key` | `string` | The scope the promotion would publish into: `mob` and the mob's id |
+| `promotions[].rationale` | `string` or `null` | Why the steward asked the promotion, in its model's words |
+| `promotions[].created_at_ms` | `u64` | When the promotion was staged |
+| `promotions[].gate` | `object` or `null` | The open gate: `requested_approver` (the one approver whose decision the gate takes, `null` when it names none) and `deadline_at_ms` (when the gate ends undecided). `null` once the gate has ended and the promotion is not settled: nothing decides such a promotion. The steward settles it as soon as it hears of the gate's end, and a promotion whose gate ended unheard is settled when the gateway next starts. A gateway that could not read its stored gating state holds no gate, lists every promotion with `null` and settles none. A candidate launch settles none either: it lists a promotion whose gate has ended with `null`, and the next start of the launch that speaks for the composition settles it (see [Promotion gates](/concepts/memory#promotion-gates)) |
+| `promotions[].source` | `object` or `null` | The source as the store holds it now: `form` (`record` or `proposal`), `scope_kind` and `scope_key` (the scope a record is in, or a proposal was filed for), `owner` (the agent it belongs to: the identity whose own memory holds a record, else the agent that wrote it or filed the proposal; `null` where neither names an agent), `kind`, `title`, `description`, `body` and `quarantine_reason` (why it was set aside, or `null`). `null` when the store holds neither a record nor an open proposal under `record_id` |
+</Accordion>
+
+The title, description, body and rationale are untrusted content: they come from sessions that read untrusted material. A host that shows them to a member must do it through a path that marks that member's session, and must not paste them into an ordinary dispatch.
+
+Later gateways may add fields to the result, to a promotion, to its gate and to its source, and values to `form`; a client ignores what it does not know.
 
 ---
 
@@ -9921,10 +9966,19 @@ it can name a member that the member list (`meta/list_members`) leaves out,
 an earlier incarnation of an identity that list shows under its current one.
 
 A common cause is the session limit: a start that builds more members than
-`runtime_options.max_sessions` admits (16 by default, so an eager restore
+`runtime_options.max_sessions` admits (16 unless set, so an eager restore
 of a larger mob) leaves the members past the limit broken, with
-`Max sessions reached` in `error`. That cause has no `code` (a field from
-0.9.15); read it from `error`.
+`Max sessions reached` in `error`. The first wake after ready of a member
+that has no session yet does the same when it finds no capacity: a host that
+sends to more members at one moment than the limit admits can leave some of
+them broken, and their later sends in that process are refused too, also
+once capacity is free. That cause has no `code` (a field from 0.9.15); read
+it from `error`. A turn of a member that is already live and finds no
+capacity does not break the member: its input is abandoned after three
+tries, with one warning in the gateway's log. A tracked turn then reports
+`failed` at once (`meta/wait_for_turn`, `meta/turn_result`); a wait on the
+identity (`meta/wait_for_completion`) is not told and ends `timed_out`. See
+[Session limit](/reference/configuration#session-limit).
 
 <Accordion title="broken_members entries">
 | Field | Type | Description |
@@ -9932,6 +9986,53 @@ of a larger mob) leaves the members past the limit broken, with
 | `member_id` | `string` | The member's id. For a member the member list shows, the id that list names |
 | `error` | `string` | Core's reason |
 | `code` | `string?` | From 0.9.15. Core's stable refusal code, present only when the failure was a refusal that named one, at a restore or at a wake. Two families exist: a refused runtime binding carries the runtime route's error code, and the host's refusal of the member's registration carries `host_refused_registration.` followed by the refused step (`select_destination`, `select_agent_mandate`, `prepare_member_surface`, `verify_member_surface`). A gateway that installs no registration hook, the stock `rpc_gateway` included, never reports the second family. Advisory: most causes have none, and the vocabulary may grow, so tolerate a value you do not know |
+</Accordion>
+
+`unreadable_identities` is present only when the mob holds agents whose
+stored record this build cannot read. The common case is a return to an
+earlier release: a later release wrote the agent's record in a form this
+one does not know (Meerkat's
+[upgrade guide](https://github.com/lukacf/meerkat/blob/main/docs/guides/upgrading.mdx)
+says, release by release, which records those are and how to settle them
+before going back). A record whose content fails its own checks reads the
+same way. Meerkat reads such
+a record as unreadable for that agent alone: the mob starts, and its other
+agents are restored as they are without that record. Until the record reads
+again, every change of the agent is refused, commands and work addressed to
+it are refused, and nothing is spawned or seated under its name; a member
+that is already seated stays seated. The record is kept as stored, so a
+build that knows its form reads it again: the agent is out of service
+meanwhile, and nothing of it is lost.
+
+Not every damaged row is named. A row is read as an agent's record only
+while it is still JSON and still states its schema version as a number, 2
+or later. A row that is no longer JSON, or that has lost its schema
+version, is not recognised as an agent's record: the list does not name it,
+and the start says nothing of it. One exception is named whatever it holds:
+a row stored in the wrong storage class, which is judged first.
+
+The list names every such agent to the process that launched the gateway,
+as `broken_members` does: it is in the JSON the gateway answers. The Python
+and TypeScript SDKs' typed readers of the status and of the init result do
+not carry it yet. `/healthz` reports their count in JSON
+(`unreadable_identity_count`), reads `degraded` while there is one, and
+names none. The `meta/init` result (the legacy response and the `ready`
+`meta/init_settled` notification) carries the same field under the same
+rule, for the moment the gateway became ready, and the gateway logs one
+warning at ready with the count and the names of up to 8 of them. The init
+result, the warning and `/healthz` speak of the gateway's own mob. Reading
+the list builds no member and wakes none, and a candidate launch names the
+same agents and writes nothing to do so. A start that read every record
+writes no `unreadable_identities`. `unreadable_identities_error` replaces
+the list when Meerkat refused the read of the mob's identity entries:
+whether the mob holds such an agent is then not known, and the field is
+never an empty list in that case.
+
+<Accordion title="unreadable_identities entries">
+| Field | Type | Description |
+|-------|------|-------------|
+| `identity` | `string` | The agent's name |
+| `detail` | `string?` | What the agent's stored record says of why it does not read: for a record of a later form, the member this build does not know. Absent when the mob's store holds no record of the name that says so, or when the record could not be read when the list was made; an agent the roster lists is named without it, and is counted `broken` in the identity bootstrap as well. Text for a person: do not match on it. It is the reader's own error text and can quote a value of the stored record |
 </Accordion>
 
 `quarantined_mobs` is present only when durable child mobs are on and the

@@ -642,11 +642,17 @@ fn builtin_implementors(dir: &std::path::Path, implementors: &mut BTreeSet<Strin
 /// in none of them and fails here until it is read and listed.
 #[test]
 fn every_builtin_says_how_its_definition_is_listed() {
+    // This crate's directory is read when the test runs: cargo, nextest
+    // (also from an archive) and the Bazel test rule set CARGO_MANIFEST_DIR
+    // for the test process, so an archived test binary never carries the
+    // builder's path.
+    let sources = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set for test processes"),
+    )
+    .join("src");
     let mut implementors = BTreeSet::new();
-    builtin_implementors(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-        &mut implementors,
-    );
+    builtin_implementors(&sources, &mut implementors);
     let listed_here: Vec<&str> = BUILT_ONCE
         .iter()
         .chain(BUILT_AT_EVERY_LISTING)

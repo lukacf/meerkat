@@ -483,13 +483,26 @@ tools (`mob = true`) are such a source.
   server keeps the two catalog tools, because the server can still bring a
   tool the profile does not name.
 - **No access is granted.** The sub-table decides how a tool is offered and
-  nothing about who may use it. `deny`, `read_only`, a tool grant gate and a
-  spawn's tool policy apply exactly as without it: a tool the member may not
-  use is in no request under any mode, a search does not answer it and a load
-  of it is refused.
+  nothing about who may use it. `deny`, a tool grant gate and a spawn's tool
+  policy apply exactly as without it: a tool they keep from the member is in
+  no request under any mode, a search does not answer it and a load of it is
+  refused. `read_only` applies as without it too: the member's tools stay
+  listed, and a call of a tool that is not read-only is refused.
+- **A held approval.** In a member whose build has a tool policy (a deny
+  list, `read_only`, a spawn's tool policy or an application's tool policy),
+  a dispatch admission or a tool grant gate, how a tool is offered is part
+  of what the tool declares. Pinning a tool, or setting `mode = "inline"`,
+  changes that tool's declaration digest there, and an approval that is
+  held for a call of it while the member is built again under the changed
+  sub-table is withdrawn and asked again. In a build without those, the
+  tool declares what it declared.
 - **A server that is still connecting.** Under `mode = "inline"` the member
-  is told that a server is connecting in the same words as any member, and
-  the server's tools are in the request that follows its connection.
+  is told that a server is connecting by the notices a member without the
+  sub-table is given, in the same words, no catalog tool is mounted
+  meanwhile, and the server's tools are in the request that follows its
+  connection. A pinned tool of such a server is sent from the request that
+  follows the connection too; until then the member has the two catalog
+  tools and no tool of the server.
 - **A wrong value.** A `mode` other than the two words refuses the
   definition. An unknown key of the sub-table is reported as an ignored key
   when the definition is TOML, like an unknown key of `tools`; a definition
@@ -509,7 +522,16 @@ tools (`mob = true`) are such a source.
   definition, so adding or changing it is a definition change like any
   other. A Meta gateway refuses a launch whose declared definition differs
   from the stored one until the host declares the update
-  (`declare_spec_update`), as it does for a changed deny list.
+  (`declare_spec_update`), as it does for a changed deny list. A member
+  whose process starts again is built under the new sub-table and keeps a
+  tool it had loaded from the catalog. One limit in 0.9.22: a member that
+  had loaded a tool and is built again in the same process, on a runtime
+  registration that outlived its session's task, under `mode = "inline"` or
+  a pin of that tool is refused that build, with the catalog's refusal,
+  until the process is restarted; a cold start builds it. Only recovery
+  paths leave such a registration (a session task that ended by a fault, a
+  failed hot-swap rollback, a restore over a registration without an
+  owner).
 - **Who carries the key.** It is a host's declaration. These carry it:
   - a mob definition written as TOML and handed to a Meta gateway at its
     start;
@@ -542,15 +564,15 @@ tools (`mob = true`) are such a source.
   text turns have made visible. A tool that waits is not among them, and
   asking for it from the realtime session does not make it callable there:
   the load waits for the member's next text turn. A profile whose members
-  hold realtime sessions can leave `mode` unset, or pin the tools those
+  hold realtime sessions can set `mode = "inline"`, or pin the tools those
   sessions must call.
-- **Forked sessions.** See the
-  [deferred tool catalog reference](/reference/builtin-tools#deferred-tool-catalog-control-plane)
-  for what a fork child starts with.
 - **An earlier release.** A release that does not know the key reports
   `tools.discovery` as an unknown key when it parses a TOML definition and
   offers the member its tools as a member of a profile without the sub-table.
-  Nothing is opened or closed by that.
+  Nothing is opened or closed by that. A `mode` word that a later release
+  adds is another matter: 0.9.22 refuses a definition that uses it, so a
+  definition stored with such a word cannot be read by 0.9.22 until the
+  word is taken out.
 
 ### Granting tools to a member at run time
 

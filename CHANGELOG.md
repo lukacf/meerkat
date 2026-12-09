@@ -1399,7 +1399,12 @@ them.
   turn had ended (the waiting request's own hand-back, a new request, another
   worker finishing) restarted it without the result it had waited for and
   without a word that the result was missing. It now restarts when the
-  worker it waited on has ended.
+  worker it waited on has ended. A voice channel that closes while a request
+  is held this way cancels the request, as it cancels every request that was
+  handed back and waits, and closes its work item as cancelled. Before, the
+  request had been restarted by then: it was running at the close and ran on
+  to an answer, given to the member after the call, without the result it
+  had waited for.
 
 - The deferred catalog notice, and the typed delta beside it, name only tools
   offered to the model. A deferred-eligible tool whose audience leaves the

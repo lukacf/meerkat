@@ -287,6 +287,28 @@ describe("a decide the gateway refused for one field", () => {
         message: "internal",
         data: { kind: "decision_field_invalid", field: { name: "answers" } },
       },
+      // Nor is it with a field and a rule this SDK lists: a field is read
+      // under invalid params alone.
+      {
+        code: -32603,
+        message: "internal",
+        data: {
+          kind: "decision_field_invalid",
+          field: { name: "answer", question_id: "region" },
+          reason: "unknown_choice",
+        },
+      },
+      // A listed field and rule under another kind name no field.
+      {
+        code: -32602,
+        message: `decision ${pendingId} refused the input: not_open`,
+        data: {
+          kind: "decision_refused",
+          decision_refusal: { kind: "not_open" },
+          field: { name: "answer", question_id: "region" },
+          reason: "unknown_choice",
+        },
+      },
       // A candidate launch refuses the decide whole.
       {
         code: -32047,

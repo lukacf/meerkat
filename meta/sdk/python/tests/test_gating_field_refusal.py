@@ -261,6 +261,19 @@ def test_the_typed_form_is_read_from_the_plain_error_or_not_at_all():
     assert DecisionFieldInvalidError.from_rpc_error(RpcError(-32603, SENTENCE, data=data)) is None
     assert DecisionFieldInvalidError.from_rpc_error(RpcError(-32602, SENTENCE)) is None
     assert DecisionFieldInvalidError.from_rpc_error(RpcError(-32602, SENTENCE, data=[data])) is None
+    # A field and a rule of the vocabularies under another kind, or under
+    # none: the kind is what says the data names a field.
+    for kind in ("decision_refused", "invalid_params", "", None):
+        other = {**data, "kind": kind}
+        assert (
+            DecisionFieldInvalidError.from_rpc_error(RpcError(-32602, SENTENCE, data=other))
+            is None
+        ), kind
+    unkinded = {name: member for name, member in data.items() if name != "kind"}
+    assert (
+        DecisionFieldInvalidError.from_rpc_error(RpcError(-32602, SENTENCE, data=unkinded))
+        is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -284,6 +297,27 @@ def test_the_typed_form_is_read_from_the_plain_error_or_not_at_all():
             "code": -32603,
             "message": "internal",
             "data": {"kind": "decision_field_invalid", "field": {"name": "answers"}},
+        },
+        # Nor is it with a field and a rule this SDK lists.
+        {
+            "code": -32603,
+            "message": "internal",
+            "data": {
+                "kind": "decision_field_invalid",
+                "field": {"name": "answer", "question_id": "region"},
+                "reason": "unknown_choice",
+            },
+        },
+        # A listed field and rule under another kind name no field.
+        {
+            "code": -32602,
+            "message": f"decision {SET_ID} refused the input: not_open",
+            "data": {
+                "kind": "decision_refused",
+                "decision_refusal": {"kind": "not_open"},
+                "field": {"name": "answer", "question_id": "region"},
+                "reason": "unknown_choice",
+            },
         },
         # A candidate launch refuses the decide whole.
         {
@@ -370,3 +404,115 @@ async def test_an_acknowledgement_and_a_dismissal_raise_the_same_typed_refusal()
             "malformed",
         )
     assert len(calls) == 2
+
+
+def _handle_over_transport(responses: list[dict[str, Any]]) -> tuple[MobHandle, list[Any]]:
+    """A handle over the runtime's own request path (``MetaRuntime._rpc``),
+    with only the transport replaced: each request is recorded and gets the
+    next of ``responses``, a JSON-RPC response as the gateway writes one. The
+    runtime itself reads the response and raises what it reads."""
+    from meerkat_meta.runtime import MetaRuntime
+
+    sent: list[Any] = []
+    pending = list(responses)
+
+    class Transport:
+        async def send_async(self, request: Any, timeout: Any = None) -> dict[str, Any]:
+            sent.append(request)
+            return pending.pop(0)
+
+    runtime = MetaRuntime.__new__(MetaRuntime)
+    runtime._transport = Transport()
+    handle = MobHandle.__new__(MobHandle)
+    handle._runtime = runtime
+    return handle, sent
+
+
+def _refused_on_the_wire(field: Any, reason: Any) -> dict[str, Any]:
+    """The gateway's response to a request at fault in one field."""
+    return {
+        "error": {
+            "code": -32602,
+            "message": SENTENCE,
+            "data": {"kind": "decision_field_invalid", "field": field, "reason": reason},
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_field_refusal_is_typed_by_the_runtimes_own_request_path():
+    """The typed refusal is raised by the path every call takes, from the
+    response the transport hands the runtime: no row's own error object."""
+    from meerkat_meta import DecisionFieldInvalidError
+
+    handle, sent = _handle_over_transport([
+        _refused_on_the_wire({"name": "answer", "question_id": "region"}, "unknown_choice"),
+    ])
+
+    with pytest.raises(DecisionFieldInvalidError) as raised:
+        await handle.gating_answer(
+            SET_ID,
+            approver_id="desk",
+            presented_digest=SET_DIGEST,
+            answers=[GatingQuestionAnswer.choice("region", "mars")],
+        )
+
+    assert (raised.value.field, raised.value.question_id, raised.value.reason) == (
+        "answer",
+        "region",
+        "unknown_choice",
+    )
+    assert (raised.value.code, str(raised.value), raised.value.method) == (
+        -32602,
+        SENTENCE,
+        "meta/gating/decide",
+    )
+    assert len(sent) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "reason"),
+    [
+        # A rule a later gateway writes, for a field this SDK lists.
+        ({"name": "answer", "question_id": "region"}, "too_many_words"),
+        # A field a later gateway writes, with a rule this SDK lists.
+        ({"name": "attachment"}, "unknown_choice"),
+        # Both.
+        ({"name": "attachment"}, "too_many_words"),
+    ],
+)
+async def test_a_token_this_sdk_does_not_list_passes_through_a_call_as_the_plain_error(
+    field: Any, reason: Any
+):
+    """A field or a rule a later gateway writes reaches the caller of a
+    gating call as the plain error it was before fields were named, with the
+    gateway's data kept: through the runtime's own request path, for the
+    three calls that decide."""
+    from meerkat_meta import DecisionFieldInvalidError
+
+    data = {"kind": "decision_field_invalid", "field": field, "reason": reason}
+    handle, sent = _handle_over_transport([_refused_on_the_wire(field, reason)] * 3)
+
+    raised = []
+    with pytest.raises(RpcError) as answered:
+        await handle.gating_answer(
+            SET_ID,
+            approver_id="desk",
+            presented_digest=SET_DIGEST,
+            answers=[GatingQuestionAnswer.choice("region", "mars")],
+        )
+    raised.append(answered.value)
+    with pytest.raises(RpcError) as dismissed:
+        await handle.gating_dismiss(SET_ID, approver_id="desk", presented_digest=SET_DIGEST)
+    raised.append(dismissed.value)
+    with pytest.raises(RpcError) as acknowledged:
+        await handle.gating_acknowledge(SET_ID, approver_id="desk", presented_digest=SET_DIGEST)
+    raised.append(acknowledged.value)
+
+    for error in raised:
+        assert type(error) is RpcError
+        assert not isinstance(error, DecisionFieldInvalidError)
+        assert (error.code, str(error), error.method) == (-32602, SENTENCE, "meta/gating/decide")
+        assert error.data == data
+    assert len(sent) == 3

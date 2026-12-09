@@ -353,7 +353,10 @@ struct AggregatorInner {
     /// nothing committed moved, so the full session read and the watermark
     /// row write would add nothing. Entries are dropped with their runtime; a
     /// missing entry, or a runtime whose store does not answer the authority
-    /// as a bounded read, always reads.
+    /// as a bounded read, always reads. A pass that owes the settled read
+    /// ends on the same authority too, once the rest of what it has read
+    /// says nothing of the session moved and its member is settled
+    /// ([`session_unchanged_since_last_clean_pass`]).
     session_backfill_authorities:
         std::sync::Mutex<BTreeMap<String, meerkat_runtime::RuntimeSessionAuthority>>,
     /// Per-session committed boundary authority at which an UNSETTLED
@@ -8614,6 +8617,67 @@ fn attempt_strings(attempts: &BTreeSet<(uuid::Uuid, uuid::Uuid)>) -> BTreeSet<(S
         .collect()
 }
 
+/// Whether nothing of `session_id` moved since the last clean pass of
+/// `entry`'s registration read it, as far as a pass can tell once it has made
+/// its observation of the console log and before it asks its runtime
+/// anything. With the member settled as well, a pass over such a session
+/// would read the session's whole document and project it, to publish what
+/// the log already holds.
+///
+/// All of this holds then:
+///
+/// - `authority`, the session's committed boundary as the pass read it at
+///   its start, is the one the last clean pass read
+///   (`session_backfill_authorities`): nothing was committed to the session
+///   since. A store that answers no bounded authority never gets here.
+/// - `observation` was verified against the document that pass read, with
+///   the member settled, and no notice or assistant row of the session lies
+///   past what was verified. An observation that was built from the log
+///   again is verified against nothing: one whose cache entry was evicted,
+///   whose log was cleared or lost frames, or whose registration is another.
+///   So the committed boundary alone never says a session is unchanged.
+/// - Every attempt the observation names was read on a finalized input
+///   (`finalized_notice_attempts`), so none can read otherwise and the
+///   runtime need not be asked about any; and those attempts are the
+///   settled attempts of the image published last. Being kept as finalized
+///   does not say that: a pass keeps an attempt it read finalized before it
+///   reads the document, and publishes nothing when that read fails.
+fn session_unchanged_since_last_clean_pass(
+    inner: &AggregatorInner,
+    entry: &RuntimeEntry,
+    watermark_runtime_key: &str,
+    authority: &meerkat_runtime::RuntimeSessionAuthority,
+    session_id: &str,
+    observation: &RuntimeNoticeObservation,
+) -> bool {
+    let read_by_last_clean_pass = inner
+        .session_backfill_authorities
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(watermark_runtime_key)
+        == Some(authority);
+    if !read_by_last_clean_pass
+        || !observation.verified_assistant_settled
+        || observation.verified_history_digest.is_none()
+        || observation.verified_relevant_frontier < observation.relevant_frontier
+        || observation.verified_assistant_frontier < observation.assistant_frontier
+    {
+        return false;
+    }
+    let every_attempt_finalized = observation.attempts.is_empty()
+        || inner
+            .finalized_notice_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(entry.runtime_key.clone(), session_id.to_string()))
+            .is_some_and(|finalized| observation.attempts.is_subset(finalized));
+    // The settled attempts are every attempt once each is finalized: before
+    // that the settled set is not known without asking the runtime.
+    every_attempt_finalized
+        && observation.verified_settled_digest.as_deref()
+            == Some(settled_attempts_digest(&attempt_strings(&observation.attempts)).as_str())
+}
+
 /// Drop what the passes of `entry`'s registration kept of the sessions none
 /// of its members holds any more; `held` are the sessions its listed
 /// members hold now. A retired member's session, the one a member held
@@ -10193,6 +10257,46 @@ where
     if !runtime_entry_is_current(&inner, &entry) {
         return Ok(());
     }
+    // A pass that owes the settled read, over a session nothing moved in
+    // since its last clean pass, would read the session's whole document and
+    // project it, to publish what the log already holds. It asks for the
+    // member's status first, here, as the loop below would. With the member
+    // settled nothing is ahead of the committed boundary, so the document is
+    // the one that pass read, and this pass ends: the settled read it kept
+    // as owed above is owed no more (left behind, every identities read
+    // would ask for a pass of this session). With the member not settled it
+    // goes on as before, with the status it read.
+    //
+    // Never ended here: a pass whose observation was built from the log
+    // again (it is verified against nothing), a pass an earlier one left a
+    // settled read owed, a pass while a status read that did not answer
+    // keeps the member unasked, and a pass that owes no settled read.
+    let mut gate_read_ahead = None;
+    if assistant_refresh_requested
+        && !assistant_retry_requested
+        && status_read_not_before(&inner, &assistant_retry_key).is_none()
+        && let Some(authority) = boundary_authority.as_ref()
+        && session_unchanged_since_last_clean_pass(
+            &inner,
+            &entry,
+            &watermark_runtime_key,
+            authority,
+            &session_id,
+            &notice_observation,
+        )
+    {
+        let gate = observe_refresh(&entry, &record, &session_id, true).await;
+        note_status_read(&inner, &assistant_retry_key, gate);
+        if gate == assistant_history_refresh::AssistantHistoryRefreshGate::Settled {
+            inner
+                .assistant_history_retries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&assistant_retry_key);
+            return Ok(());
+        }
+        gate_read_ahead = Some(gate);
+    }
     let mut settled_attempts =
         settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
     // Only a failure-free pass may admit the pre-read authority: recording it
@@ -10210,7 +10314,10 @@ where
         // observe fresh typed idle status and no pending commit before reading.
         // A member whose last status reads did not answer is not asked again
         // before its backoff ends: the pass stays unsettled without a read.
-        let assistant_refresh_gate = if assistant_refresh_requested
+        // A status this pass read before the loop is not read again.
+        let assistant_refresh_gate = if let Some(gate) = gate_read_ahead.take() {
+            gate
+        } else if assistant_refresh_requested
             && status_read_not_before(&inner, &assistant_retry_key).is_some()
         {
             assistant_history_refresh::AssistantHistoryRefreshGate::StatusUnknown
@@ -10326,8 +10433,8 @@ where
         // failure-free unsettled pass already read at this exact committed
         // boundary, re-reading the whole document every discovery tick adds
         // nothing: skip it and leave the retry armed, so the pass that
-        // observes the member settled still performs its read. An explicit
-        // forced refresh always reads.
+        // observes the member settled still performs its read. A forced
+        // refresh is not stopped here.
         if !force_refresh
             && matches!(
                 assistant_refresh_gate,

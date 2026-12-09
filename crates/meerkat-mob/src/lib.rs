@@ -49,7 +49,10 @@
 // generate no code, are not stopped by it.
 // `.cargo/config.toml` [env] sets MEERKAT_WORKSPACE_TEST_FEATURES for this
 // repository's builds only; the published package builds without it.
-#[cfg(all(test, not(feature = "test-support")))]
+#[cfg(all(
+    test,
+    not(all(feature = "test-support", feature = "transition-exclusivity-checks"))
+))]
 mod test_features_canary {
     fn require<T>() {
         const {
@@ -57,7 +60,7 @@ mod test_features_canary {
             assert!(
                 option_env!("MEERKAT_WORKSPACE_TEST_FEATURES").is_none(),
                 "meerkat-mob: this repository's test builds need the crate's test features: \
-                 `cargo test -p meerkat-mob --features test-support` \
+                 `cargo test -p meerkat-mob --features transition-exclusivity-checks,test-support` \
                  (core-workspace-args.mjs --tests prints the flags for any selection)"
             );
         }
@@ -417,12 +420,12 @@ pub use runtime::{
     MemberReloadRefusal, MemberRespawnReceipt, MemberRunState, MemberSessionActivity,
     MemberShutdownOutcome, MemberStatusSessionView, MemberStatusViewSource, MemberTargetAbsence,
     MemberTurnEventSender, MemberTurnHandle, MemberTurnOptions, MemberUnregisterSettlement,
-    MemberUnregisterState, MobActorTaskWait, MobActorTaskWatch, MobBuilder, MobDestroyError,
-    MobDestroyMemberRefusal, MobDestroyReport, MobEventRouterConfig, MobEventRouterHandle,
-    MobEventsSubscription, MobEventsSubscriptionConfig, MobHandle, MobMachineStateChanges,
-    MobMemberEndpointOwner, MobMemberEndpointStatus, MobMemberPeerEndpoint, MobMemberSnapshot,
-    MobMemberStatus, MobPeerConnectivitySnapshot, MobRespawnError, MobSessionService,
-    MobShutdownReport, MobSpawnManyFailure, MobState, MobUnreachablePeer,
+    MemberUnregisterState, MobActorTaskWait, MobActorTaskWatch, MobBuilder, MobCreateFailure,
+    MobDestroyError, MobDestroyMemberRefusal, MobDestroyReport, MobEventRouterConfig,
+    MobEventRouterHandle, MobEventsSubscription, MobEventsSubscriptionConfig, MobHandle,
+    MobMachineStateChanges, MobMemberEndpointOwner, MobMemberEndpointStatus, MobMemberPeerEndpoint,
+    MobMemberSnapshot, MobMemberStatus, MobPeerConnectivitySnapshot, MobRespawnError,
+    MobSessionService, MobShutdownReport, MobSpawnManyFailure, MobState, MobUnreachablePeer,
     MobWireMembersBatchReport, OwnedMemberTargetAdmission, PeerMessageReceipt, PeerTarget,
     PreviousMemberCleanupReport, QueuedInputsOnShutdown, RequeueMaxAge, ResumeRejectionKind,
     ResumeSessionLoad, ResumeVerdictTerminality, ResumedMemberView, RetirementSettlement,
@@ -454,8 +457,9 @@ pub use runtime::{
 };
 pub use runtime::{
     DECLARED_APPLY_CHUNK, DeclaredBuild, DeclaredEntry, DeclaredEntryNote, DeclaredEntryOutcome,
-    DeclaredEntryRefusal, DeclaredEntryVerdict, DeclaredRoster, DeclaredRosterOutcome,
-    FirstBootRequest, NotAdoptedReason, UnlistedEntryOutcome,
+    DeclaredEntryPreview, DeclaredEntryRefusal, DeclaredEntryVerdict, DeclaredResume,
+    DeclaredRoster, DeclaredRosterOutcome, DeclaredRosterPreview, FirstBootRequest,
+    NotAdoptedReason, UnlistedEntryOutcome,
 };
 #[cfg(feature = "openai-live")]
 pub use runtime::{

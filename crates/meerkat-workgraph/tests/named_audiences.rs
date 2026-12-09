@@ -4608,6 +4608,168 @@ async fn a_wake_tells_a_recipient_not_given_its_item_only_that_the_wait_ended_in
     .await;
 }
 
+/// A WAKE JUDGED FOR A SECOND READER SAYS WHAT BOTH ARE GIVEN. A host that
+/// delivers a wake to somebody the wait's record names by no key of its own
+/// judges the wake once more for that reader. A member in "finance" and a
+/// member in no audience each wait for the close of an item; the host moves
+/// the item into "finance" and closes it. The store's handle hands the first
+/// wake with its cause and the second with `item_not_readable`. Judged once
+/// more: the first wake keeps its cause for a second reader in "finance" and
+/// says `item_not_readable` for one outside it; the second wake stays
+/// `item_not_readable` for either, because a second reading never gives
+/// back what the first withheld. Nothing but the reason changes. A handle
+/// with no membership source gives every second reader no audience. Once
+/// the item has no audience, every reading gives the cause.
+#[tokio::test]
+async fn a_wake_judged_for_a_second_reader_says_what_both_are_given() {
+    use meerkat_workgraph::{WorkWaitHost, WorkWaitWakeReason};
+    let scene = scene().await;
+    let store = Arc::clone(scene.host.store());
+    let sourced = scene
+        .host
+        .clone()
+        .with_audience_membership(Arc::new(WakeMembership::default()));
+    let judged = WorkWaitHost::new(Arc::clone(&store)).judging_recipients_as(&sourced);
+    let unjudged = WorkWaitHost::new(Arc::clone(&store));
+
+    let item = scene
+        .host
+        .create(request("a report two members wait for"))
+        .await
+        .expect("the waited item");
+    for member in [MEMBER_IN_FINANCE, MEMBER_OUTSIDE] {
+        a_wait_for(&scene.host, &item.id, a_member_waiter(member)).await;
+    }
+    let moved = scene
+        .host
+        .set_audience(None, None, item.id.clone(), item.revision, Some(audience()))
+        .await
+        .expect("the item, moved into the audience");
+    call(
+        &scene.host,
+        "workgraph_close",
+        json!({ "id": moved.id, "expected_revision": moved.revision, "status": "cancelled" }),
+    )
+    .await;
+    scene
+        .host
+        .observe_waiting_waits(None, None, chrono::Utc::now(), 64)
+        .await
+        .expect("the waits, observed after the close");
+
+    let handed = || async {
+        let page = judged.owed_wakes(None, 64).await.expect("the owed wakes");
+        let of = |member: &str| {
+            let recipient = waiter_recipient(a_member_waiter(member));
+            page.wakes
+                .iter()
+                .find(|owed| {
+                    owed.wake.item_id == item.id
+                        && serde_json::to_value(&owed.wake.recipient).expect("a recipient")
+                            == recipient
+                })
+                .cloned()
+                .unwrap_or_else(|| panic!("the wake of {member}: {:?}", page.wakes))
+        };
+        (of(MEMBER_IN_FINANCE), of(MEMBER_OUTSIDE))
+    };
+    let (of_the_member_inside, of_the_member_outside) = handed().await;
+    assert_eq!(
+        (
+            of_the_member_inside.wake.reason,
+            of_the_member_outside.wake.reason
+        ),
+        (
+            WorkWaitWakeReason::ConditionMet,
+            WorkWaitWakeReason::ItemNotReadable
+        ),
+        "the wakes as the store's handle hands them, each judged for its recorded recipient"
+    );
+
+    let reader = |member: &str| WorkOwnerKey::agent(member).expect("an agent key");
+    let mut said = Vec::new();
+    for (owed, second_reader) in [
+        (&of_the_member_inside, MEMBER_IN_FINANCE),
+        (&of_the_member_inside, MEMBER_OUTSIDE),
+        (&of_the_member_outside, MEMBER_IN_FINANCE),
+        (&of_the_member_outside, MEMBER_OUTSIDE),
+    ] {
+        let again = judged
+            .owed_wake_as_also_given_to(owed, &reader(second_reader))
+            .await;
+        assert_eq!(
+            (
+                &again.wake.wake_key,
+                &again.wake.wait_id,
+                &again.wake.item_id,
+                &again.wake.recipient,
+                &again.realm_id,
+                &again.namespace,
+                again.deadline_at,
+                again.ended_at,
+            ),
+            (
+                &owed.wake.wake_key,
+                &owed.wake.wait_id,
+                &owed.wake.item_id,
+                &owed.wake.recipient,
+                &owed.realm_id,
+                &owed.namespace,
+                owed.deadline_at,
+                owed.ended_at,
+            ),
+            "a second reading changes nothing but the reason"
+        );
+        said.push(again.wake.reason);
+    }
+    assert_eq!(
+        said,
+        [
+            WorkWaitWakeReason::ConditionMet,
+            WorkWaitWakeReason::ItemNotReadable,
+            WorkWaitWakeReason::ItemNotReadable,
+            WorkWaitWakeReason::ItemNotReadable,
+        ],
+        "the wake of the member in the audience, read also for a member in it and for one \
+         outside it, then the wake of the member outside it, read also for the same two"
+    );
+    assert_eq!(
+        unjudged
+            .owed_wake_as_also_given_to(&of_the_member_inside, &reader(MEMBER_IN_FINANCE))
+            .await
+            .wake
+            .reason,
+        WorkWaitWakeReason::ItemNotReadable,
+        "a handle with no membership source gives a second reader no audience"
+    );
+
+    let shown = scene
+        .host
+        .get(None, None, item.id.clone())
+        .await
+        .expect("the item, as it stands");
+    scene
+        .host
+        .set_audience(None, None, shown.id.clone(), shown.revision, None)
+        .await
+        .expect("the item, with its audience cleared");
+    let (of_the_member_inside, of_the_member_outside) = handed().await;
+    for (owed, second_reader) in [
+        (&of_the_member_inside, MEMBER_OUTSIDE),
+        (&of_the_member_outside, MEMBER_IN_FINANCE),
+    ] {
+        assert_eq!(
+            judged
+                .owed_wake_as_also_given_to(owed, &reader(second_reader))
+                .await
+                .wake
+                .reason,
+            WorkWaitWakeReason::ConditionMet,
+            "an item with no audience is given to every reader"
+        );
+    }
+}
+
 /// THE OWNER'S WAKE IS JUDGED AS THE WAITER'S IS. A member claims an item
 /// everybody is given and another member waits for its close. The host
 /// moves the item into "finance", where neither of them is, and the wait's

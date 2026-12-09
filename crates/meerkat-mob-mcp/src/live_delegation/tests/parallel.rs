@@ -3127,6 +3127,20 @@ impl Fixture {
         &self,
         key: &str,
     ) -> (LiveSidebandTurnRef, LiveSidebandDelegationRef) {
+        self.try_seam_turn_started(key)
+            .await
+            .expect("user turn starts through the seam")
+    }
+
+    /// [`Self::seam_turn_started`], returning the seam's refusal instead of
+    /// failing the test on it.
+    async fn try_seam_turn_started(
+        &self,
+        key: &str,
+    ) -> Result<
+        (LiveSidebandTurnRef, LiveSidebandDelegationRef),
+        ExperimentalLiveLifecycleObservationError,
+    > {
         let turn = LiveSidebandTurnRef::__from_provider_observation(
             self.binding.channel_id(),
             format!("{key}-turn"),
@@ -3146,9 +3160,54 @@ impl Fixture {
                     role: meerkat_live::LiveSidebandTurnRole::User,
                 },
             ))
+            .await?;
+        Ok((turn, delegation))
+    }
+
+    /// A provider user turn finished through the lifecycle seam with its
+    /// final transcript, as a speaker change finishes it.
+    async fn seam_turn_finished(
+        &self,
+        turn: &LiveSidebandTurnRef,
+        transcript: &str,
+    ) -> Result<(), ExperimentalLiveLifecycleObservationError> {
+        self.coordinator
+            .observe_provider_lifecycle(&LiveSidebandObservation::new(
+                self.provider_binding.clone(),
+                LiveSidebandObservationKind::TurnFinished {
+                    turn: turn.clone(),
+                    role: meerkat_live::LiveSidebandTurnRole::User,
+                    transcript: transcript.to_string(),
+                },
+            ))
             .await
-            .expect("user turn starts through the seam");
-        (turn, delegation)
+    }
+
+    /// The model's turn started. The machine admits it for the host that
+    /// owns the assistant-turn correlation, which passes it to this seam only
+    /// afterwards; the refusal returned is the machine's own.
+    async fn assistant_turn_started(&self, key: &str) -> Result<(), String> {
+        let turn = LiveSidebandTurnRef::__from_provider_observation(
+            self.binding.channel_id(),
+            format!("{key}-turn"),
+            format!("{key}-provider-turn"),
+        )
+        .expect("turn");
+        let observation = LiveSidebandObservation::new(
+            self.provider_binding.clone(),
+            LiveSidebandObservationKind::TurnStarted {
+                turn,
+                role: meerkat_live::LiveSidebandTurnRole::Assistant,
+            },
+        );
+        self.runtime
+            .observe_live_assistant_turn_started(&observation)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.coordinator
+            .observe_provider_lifecycle(&observation)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// The provider's joined delegation for `turn`, on its own task through
@@ -3300,6 +3359,145 @@ async fn a_delegation_whose_custody_lands_after_the_close_sweeps_is_cancelled() 
         Some(State::Cancelled),
         "the admission whose custody landed after the close is settled cancelled"
     );
+    fx.unbind_and_shut_down().await;
+}
+
+/// The provider can join a client delegation to a user turn that holds no
+/// words. That delegation is refused: it carries no request a worker could
+/// act on. The provider's user turn still ended with it, so the refusal ends
+/// that turn too: the model's next turn and the user's next turns are
+/// admitted, and a later delegation on the channel runs. Left open, the
+/// wordless turn stayed the channel's active user turn, and the machine
+/// refused every later turn of the call until the channel closed.
+#[tokio::test]
+async fn a_refused_delegation_still_ends_the_user_turn_it_was_joined_to() {
+    let mut fx = fixture(true).await;
+    fx.run_bound_channel_custody().await;
+
+    // An ordinary user turn, which the model answers itself.
+    let (spoken, _) = fx.seam_turn_started("spoken").await;
+    fx.seam_turn_finished(&spoken, "make it Thursday instead")
+        .await
+        .expect("the spoken user turn finishes");
+    fx.assistant_turn_started("native-answer")
+        .await
+        .expect("the model's own answer starts");
+
+    // A user turn without words, and the delegation the provider joins to
+    // it: the words the delegation means are in the turn that finished.
+    let (wordless, stray) = fx.seam_turn_started("wordless").await;
+    let refused = fx
+        .coordinator
+        .observe_provider_lifecycle(&LiveSidebandObservation::new(
+            fx.provider_binding.clone(),
+            LiveSidebandObservationKind::DelegationRequested {
+                turn: wordless,
+                delegation: stray,
+                final_transcript: " ".to_string(),
+                request_transcript: "make it Thursday instead".to_string(),
+                assistant_context: String::new(),
+                represented_user_rows: Vec::new(),
+            },
+        ))
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(ExperimentalLiveLifecycleObservationError::Refused(_))
+        ),
+        "a delegation without a request is refused and the channel keeps its custody: {refused:?}"
+    );
+    assert!(
+        !fx.completed_turn_custody_left().await,
+        "nothing is admitted for the refused delegation"
+    );
+
+    // The refused delegation ended the wordless turn: the call goes on.
+    fx.assistant_turn_started("after-refusal")
+        .await
+        .expect("the model's next turn is admitted after the refused delegation");
+    let (next, _) = fx
+        .try_seam_turn_started("next")
+        .await
+        .expect("the user's next turn starts after the refused delegation");
+    fx.seam_turn_finished(&next, "actually make it Friday")
+        .await
+        .expect("the user's next turn finishes after the refused delegation");
+    fx.assistant_turn_started("friday-answer")
+        .await
+        .expect("the model answers the user's next turn");
+    assert!(
+        fx.coordinator.active_user_turns.lock().await.is_empty(),
+        "no user turn is left open on the channel"
+    );
+
+    // A later delegation on the same channel is admitted and runs.
+    let request = "move the kickoff to Friday afternoon";
+    let (turn, delegation) = fx
+        .try_seam_turn_started("edit")
+        .await
+        .expect("the delegating user turn starts");
+    fx.coordinator
+        .observe_provider_lifecycle(&LiveSidebandObservation::new(
+            fx.provider_binding.clone(),
+            LiveSidebandObservationKind::DelegationRequested {
+                turn: turn.clone(),
+                delegation: delegation.clone(),
+                final_transcript: request.to_string(),
+                request_transcript: request.to_string(),
+                assistant_context: String::new(),
+                represented_user_rows: Vec::new(),
+            },
+        ))
+        .await
+        .expect("a later delegation is admitted");
+    let operation = fx
+        .coordinator
+        .completed_delegation_turns
+        .lock()
+        .await
+        .get(&(
+            fx.session_id.clone(),
+            fx.binding.channel_id().clone(),
+            turn.adapter_key().to_string(),
+        ))
+        .expect("the later delegation holds completed-turn custody")
+        .operation
+        .operation_id()
+        .clone();
+    let control: Arc<dyn ExperimentalGptLiveControlPlane> =
+        Arc::clone(&fx.control) as Arc<dyn ExperimentalGptLiveControlPlane>;
+    fx.coordinator
+        .start_client_context_delegation(
+            &fx.provider_binding,
+            control,
+            turn,
+            delegation,
+            request.to_string(),
+            Vec::new(),
+            LiveDelegationExecutorInput {
+                request_transcript: request.to_string(),
+                assistant_context: String::new(),
+            },
+        )
+        .await
+        .expect("the later delegation is scheduled");
+    let call = fx.next_call().await;
+    assert!(
+        call.task_text.contains(request),
+        "the worker acts on the later request: {call:?}"
+    );
+    fx.client.release(call.index);
+    fx.wait_for_completed(std::slice::from_ref(&operation))
+        .await;
+    fx.wait_for_retired(1).await;
+    fx.assert_nothing_cancelled();
+    wait_until(WAIT, || async {
+        fx.coordinator.retained.lock().await.is_empty()
+            && fx.coordinator.result_delivery_tasks.lock().await.is_empty()
+    })
+    .await;
+    fx.retire_bound_channel_custody().await;
     fx.unbind_and_shut_down().await;
 }
 

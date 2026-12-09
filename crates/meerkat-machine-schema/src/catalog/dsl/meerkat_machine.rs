@@ -10921,6 +10921,15 @@ macro_rules! meerkat_catalog_machine_dsl {
                     == self.live_provider_turn_channel_by_ref.get_cloned(provider_turn_ref))
         }
 
+        // A provider-turn start records the conversation start in the same
+        // transition. Later actions may remove provider turns, while the
+        // conversation-start map only grows. This separates context delivery
+        // deferred by an active turn from delivery awaiting a conversation.
+        invariant live_provider_turn_requires_started_conversation {
+            for_all(channel_id in self.live_provider_turn_by_channel.keys(),
+                self.live_conversation_started_channels.contains_key(channel_id))
+        }
+
         invariant live_assistant_turn_has_frozen_typed_attribution {
             self.live_assistant_interaction_by_turn.keys()
                 == self.live_assistant_turn_channel_by_ref.keys()
@@ -15827,6 +15836,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && observed.phase == RoutingHandoffPhase::Realized
                 && handoff_record_binds_same_request(observed, record)
             }
+            // Realized and Claimed records differ already; spelling this out
+            // also makes the earlier exact-claim replay structurally exclusive.
+            guard "observed_is_not_the_proposed_claim" { observed != record }
             guard "proposed_is_claim_shaped" {
                 record.phase == RoutingHandoffPhase::Claimed
                 && handoff_record_outcome_free(record)
@@ -16043,6 +16055,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 requires_approval, approval_available, approval_denied,
                 approval_reason, realtime_detach_allowed, requires_scoped_override
             }
+            // Nested image operations retain the existing scoped-conflict priority.
+            guard "no_operation_in_operation" { self.model_routing_operation_override_id == None }
             guard "approval_unavailable" { requires_approval && !approval_available }
             update {
                 self.model_routing_image_operation_phases.insert(operation_id, RoutingImageOperationPhase::Terminal);
@@ -16060,6 +16074,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 requires_approval, approval_available, approval_denied,
                 approval_reason, realtime_detach_allowed, requires_scoped_override
             }
+            // Nested image operations retain the existing scoped-conflict priority.
+            guard "no_operation_in_operation" { self.model_routing_operation_override_id == None }
             guard "approval_denied" { requires_approval && approval_available && approval_denied }
             guard "approval_reason_present" { approval_reason != None }
             update {
@@ -16220,6 +16236,12 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "operation_recorded" { self.model_routing_image_operation_phases.contains_key(operation_id) }
             guard "provider_http_error" { observation == RoutingImageTerminalObservation::ProviderHttpError }
             guard "cancelled_status" { http_status_code == Some(499) }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::Cancelled);
                 self.model_routing_image_classified_provider_text.insert(operation_id, provider_text);
@@ -16244,6 +16266,18 @@ macro_rules! meerkat_catalog_machine_dsl {
                 error_code == RoutingImageProviderErrorCode::OpenAiContentFilter
                 || error_code == RoutingImageProviderErrorCode::GeminiSafety
             }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
+            // Only HTTP 499 is Cancelled; a native error carrying that raw
+            // status still follows its provider code, as it did before.
+            guard "not_cancelled" {
+                observation != RoutingImageTerminalObservation::ProviderHttpError
+                || http_status_code != Some(499)
+            }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::SafetyFiltered);
                 self.model_routing_image_classified_provider_text.insert(operation_id, provider_text);
@@ -16267,6 +16301,18 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "refusal_code" {
                 error_code == RoutingImageProviderErrorCode::OpenAiModelRefusal
                 || error_code == RoutingImageProviderErrorCode::GeminiModelRefusal
+            }
+            // Preserve the existing first-match priority of Timeout.
+            guard "not_timeout" {
+                http_status_code != Some(408)
+                && http_status_code != Some(504)
+                && error_code != RoutingImageProviderErrorCode::GeminiDeadlineExceeded
+            }
+            // Only HTTP 499 is Cancelled; a native error carrying that raw
+            // status still follows its provider code, as it did before.
+            guard "not_cancelled" {
+                observation != RoutingImageTerminalObservation::ProviderHttpError
+                || http_status_code != Some(499)
             }
             update {
                 self.model_routing_image_classified_terminals.insert(operation_id, RoutingImageTerminal::RefusedByProvider);
@@ -31250,6 +31296,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 completion_sequence_present,
                 source
             }
+            // Capacity slots already receive this discard from the first arm.
+            guard "not_capacity_slot" {
+                kind != OperationKind::BackgroundToolCapacitySlot
+            }
             guard "status_non_terminal" {
                 status == OperationStatus::Absent
                 || status == OperationStatus::Provisioning
@@ -38363,6 +38413,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && !self.live_cancelled_recovery_channels.contains(replacement_channel_id)
                 && !self.live_channel_session_by_channel.contains_key(replacement_channel_id)
             }
+            // The context arm has priority if both recovery kinds name this
+            // exact obligation. Both emit the same cancellation and updates.
+            guard "not_the_context_obligation" {
+                self.live_context_recovery_replacement_by_channel.get_cloned(closing_channel_id)
+                    != Some(replacement_channel_id)
+                || self.live_context_recovery_session_by_channel.get_cloned(closing_channel_id)
+                    != Some(session_id)
+            }
             // A row stays only while it is still owed: to another live
             // obligation, or above the active channel's bound cursor or staged
             // seed. Rows owed only to this replacement are never needed again.
@@ -39258,6 +39316,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "channel_id_present" { channel_id != "" }
             guard "token_present" { token != "" }
             guard "observed_at_present" { observed_at_ms > 0 }
+            // Unknown tokens retain the released binding/not-found priority.
+            guard "token_known" { self.live_webrtc_token_channel_by_token.contains_key(token) }
             guard "token_consumed" { self.live_webrtc_consumed_tokens.contains(token) }
             update {
                 self.live_webrtc_answer_admission_sequence += 1;
@@ -39655,6 +39715,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "channel_id_present" { channel_id != "" }
             guard "token_present" { token != "" }
             guard "observed_at_present" { observed_at_ms > 0 }
+            // Unknown tokens retain the released binding/not-found priority.
+            guard "token_known" { self.live_websocket_token_channel_by_token.contains_key(token) }
             guard "token_consumed" { self.live_websocket_consumed_tokens.contains(token) }
             update {
                 self.live_websocket_token_admission_sequence += 1;

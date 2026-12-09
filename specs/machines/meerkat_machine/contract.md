@@ -1608,6 +1608,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `live_experimental_execution_custody_is_exact`
 - `live_active_interaction_is_exactly_channel_bound`
 - `live_provider_turn_occupancy_has_exact_interaction`
+- `live_provider_turn_requires_started_conversation`
 - `live_assistant_turn_has_frozen_typed_attribution`
 - `live_delegation_items_are_channel_bound_and_capped`
 - `live_channel_state_requires_registered_session`
@@ -3786,6 +3787,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `already_realized_exactly`
+  - `observed_is_not_the_proposed_claim`
   - `proposed_is_claim_shaped`
 - To: `Idle`
 
@@ -3795,6 +3797,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `already_realized_exactly`
+  - `observed_is_not_the_proposed_claim`
   - `proposed_is_claim_shaped`
 - To: `Attached`
 
@@ -3804,6 +3807,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `already_realized_exactly`
+  - `observed_is_not_the_proposed_claim`
   - `proposed_is_claim_shaped`
 - To: `Running`
 
@@ -4036,6 +4040,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Idle`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_unavailable`
 - Emits: `ImageOperationDenied`
 - To: `Idle`
@@ -4044,6 +4049,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Attached`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_unavailable`
 - Emits: `ImageOperationDenied`
 - To: `Attached`
@@ -4052,6 +4058,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Running`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_unavailable`
 - Emits: `ImageOperationDenied`
 - To: `Running`
@@ -4060,6 +4067,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Idle`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_denied`
   - `approval_reason_present`
 - Emits: `ImageOperationDenied`, `ModelRoutingApprovalTerminalized`
@@ -4069,6 +4077,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Attached`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_denied`
   - `approval_reason_present`
 - Emits: `ImageOperationDenied`, `ModelRoutingApprovalTerminalized`
@@ -4078,6 +4087,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Running`
 - On: `BeginImageOperation`(operation_id, target_model, target_realtime_capable, requires_approval, approval_available, approval_denied, approval_reason, realtime_detach_allowed, requires_scoped_override)
 - Guards:
+  - `no_operation_in_operation`
   - `approval_denied`
   - `approval_reason_present`
 - Emits: `ImageOperationDenied`, `ModelRoutingApprovalTerminalized`
@@ -4285,6 +4295,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_http_error`
   - `cancelled_status`
+  - `not_timeout`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Idle`
 
@@ -4295,6 +4306,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_http_error`
   - `cancelled_status`
+  - `not_timeout`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Attached`
 
@@ -4305,6 +4317,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_http_error`
   - `cancelled_status`
+  - `not_timeout`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Running`
 
@@ -4315,6 +4328,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `safety_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Idle`
 
@@ -4325,6 +4340,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `safety_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Attached`
 
@@ -4335,6 +4352,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `safety_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Running`
 
@@ -4345,6 +4364,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `refusal_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Idle`
 
@@ -4355,6 +4376,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `refusal_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Attached`
 
@@ -4365,6 +4388,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `operation_recorded`
   - `provider_error_observation`
   - `refusal_code`
+  - `not_timeout`
+  - `not_cancelled`
 - Emits: `ImageOperationTerminalClassified`
 - To: `Running`
 
@@ -16784,6 +16809,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Idle`
 - On: `ClassifyRecoveredOperationRecord`(operation_id, status, kind, terminal_outcome_present, terminal_payload_present, completion_sequence_present, source)
 - Guards:
+  - `not_capacity_slot`
   - `status_non_terminal`
   - `not_running_detached_job_wait`
   - `no_terminal_witnesses`
@@ -22174,6 +22200,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Idle`
@@ -22183,6 +22210,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Attached`
@@ -22192,6 +22220,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Running`
@@ -22201,6 +22230,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Retired`
@@ -22210,6 +22240,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `CancelLiveRecoveryObligation`(session_id, closing_channel_id, replacement_channel_id, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
 - Guards:
   - `unrealized_live_obligation`
+  - `not_the_context_obligation`
   - `retained_outbox_is_exact_complement`
 - Emits: `LiveRecoveryObligationCancelled`
 - To: `Stopped`
@@ -23130,6 +23161,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Idle`
@@ -23142,6 +23174,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Attached`
@@ -23154,6 +23187,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Running`
@@ -23166,6 +23200,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Retired`
@@ -23178,6 +23213,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebrtcAnswerAdmissionResolved`
 - To: `Stopped`
@@ -23734,6 +23770,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Idle`
@@ -23746,6 +23783,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Attached`
@@ -23758,6 +23796,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Running`
@@ -23770,6 +23809,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Retired`
@@ -23782,6 +23822,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `channel_id_present`
   - `token_present`
   - `observed_at_present`
+  - `token_known`
   - `token_consumed`
 - Emits: `LiveWebsocketTokenAdmissionResolved`
 - To: `Stopped`

@@ -44,8 +44,12 @@ pub(crate) enum StatusFact<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NotObservedCause {
-    /// The mob has recorded no observation of the member's progress yet: it
-    /// records one when the member's status is read (`meta/member_status`).
+    /// The mob has recorded no observation of the member's progress yet. It
+    /// records one when a status read (`meta/member_status`) observes the
+    /// member: the member's session answers the read within the time the
+    /// read waits for it. A read that meets the member in a turn longer than
+    /// that wait is answered and records nothing, so a member can read so
+    /// however often its status was read.
     /// A member that is not running needs none: it reads observed, with no
     /// work and healthy.
     NeverObserved,
@@ -202,6 +206,7 @@ pub(crate) async fn member_facts(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;

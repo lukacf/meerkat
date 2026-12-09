@@ -4,6 +4,7 @@
 //! boundary: callers provide a memory provider, and Meta injects selected
 //! memories into the build draft during identity materialization.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
@@ -23,6 +24,9 @@ use crate::memory::records::{
 };
 use crate::mob_handle_runtime::SessionCreatedContext;
 use async_trait::async_trait;
+use icu_normalizer::ComposingNormalizerBorrowed;
+use icu_properties::CodePointMapData;
+use icu_properties::props::{Script, WordBreak};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_REALM: &str = "default";
@@ -776,6 +780,52 @@ pub trait AgentMemoryProvider: Send + Sync {
         false
     }
 
+    // ---- open usage-audit verdicts and the keeper's answer ----
+    //
+    // A steward's usage audit queues a verdict on a record that was put
+    // into turns while no reply depended on it
+    // ([`crate::memory::verdicts`]). A record's keeper reads the open ones
+    // of a scope and answers them. Default-unsupported, like the surfaces
+    // above.
+
+    /// One page of the active records of `scope` that an open dead-weight
+    /// verdict of the usage audit stands against, each whole with its usage
+    /// and its open verdicts: the record that has waited longest first,
+    /// starting after `after`, at most `limit` records. The read marks no
+    /// recall on a record it shows.
+    async fn open_verdicts(
+        &self,
+        _scope: &MemoryScope,
+        _after: Option<crate::memory::verdicts::OpenVerdictCursor>,
+        _limit: usize,
+    ) -> Result<crate::memory::verdicts::OpenVerdictsPage, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider keeps no usage-audit verdicts".to_string(),
+        ))
+    }
+
+    /// The keeper's answer that the record `memory_id` names in `scope` is
+    /// kept: every open dead-weight verdict on its active revision is
+    /// settled with `reason` and `resolved_by`. `None` when `memory_id`
+    /// names no record of `scope` that has an active revision (an id no
+    /// record has, a record of another scope, a forgotten one); a record no
+    /// open verdict stands against answers a receipt that settled none.
+    async fn keep_record(
+        &self,
+        _scope: &MemoryScope,
+        _memory_id: &str,
+        _reason: &str,
+        _resolved_by: crate::memory::records::MemoryAuthor,
+    ) -> Result<Option<crate::memory::verdicts::VerdictKeepReceipt>, AgentMemoryError> {
+        Err(AgentMemoryError::Unsupported(
+            "provider keeps no usage-audit verdicts".to_string(),
+        ))
+    }
+
+    fn supports_verdict_review(&self) -> bool {
+        false
+    }
+
     // ------------------------------------------------------------------
     // Judgment-plane capability accessors (M4 de-weld). These replace the
     // old `as_sqlite_store()` downcast: wiring probes for the ABSTRACT
@@ -839,6 +889,10 @@ pub struct AgentMemoryCustomizer {
     /// Which agents are listed their own memory only
     /// ([`Self::with_own_memory_only`]); none without it.
     own_memory_only: Option<crate::memory::own_memory_only::OwnMemoryOnly>,
+    /// Whether the `memory` tool of the agents it builds has the two
+    /// actions over the usage audit's verdicts
+    /// ([`Self::with_verdict_review`]).
+    verdict_review: bool,
 }
 
 /// Ambient per-turn memory injection plus inbound defanging. Thin caller
@@ -1310,6 +1364,7 @@ impl AgentMemoryCustomizer {
             coordinator: RecallCoordinator::new(provider, config),
             profile_memory_policy: BTreeMap::new(),
             own_memory_only: None,
+            verdict_review: false,
         }
     }
 
@@ -1323,7 +1378,22 @@ impl AgentMemoryCustomizer {
             coordinator: RecallCoordinator::new(provider, config),
             profile_memory_policy: BTreeMap::new(),
             own_memory_only: None,
+            verdict_review: false,
         }
+    }
+
+    /// Give the `memory` tool of the agents this customizer builds the two
+    /// actions over the usage audit's verdicts: `verdicts`, which lists the
+    /// agent's own records an open dead-weight verdict stands against, and
+    /// `keep`, which answers one. The gateway's compositions say so where
+    /// the steward of the agents' realm is enabled: only a steward queues a
+    /// verdict. Without it (the default), and over a provider that keeps no
+    /// verdicts, the tool is the one a build without the two actions has:
+    /// the same name, description and input schema.
+    #[must_use]
+    pub(crate) fn with_verdict_review(mut self, offered: bool) -> Self {
+        self.verdict_review = offered;
+        self
     }
 
     /// The agents that are listed their own memory only: the memory index
@@ -1602,7 +1672,8 @@ impl AgentCustomizer for AgentMemoryCustomizer {
                     .runtime_services
                     .mob_handle()
                     .map(|handle| handle.mob_id().as_str().to_string()),
-            );
+            )
+            .offering_verdict_review(self.verdict_review);
             let inner_tools = draft.local_external_tools.dispatcher();
             draft.local_external_tools = super::types::LocalExternalToolOverlay::new(Arc::new(
                 RecorderToolDispatcher::new(inner_tools, recorder),
@@ -1860,6 +1931,83 @@ fn memory_tool_def() -> meerkat_core::ToolDef {
     }
 }
 
+/// What the description of a `memory` tool gains with the two actions over
+/// the usage audit's verdicts: it follows the description every `memory`
+/// tool has.
+const VERDICT_REVIEW_DESCRIPTION: &str = " `verdicts` lists, in pages, the records of yours that \
+     the memory steward's usage audit judged dead weight (put into your turns while no reply \
+     depended on them), each whole with its usage figures; pass its `next_cursor` back as \
+     `cursor` to read on. Answer each one: `update` it, `forget` it, or `keep` it with a \
+     `reason`. Each of the three settles the verdict.";
+
+/// The input schema of a `memory` tool with the two actions over the usage
+/// audit's verdicts: [`memory_tool_input_schema`] with their two names
+/// among the actions, their two arguments, and the two arguments they
+/// share with other actions described for them too. Everything else is that
+/// schema's.
+fn memory_tool_input_schema_with_verdict_review() -> serde_json::Value {
+    let mut schema = memory_tool_input_schema();
+    let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return schema;
+    };
+    if let Some(actions) = properties
+        .get_mut("action")
+        .and_then(|action| action.get_mut("enum"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        actions.push("verdicts".into());
+        actions.push("keep".into());
+    }
+    for (argument, description) in [
+        (
+            "memory_id",
+            "The record's id (update/forget/keep; in recall, to read that one record whole). A \
+             record keeps its id across updates.",
+        ),
+        (
+            "max_entries",
+            "Recall result cap; in verdicts, the page size.",
+        ),
+    ] {
+        if let Some(described) = properties
+            .get_mut(argument)
+            .and_then(|argument| argument.get_mut("description"))
+        {
+            *described = description.into();
+        }
+    }
+    properties.insert(
+        "cursor".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Where the last `verdicts` page ended: its `next_cursor`, as it was \
+                            given. Omit to read from the start."
+        }),
+    );
+    properties.insert(
+        "reason".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Why the record is kept (required for keep)."
+        }),
+    );
+    schema
+}
+
+/// The `memory` tool with the two actions over the usage audit's verdicts
+/// (`verdicts`, `keep`): [`memory_tool_def`] with the sentence that says
+/// what they do and the schema that takes them. Its name and its provenance
+/// are that tool's, so a session's record of the tool names both.
+fn memory_tool_def_with_verdict_review() -> meerkat_core::ToolDef {
+    let mut def = memory_tool_def();
+    def.description.push_str(VERDICT_REVIEW_DESCRIPTION);
+    def.input_schema = memory_tool_input_schema_with_verdict_review();
+    def
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MemoryToolArgs {
@@ -1886,6 +2034,72 @@ struct MemoryToolArgs {
     max_entries: Option<usize>,
 }
 
+/// What a `verdicts` or a `keep` call names beside the arguments every
+/// `memory` call can name.
+#[derive(Default)]
+struct VerdictReviewArgs {
+    cursor: Option<String>,
+    reason: Option<String>,
+}
+
+/// The arguments of a call of a `memory` tool that has the two actions over
+/// the usage audit's verdicts: [`MemoryToolArgs`] and theirs. A tool
+/// without the two actions takes [`MemoryToolArgs`] alone, and refuses
+/// theirs as it refuses any name it does not know.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryToolArgsWithVerdictReview {
+    action: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    epistemic: Option<String>,
+    #[serde(default)]
+    verification_evidence: Option<String>,
+    #[serde(default)]
+    memory_id: Option<String>,
+    #[serde(default)]
+    query_text: Option<String>,
+    #[serde(default)]
+    max_entries: Option<usize>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl MemoryToolArgsWithVerdictReview {
+    fn split(self) -> (MemoryToolArgs, VerdictReviewArgs) {
+        (
+            MemoryToolArgs {
+                action: self.action,
+                title: self.title,
+                body: self.body,
+                description: self.description,
+                tags: self.tags,
+                kind: self.kind,
+                epistemic: self.epistemic,
+                verification_evidence: self.verification_evidence,
+                memory_id: self.memory_id,
+                query_text: self.query_text,
+                max_entries: self.max_entries,
+            },
+            VerdictReviewArgs {
+                cursor: self.cursor,
+                reason: self.reason,
+            },
+        )
+    }
+}
+
 /// Per-build Recorder state (§8.2). One instance per materialized member;
 /// the identity and realm are pinned at build time so a compromised model
 /// cannot re-target another identity's scope through arguments.
@@ -1897,6 +2111,10 @@ pub(crate) struct MemoryRecorder {
     mob: Option<String>,
     /// Where the member's own records are kept.
     keeping: RecorderKeeping,
+    /// Whether the tool has the two actions over the usage audit's verdicts
+    /// on the member's own records (`verdicts`, `keep`): its composition
+    /// offers them and the provider keeps such verdicts.
+    verdict_review: bool,
 }
 
 /// Where a recorder keeps its member's own records. The author of every
@@ -1955,6 +2173,57 @@ impl MemoryRecorder {
             identity,
             mob,
             keeping: RecorderKeeping::Fixed(MemberMemoryKept::UnderItsName),
+            verdict_review: false,
+        }
+    }
+
+    /// This recorder, with the two actions over the usage audit's verdicts
+    /// on the member's own records (`verdicts` and `keep`) when `offered`
+    /// and the provider keeps such verdicts. A composition offers them
+    /// where the memory steward is enabled, which alone queues a verdict;
+    /// a recorder that is not offered them serves the `memory` tool as it
+    /// is without them ([`memory_tool_def`]), and so does a rebinding
+    /// recorder ([`RecorderToolDispatcher::rebinding`]).
+    pub(crate) fn offering_verdict_review(mut self, offered: bool) -> Self {
+        self.verdict_review = offered && self.provider.supports_verdict_review();
+        self
+    }
+
+    /// The `memory` tool this recorder serves.
+    fn tool_def(&self) -> meerkat_core::ToolDef {
+        if self.verdict_review {
+            memory_tool_def_with_verdict_review()
+        } else {
+            memory_tool_def()
+        }
+    }
+
+    /// The arguments of a `memory` call: the ones every `memory` tool
+    /// takes, and the two a tool with the actions over verdicts takes
+    /// beside them. A tool without those actions reads the call as it
+    /// always did, and refuses their arguments as names it does not know.
+    fn call_args(
+        &self,
+        call: meerkat_core::types::ToolCallView<'_>,
+    ) -> Result<(MemoryToolArgs, VerdictReviewArgs), serde_json::Error> {
+        if self.verdict_review {
+            call.parse_args::<MemoryToolArgsWithVerdictReview>()
+                .map(MemoryToolArgsWithVerdictReview::split)
+        } else {
+            call.parse_args::<MemoryToolArgs>()
+                .map(|args| (args, VerdictReviewArgs::default()))
+        }
+    }
+
+    /// What a call is told whose action this recorder's tool does not have.
+    fn unknown_action(&self, action: &str) -> String {
+        if self.verdict_review {
+            format!(
+                "unknown action '{action}' (expected remember, update, forget, recall, \
+                 propose_to_mob, verdicts, or keep)"
+            )
+        } else {
+            unknown_memory_action(action)
         }
     }
 
@@ -2023,7 +2292,12 @@ impl MemoryRecorder {
                 self.mob_scope().ok_or_else(propose_outside_mob)?,
                 meerkat_core::MemoryOperation::Propose,
             ),
-            other => return Err(unknown_memory_action(other)),
+            // The open verdicts on the member's own records are read from
+            // the scope those records are kept in, and a keep answers one
+            // there.
+            "verdicts" if self.verdict_review => (own_scope, meerkat_core::MemoryOperation::Read),
+            "keep" if self.verdict_review => (own_scope, meerkat_core::MemoryOperation::Write),
+            other => return Err(self.unknown_action(other)),
         };
         Ok(meerkat_core::ToolOperationTarget::MemoryOperation {
             scope: scope.operation_scope_ref(),
@@ -2168,9 +2442,16 @@ impl MemoryRecorder {
     /// One record as the `recall` action renders it: the whole record under
     /// its record id.
     fn render_whole_record(whole: &crate::memory::records::WholeMemoryRecord) -> serde_json::Value {
-        let record = &whole.record;
+        Self::render_record_under(&whole.record_id, &whole.record)
+    }
+
+    /// The revision `record` of a record, rendered whole under `record_id`.
+    fn render_record_under(
+        record_id: &str,
+        record: &crate::memory::records::MemoryRecord,
+    ) -> serde_json::Value {
         let mut rendered = serde_json::json!({
-            "memory_id": whole.record_id,
+            "memory_id": record_id,
             "kind": record.kind.as_str(),
             "title": record.title,
             "description": record.description,
@@ -2185,6 +2466,48 @@ impl MemoryRecorder {
             fields.insert(
                 "verification_evidence".to_string(),
                 serde_json::Value::String(claim.checked.clone()),
+            );
+        }
+        rendered
+    }
+
+    /// One record under an open verdict as the `verdicts` action renders
+    /// it: the whole record under its record id, as `recall` renders it,
+    /// with when it was first written, how it was used, and what the usage
+    /// audit judged, when and how often. The audit's own words about the
+    /// record are left out: a model wrote them over transcripts that can
+    /// hold untrusted content, and a verdict records nothing that says its
+    /// words are free of it.
+    fn render_record_under_verdict(
+        under: &crate::memory::verdicts::RecordUnderVerdict,
+    ) -> serde_json::Value {
+        let mut rendered = Self::render_record_under(&under.record_id, &under.record);
+        let usage = &under.record.usage;
+        let judged_at = under.verdicts.iter().map(|verdict| verdict.created_at_ms);
+        if let Some(fields) = rendered.as_object_mut() {
+            fields.insert(
+                "created_at_ms".to_string(),
+                under.first_written_at_ms.into(),
+            );
+            fields.insert(
+                "usage".to_string(),
+                serde_json::json!({
+                    "injected_count": usage.injected_count,
+                    "turn_injections": under.turn_injections,
+                    "last_injected_at_ms": usage.last_injected_at_ms,
+                    "explicit_recall_count": usage.explicit_recall_count,
+                    "last_recalled_at_ms": usage.last_recalled_at_ms,
+                    "judged_useful_count": usage.judged_useful_count,
+                }),
+            );
+            fields.insert(
+                "verdict".to_string(),
+                serde_json::json!({
+                    "verdict": crate::memory::verdicts::DEAD_WEIGHT_VERDICT,
+                    "times_judged": under.verdicts.len(),
+                    "first_judged_at_ms": judged_at.clone().min(),
+                    "last_judged_at_ms": judged_at.max(),
+                }),
             );
         }
         rendered
@@ -2243,6 +2566,7 @@ impl MemoryRecorder {
     async fn handle(
         &self,
         args: MemoryToolArgs,
+        review: VerdictReviewArgs,
         operator_requester: Option<&meerkat_core::PrincipalRef>,
     ) -> Result<String, MemoryToolFailure> {
         // Every action reads or writes the scope the member's own records
@@ -2460,7 +2784,114 @@ impl MemoryRecorder {
                      and commit it before it becomes shared memory."
                 ))
             }
-            other => Err(unknown_memory_action(other).into()),
+            "verdicts" if self.verdict_review => {
+                // The records of the member's own scope that an open verdict
+                // of the usage audit stands against, a page at a time. The
+                // read is no recall: it marks no usage on what it shows.
+                let after = match review
+                    .cursor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|cursor| !cursor.is_empty())
+                {
+                    None => None,
+                    Some(cursor) => Some(
+                        crate::memory::verdicts::OpenVerdictCursor::decode(cursor).ok_or_else(
+                            || {
+                                "`cursor` is not one a `verdicts` page answered: pass a page's \
+                                 `next_cursor` as it was given, or omit it to read from the start"
+                                    .to_string()
+                            },
+                        )?,
+                    ),
+                };
+                let read_on = after.is_some();
+                let limit = args
+                    .max_entries
+                    .unwrap_or(self.config.max_entries)
+                    .clamp(1, crate::memory::verdicts::MAX_OPEN_VERDICTS_PAGE);
+                let page = self
+                    .provider
+                    .open_verdicts(&own_scope, after, limit)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if page.records.is_empty() {
+                    return Ok(if read_on {
+                        "No further record of yours is under an open verdict.".to_string()
+                    } else {
+                        "No record of yours is under an open verdict.".to_string()
+                    });
+                }
+                let records: Vec<serde_json::Value> = page
+                    .records
+                    .iter()
+                    .map(Self::render_record_under_verdict)
+                    .collect();
+                let rendered = serde_json::json!({
+                    "records": records,
+                    "next_cursor": page
+                        .next
+                        .as_ref()
+                        .map(crate::memory::verdicts::OpenVerdictCursor::encode),
+                });
+                serde_json::to_string_pretty(&rendered)
+                    .map_err(|err| MemoryToolFailure::Failed(err.to_string()))
+            }
+            "keep" if self.verdict_review => {
+                let memory_id = args
+                    .memory_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| "`memory_id` is required for action \"keep\"".to_string())?;
+                let reason = review
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|reason| !reason.is_empty())
+                    .ok_or_else(|| {
+                        "`reason` is required for action \"keep\": say why the record is kept"
+                            .to_string()
+                    })?;
+                // The id names the record, whichever revision's id the call
+                // holds; the answer is recorded as this member's.
+                let receipt = self
+                    .provider
+                    .keep_record(&own_scope, memory_id, reason, self.author())
+                    .await
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| format!("memory {memory_id} was not found in your scope"))?;
+                // A keep is this member's own judgment of its record, so it
+                // follows the rule of what the member writes: while that is
+                // held for review, the keep is not applied. The member is
+                // told so and why, as it is told of a write that was held.
+                if let Some(not_applied) = &receipt.not_applied {
+                    return Ok(match not_applied {
+                        crate::memory::verdicts::KeepNotApplied::WritesHeld { reason: held } => {
+                            format!(
+                                "Keep of memory {} NOT APPLIED: what you write to memory is \
+                                 held for review ({held}), and a keep is your own judgment of \
+                                 your record. No verdict was settled; it stays open for a \
+                                 person to review. Calling `keep` again changes nothing while \
+                                 your writes are held.",
+                                receipt.record_id
+                            )
+                        }
+                    });
+                }
+                if receipt.settled == 0 {
+                    Ok(format!(
+                        "Memory {} has no open verdict: nothing was settled.",
+                        receipt.record_id
+                    ))
+                } else {
+                    Ok(format!(
+                        "Kept memory {}: its open verdict is settled with your reason.",
+                        receipt.record_id
+                    ))
+                }
+            }
+            other => Err(self.unknown_action(other).into()),
         }
     }
 }
@@ -2672,10 +3103,14 @@ impl RecorderToolDispatcher {
         &self,
         call: meerkat_core::types::ToolCallView<'_>,
     ) -> Result<meerkat_core::ToolOperationTarget, String> {
-        let args: MemoryToolArgs = call.parse_args().map_err(|err| err.to_string())?;
-        self.recorder_now()
-            .ok_or_else(|| format!("no `{MEMORY_TOOL_NAME}` tool is offered"))?
-            .operation_target(&args.action)
+        let Some(recorder) = self.recorder_now() else {
+            // No recorder reads the call: its arguments are the ones every
+            // `memory` tool takes, and the tool is not offered.
+            let _: MemoryToolArgs = call.parse_args().map_err(|err| err.to_string())?;
+            return Err(format!("no `{MEMORY_TOOL_NAME}` tool is offered"));
+        };
+        let (args, _) = recorder.call_args(call).map_err(|err| err.to_string())?;
+        recorder.operation_target(&args.action)
     }
 
     /// Whether this recorder resolved `plan` for exactly the `memory` call's
@@ -2717,7 +3152,9 @@ impl RecorderToolDispatcher {
                 tools.push(tool.clone());
             }
         }
-        let memory_tool = Arc::new(memory_tool_def());
+        // The tool this recorder serves: with the two actions over the usage
+        // audit's verdicts where the recorder is offered them.
+        let memory_tool = Arc::new(recorder.tool_def());
         tools.push(Arc::clone(&memory_tool));
         Self::composed(
             inner,
@@ -3057,12 +3494,12 @@ impl meerkat_core::agent::AgentToolDispatcher for RecorderToolDispatcher {
                 name: call.name.to_string(),
             });
         };
-        let args: MemoryToolArgs =
-            call.parse_args()
-                .map_err(|err| meerkat_core::error::ToolError::InvalidArguments {
-                    name: MEMORY_TOOL_NAME.to_string(),
-                    reason: err.to_string(),
-                })?;
+        let (args, review) = recorder.call_args(call).map_err(|err| {
+            meerkat_core::error::ToolError::InvalidArguments {
+                name: MEMORY_TOOL_NAME.to_string(),
+                reason: err.to_string(),
+            }
+        })?;
         // Governed work reaches memory only when its prepared authorization
         // names exactly this call's memory operation, so a wrapper that
         // forwards this dispatch but resolved its own plan never writes.
@@ -3080,7 +3517,7 @@ impl meerkat_core::agent::AgentToolDispatcher for RecorderToolDispatcher {
         } else {
             context.direct_requester()
         };
-        let (text, is_error) = match recorder.handle(args, operator_requester).await {
+        let (text, is_error) = match recorder.handle(args, review, operator_requester).await {
             Ok(text) => (text, false),
             Err(MemoryToolFailure::Failed(text)) => (text, true),
             // A person's own fact this run cannot file: a typed tool error.
@@ -3340,20 +3777,138 @@ fn build_query_text(context: &AgentBuildContext, spec: &DurableAgentSpec) -> Opt
     (!text.is_empty()).then_some(text)
 }
 
-pub(crate) fn insert_terms(terms: &mut BTreeSet<String>, value: &str) {
-    for term in value
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .map(str::trim)
-        .filter(|term| term.len() >= 3)
-        .filter(|term| !is_stopword(term))
-    {
-        terms.insert(term.to_ascii_lowercase());
+/// The fewest characters a word holds to be a term.
+const MIN_TERM_CHARS: usize = 3;
+
+/// The fewest characters a term holds to count where it is only a part of a
+/// longer word of a title or a body.
+const MIN_PARTIAL_TERM_CHARS: usize = 5;
+
+/// The form in which the words of a text are read and compared: lower case
+/// by Unicode's mapping, then canonically composed (NFC), so that a letter
+/// typed as a base letter and a combining mark is the letter typed as one
+/// character. A text of ASCII characters comes out as its ASCII lower case:
+/// the mapping is the same there, and composing changes nothing.
+///
+/// This is Unicode's lower-case mapping, not its case folding: "ß" and "ss"
+/// stay different. Compatibility forms (a full-width letter, a ligature) are
+/// not folded to the letters they stand for.
+fn matching_form(value: &str) -> String {
+    let lowered = value.to_lowercase();
+    let composed = match ComposingNormalizerBorrowed::new_nfc().normalize(&lowered) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(composed) => Some(composed),
+    };
+    composed.unwrap_or(lowered)
+}
+
+/// How a character takes part in the words of a text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordPart {
+    /// A letter of a script that writes spaces between its words. It opens
+    /// or continues a word of its script, and the marks after it are its.
+    Letter(Script),
+    /// A digit, `_` or `-`. It opens or continues a word of its script, and
+    /// no mark is its.
+    Joined(Script),
+    /// A combining mark or a joiner of letters: a part of a word only
+    /// directly after a letter of that word or after another such mark.
+    Mark,
+    /// Everything else stands between words. The letters of a script that
+    /// writes no spaces between its words (Chinese, Japanese, Thai and
+    /// others) are here: this reading cannot tell where their words end.
+    Separator,
+}
+
+/// The part `c` takes, by Unicode's `Word_Break` and `Script` properties.
+///
+/// ASCII letters, digits, `_` and `-` are parts of a Latin word, which keeps
+/// a word of them what it was when no other character could be part of a
+/// word: it ends where another script begins ("API" in "API를") and takes in
+/// only a Latin letter outside ASCII or that letter's marks ("blåbär").
+fn word_part(c: char) -> WordPart {
+    if c.is_ascii() {
+        return if c.is_ascii_alphabetic() {
+            WordPart::Letter(Script::Latin)
+        } else if c.is_ascii_digit() || c == '_' || c == '-' {
+            WordPart::Joined(Script::Latin)
+        } else {
+            WordPart::Separator
+        };
+    }
+    match CodePointMapData::<WordBreak>::new().get(c) {
+        WordBreak::ALetter | WordBreak::HebrewLetter => {
+            WordPart::Letter(CodePointMapData::<Script>::new().get(c))
+        }
+        WordBreak::Numeric => WordPart::Joined(CodePointMapData::<Script>::new().get(c)),
+        WordBreak::Extend | WordBreak::ZWJ => WordPart::Mark,
+        _ => WordPart::Separator,
     }
 }
 
+/// The words of `text`, which is in its matching form: each longest run of
+/// letters, digits, `_` and `-` of one script, with the marks that follow
+/// its letters.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let mut chars = text.char_indices().peekable();
+    std::iter::from_fn(move || {
+        loop {
+            let (start, first) = chars.next()?;
+            let (script, mut takes_marks) = match word_part(first) {
+                WordPart::Letter(script) => (script, true),
+                WordPart::Joined(script) => (script, false),
+                WordPart::Mark | WordPart::Separator => continue,
+            };
+            let mut end = text.len();
+            while let Some(&(at, next)) = chars.peek() {
+                takes_marks = match word_part(next) {
+                    WordPart::Letter(of) if of == script => true,
+                    WordPart::Joined(of) if of == script => false,
+                    WordPart::Mark if takes_marks => true,
+                    _ => {
+                        end = at;
+                        break;
+                    }
+                };
+                chars.next();
+            }
+            return text.get(start..end);
+        }
+    })
+}
+
+/// Whether `text` holds at least `count` characters.
+fn holds_chars(text: &str, count: usize) -> bool {
+    text.chars().take(count).count() == count
+}
+
+/// The terms of `text`, which is in its matching form: its words of
+/// [`MIN_TERM_CHARS`] characters or more that are no stopwords.
+fn matching_terms(text: &str) -> impl Iterator<Item = &str> {
+    words(text)
+        .filter(|word| holds_chars(word, MIN_TERM_CHARS))
+        .filter(|word| !is_stopword(word))
+}
+
+pub(crate) fn insert_terms(terms: &mut BTreeSet<String>, value: &str) {
+    let text = matching_form(value);
+    terms.extend(matching_terms(&text).map(str::to_string));
+}
+
+/// The terms of `query` that are terms of `text`, which is in its matching
+/// form. A record's words are looked up as they are read: no set of them is
+/// built for each record of a recall.
+fn query_terms_in<'q>(text: &str, query: &'q BTreeSet<String>) -> BTreeSet<&'q str> {
+    matching_terms(text)
+        .filter_map(|term| query.get(term).map(String::as_str))
+        .collect()
+}
+
+/// Whether `term`, in its matching form, is a word too common to select by.
+/// The list is English.
 fn is_stopword(term: &str) -> bool {
     matches!(
-        term.to_ascii_lowercase().as_str(),
+        term,
         "about"
             | "after"
             | "again"
@@ -3462,28 +4017,29 @@ pub(crate) fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, AgentMemo
 }
 
 fn record_relevance_score(record: &AgentMemoryRecord, terms: &BTreeSet<String>) -> usize {
-    let title_terms = terms_from_value(&record.title);
-    let body_terms = terms_from_value(&record.body);
-    let tag_terms = record
-        .tags
-        .iter()
-        .flat_map(|tag| terms_from_value(tag))
-        .collect::<BTreeSet<_>>();
-    let title = record.title.to_ascii_lowercase();
-    let body = record.body.to_ascii_lowercase();
+    let title = matching_form(&record.title);
+    let body = matching_form(&record.body);
+    let in_title = query_terms_in(&title, terms);
+    let in_body = query_terms_in(&body, terms);
+    let mut in_tags = BTreeSet::new();
+    for tag in &record.tags {
+        in_tags.extend(query_terms_in(&matching_form(tag), terms));
+    }
     let mut score = 0;
     for term in terms {
-        if tag_terms.contains(term) {
+        let term = term.as_str();
+        let counts_as_a_part = holds_chars(term, MIN_PARTIAL_TERM_CHARS);
+        if in_tags.contains(term) {
             score += 5;
         }
-        if title_terms.contains(term) {
+        if in_title.contains(term) {
             score += 4;
-        } else if term.len() >= 5 && title.contains(term) {
+        } else if counts_as_a_part && title.contains(term) {
             score += 1;
         }
-        if body_terms.contains(term) {
+        if in_body.contains(term) {
             score += 2;
-        } else if term.len() >= 5 && body.contains(term) {
+        } else if counts_as_a_part && body.contains(term) {
             score += 1;
         }
     }
@@ -3601,6 +4157,10 @@ fn stable_suffix(title: &str, body: &str) -> String {
     }
     format!("{hash:016x}")
 }
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+mod verdict_tool_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
@@ -3721,6 +4281,1418 @@ mod tests {
         );
         assert!(stopword_only.is_empty());
         Ok(())
+    }
+
+    /// Whole-word matching of the contextual recall, row by row.
+    ///
+    /// Each row goes through the two functions production calls: the
+    /// selection that both store recalls end in ([`select_recall_records`])
+    /// and the reading of a text's terms that the per-turn injection makes of
+    /// a turn ([`terms_from_value`]). A row's text is the body of the only
+    /// record, and nothing else of that record can match. A whole-word hit in
+    /// a body scores the selection's minimum and a query that is only a part
+    /// of a word scores under it, so the record is selected exactly when the
+    /// query is a whole word of the text.
+    ///
+    /// Every row is printed (`WORD-ROW ...`), so a run with `--no-capture`
+    /// shows what each row came to, not only the rows that differ.
+    mod word_matching {
+        use super::*;
+
+        /// One query against one text.
+        struct Row {
+            label: &'static str,
+            query: &'static str,
+            text: &'static str,
+            /// Whether the query is a whole word of the text.
+            whole_word: bool,
+            /// The one term the query reads as; empty when it reads as none.
+            term: &'static str,
+        }
+
+        const fn row(
+            label: &'static str,
+            query: &'static str,
+            text: &'static str,
+            whole_word: bool,
+            term: &'static str,
+        ) -> Row {
+            Row {
+                label,
+                query,
+                text,
+                whole_word,
+                term,
+            }
+        }
+
+        /// One query against a record that holds the word in its title or in
+        /// a tag, with a body that holds nothing of the query.
+        struct FieldRow {
+            label: &'static str,
+            query: &'static str,
+            title: &'static str,
+            tags: &'static [&'static str],
+            selected: bool,
+        }
+
+        /// A text and the terms it reads as.
+        type TextTerms = (&'static str, &'static [&'static str]);
+
+        /// What matching does today for words of ASCII letters. These rows
+        /// hold before and after words with other letters are matched.
+        const ASCII_ROWS: &[Row] = &[
+            row(
+                "word in a sentence",
+                "passport",
+                "The passport is in the blue travel folder.",
+                true,
+                "passport",
+            ),
+            row(
+                "upper-case query",
+                "PASSPORT",
+                "The passport is in the blue travel folder.",
+                true,
+                "passport",
+            ),
+            row(
+                "upper-case text",
+                "passport",
+                "PASSPORT IS HERE",
+                true,
+                "passport",
+            ),
+            row(
+                "word next to punctuation",
+                "passport",
+                "Where is it? (passport), he said.",
+                true,
+                "passport",
+            ),
+            row(
+                "word at the start of the text",
+                "passport",
+                "passport first",
+                true,
+                "passport",
+            ),
+            row(
+                "word at the end of the text",
+                "passport",
+                "last is the passport",
+                true,
+                "passport",
+            ),
+            row(
+                "word is the whole text",
+                "passport",
+                "passport",
+                true,
+                "passport",
+            ),
+            row(
+                "word between typographic quotes and a dash",
+                "passport",
+                "He said \u{201d}passport\u{201d} \u{2013} twice",
+                true,
+                "passport",
+            ),
+            row(
+                "words joined by a no-break space",
+                "passport",
+                "the passport\u{a0}office",
+                true,
+                "passport",
+            ),
+            row(
+                "query is the start of a longer word",
+                "pass",
+                "The passport is here",
+                false,
+                "pass",
+            ),
+            row(
+                "query of six letters is the start of a longer word",
+                "passpo",
+                "The passport is here",
+                false,
+                "passpo",
+            ),
+            row(
+                "query is the end of a longer word",
+                "sport",
+                "The passport is here",
+                false,
+                "sport",
+            ),
+            row(
+                "a word of the text is a part of the query",
+                "passports",
+                "The passport is here",
+                false,
+                "passports",
+            ),
+            row(
+                "a part of a hyphenated word",
+                "follow",
+                "A follow-up is due",
+                false,
+                "follow",
+            ),
+            row(
+                "a hyphenated word as a whole",
+                "follow-up",
+                "A follow-up is due",
+                true,
+                "follow-up",
+            ),
+            row(
+                "a name with an underscore as a whole",
+                "snake_case",
+                "Use snake_case here",
+                true,
+                "snake_case",
+            ),
+            row(
+                "a word with digits",
+                "101b",
+                "Room 101b upstairs",
+                true,
+                "101b",
+            ),
+            row(
+                "a two-letter word is no term",
+                "ox",
+                "An ox is at it",
+                false,
+                "",
+            ),
+            row("a stopword is no term", "where", "where and the", false, ""),
+        ];
+
+        const ASCII_FIELD_ROWS: &[FieldRow] = &[
+            FieldRow {
+                label: "a word of the title",
+                query: "travel",
+                title: "Travel plan",
+                tags: &[],
+                selected: true,
+            },
+            FieldRow {
+                label: "a tag",
+                query: "travel",
+                title: "Plan",
+                tags: &["Travel"],
+                selected: true,
+            },
+            FieldRow {
+                label: "a part of a word of the title",
+                query: "trave",
+                title: "Travel plan",
+                tags: &[],
+                selected: false,
+            },
+        ];
+
+        const ASCII_TEXTS: &[TextTerms] = &[
+            ("Where did I put my passport?", &["passport"]),
+            (
+                "I need the passport for travel",
+                &["need", "passport", "travel"],
+            ),
+            (
+                "follow-up snake_case Room 101b",
+                &["101b", "follow-up", "room", "snake_case"],
+            ),
+        ];
+
+        /// Words with a-ring, a-umlaut and o-umlaut, written precomposed.
+        const LETTER_ROWS: &[Row] = &[
+            row(
+                "a-ring and a-umlaut inside a word",
+                "blåbär",
+                "Vi plockade blåbär i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "o-umlaut inside a word",
+                "höst",
+                "En kall höst kom tidigt",
+                true,
+                "höst",
+            ),
+            row(
+                "upper-case query, lower-case text",
+                "BLÅBÄR",
+                "Vi plockade blåbär i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "lower-case query, upper-case text",
+                "höst",
+                "HÖST OCH VINTER",
+                true,
+                "höst",
+            ),
+            row(
+                "title-case query, lower-case text",
+                "Östersund",
+                "östersund ligger norrut",
+                true,
+                "östersund",
+            ),
+            row(
+                "capital A-ring opens the text",
+                "ålder",
+                "Ålder spelar ingen roll",
+                true,
+                "ålder",
+            ),
+            row(
+                "capital A-umlaut opens a word",
+                "älg",
+                "En Älg stod vid vägen",
+                true,
+                "älg",
+            ),
+            row(
+                "capital O-umlaut opens the last word",
+                "östersund",
+                "Tåget går till Östersund",
+                true,
+                "östersund",
+            ),
+            row(
+                "word before a comma",
+                "blåbär",
+                "Glöm inte: blåbär, hallon och grädde.",
+                true,
+                "blåbär",
+            ),
+            row(
+                "word in parentheses",
+                "höst",
+                "Säsong (höst) enligt planen",
+                true,
+                "höst",
+            ),
+            row(
+                "word before a full stop",
+                "höst",
+                "Det blir en lång höst.",
+                true,
+                "höst",
+            ),
+            row(
+                "word before a question mark",
+                "blåbär",
+                "Var är mina blåbär?",
+                true,
+                "blåbär",
+            ),
+            row(
+                "word between typographic quotes",
+                "höst",
+                "Hon sa \u{201d}höst\u{201d} igår",
+                true,
+                "höst",
+            ),
+            row(
+                "word at the start of the text",
+                "blåbär",
+                "Blåbär finns i frysen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "word at the end of the text",
+                "blåbär",
+                "I frysen finns blåbär",
+                true,
+                "blåbär",
+            ),
+            row("word is the whole text", "höst", "höst", true, "höst"),
+            row(
+                "word that ends in o-umlaut, at the end of the text",
+                "sjö",
+                "En stuga vid en sjö",
+                true,
+                "sjö",
+            ),
+            row(
+                "word that starts with o-umlaut",
+                "ödla",
+                "En ödla på stenen",
+                true,
+                "ödla",
+            ),
+            row(
+                "an ASCII word beside such a word",
+                "passport",
+                "passport blåbär",
+                true,
+                "passport",
+            ),
+            row(
+                "query is the start of a longer word",
+                "höst",
+                "Det var en höstlig dag",
+                false,
+                "höst",
+            ),
+            row(
+                "query is the end of a longer word",
+                "bär",
+                "Vi plockade blåbär",
+                false,
+                "bär",
+            ),
+            row(
+                "query is the middle of a longer word",
+                "gås",
+                "Ett smörgåsbord",
+                false,
+                "gås",
+            ),
+            row(
+                "a word of the text is a part of the query",
+                "höstlig",
+                "En kall höst",
+                false,
+                "höstlig",
+            ),
+            row(
+                "the rest of a word after o-umlaut is no word",
+                "stlig",
+                "Det var en höstlig dag",
+                false,
+                "stlig",
+            ),
+            row(
+                "the rest of a word after a-ring is no word",
+                "sbord",
+                "Ett smörgåsbord",
+                false,
+                "sbord",
+            ),
+            row(
+                "a two-letter word is no term",
+                "år",
+                "Ett år har gått",
+                false,
+                "",
+            ),
+            row(
+                "a word with a hyphen and digits as a whole",
+                "höst-2024",
+                "Planen för höst-2024 är klar",
+                true,
+                "höst-2024",
+            ),
+            row(
+                "a part of a word with a hyphen and digits",
+                "höst",
+                "Planen för höst-2024 är klar",
+                false,
+                "höst",
+            ),
+        ];
+
+        const LETTER_FIELD_ROWS: &[FieldRow] = &[
+            FieldRow {
+                label: "a word of the title",
+                query: "höst",
+                title: "Höst i fjällen",
+                tags: &[],
+                selected: true,
+            },
+            FieldRow {
+                label: "a tag",
+                query: "höst",
+                title: "Plan",
+                tags: &["Höst"],
+                selected: true,
+            },
+            FieldRow {
+                label: "a part of a word of the title",
+                query: "höst",
+                title: "Höstplan för fjällen",
+                tags: &[],
+                selected: false,
+            },
+        ];
+
+        const LETTER_TEXTS: &[TextTerms] = &[
+            (
+                "Höst, blåbär och smörgåsbord!",
+                &["blåbär", "höst", "och", "smörgåsbord"],
+            ),
+            ("Var är mina blåbär?", &["blåbär", "mina", "var"]),
+            ("ÅÄÖ åäö", &["åäö"]),
+        ];
+
+        /// Letters of other alphabets: the rule is the letter, not a list of
+        /// three.
+        const OTHER_ALPHABET_ROWS: &[Row] = &[
+            row(
+                "e-acute, capital in the text",
+                "café",
+                "Vi ses på Café Opera",
+                true,
+                "café",
+            ),
+            row(
+                "u-umlaut, upper-case text",
+                "müller",
+                "Herr MÜLLER ringde",
+                true,
+                "müller",
+            ),
+            row(
+                "Cyrillic, upper-case text",
+                "москва",
+                "Поезд в МОСКВА прибыл",
+                true,
+                "москва",
+            ),
+        ];
+
+        /// The same letters written as a base letter and a combining mark
+        /// (`a` + U+030A, `a` + U+0308, `o` + U+0308) against the precomposed
+        /// ones: one word however it is written.
+        const COMBINING_ROWS: &[Row] = &[
+            row(
+                "precomposed query, combining text",
+                "blåbär",
+                "Vi plockade bla\u{30a}ba\u{308}r i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "combining query, precomposed text",
+                "bla\u{30a}ba\u{308}r",
+                "Vi plockade blåbär i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "combining query, combining text",
+                "bla\u{30a}ba\u{308}r",
+                "Vi plockade bla\u{30a}ba\u{308}r i skogen",
+                true,
+                "blåbär",
+            ),
+            row(
+                "precomposed query, combining o-umlaut in the text",
+                "höst",
+                "En kall ho\u{308}st kom tidigt",
+                true,
+                "höst",
+            ),
+            row(
+                "precomposed query, upper-case combining text",
+                "blåbär",
+                "BLA\u{30a}BA\u{308}R I FRYSEN",
+                true,
+                "blåbär",
+            ),
+            row(
+                "combining query is the start of a longer word",
+                "ho\u{308}st",
+                "Det var en ho\u{308}stlig dag",
+                false,
+                "höst",
+            ),
+            row(
+                "the letters before a combining mark are no word",
+                "bla",
+                "Vi plockade bla\u{30a}ba\u{308}r",
+                false,
+                "bla",
+            ),
+        ];
+
+        const COMBINING_TEXTS: &[TextTerms] = &[
+            ("bla\u{30a}ba\u{308}r", &["blåbär"]),
+            ("HO\u{308}ST", &["höst"]),
+        ];
+
+        /// Words of ASCII letters and digits directly beside characters that
+        /// are no part of them: the letters of a script written without
+        /// spaces between words, the letters of another script, a symbol,
+        /// and a mark that follows no letter. These rows hold today, when
+        /// every character outside ASCII separates words, and they hold
+        /// after words with other letters are matched: such a word does not
+        /// grow by what stands beside it.
+        const BESIDE_ROWS: &[Row] = &[
+            row(
+                "word inside Chinese text",
+                "passport",
+                "我的passport在抽屉里",
+                true,
+                "passport",
+            ),
+            row(
+                "word inside Japanese text",
+                "passport",
+                "新しいpassportを申請する",
+                true,
+                "passport",
+            ),
+            row(
+                "word between katakana words",
+                "passport",
+                "パスポートpassportメモ",
+                true,
+                "passport",
+            ),
+            row(
+                "word inside Thai text",
+                "passport",
+                "หนังสือเดินทางpassportของฉัน",
+                true,
+                "passport",
+            ),
+            row(
+                "word before a Korean particle",
+                "passport",
+                "제 passport를 찾아 주세요",
+                true,
+                "passport",
+            ),
+            row(
+                "number before a Korean counter",
+                "2024",
+                "2024년 계획",
+                true,
+                "2024",
+            ),
+            row(
+                "word after an emoji",
+                "passport",
+                "\u{2705}passport renewed",
+                true,
+                "passport",
+            ),
+            row(
+                "word after an emoji with a variation selector",
+                "passport",
+                "\u{2764}\u{fe0f}passport renewed",
+                true,
+                "passport",
+            ),
+            row(
+                "word after a keycap digit",
+                "passport",
+                "1\u{fe0f}\u{20e3}passport renewed",
+                true,
+                "passport",
+            ),
+            row(
+                "word before a narrow no-break space",
+                "passport",
+                "Is this my passport\u{202f}?",
+                true,
+                "passport",
+            ),
+            row(
+                "word before a typographic apostrophe",
+                "passport",
+                "the passport\u{2019}s number",
+                true,
+                "passport",
+            ),
+        ];
+
+        /// A text in a script written without spaces between words reads as
+        /// no term of its own, today and after: only its words of ASCII
+        /// letters and digits are terms.
+        const BESIDE_TEXTS: &[TextTerms] = &[
+            ("Rustで書くAPIクライアント", &["api", "rust"]),
+            ("API를 2024년에 사용", &["2024", "api"]),
+            ("2024年3月の東京", &["2024"]),
+            ("東京に行きます", &[]),
+            ("コンピュータ", &[]),
+            ("หนังสือเดินทาง", &[]),
+        ];
+
+        /// Words whose letters carry marks that no precomposed letter holds:
+        /// a Devanagari word with a conjunct (a vowel sign, the conjunct's
+        /// sign, a vowel sign), `o` with a dot below and a grave accent
+        /// (U+1ECD U+0300, also typed as `o` + U+0300 + U+0323), `l` with a
+        /// tilde (`l` + U+0303), and a Cyrillic vowel with a stress mark
+        /// (U+0301). A mark stays in the word of the letter it follows.
+        const MARK_ROWS: &[Row] = &[
+            row(
+                "a Devanagari word with a conjunct",
+                "हिन्दी",
+                "मुझे हिन्दी आती है",
+                true,
+                "हिन्दी",
+            ),
+            row(
+                "the letters before the conjunct's sign are no word",
+                "हिन",
+                "मुझे हिन्दी आती है",
+                false,
+                "हिन",
+            ),
+            row(
+                "marks with no precomposed letter",
+                "\u{1ecd}\u{300}r\u{1ecd}\u{300}",
+                "Kini \u{1ecd}\u{300}r\u{1ecd}\u{300} yii",
+                true,
+                "\u{1ecd}\u{300}r\u{1ecd}\u{300}",
+            ),
+            row(
+                "the same word with its marks typed in the other order",
+                "o\u{300}\u{323}ro\u{300}\u{323}",
+                "Kini \u{1ecd}\u{300}r\u{1ecd}\u{300} yii",
+                true,
+                "\u{1ecd}\u{300}r\u{1ecd}\u{300}",
+            ),
+            row(
+                "the same word in upper case",
+                "\u{1ecc}\u{300}R\u{1ecc}\u{300}",
+                "Kini \u{1ecd}\u{300}r\u{1ecd}\u{300} yii",
+                true,
+                "\u{1ecd}\u{300}r\u{1ecd}\u{300}",
+            ),
+            row(
+                "the letters before such a mark are no word",
+                "vil",
+                "Tai vil\u{303}kas",
+                false,
+                "vil",
+            ),
+            row(
+                "a Cyrillic word with a stress mark",
+                "за\u{301}мок",
+                "Старый за\u{301}мок на холме",
+                true,
+                "за\u{301}мок",
+            ),
+        ];
+
+        const MARK_TEXTS: &[TextTerms] = &[("मुझे हिन्दी आती है", &["आती", "मुझे", "हिन्दी"])];
+
+        /// One query against a record that holds it only inside longer
+        /// words, once in the title and once in the body. A term that counts
+        /// inside a longer word scores one point in each, which together is
+        /// the selection's minimum; a term that does not scores nothing.
+        struct PartRow {
+            label: &'static str,
+            query: &'static str,
+            title: &'static str,
+            body: &'static str,
+            selected: bool,
+        }
+
+        /// Only the ASCII hyphen joins, and only Latin. After a letter of
+        /// another script a hyphen or a run of ASCII digits opens the next
+        /// word, the hyphen included, so the parts of a hyphenated Cyrillic
+        /// name are two words and a number behind a hyphen is not found
+        /// bare. Digits of the word's own script continue it.
+        const HYPHEN_ROWS: &[Row] = &[
+            row(
+                "the first part of a hyphenated Cyrillic name is a word",
+                "санкт",
+                "Поезд в Санкт-Петербург прибыл",
+                true,
+                "санкт",
+            ),
+            row(
+                "the second part of a hyphenated Cyrillic name is a word",
+                "петербург",
+                "Поезд в Санкт-Петербург прибыл",
+                true,
+                "петербург",
+            ),
+            row(
+                "a number after a Cyrillic word and a hyphen is not found bare",
+                "154",
+                "Самолёт Ту-154 вылетел",
+                false,
+                "154",
+            ),
+            row(
+                "the same number is found with its hyphen",
+                "-154",
+                "Самолёт Ту-154 вылетел",
+                true,
+                "-154",
+            ),
+            row(
+                "a number directly after a Cyrillic word is a word",
+                "154",
+                "Самолёт Ту154 вылетел",
+                true,
+                "154",
+            ),
+            row(
+                "digits of the word's own script continue the word",
+                "غرفة",
+                "في غرفة\u{661}\u{662}\u{663} الآن",
+                false,
+                "غرفة",
+            ),
+        ];
+
+        const HYPHEN_TEXTS: &[TextTerms] = &[
+            ("Санкт-Петербург", &["петербург", "санкт"]),
+            ("Ту-154", &["-154"]),
+        ];
+
+        /// Case is matched by Unicode's lower-case mapping, which is not its
+        /// case folding and follows no language. A sharp s is not `ss`; the
+        /// capital sharp s (U+1E9E) is the sharp s. A capital sigma that
+        /// ends a word is the final sigma (U+03C2), which is not the sigma
+        /// written inside a word (U+03C3). A capital I with a dot above
+        /// (U+0130) is `i` and a combining dot (U+0307), which is not the
+        /// plain `i`; a capital I is the plain `i`, not the dotless one
+        /// (U+0131).
+        const CASE_ROWS: &[Row] = &[
+            row(
+                "sharp s in the text, ss in the query",
+                "strasse",
+                "Die Straße ist gesperrt",
+                false,
+                "strasse",
+            ),
+            row(
+                "ss in the text, sharp s in the query",
+                "straße",
+                "DIE STRASSE IST GESPERRT",
+                false,
+                "straße",
+            ),
+            row(
+                "a capital sharp s in the query",
+                "STRA\u{1e9e}E",
+                "Die Straße ist gesperrt",
+                true,
+                "straße",
+            ),
+            row(
+                "a capital sigma that ends a word",
+                "ΦΩΣ",
+                "Το φως είναι αναμμένο",
+                true,
+                "φως",
+            ),
+            row(
+                "the sigma written inside a word, at the end of the query",
+                "φωσ",
+                "Το φως είναι αναμμένο",
+                false,
+                "φωσ",
+            ),
+            row(
+                "a capital I with a dot above, in the query and in the text",
+                "\u{130}stanbul",
+                "Tren \u{130}stanbul garına geldi",
+                true,
+                "i\u{307}stanbul",
+            ),
+            row(
+                "a plain i in the query, a capital I with a dot above in the text",
+                "istanbul",
+                "Tren \u{130}stanbul garına geldi",
+                false,
+                "istanbul",
+            ),
+            row(
+                "a capital I with a dot above in the query, a plain i in the text",
+                "\u{130}stanbul",
+                "tren istanbul garına geldi",
+                false,
+                "i\u{307}stanbul",
+            ),
+            row(
+                "a capital I in the query, a dotless i in the text",
+                "ISPARTA",
+                "\u{131}sparta ilinde",
+                false,
+                "isparta",
+            ),
+        ];
+
+        /// A letter with a mark and the bare letter are different letters,
+        /// whether the mark is in the letter (e-acute, a Greek vowel with
+        /// its tonos) or follows it (Hebrew points, Arabic vowel marks, a
+        /// Russian stress mark). The word without its marks does not find
+        /// the word with them, nor the other way.
+        const MARKED_LETTER_ROWS: &[Row] = &[
+            row(
+                "an e in the query, an e-acute in the text",
+                "cafe",
+                "Vi ses på café Opera",
+                false,
+                "cafe",
+            ),
+            row(
+                "an e-acute in the query, an e in the text",
+                "café",
+                "The cafe is open",
+                false,
+                "café",
+            ),
+            row(
+                "a Greek word without its tonos",
+                "οδος",
+                "Η οδός είναι κλειστή",
+                false,
+                "οδος",
+            ),
+            row(
+                "the same word in capitals, which carry no tonos",
+                "ΟΔΟΣ",
+                "Η οδός είναι κλειστή",
+                false,
+                "οδος",
+            ),
+            row(
+                "a Hebrew word without its points",
+                "שלום",
+                "אמרתי ש\u{5b8}\u{5c1}לו\u{5b9}ם לכולם",
+                false,
+                "שלום",
+            ),
+            row(
+                "an Arabic word without its vowel marks",
+                "سلام",
+                "قلت س\u{64e}ل\u{64e}ام للجميع",
+                false,
+                "سلام",
+            ),
+            row(
+                "a Russian word without its stress mark",
+                "замок",
+                "Старый за\u{301}мок на холме",
+                false,
+                "замок",
+            ),
+        ];
+
+        /// The least length of a term that counts inside a longer word is
+        /// five characters, not five bytes: `höst` is four characters in
+        /// five bytes, `färja` five characters in six.
+        const PART_ROWS: &[PartRow] = &[
+            PartRow {
+                label: "four ASCII characters",
+                query: "pass",
+                title: "Passport",
+                body: "The passports",
+                selected: false,
+            },
+            PartRow {
+                label: "five ASCII characters",
+                query: "sport",
+                title: "Sportsman",
+                body: "The passports",
+                selected: true,
+            },
+            PartRow {
+                label: "four characters in five bytes",
+                query: "höst",
+                title: "Höstplan",
+                body: "En höstlig dag",
+                selected: false,
+            },
+            PartRow {
+                label: "five characters in six bytes",
+                query: "färja",
+                title: "Färjans tidtabell",
+                body: "Vi tar färjan",
+                selected: true,
+            },
+        ];
+
+        /// Words of scripts written from right to left.
+        const RIGHT_TO_LEFT_ROWS: &[Row] = &[
+            row("a Hebrew word", "שלום", "אמרתי שלום לכולם", true, "שלום"),
+            row(
+                "the start of a longer Hebrew word",
+                "שלו",
+                "אמרתי שלום לכולם",
+                false,
+                "שלו",
+            ),
+            row("an Arabic word", "سلام", "قلت سلام للجميع", true, "سلام"),
+            row(
+                "the end of a longer Arabic word",
+                "جميع",
+                "قلت سلام للجميع",
+                false,
+                "جميع",
+            ),
+        ];
+
+        /// A combining mark, a variation selector (U+FE0F), a zero width
+        /// joiner (U+200D) or a zero width non-joiner (U+200C) is in the
+        /// word of the letter it directly follows. So the bare word does not
+        /// find a word that one of them follows, and the two sides of a zero
+        /// width non-joiner are one word. After a digit, `_` or `-`, and
+        /// where no letter stands before it, it is in no word.
+        const JOINER_ROWS: &[Row] = &[
+            row(
+                "a word followed by a zero width joiner",
+                "passport",
+                "the passport\u{200d} office",
+                false,
+                "passport",
+            ),
+            row(
+                "a word followed by a variation selector",
+                "passport",
+                "the passport\u{fe0f} office",
+                false,
+                "passport",
+            ),
+            row(
+                "a word followed by a combining mark",
+                "passport",
+                "the passport\u{301} office",
+                false,
+                "passport",
+            ),
+            row(
+                "a word with a zero width non-joiner as a whole",
+                "می\u{200c}خواهم",
+                "من می\u{200c}خواهم بروم",
+                true,
+                "می\u{200c}خواهم",
+            ),
+            row(
+                "the same word typed without the zero width non-joiner",
+                "میخواهم",
+                "من می\u{200c}خواهم بروم",
+                false,
+                "میخواهم",
+            ),
+            row(
+                "the letters after the zero width non-joiner are no word",
+                "خواهم",
+                "من می\u{200c}خواهم بروم",
+                false,
+                "خواهم",
+            ),
+            row(
+                "a mark after a number is not in it",
+                "2024",
+                "Plan 2024\u{301} klar",
+                true,
+                "2024",
+            ),
+            row(
+                "a mark that opens the text is not in the word after it",
+                "passport",
+                "\u{301}passport renewed",
+                true,
+                "passport",
+            ),
+            row(
+                "a mark that opens the query is not in its term",
+                "\u{301}passport",
+                "the passport renewed",
+                true,
+                "passport",
+            ),
+        ];
+
+        const JOINER_TEXTS: &[TextTerms] = &[
+            ("snake_\u{301}case", &["case", "snake_"]),
+            ("follow-\u{301}up", &["follow-"]),
+        ];
+
+        /// Full-width letters and digits are letters and digits: they form
+        /// words. A full-width letter is a Latin letter, so it and ASCII
+        /// letters make one word, and it is not the ASCII letter it stands
+        /// for. A full-width digit belongs to no one script (its `Script`
+        /// value is Common), so it continues neither a word of full-width
+        /// letters nor an ASCII number.
+        const FULL_WIDTH_ROWS: &[Row] = &[
+            row(
+                "a word of full-width letters",
+                "ｐａｓｓｐｏｒｔ",
+                "新しいｐａｓｓｐｏｒｔを申請する",
+                true,
+                "ｐａｓｓｐｏｒｔ",
+            ),
+            row(
+                "upper-case full-width query",
+                "ＰＡＳＳＰＯＲＴ",
+                "新しいｐａｓｓｐｏｒｔを申請する",
+                true,
+                "ｐａｓｓｐｏｒｔ",
+            ),
+            row(
+                "the ASCII word does not find the full-width word",
+                "passport",
+                "新しいｐａｓｓｐｏｒｔを申請する",
+                false,
+                "passport",
+            ),
+            row(
+                "full-width and ASCII letters make one word",
+                "port",
+                "ｐａｓｓport",
+                false,
+                "port",
+            ),
+            row(
+                "a number of full-width digits",
+                "２０２４",
+                "計画２０２４年",
+                true,
+                "２０２４",
+            ),
+            row(
+                "the ASCII number does not find the full-width number",
+                "2024",
+                "計画２０２４年",
+                false,
+                "2024",
+            ),
+        ];
+
+        const FULL_WIDTH_TEXTS: &[TextTerms] = &[
+            ("ＲＯＯＭ１０１", &["ｒｏｏｍ", "１０１"]),
+            ("2024２０２４", &["2024", "２０２４"]),
+        ];
+
+        fn recall_request(query: &str) -> Result<AgentMemoryRecallRequest, Box<dyn Error>> {
+            Ok(AgentMemoryRecallRequest {
+                identity: identity()?,
+                realm: "default".to_string(),
+                query_text: Some(query.to_string()),
+                query_terms: Vec::new(),
+                selection: AgentMemorySelection::Contextual,
+                max_entries: 8,
+            })
+        }
+
+        fn one_record(title: &str, body: &str, tags: &[&str]) -> AgentMemoryRecord {
+            AgentMemoryRecord {
+                memory_id: "mem-row".to_string(),
+                title: title.to_string(),
+                body: body.to_string(),
+                tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            }
+        }
+
+        /// Whether the production selection selects `record` for `query`,
+        /// and the score it gave the record.
+        fn selection_of(
+            query: &str,
+            record: AgentMemoryRecord,
+        ) -> Result<(bool, usize), Box<dyn Error>> {
+            let request = recall_request(query)?;
+            let score = record_relevance_score(&record, &recall_query_terms(&request));
+            let selected = select_recall_records(vec![record], &request);
+            Ok((selected.len() == 1, score))
+        }
+
+        fn expectation(matches: bool) -> &'static str {
+            if matches {
+                "a whole-word match"
+            } else {
+                "no match"
+            }
+        }
+
+        fn observation(selected: bool) -> &'static str {
+            if selected { "selected" } else { "not selected" }
+        }
+
+        /// Print one row, and keep it when it differs.
+        fn report(differing: &mut Vec<String>, line: String, wrong: &[&str]) {
+            if wrong.is_empty() {
+                eprintln!("WORD-ROW as expected | {line}");
+            } else {
+                let line = format!("{line} | differs in {}", wrong.join(", "));
+                eprintln!("WORD-ROW DIFFERS | {line}");
+                differing.push(line);
+            }
+        }
+
+        /// Run `rows`, and answer the ones that differ from what they expect.
+        fn differing_rows(table: &str, rows: &[Row]) -> Result<Vec<String>, Box<dyn Error>> {
+            let mut differing = Vec::new();
+            for row in rows {
+                let query_terms = terms_from_value(row.query);
+                let text_terms = terms_from_value(row.text);
+                let (selected, score) = selection_of(row.query, one_record("Row", row.text, &[]))?;
+                let expected_terms: BTreeSet<String> = if row.term.is_empty() {
+                    BTreeSet::new()
+                } else {
+                    BTreeSet::from([row.term.to_string()])
+                };
+                let mut wrong = Vec::new();
+                if query_terms != expected_terms {
+                    wrong.push("the query's terms");
+                }
+                if !row.term.is_empty() && text_terms.contains(row.term) != row.whole_word {
+                    wrong.push("the text's terms");
+                }
+                if selected != row.whole_word {
+                    wrong.push("the selection");
+                }
+                let line = format!(
+                    "{table} | {} | query {:?} reads as {query_terms:?} | text {:?} reads as \
+                     {text_terms:?} | expected {} | {} with score {score}",
+                    row.label,
+                    row.query,
+                    row.text,
+                    expectation(row.whole_word),
+                    observation(selected),
+                );
+                report(&mut differing, line, &wrong);
+            }
+            Ok(differing)
+        }
+
+        /// Run `rows` against a title or a tag, and answer the ones that
+        /// differ.
+        fn differing_fields(table: &str, rows: &[FieldRow]) -> Result<Vec<String>, Box<dyn Error>> {
+            let mut differing = Vec::new();
+            for row in rows {
+                let (selected, score) =
+                    selection_of(row.query, one_record(row.title, "Planen", row.tags))?;
+                let line = format!(
+                    "{table} | {} | query {:?} | title {:?} | tags {:?} | expected {} | {} with \
+                     score {score}",
+                    row.label,
+                    row.query,
+                    row.title,
+                    row.tags,
+                    expectation(row.selected),
+                    observation(selected),
+                );
+                let wrong: &[&str] = if selected == row.selected {
+                    &[]
+                } else {
+                    &["the selection"]
+                };
+                report(&mut differing, line, wrong);
+            }
+            Ok(differing)
+        }
+
+        /// Run `rows` against a title and a body that hold the query only
+        /// inside longer words, and answer the ones that differ.
+        fn differing_parts(table: &str, rows: &[PartRow]) -> Result<Vec<String>, Box<dyn Error>> {
+            let mut differing = Vec::new();
+            for row in rows {
+                let (selected, score) =
+                    selection_of(row.query, one_record(row.title, row.body, &[]))?;
+                let line = format!(
+                    "{table} | {} | query {:?} of {} characters in {} bytes | title {:?} | body \
+                     {:?} | expected {} | {} with score {score}",
+                    row.label,
+                    row.query,
+                    row.query.chars().count(),
+                    row.query.len(),
+                    row.title,
+                    row.body,
+                    observation(row.selected),
+                    observation(selected),
+                );
+                let wrong: &[&str] = if selected == row.selected {
+                    &[]
+                } else {
+                    &["the selection"]
+                };
+                report(&mut differing, line, wrong);
+            }
+            Ok(differing)
+        }
+
+        /// Read the terms of each text, and answer the texts whose terms
+        /// differ.
+        fn differing_texts(table: &str, texts: &[TextTerms]) -> Vec<String> {
+            let mut differing = Vec::new();
+            for (text, expected) in texts {
+                let terms = terms_from_value(text);
+                let expected: BTreeSet<String> =
+                    expected.iter().map(|term| (*term).to_string()).collect();
+                let line = format!(
+                    "{table} | the terms of a text | text {text:?} reads as {terms:?} | expected \
+                     {expected:?}"
+                );
+                let wrong: &[&str] = if terms == expected {
+                    &[]
+                } else {
+                    &["the text's terms"]
+                };
+                report(&mut differing, line, wrong);
+            }
+            differing
+        }
+
+        fn assert_none_differ(checked: usize, differing: &[String]) {
+            assert!(
+                differing.is_empty(),
+                "{} of {checked} rows differ:\n{}",
+                differing.len(),
+                differing.join("\n")
+            );
+        }
+
+        #[test]
+        fn ascii_words_match_as_whole_words() -> Result<(), Box<dyn Error>> {
+            let mut differing = differing_rows("ascii", ASCII_ROWS)?;
+            differing.extend(differing_fields("ascii", ASCII_FIELD_ROWS)?);
+            differing.extend(differing_texts("ascii", ASCII_TEXTS));
+            assert_none_differ(
+                ASCII_ROWS.len() + ASCII_FIELD_ROWS.len() + ASCII_TEXTS.len(),
+                &differing,
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn words_with_letters_outside_ascii_match_as_whole_words() -> Result<(), Box<dyn Error>> {
+            // The rows are written with precomposed letters.
+            assert_eq!("blåbär".chars().count(), 6);
+            assert_eq!("höst".chars().count(), 4);
+            let mut differing = differing_rows("letters", LETTER_ROWS)?;
+            differing.extend(differing_fields("letters", LETTER_FIELD_ROWS)?);
+            differing.extend(differing_texts("letters", LETTER_TEXTS));
+            assert_none_differ(
+                LETTER_ROWS.len() + LETTER_FIELD_ROWS.len() + LETTER_TEXTS.len(),
+                &differing,
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn words_of_other_alphabets_match_as_whole_words() -> Result<(), Box<dyn Error>> {
+            let differing = differing_rows("other alphabets", OTHER_ALPHABET_ROWS)?;
+            assert_none_differ(OTHER_ALPHABET_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn combining_forms_match_as_their_precomposed_letters() -> Result<(), Box<dyn Error>> {
+            // The combining rows hold a base letter and a mark: two
+            // characters where the precomposed letter is one.
+            assert_eq!("bla\u{30a}ba\u{308}r".chars().count(), 8);
+            assert_eq!("ho\u{308}st".chars().count(), 5);
+            let mut differing = differing_rows("combining forms", COMBINING_ROWS)?;
+            differing.extend(differing_texts("combining forms", COMBINING_TEXTS));
+            assert_none_differ(COMBINING_ROWS.len() + COMBINING_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn ascii_words_beside_other_scripts_and_symbols_stay_whole_words()
+        -> Result<(), Box<dyn Error>> {
+            let mut differing = differing_rows("beside", BESIDE_ROWS)?;
+            differing.extend(differing_texts("beside", BESIDE_TEXTS));
+            assert_none_differ(BESIDE_ROWS.len() + BESIDE_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn marks_stay_in_the_word_of_their_letter() -> Result<(), Box<dyn Error>> {
+            // The Devanagari word is six characters: three letters, two
+            // vowel signs and the conjunct's sign.
+            assert_eq!("हिन्दी".chars().count(), 6);
+            let mut differing = differing_rows("marks", MARK_ROWS)?;
+            differing.extend(differing_texts("marks", MARK_TEXTS));
+            assert_none_differ(MARK_ROWS.len() + MARK_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn only_the_ascii_hyphen_joins_and_only_latin_words() -> Result<(), Box<dyn Error>> {
+            // The digits of the last row (U+0661 to U+0663) are Arabic-Indic
+            // digits: digits of the Arabic script, which the word before
+            // them is written in.
+            let mut differing = differing_rows("hyphen", HYPHEN_ROWS)?;
+            differing.extend(differing_texts("hyphen", HYPHEN_TEXTS));
+            assert_none_differ(HYPHEN_ROWS.len() + HYPHEN_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn case_is_matched_by_the_lower_case_mapping_not_by_folding() -> Result<(), Box<dyn Error>>
+        {
+            // The rows are written with the letters they name.
+            assert!("straße".contains('\u{df}'));
+            assert!("φως".ends_with('\u{3c2}'));
+            assert!("φωσ".ends_with('\u{3c3}'));
+            assert!("ΦΩΣ".ends_with('\u{3a3}'));
+            let differing = differing_rows("case", CASE_ROWS)?;
+            assert_none_differ(CASE_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn a_letter_with_a_mark_is_not_the_bare_letter() -> Result<(), Box<dyn Error>> {
+            // The e-acute and the Greek vowel with its tonos are written as
+            // one character each; the points, the vowel marks and the stress
+            // mark follow their letters.
+            assert!("café".ends_with('\u{e9}'));
+            assert!("οδός".contains('\u{3cc}'));
+            assert_eq!("ש\u{5b8}\u{5c1}לו\u{5b9}ם".chars().count(), 7);
+            assert_eq!("س\u{64e}ل\u{64e}ام".chars().count(), 6);
+            let differing = differing_rows("marked letters", MARKED_LETTER_ROWS)?;
+            assert_none_differ(MARKED_LETTER_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn a_part_of_a_longer_word_counts_from_five_characters_not_five_bytes()
+        -> Result<(), Box<dyn Error>> {
+            assert_eq!(("höst".chars().count(), "höst".len()), (4, 5));
+            assert_eq!(("färja".chars().count(), "färja".len()), (5, 6));
+            let differing = differing_parts("parts", PART_ROWS)?;
+            assert_none_differ(PART_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn words_written_from_right_to_left_match_as_whole_words() -> Result<(), Box<dyn Error>> {
+            let differing = differing_rows("right to left", RIGHT_TO_LEFT_ROWS)?;
+            assert_none_differ(RIGHT_TO_LEFT_ROWS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn a_mark_or_a_joiner_is_in_the_word_of_the_letter_before_it() -> Result<(), Box<dyn Error>>
+        {
+            // The word with the zero width non-joiner is eight characters:
+            // two letters, the non-joiner, five letters.
+            assert_eq!("می\u{200c}خواهم".chars().count(), 8);
+            assert_eq!("میخواهم".chars().count(), 7);
+            let mut differing = differing_rows("joiners", JOINER_ROWS)?;
+            differing.extend(differing_texts("joiners", JOINER_TEXTS));
+            assert_none_differ(JOINER_ROWS.len() + JOINER_TEXTS.len(), &differing);
+            Ok(())
+        }
+
+        #[test]
+        fn full_width_letters_and_digits_form_words() -> Result<(), Box<dyn Error>> {
+            // The rows are written with full-width letters (U+FF21 to
+            // U+FF3A, U+FF41 to U+FF5A) and full-width digits (U+FF10 to
+            // U+FF19).
+            assert!("ｐａｓｓｐｏｒｔ".starts_with('\u{ff50}'));
+            assert!("ＰＡＳＳＰＯＲＴ".starts_with('\u{ff30}'));
+            assert_eq!("ｐａｓｓport".chars().count(), 8);
+            assert!("２０２４".starts_with('\u{ff12}'));
+            assert!("ＲＯＯＭ１０１".ends_with('\u{ff11}'));
+            let mut differing = differing_rows("full width", FULL_WIDTH_ROWS)?;
+            differing.extend(differing_texts("full width", FULL_WIDTH_TEXTS));
+            assert_none_differ(FULL_WIDTH_ROWS.len() + FULL_WIDTH_TEXTS.len(), &differing);
+            Ok(())
+        }
     }
 
     #[test]

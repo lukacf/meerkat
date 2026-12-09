@@ -54,6 +54,15 @@
       "matchStrings": ["CARGO_DENY_VERSION: \"(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\""],
       "depNameTemplate": "EmbarkStudios/cargo-deny",
       "datasourceTemplate": "github-releases"
+    },
+    {
+      "customType": "regex",
+      "description": "The actionlint release scripts/install-actionlint.sh installs for the workflow lint (its release tags carry a v prefix, ACTIONLINT_VERSION none), whose four pinned ACTIONLINT_SHA256_* values an update must change too, from the release's actionlint_<version>_checksums.txt: the install fails until they match.",
+      "managerFilePatterns": ["/^scripts/install-actionlint\\.sh$/"],
+      "matchStrings": ["ACTIONLINT_VERSION=\"(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\""],
+      "depNameTemplate": "rhysd/actionlint",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.+)$"
     }
   ],
   "packageRules": [
@@ -76,7 +85,7 @@
       "dependencyDashboardApproval": true
     },
     {
-      "description": "What the customManagers above pin (container digests, the sccache, mold, cargo-nextest and cargo-deny releases) builds CI and the release: proposed a week after its release, in a group of its own, and never automerged.",
+      "description": "What the customManagers above pin (container digests, the sccache, mold, cargo-nextest, cargo-deny and actionlint releases) builds CI and the release: proposed a week after its release, in a group of its own, and never automerged.",
       "matchManagers": ["custom.regex"],
       "groupName": "pinned images and tools",
       "groupSlug": "pinned-images-and-tools",

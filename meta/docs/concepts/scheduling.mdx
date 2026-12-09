@@ -133,6 +133,33 @@ parameters of its choosing (the handler reads them as the occurrence's
 Register only runnables that any such member may fire, and check the payload
 in the handler.
 
+### When a member name changes hands
+
+For a schedule addressed by member name in a mob the gateway serves, Meta
+checks who held the name when the schedule was created and when it was last
+changed. On main after 0.9.21, if that record is behind the current roster,
+the gateway first tries to catch it up from the mob's journal. If two reads
+overlap for the same member name, the next read starts from the furthest
+position either reached, even if the shorter read finished last. A new mob
+under the same ID starts with its own journal. Progress in reading is not
+proof of delivery. The record can lead to three different outcomes:
+
+- **Ordinary delivery:** If the record establishes that the schedule was not
+  for an ended private member, the ordinary delivery checks run for the
+  named target. This does not guarantee the member exists or that a send
+  will be authorized or received.
+- **An ended private member:** If the schedule was created or last changed
+  for a member private to a person and that member has since ended, the
+  gateway treats the target as missing and deletes the schedule. It does
+  not send to a new holder of the name. If deletion fails it can try again;
+  the failed deletion does not authorize delivery.
+- **Insufficient history:** If the gateway cannot establish who held the
+  name, it neither delivers nor deletes. An ordinary member fire can be
+  retried within its misfire window; if the evidence never arrives, the
+  occurrence can misfire. A Console scheduled send cannot defer that way:
+  the occurrence fails without sending. A recurring schedule's next
+  occurrence is checked afresh.
+
 ## Console schedules
 
 The Console keeps an agent's **console schedules** in the same store:

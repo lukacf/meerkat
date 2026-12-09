@@ -47,7 +47,8 @@
         feature = "test-support",
         feature = "sqlite-store",
         feature = "live",
-        feature = "local-authorization"
+        feature = "local-authorization",
+        feature = "transition-exclusivity-checks"
     ))
 ))]
 mod test_features_canary {
@@ -57,7 +58,7 @@ mod test_features_canary {
             assert!(
                 option_env!("MEERKAT_WORKSPACE_TEST_FEATURES").is_none(),
                 "meerkat-runtime: this repository's test builds need the crate's test features: \
-                 `cargo test -p meerkat-runtime --features test-support,sqlite-store,live,local-authorization` \
+                 `cargo test -p meerkat-runtime --features transition-exclusivity-checks,test-support,sqlite-store,live,local-authorization` \
                  (core-workspace-args.mjs --tests prints the flags for any selection)"
             );
         }
@@ -171,6 +172,7 @@ pub mod store;
 pub mod terminal_status;
 pub mod tool_grant;
 pub mod traits;
+mod worker_wait;
 
 use meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata as RuntimeStampedTurnMetadata;
 use std::any::Any;

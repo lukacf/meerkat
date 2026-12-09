@@ -165,10 +165,11 @@ pub use runtime_schedule_host::{
 };
 pub use schedule_host::{
     AcceptedScheduledInput, IdentityWakeDelivery, MobIdentityHolding,
-    MobMemberCurrentSessionScheduleResolver, NoopScheduleMobHost, ScheduleAdmissionFence,
-    ScheduleAdmissionOutcome, ScheduleHostHandle, ScheduledEventDispatch, ScheduledPromptDispatch,
-    ScheduledSessionAgentBinding, ScheduledWake, SharedScheduleTargetAdapter,
-    SurfaceScheduleMobHost, SurfaceScheduleSessionHost, WakePromptDelivery, WakeSessionStanding,
+    MobMemberCurrentSessionScheduleResolver, MobMemberNamed, NoopScheduleMobHost,
+    ScheduleAdmissionFence, ScheduleAdmissionOutcome, ScheduleHostHandle, ScheduledEventDispatch,
+    ScheduledPromptDispatch, ScheduledSessionAgentBinding, ScheduledWake,
+    SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
+    WakePromptDelivery, WakeSessionStanding,
     accept_fenced_schedule_runtime_input_with_reconciliation,
     accept_schedule_runtime_input_with_reconciliation, async_completion_dispatch,
     async_completion_dispatch_with_admission_outcome, build_dispatch_from_accepted,

@@ -18,6 +18,11 @@ use serde_json::value::RawValue;
 
 use crate::{GoalAttentionTarget, WorkOwnerKey};
 
+#[cfg(target_arch = "wasm32")]
+use crate::tokio::sync::RwLock;
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::sync::RwLock;
+
 /// The tools whose waiter this adapter binds: the wait, which names who is
 /// woken, and the status read, which names whose waits are read.
 const WAIT_TOOL: &str = "workgraph_wait";
@@ -50,9 +55,25 @@ const WAITER_ARGUMENT: &str = "waiter";
 /// stays. The composition that builds a member's session binds the waiter to
 /// the member's owner key with [`Self::for_owner`]; the wait then records
 /// that owner and no session id, and everything else is the same.
+///
+/// The calls of one session are made in order. The tool calls of one model
+/// response are polled by one task in the response's order, and a call
+/// through this adapter is made only once every earlier call through it has
+/// its answer. So a later call of a response reads what an earlier one
+/// wrote, and a write that names the revision an earlier write of the same
+/// response leaves is admitted. The calls of another session, which has an
+/// adapter of its own, and the tools outside the wrapped ones wait for none
+/// of this. A call that is dropped (its deadline passed, its run was
+/// aborted) lets the next one start at once; store work it had handed to a
+/// blocking thread may still complete behind it.
 pub struct CurrentSessionWorkGraphToolDispatcher {
     inner: Arc<dyn AgentToolDispatcher>,
     waiter: BoundWaiter,
+    /// The place of a call among this session's calls: taken at the call's
+    /// first poll, kept until the call has its answer, and given to the
+    /// calls that wait in the order they asked for it (the lock is fair,
+    /// and only its write side is ever taken).
+    in_order: RwLock<()>,
 }
 
 /// Who the waits opened through one adapter wake. Set by the composition
@@ -89,6 +110,7 @@ impl CurrentSessionWorkGraphToolDispatcher {
         Self {
             inner,
             waiter: BoundWaiter::Session(current_session_id),
+            in_order: RwLock::new(()),
         }
     }
 
@@ -101,6 +123,7 @@ impl CurrentSessionWorkGraphToolDispatcher {
         Self {
             inner,
             waiter: BoundWaiter::Owner(owner_key),
+            in_order: RwLock::new(()),
         }
     }
 
@@ -331,6 +354,7 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
     }
 
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+        let _place = self.in_order.write().await;
         if !binds_waiter(call.name) {
             return self.inner.dispatch(call).await;
         }
@@ -349,6 +373,7 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
         call: ToolCallView<'_>,
         context: &ToolDispatchContext,
     ) -> Result<ToolDispatchOutcome, ToolError> {
+        let _place = self.in_order.write().await;
         if !binds_waiter(call.name) {
             return self.inner.dispatch_with_context(call, context).await;
         }
@@ -371,6 +396,7 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
         context: &ToolDispatchContext,
         plan: &meerkat_core::ResolvedToolExecutionPlan,
     ) -> Result<ToolDispatchOutcome, ToolError> {
+        let _place = self.in_order.write().await;
         if !binds_waiter(call.name) {
             return self
                 .inner
@@ -424,6 +450,9 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
         let rewrapped = Arc::new(Self {
             inner: outcome.into_dispatcher(),
             waiter: owned.waiter,
+            // The same session's place: this value is the only owner of
+            // the adapter here, so no call holds or waits for it.
+            in_order: owned.in_order,
         });
         Ok(if bound {
             BindOutcome::Bound(rewrapped)

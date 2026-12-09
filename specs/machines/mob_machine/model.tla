@@ -6406,6 +6406,7 @@ RecoverRosterMemberRetiredRunning(agent_identity, agent_runtime_id, generation, 
 
 RecoverRosterMemberRetiringRunning(agent_identity, agent_runtime_id, fence_token, generation, session_id, host_id) ==
     /\ phase = "Running"
+    /\ ((IF (agent_runtime_id \in DOMAIN member_state_markers) THEN Some((IF agent_runtime_id \in DOMAIN member_state_markers THEN member_state_markers[agent_runtime_id] ELSE "None")) ELSE None) # Some("Retiring"))
     /\ ((agent_runtime_id \in live_runtime_ids) = TRUE)
     /\ ((IF (agent_identity \in DOMAIN identity_to_runtime) THEN Some((IF agent_identity \in DOMAIN identity_to_runtime THEN identity_to_runtime[agent_identity] ELSE "None")) ELSE None) = Some(agent_runtime_id))
     /\ ((IF (agent_identity \in DOMAIN identity_runtime_generations) THEN Some((IF agent_identity \in DOMAIN identity_runtime_generations THEN identity_runtime_generations[agent_identity] ELSE "None")) ELSE None) = Some(generation))
@@ -16913,6 +16914,7 @@ AuthorizeMobEventRouterMemberRemovalUnboundDestroyed(agent_identity) ==
 AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveRunning(agent_identity) ==
     /\ phase = "Running"
     /\ ((agent_identity \in DOMAIN identity_to_runtime) = TRUE)
+    /\ (mob_machine_identity_has_session_binding(member_session_bindings, agent_identity) = TRUE)
     /\ ((agent_identity \in DOMAIN identity_to_runtime) /\ (((identity_to_runtime)[agent_identity] \in live_runtime_ids) = FALSE))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
@@ -16922,6 +16924,7 @@ AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveRunning(agent_identity) ==
 AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveStopped(agent_identity) ==
     /\ phase = "Stopped"
     /\ ((agent_identity \in DOMAIN identity_to_runtime) = TRUE)
+    /\ (mob_machine_identity_has_session_binding(member_session_bindings, agent_identity) = TRUE)
     /\ ((agent_identity \in DOMAIN identity_to_runtime) /\ (((identity_to_runtime)[agent_identity] \in live_runtime_ids) = FALSE))
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
@@ -16931,6 +16934,7 @@ AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveStopped(agent_identity) ==
 AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveCompleted(agent_identity) ==
     /\ phase = "Completed"
     /\ ((agent_identity \in DOMAIN identity_to_runtime) = TRUE)
+    /\ (mob_machine_identity_has_session_binding(member_session_bindings, agent_identity) = TRUE)
     /\ ((agent_identity \in DOMAIN identity_to_runtime) /\ (((identity_to_runtime)[agent_identity] \in live_runtime_ids) = FALSE))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
@@ -16940,6 +16944,7 @@ AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveCompleted(agent_identity) ==
 AuthorizeMobEventRouterMemberRemovalRuntimeNotLiveDestroyed(agent_identity) ==
     /\ phase = "Destroyed"
     /\ ((agent_identity \in DOMAIN identity_to_runtime) = TRUE)
+    /\ (mob_machine_identity_has_session_binding(member_session_bindings, agent_identity) = TRUE)
     /\ ((agent_identity \in DOMAIN identity_to_runtime) /\ (((identity_to_runtime)[agent_identity] \in live_runtime_ids) = FALSE))
     /\ phase' = "Destroyed"
     /\ model_step_count' = model_step_count + 1

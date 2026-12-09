@@ -943,13 +943,22 @@ them.
   110 minutes in the second its tests had passed and the two Connect
   closure-test rows reached 107 to 115 minutes of 120. CI only.
 
-- A shard of the `Bounded TLC audits` job gets 60 minutes (was 30). The peer
-  message supersede audit generates four to eight times the states in every
-  configuration since the machine models keep the meaning of their phase
-  guards, and needs about 35 minutes where it took under nine. The shard
-  that holds it, `audits-az`, was cancelled at 30 on one push with no
-  verdict and no finding printed: the limit had no room for it. The same
-  limit in the reusable Cargo workflow moves with it. CI only.
+- Two repairs of the machine lanes after this release's changes to the
+  machine models. xtask's row
+  `exclusivity_make_executes_controls_once_and_preserves_failures` counts the
+  controls that `make machine-verify-exclusivity` runs, and now expects the
+  fifteenth, the finite switch approval control, which was added to the
+  recipe without it: the row failed on the count. And a shard of the
+  `Bounded TLC audits` job gets 60 minutes (was 30), with 30 minutes for one
+  TLC run inside it (was 15). The peer message supersede audit generates
+  four to eight times the states in every configuration since the machine
+  models keep the meaning of their phase guards: it needs about 35 minutes
+  where it took under nine, and its largest control needs 12 to 15. The
+  shard that holds it, `audits-az`, was cancelled at 30 on one push with no
+  verdict and no finding printed. The same job of the reusable Cargo
+  workflow moves with it. The Bazel graph's shard targets and a local run
+  of the lane keep the 15-minute cap on one run, so this audit can end
+  there as incomplete until it is made smaller. CI and tests only.
 
 - A mob that is stopped or completed keeps its actor when a bound member host
   declares another capability record. Every status answer of a member host

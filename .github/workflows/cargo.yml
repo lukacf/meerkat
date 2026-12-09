@@ -980,6 +980,12 @@ jobs:
       # the runner.
       TLC_WORKERS: "4"
       JAVA_TOOL_OPTIONS: -Xmx8g
+      # ci.yml's per-run TLC cap for the same shards, for the reason it gives
+      # there: the audits' default of 900 s is too close to the 12 to 15
+      # minutes the peer message supersede audit's largest control needs. A
+      # run that reaches the cap still fails as TLC INCOMPLETE, never as a
+      # pass.
+      TLC_RUN_CAP_SECS: "1800"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

@@ -1264,6 +1264,15 @@ jobs:
       # the runner.
       TLC_WORKERS: "4"
       JAVA_TOOL_OPTIONS: -Xmx8g
+      # One TLC run of an audit may take 30 minutes here. The audits' own
+      # default is 900 s (specs/machines/meerkat_machine/tlc_run_cap.sh), and
+      # the peer message supersede audit's largest control needs 12 to 15
+      # minutes on a push runner since that audit's state space grew: it had
+      # run 668 s without ending when main push 48390316746's shard was
+      # cancelled. A run that reaches the cap still fails as TLC INCOMPLETE,
+      # never as a pass. The Bazel graph's shard targets and a local run of
+      # the lane keep the default.
+      TLC_RUN_CAP_SECS: "1800"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

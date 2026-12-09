@@ -1597,6 +1597,11 @@ async fn an_authorized_governed_starters_job_end_starts_one_governed_turn_under_
     let released_at = realm.now();
     std::fs::write(&release, b"go").expect("release the job");
     let woke = realm.request_after(requests_idle, JOB_END_BOUND).await;
+    // The woken run is waited for until it is over, however long a loaded
+    // host takes over it. The quiet window after it is for a second run.
+    let run_over = realm
+        .no_run_in_flight_by(released_at, Instant::now() + TURN_BOUND)
+        .await;
     tokio::time::sleep(QUIET_WINDOW).await;
     let new_requests = realm.stand_in.calls() - requests_idle;
     let runs_started = realm.events.named("run_started", released_at);
@@ -1614,7 +1619,7 @@ async fn an_authorized_governed_starters_job_end_starts_one_governed_turn_under_
         .first()
         .and_then(|act| realm.stand_in.answer(&act.call_id));
     println!(
-        "OBS {row} after the release (+{released_at} ms): woke={woke}; new model requests {new_requests}; runs started {runs_started}, completed {runs_completed}; retained resumes the host was asked: {resumes:?}; durable records in the new run's first request: {records:?}"
+        "OBS {row} after the release (+{released_at} ms): woke={woke}; no run in flight before the quiet window: {run_over}; new model requests {new_requests}; runs started {runs_started}, completed {runs_completed}; retained resumes the host was asked: {resumes:?}; durable records in the new run's first request: {records:?}"
     );
     println!(
         "OBS {row} the host's delivery owner's last pass: {}; the job end's continuation: {}",
@@ -1834,11 +1839,19 @@ async fn a_starter_whose_work_the_host_withdrew_gets_no_turn_and_the_notice_ride
         .store(true, Ordering::SeqCst);
     let ended_at = realm.now();
     std::fs::write(&release, b"go").expect("release the job");
+    // The refusal is waited for until it is settled, however long a loaded
+    // host takes over it. The window after it is for a turn that must not
+    // start.
+    let settled = realm
+        .job_end_continuation_within(&job_id, JOB_END_BOUND, |status| {
+            status.starts_with("Refused")
+        })
+        .await;
     let seen = realm.watch_for_no_turn(requests_idle, ended_at).await;
     let resumes = realm.host.retained_resumes_asked();
     let continuation = realm.job_end_continuation(&job_id).await;
     println!(
-        "OBS {row} job {job_id}: the host withdrew the starter's work, then the job ended at +{ended_at} ms; in {} ms after it: model requests {}, runs started {}; retained resumes the host was asked: {resumes:?}; the job end's continuation: {continuation}; events: {}",
+        "OBS {row} job {job_id}: the host withdrew the starter's work, then the job ended at +{ended_at} ms; its continuation before the window: {settled}; through {} ms after that: model requests {}, runs started {}; retained resumes the host was asked: {resumes:?}; the job end's continuation: {continuation}; events: {}",
         (QUIET_WINDOW * 2).as_millis(),
         seen.asked_the_model,
         seen.runs_started,
@@ -1883,6 +1896,12 @@ async fn a_starter_whose_destination_was_superseded_gets_no_turn_and_the_notice_
     let resumes_before = realm.host.retained_resumes_asked().len();
     let ended_at = realm.now();
     std::fs::write(&release, b"go").expect("release the job");
+    // As in the row above: the refusal first, then the window.
+    let settled = realm
+        .job_end_continuation_within(&job_id, JOB_END_BOUND, |status| {
+            status.starts_with("Refused")
+        })
+        .await;
     let seen = realm.watch_for_no_turn(requests_idle, ended_at).await;
     let resumes_since: Vec<String> = realm
         .host
@@ -1892,7 +1911,7 @@ async fn a_starter_whose_destination_was_superseded_gets_no_turn_and_the_notice_
         .collect();
     let continuation = realm.job_end_continuation(&job_id).await;
     println!(
-        "OBS {row} job {job_id}: the destination was superseded, then the job ended at +{ended_at} ms; in {} ms after it: model requests {}, runs started {}; retained resumes the host was asked since: {resumes_since:?}; the job end's continuation: {continuation}; events: {}",
+        "OBS {row} job {job_id}: the destination was superseded, then the job ended at +{ended_at} ms; its continuation before the window: {settled}; through {} ms after that: model requests {}, runs started {}; retained resumes the host was asked since: {resumes_since:?}; the job end's continuation: {continuation}; events: {}",
         (QUIET_WINDOW * 2).as_millis(),
         seen.asked_the_model,
         seen.runs_started,

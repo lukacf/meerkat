@@ -5238,6 +5238,47 @@ command = "files-server"
         );
     }
 
+    /// An init line in which an object uses a key that begins with
+    /// `$serde_json::private::` is refused before it is parsed, under its own
+    /// id when that can be read, with the namespace named and nothing of the
+    /// line.
+    #[test]
+    fn init_refuses_a_line_with_a_reserved_key_before_it_is_parsed() {
+        let object = r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#;
+        for (line, id) in [
+            (
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":7,"method":"meta/init","params":{{"metadata":{object}}}}}"#
+                ),
+                serde_json::json!(7),
+            ),
+            (
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":"init-1","method":"meta/init","params":{object}}}"#
+                ),
+                serde_json::json!("init-1"),
+            ),
+            (
+                format!(r#"{{"jsonrpc":"2.0","id":{object},"method":"meta/init"}}"#),
+                Value::Null,
+            ),
+        ] {
+            let Some(refusal) = parse_init_request(&line).err() else {
+                panic!("{line}: the init line is refused");
+            };
+            assert_eq!(refusal.request_id, id, "{line}");
+            let said = refusal.to_string();
+            assert!(
+                said.contains("a key that begins with `$serde_json::private::`"),
+                "{line}: {said}"
+            );
+            assert!(
+                !said.contains("private-notes") && !said.contains("RawValue"),
+                "{line}: {said}"
+            );
+        }
+    }
+
     #[test]
     fn init_refuses_application_tool_policies_rather_than_dropping_them() {
         let line = serde_json::json!({

@@ -27144,6 +27144,167 @@ mod dispatch_end_admission_tests {
         .unwrap();
     }
 
+    /// A stdin line in which an object uses a key that begins with
+    /// `$serde_json::private::` is refused by the reader before it is parsed,
+    /// and is not queued for dispatch. A request is answered under its own
+    /// id, a number or a string, as an invalid request that names the
+    /// namespace and holds nothing of the line. A line whose id cannot be
+    /// read is answered with a null id. A notification gets no answer. A
+    /// callback response fails its callback at once, with the reason. The
+    /// line after a refused one is read as usual.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_reader_refuses_a_line_with_a_reserved_key_before_it_is_parsed() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (stdio, _observation) = GatewayStdioOwner::new(None);
+            let (mut input, wire) = tokio::net::UnixStream::pair().unwrap();
+            let (rpc_tx, mut rpc_rx) = mpsc::channel(16);
+            let (stdout, mut output) = mpsc::channel(16);
+            let bridge = StdioCallbackBridge::new(stdout.clone());
+            let reader = tokio::spawn(read_gateway_stdin(
+                tokio::io::BufReader::new(wire),
+                bridge.clone(),
+                rpc_tx,
+                stdout.clone(),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(true)),
+                stdio,
+            ));
+
+            // The dollar sign as a `u` escape, built here so that this file
+            // holds no such escape itself.
+            let escaped_dollar = ["\\", "u", "0024"].concat();
+            let objects = [
+                r#"{"$serde_json::private::RawValue":"{}","item":"private-notes"}"#.to_string(),
+                r#"{"$serde_json::private::RawValue":"{\"item\":\"private-notes\"}"}"#.to_string(),
+                r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#.to_string(),
+                format!(
+                    r#"{{"item":"private-notes","{escaped_dollar}serde_json::private::RawValue":"{{}}"}}"#
+                ),
+                r#"{"items":[1,{"item":"private-notes","$serde_json::private::Other":"x"}]}"#
+                    .to_string(),
+            ];
+            let names_the_namespace_only = |said: &str, line: &str| {
+                assert!(
+                    said.contains("a key that begins with `$serde_json::private::`"),
+                    "{line}: {said}"
+                );
+                assert!(
+                    !said.contains("private-notes") && !said.contains("RawValue"),
+                    "{line}: {said}"
+                );
+            };
+
+            for (index, object) in objects.iter().enumerate() {
+                for id in [json!(index), json!(format!("req-{index}"))] {
+                    let line = format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"method":"meta/send","params":{{"content":{object}}}}}"#
+                    );
+                    send_line(&mut input, line.clone()).await;
+                    let (answered, error) = refusal(&output.recv().await.unwrap());
+                    assert_eq!(answered, id, "{line}: answered under its own id");
+                    assert_eq!(error["code"], -32600, "{line}");
+                    names_the_namespace_only(error["message"].as_str().unwrap(), &line);
+                }
+            }
+            let object = &objects[2];
+
+            // No id that can be read: a null id.
+            let line = format!(r#"{{"jsonrpc":"2.0","id":{object},"method":"meta/send"}}"#);
+            send_line(&mut input, line.clone()).await;
+            let (answered, error) = refusal(&output.recv().await.unwrap());
+            assert_eq!(answered, Value::Null, "{line}");
+            assert_eq!(error["code"], -32600, "{line}");
+            names_the_namespace_only(error["message"].as_str().unwrap(), &line);
+
+            // A notification gets no answer, and the request after it is
+            // read and queued: nothing before it was.
+            send_line(
+                &mut input,
+                format!(r#"{{"jsonrpc":"2.0","method":"meta/note","params":{object}}}"#),
+            )
+            .await;
+            send_line(&mut input, request("next", "meta/status")).await;
+            let queued: Value = serde_json::from_str(&rpc_rx.recv().await.unwrap()).unwrap();
+            assert_eq!(queued["id"], "next", "the first line queued is the one after");
+            assert!(output.try_recv().is_err(), "a notification gets no answer");
+
+            // A callback response fails its callback at once.
+            let mut callback = Box::pin(bridge.call("callback/lease_release", json!({})));
+            assert!(futures::poll!(&mut callback).is_pending());
+            let asked: Value = serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":{},"result":{object}}}"#,
+                asked["id"]
+            );
+            send_line(&mut input, line.clone()).await;
+            let failed = callback
+                .await
+                .expect_err("a callback whose response is refused fails");
+            names_the_namespace_only(&failed, &line);
+
+            // A line that only resembles one with such a key is queued as
+            // it is.
+            for object in [
+                r#"{"$serde_json":1,"$serde_json::private":2,"$serde_json::private:":3}"#,
+                r#"{"$SERDE_JSON::PRIVATE::RawValue":4}"#,
+                r#"{"text":"$serde_json::private::RawValue","list":["$serde_json::private::"]}"#,
+            ] {
+                let line = format!(
+                    r#"{{"jsonrpc":"2.0","id":"like","method":"meta/send","params":{{"content":{object}}}}}"#
+                );
+                send_line(&mut input, line.clone()).await;
+                assert_eq!(rpc_rx.recv().await.unwrap(), line);
+            }
+            assert!(output.try_recv().is_err(), "nothing else was answered");
+
+            drop(input);
+            reader.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The init line is refused the same way, before it is parsed: under its
+    /// own id when it has one, and with a null id otherwise.
+    #[test]
+    fn an_init_line_with_a_reserved_key_is_refused_before_it_is_parsed() {
+        let object = r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#;
+        for (line, id) in [
+            (
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":"init-1","method":"meta/init","params":{{"app":{object}}}}}"#
+                ),
+                json!("init-1"),
+            ),
+            (
+                format!(r#"{{"jsonrpc":"2.0","id":7,"method":"meta/init","params":{object}}}"#),
+                json!(7),
+            ),
+            (
+                format!(r#"{{"jsonrpc":"2.0","method":"meta/init","params":{object}}}"#),
+                Value::Null,
+            ),
+        ] {
+            let answer = decode_gateway_init_request(&line).expect_err("the init line is refused");
+            let (answered, error) = refusal(&answer);
+            assert_eq!(answered, id, "{line}");
+            assert_eq!(error["code"], -32600, "{line}");
+            let said = error["message"].as_str().unwrap();
+            assert!(
+                said.contains("a key that begins with `$serde_json::private::`"),
+                "{line}: {said}"
+            );
+            assert!(
+                !said.contains("private-notes") && !said.contains("RawValue"),
+                "{line}: {said}"
+            );
+        }
+
+        let like = r#"{"jsonrpc":"2.0","id":"init-1","method":"meta/init","params":{"note":"$serde_json::private::RawValue"}}"#;
+        assert!(decode_gateway_init_request(like).is_ok());
+    }
+
     /// A SIGTERM delivered while the loop handles a request, when no
     /// admission waits for it, ends the next admission: the loop's listener
     /// lives across admissions. A listener created per admission misses it,

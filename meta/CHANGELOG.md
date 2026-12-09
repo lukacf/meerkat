@@ -2352,6 +2352,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     stepped by a later release is refused by an earlier one. Certify a
     later release over a copy of the state directory, or with the backup
     taken first.
+- A candidate launch makes no mob announcement store. A gateway that
+  enables mob announcements opens the announcement database of its state
+  directory at its start and makes it where there is none. A candidate
+  launch did so too, before it quiesced its announcements, and so left a
+  new database with its sidecar and fence files in the directory it shares
+  with the authoritative launch. A candidate whose state directory holds
+  no announcement database now reads an empty store kept in memory and
+  makes no file, and a `candidate launch census` warning says so; where
+  the database is there, a candidate opens it as every launch does. A test
+  runs a candidate launch with the agent memory store and mob
+  announcements enabled over the state directory the published 0.9.21
+  gateway left after its first start, which had neither, and allows the
+  `-shm` and `-wal` files only. Not covered, and stated in the
+  configuration reference: the extension document store. A candidate
+  launch of a host built with the `extension-state` feature that registers
+  a tool bundle or an MCP document binding opens that store as every
+  launch does, and makes it where the state directory holds none.
 
 ### Security
 

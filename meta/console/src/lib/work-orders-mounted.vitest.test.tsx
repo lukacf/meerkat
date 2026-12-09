@@ -995,6 +995,52 @@ describe("the Work orders panel in the mounted app", () => {
     expect(twoRoot.wakes()).toBe(0);
   }, 120_000);
 
+  it("asks again, behind the next read of the lists, for an item whose read failed, and keeps the door's own refusal of an item for the session of the page", async () => {
+    const held = { id: "goal-1", title: "Ship the release", status: "in_progress", revision: 4 };
+    const about = (id: string, itemId: string) => ({ ...orderOf(LAUNCH_MOB, "unused"), id, kind: "transfer", subject: { item: { item_id: itemId, item_revision: 1 } } });
+    // Two orders about work items. The launch team's work graph holds the item of the first and none of the
+    // second's id. At first every read of one item fails, with an answered error that says nothing of the item.
+    const twoRoot = await startOnTwoTeams(
+      { launch: [about("order-1", held.id), about("order-2", "goal-2")], hosted: [] },
+      { workGraph: { launch: [held], hosted: [] }, workGraphItemReadFault: { code: -32603, message: "internal error" } },
+    );
+    const ITEM_READ = "meta/workgraph/get";
+    const itemReads = () => sentTo(twoRoot, [ITEM_READ]).map(({ params }) => String(params.id)).sort();
+    const orderReads = () => sentTo(twoRoot, ORDER_READS).length;
+    const titles = () => ["order-1", "order-2"].map((id) => screen.queryByTestId(`work-order:acceptor:${id}`)?.querySelector(".work-orders__title")?.textContent);
+    const readAgain = async () => {
+      const before = orderReads();
+      fireEvent.click(screen.getByTestId("work-orders-reread"));
+      await waitFor(() => expect(orderReads()).toBe(before + 3), PAGE);
+      await waitFor(() => expect(screen.getByTestId("work-orders").getAttribute("aria-busy")).toBe("false"), PAGE);
+    };
+    await waitFor(() => expect(itemReads()).toEqual(["goal-1", "goal-2"]), PAGE);
+    await waitFor(() => expect(titles()).toEqual(["A work item", "A work item"]), PAGE);
+
+    // Nothing is kept of a read that failed: both items are asked for again, behind the next read of the lists
+    // and not before it.
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 300)); });
+    expect(itemReads()).toHaveLength(2);
+    await readAgain();
+    await waitFor(() => expect(itemReads()).toEqual(["goal-1", "goal-1", "goal-2", "goal-2"]), PAGE);
+    expect(titles()).toEqual(["A work item", "A work item"]);
+
+    // The door answers again. It gives the item it holds, and refuses the other as the real door refuses an id no
+    // item holds and an item the caller is not shown: the work graph's own refusal, by its code and kind.
+    twoRoot.set({ workGraphItemReadFault: null });
+    await readAgain();
+    await waitFor(() => expect(titles()).toEqual(["Ship the release", "A work item"]), PAGE);
+    await waitFor(() => expect(itemReads()).toHaveLength(6), PAGE);
+
+    // Both answers are kept for the session of the page: a later read of the lists asks for neither item, and
+    // the refused one is still named by no id.
+    await readAgain();
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 300)); });
+    expect(itemReads()).toHaveLength(6);
+    expect(titles()).toEqual(["Ship the release", "A work item"]);
+    expect(screen.getByTestId("work-orders-panel").textContent?.includes("goal-2")).toBe(false);
+  }, 120_000);
+
   it("is offered on a shared console over several team runtimes: every request names the runtime of the chosen team", async () => {
     const runtimes = [{ key: "repo-a", label: "Repo A", memory: false, workgraph: true }, { key: "repo-b", label: "Repo B", memory: false, workgraph: true }];
     const { transport, commands } = gateway({ features: ["work_orders.v1"], panelRuntimes: runtimes });

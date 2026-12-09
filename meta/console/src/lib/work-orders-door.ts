@@ -14,6 +14,7 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { CONSOLE_COMMAND_NAMES, type ConsoleCommandName } from "./headless";
 import { CONSOLE_RPC_METHODS } from "./contract";
 import { workGraphOwnerMemberEntry } from "./workgraph-layout";
+import { workGraphItemReadRefused } from "./workgraph-read";
 import { mobIdParam } from "./network";
 import type { WorkOrderDoor, WorkOrderWrite } from "./work-orders";
 import { workOrderItemWordsIn } from "./work-order-item-titles";
@@ -447,20 +448,23 @@ export function consoleWorkOrdersApi(input: { door: WorkOrderDoor; run: RunWorkO
   };
 }
 
-/** The work graph's own refusal of a read (`data.kind`, under its code). */
-const WORKGRAPH_REFUSED = { code: -32000, kind: "workgraph_error" } as const;
-/** The console's refusal of a caller's access. */
-const ACCESS_REFUSED_CODE = -32030;
-
 /**
  * Whether an error of the read of one work item says that the gateway has
  * no such item for this caller, so that asking again would be answered the
  * same:
- * - the work graph's own refusal of the read (it holds no item of that id,
- *   or none this caller may read: one answer for both), told by its code
- *   and kind and never by its text;
- * - the console's refusal of the caller's access;
- * - a request the console did not send.
+ * - an answered error that the WorkGraph panel's own read of one item
+ *   takes for the gateway's word that the item is not there for the caller
+ *   ({@link workGraphItemReadRefused}: the work graph's own refusal of the
+ *   read, one answer for an id no item holds and for an item the caller is
+ *   not shown, and the console's refusal of the caller's access), told by
+ *   its code and kind and never by its text. The two panels read that door
+ *   by one rule, which is that function's; this one hands it the answered
+ *   error from either member the command path carries it in;
+ * - a request the console did not send (the method is not listed for this
+ *   caller, or the caller is not signed in). Here the two panels differ on
+ *   purpose: the WorkGraph panel takes it for a read that failed, and this
+ *   panel keeps it as no item, since the next read would not be sent
+ *   either.
  * Any other error says nothing of the item (the team could not be reached,
  * the gateway failed, no answer came): the read is not kept, and is made
  * again with the next read of the lists.
@@ -468,10 +472,7 @@ const ACCESS_REFUSED_CODE = -32030;
 export function workOrderItemReadRefused(error: unknown): boolean {
   const failure = (error ?? {}) as { rpcError?: unknown; responseRpcError?: unknown; workOrderNotSent?: unknown };
   if (failure.workOrderNotSent === true) return true;
-  const answered = (failure.rpcError ?? failure.responseRpcError) as { code?: unknown; data?: unknown } | null | undefined;
-  if (!answered || typeof answered !== "object") return false;
-  const kind = (answered.data as { kind?: unknown } | null | undefined)?.kind;
-  return answered.code === ACCESS_REFUSED_CODE || (answered.code === WORKGRAPH_REFUSED.code && kind === WORKGRAPH_REFUSED.kind);
+  return workGraphItemReadRefused({ rpcError: failure.rpcError ?? failure.responseRpcError });
 }
 
 /** A title for an owner's id, where the roster has one: the directory's

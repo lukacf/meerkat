@@ -5,7 +5,8 @@
 // an item from its own WorkGraph read first (lib/work-orders-door.ts,
 // `workOrderItemTitles`). That read does not hold every item an order can
 // be about: no item at all in a page that never showed WorkGraph, no item
-// of a hosted team, and not every finished item. An order that was accepted
+// of a hosted team, and no finished item unless a person shows finished
+// items in WorkGraph. An order that was accepted
 // is about an item, whatever it was offered about, so these are the orders
 // a person inspects. For such an order the panel asks the gateway for that
 // one item by its id (`meta/workgraph/get`), and what the gateway answered

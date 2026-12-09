@@ -449,7 +449,8 @@ export function WorkOrdersPanel({
   // console's own title of it first. For an item the console has no title
   // for (it holds the items of its WorkGraph read, which a page that never
   // showed WorkGraph has not made, and which holds no item of another team
-  // and not every finished one) the panel asks the gateway for that one
+  // and, unless a person shows finished items there, no finished one) the
+  // panel asks the gateway for that one
   // item, once in the session of the page, and names the order by a
   // neutral word until the answer is there.
   //

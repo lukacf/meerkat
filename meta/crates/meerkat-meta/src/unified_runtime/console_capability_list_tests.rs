@@ -1651,12 +1651,12 @@ async fn withdrawal_asked_by(
 
 /// The family itself asks whose a change is, whatever surface a withdrawal
 /// came through. A person asks it on a surface that has no access view of
-/// its caller, as a Console that enforces no access rule has none, so that
-/// surface reads that person every operation and asks nothing first. Named
-/// by its operation id, the host's change that its approver rejected
-/// answers that person exactly what an operation nobody asked answers, in
-/// the person's own name and in the host's. The host's operator still reads
-/// how the change ended.
+/// its caller, so that the surface reads that person every operation and
+/// asks nothing first; and a signed-in person asks it through the door of
+/// a Console whose access rules are not enforced, which asks nothing first
+/// either. Named by its operation id, the host's change that its approver
+/// rejected answers each exactly what an operation nobody asked answers.
+/// The host's operator still reads how the change ended.
 #[tokio::test]
 async fn the_family_tells_a_requester_nothing_of_another_requesters_ended_change() {
     use meerkat_core::approval::decision::DecisionPhase;
@@ -1701,6 +1701,23 @@ async fn the_family_tells_a_requester_nothing_of_another_requesters_ended_change
         serde_json::json!({ "operation_id": named }),
     )
     .await;
+    // The same through the Console's door, to a signed-in person on a
+    // Console whose access rules are not enforced.
+    let app = console_as_the_host_stands(&host, "personal");
+    let through_the_door = console_rpc(
+        &app,
+        STRANGER,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "operation_id": named }),
+    )
+    .await;
+    let its_own_through_the_door = console_rpc(
+        &app,
+        STRANGER,
+        IDENTITY_WITHDRAW,
+        serde_json::json!({ "request_id": "capability-rows-nobody-asked" }),
+    )
+    .await;
     shut_down(&host, &[&second_id]).await;
     assert!(created.is_ok(), "the agent is created: {created:?}");
     assert_eq!(
@@ -1724,6 +1741,21 @@ async fn the_family_tells_a_requester_nothing_of_another_requesters_ended_change
             "{what} answers a person as an operation nobody asked: {answer}"
         );
     }
+    assert_eq!(
+        refusal_kind(&its_own_through_the_door),
+        Some("decision_not_found"),
+        "an operation nobody asked, through the Console's door: {its_own_through_the_door}"
+    );
+    assert!(
+        through_the_door["result"].is_null(),
+        "the host's change that was rejected withdraws nothing through the door: \
+         {through_the_door}"
+    );
+    assert_eq!(
+        through_the_door["error"], its_own_through_the_door["error"],
+        "the host's change that was rejected answers a signed-in person on a Console that \
+         enforces no access rule as an operation nobody asked: {through_the_door}"
+    );
     assert_eq!(
         rejected_as,
         Ok(DecisionPhase::Rejected),
@@ -2023,10 +2055,11 @@ async fn the_reads_that_name_no_agent_are_listed_to_a_caller_who_views_some_agen
     }
 }
 
-/// The reference application of `host` as a console with no access
-/// configuration, whose sign-in's `accounts` are `accounts`, for the rows'
-/// administrator, [`STRANGER`] and [`READER`].
-fn console_with_no_access_configuration(host: &UnifiedRuntime, accounts: &str) -> axum::Router {
+/// The reference application of `host` as a console that is given no
+/// access configuration of its own: it reads the one `host` has, and none
+/// where `host` has none. Its sign-in's `accounts` are `accounts`, for the
+/// rows' administrator, [`STRANGER`] and [`READER`].
+fn console_as_the_host_stands(host: &UnifiedRuntime, accounts: &str) -> axum::Router {
     let decisions = crate::console_auth_config::parse_console_auth_config(&serde_json::json!({
         "shared_secret": SIGNING_SECRET,
         "accounts": accounts,
@@ -2060,7 +2093,7 @@ async fn a_console_that_enforces_no_rule_answers_the_reads_that_name_no_agent_wh
         let app = if has_the_rules {
             console_under(&mut host, access_of_the_rows(false), accounts).0
         } else {
-            console_with_no_access_configuration(&host, accounts)
+            console_as_the_host_stands(&host, accounts)
         };
         let created = scout_and_ledger_created(&app).await;
         let by_the_operation =

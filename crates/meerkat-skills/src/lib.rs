@@ -27,9 +27,12 @@ pub use resolve::{
     SkillHostBoundary, UntrustedPaths, resolve_repositories, resolve_repositories_with_roots,
     resolve_repositories_with_roots_trusting,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use source::FilesystemSkillSource;
 pub use source::{CompositeSkillSource, EmbeddedSkillSource, InMemorySkillSource, NamedSource};
+#[cfg(not(target_arch = "wasm32"))]
+pub use source::{
+    FilesystemSkillSource, SharedSkillDocument, SharedSkillDocumentError,
+    SharedSkillDocumentRefusal,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use source::{
     StdioSkillLaunch, StdioSkillOutput, StdioSkillRunner, TrustedHostStdioSkillRunner,

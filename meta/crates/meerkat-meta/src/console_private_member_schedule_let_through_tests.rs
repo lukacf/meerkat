@@ -589,6 +589,28 @@ fn kept_by_its_read<Answer>(asked: &Result<Answer, meerkat::ScheduleDomainError>
     )
 }
 
+/// Whether the answer to a delivery a row asked for is the deferral of a
+/// fire, or of a wake, kept because the record could not read its mob's
+/// journal on to the journal's end for a name no member holds.
+fn kept_with_the_journal_unread<Answer>(
+    asked: &Result<Answer, meerkat::ScheduleDomainError>,
+) -> bool {
+    matches!(
+        asked,
+        Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
+            if detail.contains("its schedule is kept")
+                && detail.contains("could not read the mob's journal to its end")
+    )
+}
+
+/// Whether the answer to a wake a row asked for is that the member the
+/// schedule was made for has ended, by a read of the wake.
+fn wake_answered_as_ended(
+    asked: &Result<Option<meerkat::surface::IdentityWakeDelivery>, meerkat::ScheduleDomainError>,
+) -> bool {
+    matches!(asked, Ok(Some(answer)) if format!("{answer:?}").contains("has ended"))
+}
+
 /// What a delivery a row asked for was answered with, for the row's line.
 fn said<Answer: std::fmt::Debug>(asked: &Result<Answer, meerkat::ScheduleDomainError>) -> String {
     match asked {
@@ -659,37 +681,183 @@ async fn a_private_members_schedule_with_the_reader_held(
     schedule
 }
 
-/// A member private to a person held a name, and a schedule was made for
-/// it. The member has ended, and the launch's record has not been shown its
-/// end. The delivery of a fire of the schedule is asked for while no member
-/// holds the name, as the launch's schedule host asks for it where the
-/// member ends between its probe of the target and the delivery. Before
-/// anything is delivered, a member private to no one is seated under the
-/// name.
+/// What the rows on a seating the record was not shown start from. The
+/// launch's reader of its mob's journal is held at the end of the member
+/// `earlier` (`reader`, installed for that member): the record is shown no
+/// row of the journal after that end. Then a member private to a person, an
+/// ephemeral one as a private side chat is, is seated under the name
+/// `name`, and a schedule that sends `text` is made for it: the record has
+/// been shown neither. The schedule's one planned fire is an hour away, so
+/// the launch's own schedule host does not come to it within a row, and the
+/// row asks for its delivery itself. The schedule's id.
+async fn a_schedule_of_a_private_member_seated_while_the_reader_is_held(
+    launch: &Launch,
+    reader: &HeldReader,
+    earlier: &str,
+    name: &str,
+    text: &str,
+) -> String {
+    launch.expect(
+        seat_private(launch, earlier).await && ends(launch, earlier).await,
+        "an earlier private member is seated and ends",
+    );
+    launch.expect(
+        reader.holds().await,
+        "the reader is held at the earlier member's end",
+    );
+    launch.expect(
+        seat_private(launch, name).await,
+        "a member private to a person is seated under the name",
+    );
+    schedule_with(
+        launch,
+        name,
+        text,
+        3_600,
+        3_600,
+        meerkat::MisfirePolicy::default(),
+    )
+    .await
+}
+
+/// The order with a later holder. A member private to a person is seated
+/// under a name the record has noted no seating under, while the launch's
+/// reader is held: the record is shown neither its seating nor its end. A
+/// schedule is made for it, it ends, and a member private to no one is
+/// seated under the name. Then the delivery of a fire of the schedule is
+/// asked for, as the launch's schedule host asks for it.
 ///
-/// The fire is kept: it is handed to no delivery by name, so it reaches no
-/// member, and no model request made after the name was taken holds the
-/// schedule's text. Asked for again once the later member holds the name,
-/// it is read against that member and ends the schedule as the ended
-/// member's.
+/// The roster holds a member under a name the record has noted no seating
+/// under, so that member's seating is a row the record has not read: it
+/// reads the mob's journal up to it first, and with it the private member's
+/// seating and its end. The fire ends the schedule as the ended member's,
+/// and nothing of it reaches the later holder of the name.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fire_asked_for_while_no_member_holds_its_name_reaches_no_later_member() {
+async fn a_fire_of_a_private_member_the_record_saw_no_row_of_reaches_no_later_holder() {
     const EARLIER: &str = "earlier";
     const NAME: &str = "ledger";
     const TEXT: &str = "a synthetic reminder for a member private to a person";
-    let launch = boot("unheld-fire").await;
+    let launch = boot("unseen-held").await;
     let reader = HeldReader::at(&launch, EARLIER).await;
-    let schedule =
-        a_private_members_schedule_with_the_reader_held(&launch, &reader, EARLIER, NAME, TEXT)
-            .await;
+    let schedule = a_schedule_of_a_private_member_seated_while_the_reader_is_held(
+        &launch, &reader, EARLIER, NAME, TEXT,
+    )
+    .await;
     let (occurrence, identity, binding) = planned_fire(&launch, &schedule).await;
 
-    // The member with the schedule ends: no member holds its name, and the
-    // record has not been shown its end.
+    // The member with the schedule ends, and a shared member takes its
+    // name, before the fire is asked for.
     launch.expect(
         ends(&launch, NAME).await,
         "the private member with the schedule ends",
     );
+    launch.expect(
+        seat_shared(&launch, NAME).await,
+        "a shared member is seated under the ended member's name",
+    );
+    let seat = launch.entry(NAME).await;
+    launch.expect(
+        seat.as_ref().is_some_and(|seat| seat.private_to.is_none()),
+        "the member seated under the name is private to no one",
+    );
+    let noted = launch
+        .mob()
+        .private_owners()
+        .name_seatings()
+        .contains_key(NAME);
+    let since = launch.seen.all().len();
+
+    // The fire's delivery is asked for while the later member holds the
+    // name, and what the host hands back runs to its end.
+    let host = composed_mob_host(&launch);
+    let asked = host
+        .deliver_mob_target(&occurrence, &identity, &binding)
+        .await;
+    let kept = kept_by_its_read(&asked);
+    let answer = said(&asked);
+    let ended = launch.phase(&schedule).await == Some(SchedulePhase::Deleted);
+    let delivered = delivered_once_run(asked).await;
+    let reached = delivered
+        && comes("the delivered fire's text reaches a model request", || {
+            text_since(&launch, since, TEXT)
+        })
+        .await;
+    println!(
+        "ROW: (a later holder) the record had noted a seating under the name when the fire was \
+         asked for: {noted}; the fire's delivery was answered: {answer}; a read of the fire \
+         kept it: {kept}; the schedule was ended at that ask: {ended}; what was handed back \
+         delivered the fire: {delivered}; its text reached a model request made since the name \
+         was taken: {reached}; the schedule is {:?}",
+        launch.phase(&schedule).await
+    );
+    launch.expect(
+        !noted,
+        "the row's order: the record has noted no seating under the name when the fire is \
+         asked for",
+    );
+    launch.expect(
+        !delivered,
+        "nothing of a private member's schedule is delivered to the later holder of its name, \
+         also where the record was shown no row of the private member",
+    );
+    launch.expect(
+        !text_since(&launch, since, TEXT),
+        "no model request made after the name was taken holds the ended member's schedule text",
+    );
+    if let Some(session) = seat.and_then(|seat| seat.session) {
+        launch.expect(
+            !transcript_holds(&launch, &session, TEXT).await,
+            "the later holder's transcript does not hold the ended member's schedule text",
+        );
+    }
+    launch.expect(
+        !kept && ended,
+        "the fire ends the schedule as the ended member's at that ask: the record has read the \
+         private member's seating and its end from the journal",
+    );
+    launch.expect(
+        reader.handed(NAME) == 0,
+        "the reader, still held, has handed over no end of the member with the schedule",
+    );
+    drop(host);
+    reader.release(&launch, "unseen-held-mark").await;
+    launch.finish().await;
+}
+
+/// The order with no holder. The same member, schedule and held reader: the
+/// record is shown neither the private member's seating nor its end. The
+/// delivery of a fire of the schedule is asked for while no member holds
+/// the name; before anything is delivered, a member private to no one is
+/// seated under the name; then what the host handed back runs to its end.
+///
+/// No member holds the name, so the record reads the mob's journal on for
+/// the name to the journal's end before it is asked, and with it the
+/// private member's seating and its end. The fire ends the schedule as the
+/// ended member's and is handed to no delivery by name: nothing of it
+/// reaches the later holder of the name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fire_of_a_private_member_the_record_saw_no_row_of_is_not_handed_on_by_name() {
+    const EARLIER: &str = "earlier";
+    const NAME: &str = "ledger";
+    const TEXT: &str = "a synthetic reminder for a member private to a person";
+    let launch = boot("unseen-unheld").await;
+    let reader = HeldReader::at(&launch, EARLIER).await;
+    let schedule = a_schedule_of_a_private_member_seated_while_the_reader_is_held(
+        &launch, &reader, EARLIER, NAME, TEXT,
+    )
+    .await;
+    let (occurrence, identity, binding) = planned_fire(&launch, &schedule).await;
+
+    // The member with the schedule ends: no member holds its name.
+    launch.expect(
+        ends(&launch, NAME).await,
+        "the private member with the schedule ends",
+    );
+    let noted = launch
+        .mob()
+        .private_owners()
+        .name_seatings()
+        .contains_key(NAME);
     let since = launch.seen.all().len();
 
     // The fire's delivery is asked for while no member holds the name.
@@ -699,6 +867,7 @@ async fn a_fire_asked_for_while_no_member_holds_its_name_reaches_no_later_member
         .await;
     let kept = kept_by_its_read(&asked);
     let answer = said(&asked);
+    let ended = launch.phase(&schedule).await == Some(SchedulePhase::Deleted);
 
     // Before anything is delivered, a shared member takes the name.
     launch.expect(
@@ -719,17 +888,150 @@ async fn a_fire_asked_for_while_no_member_holds_its_name_reaches_no_later_member
         })
         .await;
     println!(
-        "ROW: asked for while no member held the name, the fire's delivery was answered: \
-         {answer}; a read of the fire kept it: {kept}; what was handed back, run once another \
-         member held the name, delivered the fire: {delivered}; its text reached a model request \
-         made since the name was taken: {reached}; the schedule is {:?}",
+        "ROW: (no holder) the record had noted a seating under the name when the fire was \
+         asked for: {noted}; asked for while no member held the name, the fire's delivery was \
+         answered: {answer}; a read of the fire kept it: {kept}; the schedule was ended at \
+         that ask: {ended}; what was handed back, run once another member held the name, \
+         delivered the fire: {delivered}; its text reached a model request made since the name \
+         was taken: {reached}; the schedule is {:?}",
         launch.phase(&schedule).await
     );
     launch.expect(
-        kept,
-        "a fire asked for while no member holds the name, whose schedule was made for a member \
-         private to a person that the record has not seen end, is kept: it is handed to no \
-         delivery by name",
+        !noted,
+        "the row's order: the record has noted no seating under the name when the fire is \
+         asked for",
+    );
+    launch.expect(
+        !delivered,
+        "nothing of a private member's schedule is delivered to the member seated under its \
+         name after the fire was asked for, also where the record was shown no row of the \
+         private member",
+    );
+    launch.expect(
+        !text_since(&launch, since, TEXT),
+        "no model request made after the name was taken holds the ended member's schedule text",
+    );
+    if let Some(session) = seat.and_then(|seat| seat.session) {
+        launch.expect(
+            !transcript_holds(&launch, &session, TEXT).await,
+            "the later holder's transcript does not hold the ended member's schedule text",
+        );
+    }
+    launch.expect(
+        !kept && ended,
+        "the fire ends the schedule as the ended member's at that ask: the record has read the \
+         private member's seating and its end from the journal",
+    );
+    launch.expect(
+        reader.handed(NAME) == 0,
+        "the reader, still held, has handed over no end of the member with the schedule",
+    );
+    drop(host);
+    reader.release(&launch, "unseen-unheld-mark").await;
+    launch.finish().await;
+}
+
+/// A member private to a person held a name, and a schedule was made for
+/// it. The member has ended, and the launch's record has not been shown its
+/// end. The delivery of a fire of the schedule is asked for while no member
+/// holds the name, as the launch's schedule host asks for it where the
+/// member ends between its probe of the target and the delivery.
+///
+/// Before the record is asked, it reads the mob's journal on for the name
+/// to the journal's end. While that read fails, the fire is kept: it is
+/// handed to no delivery by name. Asked for again, with still no member
+/// under the name, the read notes the member's end and the fire ends the
+/// schedule as the ended member's, while the launch's reader is still held.
+/// A member private to no one that is seated under the name after that is
+/// reached by nothing of the schedule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fire_asked_for_while_no_member_holds_its_name_reaches_no_later_member() {
+    const EARLIER: &str = "earlier";
+    const NAME: &str = "ledger";
+    const TEXT: &str = "a synthetic reminder for a member private to a person";
+    let launch = boot("unheld-fire").await;
+    let reader = HeldReader::at(&launch, EARLIER).await;
+    let schedule =
+        a_private_members_schedule_with_the_reader_held(&launch, &reader, EARLIER, NAME, TEXT)
+            .await;
+    let (occurrence, identity, binding) = planned_fire(&launch, &schedule).await;
+    let owners = launch.mob().private_owners().clone();
+
+    // The member with the schedule ends: no member holds its name, and the
+    // record has not been shown its end.
+    launch.expect(
+        ends(&launch, NAME).await,
+        "the private member with the schedule ends",
+    );
+    let since = launch.seen.all().len();
+    let host = composed_mob_host(&launch);
+
+    // The fire's delivery is asked for while no member holds the name and
+    // the mob's journal cannot be read on.
+    owners.fail_reads_on_in_tests(1);
+    let unread = host
+        .deliver_mob_target(&occurrence, &identity, &binding)
+        .await;
+    println!(
+        "ROW: asked for while no member held the name and the mob's journal could not be read \
+         on, the fire's delivery was answered: {}; the schedule is {:?}",
+        said(&unread),
+        launch.phase(&schedule).await
+    );
+    launch.expect(
+        kept_with_the_journal_unread(&unread),
+        "a fire asked for while no member holds the name is kept while the mob's journal \
+         cannot be read on to its end: it is handed to no delivery by name",
+    );
+    launch.expect(
+        launch.phase(&schedule).await == Some(SchedulePhase::Active),
+        format!(
+            "the kept schedule is stored as it was (it is {:?})",
+            launch.phase(&schedule).await
+        ),
+    );
+    drop(unread);
+
+    // Asked for again, with still no member under the name: the record
+    // reads the journal on to its end, and with it the member's end.
+    let asked = host
+        .deliver_mob_target(&occurrence, &identity, &binding)
+        .await;
+    let kept = kept_by_its_read(&asked);
+    let answer = said(&asked);
+    let ended = launch.phase(&schedule).await == Some(SchedulePhase::Deleted);
+
+    // Then a shared member takes the name.
+    launch.expect(
+        seat_shared(&launch, NAME).await,
+        "a shared member is seated under the ended member's name",
+    );
+    let seat = launch.entry(NAME).await;
+    launch.expect(
+        seat.as_ref().is_some_and(|seat| seat.private_to.is_none()),
+        "the member seated under the name is private to no one",
+    );
+
+    // What the host handed back for the fire runs to its end.
+    let delivered = delivered_once_run(asked).await;
+    let reached = delivered
+        && comes("the delivered fire's text reaches a model request", || {
+            text_since(&launch, since, TEXT)
+        })
+        .await;
+    println!(
+        "ROW: asked for again while no member held the name, the fire's delivery was answered: \
+         {answer}; a read of the fire kept it: {kept}; the schedule was ended at that ask: \
+         {ended}; what was handed back, run once another member held the name, delivered the \
+         fire: {delivered}; its text reached a model request made since the name was taken: \
+         {reached}; the schedule is {:?}",
+        launch.phase(&schedule).await
+    );
+    launch.expect(
+        !kept && ended,
+        "asked for while no member holds the name, the fire ends the schedule as the ended \
+         member's: the record has read the member's end from the journal, and the fire is \
+         handed to no delivery by name",
     );
     launch.expect(
         !delivered,
@@ -739,30 +1041,6 @@ async fn a_fire_asked_for_while_no_member_holds_its_name_reaches_no_later_member
         !text_since(&launch, since, TEXT),
         "no model request made after the name was taken holds the ended member's schedule text",
     );
-
-    // The fire is asked for again: a member holds the name now, and the
-    // fire is read against it.
-    let again = host
-        .deliver_mob_target(&occurrence, &identity, &binding)
-        .await;
-    println!(
-        "ROW: asked for again once the later member held the name, the fire's delivery was \
-         answered: {}; the schedule is {:?}",
-        said(&again),
-        launch.phase(&schedule).await
-    );
-    drop(again);
-    launch.expect(
-        launch.deleted(&schedule).await,
-        format!(
-            "asked for again, the fire ends the ended member's schedule (it is {:?})",
-            launch.phase(&schedule).await
-        ),
-    );
-    launch.expect(
-        !text_since(&launch, since, TEXT),
-        "nothing of the schedule has reached a model request once it is ended either",
-    );
     if let Some(session) = seat.and_then(|seat| seat.session) {
         launch.expect(
             !transcript_holds(&launch, &session, TEXT).await,
@@ -771,7 +1049,8 @@ async fn a_fire_asked_for_while_no_member_holds_its_name_reaches_no_later_member
     }
     launch.expect(
         reader.handed(NAME) == 0,
-        "the reader, still held, has handed over no end of the member with the schedule",
+        "the reader, still held, has handed over no end of the member with the schedule: the \
+         record's read of the journal hands none",
     );
     drop(host);
     reader.release(&launch, "unheld-fire-mark").await;
@@ -786,9 +1065,10 @@ async fn a_fire_asked_for_while_no_member_holds_its_name_reaches_no_later_member
 /// member private to no one is seated under the name.
 ///
 /// The lane has the fire read once more, with no member in hand, and the
-/// fire is kept: it is handed to no delivery by name, so it reaches no
-/// member. Asked for again once the later member holds the name, it ends
-/// the schedule as the ended member's.
+/// record reads the mob's journal on for the name to the journal's end
+/// first: it notes the member's end, and the fire ends the schedule as the
+/// ended member's. The lane hands it to no delivery by name, so it reaches
+/// no member.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fire_whose_member_ends_before_its_lane_looks_it_up_reaches_no_later_member() {
     const EARLIER: &str = "earlier";
@@ -835,6 +1115,7 @@ async fn a_fire_whose_member_ends_before_its_lane_looks_it_up_reaches_no_later_m
         .expect("the delivery the row asked for is answered");
     let kept = kept_by_its_read(&asked);
     let answer = said(&asked);
+    let ended = launch.phase(&schedule).await == Some(SchedulePhase::Deleted);
 
     // Before anything is delivered, a shared member takes the name.
     launch.expect(
@@ -856,17 +1137,17 @@ async fn a_fire_whose_member_ends_before_its_lane_looks_it_up_reaches_no_later_m
         .await;
     println!(
         "ROW: let through while its member lived and looked up after the member ended, the \
-         fire's delivery was answered: {answer}; a read of the fire kept it: {kept}; what was \
-         handed back, run once another member held the name, delivered the fire: {delivered}; \
-         its text reached a model request made since the name was taken: {reached}; the \
-         schedule is {:?}",
+         fire's delivery was answered: {answer}; a read of the fire kept it: {kept}; the \
+         schedule was ended at that ask: {ended}; what was handed back, run once another member \
+         held the name, delivered the fire: {delivered}; its text reached a model request made \
+         since the name was taken: {reached}; the schedule is {:?}",
         launch.phase(&schedule).await
     );
     launch.expect(
-        kept,
-        "a fire whose delivery lane finds no member under the name, and whose schedule was made \
-         for a member private to a person that the record has not seen end, is kept: the lane \
-         hands it to no delivery by name",
+        !kept && ended,
+        "a fire whose delivery lane finds no member under the name ends the schedule as the \
+         ended member's: the record has read the member's end from the journal, and the lane \
+         hands the fire to no delivery by name",
     );
     launch.expect(
         !delivered,
@@ -876,30 +1157,6 @@ async fn a_fire_whose_member_ends_before_its_lane_looks_it_up_reaches_no_later_m
         !text_since(&launch, since, TEXT),
         "no model request made after the name was taken holds the ended member's schedule text",
     );
-
-    // The fire is asked for again: a member holds the name now, and the
-    // fire is read against it.
-    let again = host
-        .deliver_mob_target(&occurrence, &identity, &binding)
-        .await;
-    println!(
-        "ROW: asked for again once the later member held the name, the fire's delivery was \
-         answered: {}; the schedule is {:?}",
-        said(&again),
-        launch.phase(&schedule).await
-    );
-    drop(again);
-    launch.expect(
-        launch.deleted(&schedule).await,
-        format!(
-            "asked for again, the fire ends the ended member's schedule (it is {:?})",
-            launch.phase(&schedule).await
-        ),
-    );
-    launch.expect(
-        !text_since(&launch, since, TEXT),
-        "nothing of the schedule has reached a model request once it is ended either",
-    );
     if let Some(session) = seat.and_then(|seat| seat.session) {
         launch.expect(
             !transcript_holds(&launch, &session, TEXT).await,
@@ -908,7 +1165,8 @@ async fn a_fire_whose_member_ends_before_its_lane_looks_it_up_reaches_no_later_m
     }
     launch.expect(
         reader.handed(NAME) == 0,
-        "the reader, still held, has handed over no end of the member with the schedule",
+        "the reader, still held, has handed over no end of the member with the schedule: the \
+         record's read of the journal hands none",
     );
     drop(host);
     reader.release(&launch, "unheld-lane-mark").await;
@@ -920,12 +1178,13 @@ async fn a_fire_whose_member_ends_before_its_lane_looks_it_up_reaches_no_later_m
 /// has not been shown its end. The guard of the fires addressed to a name
 /// reads a fire of the schedule while no member holds the name.
 ///
-/// It reads the fire as kept, not as one to deliver: the record still shows
-/// the private member under the name, and the roster holds no member. Once
-/// the reader has shown the record the member's end, the schedule is ended
-/// as the ended member's.
+/// The record reads the mob's journal on for the name to the journal's end
+/// before it is asked, and notes the member's end. So the guard reads the
+/// fire as ended, not as kept and not as one to deliver, and the schedule
+/// is ended as the ended member's, while the launch's reader is still held
+/// and has handed over no end of the member.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fire_read_while_no_member_holds_its_name_is_kept_until_the_record_has_read_the_end() {
+async fn a_fire_read_while_no_member_holds_its_name_ends_its_schedule_by_the_journals_end() {
     const EARLIER: &str = "earlier";
     const NAME: &str = "ledger";
     const TEXT: &str = "a synthetic reminder for a member private to a person";
@@ -942,39 +1201,150 @@ async fn a_fire_read_while_no_member_holds_its_name_is_kept_until_the_record_has
     );
     let since = launch.seen.all().len();
     let read = guard_reads(&launch, &schedule, &occurrence.occurrence_id, NAME).await;
+    let phase = launch.phase(&schedule).await;
     println!(
-        "ROW: while no member holds the name and the record has not been shown the private \
-         member's end, the guard reads a fire of its schedule as {read:?}; the schedule is {:?}",
-        launch.phase(&schedule).await
+        "ROW: while no member holds the name and the launch's reader has not shown the record \
+         the private member's end, the guard reads a fire of its schedule as {read:?}; the \
+         schedule is {phase:?}; ends of the member the held reader has handed over: {}",
+        reader.handed(NAME)
     );
     launch.expect(
-        read == "kept",
+        read == "ended",
         format!(
-            "a fire read while no member holds the name of a private member the record has not \
-             seen end is kept (it reads {read:?})"
+            "a fire read while no member holds the name of a private member that has ended is \
+             read as ended: the record has read the member's end from the journal (it reads \
+             {read:?})"
         ),
     );
     launch.expect(
-        launch.phase(&schedule).await == Some(SchedulePhase::Active),
-        format!(
-            "the kept schedule is stored as it was (it is {:?})",
-            launch.phase(&schedule).await
-        ),
+        phase == Some(SchedulePhase::Deleted),
+        format!("the schedule is ended as the ended member's by that read (it is {phase:?})"),
+    );
+    launch.expect(
+        reader.handed(NAME) == 0,
+        "the reader, still held, has handed over no end of the member with the schedule: the \
+         record's read of the journal hands none",
     );
 
-    // The reader goes on and shows the record the member's end.
+    // The reader goes on and reaches the rows the record has noted already.
     reader.release(&launch, "unheld-read-mark").await;
-    launch.expect(
-        launch.deleted(&schedule).await,
-        format!(
-            "once the record has read the member's end, its schedule is ended (it is {:?})",
-            launch.phase(&schedule).await
-        ),
-    );
     launch.expect(
         !text_since(&launch, since, TEXT),
         "no model request holds the ended member's schedule text",
     );
+    launch.finish().await;
+}
+
+/// Every name no member holds is read on to the journal's end, not only a
+/// name the record has noted nothing under. A member private to no one held
+/// a name and has ended, and the record has been shown both. Then, with the
+/// launch's reader held, a member private to a person is seated under the
+/// name, a schedule is made for it, and it ends: the record has been shown
+/// none of that, and what it has noted under the name ends with the shared
+/// member's end. The delivery of a fire of the schedule is asked for while
+/// no member holds the name, and before anything is delivered another
+/// member private to no one is seated under the name.
+///
+/// The record reads the mob's journal on for the name to the journal's end
+/// before it is asked: it notes the private member's seating and its end,
+/// and the fire ends the schedule as the ended member's. The fire is handed
+/// to no delivery by name, and nothing of it reaches the later member.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fire_for_a_name_last_noted_under_a_shared_member_ends_an_unread_private_members_schedule()
+ {
+    const EARLIER: &str = "earlier";
+    const NAME: &str = "ledger";
+    const TEXT: &str = "a synthetic reminder for a member private to a person";
+    let launch = boot("unread-after-shared").await;
+    let reader = HeldReader::at(&launch, EARLIER).await;
+
+    // A shared member holds the name and ends, and the record is shown
+    // both.
+    launch.expect(
+        seat_shared(&launch, NAME).await && ends(&launch, NAME).await,
+        "a shared member is seated under the name and ends",
+    );
+    journal_followed(&launch, "unread-after-shared-mark").await;
+
+    // With the reader held, a private member takes the name, a schedule is
+    // made for it, and it ends.
+    let schedule = a_schedule_of_a_private_member_seated_while_the_reader_is_held(
+        &launch, &reader, EARLIER, NAME, TEXT,
+    )
+    .await;
+    let (occurrence, identity, binding) = planned_fire(&launch, &schedule).await;
+    launch.expect(
+        ends(&launch, NAME).await,
+        "the private member with the schedule ends",
+    );
+    println!(
+        "ROW: before the fire is asked for, the record says the name is held by: {:?}",
+        holder_noted(&launch, NAME)
+    );
+    let since = launch.seen.all().len();
+
+    // The fire's delivery is asked for while no member holds the name.
+    let host = composed_mob_host(&launch);
+    let asked = host
+        .deliver_mob_target(&occurrence, &identity, &binding)
+        .await;
+    let kept = kept_by_its_read(&asked);
+    let answer = said(&asked);
+    let ended = launch.phase(&schedule).await == Some(SchedulePhase::Deleted);
+
+    // Before anything is delivered, another shared member takes the name.
+    launch.expect(
+        seat_shared(&launch, NAME).await,
+        "a shared member is seated under the ended member's name",
+    );
+    let seat = launch.entry(NAME).await;
+    launch.expect(
+        seat.as_ref().is_some_and(|seat| seat.private_to.is_none()),
+        "the member seated under the name is private to no one",
+    );
+
+    // What the host handed back for the fire runs to its end.
+    let delivered = delivered_once_run(asked).await;
+    let reached = delivered
+        && comes("the delivered fire's text reaches a model request", || {
+            text_since(&launch, since, TEXT)
+        })
+        .await;
+    println!(
+        "ROW: asked for while no member held a name the record had last noted under a shared \
+         member, the fire's delivery was answered: {answer}; a read of the fire kept it: \
+         {kept}; the schedule was ended at that ask: {ended}; what was handed back, run once \
+         another member held the name, delivered the fire: {delivered}; its text reached a \
+         model request made since the name was taken: {reached}; the schedule is {:?}",
+        launch.phase(&schedule).await
+    );
+    launch.expect(
+        !kept && ended,
+        "the fire ends the schedule as the ended member's: the record has read the private \
+         member's seating and its end from the journal, and the fire is handed to no delivery \
+         by name",
+    );
+    launch.expect(
+        !delivered,
+        "nothing is delivered to the member seated under the name after the fire was asked for",
+    );
+    launch.expect(
+        !text_since(&launch, since, TEXT),
+        "no model request made after the name was taken holds the ended member's schedule text",
+    );
+    if let Some(session) = seat.and_then(|seat| seat.session) {
+        launch.expect(
+            !transcript_holds(&launch, &session, TEXT).await,
+            "the later holder's transcript does not hold the ended member's schedule text",
+        );
+    }
+    launch.expect(
+        reader.handed(NAME) == 0,
+        "the reader, still held, has handed over no end of the member with the schedule: the \
+         record's read of the journal hands none",
+    );
+    drop(host);
+    reader.release(&launch, "unread-after-shared-mark-2").await;
     launch.finish().await;
 }
 
@@ -1073,11 +1443,12 @@ async fn a_fire_for_a_shared_members_name_that_no_member_holds_is_handed_on_by_n
 /// been shown its end. The wake is asked for while no member holds the
 /// name.
 ///
-/// The wake is kept, to be asked for again: it is handed to no delivery by
-/// name. Once the reader has shown the record the member's end, the wake is
-/// answered as ended.
+/// The record reads the mob's journal on for the name to the journal's end
+/// before it is asked, and notes the member's end: the wake is answered as
+/// ended, by the read of it, and is handed to no delivery by name. The
+/// launch's reader is still held and has handed over no end of the member.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_wake_asked_for_while_no_member_holds_its_name_is_kept_and_handed_on_to_no_host() {
+async fn a_wake_asked_for_while_no_member_holds_its_name_is_ended_and_handed_on_to_no_host() {
     const EARLIER: &str = "earlier";
     const NAME: &str = "ledger";
     const TEXT: &str = "a synthetic reminder for a member private to a person";
@@ -1099,38 +1470,30 @@ async fn a_wake_asked_for_while_no_member_holds_its_name_is_kept_and_handed_on_t
         .deliver_identity_wake(&schedule_id, &identity, &binding)
         .await;
     println!(
-        "ROW: asked for while no member held the name and the record had not been shown the \
-         private member's end, the wake was answered: {}",
-        said(&asked)
+        "ROW: asked for while no member held the name and the launch's reader had not shown the \
+         record the private member's end, the wake was answered: {}; ends of the member the \
+         held reader has handed over: {}",
+        said(&asked),
+        reader.handed(NAME)
     );
     launch.expect(
-        kept_by_its_read(&asked),
+        wake_answered_as_ended(&asked),
         "a wake asked for while no member holds the name, about a schedule made for a member \
-         private to a person that the record has not seen end, is kept: it is handed to no \
+         private to a person that has ended, is answered as ended by the read of it: the \
+         record has read the member's end from the journal, and the wake is handed to no \
          delivery by name",
-    );
-
-    // The reader goes on and shows the record the member's end: the wake,
-    // asked for again, is answered as ended.
-    reader.release(&launch, "unheld-wake-mark").await;
-    let again = host
-        .deliver_identity_wake(&schedule_id, &identity, &binding)
-        .await;
-    println!(
-        "ROW: asked for again once the record had read the member's end, the wake was \
-         answered: {}",
-        said(&again)
-    );
-    launch.expect(
-        matches!(&again, Ok(Some(answer)) if format!("{answer:?}").contains("has ended")),
-        "once the record has read the member's end, the wake is answered as ended, by the read \
-         of it",
     );
     launch.expect(
         !text_since(&launch, since, WAKE),
         "no model request holds the wake's text",
     );
+    launch.expect(
+        reader.handed(NAME) == 0,
+        "the reader, still held, has handed over no end of the member with the schedule: the \
+         record's read of the journal hands none",
+    );
     drop(host);
+    reader.release(&launch, "unheld-wake-mark").await;
     launch.finish().await;
 }
 
@@ -1140,7 +1503,10 @@ async fn a_wake_asked_for_while_no_member_holds_its_name_is_kept_and_handed_on_t
 /// its end: the lane finds no member under the name.
 ///
 /// The lane has the wake read once more, with no member in hand, and the
-/// wake is kept: the lane hands it to no delivery by name.
+/// record reads the mob's journal on for the name to the journal's end
+/// first. While that read fails, the wake is kept: the lane hands it to no
+/// delivery by name. Asked for again, it is answered as ended, by the read
+/// of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wake_whose_member_ends_before_its_lane_looks_it_up_is_kept_by_the_lane() {
     const EARLIER: &str = "earlier";
@@ -1176,26 +1542,43 @@ async fn a_wake_whose_member_ends_before_its_lane_looks_it_up_is_kept_by_the_lan
     );
 
     // The member ends while the wake stands still: its lane will find no
-    // member under the name.
+    // member under the name. The mob's journal cannot be read on when the
+    // lane has the wake read.
     launch.expect(
         ends(&launch, NAME).await,
         "the private member with the schedule ends",
     );
     let since = launch.seen.all().len();
+    owners.fail_reads_on_in_tests(1);
     owners.end_the_fires_standstill_in_tests();
     let asked = asking
         .await
         .expect("the wake the row asked for is answered");
     println!(
-        "ROW: let through while its member lived and looked up after the member ended, the wake \
-         was answered: {}",
+        "ROW: let through while its member lived and looked up after the member ended, while \
+         the mob's journal could not be read on, the wake was answered: {}",
         said(&asked)
     );
     launch.expect(
-        kept_by_its_read(&asked),
-        "a wake whose delivery lane finds no member under the name, about a schedule made for a \
-         member private to a person that the record has not seen end, is kept: the lane hands \
-         it to no delivery by name",
+        kept_with_the_journal_unread(&asked),
+        "a wake whose delivery lane finds no member under the name is kept while the mob's \
+         journal cannot be read on to its end: the lane hands it to no delivery by name",
+    );
+
+    // Asked for again: no member holds the name, and the journal is read.
+    let again = host
+        .deliver_identity_wake(&schedule_id, &identity, &binding)
+        .await;
+    println!(
+        "ROW: asked for again while no member held the name, the wake was answered: {}; ends \
+         of the member the held reader has handed over: {}",
+        said(&again),
+        reader.handed(NAME)
+    );
+    launch.expect(
+        wake_answered_as_ended(&again),
+        "asked for again, the wake is answered as ended by the read of it: the record has read \
+         the member's end from the journal",
     );
     launch.expect(
         !text_since(&launch, since, WAKE),
@@ -1203,7 +1586,8 @@ async fn a_wake_whose_member_ends_before_its_lane_looks_it_up_is_kept_by_the_lan
     );
     launch.expect(
         reader.handed(NAME) == 0,
-        "the reader, still held, has handed over no end of the member with the schedule",
+        "the reader, still held, has handed over no end of the member with the schedule: the \
+         record's read of the journal hands none",
     );
     drop(host);
     reader.release(&launch, "unheld-wake-lane-mark").await;

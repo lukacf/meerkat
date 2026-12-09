@@ -101,6 +101,59 @@ test("without ready ids the client rule applies: open, unblocked, children done,
   assert.deepEqual(ready, ["plain", "due-past"]);
 });
 
+test("an item waits on one that is not shown only where the ready ids leave an open item out", () => {
+  const items = [
+    item("started", at(0), { status: "in_progress", machine_state: { unresolved_blocker_count: 1 } }),
+    item("held", at(1), { status: "blocked", machine_state: { unresolved_blocker_count: 1 } }),
+    item("counted", at(2), { machine_state: { unresolved_blocker_count: 1 } }),
+    item("left-out", at(3)),
+    item("free", at(4)),
+    item("named", at(5)),
+  ];
+  const edges = [blocks("started", "named")];
+  const model = buildWorkGraphModel({ items, edges, readyItemIds: ["counted", "free"], now: NOW });
+  const waits = (id: string) => model.items.get(id)!.waitsUnseen;
+  // The runtime's word at the read: open, not among the ready ids, and
+  // nothing held says why.
+  assert.equal(waits("left-out"), true);
+  assert.equal(waits("free"), false);
+  // Among the ready ids: the runtime says it can start. The count an item
+  // stores is what the runtime counted at an earlier check of that item.
+  assert.equal(waits("counted"), false, "an item the runtime calls ready does not wait");
+  // The ready ids say nothing of an item in progress or blocked, and the
+  // stored count may be old: nothing is said.
+  assert.equal(waits("started"), false, "in progress");
+  assert.equal(waits("held"), false, "blocked");
+  // Its blocker is held: the blocker is named instead.
+  assert.equal(waits("named"), false, "a held blocker says why");
+  assert.deepEqual(model.items.get("named")!.unresolvedBlockerIds, ["started"]);
+
+  // A runtime that sends no ready ids says nothing of the kind.
+  const older = buildWorkGraphModel({ items, edges, readyItemIds: null, now: NOW });
+  for (const entry of items) assert.equal(older.items.get(entry.id!)!.waitsUnseen, false, entry.id);
+});
+
+test("whether an item waits on one that is not shown is judged at the time of the read", () => {
+  // The runtime read at 12:00 and left three open items out of the ready
+  // ids. Two may not start yet: their own time says why.
+  const capturedAt = "2026-07-08T12:00:00Z";
+  const items = [
+    item("later", at(0), { not_before: "2026-07-08T12:00:30Z" }),
+    item("snoozed", at(1), { snoozed_until: "2026-07-08T12:00:10Z" }),
+    item("unexplained", at(2)),
+  ];
+  // The reader's clock is a minute past the read: both times have passed on it.
+  const readerClock = Date.parse(capturedAt) + 60_000;
+  const model = buildWorkGraphModel({ items, edges: [], readyItemIds: [], capturedAt, now: readerClock });
+  assert.equal(model.items.get("later")!.waitsUnseen, false, "not before a time after the read");
+  assert.equal(model.items.get("snoozed")!.waitsUnseen, false, "snoozed past the read");
+  assert.equal(model.items.get("unexplained")!.waitsUnseen, true);
+
+  // A read that carries no time is judged at the reader's clock.
+  const untimed = buildWorkGraphModel({ items, edges: [], readyItemIds: [], now: readerClock });
+  assert.equal(untimed.items.get("later")!.waitsUnseen, true);
+});
+
 // ── Critical path ────────────────────────────────────────────────────────
 
 test("the critical path is the longest chain of unfinished items over blocks edges", () => {

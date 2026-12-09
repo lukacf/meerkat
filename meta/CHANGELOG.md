@@ -73,9 +73,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     today" is shown with finished items. The menu entries "Show done goals"
     and "Show cancelled" are gone.
   - What the default no longer shows, because the panel holds no finished
-    item then: an item that waits on a failed or cancelled item (which
+    item then: an open item that waits on a failed or cancelled item (which
     still holds it back) no longer names it, and says "Waits on an item
-    that is not shown" in its row, card and drawer; an unfinished item
+    that is not shown" in its row, card and drawer. The panel says so for
+    an open item the gateway did not call ready when nothing it holds says
+    why (no blocker among the items, every child done, its time window
+    open at the time of the read), and not for an item in progress
+    or one whose own status is blocked. An unfinished item
     under a finished goal is listed without that goal; "To finish" counts
     unfinished steps only, where a failed item on the way counted as a
     step; and the Blocked figure's "waiting on N items" counts the blockers
@@ -116,14 +120,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Reads: by default the panel reads the unfinished items (up to 1,000)
     and, in two reads that return no item, the number of all items and of
     failed ones; the counts are read again only when an item
-    joined or left the unfinished ones, or for the refresh button. Before,
+    joined or left the unfinished ones, or for a person's own refresh (the
+    refresh button, a change they make in the panel, a change of the
+    layout). Before,
     each refresh read the 1,000 most recently updated items of every
     status, which left out open items updated longer ago on a ledger with
     a long history, and the newest 200 events with their payloads. With
     finished items shown the panel reads that page of every status, and the
-    unfinished items in a second read when the page is cut. An item a
+    unfinished items in a second read when the page is cut; hiding them
+    again, or closing the pane, reads nothing (the rows that are held are
+    hidden, and the next refresh reads the unfinished items). An item a
     person has open that the read does not hold is read by its ID
-    (`meta/workgraph/get`), one item at each refresh while it is open. When
+    (`meta/workgraph/get`), one item at each refresh while it is open: the
+    WorkGraph's refusal of that read closes the drawer, and a read that
+    failed for another reason leaves the item as it was last read. When
     more than 1,000 items are open the panel says that it shows a part of
     them. Agent
     details and the Work orders panel read the same items: they now get

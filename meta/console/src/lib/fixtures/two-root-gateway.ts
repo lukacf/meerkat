@@ -172,6 +172,12 @@ export interface TwoRootGatewayOptions {
    * that serves the method for the launch mob alone.
    */
   hostedWorkGraphChangesRefused?: boolean;
+  /**
+   * Answer every read of one work item (`meta/workgraph/get`) with this
+   * error, as a gateway that cannot serve the read does. Null: the read is
+   * served.
+   */
+  workGraphItemReadFault?: { code: number; message: string; data?: Record<string, unknown> } | null;
   /** More names of `meta/capabilities.feature_capabilities`, beside the addressing capability. */
   features?: string[];
   /**
@@ -268,6 +274,7 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
     experience: {},
     workGraph: null,
     hostedWorkGraphChangesRefused: false,
+    workGraphItemReadFault: null,
     features: [],
     workOrders: null,
     hostedWorkOrderWritesLost: false,
@@ -509,8 +516,17 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
       }
       // The ledger's tail: this gateway keeps none.
       if (request.method === "meta/workgraph/events") return answer({ events: [] });
+      if (request.method === "meta/workgraph/get" && options.workGraphItemReadFault) {
+        const fault = options.workGraphItemReadFault;
+        return refuse(fault.code, fault.message, fault.data);
+      }
       const item = items.find((candidate) => candidate.id === params.id);
-      if (!item) return refuse(-32602, "no work item has that id", { kind: "work_item_not_found" });
+      if (!item) {
+        // As the door answers an id no item holds, and an item the caller
+        // is not shown: the WorkGraph's own refusal, with no kind of its own.
+        const detail = `work item ${String(params.id)} not found in realm 'realm-1' namespace 'default'`;
+        return refuse(-32000, detail, { kind: "workgraph_error", detail });
+      }
       if (request.method === "meta/workgraph/get") return answer({ item: wireItem(item) });
       if (request.method === "meta/workgraph/claim" || request.method === "meta/workgraph/close") {
         if (named && options.hostedWorkGraphChangesRefused) {

@@ -179,8 +179,8 @@ export async function readWorkGraphFinishedCounts(
 }
 
 /// What one read of the panel remembers for the next: the counts of
-/// finished items and the working set they were read beside, and the items
-/// asked for by id that the runtime did not give.
+/// finished items and the working set they were read beside, the items
+/// asked for by id that the runtime did not give, and the ones it gave.
 export interface WorkGraphPanelReadMemory {
   /// The ids of the working set when the counts were read; null when no
   /// count is held.
@@ -189,6 +189,9 @@ export interface WorkGraphPanelReadMemory {
   /// Items a person had open that the runtime did not give this reader by
   /// id: while they are still asked for they are not read again.
   unreadable?: ReadonlySet<string>;
+  /// The items read by id, as the runtime last gave them: the copy that
+  /// stays among the items when a later read of one fails.
+  keptItems?: ReadonlyMap<string, WorkGraphWireItem>;
 }
 
 export interface WorkGraphPanelRead {
@@ -206,6 +209,22 @@ export interface WorkGraphPanelRead {
 /// Reads one item by its id: the item, or null when the runtime says this
 /// reader has no such item. Rejects when the read itself failed.
 export type WorkGraphItemReader = (itemId: string) => Promise<WorkGraphWireItem | null>;
+
+/// Whether a failed read of one item (`meta/workgraph/get`) is the
+/// runtime's word that the item is not there for this caller. The door
+/// answers an id no item holds and an item the caller is not shown alike,
+/// with the WorkGraph's own refusal (`-32000`, `data.kind`
+/// `workgraph_error`); a caller with no access to the WorkGraph is answered
+/// `-32030`. Every other answered error (the WorkGraph unavailable, a
+/// gateway fault, which shares the code `-32000`) and a failure without an
+/// answer say nothing about the item: the read failed. The answer's kind is
+/// read, never its text.
+export function workGraphItemReadRefused(error: unknown): boolean {
+  const rpc = (error as { rpcError?: { code?: unknown; data?: { kind?: unknown } | null } | null } | null | undefined)?.rpcError;
+  if (!rpc) return false;
+  if (rpc.code === -32030) return true;
+  return rpc.code === -32000 && rpc.data?.kind === "workgraph_error";
+}
 
 export interface WorkGraphPanelReadOptions {
   limit: number;
@@ -239,10 +258,16 @@ const idsOf = (items: readonly WorkGraphWireItem[]): Set<string> =>
 async function keepItems(
   ledger: WorkGraphLedgerRead,
   options: WorkGraphPanelReadOptions,
-): Promise<{ ledger: WorkGraphLedgerRead; kept: string[]; unreadable: ReadonlySet<string> }> {
+): Promise<{
+  ledger: WorkGraphLedgerRead;
+  kept: string[];
+  unreadable: ReadonlySet<string>;
+  keptItems: ReadonlyMap<string, WorkGraphWireItem>;
+}> {
   const wanted = [...new Set(options.keep ?? [])].filter((id) => id !== "");
   const unreadable = new Set([...(options.previous?.unreadable ?? [])].filter((id) => wanted.includes(id)));
-  if (!options.readItem || wanted.length === 0) return { ledger, kept: [], unreadable };
+  const keptItems = new Map<string, WorkGraphWireItem>();
+  if (!options.readItem || wanted.length === 0) return { ledger, kept: [], unreadable, keptItems };
   const held = idsOf(ledger.items);
   const kept: string[] = [];
   const extra: WorkGraphWireItem[] = [];
@@ -252,16 +277,29 @@ async function keepItems(
     try {
       item = await options.readItem(id);
     } catch {
+      // A read that failed says nothing about the item: the copy an earlier
+      // read by id gave stays, and the item is read again next time.
+      const copy = options.previous?.keptItems?.get(id);
+      if (copy) {
+        extra.push(copy);
+        keptItems.set(id, copy);
+      }
       continue;
     }
     if (item && item.id === id) {
       extra.push(item);
       kept.push(id);
+      keptItems.set(id, item);
     } else {
       unreadable.add(id);
     }
   }
-  return { ledger: extra.length ? { ...ledger, items: [...ledger.items, ...extra] } : ledger, kept, unreadable };
+  return {
+    ledger: extra.length ? { ...ledger, items: [...ledger.items, ...extra] } : ledger,
+    kept,
+    unreadable,
+    keptItems,
+  };
 }
 
 /// One read of the panel: the working set and, when they are due, the counts
@@ -276,7 +314,7 @@ export async function readWorkGraphPanel(
     return {
       ledger: held.ledger,
       finishedCounts: null,
-      memory: { countedIds: null, finishedCounts: null, unreadable: held.unreadable },
+      memory: { countedIds: null, finishedCounts: null, unreadable: held.unreadable, keptItems: held.keptItems },
       kept: held.kept,
     };
   }
@@ -293,7 +331,7 @@ export async function readWorkGraphPanel(
   return {
     ledger: held.ledger,
     finishedCounts,
-    memory: { countedIds, finishedCounts, unreadable: held.unreadable },
+    memory: { countedIds, finishedCounts, unreadable: held.unreadable, keptItems: held.keptItems },
     kept: held.kept,
   };
 }

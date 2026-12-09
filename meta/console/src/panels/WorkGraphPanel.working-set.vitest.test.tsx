@@ -328,16 +328,37 @@ describe("WorkGraph panel, an item that waits on an item the panel does not hold
     expect(text(view, "workgraph-drawer:waits-unseen")).toContain("one that failed or was cancelled still holds this item back");
   });
 
-  it("says so for a blocked item whose blocker the runtime counts and the panel does not hold", () => {
+  it("says nothing of the kind on a blocker count the item stores", () => {
+    // The count an item stores is what the runtime counted when it last
+    // checked that item, not what holds now.
     const items = [
       ...LIVE,
+      item("counted", 29, { title: "Send the invoice", machine_state: { unresolved_blocker_count: 1 } }),
       item("held-back", 30, { title: "Publish the report", status: "blocked", machine_state: { unresolved_blocker_count: 1 } }),
       item("on-hold", 31, { title: "Order the hardware", status: "blocked" }),
+      item("under-way", 32, { title: "Draft the summary", status: "in_progress", machine_state: { unresolved_blocker_count: 1 } }),
     ];
-    const { view } = mount(workingSet({ items }));
-    expect(rowText(view, "held-back")).toContain("Waits on an item that is not shown");
-    // Blocked for a reason of its own: the runtime counts no blocker.
+    // The runtime calls "counted" ready: it can start, whatever it stores.
+    const { view } = mount(workingSet({ items, readyItemIds: ["tag", "triage", "counted"] }));
+    expect(rowText(view, "counted")).not.toContain("Waits on");
+    // The ready items say nothing of a blocked item or one in progress.
+    expect(rowText(view, "held-back")).not.toContain("Waits on");
     expect(rowText(view, "on-hold")).not.toContain("Waits on");
+    expect(rowText(view, "under-way")).not.toContain("Waits on");
+  });
+
+  it("judges an item's time window at the time of the read, not at the browser's clock", () => {
+    // The read is of 12:00. "embargoed" may not start before 12:00:30, a
+    // time the browser's clock is long past: the runtime left it out of the
+    // ready items for that, and the panel holds the reason.
+    const items = [
+      ...LIVE,
+      item("embargoed", 40, { title: "Announce the release", not_before: "2026-11-18T12:00:30Z" }),
+      item("unexplained", 41, { title: "Archive the branch" }),
+    ];
+    const { view } = mount(workingSet({ items, capturedAt: "2026-11-18T12:00:00Z" }));
+    expect(rowText(view, "embargoed")).not.toContain("Waits on");
+    expect(rowText(view, "unexplained")).toContain("Waits on an item that is not shown");
   });
 
   it("names the blocker instead once finished items are held", () => {

@@ -72,6 +72,7 @@ function Host({ door, probe }: { door: ReturnType<typeof ledgerDoor>; probe: Pro
   const source = useNavigationFocusSource();
   probe.raise = (id) => source.focus("work-item", id);
   const wish = React.useRef(false);
+  const asked = React.useRef(false);
   const kept = React.useRef<string | null>(null);
   const held = React.useRef(new Set<string>());
   const memory = React.useRef<WorkGraphPanelReadMemory | null>(null);
@@ -81,6 +82,7 @@ function Host({ door, probe }: { door: ReturnType<typeof ledgerDoor>; probe: Pro
     unavailable: false, denied: false, error: null,
   });
   const refresh = React.useCallback(async () => {
+    asked.current = wish.current;
     const read = await readWorkGraphPanel(door.snapshot, {
       limit: 1000,
       finished: wish.current,
@@ -106,9 +108,10 @@ function Host({ door, probe }: { door: ReturnType<typeof ledgerDoor>; probe: Pro
   React.useEffect(() => { void refresh(); }, [refresh]);
   const onWantFinished = React.useCallback((want: boolean) => {
     probe.wants.push(want);
-    if (wish.current === want) return;
+    // As the app does: a wish that goes reads nothing, and one that appears
+    // reads unless the newest read asked for the finished rows.
     wish.current = want;
-    void refresh();
+    if (want && !asked.current) void refresh();
   }, [probe, refresh]);
   const onKeepItem = React.useCallback((id: string | null) => {
     kept.current = id;

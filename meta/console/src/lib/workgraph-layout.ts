@@ -308,6 +308,10 @@ export interface WorkGraphModelInput {
   /// client rule (older runtimes).
   readyItemIds?: readonly string[] | null;
   now?: number;
+  /// The snapshot's captured_at: the time the runtime judged the ready ids
+  /// at. What the model says about an item those ids leave out is judged at
+  /// that time; absent or unreadable, at `now`.
+  capturedAt?: string | null;
   /// False when `items` is the working set alone; absent: they are every
   /// item that was read, finished ones included.
   finishedHeld?: boolean;
@@ -478,6 +482,9 @@ export function workGraphCriticalPath(
 /// Reads one snapshot into the model every WorkGraph view draws from.
 export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel {
   const now = input.now ?? Date.now();
+  // The time of the read, where the snapshot says it.
+  const captured = input.capturedAt ? Date.parse(input.capturedAt) : Number.NaN;
+  const readAt = Number.isFinite(captured) ? captured : now;
   const byId = new Map<string, WorkGraphWireItem>();
   for (const item of input.items) {
     if (typeof item.id === "string" && item.id) byId.set(item.id, item);
@@ -615,19 +622,20 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
     const ready = readySet
       ? readySet.has(id) && unresolvedBlockerIds.length === 0 && storedBlockerCount(item) === 0
       : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)!), now);
-    // The runtime says an unfinished item waits and nothing held here says
-    // on what: no unresolved blocker among the items, and either the
-    // runtime counts a blocker for it, or it is open, not in the ready set
-    // and would be ready by everything held (its children done, its time
-    // window open). It waits on an item that is not among the items here:
-    // over the working set that is one that failed or was cancelled (which
-    // still blocks), or one the read did not reach.
+    // An open item waits and nothing held here says on what. Said only on
+    // the runtime's word at the read: the ready ids leave the item out,
+    // while by everything held it could start (no unresolved blocker among
+    // the items, its children done, its time window open at the time of the
+    // read). It then waits on an item that is not among the items here:
+    // over the working set one that failed or was cancelled (which still
+    // blocks), or one the read did not reach. The ready ids say nothing of
+    // an item in progress or blocked, and the blocker count an item stores
+    // is what the runtime counted when it last checked that item, not what
+    // holds now: neither is read here, and nothing is said for them.
     const waitsUnseen = readySet !== null
-      && !isWorkGraphTerminal(status)
-      && unresolvedBlockerIds.length === 0
-      && (storedBlockerCount(item) > 0
-        || (status === "open" && !readySet.has(id)
-          && clientReady(item, 0, childIds.map((child) => byId.get(child)!), now)));
+      && status === "open"
+      && !readySet.has(id)
+      && clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)!), readAt);
     items.set(id, {
       id,
       item,

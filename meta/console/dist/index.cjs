@@ -58575,6 +58575,8 @@ function workGraphCriticalPath(order2, byId, edges) {
 }
 function buildWorkGraphModel(input) {
   const now3 = input.now ?? Date.now();
+  const captured = input.capturedAt ? Date.parse(input.capturedAt) : Number.NaN;
+  const readAt = Number.isFinite(captured) ? captured : now3;
   const byId = /* @__PURE__ */ new Map();
   for (const item of input.items) {
     if (typeof item.id === "string" && item.id) byId.set(item.id, item);
@@ -58692,7 +58694,7 @@ function buildWorkGraphModel(input) {
     const ownFrame = frameId === id;
     const breadcrumb = !ownFrame && parentId && parentId !== frameId ? byId.get(parentId)?.title || "Untitled work item" : null;
     const ready = readySet ? readySet.has(id) && unresolvedBlockerIds.length === 0 && storedBlockerCount(item) === 0 : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), now3);
-    const waitsUnseen = readySet !== null && !isWorkGraphTerminal(status) && unresolvedBlockerIds.length === 0 && (storedBlockerCount(item) > 0 || status === "open" && !readySet.has(id) && clientReady(item, 0, childIds.map((child) => byId.get(child)), now3));
+    const waitsUnseen = readySet !== null && status === "open" && !readySet.has(id) && clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), readAt);
     items.set(id, {
       id,
       item,
@@ -66333,6 +66335,12 @@ async function readWorkGraphFinishedCounts(read, liveTotal) {
   const total = Math.max(0, all2.total_items - liveTotal);
   return { total, failed: Math.min(failed.total_items, total) };
 }
+function workGraphItemReadRefused(error48) {
+  const rpc2 = error48?.rpcError;
+  if (!rpc2) return false;
+  if (rpc2.code === -32030) return true;
+  return rpc2.code === -32e3 && rpc2.data?.kind === "workgraph_error";
+}
 function sameIds(left, right) {
   if (!left || left.size !== right.size) return false;
   for (const id of right) if (!left.has(id)) return false;
@@ -66342,7 +66350,8 @@ var idsOf = (items) => new Set(items.map((item) => item.id).filter((id) => typeo
 async function keepItems(ledger, options) {
   const wanted = [...new Set(options.keep ?? [])].filter((id) => id !== "");
   const unreadable = new Set([...options.previous?.unreadable ?? []].filter((id) => wanted.includes(id)));
-  if (!options.readItem || wanted.length === 0) return { ledger, kept: [], unreadable };
+  const keptItems = /* @__PURE__ */ new Map();
+  if (!options.readItem || wanted.length === 0) return { ledger, kept: [], unreadable, keptItems };
   const held = idsOf(ledger.items);
   const kept = [];
   const extra = [];
@@ -66352,16 +66361,27 @@ async function keepItems(ledger, options) {
     try {
       item = await options.readItem(id);
     } catch {
+      const copy = options.previous?.keptItems?.get(id);
+      if (copy) {
+        extra.push(copy);
+        keptItems.set(id, copy);
+      }
       continue;
     }
     if (item && item.id === id) {
       extra.push(item);
       kept.push(id);
+      keptItems.set(id, item);
     } else {
       unreadable.add(id);
     }
   }
-  return { ledger: extra.length ? { ...ledger, items: [...ledger.items, ...extra] } : ledger, kept, unreadable };
+  return {
+    ledger: extra.length ? { ...ledger, items: [...ledger.items, ...extra] } : ledger,
+    kept,
+    unreadable,
+    keptItems
+  };
 }
 async function readWorkGraphPanel(read, options) {
   if (options.finished) {
@@ -66369,7 +66389,7 @@ async function readWorkGraphPanel(read, options) {
     return {
       ledger: held2.ledger,
       finishedCounts: null,
-      memory: { countedIds: null, finishedCounts: null, unreadable: held2.unreadable },
+      memory: { countedIds: null, finishedCounts: null, unreadable: held2.unreadable, keptItems: held2.keptItems },
       kept: held2.kept
     };
   }
@@ -66383,7 +66403,7 @@ async function readWorkGraphPanel(read, options) {
   return {
     ledger: held.ledger,
     finishedCounts,
-    memory: { countedIds, finishedCounts, unreadable: held.unreadable },
+    memory: { countedIds, finishedCounts, unreadable: held.unreadable, keptItems: held.keptItems },
     kept: held.kept
   };
 }
@@ -90960,8 +90980,15 @@ function WorkGraphPanel({
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("workgraph");
   const finishedHeld = data.finishedHeld !== false;
   const model = import_react94.default.useMemo(
-    () => buildWorkGraphModel({ items: data.items, edges: data.edges, attention: data.attention, readyItemIds: data.readyItemIds, finishedHeld }),
-    [data.items, data.edges, data.attention, data.readyItemIds, finishedHeld]
+    () => buildWorkGraphModel({
+      items: data.items,
+      edges: data.edges,
+      attention: data.attention,
+      readyItemIds: data.readyItemIds,
+      capturedAt: data.capturedAt,
+      finishedHeld
+    }),
+    [data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld]
   );
   const blockers = import_react94.default.useMemo(
     () => workGraphBlockersOf(data.items, data.edges),
@@ -101844,7 +101871,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "5475277ca68f".trim() : "";
+  const named = true ? "f3dd3839c133".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -104578,6 +104605,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const [memoryData, setMemoryData] = import_react111.default.useState(emptyMemoryPanelData);
   const [workGraphData, setWorkGraphData] = import_react111.default.useState(emptyWorkGraphPanelData);
   const workGraphFinishedWishesRef = import_react111.default.useRef(/* @__PURE__ */ new Map());
+  const workGraphFinishedAskedRef = import_react111.default.useRef(false);
   const workGraphKeptItemsRef = import_react111.default.useRef(/* @__PURE__ */ new Map());
   const workGraphHeldIdsRef = import_react111.default.useRef(/* @__PURE__ */ new Set());
   const workGraphReadMemoryRef = import_react111.default.useRef(null);
@@ -104589,6 +104617,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     memoryDetailRequestRef.current += 1;
     setMemoryData(emptyMemoryPanelData());
     setWorkGraphData(emptyWorkGraphPanelData());
+    workGraphFinishedAskedRef.current = false;
     workGraphHeldIdsRef.current = /* @__PURE__ */ new Set();
     workGraphReadMemoryRef.current = null;
     workGraphEventMarkRef.current = void 0;
@@ -106941,6 +106970,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
     const startedAt = Date.now();
+    const finished = [...workGraphFinishedWishesRef.current.values()].some(Boolean);
+    workGraphFinishedAskedRef.current = finished;
     try {
       let read = null;
       let denied = false;
@@ -106953,8 +106984,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           ),
           {
             limit: WORKGRAPH_SNAPSHOT_LIMIT,
-            finished: [...workGraphFinishedWishesRef.current.values()].some(Boolean),
-            counts: by === "signal" ? "changed" : "always",
+            finished,
+            counts: by === "owed" ? "changed" : "always",
             previous: workGraphReadMemoryRef.current,
             keep: [...workGraphKeptItemsRef.current.values()],
             readItem: async (id) => {
@@ -106966,13 +106997,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
                 );
                 return answer?.item ?? null;
               } catch (err) {
-                if (jsonRpcErrorCode(err) === null) throw err;
-                return null;
+                if (workGraphItemReadRefused(err)) return null;
+                throw err;
               }
             }
           }
         );
       } catch (err) {
+        if (isCurrent()) workGraphFinishedAskedRef.current = false;
         if (jsonRpcErrorCode(err) !== -32030) throw err;
         denied = true;
       }
@@ -107031,21 +107063,22 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
-  workGraphSignalRefreshRef.current = () => refreshWorkGraphData("signal");
+  workGraphSignalRefreshRef.current = () => refreshWorkGraphData("owed");
   const setWorkGraphWantsFinished = import_react111.default.useCallback((want, pane) => {
     const wishes = workGraphFinishedWishesRef.current;
-    const before = [...wishes.values()].some(Boolean);
-    if (want) wishes.set(pane, true);
-    else wishes.delete(pane);
-    if (before === [...wishes.values()].some(Boolean)) return;
-    void refreshWorkGraphData().catch(() => {
+    if (!want) {
+      wishes.delete(pane);
+      return;
+    }
+    wishes.set(pane, true);
+    if (!workGraphFinishedAskedRef.current) void refreshWorkGraphData("owed").catch(() => {
     });
   }, [refreshWorkGraphData]);
   const setWorkGraphKeptItem = import_react111.default.useCallback((itemId2, pane) => {
     const kept = workGraphKeptItemsRef.current;
     if (itemId2) kept.set(pane, itemId2);
     else kept.delete(pane);
-    if (itemId2 && !workGraphHeldIdsRef.current.has(itemId2)) void refreshWorkGraphData().catch(() => {
+    if (itemId2 && !workGraphHeldIdsRef.current.has(itemId2)) void refreshWorkGraphData("owed").catch(() => {
     });
   }, [refreshWorkGraphData]);
   const queryMemoryRecords = import_react111.default.useCallback(

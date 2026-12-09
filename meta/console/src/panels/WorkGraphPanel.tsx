@@ -461,6 +461,15 @@ export const __workGraphPanelTest = {
   groupWorkGraphTree,
   workGraphBlockersOf,
   workGraphEventSentence,
+  /// The choices the panel keeps for the page, put back to their defaults:
+  /// a row starts as a page that was just opened does.
+  resetPageMemory(): void {
+    workGraphViewModeMemory = null;
+    workGraphCriticalPathMemory = null;
+    workGraphFilterMemory = WORKGRAPH_DEFAULT_FILTER;
+    workGraphAllLinksMemory = false;
+    workGraphHiddenRelationsMemory = [];
+  },
 };
 
 // ── Rendering ────────────────────────────────────────────────────────────
@@ -943,8 +952,15 @@ export function WorkGraphPanel({
   // set alone says so, with the runtime's counts of the finished items.
   const finishedHeld = data.finishedHeld !== false;
   const model = React.useMemo(
-    () => buildWorkGraphModel({ items: data.items, edges: data.edges, attention: data.attention, readyItemIds: data.readyItemIds, finishedHeld }),
-    [data.items, data.edges, data.attention, data.readyItemIds, finishedHeld],
+    () => buildWorkGraphModel({
+      items: data.items,
+      edges: data.edges,
+      attention: data.attention,
+      readyItemIds: data.readyItemIds,
+      capturedAt: data.capturedAt,
+      finishedHeld,
+    }),
+    [data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld],
   );
   const blockers = React.useMemo(
     () => workGraphBlockersOf(data.items, data.edges),

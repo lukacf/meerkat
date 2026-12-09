@@ -147,7 +147,10 @@ import {
   workGraphMayRelease,
   workGraphConflictRefreshRequest,
 } from "./lib/workgraph-actions";
-import { readWorkGraphActivity, readWorkGraphPanel, type WorkGraphPanelRead, type WorkGraphPanelReadMemory } from "./lib/workgraph-read";
+import {
+  readWorkGraphActivity, readWorkGraphPanel, workGraphItemReadRefused,
+  type WorkGraphPanelRead, type WorkGraphPanelReadMemory,
+} from "./lib/workgraph-read";
 import { createWorkGraphRefreshSchedule, type WorkGraphRefreshSchedule } from "./lib/workgraph-refresh";
 import { createConsoleId } from "./lib/id";
 import {
@@ -1526,10 +1529,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const [memoryData, setMemoryData] = React.useState<MemoryPanelData>(emptyMemoryPanelData);
   const [workGraphData, setWorkGraphData] = React.useState<WorkGraphPanelData>(emptyWorkGraphPanelData);
   // What the WorkGraph reads remember between two of them: which panes asked
-  // for finished items, the item each pane has open, the ids the last read
-  // held, the counts of finished items with the working set they were read
-  // beside, and the ledger's event mark of the last read.
+  // for finished items, whether the newest read asked for their rows, the
+  // item each pane has open, the ids the last read held, the counts of
+  // finished items with the working set they were read beside, and the
+  // ledger's event mark of the last read.
   const workGraphFinishedWishesRef = React.useRef(new Map<string, boolean>());
+  const workGraphFinishedAskedRef = React.useRef(false);
   const workGraphKeptItemsRef = React.useRef(new Map<string, string>());
   const workGraphHeldIdsRef = React.useRef<ReadonlySet<string>>(new Set());
   const workGraphReadMemoryRef = React.useRef<WorkGraphPanelReadMemory | null>(null);
@@ -1543,6 +1548,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     memoryDetailRequestRef.current += 1;
     setMemoryData(emptyMemoryPanelData());
     setWorkGraphData(emptyWorkGraphPanelData());
+    workGraphFinishedAskedRef.current = false;
     workGraphHeldIdsRef.current = new Set();
     workGraphReadMemoryRef.current = null;
     workGraphEventMarkRef.current = undefined;
@@ -4803,16 +4809,22 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
-  /// `by` says who asked: a person (the refresh button, a change they made,
-  /// a panel they opened) or a signal that the ledger changed. A person's
-  /// refresh counts the finished items anew and reads the activity again
-  /// when it was asked for; a signal's reads the working set, and the counts
-  /// only when an item joined or left it.
-  const refreshWorkGraphData = React.useCallback((by: "person" | "signal" = "person") => panelRefreshFlight(`workgraph:${panelRuntimeKey}`, async () => {
+  /// `by` says what the refresh is for. A person's ("person": the refresh
+  /// button, a change they made, a panel they opened, a change of layout)
+  /// counts the finished items anew and reads the activity again when it
+  /// was asked for. One that is owed ("owed": a signal that the ledger
+  /// changed, a pane's wish for finished rows, an item a pane opened that is
+  /// not held) reads what it needs: the working set, the counts only when
+  /// an item joined or left it, and no activity.
+  const refreshWorkGraphData = React.useCallback((by: "person" | "owed" = "person") => panelRefreshFlight(`workgraph:${panelRuntimeKey}`, async () => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
     const startedAt = Date.now();
+    // Whether this read asks for the finished rows: while it stands, a pane
+    // that wishes for them is not read for again.
+    const finished = [...workGraphFinishedWishesRef.current.values()].some(Boolean);
+    workGraphFinishedAskedRef.current = finished;
     try {
       let read: WorkGraphPanelRead | null = null;
       let denied = false;
@@ -4835,8 +4847,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           )) as WorkGraphSnapshotResult | null,
           {
             limit: WORKGRAPH_SNAPSHOT_LIMIT,
-            finished: [...workGraphFinishedWishesRef.current.values()].some(Boolean),
-            counts: by === "signal" ? "changed" : "always",
+            finished,
+            counts: by === "owed" ? "changed" : "always",
             previous: workGraphReadMemoryRef.current,
             keep: [...workGraphKeptItemsRef.current.values()],
             readItem: async (id) => {
@@ -4848,15 +4860,19 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
                 )) as { item?: WorkGraphWireItem } | null;
                 return answer?.item ?? null;
               } catch (err) {
-                // An answered refusal (no such item for this caller) is the
-                // runtime's word; anything else is a read that failed.
-                if (jsonRpcErrorCode(err) === null) throw err;
-                return null;
+                // The WorkGraph's refusal of the item is the runtime's word
+                // that this caller is given no such item. Any other failure,
+                // answered or not (the WorkGraph unavailable, a gateway
+                // fault), says nothing about the item: the read failed.
+                if (workGraphItemReadRefused(err)) return null;
+                throw err;
               }
             },
           },
         );
       } catch (err) {
+        // The finished rows were not read: a wish for them reads again.
+        if (isCurrent()) workGraphFinishedAskedRef.current = false;
         // Access denied renders as "no access", never an empty graph.
         if (jsonRpcErrorCode(err) !== -32030) throw err;
         denied = true;
@@ -4921,17 +4937,21 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
-  workGraphSignalRefreshRef.current = () => refreshWorkGraphData("signal");
+  workGraphSignalRefreshRef.current = () => refreshWorkGraphData("owed");
   /// A pane says whether a person asked it for finished items (all of them,
-  /// or a goal's). Their rows are read while any pane asks, and no longer
-  /// once none does. A pane that closes says false.
+  /// or a goal's). A wish that appears is read for, unless the newest read
+  /// already asked for the finished rows: another pane wished first, or the
+  /// dock built this pane anew. A wish that goes reads nothing: the next
+  /// refresh asks for less by itself, and until then the rows that are held
+  /// are hidden by the pane. A pane that closes says false.
   const setWorkGraphWantsFinished = React.useCallback((want: boolean, pane: string) => {
     const wishes = workGraphFinishedWishesRef.current;
-    const before = [...wishes.values()].some(Boolean);
-    if (want) wishes.set(pane, true);
-    else wishes.delete(pane);
-    if (before === [...wishes.values()].some(Boolean)) return;
-    void refreshWorkGraphData().catch(() => {});
+    if (!want) {
+      wishes.delete(pane);
+      return;
+    }
+    wishes.set(pane, true);
+    if (!workGraphFinishedAskedRef.current) void refreshWorkGraphData("owed").catch(() => {});
   }, [refreshWorkGraphData]);
   /// A pane says which item a person has open in it. The reads keep that
   /// item among the items; one they do not hold yet (a link named it) is
@@ -4940,7 +4960,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const kept = workGraphKeptItemsRef.current;
     if (itemId) kept.set(pane, itemId);
     else kept.delete(pane);
-    if (itemId && !workGraphHeldIdsRef.current.has(itemId)) void refreshWorkGraphData().catch(() => {});
+    if (itemId && !workGraphHeldIdsRef.current.has(itemId)) void refreshWorkGraphData("owed").catch(() => {});
   }, [refreshWorkGraphData]);
 
   /// Filtered/paged panel/records query for the Records filter bar, the

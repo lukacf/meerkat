@@ -5,6 +5,7 @@ import {
   readWorkGraphActivity,
   readWorkGraphLedger,
   readWorkGraphPanel,
+  workGraphItemReadRefused,
   workGraphLedgerNotice,
 } from "./workgraph-read";
 
@@ -379,6 +380,42 @@ describe("readWorkGraphPanel, the item a person has open", () => {
     expect(second.kept).toEqual(["done"]);
   });
 
+  it("keeps the copy an earlier read by id gave when a later read of the item fails", async () => {
+    const ledger = ledgerOf();
+    const { read } = door(ledger);
+    const working = byId(ledger);
+    const first = await readWorkGraphPanel(read, { ...base, previous: null, keep: ["done"], readItem: working.readItem });
+    expect(first.kept).toEqual(["done"]);
+
+    // The read of the item fails: that says nothing about the item, so the
+    // copy the earlier read gave stays among the items.
+    const failing = byId(ledger, { fail: true });
+    const second = await readWorkGraphPanel(read, { ...base, previous: first.memory, keep: ["done"], readItem: failing.readItem });
+    expect(failing.asked).toEqual(["done"]);
+    expect(second.kept).toEqual([]);
+    expect(second.ledger.items.map((entry) => entry.id)).toEqual(["a", "b", "done"]);
+    expect([...(second.memory.unreadable ?? [])]).toEqual([]);
+    // It stays through a second failure, and a read that answers replaces it.
+    const third = await readWorkGraphPanel(read, { ...base, previous: second.memory, keep: ["done"], readItem: failing.readItem });
+    expect(third.ledger.items.map((entry) => entry.id)).toEqual(["a", "b", "done"]);
+    const changed = ledger.map((entry) => (entry.id === "done" ? { ...entry, revision: 9 } : entry));
+    const fourth = await readWorkGraphPanel(read, { ...base, previous: third.memory, keep: ["done"], readItem: byId(changed).readItem });
+    expect(fourth.kept).toEqual(["done"]);
+    expect(fourth.ledger.items.find((entry) => entry.id === "done")?.revision).toBe(9);
+
+    // The runtime's refusal is its word about the item: the copy goes.
+    const refusing = async () => null;
+    const fifth = await readWorkGraphPanel(read, { ...base, previous: fourth.memory, keep: ["done"], readItem: refusing });
+    expect(fifth.ledger.items.map((entry) => entry.id)).toEqual(["a", "b"]);
+    expect([...(fifth.memory.unreadable ?? [])]).toEqual(["done"]);
+
+    // A copy nobody asks for any longer is not carried either.
+    const sixth = await readWorkGraphPanel(read, { ...base, previous: fourth.memory, keep: [], readItem: failing.readItem });
+    expect(sixth.ledger.items.map((entry) => entry.id)).toEqual(["a", "b"]);
+    const seventh = await readWorkGraphPanel(read, { ...base, previous: sixth.memory, keep: ["done"], readItem: failing.readItem });
+    expect(seventh.ledger.items.map((entry) => entry.id)).toEqual(["a", "b"]);
+  });
+
   it("keeps an item the page of every status lacks as well", async () => {
     // Three finished items updated most recently, and a page of two.
     const ledger = [item("new-1", "completed"), item("new-2", "completed"), item("old", "completed"), item("open")];
@@ -388,6 +425,42 @@ describe("readWorkGraphPanel, the item a person has open", () => {
     expect(asked).toEqual(["old"]);
     expect(result.ledger.items.map((entry) => entry.id).sort()).toEqual(["new-1", "new-2", "old", "open"]);
     expect(result.ledger.finishedHeld).toBe(true);
+  });
+});
+
+describe("workGraphItemReadRefused", () => {
+  /// An error as the console transport throws it for an answered JSON-RPC error.
+  const answered = (code: number, data?: Record<string, unknown>) =>
+    Object.assign(new Error("answered"), { rpcError: { code, message: "answered", ...(data ? { data } : {}) } });
+
+  it("takes the WorkGraph's own refusal as its word that the item is not there for this caller", () => {
+    // What the door answers an id no item holds, and an item the caller is
+    // not shown: one answer for both.
+    const detail = "work item work_1 not found in realm 'realm-1' namespace 'default'";
+    expect(workGraphItemReadRefused(answered(-32000, { kind: "workgraph_error", detail }))).toBe(true);
+    // No access to the WorkGraph at all.
+    expect(workGraphItemReadRefused(answered(-32030, { kind: "access_denied" }))).toBe(true);
+  });
+
+  it("takes every other answered error, and a failure with no answer, as a read that failed", () => {
+    const failures: unknown[] = [
+      // A gateway fault shares the code and has another kind, or none.
+      answered(-32000),
+      answered(-32000, { kind: "internal" }),
+      answered(-32000, { detail: "work item work_1 not found" }),
+      // The WorkGraph is not there to ask.
+      answered(-32041, { kind: "workgraph_unavailable" }),
+      answered(-32601),
+      answered(-32603),
+      answered(-32602, { kind: "workgraph_error" }),
+      // No answer: the transport failed.
+      new Error("Failed to fetch"),
+      Object.assign(new Error("bad gateway"), { httpStatus: 502 }),
+      null,
+      undefined,
+      "work item work_1 not found",
+    ];
+    for (const failure of failures) expect(workGraphItemReadRefused(failure), String(failure)).toBe(false);
   });
 });
 

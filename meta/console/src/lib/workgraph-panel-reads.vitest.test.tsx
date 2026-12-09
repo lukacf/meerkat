@@ -1,8 +1,9 @@
 import React from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ConsoleApp } from "../ConsoleApp";
+import { __workGraphPanelTest } from "../panels/WorkGraphPanel";
 import { CONSOLE_RPC_METHODS } from "./contract";
 import {
   createTwoRootGateway, ensureAbortSignalAny,
@@ -70,9 +71,22 @@ function pushSignals(gateway: TwoRootGateway, turn: string, count: number) {
   }
 }
 
+/** The dock panes that show the WorkGraph panel, by pane id. */
+const workGraphPanes = () => screen.getAllByTestId("workgraph-panel")
+  .map((node) => node.closest('[data-testid^="pane:"]')?.getAttribute("data-testid")?.slice("pane:".length) ?? "");
+
+/** A person asks for finished items, and their rows are shown. */
+async function showFinished() {
+  await act(async () => { fireEvent.click(screen.getByTestId("workgraph-show-finished")); });
+  await waitFor(() => expect(screen.getByTestId("workgraph-panel-item:work-dropped")).toBeTruthy());
+  await settle(300);
+}
+
 let restoreAbortSignal = () => {};
 beforeEach(() => {
   restoreAbortSignal = ensureAbortSignalAny();
+  // The panel keeps a person's choices for the page: each row is a new page.
+  __workGraphPanelTest.resetPageMemory();
   vi.stubGlobal("localStorage", window.localStorage);
   window.localStorage.clear();
   window.sessionStorage.clear();
@@ -157,6 +171,22 @@ describe("what the docked WorkGraph panel reads", () => {
     expect(screen.getByTestId("workgraph-scope").textContent).toContain("4 items, finished ones included");
   }, 20_000);
 
+  it("reads the finished rows and nothing beside them when a person asks, also after the activity was read", async () => {
+    const gateway = gatewayWithLedger();
+    await dockWorkGraph(gateway);
+    await act(async () => { fireEvent.click(screen.getByTestId("workgraph-activity-read")); });
+    await waitFor(() => expect(eventReads(gateway).length).toBe(1));
+    await settle(300);
+    gateway.clear();
+
+    await showFinished();
+    // One read, of the rows a person asked for. The finished items are not
+    // counted (the rows say), and the activity is not read again: the
+    // refresh button reads it anew, a pane's wish does not.
+    expect(snapshots(gateway).map((read) => [read.include_terminal, read.limit])).toEqual([[true, 1000]]);
+    expect(eventReads(gateway)).toEqual([]);
+  }, 20_000);
+
   it("reads the ledger's events when a person opens an item, and not again on a signal", async () => {
     const gateway = gatewayWithLedger();
     await dockWorkGraph(gateway);
@@ -185,4 +215,146 @@ describe("what the docked WorkGraph panel reads", () => {
     // The read starts behind the mark the items' read gave.
     expect(typeof params(eventReads(gateway)[0]).limit).toBe("number");
   }, 20_000);
+});
+
+describe("what a WorkGraph pane that closes or is rebuilt reads, with finished items shown", () => {
+  /// What each request for items asked for.
+  const asked = (gateway: TwoRootGateway) => snapshots(gateway).map((read) => [read.include_terminal, read.limit]);
+
+  it("asks the gateway for nothing when the pane closes", async () => {
+    const gateway = gatewayWithLedger();
+    await dockWorkGraph(gateway);
+    await showFinished();
+    gateway.clear();
+
+    await act(async () => { fireEvent.click(screen.getByTestId(`pane-close:${workGraphPanes()[0]}`)); });
+    await settle(1500);
+    expect(screen.queryByTestId("workgraph-panel")).toBeNull();
+    // The pane took its wish for finished rows with it, and nobody is left
+    // to read for.
+    expect(asked(gateway)).toEqual([]);
+  }, 20_000);
+
+  it("reads what is on screen once when a split rebuilds the pane, and nothing for its wish", async () => {
+    const gateway = gatewayWithLedger();
+    await dockWorkGraph(gateway);
+    await showFinished();
+    const before = screen.getByTestId("workgraph-panel");
+    gateway.clear();
+
+    // A split makes a second pane of the panel, and the dock builds the
+    // first anew: the old pane's wish goes and two new ones come.
+    await act(async () => { fireEvent.click(screen.getByTestId(`pane-split-right:${workGraphPanes()[0]}`)); });
+    await settle(1500);
+    const panes = screen.getAllByTestId("workgraph-panel");
+    expect(panes.length).toBe(2);
+    expect(panes.includes(before)).toBe(false);
+    // The console refreshes what is on screen when the layout changes: one
+    // read of the items, finished ones included. No wish read anything.
+    expect(asked(gateway)).toEqual([[true, 1000]]);
+    for (const pane of panes) expect(within(pane).getByTestId("workgraph-panel-item:work-dropped")).toBeTruthy();
+
+    // One of the two closes and the dock builds the other anew: again the
+    // one read of a changed layout.
+    gateway.clear();
+    await act(async () => { fireEvent.click(screen.getByTestId(`pane-close:${workGraphPanes()[1]}`)); });
+    await settle(1500);
+    expect(screen.getAllByTestId("workgraph-panel").length).toBe(1);
+    expect(asked(gateway)).toEqual([[true, 1000]]);
+    expect(screen.getByTestId("workgraph-panel-item:work-dropped")).toBeTruthy();
+  }, 30_000);
+
+  it("reads the finished rows once for two panes, and reads less by itself once no pane shows them", async () => {
+    const gateway = gatewayWithLedger();
+    await dockWorkGraph(gateway);
+    await act(async () => { fireEvent.click(screen.getByTestId(`pane-split-right:${workGraphPanes()[0]}`)); });
+    await settle(1500);
+    const [first, second] = screen.getAllByTestId("workgraph-panel");
+    const shows = (pane: HTMLElement) => within(pane).queryByTestId("workgraph-panel-item:work-dropped") !== null;
+    const toggle = async (pane: HTMLElement) => {
+      await act(async () => { fireEvent.click(within(pane).getByTestId("workgraph-show-finished")); });
+      await settle(1200);
+    };
+    gateway.clear();
+
+    // The first pane asks for finished items: one read of every status.
+    await toggle(first);
+    expect(asked(gateway)).toEqual([[true, 1000]]);
+    expect([shows(first), shows(second)]).toEqual([true, false]);
+    // The second pane asks too: the rows are held, nothing is read.
+    await toggle(second);
+    expect(asked(gateway)).toEqual([[true, 1000]]);
+    expect([shows(first), shows(second)]).toEqual([true, true]);
+
+    // One pane hides them, then the other: no read either time. The rows
+    // are hidden from what is held.
+    gateway.clear();
+    await toggle(first);
+    await toggle(second);
+    expect(asked(gateway)).toEqual([]);
+    expect([shows(first), shows(second)]).toEqual([false, false]);
+
+    // The next refresh a signal owes reads the working set, and counts the
+    // finished items it no longer reads.
+    await act(async () => { pushSignals(gateway, "turn-less", 3); });
+    await waitFor(() => expect(itemReads(gateway).length).toBe(1), { timeout: 8000 });
+    await settle(400);
+    expect(itemReads(gateway)[0].include_terminal).toBeUndefined();
+    expect(countReads(gateway).length).toBe(2);
+    expect(within(first).getByTestId("workgraph-scope").textContent).toContain("2 finished items hidden");
+  }, 40_000);
+});
+
+describe("an item that finished while its drawer is open", () => {
+  it("stays through a failed read of it, and goes when the WorkGraph refuses it", async () => {
+    const gateway = gatewayWithLedger();
+    await dockWorkGraph(gateway);
+    await act(async () => { fireEvent.click(screen.getByTestId("workgraph-panel-item:work-moving")); });
+    await screen.findByTestId("workgraph-drawer");
+    const byId = () => gateway.calls("meta/workgraph/get").length;
+    expect(byId()).toBe(0);
+    /// A signal that the ledger changed, once the floor behind the last read has passed.
+    const signal = async (turn: string) => {
+      await settle(2200);
+      await act(async () => { pushSignals(gateway, turn, 3); });
+    };
+
+    // The item is completed: it left the working set, and the refresh
+    // reads it by its id.
+    gateway.set({ workGraph: {
+      launch: LEDGER.map((item) => (item.id === "work-moving" ? { ...item, status: "completed", revision: 4 } : { ...item })),
+      hosted: [],
+    } });
+    await signal("turn-finished");
+    await waitFor(() => expect(byId()).toBe(1), { timeout: 8000 });
+    await waitFor(() => expect(screen.getByTestId("workgraph-drawer").textContent).toContain("Completed"));
+
+    // A gateway fault on the read of the item says nothing about the item:
+    // the drawer stays as it was.
+    gateway.set({ workGraphItemReadFault: { code: -32000, message: "internal error" } });
+    await signal("turn-fault");
+    await waitFor(() => expect(byId()).toBe(2), { timeout: 8000 });
+    await settle(400);
+    expect(screen.getByTestId("workgraph-drawer").textContent).toContain("Measure the export job");
+
+    // So does the WorkGraph being unavailable for that read.
+    gateway.set({ workGraphItemReadFault: { code: -32041, message: "workgraph unavailable", data: { kind: "workgraph_unavailable" } } });
+    await signal("turn-unavailable");
+    await waitFor(() => expect(byId()).toBe(3), { timeout: 8000 });
+    await settle(400);
+    expect(screen.getByTestId("workgraph-drawer").textContent).toContain("Measure the export job");
+
+    // The WorkGraph refuses the item (it holds none for this person): the
+    // drawer closes, and the item is not asked for again.
+    const detail = "work item work-moving not found in realm 'realm-1' namespace 'default'";
+    gateway.set({ workGraphItemReadFault: { code: -32000, message: detail, data: { kind: "workgraph_error", detail } } });
+    await signal("turn-refused");
+    await waitFor(() => expect(screen.queryByTestId("workgraph-drawer")).toBeNull(), { timeout: 8000 });
+    expect(byId()).toBe(4);
+    const reads = itemReads(gateway).length;
+    await signal("turn-after");
+    await waitFor(() => expect(itemReads(gateway).length).toBeGreaterThan(reads), { timeout: 8000 });
+    await settle(400);
+    expect(byId()).toBe(4);
+  }, 90_000);
 });

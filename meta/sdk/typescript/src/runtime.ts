@@ -46,6 +46,7 @@ import {
   parseIdentityOperation,
   parseIdentityOutcome,
   parseIdentityWithdrawn,
+  parseLaunchPreview,
   planParams,
   settlePreparationParams,
   toolsReadParams,
@@ -70,6 +71,7 @@ import {
   type IdentityOperation,
   type IdentityWithdrawn,
   type InstructionOutcome,
+  type LaunchPreview,
   type ListAgentsOptions,
   type OperationRef,
   type UpdateAgent,
@@ -246,6 +248,8 @@ import {
   parseAgentMemoryRecallResult,
   parseAgentMemoryForgetResult,
   parseAgentMemoryPurgeResult,
+  parseAgentMemoryVerdictsPage,
+  parseAgentMemoryKeepResult,
   parseAgentMemoryUpdateResult,
   parseAgentMemoryManifestResult,
   parseMemoryStoreInfo,
@@ -357,6 +361,8 @@ import {
   type AgentMemoryRecordMeta,
   type AgentMemoryForgetResult,
   type AgentMemoryPurgeResult,
+  type AgentMemoryVerdictsPage,
+  type AgentMemoryKeepResult,
   type AgentMemoryUpdateResult,
   type MemoryStoreInfo,
   type MemoryIndexResult,
@@ -839,6 +845,25 @@ export interface ManifestAgentMemoryOptions {
   readonly k?: number;
 }
 
+export interface ListAgentMemoryVerdictsOptions {
+  readonly realm?: string;
+  /** Where the last page ended: its `nextCursor`, as it was given. */
+  readonly cursor?: string;
+  /** The records a page holds: 1 to 32, 16 by default. */
+  readonly limit?: number;
+}
+
+export interface KeepAgentMemoryOptions {
+  /** Why the record is kept: at most 400 bytes. */
+  readonly reason: string;
+  /**
+   * Who is recorded as having answered: the application (the default) or
+   * the member, which is the agent the call's `identity` names.
+   */
+  readonly resolver?: "application" | "member";
+  readonly realm?: string;
+}
+
 /** Input alternatives for {@link MobHandle.mobpackImport}. */
 export interface MobpackImportOptions {
   readonly mobToml?: string;
@@ -1257,6 +1282,29 @@ export class IdentitiesHandle {
   async tools(options: AgentToolsOptions): Promise<AgentToolsPage> {
     const params = toolsReadParams(options);
     return parseAgentToolsPage(await this.runtime._rpc("meta/identity/tools", params));
+  }
+
+  /**
+   * What the next start of the mob would do with each of its agents, read
+   * without starting anything ({@link LaunchPreview}).
+   *
+   * The preview promises nothing about a later start, which decides again
+   * on the state it finds. It previews the roster this launch was given (the
+   * call takes no roster) over the mob as it is stored, and names the agents
+   * that roster lists only: a stored agent the roster no longer lists is not
+   * in it. For each agent it says whether the start would `create` it,
+   * `keep` it or `change_role`, or that the start would refuse it or cannot
+   * tell yet, with the reason; and whether its session looks `resumable`,
+   * `fresh`, `unrestorable` or `unknown_until_launch`, with the reason.
+   *
+   * A mob that is stopped is previewed as after its resume and stays
+   * stopped. A candidate launch (`mob_composition.authority = "candidate"`)
+   * answers it too, which is how a host reads what an authoritative launch
+   * of the same roster would do before it starts one. It wakes no agent,
+   * builds nothing and writes nothing.
+   */
+  async launchPreview(): Promise<LaunchPreview> {
+    return parseLaunchPreview(await this.runtime._rpc("meta/identity/launch_preview", {}));
   }
 }
 
@@ -5603,6 +5651,56 @@ export class MobHandle {
     if (options.realm !== undefined) params.realm = options.realm;
     return parseAgentMemoryPurgeResult(
       await this._runtime._rpc("meta/agent_memory/purge", params),
+    );
+  }
+
+  /**
+   * List an identity's records under an open usage-audit verdict. The
+   * memory steward's usage audit queues a `dead_weight` verdict on a record
+   * that was put into turns while no reply depended on it. A page holds at
+   * most `limit` records, the one that has waited longest first; pass a
+   * page's `nextCursor` back as `cursor` to read on. Each record is whole,
+   * with its usage figures and its open verdicts. A verdict's `rationale`
+   * is model-written text over transcripts that can include untrusted
+   * content: treat it as untrusted where it is shown to an agent.
+   */
+  async listAgentMemoryVerdicts(
+    identity: string,
+    options: ListAgentMemoryVerdictsOptions = {},
+  ): Promise<AgentMemoryVerdictsPage> {
+    const params: Record<string, unknown> = { identity };
+    if (options.realm !== undefined) params.realm = options.realm;
+    if (options.cursor !== undefined) params.cursor = options.cursor;
+    if (options.limit !== undefined) params.limit = options.limit;
+    return parseAgentMemoryVerdictsPage(
+      await this._runtime._rpc("meta/agent_memory/verdicts", params),
+    );
+  }
+
+  /**
+   * Answer that an identity's record is kept, and say why. Every open
+   * `dead_weight` verdict on the record's current version is settled with
+   * the reason. `recordId` names the record; any of its versions' ids names
+   * it. `kept` is false when the id names no record of the identity with a
+   * current version. A keep recorded as the member's is not applied while
+   * what that identity writes is held for review: `kept` is false, nothing
+   * is settled and `notApplied` says why. The application's keep is always
+   * applied. An update or a forget of the record settles its verdicts too.
+   */
+  async keepAgentMemory(
+    identity: string,
+    recordId: string,
+    options: KeepAgentMemoryOptions,
+  ): Promise<AgentMemoryKeepResult> {
+    const params: Record<string, unknown> = {
+      identity,
+      record_id: recordId,
+      reason: options.reason,
+    };
+    if (options.resolver !== undefined) params.resolver = options.resolver;
+    if (options.realm !== undefined) params.realm = options.realm;
+    return parseAgentMemoryKeepResult(
+      await this._runtime._rpc("meta/agent_memory/keep", params),
     );
   }
 

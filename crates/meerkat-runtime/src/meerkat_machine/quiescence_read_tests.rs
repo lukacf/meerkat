@@ -240,8 +240,8 @@ async fn a_poll_inside_a_write_hold_of_the_session_map_asks_again() {
     assert!(read.is_quiet(), "{read:#?}");
 }
 
-/// The same for the operations registry, whose lock a terminal transition
-/// holds for writing across its persist: the read answers the typed busy,
+/// The same for the operations registry, whose lock a writer holds while
+/// it applies or commits a transition: the read answers the typed busy,
 /// and the rows' polling helper asks again until the hold is gone.
 #[tokio::test]
 async fn a_poll_inside_a_write_hold_of_the_operations_registry_asks_again() {
@@ -366,9 +366,9 @@ async fn a_write_hold_of_the_operations_registry_past_the_wait_answers_busy_at_t
 
 /// A WRITE HOLD OF THE OPERATIONS REGISTRY SHORTER THAN THE WAITING READ'S
 /// WAIT IS WAITED OUT. Another thread holds the registry for writing, as a
-/// terminal transition does across its persist, from before the read
-/// starts until a tenth of the read's wait after it. The read answers the
-/// session's own word, and it answers it after the hold.
+/// writer does while it applies or commits a transition, from before the
+/// read starts until a tenth of the read's wait after it. The read answers
+/// the session's own word, and it answers it after the hold.
 #[tokio::test]
 async fn a_write_hold_of_the_operations_registry_shorter_than_the_wait_is_waited_out() {
     let bound = quiescence_read::OPERATIONS_REGISTRY_READ_WAIT;

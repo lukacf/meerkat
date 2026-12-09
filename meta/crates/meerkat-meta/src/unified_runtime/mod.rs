@@ -611,11 +611,18 @@ pub struct UnifiedRuntimeCore {
     gating_persistence: tokio::sync::Mutex<Option<GatingPersistence>>,
 }
 
-/// The gating owner's state kept in the realm's metadata store, and the task
-/// that writes it after every gating change.
-struct GatingPersistence {
-    persistence: Arc<crate::gating_persistence::GatingStatePersistence>,
-    task: Option<JoinHandle<()>>,
+/// What the composition does with the gating owner's state, once it was asked
+/// to keep it (`keep_gating_state_in_realm`).
+enum GatingPersistence {
+    /// Kept in the realm's metadata store: the state's writer, and the task
+    /// that writes it after every gating change.
+    Kept {
+        persistence: Arc<crate::gating_persistence::GatingStatePersistence>,
+        task: Option<JoinHandle<()>>,
+    },
+    /// Read from the realm's metadata store and never written: the launch
+    /// does not speak for its composition.
+    ReadOnly,
 }
 
 enum MobEventIngress {
@@ -1120,6 +1127,14 @@ impl UnifiedRuntime {
         // the host's module runtime too: what that keeps under a mob's id is
         // released when a mob is created under the id.
         let console_log_store: Arc<dyn ConsoleLogStore> = Arc::new(InMemoryConsoleLogStore::new());
+        // A launch that does not speak for its composition gives and
+        // records no gating answer: its gating owner is frozen before
+        // anything can reach it. It shows the gating state it is restored
+        // from, where the composition keeps one, and changes none of it.
+        let mut module_runtime = module_runtime;
+        if !mob_runtime.speaks_for_composition() {
+            module_runtime.freeze_gating();
+        }
         let module_runtime = Arc::new(tokio::sync::Mutex::new(module_runtime));
         // The host's record of the register's host facts: a candidate
         // launch declares nothing and writes nothing. The record keeps the
@@ -5901,17 +5916,20 @@ async fn run_mob_events_subscription_since(
         },
     };
 
-    // A launch that does not speak for its composition installs no follower
-    // of the ends of private members: once it has only held one, it writes
-    // the cursor no further, so the launch that does speak is shown that
-    // event again at its next start.
-    let mut cursor_kept_for_a_held_end = false;
+    // A launch that does not speak for its composition (a candidate) is
+    // shown the mob's events and moves nothing with them in the metadata
+    // store, which is the store of the launch that does. It writes its
+    // event cursor for none of them, so that launch is shown each of them
+    // at its next start: the end of a member private to a person, which a
+    // candidate only holds, among them. And it releases no idle-retire
+    // opt-in: that launch's own pump releases it when it is shown the event.
+    let mut cursor_left_logged = false;
     while let Some(event) = subscription.event_rx.recv().await {
         let envelope = store.project_mob_event(&event).await;
         // Idle-retire opt-ins follow the members they were set for: a
         // retirement from ANY surface (hand retire, operator retire, reset,
         // destroy) releases the opt-in bound to exactly the retired session.
-        if let Some(overrides) = idle_retire_overrides.as_ref() {
+        if speaks_for_composition && let Some(overrides) = idle_retire_overrides.as_ref() {
             overrides.observe_mob_event(&mob_id, &event).await;
         }
         // The end of a member's seat asks the carrier of work orders
@@ -5922,20 +5940,20 @@ async fn run_mob_events_subscription_since(
         // held for the composition's follower, before the cursor moves past
         // the event: a durable cursor shows the event again after a stop in
         // between.
-        let held = private_owners
+        let _held = private_owners
             .observe_mob_event_since(&handle, &event, &admitted_at_start)
             .await;
-        if held && !speaks_for_composition && !cursor_kept_for_a_held_end {
-            cursor_kept_for_a_held_end = true;
-            tracing::info!(
-                mob_id = %mob_id,
-                cursor = envelope.cursor,
-                "mob_events subscription: this launch does not speak for its composition and \
-                 follows no end of a member private to a person; its cursor stays before the \
-                 first such end"
-            );
-        }
-        if cursor_kept_for_a_held_end {
+        if !speaks_for_composition {
+            if !cursor_left_logged {
+                cursor_left_logged = true;
+                tracing::warn!(
+                    mob_id = %mob_id,
+                    cursor = envelope.cursor,
+                    "candidate launch census: the mob event cursor is not written; the events \
+                     this launch is shown, from this one on, are shown again to the \
+                     authoritative launch at its next start"
+                );
+            }
             continue;
         }
         if let Err(err) = persistent_metadata

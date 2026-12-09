@@ -86,14 +86,22 @@ async fn one_history_pass(authority: CompositionAuthority) -> Pass {
 /// candidate launch, whoever asked for it: the frames of a session's history
 /// and the session's position are the authoritative launch's to write, into
 /// the log it runs from. The same pass for the launch that speaks for the
-/// composition reads the session's history.
+/// composition reads the session's history once, writes the session's
+/// position and leaves the history's frames in the log: that is what the
+/// candidate's pass leaves undone.
 #[tokio::test]
 async fn a_session_history_pass_reads_and_writes_nothing_for_a_candidate_launch() {
     let of_the_launch_that_speaks = one_history_pass(CompositionAuthority::Authoritative).await;
-    assert!(
-        of_the_launch_that_speaks.history_reads > 0,
-        "control: the pass of the launch that speaks reads the session's history: \
-         {of_the_launch_that_speaks:?}"
+    assert_eq!(
+        of_the_launch_that_speaks,
+        Pass {
+            ended_ok: true,
+            history_reads: 1,
+            positions_written: 1,
+            frames: 2,
+        },
+        "control: the pass of the launch that speaks reads the session's history and writes \
+         its position and its frames"
     );
 
     let of_the_candidate = one_history_pass(CompositionAuthority::NonAuthoritative).await;

@@ -1392,7 +1392,7 @@ async fn an_app_result_whose_host_data_uses_a_reserved_key_is_answered_with_a_to
 #[tokio::test]
 async fn an_app_result_whose_host_data_nests_past_the_bound_is_answered_with_a_tool_error() {
     /// The deepest nesting of arrays and objects that is taken.
-    const NESTING_BOUND: usize = 96;
+    const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
 
     /// Metadata whose arrays and objects nest `depth` deep.
     fn meta_nested(depth: usize) -> serde_json::Value {

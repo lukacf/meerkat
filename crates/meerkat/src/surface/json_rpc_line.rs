@@ -1,14 +1,16 @@
 //! A JSON-RPC line refused where it entered a surface, before the surface
 //! parsed it, because it uses an object key the JSON layer reserves for
-//! itself ([`meerkat_core::ReservedJsonKey`]).
+//! itself or nests arrays and objects deeper than a value is kept
+//! ([`meerkat_core::JsonEntryFault`]).
 //!
 //! A surface that reads JSON-RPC lines asks [`RefusedJsonRpcLine::of`] for
 //! each line it read and, for a refused line, writes
 //! [`RefusedJsonRpcLine::answer`] where there is one. What answers the line
 //! is read from it by a probe that reads its `id` and whether it has a
-//! `method`, and skips every other member without building a value of it.
+//! `method`, and skips every other member without building a value of it,
+//! however deep that member nests.
 
-use meerkat_core::ReservedJsonKey;
+use meerkat_core::JsonEntryFault;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -60,20 +62,23 @@ pub enum RefusedJsonRpcLineKind {
     Unreadable,
 }
 
-/// A JSON-RPC line refused for a reserved JSON key. It holds the line's id
-/// and kind, and nothing else of the line.
+/// A JSON-RPC line refused for a reserved JSON key or for its nesting. It
+/// holds the line's id and kind, and nothing else of the line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RefusedJsonRpcLine {
     id: Option<Value>,
     kind: RefusedJsonRpcLineKind,
-    refusal: ReservedJsonKey,
+    refusal: JsonEntryFault,
 }
 
 impl RefusedJsonRpcLine {
     /// The refusal of `line`: `Some` when the line uses a key that begins
-    /// with `$serde_json::private::`, wherever the key stands.
+    /// with `$serde_json::private::`, wherever the key stands, or when its
+    /// arrays and objects nest deeper than
+    /// [`meerkat_core::MAX_JSON_NESTING`], counted from the line's own
+    /// root.
     pub fn of(line: &str) -> Option<Self> {
-        let refusal = ReservedJsonKey::in_json_text(line)?;
+        let refusal = JsonEntryFault::in_json_text(line)?;
         let (id, kind) = match serde_json::from_str::<LineProbe>(line) {
             Ok(probe) => {
                 let id = probe.id.map(|id| match id {
@@ -236,7 +241,7 @@ mod tests {
     #[test]
     fn a_line_nested_past_the_bound_is_refused_under_its_own_id() {
         /// The deepest nesting of arrays and objects that is taken.
-        const NESTING_BOUND: usize = 96;
+        const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
 
         /// A request line that nests `depth` deep: the line's object and
         /// arrays in its params.

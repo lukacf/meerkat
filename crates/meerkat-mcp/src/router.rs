@@ -5611,11 +5611,13 @@ impl AgentToolDispatcher for McpRouter {
                 // The host data is the server's: its definition, its result
                 // and its view. A value in it with a key the JSON layer
                 // reserves for itself would not be read back as it was
-                // written once it is kept with the tool result, so the call
-                // is answered with a tool error and nothing of it is kept.
+                // written once it is kept with the tool result, and host
+                // data nested deeper than a value is kept could be written
+                // into a message that cannot be read back, so the call is
+                // answered with a tool error and nothing of it is kept.
                 if let Some(found) = host_invocation
                     .as_ref()
-                    .and_then(meerkat_core::ReservedJsonKey::in_json_value)
+                    .and_then(meerkat_core::JsonEntryFault::in_json_value)
                 {
                     return Err(McpError::ProtocolError {
                         message: format!(

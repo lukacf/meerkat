@@ -1,25 +1,30 @@
 //! The door's refusal of a request whose body uses an object key the JSON
-//! layer reserves for itself.
+//! layer reserves for itself, or nests arrays and objects deeper than a
+//! value is kept.
 //!
 //! In front of every route's handler, the body of a request is walked as
-//! its sender wrote it for a key that begins with `$serde_json::private::`,
-//! before any handler parses it ([`meerkat_core::ReservedJsonKey`]). Such a
-//! request is refused, whatever the route and wherever the key stands, and
-//! nothing of it reaches a handler. Every free value a request carries (an
-//! event's payload, an app context, an output schema, a tool definition's
-//! schema, a schedule's payload, a flow's parameters) is covered by this
-//! one walk.
+//! its sender wrote it, before any handler parses it
+//! ([`meerkat_core::JsonEntryFault`]): for a key that begins with
+//! `$serde_json::private::`, and for arrays and objects nested deeper than
+//! [`meerkat_core::MAX_JSON_NESTING`]. Such a request is refused, whatever
+//! the route and wherever the key or the nesting stands, and nothing of it
+//! reaches a handler. Every free value a request carries (an event's
+//! payload, an app context, an output schema, a tool definition's schema, a
+//! schedule's payload, a flow's parameters) is covered by this one walk.
+//! The depth is that of the body from its own root. The walk reads bytes,
+//! so a body that is no JSON is walked like any other: one that opens more
+//! brackets outside a string than the bound is refused for its nesting.
 //!
 //! A body within [`REQUEST_BODY_LIMIT`] is read whole and walked, and one
-//! with such a key is answered `400` in the server's error envelope. A
+//! with such a fault is answered `400` in the server's error envelope. A
 //! longer body is passed on whole, as it was read: under the default body
 //! limit its route answers it as too large and reads no further. Where a
 //! host raises that limit over the router, the rest of the body is walked
-//! as the handler's reading asks for it, and a reserved key anywhere in it
-//! ends the body with an error: the handler's reading of the body fails
-//! (`400`, with the refusal's words as plain text) and the handler does not
-//! run. So no handler is handed a body with such a key, however long the
-//! body and whatever stands in front of the key.
+//! as the handler's reading asks for it, and a fault anywhere in it ends
+//! the body with an error: the handler's reading of the body fails (`400`,
+//! with the refusal's words as plain text) and the handler does not run. So
+//! no handler is handed a body with such a fault, however long the body and
+//! whatever stands in front of the fault.
 //!
 //! The walk is one layer over the router, and a layer of their own for the
 //! two webhook routes, inside their secret check: a webhook request without
@@ -33,7 +38,7 @@ use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures::{Stream, StreamExt};
-use meerkat_core::{ReservedJsonKey, ReservedJsonKeyWalk};
+use meerkat_core::{JsonEntryFault, JsonEntryWalk};
 
 use crate::ApiError;
 
@@ -42,12 +47,12 @@ use crate::ApiError;
 /// another). A body within it is refused or passed on as a whole.
 pub(crate) const REQUEST_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
-/// A request body that uses a reserved JSON key. Its text is the refusal a
-/// caller reads.
+/// A request body that is not taken for a reserved JSON key or for its
+/// nesting. Its text is the refusal a caller reads.
 #[derive(Debug)]
-struct ReservedKeyInBody(ReservedJsonKey);
+struct FaultInBody(JsonEntryFault);
 
-impl fmt::Display for ReservedKeyInBody {
+impl fmt::Display for FaultInBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -57,10 +62,10 @@ impl fmt::Display for ReservedKeyInBody {
     }
 }
 
-impl std::error::Error for ReservedKeyInBody {}
+impl std::error::Error for FaultInBody {}
 
-/// Refuse a request whose body uses a reserved JSON key, before its route's
-/// handler runs.
+/// Refuse a request whose body uses a reserved JSON key or nests too deep,
+/// before its route's handler runs.
 pub(crate) async fn refuse_reserved_json_keys(request: Request, next: Next) -> Response {
     let (parts, body) = request.into_parts();
     let mut stream = body.into_data_stream();
@@ -74,9 +79,8 @@ pub(crate) async fn refuse_reserved_json_keys(request: Request, next: Next) -> R
             }
             None => {
                 // The whole body: walked before any handler parses it.
-                if let Some(found) = ReservedJsonKey::in_request_bytes(&head) {
-                    return ApiError::BadRequest(ReservedKeyInBody(found).to_string())
-                        .into_response();
+                if let Some(found) = JsonEntryFault::in_request_bytes(&head) {
+                    return ApiError::BadRequest(FaultInBody(found).to_string()).into_response();
                 }
                 return next.run(Request::from_parts(parts, Body::from(head))).await;
             }
@@ -95,7 +99,7 @@ enum LongerBody {
     /// goes on; then the rest is, piece by piece.
     Rest {
         unwalked_head: Option<Bytes>,
-        walk: ReservedJsonKeyWalk,
+        walk: JsonEntryWalk,
         rest: BodyDataStream,
     },
     /// The body ended, or was ended.
@@ -110,10 +114,10 @@ enum LongerBody {
 /// as it did before; nothing more is read or walked. A reader that goes on
 /// (a host raised the limit) is handed nothing further, and is not told
 /// that the body ended, before the walk has read everything in front of
-/// that place: a reserved key ends the body with an error in the place of
+/// that place: a fault ends the body with an error in the place of
 /// the piece that would follow. A handler whose extractor reads the body to
 /// its end, as every handler of this server does, is therefore never handed
-/// a body with such a key.
+/// a body with such a fault.
 fn longer_body(
     head: Bytes,
     rest: BodyDataStream,
@@ -124,7 +128,7 @@ fn longer_body(
                 Ok(head.clone()),
                 LongerBody::Rest {
                     unwalked_head: Some(head),
-                    walk: ReservedJsonKeyWalk::new(),
+                    walk: JsonEntryWalk::new(),
                     rest,
                 },
             )),
@@ -134,17 +138,13 @@ fn longer_body(
                 mut rest,
             } => {
                 if let Some(found) = unwalked_head.and_then(|head| walk.feed(&head)) {
-                    return Some((
-                        Err(BoxError::from(ReservedKeyInBody(found))),
-                        LongerBody::Done,
-                    ));
+                    return Some((Err(BoxError::from(FaultInBody(found))), LongerBody::Done));
                 }
                 match rest.next().await {
                     Some(Ok(piece)) => match walk.feed(&piece) {
-                        Some(found) => Some((
-                            Err(BoxError::from(ReservedKeyInBody(found))),
-                            LongerBody::Done,
-                        )),
+                        Some(found) => {
+                            Some((Err(BoxError::from(FaultInBody(found))), LongerBody::Done))
+                        }
                         None => Some((
                             Ok(piece),
                             LongerBody::Rest {

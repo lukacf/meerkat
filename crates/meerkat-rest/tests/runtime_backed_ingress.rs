@@ -1045,7 +1045,7 @@ async fn rest_reserved_key_walk_follows_a_longer_body_where_a_host_raises_the_li
 }
 
 /// The deepest nesting of arrays and objects that is taken.
-const NESTING_BOUND: usize = 96;
+const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
 
 /// An event, as its sender wrote it, whose body nests `depth` deep: the
 /// body's own object, the payload's object, and arrays in it.

@@ -577,19 +577,17 @@ impl LlmClientAdapter {
                         meta,
                     } => {
                         // Content that uses a key the JSON layer reserves
-                        // for itself is kept as its JSON text before
-                        // anything carries it: the block and the published
-                        // event hold the same string.
-                        if let Some(content_bytes) =
-                            meerkat_core::ReservedJsonKey::keep_provider_tool_content_as_text(
+                        // for itself, or that nests deeper than a session
+                        // keeps, is kept as its JSON text before anything
+                        // carries it: the block and the published event
+                        // hold the same string.
+                        if let Some((fault, content_bytes)) =
+                            meerkat_core::JsonEntryFault::keep_provider_tool_content_as_text(
                                 &mut content,
                             )
                             .map_err(provider_tool_content_not_kept)?
                         {
-                            meerkat_core::ReservedJsonKey::warn_provider_tool_content_kept_as_text(
-                                &kind,
-                                content_bytes,
-                            );
+                            fault.warn_provider_tool_content_kept_as_text(&kind, content_bytes);
                             content_kept_as_text.push(id.clone());
                         }
                         let event_id = id.clone();
@@ -689,8 +687,9 @@ fn carried_tool_arguments(
 }
 
 /// Keep the provider tool content of a response's final blocks as its JSON
-/// text where it uses a key the JSON layer reserves for itself
-/// ([`meerkat_core::ReservedJsonKey::keep_provider_tool_content_as_text`]).
+/// text where it uses a key the JSON layer reserves for itself or nests
+/// deeper than a session keeps
+/// ([`meerkat_core::JsonEntryFault::keep_provider_tool_content_as_text`]).
 ///
 /// `already_warned` holds the ids of the blocks whose content was kept as
 /// text when its event arrived. A final block that carries such content
@@ -707,8 +706,8 @@ fn keep_final_provider_tool_content_as_text(
         else {
             continue;
         };
-        let Some(content_bytes) =
-            meerkat_core::ReservedJsonKey::keep_provider_tool_content_as_text(content)?
+        let Some((fault, content_bytes)) =
+            meerkat_core::JsonEntryFault::keep_provider_tool_content_as_text(content)?
         else {
             continue;
         };
@@ -716,10 +715,7 @@ fn keep_final_provider_tool_content_as_text(
             Some(position) => {
                 already_warned.swap_remove(position);
             }
-            None => meerkat_core::ReservedJsonKey::warn_provider_tool_content_kept_as_text(
-                kind,
-                content_bytes,
-            ),
+            None => fault.warn_provider_tool_content_kept_as_text(kind, content_bytes),
         }
     }
     Ok(())

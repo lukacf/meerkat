@@ -769,14 +769,15 @@ impl StickyModelFallbackActivationProof {
 /// the staged blocks of a round its run resumes.
 ///
 /// A block whose call is already in `refused`, and every block whose
-/// arguments use a key the JSON layer reserves for itself, keeps its id and
-/// name with an empty argument object, so nothing refused is stored, replayed
-/// or dispatched. A call found here is added to `refused` under its id, and
-/// one warning is logged for it: the fact and the size of its arguments.
+/// arguments use a key the JSON layer reserves for itself or nest deeper
+/// than a session keeps, keeps its id and name with an empty argument
+/// object, so nothing refused is stored, replayed or dispatched. A call
+/// found here is added to `refused` under its id, and one warning is logged
+/// for it: the fact and the size of its arguments.
 ///
-/// Provider tool content of the same message that uses such a key cannot be
+/// Provider tool content of the same message that has such a fault cannot be
 /// refused: the provider has run its tool. It is kept as its JSON text
-/// ([`crate::ReservedJsonKey::keep_provider_tool_content_as_text`]), with one
+/// ([`crate::JsonEntryFault::keep_provider_tool_content_as_text`]), with one
 /// warning, so the message is stored and read back as it is.
 pub(crate) fn settle_refused_tool_use_blocks(
     blocks: &mut [AssistantBlock],
@@ -786,13 +787,10 @@ pub(crate) fn settle_refused_tool_use_blocks(
         let (id, args) = match block {
             AssistantBlock::ToolUse { id, args, .. } => (id, args),
             AssistantBlock::ServerToolContent { kind, content, .. } => {
-                if let Some(content_bytes) =
-                    crate::ReservedJsonKey::keep_provider_tool_content_as_text(content)?
+                if let Some((fault, content_bytes)) =
+                    crate::JsonEntryFault::keep_provider_tool_content_as_text(content)?
                 {
-                    crate::ReservedJsonKey::warn_provider_tool_content_kept_as_text(
-                        kind,
-                        content_bytes,
-                    );
+                    fault.warn_provider_tool_content_kept_as_text(kind, content_bytes);
                 }
                 continue;
             }

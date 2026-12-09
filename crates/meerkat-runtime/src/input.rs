@@ -905,12 +905,19 @@ pub(crate) fn validate_directed_flow_step_correlation(input: &Input) -> Result<(
 }
 
 /// Refuse an input that holds a key that begins with
-/// `$serde_json::private::` anywhere in what a store writes of it: in a
-/// free value it carries, or as a key of one of its typed maps. The JSON
-/// layer keeps that namespace for itself: a value with such a key is not
-/// read back as it was written, so the row a store writes for the input
-/// could not be read again. The input is walked as it would be written,
-/// which covers every member of every input kind without a list of them.
+/// `$serde_json::private::` anywhere in what a store writes of it (in a
+/// free value it carries, or as a key of one of its typed maps), or whose
+/// arrays and objects, as the input is written, nest deeper than
+/// [`meerkat_core::MAX_JSON_NESTING`]. The JSON layer keeps that namespace
+/// for itself: a value with such a key is not read back as it was written,
+/// so the row a store writes for the input could not be read again. And the
+/// layer reads a document only to a fixed depth, while the row a store
+/// writes nests the input deeper: an input nested near that depth is
+/// written into a row that cannot be read again, and a runtime with such a
+/// row does not recover its inputs after a restart. The input is walked as
+/// it would be written, which covers every member of every input kind
+/// without a list of them, and the depth is that of the whole written
+/// input.
 ///
 /// A surface refuses such a request where it enters; this is the guard for
 /// an input that reaches the runtime another way, from a host in process.
@@ -928,7 +935,7 @@ pub(crate) fn refuse_reserved_json_key(input: &Input) -> Result<(), crate::Runti
             reason: "the input cannot be written as JSON; it was not admitted".to_string(),
         });
     };
-    match meerkat_core::ReservedJsonKey::in_request_bytes(&written) {
+    match meerkat_core::JsonEntryFault::in_request_bytes(&written) {
         Some(found) => Err(crate::RuntimeDriverError::ValidationFailed {
             reason: format!("the input holds {found}; it was not admitted"),
         }),

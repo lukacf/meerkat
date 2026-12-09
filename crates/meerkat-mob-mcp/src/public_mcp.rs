@@ -708,11 +708,13 @@ pub async fn handle_public_tools_call(
     name: &str,
     arguments: &Value,
 ) -> Result<Value, McpToolError> {
-    // Arguments that use a key the JSON layer reserves for itself are
-    // refused where the call enters, whatever the tool: a value with such a
-    // key is not read back as it was written, and a call's arguments carry
+    // Arguments that use a key the JSON layer reserves for itself, or that
+    // nest deeper than a value is kept, are refused where the call enters,
+    // whatever the tool: a value with such a key is not read back as it was
+    // written, a value nested near the depth the layer reads is kept in a
+    // document that cannot be read back, and a call's arguments carry
     // values that are kept (a flow's parameters, a definition).
-    if let Some(found) = meerkat_core::ReservedJsonKey::in_json_value(arguments) {
+    if let Some(found) = meerkat_core::JsonEntryFault::in_json_value(arguments) {
         return Err(McpToolError::invalid_params(format!(
             "invalid arguments: the arguments use {found}; the call was not run"
         )));
@@ -1928,7 +1930,7 @@ mod tests {
     #[tokio::test]
     async fn a_public_call_whose_arguments_nest_past_the_bound_is_refused_where_it_enters() {
         /// The deepest nesting of arrays and objects that is taken.
-        const NESTING_BOUND: usize = 96;
+        const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
 
         /// Arguments whose arrays and objects nest `depth` deep: the
         /// arguments' object, a flow's parameters, and arrays in them.

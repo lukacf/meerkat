@@ -329,7 +329,7 @@ async fn staged_provider_tool_content_with_a_reserved_key_is_kept_as_text_at_a_r
 }
 
 /// The deepest nesting of arrays and objects that is taken.
-const NESTING_BOUND: usize = 96;
+const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
 
 /// Provider tool content whose arrays and objects nest `depth` deep.
 fn content_nested(depth: usize) -> serde_json::Value {

@@ -2885,7 +2885,7 @@ impl AnthropicClient {
                                 Some("server_tool_use") => {
                                     let input = if accumulated_server_tool_input.is_empty() {
                                         serde_json::json!({})
-                                    } else if meerkat_core::ReservedJsonKey::in_json_text(
+                                    } else if meerkat_core::JsonEntryFault::in_json_text(
                                         &accumulated_server_tool_input,
                                     )
                                     .is_some()

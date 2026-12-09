@@ -2521,9 +2521,11 @@ fn parse_output_value(
     // object whose one key is its own key for raw values as the JSON that
     // key's string holds, so a walk of the parsed value alone would not find
     // the key; and a text the layer refuses for that key gets the fault that
-    // names the namespace.
-    let reserved_key_fault = |text: &str| {
-        meerkat_core::ReservedJsonKey::in_json_text(text).map(|found| {
+    // names the namespace. The same walk holds the text to the bound of
+    // nesting, so a text nested deeper than the layer reads gets the fault
+    // that names the bound.
+    let entry_fault = |text: &str| {
+        meerkat_core::JsonEntryFault::in_json_text(text).map(|found| {
             StepOutputFault::MalformedJson {
                 step_id: step_id.clone(),
                 target: target.clone(),
@@ -2536,7 +2538,7 @@ fn parse_output_value(
     // Try parsing the raw output as-is first. Output that is JSON as it
     // stands is walked as that JSON.
     if let Ok(value) = serde_json::from_str(raw) {
-        return match reserved_key_fault(raw) {
+        return match entry_fault(raw) {
             Some(fault) => Err(fault),
             None => Ok(value),
         };
@@ -2547,7 +2549,7 @@ fn parse_output_value(
     // is a parse normalization; its failure produces the typed fault below.
     // What is left is the text the JSON layer reads next: it is walked first.
     let stripped = strip_code_fences(raw);
-    if let Some(fault) = reserved_key_fault(&stripped) {
+    if let Some(fault) = entry_fault(&stripped) {
         return Err(fault);
     }
     serde_json::from_str(&stripped).map_err(|error| StepOutputFault::MalformedJson {
@@ -2580,9 +2582,11 @@ fn completed_output_value(
     };
     // A step's output is written by a model and is kept in the run record.
     // A value with a key the JSON layer reserves for itself is not read back
-    // as it was written, so such an output is the step's output fault, as
-    // output that is no JSON is, whichever arm it came by.
-    if let Some(found) = meerkat_core::ReservedJsonKey::in_json_value(&value) {
+    // as it was written, and one nested deeper than a value is kept may be
+    // written into a record that cannot be read back, so such an output is
+    // the step's output fault, as output that is no JSON is, whichever arm
+    // it came by.
+    if let Some(found) = meerkat_core::JsonEntryFault::in_json_value(&value) {
         return Err(StepOutputFault::MalformedJson {
             step_id: step_id.clone(),
             target: target.clone(),
@@ -3534,7 +3538,7 @@ mod completed_output_value_tests {
     #[test]
     fn an_output_nested_past_the_bound_is_the_malformed_output_fault() {
         /// The deepest nesting of arrays and objects that is taken.
-        const NESTING_BOUND: usize = 96;
+        const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
 
         /// An output, as JSON text, whose arrays and objects nest `depth`
         /// deep.

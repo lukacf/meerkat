@@ -877,7 +877,7 @@ async fn a_staged_detached_call_with_a_reserved_key_is_answered_as_uncertain_wit
 }
 
 /// The deepest nesting of arrays and objects that is taken.
-const NESTING_BOUND: usize = 96;
+const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
 
 /// Arguments whose arrays and objects nest `depth` deep: an object that
 /// holds arrays.

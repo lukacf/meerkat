@@ -4648,7 +4648,7 @@ mod tests {
     #[tokio::test]
     async fn a_request_line_nested_past_the_bound_is_refused_under_its_id_before_it_is_parsed() {
         /// The deepest nesting of arrays and objects that is taken.
-        const NESTING_BOUND: usize = 96;
+        const NESTING_BOUND: usize = meerkat_core::MAX_JSON_NESTING;
 
         /// An event's payload such that the request line around it nests
         /// `depth` deep: the line's object, its params, the payload's

@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that keeps its gating state in memory only, in a launch that does not
   speak for its composition (a candidate), or for an observer registered
   on a `MetaRuntimeHandle`: there the observer is told inside the call.
+  A candidate says in a `candidate launch census` warning that an observer
+  is registered with it and that it makes no write of the gating state
+  for it.
   The defect this closes is under Fixed (the record of the end of a
   gate).
 

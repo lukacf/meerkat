@@ -1010,8 +1010,9 @@ them.
   - A candidate certifies a launch without acting. It now claims no identity
     lease and writes no convergence status, and the launch that follows it
     finds each identity's lease as the last speaking launch left it. Its
-    log says once per start that it holds a reconcile back, and once that
-    it holds a status back. A speaking launch reconciles as before.
+    log says in a warning, once per start, that it holds a reconcile back,
+    and in another, once, that it holds a status back: a log that shows
+    warnings alone shows both. A speaking launch reconciles as before.
 
 - A mob no longer asks a sleeping member's session on a timer for an
   operator instruction record that session cannot take before the member

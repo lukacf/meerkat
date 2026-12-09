@@ -1881,13 +1881,14 @@ impl UnifiedRuntime {
     /// the observer inside the call that ends the gate. So does a launch
     /// that does not speak for its composition (a candidate): the stored
     /// state is another launch's, no write of it is made for an observer
-    /// there, and the launch says so in its log when one is registered.
+    /// there, and the launch says so in a warning of its census when one is
+    /// registered.
     pub async fn register_gating_resolution_observer(
         &self,
         observer: Arc<dyn crate::runtime::GatingResolutionObserver>,
     ) {
         if !self.speaks_for_composition() {
-            tracing::info!(
+            tracing::warn!(
                 "candidate launch census: an observer of the ends of gating requests is \
                  registered; no write of the gating state is made for it in this launch, \
                  before it is told or afterwards"

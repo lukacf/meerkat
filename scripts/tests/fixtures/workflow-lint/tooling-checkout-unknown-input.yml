@@ -1,0 +1,19 @@
+# Workflow lint fixture: a step uses a local action through the release
+# tooling checkout (`./.release-tooling/<path>`, a second checkout of this
+# repository) and passes it an input the action does not declare (`componet`
+# beside the declared `component`). The tree holds no `.release-tooling`
+# directory, so the linter would skip the step; the lint reads the file with
+# that prefix removed.
+# Expected finding: input "componet" is not defined in action "Fixture action".
+name: Tooling checkout, unknown input
+on:
+  workflow_dispatch: {}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Use the fixture action through the tooling checkout
+        uses: ./.release-tooling/scripts/tests/fixtures/workflow-lint/support/one-input-action
+        with:
+          component: clippy
+          componet: rustfmt

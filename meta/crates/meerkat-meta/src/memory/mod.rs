@@ -16,6 +16,7 @@ pub mod factory_handle;
 pub mod guards;
 pub mod hygienist;
 pub mod own_memory_only;
+pub mod promotion_read;
 pub(crate) mod prompt_render;
 pub mod records;
 pub mod review;
@@ -27,11 +28,13 @@ pub mod sqlite_store;
 pub mod staged;
 pub mod steward;
 pub mod taint;
+pub mod verdicts;
 
 pub use capabilities::{
     DreamAuditVerdict, DreamRunAudit, EvidenceRefResolver, GATED_PROMOTION_EXPIRY_MS,
-    MemoryPanelStore, PanelRecordsPage, PendingHarvest, PendingPromotion, PendingProposal,
-    PersistedDreamRun, ScopeOverview, StewardStore, TaintableStore,
+    GatedPromotionCommit, GatedPromotionEnd, MemoryPanelStore, PanelRecordsPage, PendingHarvest,
+    PendingPromotion, PendingProposal, PersistedDreamRun, ScopeOverview, StewardStore,
+    TaintableStore,
 };
 pub use coordinator::{
     MobScopeResolver, RecallCoordinator, ScopeBudget, TurnInjection, TurnInjectionSkip,
@@ -58,6 +61,10 @@ pub use hygienist::{
     SessionServiceRevisionSeam, SpanReference, SpanReferenceSource, StoreSpanReferenceSource,
     TranscriptRevisionSeam, ValidatedRevision, distiller_follow_up, parse_revision_reply,
     validate_revision,
+};
+pub use promotion_read::{
+    PendingMemoryPromotion, PendingMemoryPromotions, PendingPromotionGate, PendingPromotionSource,
+    PromotionSourceForm,
 };
 pub use records::{
     AGENT_MEMORY_TARGET_OWNER, CalibrationRef, EvidenceRef, InjectionLogEntry, InjectionSurface,
@@ -86,4 +93,9 @@ pub use taint::{
     CompactionResetSink, ContentTrustConfig, LlmWriteGate, MemberAgentEventSink,
     SessionTaintTracker, TaintLlmWriteGate, TaintObserverGuard, TaintState, ToolContentTrust,
     spawn_member_event_observer, spawn_taint_observer,
+};
+pub use verdicts::{
+    DEAD_WEIGHT_VERDICT, KeepNotApplied, MAX_KEEP_REASON_BYTES, MAX_OPEN_VERDICTS_PAGE,
+    OpenVerdictCursor, OpenVerdictsPage, ReadResolution, RecordUnderVerdict, VerdictKeepReceipt,
+    VerdictResolution,
 };

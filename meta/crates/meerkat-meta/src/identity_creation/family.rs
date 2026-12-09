@@ -1315,7 +1315,11 @@ pub trait IdentityFamily: Send + Sync {
     ) -> IdentityOutcome;
 
     /// Withdraw a change whose decision is still held. Refused
-    /// `decision_not_found` when none is held for the operation.
+    /// `decision_not_found` when none is held for the operation, and for an
+    /// operation that is another requester's, whatever became of its
+    /// decision: a requester that is not the host's operator withdraws its
+    /// own change only and is told nothing of another's, so a family asks
+    /// whose the operation is before it reads anything of its decision.
     async fn withdraw(
         &self,
         mob: &MobHandle,

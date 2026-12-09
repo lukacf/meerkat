@@ -3417,7 +3417,7 @@ impl IdentityFamily for IdentityGate {
         // the decision itself tells a withdrawer that is not its requester
         // apart only while it is open, and one that has ended would say how
         // it ended. Whatever surface the call came through asks no less.
-        if !matches!(requester, ChangeRequester::Host { .. })
+        if !matches!(requester, ChangeRequester::Host { operator: true, .. })
             && !request.operation_id.is_of(&requester.recorded())
         {
             return Err(IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound));

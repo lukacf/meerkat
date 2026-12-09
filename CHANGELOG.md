@@ -141,11 +141,19 @@ them.
   leases a pass lets lapse may let through an acquire that an earlier pass
   dropped: the pass's acquire is then held by that grant before its drop
   point, the holder takes the fence over, every lease lapses again, and
-  the pass starts again at the same point. The row takes that answer for a
-  late grant only once it has dropped an acquire, and at most four times
-  in one pass, a bound of its own. Before it has dropped one, no call of
-  the row is unanswered, and an acquire held by a higher token fails, as it
-  does wherever the chapter acquires once every lease lapsed. The row does
+  the pass starts again at the same point. A store may answer that state
+  itself: its acquire voids the grant the earlier call on that handle was
+  not returned and grants above it, carrying what remained of the voided
+  grant's lease; the token the holder held then renews `FencedOut` naming
+  that grant, the holder goes on under it, every lease lapses again, and
+  the pass starts again at the same point. The row cannot tell that answer
+  from a grant that carries a lease no grant left, and takes both. It takes
+  either answer for a late grant only once it has dropped an acquire, and
+  at most four times in one pass, both counted together, a bound of its
+  own. Before it has dropped one, no call of the row is unanswered, and an
+  acquire held by a higher token fails, and so does a grant that carries a
+  lease, as it does wherever the chapter acquires once every lease lapsed.
+  The row does
   not count the tokens a store names. A pass is necessary, not proof: Core's timeout can
   drop an acquire at any of its waits, and each pass sees what a handle
   keeps only as far as the acquire got by its drop point. Dropped at its
@@ -171,7 +179,9 @@ them.
   commit that was refused or one under a token no call was returned, or
   grant a token while no acquire of the row is unanswered. Handles that serve only the tokens their
   own acquires returned must pass, and so must handles that void the
-  grant of an acquire their caller dropped, whenever they void it. Whether
+  grant of an acquire their caller dropped, whenever they void it, the
+  handle's next acquire included, which then grants above that grant and
+  carries what remained of its lease. Whether
   a store may void such a grant is for the contract to say, not for the
   row: it may, as the host store entry under Changed in this section
   says. Where the handle's acquire waits before its read, as an acquire
@@ -269,9 +279,9 @@ them.
     for a token below it (a renew it wrote before it refused it), the grant
     may carry what remains of that lease. And where the acquire voids a
     grant that an earlier call on the same handle was not returned, the
-    grant may carry what remains of the voided grant's lease; the
-    dropped-acquire row of `meerkat-store-conformance` does not accept
-    that second answer yet. Core waits it out at an open.
+    grant may carry what remains of the voided grant's lease (the
+    dropped-acquire row of `meerkat-store-conformance` takes that answer
+    once it has dropped an acquire). Core waits it out at an open.
 
 - Transition-exclusivity checking now connects strict and tolerant map reads
   at known keys and carries equality through pure map reads and set membership.
@@ -500,6 +510,25 @@ them.
   (SQLite, in memory, external storage), so after such an interruption the
   create left nothing or everything. The stored events, their order and
   their cursors are unchanged.
+
+- A voice channel keeps working after the provider hands over a request on
+  a user turn that holds no words. The voice provider opens a user turn for
+  every piece of input transcript, also one without words (a lone space
+  that arrives after the model began to answer), and it can create a
+  delegation while that turn is open. Such a delegation was joined to the
+  wordless turn and refused, since it carried no request, and the turn it
+  ended stayed open. From that moment the channel refused every later turn
+  of the call: nothing more of the conversation reached the session's
+  transcript, the user turns spoken afterwards were dropped when the
+  channel closed, and the request itself (a spoken correction to work in
+  progress, for example) never ran although the voice had acknowledged it.
+  Now:
+  - A delegation created on a user turn without words carries the user's
+    last finished request, as a delegation created after the model spoke
+    does, and runs. A user turn without words is never taken as a
+    delegation's request.
+  - A delegation that is refused for any reason still ends the user turn it
+    was joined to, so the call and its transcript continue.
 
 - Replayed assistant transcript deltas for discarded realtime responses are
   ignored as duplicates instead of returning an ambiguous-transition error.

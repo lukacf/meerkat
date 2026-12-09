@@ -2188,14 +2188,10 @@ impl MetaConsoleAggregator {
         });
     }
 
-    /// Project `events` of `runtime_key`'s console event store into the log
-    /// and return once each is durable. Runtime shutdown calls it with the
-    /// events its final drains appended, right before
-    /// [`Self::unregister_runtime`] detaches the live projection, which may
-    /// stop before it receives them. Projection dedupes on the source event
-    /// id, so an event the live projection already wrote is not written
-    /// twice. Every event is attempted, stored by as few commits as their
-    /// number and size allow; the first failure is returned.
+    /// [`Self::project_runtime_events_by_commit`] for a caller that wants one
+    /// answer for the whole list: every event is attempted and the first
+    /// failure is returned. The rows hand their lists over through it.
+    #[cfg(test)]
     pub(crate) async fn project_runtime_events(
         &self,
         runtime_key: &str,
@@ -2208,10 +2204,19 @@ impl MetaConsoleAggregator {
             .map_or(Ok(()), Err)
     }
 
-    /// As [`Self::project_runtime_events`], with the answers told one commit
-    /// at a time: `answered` gets one result for each event of a commit, in
-    /// the events' order, when that commit ended. A caller that stops
-    /// waiting knows what was answered until then.
+    /// Project `events` of `runtime_key`'s console event store into the log
+    /// and return once each is durable. Runtime shutdown calls it with the
+    /// events the console log does not hold yet, right before
+    /// [`Self::unregister_runtime`] detaches the live projection, which may
+    /// stop before it receives them. Projection dedupes on the source event
+    /// id, so an event the live projection already wrote is not written
+    /// twice. Every event is attempted, stored by as few commits as their
+    /// number and size allow.
+    ///
+    /// The answers are told one commit at a time: `answered` gets one
+    /// result for each event of a commit, in the events' order, when that
+    /// commit ended. A caller that stops waiting knows what was answered
+    /// until then.
     pub(crate) async fn project_runtime_events_by_commit(
         &self,
         runtime_key: &str,
@@ -2463,8 +2468,9 @@ impl MetaConsoleAggregator {
     }
 
     /// Project `events` of the console events of the mob `mob` into the log
-    /// and return once each is durable, as [`Self::project_runtime_events`]
-    /// does for a runtime: the runtime calls it with what the mob's store
+    /// and return once each is durable, as
+    /// [`Self::project_runtime_events_by_commit`] does for a runtime: the
+    /// runtime calls it with what the mob's store
     /// still holds right before it ends the registration, whose live
     /// projection may stop before it received them. An event already
     /// written is not written twice.

@@ -774,7 +774,36 @@ const WRITTEN_ON_THREAD: &str = "written on thread";
 fn a_store_call_that_was_slow_says_so_with_the_time_of_each_part() {
     let slow = crate::store::slow_call::SLOW_STORE_CALL;
     let lines = WarnLines::default();
+    // Keep callsite registration interested even if another test thread
+    // without a subscriber reaches the warning first.
+    let _callsite_anchor = tracing::Dispatch::new(WarnLines::default());
     let _capturing = tracing::subscriber::set_default(lines.clone());
+
+    // Another row can reach the warning first without a subscriber while
+    // this row's capture is installed. Complete that call on another thread
+    // before this row's calls, using a separate store and notice counter.
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the other row's runtime");
+        let dir = tempfile::tempdir().expect("the other row's directory");
+        let path = dir.path().join("workgraph.sqlite3");
+        let store = opened(&path);
+        let service = service_over(&store);
+        let held = HeldWriteLock::take(&path);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(slow + Duration::from_millis(300));
+            held.release();
+        });
+        runtime
+            .block_on(service.create(titled("another row's slow write")))
+            .expect("the other row's write");
+        releaser.join().expect("the other row's lock was released");
+    })
+    .join()
+    .expect("the other row's slow call ended");
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

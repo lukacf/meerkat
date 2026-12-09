@@ -426,6 +426,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     the finished statuses once those are shown), holder by name with
     Unassigned, and label. A filter narrows what the gateway answered for
     the signed-in person and shows nothing else.
+  - Ready: the Ready mark, chip and figure follow the items the gateway
+    calls ready at the read, less any that a link among the items read
+    shows as still blocked. The panel no longer also leaves out an item
+    that stores a blocker count above zero. The runtime writes that count
+    when it checks the item (inside a claim, or when a host calls the
+    WorkGraph's readiness observation) and judges its ready items from the
+    links at each read, so on a host that sweeps readiness an item whose
+    blocker completed after the sweep was shown as plain open until the
+    next sweep. A stock gateway makes no such sweep and stores no count
+    above zero: nothing changes there.
   - Outline: goals in progress come first, then blocked, open and finished
     ones (they were listed oldest first). A goal's items are listed by
     status and then age, and a row reads title, what the item waits on,
@@ -439,8 +449,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     until then; "Draw every link between goals" in the panel menu draws
     them all, as before. "Show its dependencies" in an item's drawer draws
     that item alone with everything that blocks it and everything it
-    blocks, across goals. Fit shows the whole picture down to a quarter of
-    full size, and the top of a picture that is taller than that. The wheel scrolls
+    blocks, across goals. The picture opens as Fit shows it. On a pane too
+    narrow to hold the drawer beside the picture (under 900 px) the drawer
+    closes as the picture opens. "Back to all work" returns, with the item
+    brought back into view. The keyboard focus follows each way: to the
+    item's card, or to the drawer where one opens with the picture. A click
+    on a card, or Enter on it, opens that item's drawer again. Fit shows the
+    whole picture down to a quarter of full size, and the top of a picture
+    that is taller than that. The wheel scrolls
     the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed
     before. When more items are shown than the 300 cards the Graph draws,
     the most pressing are drawn first and the rest are counted.
@@ -455,12 +471,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     start of the ledger.
   - Reads: by default the panel reads the unfinished items (up to 1,000)
     and, in two reads that return no item, the number of all items and of
-    failed ones; the counts are read again only when an item
-    joined or left the unfinished ones, or for a person's own refresh (the
-    refresh button, a change they make in the panel, docking the panel).
-    An item that is created and finished between two reads never joins the
-    unfinished ones as the panel sees them: it is counted with the next
-    count, and the refresh button counts at once.
+    failed ones. The counts are read again in three cases: when an item
+    joined or left the unfinished ones; for a person's own refresh (the
+    refresh button, a change they make in the panel, docking the panel);
+    and, while signals that the ledger changed keep coming, once the last
+    count is a minute old. The third is for an item that is created and
+    finished between two reads: it never joins the unfinished ones as the
+    panel sees them, so nothing else says to count it.
     Before,
     each refresh read the 1,000 most recently updated items of every
     status, which left out open items updated longer ago on a ledger with
@@ -699,7 +716,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   while it waits for the log's connection and reads its rows: the page is
   read on a blocking thread, so a pass over a member with tens of thousands
   of frames, which held one worker from its first page to its last, now
-  leaves the workers to tool rounds and other work at every page.
+  leaves the workers to tool rounds and other work at every page. The
+  lookup of a console send by its interaction and the read of members'
+  last activity are read the same way. A read whose caller went away while
+  it waited for the connection (a deadline, a dropped request) runs no
+  statement when its turn comes.
+
+- Console: after some refusals of a reply to a question set, or of the
+  acknowledgement of an alert, a press on Send, Dismiss or Acknowledge did
+  nothing and said nothing until the list had been read again. They are
+  the refusals that do not say the decision stands as it was shown: the
+  questions or the alert changed (`subject_changed`), the person is not one
+  of those who can decide it (`not_eligible`), a refusal of the decision
+  the Console does not know by name, the caller's two refusals
+  (`caller_changed`, `caller_not_current`) and a request that was not
+  sent. The card showed such a refusal at once and offered its buttons,
+  while the Console sends nothing more for the decision before the list
+  has said what it is now. The card now reads as sending until the list
+  has been read again and the refused reply is over, and then, if the set
+  or the alert is still listed, shows the refusal with its buttons
+  working. A reply the gateway did not accept already waited for that
+  read; where a refresh was asked for during it (the page became visible
+  again, or a host asked), its refusal was shown while the list was read
+  once more, with the same dead buttons, and that is repaired with it.
+  The same is repaired for a reply whose answer was lost, and for a retry
+  of it that was not sent: the card read "Not confirmed" at once, with
+  buttons that did nothing until the list had been read again, and it now
+  reads as sending until then. Where that read fails too, as it often does
+  when an answer is lost, the list is out of date and nothing is sent on
+  it: a card that says "Not confirmed" then offers no button until a read
+  succeeds, where it offered buttons that did nothing. On a slow read the
+  words of a refusal that waits, and "Not confirmed", come as late as the
+  read, and while another reply from the same page is on its way, as late
+  as the end of that one: the Console applies no list meanwhile. Where
+  the read after the last of such replies fails, no card is left reading
+  as sending: one whose answer was lost says "Not confirmed", and one
+  whose reply was refused says the list may be out of date until a read
+  succeeds. Before, a reply the gateway did not accept while another was
+  on its way read as sending in that case, with nothing on its way, until
+  a later read succeeded. A host that embeds the Console's question set or
+  alert resource (the `console-core` package of this repository) sees the
+  decision's `phase` stay `submitting` until then, and `refused` or
+  `failed` after it.
 
 - **A scheduled fire addressed to a member by name is read against the
   member that holds the name now.** A launch reads such a fire against its

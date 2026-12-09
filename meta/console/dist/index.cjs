@@ -28602,13 +28602,17 @@ function createQuestionSetResource(input) {
           const slot = places.get(old.pendingId);
           places.delete(old.pendingId);
           if (slot === void 0) continue;
-          lines.push({ slot, kind: own(snapshot.decisions, old.pendingId)?.phase === "failed" ? "sent_unconfirmed" : "gone", atMs: now3 });
+          const last = unsettled.get(old.pendingId) ?? own(snapshot.decisions, old.pendingId);
+          lines.push({ slot, kind: last?.phase === "failed" ? "sent_unconfirmed" : "gone", atMs: now3 });
         }
         for (const set3 of sets) if (!places.has(set3.pendingId)) places.set(set3.pendingId, ++lastPlace);
         const closed = snapshot.closed.filter((old) => !ids.has(old.set.pendingId));
         let decisions = snapshot.decisions;
-        for (const [id, refused2] of unsettled) if (ids.has(id)) decisions = { ...decisions, [id]: refused2 };
-        unsettled.clear();
+        for (const [id, waiting] of Array.from(unsettled)) {
+          if (ids.has(id) && decisionJobs.has(id)) continue;
+          if (ids.has(id)) decisions = { ...decisions, [id]: waiting };
+          unsettled.delete(id);
+        }
         if (hold) {
           if (hold.reads > 0) hold.reads -= 1;
           else hold = void 0;
@@ -28697,31 +28701,34 @@ function createQuestionSetResource(input) {
             error: "Answers are unavailable with current access"
           });
         } else if (!refusal) {
-          setDecision(pendingId, { phase: "failed", action, ...sent, error: errorText2(error48) });
+          unsettled.set(pendingId, { phase: "failed", action, ...sent, error: errorText2(error48) });
         } else if (refusal.kind === "not_open" || refusal.kind === "expired") {
           const timedOut = refusal.kind === "not_open" && set3.deadlineAtMs !== void 0 && env2.now() >= set3.deadlineAtMs;
           remove(pendingId, timedOut ? "expired" : refusal.kind);
-        } else if (refusal.kind === "not_accepted") {
-          unsettled.set(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
         } else if (refusal.kind === "not_sent" && previous3?.phase === "failed") {
-          setDecision(pendingId, previous3);
-        } else {
+          unsettled.set(pendingId, previous3);
+        } else if (refusal.kind === "field_invalid" || refusal.kind === "access_denied" || refusal.kind === "approver_unauthenticated") {
           if (refusal.kind === "access_denied") hold = { reason: "no_permission", reads: 1 };
           else if (refusal.kind === "approver_unauthenticated") hold = { reason: "sign_in", reads: 1 };
           if (hold) publish(access());
           if (refusal.kind === "field_invalid") decisionJobs.delete(pendingId);
           setDecision(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
+        } else {
+          unsettled.set(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
         }
       } finally {
         ++decisionGeneration;
         --deciding;
         if (!disposed && !denied) await refresh(true);
-        const waiting = unsettled.get(pendingId);
-        if (waiting && deciding === 0 && !disposed && !denied) {
-          unsettled.delete(pendingId);
-          setDecision(pendingId, waiting);
+        const registered = decisionJobs.get(pendingId) === job;
+        if (registered) decisionJobs.delete(pendingId);
+        if (deciding === 0 && !disposed && !denied) {
+          for (const [id, waiting] of Array.from(unsettled)) {
+            if (decisionJobs.has(id)) continue;
+            unsettled.delete(id);
+            setDecision(id, waiting);
+          }
         }
-        if (decisionJobs.get(pendingId) === job) decisionJobs.delete(pendingId);
       }
     })();
     decisionJobs.set(pendingId, job);
@@ -28972,13 +28979,17 @@ function createAlertResource(input) {
           const slot = places.get(old.pendingId);
           places.delete(old.pendingId);
           if (slot === void 0) continue;
-          lines.push({ slot, kind: own2(snapshot.decisions, old.pendingId)?.phase === "failed" ? "sent_unconfirmed" : "gone", atMs: now3 });
+          const last = unsettled.get(old.pendingId) ?? own2(snapshot.decisions, old.pendingId);
+          lines.push({ slot, kind: last?.phase === "failed" ? "sent_unconfirmed" : "gone", atMs: now3 });
         }
         for (const alert of alerts) if (!places.has(alert.pendingId)) places.set(alert.pendingId, ++lastPlace);
         const closed = snapshot.closed.filter((old) => !ids.has(old.alert.pendingId));
         let decisions = snapshot.decisions;
-        for (const [id, refused2] of unsettled) if (ids.has(id)) decisions = { ...decisions, [id]: refused2 };
-        unsettled.clear();
+        for (const [id, waiting] of Array.from(unsettled)) {
+          if (ids.has(id) && decisionJobs.has(id)) continue;
+          if (ids.has(id)) decisions = { ...decisions, [id]: waiting };
+          unsettled.delete(id);
+        }
         if (hold) {
           if (hold.reads > 0) hold.reads -= 1;
           else hold = void 0;
@@ -29066,30 +29077,32 @@ function createAlertResource(input) {
             error: "Acknowledging is unavailable with current access"
           });
         } else if (!refusal) {
-          setDecision(pendingId, { phase: "failed", error: errorText3(error48) });
+          unsettled.set(pendingId, { phase: "failed", error: errorText3(error48) });
         } else if (refusal.kind === "not_open" || refusal.kind === "expired") {
           const timedOut = refusal.kind === "not_open" && alert.deadlineAtMs !== void 0 && env2.now() >= alert.deadlineAtMs;
           remove(pendingId, timedOut ? "expired" : refusal.kind);
-        } else if (refusal.kind === "not_accepted" || refusal.kind === "field_invalid") {
-          unsettled.set(pendingId, { phase: "refused", refusal, error: refusal.words });
         } else if (refusal.kind === "not_sent" && previous3?.phase === "failed") {
-          setDecision(pendingId, previous3);
-        } else {
+          unsettled.set(pendingId, previous3);
+        } else if (refusal.kind === "access_denied" || refusal.kind === "approver_unauthenticated") {
           if (refusal.kind === "access_denied") hold = { reason: "no_permission", reads: 1 };
           else if (refusal.kind === "approver_unauthenticated") hold = { reason: "sign_in", reads: 1 };
           if (hold) publish(access());
           setDecision(pendingId, { phase: "refused", refusal, error: refusal.words });
+        } else {
+          unsettled.set(pendingId, { phase: "refused", refusal, error: refusal.words });
         }
       } finally {
         ++decisionGeneration;
         --deciding;
         if (!disposed && !denied) await refresh(true);
-        const waiting = unsettled.get(pendingId);
-        if (waiting && deciding === 0 && !disposed && !denied) {
-          unsettled.delete(pendingId);
-          setDecision(pendingId, waiting);
-        }
         decisionJobs.delete(pendingId);
+        if (deciding === 0 && !disposed && !denied) {
+          for (const [id, waiting] of Array.from(unsettled)) {
+            if (decisionJobs.has(id)) continue;
+            unsettled.delete(id);
+            setDecision(id, waiting);
+          }
+        }
       }
     })();
     decisionJobs.set(pendingId, job);
@@ -32948,6 +32961,19 @@ function DrawerLayout({
     ] }) : null
   ] }) });
 }
+function drawerLayoutCoversMain(root4) {
+  if (!root4) return false;
+  const layout = root4.matches(".cc-drawer-layout") ? root4 : root4.querySelector(".cc-drawer-layout");
+  const inner = layout?.querySelector(":scope > .cc-drawer-layout__inner");
+  const drawer = inner?.querySelector(":scope > .cc-drawer-layout__drawer");
+  const main = inner?.querySelector(":scope > .cc-drawer-layout__main");
+  if (!drawer || !main) return false;
+  const drawerBox = drawer.getBoundingClientRect();
+  if (drawerBox.width <= 0 || drawerBox.height <= 0) return false;
+  const mainBox = main.getBoundingClientRect();
+  if (mainBox.width <= 0 || mainBox.height <= 0) return true;
+  return drawerBox.left < mainBox.right - 1;
+}
 function DetailDrawer({
   title,
   mark: mark2,
@@ -34655,7 +34681,7 @@ function AlertCard({ alert, resourceStatus, readFailed = false, decision, closed
     partial2 || readOnly ? locked.sentence : null
   );
   const open = state !== "acknowledged";
-  const actionable = open && !readOnly && !partial2 && (state === "pending" || state === "failed" || state === "refused");
+  const actionable = open && !readOnly && !partial2 && resourceStatus === "ready" && (state === "pending" || state === "failed" || state === "refused");
   const title = "Alert from ".concat(agentName);
   const waiting = open && alert.createdAtMs !== void 0 ? formatDuration(Math.max(0, now3 - alert.createdAtMs)) : "";
   const openChat = navigation?.openAgent && agentOpenable(identity, directory) ? () => navigation.openAgent?.(identity, "chat") : null;
@@ -35020,7 +35046,7 @@ function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decisi
     partial2 || readOnly ? locked.sentence : null
   );
   const open = !closed && state !== "answered" && state !== "dismissed";
-  const editable2 = open && !readOnly && !partial2 && (state === "pending" || state === "failed" || state === "refused");
+  const editable2 = open && !readOnly && !partial2 && resourceStatus === "ready" && (state === "pending" || state === "failed" || state === "refused");
   const answers = questionSetAnswersOffered(set3, draft);
   const sendable = editable2 && questionSetAnswersSendable(set3, answers);
   const named = state === "refused" ? questionSetRefusedAnswer(set3, refusal) : null;
@@ -54451,7 +54477,7 @@ var GraphView = import_react48.default.forwardRef(function GraphView2(props, ref
     setViewport((current) => zoomAt(current, factor, size.width / 2, size.height / 2), true);
   }, [setViewport, size.width, size.height]);
   const reveal = import_react48.default.useCallback((id) => {
-    const box = boxesRef.current.get(id);
+    const box = layoutRef.current.nodes.get(id) ?? boxesRef.current.get(id);
     if (!box || size.width <= 0) return;
     setViewport((current) => revealViewport(current, { x: box.x, y: box.y, w: Math.max(box.w, 24 / current.scale), h: Math.max(box.h, 24 / current.scale) }, size.width, size.height), false);
   }, [setViewport, size.width, size.height]);
@@ -58545,10 +58571,6 @@ function linkId(kind, from, to) {
 function textId(value) {
   return typeof value === "string" ? value : "";
 }
-function storedBlockerCount(item) {
-  const count3 = item.machine_state?.unresolved_blocker_count;
-  return typeof count3 === "number" && Number.isFinite(count3) ? count3 : 0;
-}
 function workGraphBlockerResolved(blocker) {
   return Boolean(blocker) && workGraphItemStatus(blocker) === "completed";
 }
@@ -58777,7 +58799,7 @@ function buildWorkGraphModel(input) {
     const parentId = parentOf.get(id) ?? null;
     const ownFrame = frameId === id;
     const breadcrumb = !ownFrame && parentId && parentId !== frameId ? byId.get(parentId)?.title || "Untitled work item" : null;
-    const ready = readySet ? readySet.has(id) && unresolvedBlockerIds.length === 0 && storedBlockerCount(item) === 0 : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), now3);
+    const ready = readySet ? readySet.has(id) && unresolvedBlockerIds.length === 0 : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), now3);
     const waitsUnseen = readySet !== null && status === "open" && !readySet.has(id) && clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), readAt);
     items.set(id, {
       id,
@@ -66426,6 +66448,7 @@ function workGraphItemReadRefused(error48) {
   if (rpc2.code === -32030) return true;
   return rpc2.code === -32e3 && rpc2.data?.kind === "workgraph_error";
 }
+var WORKGRAPH_COUNT_AGE_MS = 6e4;
 function sameIds(left, right) {
   if (!left || left.size !== right.size) return false;
   for (const id of right) if (!left.has(id)) return false;
@@ -66474,21 +66497,24 @@ async function readWorkGraphPanel(read, options) {
     return {
       ledger: held2.ledger,
       finishedCounts: null,
-      memory: { countedIds: null, finishedCounts: null, unreadable: held2.unreadable, keptItems: held2.keptItems },
+      memory: { countedIds: null, finishedCounts: null, countedAt: null, unreadable: held2.unreadable, keptItems: held2.keptItems },
       kept: held2.kept
     };
   }
   const workingSet = await readWorkGraphWorkingSet(read, options.limit);
   const ids = idsOf(workingSet.items);
   const previous3 = options.previous;
-  const due = options.counts === "always" || !previous3?.finishedCounts || !sameIds(previous3.countedIds, ids);
+  const now3 = (options.now ?? Date.now)();
+  const aged = typeof options.countsOlderThanMs === "number" && typeof previous3?.countedAt === "number" && now3 - previous3.countedAt >= options.countsOlderThanMs;
+  const due = options.counts === "always" || !previous3?.finishedCounts || !sameIds(previous3.countedIds, ids) || aged;
   const finishedCounts = due ? await readWorkGraphFinishedCounts(read, workingSet.liveTotal) : previous3.finishedCounts;
   const countedIds = due ? finishedCounts ? ids : null : previous3.countedIds;
+  const countedAt = due ? finishedCounts ? now3 : null : previous3.countedAt ?? null;
   const held = await keepItems(workingSet, options);
   return {
     ledger: held.ledger,
     finishedCounts,
-    memory: { countedIds, finishedCounts, unreadable: held.unreadable, keptItems: held.keptItems },
+    memory: { countedIds, finishedCounts, countedAt, unreadable: held.unreadable, keptItems: held.keptItems },
     kept: held.kept
   };
 }
@@ -66558,6 +66584,7 @@ function createWorkGraphRefreshSchedule(options) {
   let timer3 = null;
   let inFlight = false;
   let owed = null;
+  let ledgerSignalled = false;
   let lastEnd = null;
   let lastDuration = 0;
   const startFor = (kind) => {
@@ -66584,6 +66611,8 @@ function createWorkGraphRefreshSchedule(options) {
   const run = () => {
     inFlight = true;
     const started = clock3.now();
+    const cause = { ledger: ledgerSignalled };
+    ledgerSignalled = false;
     const done = () => {
       inFlight = false;
       lastEnd = clock3.now();
@@ -66596,7 +66625,7 @@ function createWorkGraphRefreshSchedule(options) {
     };
     let flight;
     try {
-      flight = Promise.resolve(options.refresh());
+      flight = Promise.resolve(options.refresh(cause));
     } catch (error48) {
       flight = Promise.reject(error48);
     }
@@ -66604,6 +66633,7 @@ function createWorkGraphRefreshSchedule(options) {
   };
   return {
     signal(kind = "ledger") {
+      if (kind === "ledger") ledgerSignalled = true;
       if (inFlight) {
         owed = owed === "ledger" || kind === "ledger" ? "ledger" : "activity";
         return;
@@ -66622,6 +66652,7 @@ function createWorkGraphRefreshSchedule(options) {
     },
     stop() {
       owed = null;
+      ledgerSignalled = false;
       if (timer3) {
         clock3.clear(timer3.handle);
         timer3 = null;
@@ -90497,13 +90528,35 @@ function WorkGraphGraphView({
   const selection = import_react93.default.useMemo(() => selectedId ? [selectedId] : [], [selectedId]);
   const pendingReveal = import_react93.default.useRef(null);
   const focusKey = graph.focus?.id ?? null;
-  const shownFocus = import_react93.default.useRef(focusKey);
+  const shownFocus = import_react93.default.useRef(null);
   import_react93.default.useEffect(() => {
-    if (shownFocus.current === focusKey) return;
+    if (shownFocus.current === focusKey) return void 0;
+    const from = shownFocus.current;
     const leaving = focusKey === null;
     shownFocus.current = focusKey;
-    graphRef.current?.fit();
-    if (leaving && selectedId) pendingReveal.current = selectedId;
+    const focusLost = () => typeof document !== "undefined" && (document.activeElement === null || document.activeElement === document.body);
+    if (leaving) {
+      graphRef.current?.fit();
+      const back = selectedId ?? (from && graph.nodes.some((node2) => node2.id === from) ? from : null);
+      if (back) {
+        pendingReveal.current = back;
+        if (focusLost()) graphRef.current?.focusNode(back);
+      }
+      return void 0;
+    }
+    const show = () => {
+      graphRef.current?.fitAll();
+      if (focusLost()) graphRef.current?.focusNode(focusKey);
+    };
+    show();
+    if (typeof requestAnimationFrame !== "function") return void 0;
+    let frames = 2;
+    let frame2 = requestAnimationFrame(function again() {
+      show();
+      frames -= 1;
+      if (frames > 0) frame2 = requestAnimationFrame(again);
+    });
+    return () => cancelAnimationFrame(frame2);
   }, [focusKey, selectedId]);
   import_react93.default.useEffect(() => {
     if (revealRequest) pendingReveal.current = revealRequest.id;
@@ -91135,6 +91188,10 @@ function WorkGraphPanel({
     setSelectedId(itemId2);
     if (itemId2) setActivityOpen(false);
   };
+  const showDependencies = (itemId2) => {
+    if (itemId2 !== null && drawerLayoutCoversMain(measureRef.current?.closest(".workgraph"))) select(null);
+    setFocusChoice(itemId2);
+  };
   const [revealRequest, setRevealRequest] = import_react94.default.useState(null);
   const focusWorkItem = (itemId2) => {
     setViewMode("graph");
@@ -91376,7 +91433,7 @@ function WorkGraphPanel({
         openedGoals,
         onToggleGoal: (goalId) => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !openedGoals.has(goalId))),
         focusId,
-        onFocus: setFocusChoice,
+        onFocus: showDependencies,
         crossFrameLinks: allLinks ? "all" : "selected",
         highlightCriticalPath,
         density: density === "compact" || width !== null && width < 600 ? "compact" : "comfortable",
@@ -91495,8 +91552,8 @@ function WorkGraphPanel({
             handlers: handlers2,
             onSelect: select,
             onFocus: (itemId2) => {
+              showDependencies(itemId2);
               setViewMode("graph");
-              setFocusChoice(itemId2);
             }
           }
         ) : null,
@@ -101960,7 +102017,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "17e6b0e884a3".trim() : "";
+  const named = true ? "47aabb002bb1".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -107020,7 +107077,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const workGraphRefreshScheduleRef = import_react111.default.useRef(null);
   if (!workGraphRefreshScheduleRef.current) {
     workGraphRefreshScheduleRef.current = createWorkGraphRefreshSchedule({
-      refresh: () => workGraphSignalRefreshRef.current()
+      refresh: (cause) => workGraphSignalRefreshRef.current(cause)
     });
   }
   const readWorkGraphActivityData = import_react111.default.useCallback(() => panelRefreshFlight("workgraph-activity:".concat(panelRuntimeKey), async () => {
@@ -107054,7 +107111,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }));
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
-  const refreshWorkGraphData = import_react111.default.useCallback((by = "person") => panelRefreshFlight("workgraph:".concat(panelRuntimeKey), async () => {
+  const refreshWorkGraphData = import_react111.default.useCallback((by = "person", ledgerSignal = false) => panelRefreshFlight("workgraph:".concat(panelRuntimeKey), async () => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
@@ -107075,6 +107132,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             limit: WORKGRAPH_SNAPSHOT_LIMIT,
             finished,
             counts: by === "owed" ? "changed" : "always",
+            countsOlderThanMs: by === "owed" && ledgerSignal ? WORKGRAPH_COUNT_AGE_MS : null,
             previous: workGraphReadMemoryRef.current,
             keep: [...workGraphKeptItemsRef.current.values()],
             readItem: async (id) => {
@@ -107152,7 +107210,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
-  workGraphSignalRefreshRef.current = () => refreshWorkGraphData("owed");
+  workGraphSignalRefreshRef.current = (cause) => refreshWorkGraphData("owed", cause.ledger);
   const setWorkGraphWantsFinished = import_react111.default.useCallback((want, pane) => {
     const wishes = workGraphFinishedWishesRef.current;
     if (!want) {

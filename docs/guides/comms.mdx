@@ -959,8 +959,10 @@ A deny list names single tools. A member whose six other comms tools
 its host attaches the session's acknowledgement authority: the tool sends
 nothing and records in the member's own session only. To deny it, add its
 name to the list. A host of the earlier release does not know the name and
-refuses a deny list that holds it, so add it only where every host that reads
-the configuration runs this release.
+refuses a deny list that holds it, unless the member's build leaves unknown
+names to call time (the three cases are in
+[Denying individual tools](/guides/mobs#denying-individual-tools)), so add it
+only where every host that reads the configuration runs this release.
 </Accordion>
 
 <Accordion title="send_status">

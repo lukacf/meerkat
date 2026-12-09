@@ -1409,11 +1409,14 @@ async fn a_streamed_blocks_deltas_list_no_members_once_their_session_is_asked_fo
     live.stop().await;
 }
 
-/// A tool round of a member whose session a live event has asked for lists
-/// the members of its runtime no more: neither its request nor the start of
-/// its execution, nor its end or its result. RED on the base: the request
-/// and the start of the execution each list the members of the primary mob
-/// (two listings for each tool call).
+/// The events of a tool call of a member whose session a live event has
+/// asked for list the members of its runtime no more: neither its request
+/// nor the start of its execution, nor its end or its result. The start of
+/// the turn a tool round begins with is not among them: it looks its member
+/// up for the tool application refresh, as before
+/// (`a_turn_start_of_a_session_already_asked_for_lists_for_the_tool_application_refresh_alone`).
+/// RED on the base: the request and the start of the execution each list
+/// the members of the primary mob (two listings for each tool call).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tool_round_of_a_session_already_asked_for_lists_no_members() {
     const CALLS: usize = 3;
@@ -1654,14 +1657,15 @@ async fn a_session_whose_member_could_not_be_found_is_asked_for_once_it_can_be()
 }
 
 /// A change of a live member's attributes reaches the frames of its running
-/// session with the registration's next sweep. An event of a session already
-/// asked for looks its member up no more, and that lookup was what captured
-/// the member's witness again for the frames after it. Here the member is
-/// wired to a peer in the middle of a streamed block: the deltas stored
-/// before the sweep carry the witness from before the wiring, and the first
-/// delta after the sweep carries the new one. RED on the base: the lookup of
-/// the first delta after the wiring captures the witness again, and the
-/// delta after that one is stored with the peer.
+/// session with the registration's next sweep, where no turn of the session
+/// starts before it. An event of a session already asked for looks its
+/// member up no more, and that lookup was what captured the member's witness
+/// again for the frames after it. Here the member is wired to a peer in the
+/// middle of a streamed block: the deltas stored before the sweep carry the
+/// witness from before the wiring, and the first delta after the sweep
+/// carries the new one. RED on the base: the lookup of the first delta after
+/// the wiring captures the witness again, and the delta after that one is
+/// stored with the peer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_members_changed_attributes_reach_its_running_sessions_frames_with_the_next_sweep() {
     let live = LiveEvents::build(2, Arc::new(AllowAllConsoleVisibilityPolicy)).await;
@@ -1711,6 +1715,110 @@ async fn a_members_changed_attributes_reach_its_running_sessions_frames_with_the
             .len(),
         1,
         "the first frame after the sweep carries the witness with the peer"
+    );
+    live.stop().await;
+}
+
+/// A change of a live member's attributes also reaches the frames of its
+/// running session at the session's next turn start: the tool application
+/// refresh that a turn start asks for looks its member up and captures the
+/// member's witness again, as before. The delta stored after the turn start
+/// carries the new witness.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_changed_attributes_reach_its_running_sessions_frames_at_its_next_turn_start() {
+    let live = LiveEvents::build(2, Arc::new(AllowAllConsoleVisibilityPolicy)).await;
+    let session = live.session_of("agent-0").await;
+    live.project(vec![live_event(
+        "run",
+        "agent-0",
+        "run_started",
+        Some(&session),
+    )])
+    .await;
+    live.project(vec![block_delta("agent-0", &session, 0)])
+        .await;
+    assert_eq!(
+        live.witnessed_peers(&delta_id("agent-0", &session, 0))
+            .await,
+        Vec::<String>::new(),
+        "the member has no peer yet"
+    );
+
+    live.committed
+        .runtime
+        .mob_handle()
+        .wire(
+            crate::member_comms_id::mob_member_id("agent-0"),
+            crate::member_comms_id::mob_member_id("agent-1"),
+        )
+        .await
+        .expect("wire");
+    live.project(vec![live_event(
+        "turn",
+        "agent-0",
+        "turn_started",
+        Some(&session),
+    )])
+    .await;
+    live.project(vec![block_delta("agent-0", &session, 1)])
+        .await;
+    assert_eq!(
+        live.witnessed_peers(&delta_id("agent-0", &session, 1))
+            .await
+            .len(),
+        1,
+        "the first frame after the turn start carries the witness with the peer"
+    );
+    live.stop().await;
+}
+
+/// The start of a turn of a session already asked for still looks its
+/// member up, for the tool application refresh and for nothing else: once
+/// before the refresh reads the session's tool application observations,
+/// and once more after a read that answered. RED on the base: the turn
+/// start's own lookup lists the members a third time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_start_of_a_session_already_asked_for_lists_for_the_tool_application_refresh_alone()
+{
+    let live = LiveEvents::build(3, Arc::new(AllowAllConsoleVisibilityPolicy)).await;
+    let session = live.session_of("agent-0").await;
+    live.project(vec![live_event(
+        "run",
+        "agent-0",
+        "run_started",
+        Some(&session),
+    )])
+    .await;
+    assert_eq!(live.passes_asked_over(&session), 1);
+    let listed = live.listings();
+    let reads = live.committed.service.application_read_calls();
+
+    // The refresh's read of the session's observations answers, with none,
+    // so the refresh looks its member up again after it.
+    let gate = super::tests::HistoryReadGate::new();
+    gate.release();
+    live.committed
+        .service
+        .script_application_observations(super::tests::ScriptedApplicationRead {
+            observations: Vec::new(),
+            gate,
+        });
+    live.project(vec![live_event(
+        "turn",
+        "agent-0",
+        "turn_started",
+        Some(&session),
+    )])
+    .await;
+    assert_eq!(
+        live.committed.service.application_read_calls() - reads,
+        1,
+        "the refresh reads the session's tool application observations once"
+    );
+    assert_eq!(
+        live.listings() - listed,
+        2,
+        "a turn start lists the members for the tool application refresh alone"
     );
     live.stop().await;
 }

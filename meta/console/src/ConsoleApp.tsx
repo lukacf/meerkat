@@ -148,10 +148,11 @@ import {
   workGraphConflictRefreshRequest,
 } from "./lib/workgraph-actions";
 import {
+  WORKGRAPH_COUNT_AGE_MS,
   readWorkGraphActivity, readWorkGraphPanel, workGraphItemReadRefused,
   type WorkGraphPanelRead, type WorkGraphPanelReadMemory,
 } from "./lib/workgraph-read";
-import { createWorkGraphRefreshSchedule, type WorkGraphRefreshSchedule } from "./lib/workgraph-refresh";
+import { createWorkGraphRefreshSchedule, type WorkGraphRefreshCause, type WorkGraphRefreshSchedule } from "./lib/workgraph-refresh";
 import { createConsoleId } from "./lib/id";
 import {
   createConsoleTopologyMutationRequest,
@@ -4776,11 +4777,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const workGraphRefreshSequencerRef = React.useRef(createWorkGraphRefreshSequencer());
   // What a signal owes is started by the refresh schedule (one in flight,
   // one owed, a floor between two); every refresh tells it when it ended.
-  const workGraphSignalRefreshRef = React.useRef<() => Promise<void>>(async () => {});
+  const workGraphSignalRefreshRef = React.useRef<(cause: WorkGraphRefreshCause) => Promise<void>>(async () => {});
   const workGraphRefreshScheduleRef = React.useRef<WorkGraphRefreshSchedule | null>(null);
   if (!workGraphRefreshScheduleRef.current) {
     workGraphRefreshScheduleRef.current = createWorkGraphRefreshSchedule({
-      refresh: () => workGraphSignalRefreshRef.current(),
+      refresh: (cause) => workGraphSignalRefreshRef.current(cause),
     });
   }
   /// The ledger's events, read when a person asks for the activity or opens
@@ -4825,8 +4826,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   /// was asked for. One that is owed ("owed": a signal that the ledger
   /// changed, a pane's wish for finished rows, an item a pane opened that is
   /// not held) reads what it needs: the working set, the counts only when
-  /// an item joined or left it, and no activity.
-  const refreshWorkGraphData = React.useCallback((by: "person" | "owed" = "person") => panelRefreshFlight(`workgraph:${panelRuntimeKey}`, async () => {
+  /// an item joined or left it, and no activity. `ledgerSignal` says that an
+  /// owed refresh answers a signal about the ledger itself: it then counts
+  /// again as well when the last count is a minute old, for the item that
+  /// was created and finished between two reads.
+  const refreshWorkGraphData = React.useCallback((by: "person" | "owed" = "person", ledgerSignal = false) => panelRefreshFlight(`workgraph:${panelRuntimeKey}`, async () => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
@@ -4859,6 +4863,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             limit: WORKGRAPH_SNAPSHOT_LIMIT,
             finished,
             counts: by === "owed" ? "changed" : "always",
+            countsOlderThanMs: by === "owed" && ledgerSignal ? WORKGRAPH_COUNT_AGE_MS : null,
             previous: workGraphReadMemoryRef.current,
             keep: [...workGraphKeptItemsRef.current.values()],
             readItem: async (id) => {
@@ -4947,7 +4952,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
-  workGraphSignalRefreshRef.current = () => refreshWorkGraphData("owed");
+  workGraphSignalRefreshRef.current = (cause) => refreshWorkGraphData("owed", cause.ledger);
   /// A pane says whether a person asked it for finished items (all of them,
   /// or a goal's). A wish that appears is read for, unless the newest read
   /// already asked for the finished rows: another pane wished first, or the

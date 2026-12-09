@@ -953,7 +953,7 @@ several phases does not establish which shared phase was exercised. The seven
 machines requiring all-transition coverage retain that separate successor
 gate.
 
-The CI profile currently leaves 99 unresolved MeerkatMachine pairs and 59
+The CI profile currently leaves 87 unresolved MeerkatMachine pairs and 59
 MobMachine pairs blocked by empty domains. Every other machine has a zero
 allowance. The Mob count includes pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
@@ -1025,11 +1025,16 @@ Known-Some payload extraction removes fifteen supervisor epoch checker gaps,
 leaving 200. It adds structural proofs, not reachable-state coverage.
 Declaring the placed-binding helpers in the symbolic DSL removes five more
 checker gaps, leaving 195.
+The supervisor rotation submission's Unavailable arm then excludes a replay
+that matches a retained terminal receipt, which the Existing arm declared
+before it answers. Twelve real overlaps go, leaving 183. All twelve were
+blocked by an empty domain in the CI profile, so the Meerkat empty-domain
+count falls from 99 to 87 and its ceiling with it.
 The measured action-firing ratchet now allows 12 unresolved pairs with neither
 action firing for MeerkatMachine and 2 for MobMachine, and zero for every
-other machine: 14 of 195 in total. This differs from the 158 pairs blocked by
+other machine: 14 of 183 in total. This differs from the 146 pairs blocked by
 empty domains in the ordinary CI profiles. The nightly lane does not claim
-that all 195 pairs have been
+that all 183 pairs have been
 exercised, or that one representative owner covers every claim.
 
 The declared-rows proof extracts only scalar conditions independent of the
@@ -1233,8 +1238,9 @@ optional-session table pins the both-absent case that would otherwise escape.
 This adds no arithmetic assumption about native `u64` overflow and no new
 invariant. All twelve pairs remain in the baseline, attributed to the named
 invariant. With the playback, supervisor epoch and placed-binding helper gaps
-removed and the supersession attribution below, the baseline has 195 entries:
-108 invariant-attributed and 87 unproven, including the custody, kickoff-phase and
+and the twelve rotation replay overlaps removed and the supersession
+attribution below, the baseline has 183 entries: 108 invariant-attributed and
+75 unproven, including the custody, kickoff-phase and
 retained-correlation attributions below.
 
 Three supersession pairs use the existing

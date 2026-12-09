@@ -4991,6 +4991,89 @@ mod tests {
         handle.abort();
     }
 
+    /// Where a chat tool call's arguments go: the value read of the buffered
+    /// text keeps a key the JSON layer reserves for itself, and the stream
+    /// adapter this value is handed to refuses it. Arguments in which the
+    /// layer's own token is the first key of an object never reach that
+    /// value: the response fails as one whose tool call arguments are not
+    /// JSON.
+    #[tokio::test]
+    async fn a_chat_tool_call_with_a_reserved_key_in_its_arguments_is_handed_to_the_adapters_check()
+    {
+        async fn events(arguments: &str) -> Vec<LlmEvent> {
+            let call = serde_json::json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_1",
+                            "function": { "name": "read_file", "arguments": arguments },
+                        }],
+                    },
+                }],
+            });
+            let payload = format!(
+                "data: {call}\n\ndata: {{\"choices\":[{{\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":4}}}}\n\ndata: [DONE]\n\n"
+            );
+            let (base_url, handle) = spawn_chat_stub_server(payload).await;
+            let client = OpenAiCompatibleClient::new_with_options(
+                OpenAiCompatibleMode::ChatCompletions,
+                "remote-model".to_string(),
+                base_url,
+                None,
+                options(true, false, false, false),
+            );
+            let request = LlmRequest::new(
+                "gemma-4-31b",
+                vec![Message::User(UserMessage::text("hello".to_string()))],
+            );
+            let events: Vec<_> = client.stream(&request).collect().await;
+            handle.abort();
+            events
+                .into_iter()
+                .map(|event| event.expect("stream wrapper should convert errors to Done"))
+                .collect()
+        }
+
+        let refused = r#"{"path":"/tmp/a","$serde_json::private::RawValue":"{}"}"#;
+        let seen = events(refused).await;
+        let completed: Vec<&Value> = seen
+            .iter()
+            .filter_map(|event| match event {
+                LlmEvent::ToolCallComplete { args, .. } => Some(args),
+                _ => None,
+            })
+            .collect();
+        let [args] = completed.as_slice() else {
+            panic!("one completed call: {seen:?}");
+        };
+        assert_eq!(
+            meerkat_core::ToolArgumentsRefusal::of_value(args),
+            Some(meerkat_core::ToolArgumentsRefusal::ReservedKey)
+        );
+
+        let own_token = r#"{"$serde_json::private::RawValue":"{\"path\":\"/tmp/a\"}"}"#;
+        let seen = events(own_token).await;
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, LlmEvent::ToolCallComplete { .. })),
+            "no call is handed on: {seen:?}"
+        );
+        assert!(
+            matches!(
+                seen.last(),
+                Some(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::Error {
+                        error: LlmError::StreamParseError { message },
+                    },
+                }) if message.contains("invalid tool call arguments JSON")
+            ),
+            "the response fails as arguments that are not JSON: {:?}",
+            seen.last()
+        );
+    }
+
     #[tokio::test]
     async fn chat_completions_stream_malformed_tool_args_fail_closed() {
         // A tool call whose accumulated argument JSON is truncated must NOT be

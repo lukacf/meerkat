@@ -2287,7 +2287,10 @@ impl SpiRealm {
     }
 
     /// Record what a landed batch did to the scope versions this writer
-    /// knows. Nothing commits before the open's listing installed them.
+    /// knows. Nothing commits before the open's listing installed them. The
+    /// batch's unsettled record goes with it: an acknowledged batch leaves
+    /// each of its scopes known at its next version, and a re-acquire
+    /// accepts no other.
     fn record_landed(&self, batch: &CommitBatch) {
         let mut known = lock(&self.known_heads);
         let mut uncertain = lock(&self.uncertain);
@@ -2307,11 +2310,12 @@ impl SpiRealm {
 
     /// Record a batch whose outcome is not known: each scope it touched
     /// may be at its previous or its next version. Written before the batch
-    /// is handed to the host ([`Self::commit_recorded`]), and left as it is
-    /// by a settle that ends with the outcome unknown and by one that never
-    /// ends because its call was dropped. The scopes of such a batch are
-    /// poisoned; this keeps a re-acquire from reading the batch as another
-    /// writer's.
+    /// is handed to the host ([`Self::commit_recorded`]) and removed when
+    /// the host acknowledges it ([`Self::record_landed`]). It stands after a
+    /// settle that ends with the outcome unknown, and after one that never
+    /// ends because its call was dropped. A commit's scopes are poisoned by
+    /// then (a chunk delete has no scope of its own to poison), and this
+    /// record keeps a re-acquire from reading the batch as another writer's.
     fn record_unsettled(&self, batch: &CommitBatch) {
         let mut uncertain = lock(&self.uncertain);
         for update in batch.updates() {

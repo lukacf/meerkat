@@ -716,7 +716,9 @@ impl AppState {
             )
             .await?;
         let session_store = persistence.session_store();
-        let schedule_service = ScheduleService::new(persistence.schedule_store());
+        // The realm's own schedule service: it stands in the realm this
+        // host opened, so a session a schedule creates stands there too.
+        let schedule_service = persistence.schedule_service();
         let realm_paths = meerkat_store::realm_paths_in(&realms_root, realm.as_str());
 
         // Shared filesystem realm-config source, composed before the head

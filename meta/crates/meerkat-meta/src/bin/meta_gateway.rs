@@ -1466,6 +1466,16 @@ impl std::fmt::Display for InitRefusal {
 impl std::error::Error for InitRefusal {}
 
 fn parse_init_request(line: &str) -> Result<(Value, InitParams), InitRefusal> {
+    // The init line is the first JSON this gateway takes from outside. A
+    // line in which an object uses a key the JSON layer reserves for itself
+    // is refused before it is parsed, under its own id when that can be
+    // read.
+    if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(line) {
+        return Err(InitRefusal {
+            request_id: refused.id().cloned().unwrap_or(Value::Null),
+            error: anyhow!(refused.message()),
+        });
+    }
     parse_init_line(line).map_err(|error| InitRefusal {
         request_id: serde_json::from_str::<Value>(line)
             .ok()

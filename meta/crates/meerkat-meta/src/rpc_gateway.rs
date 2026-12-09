@@ -15297,6 +15297,19 @@ impl StdioCallbackBridge {
         }
     }
 
+    /// Fail one pending callback whose SDK reply was refused before it was
+    /// parsed (it uses a key the JSON layer reserves for itself), instead
+    /// of letting it wait out its deadline. `message` is the refusal.
+    async fn fail_refused_callback_response(&self, id: &str, message: String) {
+        if let Some(tx) = self.state.lock().await.pending.remove(id) {
+            let _ = tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32600, "message": message },
+            }));
+        }
+    }
+
     async fn route_callback_response(&self, msg: Value) {
         let id = msg
             .get("id")
@@ -20391,6 +20404,12 @@ impl GatewayRunResources {
 }
 
 fn decode_gateway_init_request(line: &str) -> Result<Value, String> {
+    // The init line is the first JSON this gateway takes from outside. A
+    // line that uses a key the JSON layer reserves for itself is refused
+    // before it is parsed, under its own id when that can be read.
+    if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(line) {
+        return Err(crate::reserved_json_keys::json_rpc_refusal(&refused).to_string());
+    }
     let request: Value = serde_json::from_str(line).map_err(|error| {
         json!({
             "jsonrpc": "2.0",
@@ -20446,6 +20465,34 @@ async fn read_gateway_stdin<R: tokio::io::AsyncBufRead + Unpin>(
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        // A line in which an object uses a key the JSON layer reserves for
+        // itself is refused here, before it is parsed, and is never queued.
+        // It is never skipped in silence: a request is answered under its
+        // own id, a line whose id cannot be read with a null id, and a
+        // callback response fails its callback now. A notification has
+        // nobody to answer. The line itself is not logged.
+        if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(trimmed) {
+            tracing::warn!(
+                bytes = trimmed.len(),
+                kind = ?refused.kind(),
+                "refused a stdin line that uses a key the JSON layer reserves for itself"
+            );
+            match refused.kind() {
+                meerkat::surface::RefusedJsonRpcLineKind::Response => {
+                    if let Some(id) = refused.id().and_then(Value::as_str) {
+                        bridge
+                            .fail_refused_callback_response(id, refused.message())
+                            .await;
+                    }
+                }
+                meerkat::surface::RefusedJsonRpcLineKind::Notification => {}
+                _ => {
+                    let answer = crate::reserved_json_keys::json_rpc_refusal(&refused).to_string();
+                    let _ = stdout_tx.send(GatewayStdoutLine::plain(answer)).await;
+                }
+            }
             continue;
         }
         let msg: Value = match serde_json::from_str(trimmed) {

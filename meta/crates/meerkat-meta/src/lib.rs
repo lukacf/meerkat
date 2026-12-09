@@ -124,6 +124,7 @@ pub(crate) mod private_owners;
 pub mod process;
 pub mod protocol;
 pub mod public_live_config;
+pub mod reserved_json_keys;
 pub mod rpc;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rpc_gateway;

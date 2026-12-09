@@ -579,6 +579,11 @@ impl GatewayHttpBinding {
         // bounded drain can join them. They stay open while the server only
         // stops accepting connections, an in-flight drain included.
         let (streams_end_tx, streams_end_rx) = tokio::sync::watch::channel(false);
+        // Every route this listener serves sits behind the walk for a key
+        // the JSON layer reserves for itself: it is applied here, where the
+        // routes become one served application, so no group of routes can
+        // be served without it.
+        let app = crate::reserved_json_keys::refusing_reserved_json_keys(app);
         let app = app.layer(axum::Extension(crate::http_sse::StreamShutdown::new(
             streams_end_rx,
         )));

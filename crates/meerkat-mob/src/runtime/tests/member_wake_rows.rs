@@ -852,6 +852,18 @@ impl WakeFixture {
         .expect("member comms name")
     }
 
+    /// Whether `from`'s own comms runtime lists `to` among its peers: the
+    /// wire from `from` to `to` is realized on `from`'s side.
+    async fn lists_peer(&self, from: &AgentIdentity, to: &AgentIdentity) -> bool {
+        let name = self.comms_name(to);
+        self.comms(from)
+            .await
+            .peers()
+            .await
+            .iter()
+            .any(|entry| entry.name.as_str() == name)
+    }
+
     /// A raw peer message from `from`'s own comms runtime to `to`, outside
     /// the mob's peer-message API (which refuses a broken or stopped
     /// recipient itself before any send).
@@ -4058,10 +4070,15 @@ async fn a_member_refused_for_a_session_written_at_every_verdict_keeps_its_wirin
         .borrow()
         .owed_edge_repairs
         .contains(&edge);
+    let peer_lists_the_member = match &peer_woken {
+        Ok(()) => fixture.lists_peer(&peer, &member).await,
+        Err(_) => false,
+    };
     let body = token("written-session-peer-message");
-    let sent = match &peer_woken {
-        Ok(()) => Some(fixture.raw_peer_send(&peer, &member, &body).await),
-        Err(_) => None,
+    let sent = if peer_lists_the_member {
+        Some(fixture.raw_peer_send(&peer, &member, &body).await)
+    } else {
+        None
     };
     let delivered = match &sent {
         Some(Ok(SendReceipt::PeerMessageSent { .. })) => {
@@ -4082,6 +4099,7 @@ async fn a_member_refused_for_a_session_written_at_every_verdict_keeps_its_wirin
             && (2..=8).contains(&written)
             && peer_woken.is_ok()
             && !edge_owed
+            && peer_lists_the_member
             && delivered == Some(1)
             && residency_after_the_message == Some(mob_dsl::MemberMaterializationPhase::Live),
         "a member whose session was written under every verdict of its wake lost its wiring: \
@@ -4089,9 +4107,10 @@ async fn a_member_refused_for_a_session_written_at_every_verdict_keeps_its_wirin
          after a bounded number, more than one, expected) and left the member \
          {residency_after_the_wake:?} (Dormant expected); its peer's wake answered \
          {peer_woken:?}; an edge repair toward the member is owed: {edge_owed} (false \
-         expected); the peer's message over the wire answered {sent:?} and reached the member \
-         {delivered:?} time(s) (once expected), which is then {residency_after_the_message:?} \
-         (Live expected)"
+         expected); the woken peer lists the member among its peers: {peer_lists_the_member} \
+         (true expected); the peer's message over the wire answered {sent:?} (none: not sent \
+         for want of a route) and reached the member {delivered:?} time(s) (once expected), \
+         which is then {residency_after_the_message:?} (Live expected)"
     );
     fixture.finish().await;
 }

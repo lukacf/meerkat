@@ -2457,17 +2457,7 @@ fn mob_kickoff_exclusivity_tlc_controls() {
         let census = exclusivity_action_census(&schema, &baseline, &coverage);
         eprintln!("Mob sample control missing={missing:?}: {domains:?}; {census:?}");
         assert_eq!(domains.total, 60);
-        if missing != Some("AgentIdentityValues") {
-            actions.expect("both kickoff actions generate successors");
-            assert_eq!(domains.empty, 59);
-            assert_eq!(census.both, 1);
-            check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
-                .expect("domain gate");
-            assert_eq!(
-                census.neither, 59,
-                "ordinary CI profile, without supplements"
-            );
-        } else {
+        if missing == Some("AgentIdentityValues") {
             assert!(
                 check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains).is_err(),
                 "missing {missing:?}: {domains:?}"
@@ -2481,6 +2471,16 @@ fn mob_kickoff_exclusivity_tlc_controls() {
             assert_eq!(
                 census.neither, 60,
                 "missing identity loses the kickoff pair"
+            );
+        } else {
+            actions.expect("both kickoff actions generate successors");
+            assert_eq!(domains.empty, 59);
+            assert_eq!(census.both, 1);
+            check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains)
+                .expect("domain gate");
+            assert_eq!(
+                census.neither, 59,
+                "ordinary CI profile, without supplements"
             );
         }
     }

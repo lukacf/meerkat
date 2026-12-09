@@ -800,6 +800,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - A Console caller's scheduled send: the Console's send path has the
     fire read against the member it found for the send, before it records
     anything for it, and then sends bound to that member's runtime id.
+  - A fire, and the wake that tells of a schedule's expiry, for a name
+    that no member holds: where the read before the delivery finds no
+    member under the name, or the delivery finds none when it looks the
+    name up because the member ended in between, a fire of a schedule made
+    or last changed under a member private to a person is not handed on.
+    It is ended where the launch's record has noted that member's end, and
+    kept and asked again where it has not. Until now such a fire went on
+    to Meerkat's own mob host, which delivers by name, so a member seated
+    under the name before that host sent received it. The read before the
+    delivery keeps such a fire for a private member that is no long-term
+    agent; a long-term agent may stand without a member, its own delivery
+    seats it, and the fire is read again there. The delivery that finds no
+    member keeps the fire for either.
 
   A fire that read ends is not delivered and its schedule is deleted, as
   by the read before the delivery; one it cannot decide yet is kept and
@@ -826,7 +839,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Core holds no member for is seated before its fire is read, as for any
   delivery: a fire the read then ends or keeps has seated that identity's
   own member, which runs its kickoff turn where it owes one, and nothing
-  of the fire reaches it.
+  of the fire reaches it. What stays by name: a fire for a name that no
+  member holds, whose schedule was made and last changed under a member
+  private to no one or while no member held the name, is handed to
+  Meerkat's own mob host as before, and that host delivers it to whichever
+  member holds the name when it sends.
 
 - Console: a gateway's processor use, and with it the time its members'
   tool rounds take, grew with every message or notice delivered to a member

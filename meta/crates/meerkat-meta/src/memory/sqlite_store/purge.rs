@@ -8,23 +8,37 @@
 //! the verification claim are blanked, the content digest column is set to
 //! a fixed value, the free text in their own audit rows (the op rationale
 //! and a reviewer's rationale) is blanked, and so is the reason of each keep
-//! that settled a usage-audit verdict on one of them. No status is added: a
-//! purged record is a tombstoned (or superseded) record with empty text,
-//! which a binary that knows nothing of purges reads as such.
+//! that settled a usage-audit verdict on one of them. So is the rationale of
+//! the usage-audit verdicts on them: the memory steward's words about a
+//! record it judged dead weight, which can restate the record. No status is
+//! added: a purged record is a tombstoned (or superseded) record with empty
+//! text, which a binary that knows nothing of purges reads as such.
 //!
 //! The record's id is kept, and an id made by the store was derived from
 //! the title and body the record was created with. A purge also leaves
 //! every other place the text can live: copies that are records of their
 //! own (a release successor, a promotion, a derived record), proposals,
-//! staged batches, the steward's notes, and the bytes the database file and
-//! its write-ahead file still hold.
+//! staged batches, the steward's other notes (a pending promotion's
+//! rationale, a dream's run notes), and the bytes the database file and its
+//! write-ahead file still hold.
+//!
+//! A purge by a release that blanked no verdict rationale left those words
+//! in the realm file. Every purge blanks what is left of them in its realm
+//! file, and the start of a launch that speaks for its composition does so
+//! for the launch's memory realm
+//! ([`SqliteAgentMemoryStore::blank_rationale_left_on_purged_records`]).
+//!
+//! A verdict saved on a record after its purge, as a dream that read the
+//! record before the purge saves it, is stored without its rationale
+//! ([`RATIONALE_UNLESS_PURGED_SQL`]).
 
 use std::collections::HashSet;
 
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::{
-    SqliteAgentMemoryStore, first_revision_id, load_record_of_scope, mint_token, now_ms, sql_err,
+    SqliteAgentMemoryStore, first_revision_id, load_record_of_scope, mint_token, now_ms,
+    run_blocking, sql_err,
 };
 use crate::identity_first::agent_memory::{
     AgentMemoryError, AgentMemoryPurgeError, AgentMemoryPurgeResult,
@@ -54,7 +68,10 @@ pub(crate) const ROW_NOT_PURGED_SQL: &str = "NOT (title = '' AND body = '')";
 impl SqliteAgentMemoryStore {
     /// Blank the content of the tombstoned record `memory_id` of `scope`
     /// and of the earlier versions it replaced, in one transaction, with
-    /// one audit row per record blanked.
+    /// one audit row per record blanked. The same transaction blanks the
+    /// rationale of the usage-audit verdicts on the purged records of the
+    /// realm file ([`blank_rationale_of_purged_records`]), also when the
+    /// record named was purged before and the call blanks no record.
     ///
     /// An unknown id and an id of another scope answer `purged: false`
     /// alike, so the call never confirms an id in a scope the caller did
@@ -138,11 +155,100 @@ impl SqliteAgentMemoryStore {
                 .map_err(sql_err)?;
                 purged_ids.push(record.id.clone());
             }
+            // The steward's words about a purged record go with its text:
+            // the rationale of every usage-audit verdict on a purged record
+            // of this realm file, the ones this purge blanked and any an
+            // earlier purge left.
+            blank_rationale_of_purged_records(&tx)?;
             tx.commit().map_err(sql_err)?;
             Ok(Ok(AgentMemoryPurgeResult::from_purged_ids(
                 memory_id, purged_ids,
             )))
         })
+    }
+
+    /// How many usage-audit verdicts on a purged record still hold a
+    /// rationale in the realm file of `realm`
+    /// ([`rationale_of_purged_records`]): what a purge that blanked no such
+    /// rationale left behind. Reads only.
+    pub(crate) async fn rationale_left_on_purged_records(
+        &self,
+        realm: &str,
+    ) -> Result<usize, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        run_blocking(move || {
+            store.with_realm_conn(&realm, |conn| rationale_of_purged_records(conn))
+        })
+        .await
+    }
+
+    /// Blank, in the realm file of `realm`, the rationale of every
+    /// usage-audit verdict on a purged record
+    /// ([`blank_rationale_of_purged_records`]): what a purge that blanked
+    /// no such rationale left behind. Answers how many verdicts it blanked.
+    pub(crate) async fn blank_rationale_left_on_purged_records(
+        &self,
+        realm: &str,
+    ) -> Result<usize, AgentMemoryError> {
+        let store = self.clone();
+        let realm = realm.to_string();
+        run_blocking(move || {
+            store.with_realm_conn(&realm, |conn| blank_rationale_of_purged_records(conn))
+        })
+        .await
+    }
+
+    /// Test builds only: the columns of the realm file of `realm` that hold
+    /// `text` in some row, as `table.column`, in order. The file is read
+    /// through a connection of its own that can write nothing.
+    #[cfg(test)]
+    pub(crate) fn columns_holding_in_tests(
+        &self,
+        realm: &str,
+        text: &str,
+    ) -> Result<Vec<String>, AgentMemoryError> {
+        let conn = Connection::open_with_flags(
+            self.path_for_realm(realm),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(sql_err)?;
+        let tables: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .map_err(sql_err)?;
+            stmt.query_map([], |row| row.get(0))
+                .map_err(sql_err)?
+                .collect::<Result<_, _>>()
+                .map_err(sql_err)?
+        };
+        let mut holding = std::collections::BTreeSet::new();
+        for table in tables {
+            let mut stmt = conn
+                .prepare(&format!("SELECT * FROM \"{table}\""))
+                .map_err(sql_err)?;
+            let columns: Vec<String> = stmt
+                .column_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let mut rows = stmt.query([]).map_err(sql_err)?;
+            while let Some(row) = rows.next().map_err(sql_err)? {
+                for (index, column) in columns.iter().enumerate() {
+                    let held = match row.get_ref(index).map_err(sql_err)? {
+                        rusqlite::types::ValueRef::Text(value)
+                        | rusqlite::types::ValueRef::Blob(value) => {
+                            String::from_utf8_lossy(value).contains(text)
+                        }
+                        _ => false,
+                    };
+                    if held {
+                        holding.insert(format!("{table}.{column}"));
+                    }
+                }
+            }
+        }
+        Ok(holding.into_iter().collect())
     }
 }
 
@@ -250,3 +356,69 @@ fn blank_text_field(field: Option<&mut serde_json::Value>) -> bool {
         _ => false,
     }
 }
+
+/// The verdicts whose rationale a purge blanks, as a condition on
+/// `dream_audit_verdicts`: a rationale that still holds text, on a purged
+/// record ([`is_purged`]).
+const RATIONALE_OF_A_PURGED_RECORD_SQL: &str = "rationale <> '' AND EXISTS (\
+     SELECT 1 FROM records AS purged \
+     WHERE purged.memory_id = dream_audit_verdicts.record_id \
+       AND purged.status_kind IN ('tombstoned', 'superseded') \
+       AND purged.title = '' AND purged.body = '')";
+
+/// The rationale a usage-audit verdict is stored with, as an expression over
+/// two parameters of the statement that stores it: `?2`, the id of the
+/// record the verdict is on, and `?4`, the steward's words. It is those
+/// words, or no words when the record is purged ([`is_purged`]) at that
+/// moment.
+///
+/// A dream reads its records, asks its model and saves its verdicts
+/// afterwards, so a purge can fall between its read and its save. The words
+/// about a purged record are not stored again: the verdict's row is kept,
+/// with its run, verdict and time, and an empty rationale. The statement is
+/// one write, which reads the record and stores the row in the same
+/// transaction, so with a purge before it or after it no verdict on a
+/// purged record holds a rationale.
+pub(crate) const RATIONALE_UNLESS_PURGED_SQL: &str = "CASE WHEN EXISTS (\
+     SELECT 1 FROM records AS purged \
+     WHERE purged.memory_id = ?2 \
+       AND purged.status_kind IN ('tombstoned', 'superseded') \
+       AND purged.title = '' AND purged.body = '') \
+     THEN '' ELSE ?4 END";
+
+/// Blank the rationale of every usage-audit verdict on a purged record of
+/// this realm file ([`is_purged`]): the memory steward's words about a
+/// record it judged dead weight, which can restate the record. The verdict
+/// rows stay, with their run, verdict and times. Answers how many it
+/// blanked; a call that finds none changes nothing.
+fn blank_rationale_of_purged_records(conn: &Connection) -> Result<usize, AgentMemoryError> {
+    conn.execute(
+        &format!(
+            "UPDATE dream_audit_verdicts SET rationale = '' \
+             WHERE {RATIONALE_OF_A_PURGED_RECORD_SQL}"
+        ),
+        [],
+    )
+    .map_err(sql_err)
+}
+
+/// How many usage-audit verdicts on a purged record of this realm file
+/// still hold a rationale: what [`blank_rationale_of_purged_records`] would
+/// blank. Reads only.
+fn rationale_of_purged_records(conn: &Connection) -> Result<usize, AgentMemoryError> {
+    let left: i64 = conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM dream_audit_verdicts \
+                 WHERE {RATIONALE_OF_A_PURGED_RECORD_SQL}"
+            ),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    Ok(usize::try_from(left).unwrap_or(0))
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod verdict_rationale_tests;

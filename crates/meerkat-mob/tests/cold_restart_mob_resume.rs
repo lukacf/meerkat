@@ -4119,7 +4119,8 @@ async fn mob_cold_restart_resume_after_kill_between_commit_points() {
         let occurrences = w1_final.matches(needle).count();
         assert_eq!(
             occurrences, 1,
-            "'{needle}' must appear exactly once in committed history              (laundering or duplicate redelivery detected): {w1_final}"
+            "'{needle}' must appear exactly once in committed history \
+             (laundering or duplicate redelivery detected): {w1_final}"
         );
     }
     // The machine-authorized durable tail is the already-existing physical

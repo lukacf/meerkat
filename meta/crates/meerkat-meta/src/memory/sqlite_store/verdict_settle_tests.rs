@@ -98,14 +98,17 @@ async fn judged_dead_weight(
 }
 
 /// The open verdicts of the realm, each as its run and the revision it
-/// judges, in a fixed order.
+/// judges, in a fixed order. They are read from the realm file's rows and
+/// not from the panel's open list: that list leaves out an open verdict on
+/// a record that was forgotten or purged, and these rows are about which
+/// verdicts are open.
 async fn open_verdicts(
     store: &SqliteAgentMemoryStore,
 ) -> Result<Vec<(String, String)>, Box<dyn Error>> {
     let mut open: Vec<(String, String)> = store
-        .open_dream_audit_verdicts(TEAM, 1_000)
-        .await?
+        .verdict_rows_in_tests(TEAM)?
         .into_iter()
+        .filter(|verdict| verdict.resolved_at_ms.is_none())
         .map(|verdict| (verdict.run_id, verdict.record_id))
         .collect();
     open.sort();

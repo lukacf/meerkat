@@ -89,6 +89,7 @@ from .errors import (
     SystemRowPruneRefusedError,
     TranscriptRevisionConflictError,
     ToolGrantRequestRefusedError,
+    DecisionFieldInvalidError,
     RealmMcpOutcomeUnknownError,
     RealmMcpRefusedError,
     RealmMcpUnavailableError,
@@ -707,6 +708,10 @@ def _rpc_error_from_payload(
         method=method,
         data=data,
     )
+    # A field or a rule this SDK does not list stays the plain error.
+    field_invalid = DecisionFieldInvalidError.from_rpc_error(base)
+    if field_invalid is not None:
+        return field_invalid
     if code == MOB_EVENTS_STALE_CURSOR_CODE:
         return MobEventsStaleError.from_rpc_error(base)
     return base
@@ -5989,8 +5994,12 @@ class MobHandle:
         holds one entry per answered question, a :class:`GatingQuestionAnswer`
         or its wire form ``{"question_id", "answer"}``; at least one is
         needed, and a question left out reaches the agent as ``unanswered``.
-        The gateway refuses an invalid answer set and a set that is no longer
-        open as invalid params.
+        The gateway refuses a set that is no longer open as invalid params.
+        A request for an open set that is at fault in one field raises
+        :class:`DecisionFieldInvalidError`, which names the field (for one
+        answer, the question it answers) and the rule it breaks: nothing
+        was decided, and the same ``pending_id`` takes the corrected
+        request.
         """
         wire_answers = [
             answer.to_wire() if isinstance(answer, GatingQuestionAnswer) else dict(answer)
@@ -6060,7 +6069,9 @@ class MobHandle:
 
         ``presented_digest`` is the alert's ``subject_digest``. An alert
         takes no other decision: there is no call that rejects one. The
-        gateway refuses an alert that is no longer open as invalid params.
+        gateway refuses an alert that is no longer open as invalid params,
+        and a request for an open alert that is at fault in one field with
+        :class:`DecisionFieldInvalidError`.
         """
         raw = await self._runtime._rpc(
             "meta/gating/decide",

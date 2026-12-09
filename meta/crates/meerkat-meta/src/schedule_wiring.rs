@@ -2789,6 +2789,163 @@ impl EndedHolderFires {
         }
     }
 
+    /// `answered`, the wrapped host's answer to which member of the mob
+    /// `mob_id` a holder's name or the id of its member owner key names, as
+    /// this guard hands it on. `asked` is the name or the id, and `by_key`
+    /// says which of the two it is.
+    ///
+    /// A member private to a person holds no work itself, so a wait wakes
+    /// it as no holder. The lanes say so of a member their mob's roster
+    /// holds ([`member_named_among_holders_of_work`]). This guard stands
+    /// in front of every lane and of the host they wrap, and says it of
+    /// what they do not judge:
+    ///
+    /// - an agent with no seated member. The roster holds no member under
+    ///   its name, so a lane finds none to judge; and where the lane's
+    ///   identity runtime registered the agent, the delivery would seat it
+    ///   and give it the turn;
+    /// - a member of a mob no lane serves (a mob a member created), whose
+    ///   question and delivery are the wrapped host's.
+    ///
+    /// Judged is the member a delivery would be asked for: the member the
+    /// answer names, and for a key also an answer that states nothing,
+    /// since the delivery by the key would then decide. An answer that
+    /// names no member, or that says the mob cannot be read now, is handed
+    /// on as it is.
+    ///
+    /// A member private to a person ([`Self::holders_person`]) is answered
+    /// as no member, exactly as an id the mob holds nothing for: the
+    /// answer says nothing about which names the mob holds. Where whose it
+    /// is cannot be read now, nothing is stated and the question is put
+    /// again. Nothing is seated, started or delivered to judge.
+    async fn a_holder_of_work(
+        &self,
+        mob_id: &str,
+        asked: &str,
+        by_key: bool,
+        answered: meerkat::surface::MobMemberNamed,
+    ) -> meerkat::surface::MobMemberNamed {
+        use meerkat::surface::MobMemberNamed;
+        let member = match &answered {
+            MobMemberNamed::Member { member_id } => member_id.clone(),
+            MobMemberNamed::CannotSay if by_key => asked.to_string(),
+            _ => return answered,
+        };
+        match self.holders_person(mob_id, &member).await {
+            HoldersPerson::Private => MobMemberNamed::NoMember,
+            HoldersPerson::NotReadNow => MobMemberNamed::NotNow,
+            HoldersPerson::NotPrivate => answered,
+        }
+    }
+
+    /// Whose the member `member` of the mob `mob_id` is, read without
+    /// seating it.
+    ///
+    /// What the mob holds now comes first, for a mob the host serves
+    /// ([`Self::holders_person_by_its_mob`]): the roster labels of a member
+    /// seated under the name, else the agent's own record where Core holds
+    /// an identity entry for the name.
+    ///
+    /// The record of whom the gateway's members are private to is asked
+    /// only where nothing of the mob's own says whose the name is: for an
+    /// entry that is neither a row nor registered, which has no record of
+    /// its own, so that the record is its one reader; for a name the mob
+    /// holds no entry for; and for a mob the host does not serve (a mob a
+    /// member created). The record holds what a build under a name
+    /// recorded, also after that member ended, so it does not outrank what
+    /// the mob holds under the name now. A guard composed without the
+    /// resolver of the host's mobs reads no mob and judges by the record
+    /// alone.
+    async fn holders_person(&self, mob_id: &str, member: &str) -> HoldersPerson {
+        use crate::mob_announcements::MemberPerson;
+        let roster_id = crate::member_comms_id::roster_member_id_for_supplied_id(member);
+        if let Some(held_by_its_mob) = self.holders_person_by_its_mob(mob_id, &roster_id).await {
+            return held_by_its_mob;
+        }
+        let recorded_as_private = self.owners.upgrade().is_some_and(|owners| {
+            [member, roster_id.as_str()]
+                .into_iter()
+                .any(|name| matches!(owners.person_of(mob_id, name), MemberPerson::Private(_)))
+        });
+        if recorded_as_private {
+            HoldersPerson::Private
+        } else {
+            HoldersPerson::NotPrivate
+        }
+    }
+
+    /// Whose the member under the roster id `roster_id` of the mob `mob_id`
+    /// is, by what the mob itself holds now. `None` where nothing of the
+    /// mob's own says: the host does not serve the mob, the mob holds no
+    /// entry for the name, or its entry is neither a row nor registered.
+    ///
+    /// A member the roster holds under the name: its roster labels, as its
+    /// lane read them. No such member, and an identity entry of Core's for
+    /// the name: the agent's own record, as the Console's access rules read
+    /// an agent no member is seated for: its row in the mob's identity
+    /// store where its record is that row, else the row the mob's identity
+    /// runtime registered for it. A roster, an entry or a row that cannot
+    /// be read, a registered row whose read fails, and a mob the host could
+    /// not serve for the question are not read now.
+    async fn holders_person_by_its_mob(
+        &self,
+        mob_id: &str,
+        roster_id: &meerkat_mob::AgentIdentity,
+    ) -> Option<HoldersPerson> {
+        use crate::identity_first::{IdentityRuntime, IdentityRuntimeError};
+        use crate::unified_runtime::MobResolveError;
+        let of_labels = |labels: &BTreeMap<String, String>| {
+            if crate::access::private_owner(labels).is_some() {
+                HoldersPerson::Private
+            } else {
+                HoldersPerson::NotPrivate
+            }
+        };
+        let resolved = match self
+            .host_mobs
+            .as_ref()?
+            .resolve(Some(&meerkat_mob::MobId::from(mob_id)))
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(MobResolveError::NotHosted { .. }) => return None,
+            Err(MobResolveError::Unavailable { .. }) => return Some(HoldersPerson::NotReadNow),
+        };
+        let handle = resolved.mob_runtime().handle();
+        match handle.get_member(roster_id).await {
+            Ok(Some(entry)) => return Some(of_labels(&entry.labels)),
+            Ok(None) => {}
+            Err(_) => return Some(HoldersPerson::NotReadNow),
+        }
+        let view = match handle.identity_entry(roster_id) {
+            Ok(meerkat_mob::IdentityEntryRead::Entry(view)) => view,
+            Ok(meerkat_mob::IdentityEntryRead::Unreadable { .. }) | Err(_) => {
+                return Some(HoldersPerson::NotReadNow);
+            }
+            Ok(_) => return None,
+        };
+        let name = crate::identity_creation::identity_name_of_member(&view.identity);
+        if IdentityRuntime::entry_record_is_row(&view) {
+            let mut rows = IdentityRuntime::read_unseated_records(
+                &handle,
+                &[(name.clone(), view.identity.clone())],
+            )
+            .await;
+            return Some(match rows.remove(&name).flatten() {
+                Some(record) => of_labels(&record.labels),
+                None => HoldersPerson::NotReadNow,
+            });
+        }
+        let identities = resolved.identity_runtime_ref()?;
+        let identity = crate::identity_first::AgentIdentity::parse(&name).ok()?;
+        match identities.registered_spec(&identity).await {
+            Ok(registered) => Some(of_labels(&registered.spec.labels)),
+            // Not registered: the entry has no record of its own.
+            Err(IdentityRuntimeError::UnknownIdentity(_)) => None,
+            Err(_) => Some(HoldersPerson::NotReadNow),
+        }
+    }
+
     /// Have the record read the journal of the mob `mob_id` up to the
     /// member the fire is read against (`against`): the member its roster
     /// holds under `member` now ([`Self::held_now`]), or the member a
@@ -3424,6 +3581,18 @@ enum HeldNow {
     NoRoster,
     /// The roster could not be read now.
     Unread,
+}
+
+/// Whose an agent is that a wait's wake would reach as the holder of its
+/// item, as the guard reads it ([`EndedHolderFires::holders_person`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldersPerson {
+    /// Private to a person: it holds no work itself.
+    Private,
+    /// Nothing that names a person names one for it.
+    NotPrivate,
+    /// What says whose it is cannot be read now.
+    NotReadNow,
 }
 
 /// The member a fire addressed to a name is read against
@@ -4159,24 +4328,36 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
         self.inner.identity_holding(binding).await
     }
 
-    /// The wrapped host's own answer: this guard holds no mob, and which
-    /// member of a mob a name names is not what it reads. A wake for the
-    /// member the answer names is then delivered by the member's id, and
-    /// that delivery is read here as every delivery to a member is.
+    /// The wrapped host's own answer to which member of a mob a name
+    /// names, with one judgment of this guard's on a member it names: an
+    /// agent private to a person is no holder of work, whatever lane or
+    /// host would deliver its wake
+    /// ([`EndedHolderFires::a_holder_of_work`]). A wake for the member an
+    /// answer names is then delivered by the member's id, and that
+    /// delivery is read here as every delivery to a member is.
     async fn member_named(&self, mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
-        self.inner.member_named(mob_id, name).await
+        let answered = self.inner.member_named(mob_id, name).await;
+        self.fires
+            .a_holder_of_work(mob_id, name, false, answered)
+            .await
     }
 
-    /// The wrapped host's own answer, as for a name: which member the id of
-    /// a holder's member owner key names is not what this guard reads. A
-    /// wake the answer lets through is then delivered by the key, and that
-    /// delivery is read here as every delivery to a member is.
+    /// The wrapped host's own answer to which member the id of a holder's
+    /// member owner key names, judged as a name's is
+    /// ([`Self::member_named`]); where the wrapped host states nothing for
+    /// the key, the member the key's own id names is judged, since the
+    /// delivery by the key would decide. A wake the answer lets through is
+    /// then delivered by the key, and that delivery is read here as every
+    /// delivery to a member is.
     async fn member_keyed(
         &self,
         mob_id: &str,
         member_id: &str,
     ) -> meerkat::surface::MobMemberNamed {
-        self.inner.member_keyed(mob_id, member_id).await
+        let answered = self.inner.member_keyed(mob_id, member_id).await;
+        self.fires
+            .a_holder_of_work(mob_id, member_id, true, answered)
+            .await
     }
 
     /// A wake outside a fired occurrence is addressed to a member by name
@@ -7056,6 +7237,37 @@ pub(crate) fn launch_mob_host_over(
     })
 }
 
+/// The schedule mob host a launch hands its schedule firing host: the lanes
+/// over `inner`, the host of its mob set ([`launch_mob_host_over`]), and in
+/// front of them, with `ended_holders`, the guard
+/// ([`guard_mob_schedule_fires`]). With the guard, each lane has a fire read
+/// again against the member it holds in hand, with the same guard, before
+/// it delivers it. The one composition of the three: the launch's
+/// ([`spawn_schedule_host_over_host_mobs`]), and the one a row asks when it
+/// asks what a gateway's mob host answers.
+pub(crate) fn guarded_launch_mob_host_over(
+    inner: Arc<dyn SurfaceScheduleMobHost>,
+    mob_handle: MobHandle,
+    identity_runtime: Option<Arc<crate::identity_first::IdentityRuntime>>,
+    host_mobs: Option<crate::unified_runtime::MobResolver>,
+    ended_holders: Option<EndedHolderFires>,
+    schedule_service: &ScheduleService,
+) -> Arc<dyn SurfaceScheduleMobHost> {
+    // A lane reads a fire again against the member it holds in hand, with
+    // the same guard, before it delivers it.
+    let lane_fires = ended_holders
+        .clone()
+        .map(|fires| LaneFires::new(fires, schedule_service.clone()));
+    let mob_host = launch_mob_host_over(inner, mob_handle, identity_runtime, host_mobs, lane_fires);
+    // A fire addressed to a name is read against the record of who held
+    // the name before any lane takes it, and a holder a wait would wake is
+    // judged there too.
+    match ended_holders {
+        Some(fires) => guard_mob_schedule_fires(mob_host, fires, schedule_service.clone()),
+        None => mob_host,
+    }
+}
+
 /// [`spawn_schedule_host_with_identity_runtime`] for a launch whose host
 /// may serve further mobs: with `host_mobs`, the resolver of the launch's
 /// runtime, a fire addressed to a member of another mob the host serves is
@@ -7085,24 +7297,14 @@ pub(crate) fn spawn_schedule_host_over_host_mobs<B: SessionAgentBuilder + 'stati
             "scheduled mob targets are not supported: no mob runtime",
         )),
     };
-    // A lane reads a fire again against the member it holds in hand, with
-    // the same guard, before it delivers it.
-    let lane_fires = ended_holders
-        .clone()
-        .map(|fires| LaneFires::new(fires, schedule_service.clone()));
-    let mob_host = launch_mob_host_over(
+    let mob_host = guarded_launch_mob_host_over(
         inner_mob_host,
         mob_handle,
         identity_runtime,
         host_mobs,
-        lane_fires,
+        ended_holders,
+        &schedule_service,
     );
-    // A fire addressed to a name is read against the record of who held
-    // the name before any lane takes it.
-    let mob_host: Arc<dyn SurfaceScheduleMobHost> = match ended_holders {
-        Some(fires) => guard_mob_schedule_fires(mob_host, fires, schedule_service.clone()),
-        None => mob_host,
-    };
     // meerkat 0.7.13 (upstream ask 10): thread a host-runnable registry so
     // host-registered runnables (e.g. the memory steward's dream) can be
     // driven as schedule occurrences. `None` keeps mob/session targets only.

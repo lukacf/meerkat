@@ -18,7 +18,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use super::super::mob_entries_tests::{Sessions, transcript_showing};
+use super::super::mob_entries_tests::{
+    Sessions, configured_agent, identity_context, transcript_showing,
+};
 use super::*;
 use crate::gateway_composition::{
     GatewayScheduleHostInputs, ScheduleFiringRole, adopt_schedule_mob_targets,
@@ -4531,7 +4533,31 @@ async fn a_member_waits_for_what_is_held_under_the_key_of(
     deadline_after: chrono::Duration,
 ) -> HeldUnderAKey {
     let (key_id, tag) = key;
-    let key = member_owner_key(mob_id, key_id);
+    a_member_waits_for_what_is_held_under(
+        launch,
+        model,
+        service,
+        mob_id,
+        mob,
+        (member_owner_key(mob_id, key_id), tag),
+        deadline_after,
+    )
+    .await
+}
+
+/// [`a_member_waits_for_what_is_held_under_a_key`] for the owner key `key`
+/// as a claim writes it, a member owner key or the key of a name alone, and
+/// the row's word for it in the words of its turns and in its call ids.
+async fn a_member_waits_for_what_is_held_under(
+    launch: &Launched,
+    model: &Scripted,
+    service: &WorkGraphService,
+    mob_id: &MobId,
+    mob: &'static str,
+    key: (Value, &str),
+    deadline_after: chrono::Duration,
+) -> HeldUnderAKey {
+    let (key, tag) = key;
     let id = item(
         service,
         &format!("an item of the {mob} mob held under the key of the {tag}"),
@@ -5715,4 +5741,1230 @@ async fn a_member_key_of_a_served_mob_reaches_the_member_it_was_judged_for_or_no
         "a wake of a holder named by a member owner key reaches another member than the shared \
          one its id names, or a member private to a person takes a turn"
     );
+}
+
+// ---- A holder that is an agent of an identity plane with no seated member ----
+
+/// The agent of such a row that an item names as its holder by the agent's
+/// name alone.
+const AGENT_NAMED_BY_NAME: &str = "archivist";
+/// The agent of such a row that an item names as its holder by its member
+/// owner key.
+const AGENT_NAMED_BY_KEY: &str = "registrar";
+/// An agent of the roster of such a row that no item names.
+const BYSTANDER: &str = "usher";
+
+/// Whose the agents of such a row are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentsOf {
+    /// Each is private to a person: its labels name the person.
+    APerson,
+    /// Each is shared: private to no one.
+    NoOne,
+}
+
+/// How the mob of such a row comes to hold its agents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldAs {
+    /// A host configures each in the roster of the lane's identity plane:
+    /// the plane registers it, and a delivery to it seats it again.
+    AgentsOfTheRoster,
+    /// Each is seated through the mob set with custody of its identity
+    /// entry: an entry the lane's identity plane neither registered nor
+    /// created.
+    EntriesInCustody,
+}
+
+/// The row of an agent a host configures in the roster of an identity
+/// plane: the fixture's profile, turn-driven, and, when `agents_of` says
+/// so, the label that names the person the agent is private to.
+fn an_agent_of_the_roster(
+    name: &str,
+    agents_of: AgentsOf,
+) -> crate::identity_first::DurableAgentSpec {
+    let mut agent = configured_agent(name);
+    agent.runtime_mode_override = Some(meerkat_mob::MobRuntimeMode::TurnDriven);
+    if agents_of == AgentsOf::APerson {
+        agent.labels = private_to_a_person();
+    }
+    agent
+}
+
+/// Whether, within a minute, the mob behind `handle` holds `identity` as an
+/// identity entry with no seated member, and no roster entry.
+async fn held_with_no_seated_member(
+    handle: &meerkat_mob::MobHandle,
+    identity: &meerkat_mob::AgentIdentity,
+) -> bool {
+    let until = tokio::time::Instant::now() + STARTS_WITHIN;
+    loop {
+        let unseated = matches!(
+            handle.identity_entry(identity),
+            Ok(meerkat_mob::IdentityEntryRead::Entry(view))
+                if matches!(view.standing, meerkat_mob::EntryStanding::Unseated(_))
+        ) && handle
+            .get_member(identity)
+            .await
+            .expect("the roster is read")
+            .is_none();
+        if unseated || tokio::time::Instant::now() >= until {
+            return unseated;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Retire the member of the roster agent `name` of the mob `mob_id`: its
+/// identity entry outlives the retirement and stays, owed its seat. Answers
+/// whether the mob held the agent as the row says: first seated by its
+/// roster, private to a person or not as `agents_of` says, and then, within
+/// a minute of the retirement, as an identity entry with no seated member.
+async fn an_agent_of_the_roster_with_no_seated_member(
+    host: &UnifiedRuntime,
+    mob_id: &MobId,
+    name: &str,
+    agents_of: AgentsOf,
+) -> bool {
+    let identity = meerkat_mob::AgentIdentity::from(name);
+    let handle = set_of(host)
+        .handle_for(mob_id)
+        .await
+        .expect("the mob of the host");
+    let seated_as_the_row_says = handle
+        .get_member(&identity)
+        .await
+        .expect("the roster is read")
+        .is_some()
+        && holds_as_private(host, mob_id, name).await == (agents_of == AgentsOf::APerson);
+    set_of(host)
+        .mob_retire(mob_id, identity.clone())
+        .await
+        .expect("the agent's member is retired");
+    seated_as_the_row_says && held_with_no_seated_member(&handle, &identity).await
+}
+
+/// Seat the agent `name` in the mob `mob_id` through the mob set, with
+/// custody of its identity entry and, when `agents_of` says so, the label
+/// that names the person it is private to, and retire its member: the entry
+/// outlives the retirement and stays. The mob's identity plane neither
+/// registered the entry nor created it. Answers whether the mob held the
+/// agent as the row says: first seated, private to a person or not as
+/// `agents_of` says; then, within a minute of the retirement, as an
+/// identity entry with no seated member; and, for an agent private to a
+/// person, held within a minute as a person's own by the launch's record of
+/// whom its members are private to.
+async fn an_entry_in_custody_with_no_seated_member(
+    host: &UnifiedRuntime,
+    mob_id: &MobId,
+    name: &str,
+    agents_of: AgentsOf,
+) -> bool {
+    use crate::mob_announcements::MemberPerson;
+
+    let identity = meerkat_mob::AgentIdentity::from(name);
+    let mut spec = SpawnMemberSpec::new("worker", identity.clone());
+    spec.runtime_mode = Some(meerkat_mob::MobRuntimeMode::TurnDriven);
+    if agents_of == AgentsOf::APerson {
+        spec = spec.with_labels(private_to_a_person());
+    }
+    set_of(host)
+        .mob_spawn_spec(mob_id, spec.with_entry_custody(true))
+        .await
+        .expect("the identity entry is seated");
+    let handle = set_of(host)
+        .handle_for(mob_id)
+        .await
+        .expect("the mob of the host");
+    let seated_as_the_row_says = handle
+        .get_member(&identity)
+        .await
+        .expect("the roster is read")
+        .is_some()
+        && holds_as_private(host, mob_id, name).await == (agents_of == AgentsOf::APerson);
+    handle
+        .retire(identity.clone())
+        .await
+        .expect("the entry's member is retired");
+    let unseated = held_with_no_seated_member(&handle, &identity).await;
+    let recorded_as_the_row_says = match agents_of {
+        AgentsOf::NoOne => true,
+        AgentsOf::APerson => {
+            let record = host.mob_runtime().private_owners();
+            let until = tokio::time::Instant::now() + STARTS_WITHIN;
+            loop {
+                let private = matches!(
+                    record.person_of(mob_id.as_str(), name),
+                    MemberPerson::Private(_)
+                );
+                if private || tokio::time::Instant::now() >= until {
+                    break private;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    seated_as_the_row_says && unseated && recorded_as_the_row_says
+}
+
+/// An agent of such a row, as an item names it as its holder.
+struct NamedAgent {
+    /// The agent's name.
+    name: &'static str,
+    /// How the item names it, in the row's words.
+    named: &'static str,
+    /// The owner key the claim writes.
+    key: Value,
+    /// The row's word for it, in the words of its turns and in its call
+    /// ids.
+    tag: &'static str,
+}
+
+/// The two agents of such a row in the mob `mob_id`, as two items name
+/// them: the first by its name alone, the second by its member owner key.
+fn the_named_agents(mob_id: &MobId) -> [NamedAgent; 2] {
+    [
+        NamedAgent {
+            name: AGENT_NAMED_BY_NAME,
+            named: "by its name alone",
+            key: json!({ "kind": "agent", "id": AGENT_NAMED_BY_NAME }),
+            tag: "agent-named-by-its-name",
+        },
+        NamedAgent {
+            name: AGENT_NAMED_BY_KEY,
+            named: "by its member owner key",
+            key: member_owner_key(mob_id, AGENT_NAMED_BY_KEY),
+            tag: "agent-named-by-its-key",
+        },
+    ]
+}
+
+/// What the wake of a holder that is an agent with no seated member comes
+/// to in such a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComesTo {
+    /// The wake seats the agent and it takes one turn as the holder.
+    SeatedAndWoken,
+    /// Nothing is seated and nobody takes a turn: the wake stays owed and
+    /// the host asks again.
+    AskedForAgain,
+    /// Nothing is seated and nobody takes a turn: the wake stays owed and
+    /// is left to its age, as the wake of a name or key that names no
+    /// member is.
+    LeftToItsAge,
+}
+
+/// What a wait on an item held by an agent with no seated member came to
+/// once its deadline passed.
+#[derive(Debug, PartialEq)]
+struct UnseatedAgentsWake {
+    mob: &'static str,
+    /// How the item names the agent.
+    named: &'static str,
+    /// Before the wait, the mob held the agent as the row says
+    /// ([`an_agent_of_the_roster_with_no_seated_member`],
+    /// [`an_entry_in_custody_with_no_seated_member`]).
+    held_as_the_row_says: bool,
+    /// The item's owner is the key the claim wrote.
+    claimed_as_written: bool,
+    /// How many requests the members' model was sent that tell the waiter
+    /// that its wait ended at the deadline.
+    turns_of_the_waiter: usize,
+    /// How many that tell a holder that a wait on the item ended at the
+    /// deadline.
+    turns_of_the_holder: usize,
+    /// How the wait reads then.
+    reads: Value,
+    /// How the wait's carrier stands then.
+    carrier: Carrier,
+    /// The mob holds a member under the agent's name then.
+    seated_then: bool,
+}
+
+impl UnseatedAgentsWake {
+    /// What the row wants of the wait on an item that names an agent
+    /// `named`, in the mob the row calls `mob`, where the holder's wake
+    /// comes to `comes_to`.
+    fn wanted(mob: &'static str, named: &'static str, comes_to: ComesTo) -> Self {
+        let woken = comes_to == ComesTo::SeatedAndWoken;
+        let owner_wake = if woken { "delivered" } else { "owed" };
+        Self {
+            mob,
+            named,
+            held_as_the_row_says: true,
+            claimed_as_written: true,
+            turns_of_the_waiter: 1,
+            turns_of_the_holder: usize::from(woken),
+            reads: json!({
+                "state": "timed_out",
+                "waiter_wake": "delivered",
+                "owner_wake": owner_wake,
+                "ended": true,
+            }),
+            carrier: match comes_to {
+                ComesTo::SeatedAndWoken => Carrier::NoneListed,
+                ComesTo::AskedForAgain => Carrier::DueBeforeTheAge,
+                ComesTo::LeftToItsAge => Carrier::DueAtTheAge,
+            },
+            seated_then: woken,
+        }
+    }
+}
+
+/// Compose an identity plane on the mob of `lane`, with `roster` as its
+/// roster, before the launch's schedule firing host is spawned, as a
+/// gateway composes it: the launch mob's by the runtime's own install, a
+/// served mob's attached to that mob. The roster pass seats every agent of
+/// the roster.
+async fn an_identity_plane_on_the_lanes_mob(
+    before: &mut LaunchedBeforeItsScheduleHost,
+    lane: Lane,
+    second: &MobId,
+    roster: &[crate::identity_first::DurableAgentSpec],
+) {
+    match lane {
+        Lane::OfTheLaunchMob => {
+            let plane = identity_context(before.host.mob_runtime(), "launch");
+            Box::pin(
+                before
+                    .host
+                    .install_and_bootstrap_identity_first_context(plane, roster),
+            )
+            .await
+            .expect("the launch mob's identity bootstrap");
+        }
+        Lane::OfAServedMob => {
+            let mob = before
+                .host
+                .resolve_mob(Some(second))
+                .await
+                .expect("the second mob of the host resolves");
+            let plane = identity_context(mob.mob_runtime(), "second");
+            mob.attach_identity_first_context(Arc::clone(&plane))
+                .await
+                .expect("a host attaches an identity context to its second mob");
+            Box::pin(plane.bootstrap_roster(roster))
+                .await
+                .expect("the second mob's roster");
+        }
+    }
+}
+
+/// What the waits on two items held by two agents with no seated member
+/// came to through `lane`, what the row wants of them, and what the
+/// launch's record of whom its members are private to said of each agent
+/// before the waits were opened (for the reader of a red row: the row
+/// wants nothing of it).
+///
+/// The mob of `lane` has an identity plane, composed before the launch's
+/// schedule firing host is spawned, as a gateway composes it. It holds two
+/// agents, private to a person or shared as `agents_of` says, in the way
+/// `held` says: agents of the plane's roster, each seated by the roster
+/// pass, or entries seated through the mob set with custody of their
+/// identity entry, which the plane neither registered nor created. The
+/// member of each is then retired: its identity entry stays, with no seated
+/// member. One item is claimed under the name of the first alone and one
+/// under the member owner key of the second, as the host writes a claim; a
+/// member waits on each with its own tool. Both waits are opened before the
+/// first of them ends.
+///
+/// A shared agent of the roster is a member still: the wake seats it and it
+/// takes one turn, told that a wait on the item it held ended. A shared
+/// entry in custody is seated by no wake: nobody takes a turn as the
+/// holder, the wake stays owed and the host asks again. An agent private to
+/// a person holds no work, whichever way the mob holds it: nobody takes a
+/// turn as the holder, the mob seats no member under the agent's name, and
+/// the wait reads as the wait of a name or key that names no member that
+/// can hold work, its carrier armed for the time the wake may end at.
+async fn wakes_of_agents_with_no_seated_member(
+    slug: &str,
+    lane: Lane,
+    held: HeldAs,
+    agents_of: AgentsOf,
+) -> (Vec<UnseatedAgentsWake>, Vec<UnseatedAgentsWake>, String) {
+    let launch_definition = definition(slug);
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let mut before =
+        launched_before_its_schedule_host(&stored, &launch_id, &model, Speaks::ForTheComposition)
+            .await;
+    let second = second_mob(&before.host, definition(&format!("{slug}-second"))).await;
+    let roster = match held {
+        HeldAs::AgentsOfTheRoster => vec![
+            an_agent_of_the_roster(AGENT_NAMED_BY_NAME, agents_of),
+            an_agent_of_the_roster(AGENT_NAMED_BY_KEY, agents_of),
+        ],
+        HeldAs::EntriesInCustody => vec![an_agent_of_the_roster(BYSTANDER, AgentsOf::NoOne)],
+    };
+    an_identity_plane_on_the_lanes_mob(&mut before, lane, &second, &roster).await;
+    let launch = before
+        .with_its_schedule_host(Handed::TheWorkGraphService)
+        .await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+    let (mob, mob_id, service) = match lane {
+        Lane::OfTheLaunchMob => ("launch", &launch_id, &launch.workgraph),
+        Lane::OfAServedMob => ("second", &second, &of_the_second),
+    };
+    let comes_to = match (held, agents_of) {
+        (_, AgentsOf::APerson) => ComesTo::LeftToItsAge,
+        (HeldAs::AgentsOfTheRoster, AgentsOf::NoOne) => ComesTo::SeatedAndWoken,
+        (HeldAs::EntriesInCustody, AgentsOf::NoOne) => ComesTo::AskedForAgain,
+    };
+
+    let agents = the_named_agents(mob_id);
+    let mut held_as_the_row_says = Vec::new();
+    for agent in &agents {
+        held_as_the_row_says.push(match held {
+            HeldAs::AgentsOfTheRoster => {
+                an_agent_of_the_roster_with_no_seated_member(
+                    &launch.host,
+                    mob_id,
+                    agent.name,
+                    agents_of,
+                )
+                .await
+            }
+            HeldAs::EntriesInCustody => {
+                an_entry_in_custody_with_no_seated_member(
+                    &launch.host,
+                    mob_id,
+                    agent.name,
+                    agents_of,
+                )
+                .await
+            }
+        });
+    }
+    let said_by_the_record = {
+        let record = launch.host.mob_runtime().private_owners();
+        agents
+            .iter()
+            .map(|agent| {
+                format!(
+                    "{}: {:?}",
+                    agent.name,
+                    record.person_of(mob_id.as_str(), agent.name)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut waits = Vec::new();
+    for agent in &agents {
+        waits.push(
+            a_member_waits_for_what_is_held_under(
+                &launch,
+                &model,
+                service,
+                mob_id,
+                mob,
+                (agent.key.clone(), agent.tag),
+                chrono::Duration::seconds(16),
+            )
+            .await,
+        );
+    }
+    // Each waiter's wake, by its words; then what the holder's wake comes
+    // to: the turn that tells a holder and the store listing no carrier of
+    // the wait, or the wait's carrier armed for the host to ask again, or
+    // armed for the time the wake may end at; then every request since the
+    // first wait was opened, once the model is sent nothing more.
+    for waited_for in &waits {
+        let _ = model
+            .first_showing(&told_the_deadline_passed(&waited_for.id))
+            .await;
+    }
+    for waited_for in &waits {
+        match comes_to {
+            ComesTo::SeatedAndWoken => {
+                let _ = model
+                    .first_showing(&told_the_holder_the_deadline_passed(&waited_for.id))
+                    .await;
+                Carrier::awaited_as(&launch, waited_for, Carrier::NoneListed).await;
+            }
+            ComesTo::AskedForAgain => {
+                Carrier::awaited_as(&launch, waited_for, Carrier::DueBeforeTheAge).await;
+            }
+            ComesTo::LeftToItsAge => {
+                Carrier::awaited_as(&launch, waited_for, Carrier::DueAtTheAge).await;
+            }
+        }
+    }
+    let first_mark = waits.first().map_or(0, |waited_for| waited_for.mark);
+    let since_the_first_wait = model.sent_after(first_mark, STARTS_WITHIN).await;
+    let handle = set_of(&launch.host)
+        .handle_for(mob_id)
+        .await
+        .expect("the mob of the host");
+
+    let mut wakes = Vec::new();
+    let mut wanted = Vec::new();
+    for ((agent, held_as_the_row_says), waited_for) in
+        agents.iter().zip(held_as_the_row_says).zip(&waits)
+    {
+        let turns_showing = |words: &str| {
+            since_the_first_wait
+                .iter()
+                .filter(|sent| sent.messages.contains(words))
+                .count()
+        };
+        wakes.push(UnseatedAgentsWake {
+            mob,
+            named: agent.named,
+            held_as_the_row_says,
+            claimed_as_written: waited_for.claimed_under_the_key,
+            turns_of_the_waiter: turns_showing(&told_the_deadline_passed(&waited_for.id)),
+            turns_of_the_holder: turns_showing(&told_the_holder_the_deadline_passed(
+                &waited_for.id,
+            )),
+            reads: wait_read(service, &waited_for.wait_id).await,
+            carrier: Carrier::of(&launch, waited_for).await,
+            seated_then: handle
+                .get_member(&meerkat_mob::AgentIdentity::from(agent.name))
+                .await
+                .expect("the roster is read")
+                .is_some(),
+        });
+        wanted.push(UnseatedAgentsWake::wanted(mob, agent.named, comes_to));
+    }
+    launch.ended(&[&second]).await;
+    (wakes, wanted, said_by_the_record)
+}
+
+/// In the launch mob, an agent private to a person that has no seated
+/// member takes no turn as the holder of an item, whether the item names
+/// it by its name alone or by its member owner key, and the wake seats
+/// nothing ([`wakes_of_agents_with_no_seated_member`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_private_to_a_person_with_no_seated_member_takes_no_turn_as_a_holder() {
+    let (wakes, wanted, said_by_the_record) = wakes_of_agents_with_no_seated_member(
+        "unseated-private-agent",
+        Lane::OfTheLaunchMob,
+        HeldAs::AgentsOfTheRoster,
+        AgentsOf::APerson,
+    )
+    .await;
+    assert_eq!(
+        wakes, wanted,
+        "an agent private to a person with no seated member is seated by the wake of a holder, \
+         takes a turn as one, or its wake is not left to its age (the record of private members \
+         said of {said_by_the_record})"
+    );
+}
+
+/// The same in another mob the host serves, through that mob's lane.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_of_a_served_mob_private_to_a_person_with_no_seated_member_takes_no_turn_as_a_holder()
+ {
+    let (wakes, wanted, said_by_the_record) = wakes_of_agents_with_no_seated_member(
+        "unseated-private-agents",
+        Lane::OfAServedMob,
+        HeldAs::AgentsOfTheRoster,
+        AgentsOf::APerson,
+    )
+    .await;
+    assert_eq!(
+        wakes, wanted,
+        "an agent private to a person with no seated member is seated by the wake of a holder, \
+         takes a turn as one, or its wake is not left to its age (the record of private members \
+         said of {said_by_the_record})"
+    );
+}
+
+/// In the launch mob, a shared agent that has no seated member is a member
+/// still: the wake of a holder seats it and it takes one turn, whether the
+/// item names it by its name alone or by its member owner key
+/// ([`wakes_of_agents_with_no_seated_member`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_agent_with_no_seated_member_is_seated_and_woken_as_a_holder() {
+    let (wakes, wanted, said_by_the_record) = wakes_of_agents_with_no_seated_member(
+        "unseated-shared-agent",
+        Lane::OfTheLaunchMob,
+        HeldAs::AgentsOfTheRoster,
+        AgentsOf::NoOne,
+    )
+    .await;
+    assert_eq!(
+        wakes, wanted,
+        "a shared agent with no seated member is not seated by the wake of a holder, or takes \
+         no turn or more than one as the holder (the record of private members said of \
+         {said_by_the_record})"
+    );
+}
+
+/// The same in another mob the host serves, through that mob's lane.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_agent_of_a_served_mob_with_no_seated_member_is_seated_and_woken_as_a_holder() {
+    let (wakes, wanted, said_by_the_record) = wakes_of_agents_with_no_seated_member(
+        "unseated-shared-agents",
+        Lane::OfAServedMob,
+        HeldAs::AgentsOfTheRoster,
+        AgentsOf::NoOne,
+    )
+    .await;
+    assert_eq!(
+        wakes, wanted,
+        "a shared agent with no seated member is not seated by the wake of a holder, or takes \
+         no turn or more than one as the holder (the record of private members said of \
+         {said_by_the_record})"
+    );
+}
+
+/// In the launch mob, whose lane has an identity plane, an identity entry
+/// the plane neither registered nor created is seated by no wake of a
+/// holder: a shared one with no seated member takes no turn, whether an
+/// item names it by its name alone or by its member owner key, no member is
+/// seated under its name, and the wake stays owed for the host to ask again
+/// ([`wakes_of_agents_with_no_seated_member`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_entry_in_custody_with_no_seated_member_is_seated_by_no_wake_of_a_holder() {
+    let (wakes, wanted, said_by_the_record) = wakes_of_agents_with_no_seated_member(
+        "unseated-shared-entry",
+        Lane::OfTheLaunchMob,
+        HeldAs::EntriesInCustody,
+        AgentsOf::NoOne,
+    )
+    .await;
+    assert_eq!(
+        wakes, wanted,
+        "a shared identity entry the lane's plane did not register is seated by the wake of a \
+         holder, takes a turn as one, or its wake is not asked for again (the record of private \
+         members said of {said_by_the_record})"
+    );
+}
+
+/// The same in another mob the host serves, through that mob's lane.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_entry_in_custody_of_a_served_mob_with_no_seated_member_is_seated_by_no_wake_of_a_holder()
+ {
+    let (wakes, wanted, said_by_the_record) = wakes_of_agents_with_no_seated_member(
+        "unseated-shared-entries",
+        Lane::OfAServedMob,
+        HeldAs::EntriesInCustody,
+        AgentsOf::NoOne,
+    )
+    .await;
+    assert_eq!(
+        wakes, wanted,
+        "a shared identity entry the lane's plane did not register is seated by the wake of a \
+         holder, takes a turn as one, or its wake is not asked for again (the record of private \
+         members said of {said_by_the_record})"
+    );
+}
+
+/// In the launch mob, such an entry that is private to a person holds no
+/// work: with no seated member it takes no turn as a holder, nothing is
+/// seated, and its wake is left to its age, as the wake of a name or key
+/// that names no member is, and does not end at once
+/// ([`wakes_of_agents_with_no_seated_member`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_in_custody_private_to_a_person_with_no_seated_member_is_left_to_its_age_as_a_holder()
+ {
+    let (wakes, wanted, said_by_the_record) = wakes_of_agents_with_no_seated_member(
+        "unseated-private-entry",
+        Lane::OfTheLaunchMob,
+        HeldAs::EntriesInCustody,
+        AgentsOf::APerson,
+    )
+    .await;
+    assert_eq!(
+        wakes, wanted,
+        "an identity entry private to a person with no seated member is seated by the wake of a \
+         holder, takes a turn as one, or its wake is not left to its age \
+         (the record of private members said of {said_by_the_record})"
+    );
+}
+
+/// The same in another mob the host serves, through that mob's lane.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_in_custody_of_a_served_mob_private_to_a_person_with_no_seated_member_is_left_to_its_age_as_a_holder()
+ {
+    let (wakes, wanted, said_by_the_record) = wakes_of_agents_with_no_seated_member(
+        "unseated-private-entries",
+        Lane::OfAServedMob,
+        HeldAs::EntriesInCustody,
+        AgentsOf::APerson,
+    )
+    .await;
+    assert_eq!(
+        wakes, wanted,
+        "an identity entry private to a person with no seated member is seated by the wake of a \
+         holder, takes a turn as one, or its wake is not left to its age \
+         (the record of private members said of {said_by_the_record})"
+    );
+}
+
+// ---- What the launch's mob host answers, with its guard, for such an agent ----
+
+/// The schedule mob host of `host`'s launch with the guard a gateway
+/// composes in front of its lanes: the launch's own composition of the two
+/// ([`crate::schedule_wiring::guarded_launch_mob_host_over`]), handed what
+/// a gateway hands it
+/// ([`crate::gateway_composition::spawn_gateway_schedule_host`]) but for
+/// the two things a row sets: `under` in place of the host of the mob set,
+/// and `record` as the record of whom the gateway's members are private to.
+fn guarded_launch_mob_host(
+    host: &UnifiedRuntime,
+    schedules: &meerkat::ScheduleService,
+    under: Arc<dyn meerkat::surface::SurfaceScheduleMobHost>,
+    record: &crate::private_owners::PrivateOwners,
+) -> Arc<dyn meerkat::surface::SurfaceScheduleMobHost> {
+    let fires = crate::schedule_wiring::EndedHolderFires::new(
+        record,
+        crate::member_key::DefaultMob::new(host.mob_handle().mob_id().clone()),
+    )
+    .over_host_mobs(host.mob_resolver());
+    crate::schedule_wiring::guarded_launch_mob_host_over(
+        under,
+        host.mob_handle(),
+        host.identity_runtime_ref().cloned(),
+        Some(host.mob_resolver()),
+        Some(fires),
+        schedules,
+    )
+}
+
+/// What a schedule mob host answers for one holder: which member the
+/// holder's name names, and which member the id of its member owner key
+/// names.
+type NamedAndKeyed = (
+    meerkat::surface::MobMemberNamed,
+    meerkat::surface::MobMemberNamed,
+);
+
+/// Ask `mob_host` both questions for the holder `id` of the mob `mob_id`.
+async fn named_and_keyed(
+    mob_host: &Arc<dyn meerkat::surface::SurfaceScheduleMobHost>,
+    mob_id: &str,
+    id: &str,
+) -> NamedAndKeyed {
+    (
+        mob_host.member_named(mob_id, id).await,
+        mob_host.member_keyed(mob_id, id).await,
+    )
+}
+
+/// What the launch's schedule mob host answers, with its guard, for the
+/// holders of such a row.
+#[derive(Debug, PartialEq, Eq)]
+struct GuardedAnswers {
+    /// Over which record of private members the guard was composed.
+    over: &'static str,
+    /// For an agent of the roster that is private to a person and has no
+    /// seated member.
+    of_a_private_agent: NamedAndKeyed,
+    /// For an agent of the roster that is shared and has no seated member.
+    of_a_shared_agent: NamedAndKeyed,
+    /// For a shared member the mob's roster holds.
+    of_a_seated_shared_member: NamedAndKeyed,
+    /// For an id the mob holds nothing for.
+    of_nobody: NamedAndKeyed,
+}
+
+/// Ask the launch's schedule mob host, with its guard and through `lane`,
+/// which member a holder's name and a holder's member owner key name, for
+/// two agents of the roster of the lane's identity plane that have no
+/// seated member, one private to a person and one shared, for a shared
+/// member the roster holds, and for an id the mob holds nothing for. The
+/// guard is composed three times: over the launch's own record of whom its
+/// members are private to; over a record that holds nothing, so that the
+/// agent's own record alone says whose it is; and over a record that holds
+/// the names of the shared agent and of the seated shared member as a
+/// person's own, as an earlier holder of each name leaves it.
+///
+/// What the mob holds now decides, over every record: an agent private to
+/// a person is answered as an id the mob holds nothing for, by its name and
+/// by its key; a shared agent is a member still, and so is the shared
+/// member its roster holds. Answers what the host answered over each
+/// record, what the row wants, and whether the mob holds its agents and
+/// its member as the row says.
+async fn guarded_answers_through(
+    slug: &str,
+    lane: Lane,
+) -> (Vec<GuardedAnswers>, Vec<GuardedAnswers>, bool) {
+    use meerkat::surface::MobMemberNamed;
+
+    let launch_definition = definition(slug);
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let mut before =
+        launched_before_its_schedule_host(&stored, &launch_id, &model, Speaks::ForTheComposition)
+            .await;
+    let second = second_mob(&before.host, definition(&format!("{slug}-second"))).await;
+    let roster = [
+        an_agent_of_the_roster(AGENT_NAMED_BY_NAME, AgentsOf::APerson),
+        an_agent_of_the_roster(AGENT_NAMED_BY_KEY, AgentsOf::NoOne),
+    ];
+    an_identity_plane_on_the_lanes_mob(&mut before, lane, &second, &roster).await;
+    let own = match lane {
+        Lane::OfTheLaunchMob => launch_id.clone(),
+        Lane::OfAServedMob => second.clone(),
+    };
+    let host = &before.host;
+    seat(host, &own, SHARED_HOLDER).await;
+    let held_as_the_row_says = an_agent_of_the_roster_with_no_seated_member(
+        host,
+        &own,
+        AGENT_NAMED_BY_NAME,
+        AgentsOf::APerson,
+    )
+    .await
+        && an_agent_of_the_roster_with_no_seated_member(
+            host,
+            &own,
+            AGENT_NAMED_BY_KEY,
+            AgentsOf::NoOne,
+        )
+        .await
+        && !holds_as_private(host, &own, SHARED_HOLDER).await;
+
+    let nothing_recorded = crate::private_owners::PrivateOwners::default();
+    // What an earlier holder of each name leaves: the name held as a
+    // person's own, though what holds it now is shared.
+    let of_earlier_holders = crate::private_owners::PrivateOwners::default();
+    for name in [AGENT_NAMED_BY_KEY, SHARED_HOLDER] {
+        of_earlier_holders.record(own.as_str(), name, Some(&private_to_a_person()));
+    }
+    let mut answered = Vec::new();
+    let mut wanted = Vec::new();
+    for (over, record) in [
+        (
+            "the launch's own record",
+            host.mob_runtime().private_owners(),
+        ),
+        ("a record that holds nothing", &nothing_recorded),
+        (
+            "a record that holds the shared names as a person's own",
+            &of_earlier_holders,
+        ),
+    ] {
+        let under = HostUnderTheWrappers::answering(MobIdentityHolding::NotHeldHere);
+        let mob_host = guarded_launch_mob_host(host, &before.schedules.service, under, record);
+        answered.push(GuardedAnswers {
+            over,
+            of_a_private_agent: named_and_keyed(&mob_host, own.as_str(), AGENT_NAMED_BY_NAME).await,
+            of_a_shared_agent: named_and_keyed(&mob_host, own.as_str(), AGENT_NAMED_BY_KEY).await,
+            of_a_seated_shared_member: named_and_keyed(&mob_host, own.as_str(), SHARED_HOLDER)
+                .await,
+            of_nobody: named_and_keyed(&mob_host, own.as_str(), NO_MEMBERS_ID).await,
+        });
+        let member = |id: &str| MobMemberNamed::Member {
+            member_id: id.to_string(),
+        };
+        wanted.push(GuardedAnswers {
+            over,
+            of_a_private_agent: (MobMemberNamed::NoMember, MobMemberNamed::NoMember),
+            of_a_shared_agent: (member(AGENT_NAMED_BY_KEY), member(AGENT_NAMED_BY_KEY)),
+            of_a_seated_shared_member: (member(SHARED_HOLDER), member(SHARED_HOLDER)),
+            of_nobody: (MobMemberNamed::NoMember, MobMemberNamed::NoMember),
+        });
+    }
+    shut_down(&before.host, &[&second]).await;
+    (answered, wanted, held_as_the_row_says)
+}
+
+/// The launch's schedule mob host, with its guard, names no member of the
+/// launch mob for an agent private to a person that has no seated member,
+/// by its name or by its member owner key, exactly as for an id the mob
+/// holds nothing for; a shared agent with no seated member is named
+/// ([`guarded_answers_through`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launchs_mob_host_names_no_member_for_a_private_agent_with_no_seated_member() {
+    let (answered, wanted, held_as_the_row_says) =
+        guarded_answers_through("guarded-answer", Lane::OfTheLaunchMob).await;
+    assert!(
+        held_as_the_row_says,
+        "the mob holds each agent first as a seated member of its roster, private to a person or \
+         shared, and then as an identity entry with no seated member, and its seated member as \
+         private to no one"
+    );
+    assert_eq!(
+        answered, wanted,
+        "the launch's mob host names a member for an agent private to a person with no seated \
+         member, tells it from an id the mob does not hold, or names none for a shared agent or \
+         for a shared member its roster holds"
+    );
+}
+
+/// The same for the agents of another mob the host serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launchs_mob_host_names_no_member_for_a_private_agent_of_a_served_mob_with_no_seated_member()
+ {
+    let (answered, wanted, held_as_the_row_says) =
+        guarded_answers_through("guarded-answers", Lane::OfAServedMob).await;
+    assert!(
+        held_as_the_row_says,
+        "the mob holds each agent first as a seated member of its roster, private to a person or \
+         shared, and then as an identity entry with no seated member, and its seated member as \
+         private to no one"
+    );
+    assert_eq!(
+        answered, wanted,
+        "the launch's mob host names a member for an agent private to a person with no seated \
+         member, tells it from an id the mob does not hold, or names none for a shared agent or \
+         for a shared member its roster holds"
+    );
+}
+
+/// A stand-in for the host of the mob set in the row of a mob no lane
+/// serves: it names a member for every name, as the stock host does for a
+/// member its mob holds, and states nothing for the id of a key, as the
+/// stock host does. It takes no delivery.
+struct HostThatNamesAMember;
+
+#[async_trait]
+impl meerkat::surface::SurfaceScheduleMobHost for HostThatNamesAMember {
+    async fn probe_mob_target(
+        &self,
+        _binding: &meerkat::MobTargetBinding,
+    ) -> Result<meerkat::TargetProbeOutcome, meerkat::ScheduleDomainError> {
+        Err(meerkat::ScheduleDomainError::InvalidSchedule(
+            "the row asks this host for no probe".to_string(),
+        ))
+    }
+
+    async fn deliver_mob_target(
+        &self,
+        _occurrence: &meerkat::Occurrence,
+        _identity: &meerkat::ScheduleDeliveryIdentity,
+        _binding: &meerkat::MobTargetBinding,
+    ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+        Err(meerkat::ScheduleDomainError::InvalidSchedule(
+            "the row asks this host for no delivery".to_string(),
+        ))
+    }
+
+    async fn member_named(&self, _mob_id: &str, name: &str) -> meerkat::surface::MobMemberNamed {
+        meerkat::surface::MobMemberNamed::Member {
+            member_id: name.to_string(),
+        }
+    }
+}
+
+/// The guard stands in front of the host of the mob set too, and judges a
+/// holder of a mob that no lane serves by the record of whom the gateway's
+/// members are private to. For a mob no lane of the launch serves, the host
+/// under the lanes names a member for a holder's name and states nothing
+/// for a holder's key, so that the delivery by the key would decide. A
+/// member the record holds as private to a person is answered as no member,
+/// by its name and by its key; a member the record holds as shared is
+/// answered as the host under the lanes answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launchs_mob_host_names_no_member_for_a_private_member_of_a_mob_no_lane_serves() {
+    use meerkat::surface::MobMemberNamed;
+
+    let launch_definition = definition("guarded-no-lane");
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let before =
+        launched_before_its_schedule_host(&stored, &launch_id, &model, Speaks::ForTheComposition)
+            .await;
+    let of_no_lane = format!("mob-workgraph-no-lane-{}", uuid::Uuid::new_v4().simple());
+    let record = crate::private_owners::PrivateOwners::default();
+    record.record(&of_no_lane, "aide", Some(&private_to_a_person()));
+    record.record(&of_no_lane, "bench", Some(&BTreeMap::new()));
+    let mob_host = guarded_launch_mob_host(
+        &before.host,
+        &before.schedules.service,
+        Arc::new(HostThatNamesAMember),
+        &record,
+    );
+
+    let of_the_private_member = named_and_keyed(&mob_host, &of_no_lane, "aide").await;
+    let of_the_shared_member = named_and_keyed(&mob_host, &of_no_lane, "bench").await;
+    shut_down(&before.host, &[]).await;
+
+    assert_eq!(
+        (of_the_private_member, of_the_shared_member),
+        (
+            (MobMemberNamed::NoMember, MobMemberNamed::NoMember),
+            (
+                MobMemberNamed::Member {
+                    member_id: "bench".to_string()
+                },
+                MobMemberNamed::CannotSay
+            ),
+        ),
+        "the launch's mob host names a member of a mob no lane serves that the record holds as \
+         private to a person, lets the delivery by its key decide, or does not hand on what the \
+         host under the lanes answered for a shared member"
+    );
+}
+
+// ---- The wake of such an agent reads as the wake of an id no member holds ----
+
+/// What the threads of a row's own runtime write to the log, at the level
+/// of a warning and above.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl CapturedLog {
+    /// The lines written so far.
+    fn lines(&self) -> Vec<String> {
+        String::from_utf8_lossy(&held(&self.0))
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        held(&self.0).extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+    type Writer = CapturedLog;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Run `row` on a runtime of its own, with every line any of its threads
+/// writes to the log at the level of a warning or above captured: the wait
+/// host writes from the tasks of the schedule firing host, not from the
+/// row's own.
+fn with_the_log_captured<Row>(row: impl FnOnce(CapturedLog) -> Row) -> Row::Output
+where
+    Row: std::future::Future,
+{
+    let captured = CapturedLog::default();
+    let _anchor = crate::test_diagnostics::capture_anchor();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(captured.clone())
+            .finish(),
+    );
+    let for_threads = dispatch.clone();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            // Each thread of the runtime writes to the capture for as long
+            // as it lives.
+            std::mem::forget(tracing::dispatcher::set_default(&for_threads));
+        })
+        .build()
+        .expect("the row's runtime");
+    let _here = tracing::dispatcher::set_default(&dispatch);
+    runtime.block_on(row(captured))
+}
+
+/// How the wake of a holder reads once the deadline of its wait passed and
+/// the wake was left owed.
+#[derive(Debug, PartialEq)]
+struct OwedHoldersWake {
+    /// How the wait reads.
+    reads: Value,
+    /// How the wait's carrier stands.
+    carrier: Carrier,
+    /// How many requests the members' model was sent that tell a holder
+    /// that a wait on the item ended at the deadline.
+    turns_of_the_holder: usize,
+    /// The reason and the words the wait host last wrote of the wake when
+    /// it left it owed: its log line, from the reason on. `None` where it
+    /// wrote no such line.
+    left_owed_with: Option<String>,
+}
+
+/// The holders of the row of [`owed_holders_wakes_through`], each with the
+/// row's word for it.
+const HOLDERS_THAT_READ_ALIKE: [&str; 4] = [
+    "a private agent named by its name",
+    "nobody named by a name",
+    "a private agent named by its key",
+    "nobody named by a key",
+];
+
+/// How the wakes of four holders read through `lane` once the deadlines of
+/// the waits on their items passed ([`HOLDERS_THAT_READ_ALIKE`]): two agents
+/// of the roster of the lane's identity plane that are private to a person
+/// and have no seated member, one named by its name alone and one by its
+/// member owner key, and a name and a key that name no member of the mob.
+/// `log` is the captured log of the row's runtime.
+///
+/// Each reads by three things: how the wait reads and how its carrier
+/// stands; whether a holder took a turn; and the reason and the words the
+/// wait host wrote when it left the wake owed. Answers them in the order of
+/// [`HOLDERS_THAT_READ_ALIKE`], and whether the mob held the two agents as
+/// the row says.
+async fn owed_holders_wakes_through(
+    slug: &str,
+    lane: Lane,
+    log: CapturedLog,
+) -> (Vec<OwedHoldersWake>, bool) {
+    let launch_definition = definition(slug);
+    let launch_id = launch_definition.id.clone();
+    let stored = StoredHost::of(launch_definition);
+    let model = Arc::new(Scripted::default());
+    let mut before =
+        launched_before_its_schedule_host(&stored, &launch_id, &model, Speaks::ForTheComposition)
+            .await;
+    let second = second_mob(&before.host, definition(&format!("{slug}-second"))).await;
+    let roster = [
+        an_agent_of_the_roster(AGENT_NAMED_BY_NAME, AgentsOf::APerson),
+        an_agent_of_the_roster(AGENT_NAMED_BY_KEY, AgentsOf::APerson),
+    ];
+    an_identity_plane_on_the_lanes_mob(&mut before, lane, &second, &roster).await;
+    let launch = before
+        .with_its_schedule_host(Handed::TheWorkGraphService)
+        .await;
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&launch.workgraph, &second)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+    let (mob, mob_id, service) = match lane {
+        Lane::OfTheLaunchMob => ("launch", &launch_id, &launch.workgraph),
+        Lane::OfAServedMob => ("second", &second, &of_the_second),
+    };
+    let mut held_as_the_row_says = true;
+    for name in [AGENT_NAMED_BY_NAME, AGENT_NAMED_BY_KEY] {
+        held_as_the_row_says &= an_agent_of_the_roster_with_no_seated_member(
+            &launch.host,
+            mob_id,
+            name,
+            AgentsOf::APerson,
+        )
+        .await;
+    }
+
+    let keys = [
+        (
+            json!({ "kind": "agent", "id": AGENT_NAMED_BY_NAME }),
+            "private-agent-by-its-name",
+        ),
+        (
+            json!({ "kind": "agent", "id": NO_MEMBERS_ID }),
+            "nobody-by-a-name",
+        ),
+        (
+            member_owner_key(mob_id, AGENT_NAMED_BY_KEY),
+            "private-agent-by-its-key",
+        ),
+        (member_owner_key(mob_id, NO_MEMBERS_ID), "nobody-by-a-key"),
+    ];
+    let mut waits = Vec::new();
+    for (key, tag) in keys {
+        waits.push(
+            a_member_waits_for_what_is_held_under(
+                &launch,
+                &model,
+                service,
+                mob_id,
+                mob,
+                (key, tag),
+                chrono::Duration::seconds(24),
+            )
+            .await,
+        );
+    }
+    // Each waiter's wake, by its words; then each wait's carrier armed for
+    // the time the holder's wake may end at, which a wake that is delivered
+    // or asked for again never comes to; then every request since the first
+    // wait was opened, once the model is sent nothing more.
+    for waited_for in &waits {
+        let _ = model
+            .first_showing(&told_the_deadline_passed(&waited_for.id))
+            .await;
+    }
+    for waited_for in &waits {
+        Carrier::awaited_as(&launch, waited_for, Carrier::DueAtTheAge).await;
+    }
+    let first_mark = waits.first().map_or(0, |waited_for| waited_for.mark);
+    let since_the_first_wait = model.sent_after(first_mark, STARTS_WITHIN).await;
+    let lines = log.lines();
+
+    let mut wakes = Vec::new();
+    for waited_for in &waits {
+        let to_the_holder = told_the_holder_the_deadline_passed(&waited_for.id);
+        let holders_wake = format!("workgraph-wait:{}:owner", waited_for.wait_id);
+        wakes.push(OwedHoldersWake {
+            reads: wait_read(service, &waited_for.wait_id).await,
+            carrier: Carrier::of(&launch, waited_for).await,
+            turns_of_the_holder: since_the_first_wait
+                .iter()
+                .filter(|sent| sent.messages.contains(&to_the_holder))
+                .count(),
+            left_owed_with: lines
+                .iter()
+                .rev()
+                .find(|line| line.contains(&holders_wake) && line.contains("wake stays owed"))
+                .and_then(|line| line.split_once(" reason="))
+                .map(|(_, from_the_reason_on)| from_the_reason_on.to_string()),
+        });
+    }
+    launch.ended(&[&second]).await;
+    (wakes, held_as_the_row_says)
+}
+
+/// The row of [`owed_holders_wakes_through`] for `lane`: the wake of an
+/// agent private to a person with no seated member reads exactly as the
+/// wake of a name or a key that names no member of the mob, in each of the
+/// two forms: the wait and its carrier, no turn of a holder, and the reason
+/// and the words the wait host left it owed with.
+fn a_private_agents_wake_reads_as_nobodys(slug: &'static str, lane: Lane) {
+    let (wakes, held_as_the_row_says) =
+        with_the_log_captured(|log| owed_holders_wakes_through(slug, lane, log));
+    assert!(
+        held_as_the_row_says,
+        "the mob holds each agent first as a seated member of its roster, private to a person, \
+         and then as an identity entry with no seated member"
+    );
+    let left_to_its_age = |wake: &OwedHoldersWake| {
+        wake.reads
+            == json!({
+                "state": "timed_out",
+                "waiter_wake": "delivered",
+                "owner_wake": "owed",
+                "ended": true,
+            })
+            && wake.carrier == Carrier::DueAtTheAge
+            && wake.turns_of_the_holder == 0
+            && wake.left_owed_with.is_some()
+    };
+    let mut wrong = Vec::new();
+    for (pair, holders) in wakes.chunks(2).zip(HOLDERS_THAT_READ_ALIKE.chunks(2)) {
+        let ([private, nobody], [of_private, of_nobody]) = (pair, holders) else {
+            wrong.push("a holder with no other to read against".to_string());
+            continue;
+        };
+        if private != nobody || !left_to_its_age(nobody) {
+            wrong.push(format!(
+                "{of_private}: {private:?}\n{of_nobody}: {nobody:?}"
+            ));
+        }
+    }
+    assert!(
+        wakes.len() == HOLDERS_THAT_READ_ALIKE.len() && wrong.is_empty(),
+        "the wake of an agent private to a person with no seated member does not read as the \
+         wake of a holder that names no member, or neither is left to its age with a reason:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// In the launch mob, the wake of an agent private to a person with no
+/// seated member reads as the wake of a holder that names no member
+/// ([`a_private_agents_wake_reads_as_nobodys`]).
+#[test]
+fn the_wake_of_a_private_agent_with_no_seated_member_reads_as_the_wake_of_no_member() {
+    a_private_agents_wake_reads_as_nobodys("unseated-reads-alike", Lane::OfTheLaunchMob);
+}
+
+/// The same in another mob the host serves, through that mob's lane.
+#[test]
+fn the_wake_of_a_private_agent_of_a_served_mob_with_no_seated_member_reads_as_the_wake_of_no_member()
+ {
+    a_private_agents_wake_reads_as_nobodys("unseated-read-alike", Lane::OfAServedMob);
 }

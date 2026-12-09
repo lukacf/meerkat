@@ -2543,9 +2543,18 @@ mod tests {
     /// A pairing file that holds one record with two members this build
     /// does not know, one record with none, and a member of its own beside
     /// its table of hosts.
+    ///
+    /// The text's outer braces stand on lines of their own, after the line
+    /// that opens the raw string and before the line that closes it. The
+    /// storage gate reads this file line by line to leave test code out: it
+    /// counts braces outside strings, and what it takes for a string ends
+    /// with the line. A brace on the opening or the closing line of a raw
+    /// string of several lines is counted on one of them only, and the rest
+    /// of this module is then read as production code.
     fn a_pairing_file_a_later_build_wrote(with_members: &str, plain: &str) -> String {
         format!(
-            r#"{{
+            r#"
+{{
   "format_of_a_later_build": {{"n": 2}},
   "hosts": {{
     "{with_members}": {{
@@ -2563,7 +2572,8 @@ mod tests {
       "paired_at_unix_secs": 2
     }}
   }}
-}}"#
+}}
+"#
         )
     }
 
@@ -3092,7 +3102,9 @@ mod tests {
         let record = hosts[&host.pubkey_b64()]
             .get()
             .trim_end()
-            .strip_suffix('}')
+            // The closing brace, by its code point: the storage gate counts
+            // a brace in a char literal as a brace of the code.
+            .strip_suffix('\u{7d}')
             .expect("a record is written as an object");
         let other = GatewayPeerKeys::ephemeral().pubkey_b64();
         let other_record = format!(

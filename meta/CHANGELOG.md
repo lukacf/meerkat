@@ -36,6 +36,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   for it.
   The defect this closes is under Fixed (the record of the end of a
   gate).
+- Behaviour-only (not measured by the gate): a host tool that an agent
+  customizer registers (`customize_build`) is cut by the gateway at its host
+  tool call time limit, 120 seconds, where the SDK's own wait of 125 seconds
+  used to end it. For a call whose handler runs longer than that, two things
+  change. The call ends five seconds sooner. And the agent is given the
+  `timeout` tool result, `{"error": "timeout", "message": "Tool '<tool>'
+  timed out after 120000ms", "data": {"kind": "host_tool_call_time_limit",
+  "limit_ms": 120000}}`, where it was given `Tool execution failed: callback
+  error: provider callback exceeded its 125s host completion deadline` (or,
+  from a host that never answered, `Tool execution failed: callback timed out
+  after 130s; execution outcome unknown`); its run now also raises
+  `tool_execution_timed_out` for the call. A tool the session builder
+  registers (`build_agent`) was already cut at 120 seconds with the
+  `timeout` result and keeps both. The limit counts from the dispatch of the
+  agent's call, the wait for a dispatch slot included. For a customizer's
+  tool that is new as well: each call used to have its own 125 seconds from
+  the moment the host received it, and the calls of one answer of the model
+  beyond `tools.max_concurrent` (ten by default) now use their 120 seconds
+  while they wait behind the others. A call that gets its slot with less
+  than a second of its time left is not sent to the host, and the agent is
+  given the `timeout` result; it used to be sent, to run, and to have its
+  answer used. Affected: a host whose customizer tools take between 120 and
+  125 seconds, a host whose agents call more customizer tools in one answer
+  than they run at once while an earlier one is not answered in time, and
+  anything that matches the old sentences. The entry under Fixed has the
+  whole change.
 
 ### Added
 
@@ -203,6 +229,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   it restarts. The steps are in "Going Back To A Release Without Segments"
   of Core's host store reference (`docs/reference/host-store-spi.mdx`).
 
+- Host tools: the time limit of a host tool call is stated and readable.
+  The gateway waits 120 seconds for the host's answer to
+  `callback/call_tool`, as before. It now advertises that limit as
+  `host_tool_call_time_limit_ms` in the `accepted` answer of `meta/init`,
+  and every `callback/call_tool` names what the call has left as
+  `time_limit_ms` (less than the limit when the operator's
+  `tools.tool_timeouts` entry for the tool is shorter). Both are additions
+  to the wire: a host that reads them by name is unaffected, and a host
+  that checks the params of `callback/call_tool` against a closed set of
+  members must allow the new one. The SDKs report the
+  limit (`runtime.host_tool_call_time_limit_ms` in Python,
+  `runtime.hostToolCallTimeLimitMs` in TypeScript) and pass the call to the
+  tool handler: in Python to a handler that declares a `call` parameter
+  (`HostToolCall`), in TypeScript as the handler's third argument. See
+  [How long a tool call may take](docs/sdks/python.mdx#how-long-a-tool-call-may-take).
 - A host callback tool can wait behind a member's deferred tool catalog.
   `register_tool(..., discovery="deferred")` in Python and
   `registerTool(..., { discovery: "deferred" })` in TypeScript mark one
@@ -343,6 +384,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - It promises nothing about a later start, which decides again on the
     state it finds, and it names the listed agents only: a stored agent the
     roster no longer lists is not in the answer.
+  - An agent that a pending first-boot row of the launch resumes on a
+    session of the row's own, of which the session store holds no durable
+    copy, is answered `refused` with `first_boot_row_refused`, as a start
+    refuses it: no fresh life is started in that session's place. Where the
+    stored mob archived that session for the agent, the entry is that of
+    any owed seat whose session cannot be continued (`keep` or
+    `change_role`, on an `unrestorable` session), and a start seats the
+    agent on a fresh session. Where the stored mob's record of the agent
+    does not tell which of the two the session is, the entry is `unknown`.
   - It takes no parameter: the roster previewed is the launch's own, and a
     request that carries a roster is refused (`-32602`).
   - On the Console (`agent.view`, for the launch mob) a caller is answered
@@ -473,7 +523,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     item ID), status chips with counts (In progress, Blocked and Ready, and
     the finished statuses once those are shown), holder by name with
     Unassigned, and label. A filter narrows what the gateway answered for
-    the signed-in person and shows nothing else.
+    the signed-in person and shows nothing else. While finished items are
+    shown, a goal whose every item is finished is listed by its card alone
+    until it is opened, and is listed open while a filter is set, so that
+    a match under it is on screen.
   - Ready: the Ready mark, chip and figure follow the items the gateway
     calls ready at the read, less any that a link among the items read
     shows as still blocked. The panel no longer also leaves out an item
@@ -505,7 +558,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     picture with it. "Back to all work" returns, with the item
     brought back into view. The keyboard focus follows each way: to the
     item's card, or to the drawer where one opens with the picture. A click
-    on a card, or Enter on it, opens that item's drawer again. Fit shows the
+    on a card, or Enter on it, opens that item's drawer again. A link in
+    the drawer to another item opens that item and brings its card into
+    view. Fit shows the
     whole picture down to a quarter of full size, and the top of a picture
     that is taller than that. The wheel scrolls
     the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed
@@ -1493,6 +1548,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   then answers the facts of the last status read that observed the member,
   or `never_observed` when none has, however often the member's status was
   read. The API reference now says so. Behaviour is unchanged.
+- Host tools: a host tool call that outlasts its time limit is no longer cut
+  silently. Until now the gateway ended a call of a session builder's tool
+  after 120 seconds with nothing in its log and no word to the host, whose
+  handler ran on until the SDK cancelled it five seconds later. A tool an
+  agent customizer registered had no gateway limit at all: it ended at the
+  SDK's 125 seconds or the 130-second wire deadline, with a different answer
+  for the agent. Every host tool now has the one limit, and when a call is
+  cut at a time bound:
+  - the gateway logs one warning, `host tool call cut`, with the fields
+    `tool`, `limit_ms`, `reason` and `scope_id`;
+  - the gateway tells the host with a `callback/call_tool/cut` notification
+    (the call's id, the tool, the reason and the bound). The SDKs end the
+    handler with a typed cut (`call.cut` in Python, a `HostToolCallCutError`
+    on `call.signal` in TypeScript) and send no answer;
+  - the agent's `timeout` tool result carries `data` that names the
+    gateway's limit: `{"kind": "host_tool_call_time_limit", "limit_ms":
+    120000}`. Its code, its message and the `tool_execution_timed_out` event
+    of the agent's run are unchanged.
+
+  A call is sent to the host only while it has time. Its time counts from
+  the dispatch of the agent's call, so a call that waits for a dispatch slot
+  behind calls that run into the same bound gets its slot as its own time
+  ends. Such a call, with less than one second left of its narrowest bound
+  (a tenth of a bound shorter than ten seconds), is no longer sent: the
+  agent is given the `timeout` result of that bound, the cut is logged with
+  `host_told=false`, and the host is sent nothing. Until now a session
+  builder's tool call in that place was sent in some runs, with about a
+  millisecond left, and the host started a handler for a call whose timeout
+  the agent had already been given.
+
+  A call cut by another bound (the operator's shorter tool timeout, or what
+  a caller the session runs for has left) is logged and told to the host
+  with its own reason, `tool_timeout` or `caller_wait`; the agent is given
+  the plain tool timeout as before. The limit is not changed and cannot be
+  extended: work that must outlast it is a detached tool. Lengthening the
+  limit for one tool is not part of this change. For a tool an agent
+  customizer registers the one limit is a change of its own: see Breaking.
 - A withdrawal of a held change of an agent (`meta/identity/withdraw`) that
   names another requester's change by its operation id now answers
   `decision_not_found` whatever became of that change. It answered so
@@ -1804,6 +1896,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   action that named an approval route, and every resolution. A tool that
   evaluates gating actions or resolves routes against a candidate gateway
   now gets that refusal: send those calls to the authoritative launch.
+
+- Host tools. A tool an agent customizer registers is now cut by the gateway
+  at 120 seconds, where the SDK's own wait of 125 seconds used to end it. A
+  handler that needs more than 120 seconds has to finish sooner or become a
+  detached tool (`DetachedJobExecution`). An agent whose instructions, or a
+  host whose code, matched `provider callback exceeded its 125s host
+  completion deadline` for such a call now meets the `timeout` tool result:
+  match the `error` code `timeout`, and `data.kind` where it matters whose
+  bound ended the call. A call of such a tool that waits for a dispatch slot
+  behind calls that are not answered in time is no longer sent once its own
+  time is used up: give an agent that calls several slow host tools in one
+  answer a `tools.max_concurrent` that fits them, or make the tools
+  detached. A host on an SDK of an earlier release keeps working
+  against this gateway. Such an SDK does not act on the notification of a
+  cut: the Python SDK logs one warning for it (`notification dispatch error
+  (callback/call_tool/cut): unknown callback method: callback/call_tool/cut`)
+  and the TypeScript SDK drops it. The handler is then ended by the SDK's own
+  125-second wait, after the agent has been answered, and the tool's next
+  call is served as before.
 
 - Members with work order tools. A launch that has a WorkGraph offers every
   member the work order tools, unless its mob runtime was prepared to stand

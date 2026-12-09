@@ -4064,6 +4064,522 @@ async fn a_forced_pass_publishes_what_a_failed_pass_read_settled() -> ConsoleLog
     Ok(())
 }
 
+/// A console log in a SQLite file as a console's aggregator holds it, and a
+/// second connection to the same file, as another holder of the file has
+/// one. The rows live in the file, and what the second connection commits
+/// it commits for real: the first connection sees the file's data version
+/// move. Recorded here: the cursor each page read through the first starts
+/// after.
+struct SharedSqliteLog {
+    path: std::path::PathBuf,
+    held: SqliteConsoleLogStore,
+    other: SqliteConsoleLogStore,
+    pages: std::sync::Mutex<Vec<Option<u64>>>,
+    // How many more reads of the log's revision each find a commit of the
+    // second connection since the read before, and how many it made.
+    commits_before_revision_reads: AtomicUsize,
+    commits: AtomicUsize,
+}
+
+/// A member other than the one the rows' passes read.
+const ANOTHER_MEMBER: &str = "another-worker";
+
+impl SharedSqliteLog {
+    fn open(path: std::path::PathBuf) -> ConsoleLogResult<Arc<Self>> {
+        Ok(Arc::new(Self {
+            held: SqliteConsoleLogStore::open(&path)?,
+            other: SqliteConsoleLogStore::open(&path)?,
+            path,
+            pages: std::sync::Mutex::new(Vec::new()),
+            commits_before_revision_reads: AtomicUsize::new(0),
+            commits: AtomicUsize::new(0),
+        }))
+    }
+
+    /// The pages read through the first connection since the last call,
+    /// each by the cursor it started after.
+    fn pages_read(&self) -> ConsoleLogResult<Vec<Option<u64>>> {
+        Ok(std::mem::take(&mut *self.pages.lock().map_err(|_| {
+            std::io::Error::other("page log lock poisoned")
+        })?))
+    }
+
+    /// The second connection stores one frame of another member.
+    async fn commit_of_the_other_connection(&self, session: &SessionId) -> ConsoleLogResult<()> {
+        let commit = self.commits.fetch_add(1, Ordering::SeqCst);
+        let mut row = frame(
+            &format!("another-member-{commit}"),
+            session,
+            "run_started",
+            json!({}),
+        );
+        row.identity = ANOTHER_MEMBER.to_string();
+        row.conversation_id = Some(ANOTHER_MEMBER.to_string());
+        let before = self.held.history_prefix_revision().await?;
+        self.other.append_if_absent(row).await?;
+        assert_ne!(
+            self.held.history_prefix_revision().await?,
+            before,
+            "precondition: the second connection's commit moves the first one's revision"
+        );
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl ConsoleLogStore for SharedSqliteLog {
+    async fn append_if_absent(&self, row: NewConsoleFrame) -> ConsoleLogResult<AppendOutcome> {
+        self.held.append_if_absent(row).await
+    }
+
+    async fn update_frame_status(
+        &self,
+        id: &str,
+        status: ConsoleFrameStatus,
+    ) -> ConsoleLogResult<Option<ConsoleFrame>> {
+        self.held.update_frame_status(id, status).await
+    }
+
+    async fn query_frames(
+        &self,
+        query: ConsoleTimelineQuery,
+    ) -> ConsoleLogResult<ConsoleTimelinePage> {
+        self.pages
+            .lock()
+            .map_err(|_| std::io::Error::other("page log lock poisoned"))?
+            .push(query.after.as_ref().and_then(ConsoleCursor::seq));
+        self.held.query_frames(query).await
+    }
+
+    async fn query_windowed_frames(
+        &self,
+        query: ConsoleTimelineWindowQuery,
+    ) -> ConsoleLogResult<ConsoleTimelineWindowPage> {
+        self.held.query_windowed_frames(query).await
+    }
+
+    async fn frame_by_dedupe_key(&self, key: &str) -> ConsoleLogResult<Option<ConsoleFrame>> {
+        self.held.frame_by_dedupe_key(key).await
+    }
+
+    async fn latest_cursor(&self) -> ConsoleLogResult<Option<ConsoleCursor>> {
+        self.held.latest_cursor().await
+    }
+
+    async fn history_prefix_revision(&self) -> ConsoleLogResult<Option<String>> {
+        let commit_first = self
+            .commits_before_revision_reads
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if commit_first {
+            let commit = self.commits.fetch_add(1, Ordering::SeqCst);
+            let mut row = frame(
+                &format!("another-member-{commit}"),
+                &SessionId::new(),
+                "run_started",
+                json!({}),
+            );
+            row.identity = ANOTHER_MEMBER.to_string();
+            row.conversation_id = Some(ANOTHER_MEMBER.to_string());
+            self.other.append_if_absent(row).await?;
+        }
+        self.held.history_prefix_revision().await
+    }
+
+    async fn clear_frames(&self) -> ConsoleLogResult<()> {
+        self.held.clear_frames().await
+    }
+
+    async fn record_source_watermark(
+        &self,
+        runtime: &str,
+        kind: ConsoleFrameSourceKind,
+        cursor: &str,
+    ) -> ConsoleLogResult<()> {
+        self.held
+            .record_source_watermark(runtime, kind, cursor)
+            .await
+    }
+
+    async fn source_watermark(
+        &self,
+        runtime: &str,
+        kind: ConsoleFrameSourceKind,
+    ) -> ConsoleLogResult<Option<String>> {
+        self.held.source_watermark(runtime, kind).await
+    }
+}
+
+/// What an observation holds of a session's frames, as two observations of
+/// one log must agree on it.
+fn observed_content(
+    observation: &RuntimeNoticeObservation,
+) -> (BTreeSet<(String, String)>, u64, u64, u64, bool) {
+    (
+        observation.attempt_strings(),
+        observation.observed_through,
+        observation.relevant_frontier,
+        observation.assistant_frontier,
+        observation.has_notice_history,
+    )
+}
+
+/// A pass keeps its place in its member's frames, and what it folded of
+/// them, across a commit of another connection to the console log: the
+/// commit says nothing about the frames below that place, and the log can
+/// say by the member's index alone whether they all still stand. The pass
+/// then reads only the frames behind its place.
+///
+/// RED on the base: any commit of another connection drops the place, and
+/// the pass reads every frame the member ever stored again.
+#[tokio::test]
+async fn a_pass_keeps_its_place_after_a_commit_of_another_connection() -> ConsoleLogResult<()> {
+    let dir = tempfile::tempdir()?;
+    let log = SharedSqliteLog::open(dir.path().join("console.sqlite"))?;
+    let aggregator = MetaConsoleAggregator::new(log.clone());
+    let session = SessionId::new();
+    for index in 0..5 {
+        log.append_if_absent(applied(
+            &format!("applied-{index}"),
+            &session,
+            10,
+            100 + index,
+        ))
+        .await?;
+    }
+    let first = observe(&aggregator, &session).await?;
+    assert_eq!(
+        log.pages_read()?,
+        vec![None],
+        "the first observation reads the member's frames from the first"
+    );
+
+    log.commit_of_the_other_connection(&session).await?;
+    let newest = log
+        .append_if_absent(applied("applied-after", &session, 10, 200))
+        .await?
+        .frame;
+    let observed = observe(&aggregator, &session).await?;
+    assert_eq!(
+        log.pages_read()?,
+        vec![Some(first.observed_through)],
+        "after a commit of another connection the observation reads only behind its place"
+    );
+    assert_eq!(observed.attempts.len(), 6);
+    assert_eq!(
+        observed.relevant_frontier,
+        newest.cursor.seq().ok_or("missing assigned cursor")?
+    );
+    let read_whole = observe(
+        &MetaConsoleAggregator::new(Arc::new(SqliteConsoleLogStore::open(&log.path)?)),
+        &session,
+    )
+    .await?;
+    assert_eq!(
+        observed_content(&observed),
+        observed_content(&read_whole),
+        "the kept observation holds what one that reads every frame holds"
+    );
+
+    // A commit that stores nothing of the member: nothing is behind the
+    // place, and the place stands.
+    log.commit_of_the_other_connection(&session).await?;
+    observe(&aggregator, &session).await?;
+    let pages = log.pages_read()?;
+    assert!(
+        pages.iter().all(Option::is_some),
+        "a second commit of another connection drops the place no more than the first: {pages:?}"
+    );
+    Ok(())
+}
+
+/// A frame of the member that goes from below a pass's place (another
+/// connection removes it, as a retention of the log would) takes the place
+/// with it: the pass reads the member's frames from the first, and holds
+/// nothing of the frame that went.
+#[tokio::test]
+async fn a_frame_removed_below_a_passs_place_makes_it_read_from_the_first() -> ConsoleLogResult<()>
+{
+    let dir = tempfile::tempdir()?;
+    let log = SharedSqliteLog::open(dir.path().join("console.sqlite"))?;
+    let aggregator = MetaConsoleAggregator::new(log.clone());
+    let session = SessionId::new();
+    for index in 0..5 {
+        log.append_if_absent(applied(
+            &format!("applied-{index}"),
+            &session,
+            10,
+            100 + index,
+        ))
+        .await?;
+    }
+    let first = observe(&aggregator, &session).await?;
+    assert_eq!(first.attempts.len(), 5);
+    log.pages_read()?;
+
+    let removed = rusqlite::Connection::open(&log.path)?.execute(
+        "DELETE FROM console_frames WHERE dedupe_key = ?1",
+        ["applied-2"],
+    )?;
+    assert_eq!(removed, 1, "precondition: one frame of the member went");
+    let observed = observe(&aggregator, &session).await?;
+    assert_eq!(
+        log.pages_read()?.first(),
+        Some(&None),
+        "a frame gone from below the place: the member's frames are read from the first"
+    );
+    assert_eq!(
+        observed.attempts,
+        [100, 101, 103, 104]
+            .into_iter()
+            .map(|input| attempt(10, input))
+            .collect::<BTreeSet<_>>(),
+        "and the observation holds nothing of the frame that went"
+    );
+    Ok(())
+}
+
+/// The console's own compaction removes a streamed block's delta rows from
+/// below a pass's place once the block's complete row is stored, and moves
+/// no revision. The frames that are no delta rows all stand, so a commit of
+/// another connection after it still leaves the pass its place.
+///
+/// RED on the base: the commit of the other connection drops the place.
+#[tokio::test]
+async fn a_block_compacted_below_a_passs_place_leaves_the_place() -> ConsoleLogResult<()> {
+    let dir = tempfile::tempdir()?;
+    let log = SharedSqliteLog::open(dir.path().join("console.sqlite"))?;
+    let aggregator = MetaConsoleAggregator::new(log.clone());
+    let session = SessionId::new();
+    log.append_if_absent(frame("run-start", &session, "run_started", json!({})))
+        .await?;
+    let first_delta = log
+        .append_if_absent(block_row("delta-0", &session, "text_delta", 1))
+        .await?
+        .frame;
+    for sequence in 2..=3 {
+        log.append_if_absent(block_row(
+            &format!("delta-{}", sequence - 1),
+            &session,
+            "text_delta",
+            sequence,
+        ))
+        .await?;
+    }
+    let first = observe(&aggregator, &session).await?;
+    log.pages_read()?;
+
+    let complete = log
+        .append_if_absent(block_row("complete", &session, "text_complete", 4))
+        .await?
+        .frame;
+    let removed = log
+        .held
+        .compact_message_deltas(&ConsoleDeltaCompaction::new(
+            RUNTIME,
+            IDENTITY,
+            ConsoleDeltaKind::Text,
+            BLOCK_MESSAGE,
+            first_delta.cursor,
+            complete.cursor.clone(),
+        ))
+        .await?;
+    assert_eq!(
+        removed, 2,
+        "precondition: two delta rows went from below the place"
+    );
+    log.commit_of_the_other_connection(&session).await?;
+    let observed = observe(&aggregator, &session).await?;
+    assert_eq!(
+        log.pages_read()?,
+        vec![Some(first.observed_through)],
+        "delta rows the console's own compaction removed do not cost the pass its place"
+    );
+    assert_eq!(
+        observed.assistant_frontier,
+        complete.cursor.seq().ok_or("missing assigned cursor")?,
+        "and the frames behind the place are read"
+    );
+    Ok(())
+}
+
+/// A log whose frames were cleared through the console's own store gives
+/// its cursors out again, so no count says what stands below a place: the
+/// pass reads the member's frames from the first, however many the log holds
+/// below the place by then.
+#[tokio::test]
+async fn a_log_cleared_through_its_own_store_is_read_from_the_first() -> ConsoleLogResult<()> {
+    let dir = tempfile::tempdir()?;
+    let log = SharedSqliteLog::open(dir.path().join("console.sqlite"))?;
+    let aggregator = MetaConsoleAggregator::new(log.clone());
+    let session = SessionId::new();
+    for index in 0..5 {
+        log.append_if_absent(applied(
+            &format!("applied-{index}"),
+            &session,
+            10,
+            100 + index,
+        ))
+        .await?;
+    }
+    observe(&aggregator, &session).await?;
+    log.pages_read()?;
+
+    // As many frames of the member as before, under the same keys, of
+    // another run: the count below the place and the anchor row are as
+    // they were, and every frame is another.
+    log.clear_frames().await?;
+    for index in 0..5 {
+        log.append_if_absent(applied(
+            &format!("applied-{index}"),
+            &session,
+            11,
+            100 + index,
+        ))
+        .await?;
+    }
+    let observed = observe(&aggregator, &session).await?;
+    assert_eq!(
+        log.pages_read()?.first(),
+        Some(&None),
+        "a cleared log is read from the first"
+    );
+    assert_eq!(
+        observed.attempts,
+        (100..105)
+            .map(|input| attempt(11, input))
+            .collect::<BTreeSet<_>>(),
+        "and the observation holds the frames stored since"
+    );
+    Ok(())
+}
+
+/// What a pass folded is kept for its process: a console started again
+/// reads the member's frames from the first, once, and keeps its place
+/// after that as any other.
+#[tokio::test]
+async fn a_console_started_again_reads_from_the_first_once() -> ConsoleLogResult<()> {
+    let dir = tempfile::tempdir()?;
+    let log = SharedSqliteLog::open(dir.path().join("console.sqlite"))?;
+    let session = SessionId::new();
+    for index in 0..5 {
+        log.append_if_absent(applied(
+            &format!("applied-{index}"),
+            &session,
+            10,
+            100 + index,
+        ))
+        .await?;
+    }
+    observe(&MetaConsoleAggregator::new(log.clone()), &session).await?;
+    log.pages_read()?;
+
+    let started_again = MetaConsoleAggregator::new(log.clone());
+    observe(&started_again, &session).await?;
+    assert_eq!(
+        log.pages_read()?,
+        vec![None],
+        "the first observation after a start reads from the first"
+    );
+    log.commit_of_the_other_connection(&session).await?;
+    observe(&started_again, &session).await?;
+    let pages = log.pages_read()?;
+    assert!(
+        !pages.is_empty() && pages.iter().all(Option::is_some),
+        "the one after it reads behind its place: {pages:?}"
+    );
+    Ok(())
+}
+
+/// A log that does not count its member's frames loses nothing: a pass
+/// over it reads behind its place while the revision stands, and drops the
+/// place and reads the member's frames from the first when the revision
+/// moved, as every pass did before. The store here keeps what the trait
+/// provides for the count.
+#[tokio::test]
+async fn a_log_that_counts_no_frames_is_read_from_the_first_at_a_moved_revision()
+-> ConsoleLogResult<()> {
+    let store = Arc::new(ObservedStore::new(Vec::new(), None));
+    let aggregator = MetaConsoleAggregator::new(store.clone());
+    let session = SessionId::new();
+    for index in 0..5 {
+        store
+            .append_if_absent(applied(
+                &format!("applied-{index}"),
+                &session,
+                10,
+                100 + index,
+            ))
+            .await?;
+    }
+    observe(&aggregator, &session).await?;
+
+    let pages = reads_so_far(&store)?;
+    store
+        .append_if_absent(applied("applied-after", &session, 10, 200))
+        .await?;
+    observe(&aggregator, &session).await?;
+    let read = reads_since(&store, pages)?;
+    assert!(
+        !read.is_empty() && read.iter().all(Option::is_some),
+        "while the revision stands the observation reads behind its place: {read:?}"
+    );
+
+    let pages = reads_so_far(&store)?;
+    store.commit_from_outside_before_reads(1, Duration::ZERO);
+    let observed = observe(&aggregator, &session).await?;
+    assert_eq!(
+        reads_since(&store, pages)?.first(),
+        Some(&None),
+        "a moved revision of a log that counts nothing: the member's frames are read from the \
+         first"
+    );
+    assert_eq!(observed.attempts.len(), 6);
+    Ok(())
+}
+
+/// A pass reads the log's revision more than once, and a commit of another
+/// connection between two of those reads no longer fails the pass as one to
+/// be run again: the frames below its place stand, so it goes on.
+///
+/// RED on the base: the pass ends with "retry required".
+#[tokio::test]
+async fn a_pass_another_connection_commits_under_goes_on() -> ConsoleLogResult<()> {
+    let (_temp, runtime, service) = super::tests::build_stress_runtime(0, Duration::ZERO).await;
+    let dir = tempfile::tempdir()?;
+    let log = SharedSqliteLog::open(dir.path().join("console.sqlite"))?;
+    let aggregator = MetaConsoleAggregator::new(log.clone());
+    let session = SessionId::new();
+    let target = AttemptReadFixture::register(&aggregator, &runtime, &session)?;
+    let document = event_pass_page(&session)?;
+    // The first pass stores the session's history, the second reads those
+    // frames: the passes have a place in the member's frames from here on.
+    for _ in 0..2 {
+        script_backfill_pages(&service, [Some(document.clone())]);
+        backfill_one_session_history(aggregator.inner.clone(), target.clone(), true).await?;
+    }
+    log.pages_read()?;
+
+    // Every read of the revision the next pass makes finds a commit of the
+    // other connection since the read before it.
+    log.commits_before_revision_reads.store(8, Ordering::SeqCst);
+    script_backfill_pages(&service, [Some(document)]);
+    backfill_one_session_history(aggregator.inner.clone(), target, true).await?;
+    assert!(
+        log.commits_before_revision_reads.load(Ordering::SeqCst) < 7,
+        "precondition: the pass read the revision more than once, a commit before each"
+    );
+    let pages = log.pages_read()?;
+    assert!(
+        !pages.is_empty() && pages.iter().all(Option::is_some),
+        "and it read the member's frames only behind its place: {pages:?}"
+    );
+    runtime.mob_handle().stop().await?;
+    Ok(())
+}
+
 /// The end of a pass a row started with
 /// [`run_targeted_session_history_backfill`].
 async fn targeted_pass_ended(

@@ -19,7 +19,10 @@ use meerkat_core::skills::{
     SkillArtifact, SkillArtifactContent, SkillError, SkillFilter, SkillKey, SkillName, SkillScope,
     SkillSource, SourceUuid,
 };
-use meerkat_skills::{FilesystemSkillSource, SharedSkillDocument};
+use meerkat_skills::{
+    FilesystemSkillSource, SharedSkillDocument, SharedSkillDocumentError,
+    SharedSkillDocumentRefusal,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -862,12 +865,11 @@ async fn assert_not_found(source: &FilesystemSkillSource, key: &SkillKey, path: 
     }
 }
 
-/// The text of a declaration the source refuses.
-fn refused_declaration<T>(result: Result<T, SkillError>) -> String {
+/// The rule that refused a declaration.
+fn refusal_of<T>(result: Result<T, SharedSkillDocumentError>) -> SharedSkillDocumentRefusal {
     match result {
-        Err(SkillError::Load(message)) => message.into_owned(),
-        Err(other) => panic!("a refused declaration is a load error; got {other:?}"),
-        Ok(_) => panic!("the declaration must be refused; the source took it"),
+        Err(error) => error.kind(),
+        Ok(_) => panic!("the declaration must be refused; it was taken"),
     }
 }
 
@@ -904,25 +906,115 @@ fn shared_document_declaration_takes_one_markdown_path_inside_an_absolute_root()
         "docs/..\\common.md",
     ] {
         match SharedSkillDocument::new("/opt/plugins/team", document, names(&["alpha"])) {
-            Err(SkillError::Load(message)) => assert_eq!(
-                message.as_ref(),
-                format!(
-                    "shared document path '{document}' is refused: it must be a relative path \
-                     whose parts are plain names (no empty part, no '.', no '..', no backslash) \
-                     and whose last part ends in '.md' and does not start with a dot"
-                ),
+            Err(error) => assert_eq!(
+                error.kind(),
+                SharedSkillDocumentRefusal::DocumentPath,
+                "refusal of {document:?}"
             ),
-            other => panic!("{document:?} is no document path; got {other:?}"),
+            Ok(taken) => panic!("{document:?} is no document path; got {taken:?}"),
         }
     }
 
     match SharedSkillDocument::new("plugins/team", "common.md", names(&["alpha"])) {
+        Err(error) => assert_eq!(
+            error.kind(),
+            SharedSkillDocumentRefusal::PluginRootNotAbsolute
+        ),
+        Ok(taken) => panic!("a relative plugin root is no declaration; got {taken:?}"),
+    }
+}
+
+/// A refused declaration says which rule refused it, and its text names
+/// what was declared. It converts into the load error with that text, so a
+/// caller that returns `SkillError` can use `?` on a declaration.
+#[test]
+fn shared_document_refusal_names_its_rule_and_converts_into_the_load_error_with_its_text() {
+    use meerkat_skills::source::filesystem::MAX_SKILL_RESOURCES;
+
+    fn through_the_question_mark(
+        declared: Result<SharedSkillDocument, SharedSkillDocumentError>,
+    ) -> Result<SharedSkillDocument, SkillError> {
+        Ok(declared?)
+    }
+
+    let plugin = Plugin::new(&["alpha"]);
+    let skills = plugin.skills();
+    let relative_root =
+        SharedSkillDocument::new("plugins/team", "common.md", names(&["alpha"])).unwrap_err();
+    let no_document_path =
+        SharedSkillDocument::new(&plugin.root, "../common.md", names(&["alpha"])).unwrap_err();
+    let name_for_two_files = plugin
+        .sharing("common.md", &["alpha"])
+        .with_shared_document(
+            SharedSkillDocument::new(&skills, "common.md", names(&["alpha"])).unwrap(),
+        )
+        .err()
+        .unwrap();
+    let mut source = plugin.source();
+    for index in 0..MAX_SKILL_RESOURCES {
+        source
+            .declare_shared_document(plugin.shared(&format!("d{index:03}.md"), &["alpha"]))
+            .unwrap();
+    }
+    let too_many = source
+        .declare_shared_document(plugin.shared("one-too-many.md", &["alpha"]))
+        .unwrap_err();
+
+    for (error, kind, text) in [
+        (
+            relative_root,
+            SharedSkillDocumentRefusal::PluginRootNotAbsolute,
+            "plugin root 'plugins/team' of a shared document is refused: it must be an absolute \
+             path"
+                .to_string(),
+        ),
+        (
+            no_document_path,
+            SharedSkillDocumentRefusal::DocumentPath,
+            "shared document path '../common.md' is refused: it must be a relative path whose \
+             parts are plain names (no empty part, no '.', no '..', no backslash) and whose \
+             last part ends in '.md' and does not start with a dot"
+                .to_string(),
+        ),
+        (
+            name_for_two_files,
+            SharedSkillDocumentRefusal::NameForTwoFiles,
+            format!(
+                "shared document 'shared/common.md' is refused: skill 'alpha' already reads a \
+                 document of that name under the plugin root '{}', and one name cannot stand \
+                 for a second file under '{}'",
+                plugin.root.display(),
+                skills.display()
+            ),
+        ),
+        (
+            too_many,
+            SharedSkillDocumentRefusal::TooManyDocuments,
+            format!(
+                "shared document 'shared/one-too-many.md' is refused: skill 'alpha' already has \
+                 {MAX_SKILL_RESOURCES} shared documents, the most one skill is served"
+            ),
+        ),
+    ] {
+        assert_eq!(error.kind(), kind, "{text}");
+        assert_eq!(error.to_string(), text);
+        match SkillError::from(error) {
+            SkillError::Load(message) => assert_eq!(message.as_ref(), text),
+            other => panic!("a refused declaration converts into a load error; got {other:?}"),
+        }
+    }
+
+    match through_the_question_mark(SharedSkillDocument::new(
+        "plugins/team",
+        "common.md",
+        names(&["alpha"]),
+    )) {
         Err(SkillError::Load(message)) => assert_eq!(
             message.as_ref(),
-            "plugin root 'plugins/team' of a shared document is refused: it must be an \
-             absolute path"
+            "plugin root 'plugins/team' of a shared document is refused: it must be an absolute \
+             path"
         ),
-        other => panic!("a relative plugin root is no declaration; got {other:?}"),
+        other => panic!("a refused declaration converts into a load error; got {other:?}"),
     }
 }
 
@@ -1153,35 +1245,25 @@ async fn shared_document_name_cannot_stand_for_two_files_of_one_skill() {
     }
 
     // The name a second time for one skill: refused, in either order.
-    let refusal = |first: &Path, second: &Path| {
-        format!(
-            "shared document '{listed}' is refused: skill 'alpha' already reads a document of \
-             that name under the plugin root '{}', and one name cannot stand for a second file \
-             under '{}'",
-            first.display(),
-            second.display()
-        )
-    };
-    let skills = plugin.skills();
     assert_eq!(
-        refused_declaration(
+        refusal_of(
             plugin
                 .source()
                 .with_shared_document(outer())
                 .unwrap()
                 .with_shared_document(inner(&["alpha", "beta"]))
         ),
-        refusal(&plugin.root, &skills)
+        SharedSkillDocumentRefusal::NameForTwoFiles
     );
     assert_eq!(
-        refused_declaration(
+        refusal_of(
             plugin
                 .source()
                 .with_shared_document(inner(&["alpha", "beta"]))
                 .unwrap()
                 .with_shared_document(outer())
         ),
-        refusal(&skills, &plugin.root)
+        SharedSkillDocumentRefusal::NameForTwoFiles
     );
 
     // A root is compared as it is written when declarations are put
@@ -1206,14 +1288,14 @@ async fn shared_document_name_cannot_stand_for_two_files_of_one_skill() {
         "# Of the plugin\n"
     );
     assert_eq!(
-        refused_declaration(
+        refusal_of(
             plugin
                 .source()
                 .with_shared_document(outer())
                 .unwrap()
                 .with_shared_document(again(&["alpha"]))
         ),
-        refusal(&plugin.root, &respelled)
+        SharedSkillDocumentRefusal::NameForTwoFiles
     );
 }
 
@@ -1258,14 +1340,8 @@ async fn shared_document_refused_by_the_declaration_that_keeps_the_source_change
     )
     .unwrap();
     assert_eq!(
-        refused_declaration(source.declare_shared_document(second_file)),
-        format!(
-            "shared document '{common}' is refused: skill 'alpha' already reads a document of \
-             that name under the plugin root '{}', and one name cannot stand for a second file \
-             under '{}'",
-            plugin.root.display(),
-            plugin.skills().display()
-        )
+        refusal_of(source.declare_shared_document(second_file)),
+        SharedSkillDocumentRefusal::NameForTwoFiles
     );
 
     // Refused: one shared document more than one skill is served.
@@ -1275,15 +1351,12 @@ async fn shared_document_refused_by_the_declaration_that_keeps_the_source_change
             .unwrap();
     }
     assert_eq!(
-        refused_declaration(
+        refusal_of(
             source.declare_shared_document(
                 plugin.shared("more/one-too-many.md", &["alpha", "gamma"])
             )
         ),
-        format!(
-            "shared document 'shared/more/one-too-many.md' is refused: skill 'alpha' already has \
-             {MAX_SKILL_RESOURCES} shared documents, the most one skill is served"
-        )
+        SharedSkillDocumentRefusal::TooManyDocuments
     );
 
     // The source is what it was before the two refusals.
@@ -1929,13 +2002,10 @@ async fn shared_documents_are_bounded_where_declared_and_take_nothing_from_own_r
     );
     // One more for that skill: refused.
     assert_eq!(
-        refused_declaration(
+        refusal_of(
             source.with_shared_document(plugin.shared("docs/one-more.md", &["alpha", "beta"]))
         ),
-        format!(
-            "shared document 'shared/docs/one-more.md' is refused: skill 'alpha' already has \
-             {MAX_SKILL_RESOURCES} shared documents, the most one skill is served"
-        )
+        SharedSkillDocumentRefusal::TooManyDocuments
     );
 }
 

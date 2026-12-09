@@ -133,7 +133,7 @@ impl SharedDeclarations {
             .map(|(source_uuid, names)| {
                 SharedSkillDocument::new(&document.plugin_root, &document.document, names)
                     .map(|declaration| (source_uuid.clone(), declaration))
-                    .map_err(SkillResourceRefusal::Source)
+                    .map_err(|error| SkillResourceRefusal::Source(error.into()))
             })
             .collect()
     }
@@ -180,13 +180,13 @@ fn declared_source(
                 made.push(declaration);
             }
             Err(error) => {
-                refused.push((*index, SkillResourceRefusal::Source(error)));
+                refused.push((*index, SkillResourceRefusal::Source(error.into())));
                 // The refused call took the source with it: make the source
                 // again with the declarations it had taken.
                 source = match remake(&made) {
                     Ok(source) => source,
                     Err(error) => {
-                        refused.push((*index, SkillResourceRefusal::Source(error)));
+                        refused.push((*index, SkillResourceRefusal::Source(error.into())));
                         made.clear();
                         own()
                     }

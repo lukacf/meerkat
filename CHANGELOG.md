@@ -278,21 +278,24 @@ them.
   `MAX_SKILL_RESOURCES` (64) shared documents, is refused with an error.
   `declare_shared_document` leaves the source as it was when it refuses a
   declaration; `with_shared_document` drops the source with the refusal. A
-  plugin root is compared as it is written when declarations are put
-  together, so declare a plugin root by one spelling. A declared document
-  that is not served (missing, no regular file, behind a link, the skill
-  outside the plugin root) is left out of the listing with a warning in the
-  log, and its read answers an error that names the cause; the skill's own
-  resources, its other shared documents, the other skills and the other
-  sources answer as before, and a skill named only in declarations whose
-  documents are all left out answers an empty listing. A read keeps the
-  bounds of a read of a skill's own resource: `MAX_SKILL_RESOURCE_BYTES`
-  (256 KiB) of UTF-8. Nothing is remembered between calls and nothing is
-  stored with a session: a resumed, rebuilt or forked session is served what
-  the source it is built over declares. A source on which no document is
-  declared answers every call as before. On a target that is neither Unix
-  nor wasm32 nothing is served. See "Filesystem skill resources" in
-  `docs/guides/skills.mdx`.
+  refused declaration answers a `SharedSkillDocumentError`: its `kind()`
+  names the rule that refused it (`SharedSkillDocumentRefusal`), its text
+  says what was declared, and it converts into `SkillError::Load` with that
+  text. A plugin root is compared as it is written when declarations are
+  put together, so declare a plugin root by one spelling. A declared
+  document that is not served (missing, no regular file, behind a link, the
+  skill outside the plugin root) is left out of the listing with a warning
+  in the log, and its read answers an error that names the cause; the
+  skill's own resources, its other shared documents, the other skills and
+  the other sources answer as before, and a skill named only in
+  declarations whose documents are all left out answers an empty listing. A
+  read keeps the bounds of a read of a skill's own resource:
+  `MAX_SKILL_RESOURCE_BYTES` (256 KiB) of UTF-8. Nothing is remembered
+  between calls and nothing is stored with a session: a resumed, rebuilt or
+  forked session is served what the source it is built over declares. A
+  source on which no document is declared answers every call as before. On
+  a target that is neither Unix nor wasm32 nothing is served. See
+  "Filesystem skill resources" in `docs/guides/skills.mdx`.
 
 - For a host: `SurfaceScheduleMobHost` (`meerkat`) has a new provided
   method, `member_keyed`, answered with `MobMemberNamed`. A mob host can

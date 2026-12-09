@@ -25,7 +25,9 @@ use meerkat_core::{
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, mpsc};
 
+mod event_carrier_rows;
 mod no_action_rows;
+mod provider_tool_content_rows;
 mod refused_arguments_rows;
 
 fn mock_usage() -> Usage {
@@ -52,6 +54,9 @@ enum Step {
     Tools(Vec<(&'static str, &'static str, &'static str)>),
     /// A final answer.
     Answer(&'static str),
+    /// A response given as its blocks and its stop reason, for content the
+    /// other steps cannot hold.
+    Response(Vec<AssistantBlock>, StopReason),
     /// No answer ever: the run is stopped here, as by a crash.
     Hang,
 }
@@ -131,6 +136,9 @@ impl AgentLlmClient for ScriptedClient {
                 StopReason::EndTurn,
                 mock_usage(),
             )),
+            Step::Response(blocks, stop_reason) => {
+                Ok(LlmStreamResult::new(blocks, stop_reason, mock_usage()))
+            }
             Step::Hang => {
                 self.hung.notify_one();
                 std::future::pending().await

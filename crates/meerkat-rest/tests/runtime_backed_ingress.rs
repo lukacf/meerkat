@@ -783,10 +783,10 @@ async fn rest_takes_an_event_that_only_resembles_a_reserved_key() {
     }
 }
 
-/// The refusal is the door's, not one route's: a terminal peer response and
-/// a session create request with such a key are answered the same way, the
-/// create request before anything of it is read (its body is not one the
-/// route would take).
+/// The refusal is the door's, not one route's: a terminal peer response, a
+/// session create request and a turn with such a key are answered the same
+/// way, the create request before anything of it is read (its body is not
+/// one the route would take).
 #[tokio::test]
 async fn rest_refuses_a_reserved_key_at_every_route() {
     let (app, session_id, runtime_adapter, _temp) = keyed_rest_fixture().await;
@@ -825,6 +825,16 @@ async fn rest_refuses_a_reserved_key_at_every_route() {
         let (status, answer) = post_text(&app, "/sessions", body).await;
         assert_refused_for_a_reserved_key(case, status, &answer);
     }
+
+    // A turn with such a key in its output schema is refused the same way,
+    // before the session is asked for anything.
+    let (status, answer) = post_text(
+        &app,
+        &format!("/sessions/{session_id}/messages"),
+        r#"{"prompt":"hello","output_schema":{"type":"object","properties":{"private-notes":{"type":"string","$serde_json::private::RawValue":"{}"}}}}"#,
+    )
+    .await;
+    assert_refused_for_a_reserved_key("a turn with the key in its output schema", status, &answer);
 }
 
 /// A body longer than the handlers take is left to the handler, as before:

@@ -389,3 +389,74 @@ async fn a_session_that_was_sent_a_refused_event_takes_its_next_input_and_restar
         );
     }
 }
+
+/// A peer request whose params use a reserved key.
+fn peer_request(params: Value) -> Input {
+    Input::Peer(meerkat_runtime::PeerInput {
+        directed_interaction_id: None,
+        objective_id: None,
+        system_prompts: Vec::new(),
+        injected_context: Vec::new(),
+        sender_taint: None,
+        header: header(
+            InputOrigin::Peer {
+                peer_id: "requester".into(),
+                display_identity: None,
+                runtime_id: None,
+            },
+            None,
+        ),
+        convention: Some(meerkat_runtime::PeerConvention::Request {
+            request_id: "request-1".to_string(),
+            intent: "lookup".to_string(),
+        }),
+        content: "from a peer".into(),
+        payload: Some(params),
+        handling_mode: None,
+        in_reply_to: None,
+    })
+}
+
+/// What a peer sends is refused the same way: a request whose params use a
+/// reserved key is not admitted, and nothing of it is stored or queued. A
+/// request whose params only resemble such a key is admitted.
+#[tokio::test]
+async fn a_peer_request_whose_params_use_a_reserved_key_is_refused_and_nothing_is_stored() {
+    for backend in backends() {
+        for (case, params) in values_with_a_reserved_key() {
+            let what = format!("{}, {case}", backend.name);
+            let store = (backend.open)();
+            let (machine, session_id, runtime_id) = machine_with_a_session(&store).await;
+
+            assert_refused_for_a_reserved_key(
+                machine
+                    .accept_input_without_wake(&session_id, peer_request(params))
+                    .await,
+                &what,
+            );
+            assert!(
+                stored_rows(&store, &runtime_id).await.is_empty(),
+                "{what}: no input row is stored"
+            );
+            assert!(
+                machine
+                    .list_active_inputs(&session_id)
+                    .await
+                    .expect("the active inputs")
+                    .is_empty(),
+                "{what}: nothing is queued"
+            );
+        }
+
+        for (case, params) in values_without_a_reserved_key() {
+            let what = format!("{}, {case}", backend.name);
+            let store = (backend.open)();
+            let (machine, session_id, _runtime_id) = machine_with_a_session(&store).await;
+            let outcome = machine
+                .accept_input_without_wake(&session_id, peer_request(params))
+                .await
+                .unwrap_or_else(|error| panic!("{what}: the request is admitted: {error}"));
+            assert!(outcome.is_accepted(), "{what}: {outcome:?}");
+        }
+    }
+}

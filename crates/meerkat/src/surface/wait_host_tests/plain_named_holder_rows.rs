@@ -206,7 +206,7 @@ async fn a_holder_named_by_its_plain_name_in_its_mobs_realm_is_woken_once_at_the
         delivered[0].prompt.starts_with("A wait on work item ")
             && delivered[0]
                 .prompt
-                .contains(", which you held then, ended: "),
+                .contains(", which was held under your name then, ended: "),
         "the words of a holder's wake: {:?}",
         delivered[0].prompt
     );

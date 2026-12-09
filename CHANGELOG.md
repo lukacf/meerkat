@@ -821,8 +821,11 @@ them.
   nothing reads the item again then, so words in the present tense could be
   untrue when they were read. A deadline wake now ends `its deadline passed
   and the item was still open then` (it read `and the item is still open`),
-  and the holder's wake begins `A wait on work item <id>, which you held
-  then, ended:` (it read `which you hold`). The endings of a wait for
+  and the holder's wake begins `A wait on work item <id>, which was held
+  under your name then, ended:` (it read `which you hold`): the claim names
+  the holder, so the words say under whose name the item was held and are
+  true of a member seated under that name after the deadline too. The
+  endings of a wait for
   evidence and of a wait on a checklist follow: `the item had no new
   evidence then`, `the checklist was not complete then`, `no entry had
   gained evidence then`. The other endings, the wake's typed facts and what

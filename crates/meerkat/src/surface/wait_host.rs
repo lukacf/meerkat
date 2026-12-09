@@ -3498,8 +3498,11 @@ fn wake_not_written(error: &ScheduleDomainError) -> WakeOutcome {
 /// A deadline's words are in the past tense. A wake is delivered after
 /// the deadline, sometimes long after, and nothing reads the item again
 /// when it is: the words say how the item stood when the deadline passed
-/// (still open then, held then by the owner that is told), not how it
-/// stands when they are read.
+/// (still open then, held then under the name of the owner that is told),
+/// not how it stands when they are read. The owner's words say under whose
+/// name the item was held, not who held it: the claim names its holder,
+/// and a member seated under that name after the deadline is told what is
+/// true of it too.
 fn wake_prompt(owed: &WorkWaitOwedWake) -> String {
     let wake = &owed.wake;
     // Both reduced forms omit the cause. The item itself can be readable
@@ -3564,7 +3567,9 @@ fn wake_prompt(owed: &WorkWaitOwedWake) -> String {
     };
     match wake.recipient.kind() {
         WorkWaitWakeRecipientKind::Owner => {
-            format!("A wait on {subject}, which you held then, ended: {ended}.{read_the_item}")
+            format!(
+                "A wait on {subject}, which was held under your name then, ended: {ended}.{read_the_item}"
+            )
         }
         _ => format!("Your wait on {subject} ended: {ended}.{read_the_item}"),
     }
@@ -4154,7 +4159,7 @@ mod wake_prompt_rows {
             (
                 format!("Your wait on work item {} ended: {ended}.", late.id),
                 Some(format!(
-                    "A wait on work item {}, which you held then, ended: {ended}.",
+                    "A wait on work item {}, which was held under your name then, ended: {ended}.",
                     late.id
                 )),
             )
@@ -4435,7 +4440,7 @@ mod wake_prompt_rows {
                     late.id
                 ),
                 Some(format!(
-                    "A wait on work item {}, which you held then, ended: {ended}.{READ_THE_ITEM}",
+                    "A wait on work item {}, which was held under your name then, ended: {ended}.{READ_THE_ITEM}",
                     late.id
                 )),
             )
@@ -4458,7 +4463,7 @@ mod wake_prompt_rows {
         };
         let owners = |item: &WorkItem, ended: &str| {
             format!(
-                "A wait on the checklist of work item {}, which you held then, ended: {ended}.{READ_THE_ITEM}",
+                "A wait on the checklist of work item {}, which was held under your name then, ended: {ended}.{READ_THE_ITEM}",
                 item.id
             )
         };

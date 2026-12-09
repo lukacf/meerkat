@@ -873,10 +873,10 @@ delivered, so the woken member reads the item before it acts on it.
 
 A wake is a prompt: `Your wait on work item <id> ended: the item closed.`,
 `Your wait on work item <id> ended: its deadline passed and the item was
-still open then.`, or for the owner `A wait on work item <id>, which you
-held then, ended: <the same ending>.` A wait on a checklist reads `the
-checklist of work item <id>` in place of `work item <id>`. The ending is
-worded from the wake's reason and from what the wait waited for:
+still open then.`, or for the owner `A wait on work item <id>, which was
+held under your name then, ended: <the same ending>.` A wait on a checklist
+reads `the checklist of work item <id>` in place of `work item <id>`. The
+ending is worded from the wake's reason and from what the wait waited for:
 
 | Wait | `condition_met` | `item_closed_first` | `deadline_passed` |
 |------|-----------------|---------------------|-------------------|
@@ -886,8 +886,10 @@ worded from the wake's reason and from what the wait waited for:
 | `evidence` on a checklist | an entry gained evidence | no entry gained evidence before the item itself was closed | its deadline passed and no entry had gained evidence then |
 
 A deadline's ending is in the past tense: it says how the item stood when
-the deadline passed, and `which you held then` says who held it at that
-time. A wake can be delivered long after its deadline, and its words do not
+the deadline passed, and `which was held under your name then` says under
+whose name it was held at that time. The claim names the holder, so the
+words are true of a member seated under that name after the deadline too.
+A wake can be delivered long after its deadline, and its words do not
 change with what happened to the item since.
 
 `the item closed` is said only to a wait for the close of the item itself.

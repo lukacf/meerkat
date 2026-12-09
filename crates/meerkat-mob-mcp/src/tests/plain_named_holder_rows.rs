@@ -355,7 +355,7 @@ async fn a_holder_claimed_as_is_woken_once(mob_name: &str, seated_as: &str, type
     assert_eq!(woken, session, "the holder's current session is woken");
     assert!(
         prompt.starts_with("A wait on work item ")
-            && prompt.contains(", which you held then, ended: "),
+            && prompt.contains(", which was held under your name then, ended: "),
         "the turn is the holder's wake: {prompt}"
     );
     fx.host.shutdown().await;

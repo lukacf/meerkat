@@ -3667,8 +3667,8 @@ const HOLDERS_NAME: &str = "clerk:north";
 /// the item `id`.
 fn told_the_holder_the_deadline_passed(id: &str) -> String {
     format!(
-        "A wait on work item {id}, which you held then, ended: its deadline passed and the \
-         item was still open then."
+        "A wait on work item {id}, which was held under your name then, ended: its deadline \
+         passed and the item was still open then."
     )
 }
 

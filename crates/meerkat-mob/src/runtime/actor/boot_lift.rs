@@ -75,7 +75,9 @@
 //! plan has not reached: Dormant, with no wake attempt, and a delivery wakes
 //! it at once through a wake of its own. Nothing else is held back: a seat
 //! does not wait for a seat, and a plan without an unborn seat is dispatched
-//! as it always was.
+//! as it always was. A start of a running mob orders its boot set the same
+//! way: its members with a born session are restored and applied before the
+//! restore of a seat starts (`unborn_seats_after_born_members`).
 
 use super::*;
 

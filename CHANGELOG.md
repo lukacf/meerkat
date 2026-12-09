@@ -410,6 +410,10 @@ them.
     retry writes one WARN line with the member, the cause
     (`RestoreUnavailable`, `ResumeAuthorityMoved` or
     `SeatCreateUnavailable`) and the error's text; these lines were INFO.
+    That includes a wake refused only because work is still in flight on
+    the member's session (the takeover of its attachment, past the caller's
+    budget), which the member's retry joins: such a wake ended for a retry
+    before this release too, and its line was INFO.
     One retry stays at INFO: the one the host itself asked for (a build
     preparation it answered with a retry).
   - Unchanged: a provision refused because another runtime owner hosts the

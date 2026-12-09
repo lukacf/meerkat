@@ -5415,6 +5415,26 @@ written. The error's `data.type` names the section:
 A refusal for changed realm sections names the change and the realm in its
 message, for example `removing [realm.global] would change the [governance] section a realm whose own document states no parent and no [realm.global] composes`.
 
+A config write that states a skill resource declaration (`skills.resources`)
+which is wrong without a look at the file system is refused with `-32602`
+too, and nothing is written. Its `data` names the declaration and the
+reason:
+
+```json
+{
+  "type": "skill_resource_declaration_refused",
+  "key": "skills.resources.shared_documents[1]",
+  "reason": "plugin_root_not_absolute"
+}
+```
+
+`key` is the configuration key of the first refused declaration; the index
+counts from zero in the list the write would store. `reason` is one of
+`no_skill`, `plugin_root_not_absolute`, `document_path_refused`,
+`listing_name_taken` and `too_many_shared_documents`. More reasons can be
+added: read an unknown one as a refusal of the named key. See
+[Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration).
+
 See [governance settings](/concepts/configuration#governance-settings) and
 [OS process confinement](/concepts/configuration#os-process-confinement).
 
@@ -6139,7 +6159,7 @@ variant also carries a `message`.
 | `materialization_lost` | The member was woken, but its inbox was gone again before the hand-off | yes |
 | `non_authoritative_composition` | The member belongs to a candidate composition, which never materializes members | no |
 | `host_preparation_pending` | The member's host has preparation pending for it | yes |
-| `resume_gate_unavailable` | The member's durable resume gate was unavailable, or its session could not be built now for a cause that clears on its own (for example a provider credential whose source or store cannot answer: `source_unavailable`, `credential_store_unavailable`, `credential_access_pending`; a session that is busy; runtime authority that is held or stale now; an external write authority that could not be checked without waiting; a store that cannot serve the build now, a store failure of unknown kind included; a stored session that was written again under every resume verdict the member's restore took). The token is the same for all of them and names none, and the member is not recorded broken. Where the restore of the member's session ends this way (a session or a store that cannot serve it now, a session written again), the host's log names the cause: a WARN line with the member, the cause and the error's text, each time. A cause that never clears is refused again at every wake, without end | yes |
+| `resume_gate_unavailable` | The member's durable resume gate was unavailable, or its session could not be built now for a cause that clears on its own (for example a provider credential whose source or store cannot answer: `source_unavailable`, `credential_store_unavailable`, `credential_access_pending`; a session that is busy; runtime authority that is held or stale now; an external write authority that could not be checked without waiting; a store that cannot serve the build now, a store failure of unknown kind included; a stored session that was written again under every resume verdict the member's restore took; from 0.9.22, a wake opened for a delivery or a host's request, of a member the mob owes no boot work, that found every place under the session service's limit on sessions with live work taken, `Max sessions reached`, which clears when such work ends). The token is the same for all of them and names none, and the member is not recorded broken. Where the restore of the member's session ends this way (a session or a store that cannot serve it now, a session written again, the session limit at such a wake), the host's log names the cause: a WARN line with the member, the cause and the error's text, each time. A cause that never clears is refused again at every wake, without end | yes |
 | `host_owned` | The member is placed on a member host, which owns its materialization | no |
 | `lifecycle_origin_fenced` | The member's mob is quiescing its lifecycle | no |
 | `sender_waking` | The sender is itself being woken (it sent from inside its own build) and the recipient was not live; the send is refused instead of waiting on another wake | yes, once the sender is live |

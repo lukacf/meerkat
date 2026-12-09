@@ -20280,6 +20280,7 @@ fn validate_document(document: &MobpackDocument) -> MobpackValidationResult {
     validate_member_profile_bindings(document, &mut diagnostics);
     validate_skill_realms(document, &mut diagnostics);
     validate_member_catalog_references(document, &mut diagnostics);
+    validate_stated_provider_lists_model(document, &mut diagnostics);
     validate_editor_flow_step_tool_references(document, &mut diagnostics);
     validate_selected_skill_sources(document, &mut diagnostics);
     validate_selected_path_skill_files(document, &mut diagnostics);
@@ -25096,6 +25097,59 @@ fn editor_other_profile_keys(member: &Value) -> Option<&serde_json::Map<String, 
         .get(OTHER_PROFILE_KEYS)
         .and_then(Value::as_object)
         .filter(|keys| !keys.is_empty())
+}
+
+/// A member keeps the provider its profile states, a key the editor shows no
+/// control for, when its model is changed in the editor, and meerkat accepts
+/// any model under a stated provider. Where the model catalog lists the
+/// member's model under other providers only, say so: the member is built
+/// on the stated provider, and a model that provider does not serve fails at
+/// the member's first delivery. A model the catalog does not list is not
+/// judged, and a provider that does not read is refused where the carried
+/// keys are checked.
+fn validate_stated_provider_lists_model(
+    document: &MobpackDocument,
+    diagnostics: &mut MobpackDiagnostics,
+) {
+    let Some(members) = document.members.as_array() else {
+        return;
+    };
+    for (member_index, member) in members.iter().enumerate() {
+        let Some(model) = member
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        else {
+            continue;
+        };
+        let Some(stated) = editor_other_profile_keys(member)
+            .and_then(|keys| keys.get("provider"))
+            .and_then(|provider| {
+                serde_json::from_value::<meerkat_core::Provider>(provider.clone()).ok()
+            })
+        else {
+            continue;
+        };
+        let listed = meerkat_models::catalog()
+            .iter()
+            .filter(|entry| entry.id == model)
+            .map(|entry| entry.provider)
+            .collect::<BTreeSet<_>>();
+        if listed.is_empty() || listed.contains(stated.as_str()) {
+            continue;
+        }
+        diagnostics.push(MobpackDiagnostic {
+            severity: "warning".to_string(),
+            code: "profile_provider_differs_from_model_catalog".to_string(),
+            message: format!(
+                "member runs model '{model}', which the model catalog lists under {}, but its profile states provider '{}', a key the editor shows no control for. The member is built on the stated provider: choose a model that provider serves, or change the provider in the pack's mob.toml and import it again",
+                listed.into_iter().collect::<Vec<_>>().join(" and "),
+                stated.as_str()
+            ),
+            path: Some(format!("members[{member_index}].model")),
+        });
+    }
 }
 
 /// A member's carried profile keys as meerkat reads them: read as keys of a
@@ -43909,9 +43963,12 @@ depends_on = ["plan"]
         assert_eq!(information_rows(&plain["validation"]), Vec::new());
 
         // A failing validation keeps its error first; the information row
-        // comes after it.
+        // comes after it. The member holds a key its stored mob.toml lacks,
+        // and the provider that text states: another provider than the
+        // model's would be warned of as well, which is not this row's case.
         let mut document = mob_toml_sourced();
-        document.members[0]["otherProfileKeys"] = json!({ "provider": "gemini" });
+        document.members[0]["otherProfileKeys"] =
+            json!({ "provider": "openai", "auto_compact_threshold": 120_000 });
         let failing = serde_json::to_value(validate_document(&document)).expect("validation");
         assert_eq!(failing["ok"], false, "{failing}");
         let kinds = failing["display_rows"]
@@ -44089,5 +44146,194 @@ depends_on = ["plan"]
         for definition in definitions.as_array().expect("definitions") {
             assert!(definition.get("otherProfileKeys").is_none(), "{definition}");
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod stated_provider_tests {
+    //! A member keeps the provider its profile states, a key the editor
+    //! shows no control for, when its model is changed in the editor.
+    //! Validation says where the model catalog lists the member's model
+    //! under another provider than the stated one, and says nothing for a
+    //! model the catalog does not list.
+
+    use super::*;
+
+    const WARNING: &str = "profile_provider_differs_from_model_catalog";
+
+    /// A pack whose planner profile runs `model` and holds
+    /// `planner_profile_keys` in its own table.
+    fn pack_on(model: &str, planner_profile_keys: &str) -> String {
+        format!(
+            r#"
+[mob]
+id = "stated-provider-pack"
+
+[profiles.planner]
+model = "{model}"
+skills = []
+peer_description = "Planner"
+runtime_mode = "turn_driven"
+{planner_profile_keys}
+
+[profiles.planner.tools]
+comms = true
+
+[profiles.reviewer]
+model = "gpt-5.5"
+skills = []
+peer_description = "Reviewer"
+runtime_mode = "turn_driven"
+
+[profiles.reviewer.tools]
+comms = true
+
+[flows.review]
+description = "Review flow"
+
+[flows.review.steps.plan]
+role = "planner"
+message = "Plan the work"
+
+[flows.review.steps.review]
+role = "reviewer"
+message = "Review the plan"
+depends_on = ["plan"]
+"#
+        )
+    }
+
+    const OPENAI: &str = "provider = \"openai\"";
+    const SELF_HOSTED: &str = "provider = \"self_hosted\"\nself_hosted_server_id = \"lab\"";
+
+    /// A model the catalog lists under `provider`, other than `not`.
+    fn catalogued(provider: &str, not: &str) -> &'static str {
+        meerkat_models::catalog()
+            .iter()
+            .find(|entry| entry.provider == provider && entry.id != not)
+            .expect("a catalogued model of the provider")
+            .id
+    }
+
+    fn imported(mob_toml: &str) -> Value {
+        let result = import_mobpack(&json!({ "mob_toml": mob_toml })).expect("import");
+        assert!(
+            result["validation"]["ok"].as_bool().unwrap_or(false),
+            "{}",
+            result["validation"]
+        );
+        result
+    }
+
+    /// The result of changing the planner's model in the editor.
+    fn with_the_planner_on(result: &Value, model: &str) -> Value {
+        let mut document: MobpackDocument =
+            serde_json::from_value(result["document"].clone()).expect("document");
+        // The editor document is the source from here on.
+        document.mob_toml = None;
+        let member_id = document
+            .members
+            .as_array()
+            .expect("members")
+            .iter()
+            .find(|member| member["role"] == "planner")
+            .expect("the planner")["id"]
+            .as_str()
+            .expect("member id")
+            .to_string();
+        let changed = apply_mobpack_authoring_operation(&json!({
+            "document": document,
+            "operation": {
+                "type": "update_member",
+                "member_id": member_id,
+                "patch": { "model": model },
+            }
+        }))
+        .expect("model change");
+        assert!(
+            changed["validation"]["ok"].as_bool().unwrap_or(false),
+            "a warning does not fail the validation: {}",
+            changed["validation"]
+        );
+        changed
+    }
+
+    /// The warnings of a result's validation that hold a stated provider
+    /// against the catalog: path and message.
+    fn warnings(result: &Value) -> Vec<(String, String)> {
+        result["validation"]["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .filter(|diagnostic| diagnostic["code"] == WARNING)
+            .map(|diagnostic| {
+                assert_eq!(diagnostic["severity"], "warning", "{diagnostic}");
+                (
+                    diagnostic["path"].as_str().unwrap_or_default().to_string(),
+                    diagnostic["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_model_of_another_provider_under_a_stated_provider_is_warned() {
+        let pack = imported(&pack_on("gpt-5.5", OPENAI));
+        assert_eq!(
+            warnings(&pack),
+            Vec::new(),
+            "the catalog lists the model under the stated provider"
+        );
+        let other = catalogued("anthropic", "");
+        let found = warnings(&with_the_planner_on(&pack, other));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (path, message) = &found[0];
+        assert_eq!(path, "members[0].model");
+        for named in [other, "anthropic", "openai"] {
+            assert!(message.contains(named), "{named}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_model_of_the_stated_provider_is_not_warned() {
+        let pack = imported(&pack_on("gpt-5.5", OPENAI));
+        let changed = with_the_planner_on(&pack, catalogued("openai", "gpt-5.5"));
+        assert_eq!(warnings(&changed), Vec::new());
+    }
+
+    #[test]
+    fn a_member_whose_profile_states_no_provider_is_not_warned() {
+        let pack = imported(&pack_on("gpt-5.5", ""));
+        let changed = with_the_planner_on(&pack, catalogued("anthropic", ""));
+        assert_eq!(warnings(&changed), Vec::new());
+    }
+
+    #[test]
+    fn a_model_the_catalog_does_not_list_is_not_judged() {
+        let pack = imported(&pack_on("lab-model", SELF_HOSTED));
+        assert_eq!(warnings(&pack), Vec::new());
+    }
+
+    #[test]
+    fn a_catalogued_model_under_a_self_hosted_route_is_warned() {
+        let pack = imported(&pack_on("lab-model", SELF_HOSTED));
+        let found = warnings(&with_the_planner_on(&pack, "gpt-5.5"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (_, message) = &found[0];
+        for named in ["gpt-5.5", "openai", "self_hosted"] {
+            assert!(message.contains(named), "{named}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_pack_that_states_another_provider_than_the_catalog_is_warned_at_import() {
+        let pack = imported(&pack_on(catalogued("anthropic", ""), OPENAI));
+        let found = warnings(&pack);
+        assert_eq!(found.len(), 1, "{}", pack["validation"]);
     }
 }

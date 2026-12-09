@@ -5942,9 +5942,13 @@ impl AgentFactory {
         let custom_skill_source = self.skill_source.is_some();
         #[cfg(not(feature = "skills"))]
         let custom_skill_source = false;
+        // A configured repository, or a declared skill resource (a file of
+        // the host that a skill may read), needs the skill runtime the
+        // browser profile excludes.
         if build.skill_engine_override.is_some()
             || custom_skill_source
             || !config.skills.repositories.is_empty()
+            || !config.skills.resources.is_empty()
         {
             profile.require(Capability::RuntimeSkills)?;
         }
@@ -7020,7 +7024,9 @@ impl AgentFactory {
         config: &Config,
     ) -> Result<Option<Arc<meerkat_core::skills::SkillRuntime>>, BuildAgentError> {
         if let Some(profile) = self.browser_runtime_profile
-            && (self.skill_source.is_some() || !config.skills.repositories.is_empty())
+            && (self.skill_source.is_some()
+                || !config.skills.repositories.is_empty()
+                || !config.skills.resources.is_empty())
         {
             profile.require(meerkat_capabilities::RuntimeProfileCapability::RuntimeSkills)?;
         }
@@ -29850,6 +29856,27 @@ impl AgentFactory {
                 policy: ToolPolicyLayer::new().with_mode(ToolMode::AllowList),
                 ..Default::default()
             }
+        };
+        // The two read-only skill resource tools are off unless a policy
+        // enables them by name. Where this build composes the skill tool
+        // set (the builtin tools are on), a configuration that declares a
+        // skill resource (`[skills.resources]`) enables exactly those two;
+        // the skill discovery tools stay as the build had them. The rule
+        // reads the configuration alone: the tools are composed whether or
+        // not a declaration finds its skill source. A build without the
+        // builtin tools composes neither, and a configuration that declares
+        // nothing changes nothing here.
+        #[cfg(feature = "skills")]
+        let builtin_config = if effective_builtins && !config.skills.resources.is_empty() {
+            BuiltinToolConfig {
+                policy: builtin_config
+                    .policy
+                    .enable_tool(meerkat_tools::builtin::skills::SKILL_LIST_RESOURCES_TOOL_NAME)
+                    .enable_tool(meerkat_tools::builtin::skills::SKILL_READ_RESOURCE_TOOL_NAME),
+                ..builtin_config
+            }
+        } else {
+            builtin_config
         };
         let skill_engine = effective_builtins.then_some(skill_engine).flatten();
 

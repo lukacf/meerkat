@@ -1332,6 +1332,31 @@ for example `removing [realm.global] would change the [governance] section a rea
 }
 ```
 
+A `PUT` or `PATCH` that states a skill resource declaration
+(`skills.resources`) which is wrong without a look at the file system
+returns `400` with the same code, and nothing is written. `details` names
+the declaration and the reason, as the `data` of the same refusal does on
+JSON-RPC:
+
+```json
+{
+  "error": "Invalid config: skills.resources.shared_documents[1]: plugin root 'plugins/team' of a shared document is refused: it must be an absolute path (plugin_root_not_absolute)",
+  "code": "CONFIG_WRITE_REFUSED",
+  "details": {
+    "type": "skill_resource_declaration_refused",
+    "key": "skills.resources.shared_documents[1]",
+    "reason": "plugin_root_not_absolute"
+  }
+}
+```
+
+`key` is the configuration key of the first refused declaration; the index
+counts from zero in the list the write would store. `reason` is one of
+`no_skill`, `plugin_root_not_absolute`, `document_path_refused`,
+`listing_name_taken` and `too_many_shared_documents`. More reasons can be
+added: read an unknown one as a refusal of the named key. See
+[Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration).
+
 ### GET /auth/profiles
 
 List the auth profiles, backend profiles, and provider bindings for a realm.

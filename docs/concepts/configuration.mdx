@@ -133,6 +133,7 @@ Meerkat uses three update models:
   - per-provider model defaults: union, child-wins per provider (a child overrides its anthropic default while inheriting the parent's openai default)
   - MCP servers: map-key union, child-wins per name (add or override, never remove)
   - hook entries and skill sources: append parent-first (child cannot remove inherited entries); hook scalars retain the nondefault-value rule
+  - skill resource declarations (`skills.resources`): both lists append parent-first; a child adds to what its parents declare and removes nothing, and a declaration equal to an inherited one is kept once (see [Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration))
   - limits: per-field optional child-wins (a child can tighten `max_sessions` while inheriting other caps)
   - `shell`, `store`, `comms`, `compaction`, and `rest`: retain nondefault whole-section replacement, not per-field inheritance
   - filesystem-backed docs additionally use raw TOML presence for `tools`, `retry`, and `skills` overrides, so explicitly setting a supported field to its default can override a parent; this is not a universal rule for all scalar fields or non-filesystem sources
@@ -454,6 +455,16 @@ budget_warning_threshold = 0.8
 does not consume the limit. RPC, REST, and MCP snapshot this value when their
 session service builds its admission semaphore. Changing config does not resize
 an already-running service; rebuild or restart it to apply the new limit.
+
+A request the service refuses for the limit creates nothing and runs nothing,
+and the same request can succeed once work in flight has ended. Its message
+is `Max sessions reached (<taken>/<limit>)`. From 0.9.22 the refusal is typed:
+its data is `{"kind": "session_limit_reached", "active": <taken>,
+"max_sessions": <limit>}`, which JSON-RPC answers as `error.data`, and a Rust
+host reads it with `SessionError::is_session_limit_reached()`. The codes are
+the ones the refusal had before (JSON-RPC `-32603`, `AGENT_ERROR` where a
+surface names a session error code); the message no longer begins with
+`agent error: Internal error: `.
 
 ## HTML Presentation Defaults
 

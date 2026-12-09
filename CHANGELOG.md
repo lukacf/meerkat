@@ -48,6 +48,8 @@ them.
 
 - **Readers of `tool_catalog_search` results (behavior change):** `tool_catalog_search` answers permitted tools only. A tool the session's tool filters do not allow, or that a closed tool grant gate holds back, has no row in a search and is not counted in `total_matches`. Such a tool used to be returned with its name, its description and the status `blocked_by_filter`; that status is no longer produced, and neither the name nor the description of such a tool is in a search result (for a gated tool, the description could be read there before a grant and no longer can). The deferred-catalog notice and its typed delta do not offer a tool the filters do not allow: it is not announced as available, a tool that was never offered is never named, and a tool that was announced, is still deferred and is later disallowed is reported once as no longer available, as a tool its source dropped is. A search whose tool scope cannot be read names no entry: it returns no result and `temporarily_unavailable` as its `empty_result_status`, the same for every query, where it returned one row per deferrable entry. Tool load and call behaviour is unchanged: a load of such a tool is refused (`not_filterable`) and a call of it is refused by the session's tool policy, as before. The filters are the session's standing ones (the tools its model can use, an inherited ceiling, the launch tool policy, a staged filter). A single turn's overlay is not one of them, and neither the search, the notice nor the load consults it: in a turn whose overlay blocks a deferred tool, a search still finds the tool, the notice still offers it and a load made in that turn is accepted, while no request of that turn carries the tool's definition and a call of it in that turn answers `access_denied`. A reader of search results that looked for a `blocked_by_filter` row to learn that a tool is denied finds no row now; read a denial from the host's own tool policy.
 
+- **Rust hosts that write `SkillsConfig` in full, or match it field by field:** `meerkat_core::skills_config::SkillsConfig` gains the public field `resources`, a `meerkat_core::skills_config::SkillResourcesConfig`: the `[skills.resources]` section, the skill resources a realm's configuration declares (see Added). A struct literal that names every field no longer compiles until it names the new one (`resources: Default::default()` declares nothing) or ends in `..Default::default()`, and a pattern that names every field needs the new one or `..`. The field is left out of a serialized configuration that declares nothing, so a stored document and a `config get` answer keep their bytes until a declaration is written. `SkillRepositoryConfig` and `SkillRepoTransport` are unchanged.
+
 - **Rust hosts matching the MobMachine kernel's `TransitionId` exhaustively:** `meerkat_machine_kernels::generated::mob::TransitionId` gains `RevokeHostNotRunningStopped` and `RevokeHostNotRunningCompleted`, in that order, after the last variant already published, `ResolvePlacedMemberRetirementQuiesceStopped`. No published variant moves. Add arms for them, or a wildcard. They are the transitions a host's revoke takes in a stopped mob and, inside its destroy, in a completed mob (see Fixed).
 
 - **Rust hosts that write `SessionBuildOptions`, `AgentBuildConfig` or `MobToolsBuildArgs` in full:** `meerkat_core::service::SessionBuildOptions`, `meerkat::AgentBuildConfig` and `meerkat_core::service::MobToolsBuildArgs` each gain the public field `tool_discovery`, a `meerkat_core::ToolDiscovery`: what the host of a build says about tool discovery (whether the build's tools may wait behind the deferred tool catalog, and which of them are sent with every request all the same). A struct literal that names every field of one of the three no longer compiles until it names the new field (`tool_discovery: Default::default()` states nothing) or, for `SessionBuildOptions`, ends in `..Default::default()`; `AgentBuildConfig::new` sets the field and is unchanged for its callers. The value is set by host code only: it has no wire form, no tool sets it and nothing a model writes reaches it. Its default states nothing, and a build then does what it did.
@@ -278,21 +280,125 @@ them.
   `MAX_SKILL_RESOURCES` (64) shared documents, is refused with an error.
   `declare_shared_document` leaves the source as it was when it refuses a
   declaration; `with_shared_document` drops the source with the refusal. A
-  plugin root is compared as it is written when declarations are put
-  together, so declare a plugin root by one spelling. A declared document
-  that is not served (missing, no regular file, behind a link, the skill
-  outside the plugin root) is left out of the listing with a warning in the
-  log, and its read answers an error that names the cause; the skill's own
-  resources, its other shared documents, the other skills and the other
-  sources answer as before, and a skill named only in declarations whose
-  documents are all left out answers an empty listing. A read keeps the
-  bounds of a read of a skill's own resource: `MAX_SKILL_RESOURCE_BYTES`
-  (256 KiB) of UTF-8. Nothing is remembered between calls and nothing is
-  stored with a session: a resumed, rebuilt or forked session is served what
-  the source it is built over declares. A source on which no document is
-  declared answers every call as before. On a target that is neither Unix
-  nor wasm32 nothing is served. See "Filesystem skill resources" in
-  `docs/guides/skills.mdx`.
+  refused declaration answers a `SharedSkillDocumentError`: its `kind()`
+  names the rule that refused it (`SharedSkillDocumentRefusal`), its text
+  says what was declared, and it converts into `SkillError::Load` with that
+  text. A plugin root is compared as it is written when declarations are
+  put together, so declare a plugin root by one spelling. A declared
+  document that is not served (missing, no regular file, behind a link, the
+  skill outside the plugin root) is left out of the listing with a warning
+  in the log, and its read answers an error that names the cause; the
+  skill's own resources, its other shared documents, the other skills and
+  the other sources answer as before, and a skill named only in
+  declarations whose documents are all left out answers an empty listing. A
+  read keeps the bounds of a read of a skill's own resource:
+  `MAX_SKILL_RESOURCE_BYTES` (256 KiB) of UTF-8. Nothing is remembered
+  between calls and nothing is stored with a session: a resumed, rebuilt or
+  forked session is served what the source it is built over declares. A
+  source on which no document is declared answers every call as before. On
+  a target that is neither Unix nor wasm32 nothing is served. See
+  "Filesystem skill resources" in `docs/guides/skills.mdx`.
+
+- **Skill resources are declared in a realm's configuration.** The section
+  `[skills.resources]` makes both declarations of a filesystem skill source
+  on every stock surface, with no Rust host. `skills` names the skills that
+  list and read their own `references/*.md`. Each
+  `[[skills.resources.shared_documents]]` entry declares one Markdown
+  document of a plugin (`plugin_root`, an absolute path; `document`, its
+  path inside the root; `skills`, the skills that read it), which each named
+  skill lists as `shared/<document>` (see the entry above). A skill is named
+  by its key (`source_uuid`, `skill_name`), and a declaration reaches the
+  filesystem source whose source id the key carries: a `filesystem`
+  repository of `skills.repositories`, or the project skills directory
+  under `00000000-0000-4b11-8111-000000000002`. It is made with the source's
+  own constructors, so it grants and refuses what a declaration made in Rust
+  does.
+  - *Tools.* A session built with the builtin tools on whose realm's
+    configuration declares at least one resource has
+    `skill_list_resources` and `skill_read_resource`, whether or not the
+    declaration finds its source. `rkat-rpc` (the server the SDKs start),
+    `rkat-mcp` and `rkat run` build their sessions with the builtin tools
+    on (a session created with `enable_builtins: false`, or run with
+    `--tools none`, has them off); `rkat-rest` builds its sessions by the
+    realm key `tools.builtins_enabled`, off by default and read when the
+    server starts, or by `enable_builtins: true` on the create request.
+    A session built without the builtin tools has neither tool, a tool
+    filter that takes one away wins, and a configuration that declares
+    nothing builds what it built before. Where the two tools are composed
+    they also serve the references of the embedded skills, which no
+    declaration names, as they do for a host that enables them in Rust.
+  - *Realm chain.* Both lists compose along a realm's parent chain, parent
+    first. A child realm adds to what its parents declare and removes
+    nothing; a declaration equal to an inherited one is kept once, and a
+    parent and a child that declare one plugin root and document for
+    different skills both hold.
+  - *Writes.* The keys are written with `rkat config set` and `rkat config
+    patch`, JSON-RPC `config/set` and `config/patch`, REST `PUT /config` and
+    `PATCH /config`, and the Python and TypeScript SDKs over JSON-RPC. A
+    write takes effect for the sessions built after it, and nothing of a
+    declaration is stored with a session.
+  - *Refused writes.* A declaration that is wrong without a look at the
+    file system refuses the write, and neither the document nor its
+    generation changes: a shared document that names no skill, a plugin
+    root that is not absolute, a document path the source refuses, one
+    listed name for two files of a skill, more than 64 shared documents for
+    one skill. The refusal carries typed data, for example `{"type":
+    "skill_resource_declaration_refused", "key":
+    "skills.resources.shared_documents[1]", "reason":
+    "plugin_root_not_absolute"}`: the `data` of the JSON-RPC `-32602`, the
+    `details` of the REST `400` (`CONFIG_WRITE_REFUSED`), and the key and
+    the code in the text `rkat config` prints. The reason codes are
+    `no_skill`, `plugin_root_not_absolute`, `document_path_refused`,
+    `listing_name_taken` and `too_many_shared_documents`, read from the
+    typed cause of the source's own refusal; more can be added. A misspelt
+    member of the section fails the load of the whole document.
+  - *New public Rust items.* `meerkat_core::skills_config`:
+    `SkillResourcesConfig`, `SharedSkillDocumentConfig` and
+    `SkillResourceRefusalReason` (the reason codes; `#[non_exhaustive]`).
+    `meerkat_contracts::wire::WireConfigDeclarationRefusal` (the typed
+    data; `#[non_exhaustive]`). `meerkat_skills`:
+    `validate_skill_resources`, `RefusedSkillResourceDeclaration`,
+    `SkillResourceRefusal` and `SkillResourceGrants` (what a section
+    grants, for a host that compares two sections). `meerkat`:
+    `validate_skill_resource_declarations`,
+    `SkillResourceDeclarationRefused`,
+    `skill_resource_declarations_widen` and
+    `skill_resource_declared_sources`. Neither wire type is in the
+    emitted schemas.
+  - *Other writers.* The check is made by those surfaces and by the Rust
+    `SdkConfigStore` (`set` and `patch`), not by the configuration store. A
+    wrong declaration that reaches a document through a host's own
+    `ConfigStore` or `ConfigRuntime` call, or by hand, is met when a
+    session's skill sources are built: it is logged with its configuration
+    key and reason and serves nothing, and every other repository, skill
+    and resource is served. A key of no composed filesystem source is
+    logged and served nothing in the same way.
+  - *The MCP server's config tool.* `meerkat_config` reads the section and
+    adds nothing to it. A `set` or `patch` after which the realm's own
+    `skills.resources`, or the one the realm composes along its parent
+    chain, serves a skill a resource it is not served now is refused with
+    `confinement_administration_required`. A write that keeps the section,
+    writes the same grants in another order or takes a declaration away
+    passes, as the removal of a launching entry does; a removal that brings
+    another declaration into force (the earlier of two shared documents
+    that give one skill one listed name for two files) is refused. A
+    declaration follows its source id, so the tool also refuses a write
+    that adds, changes or repoints the filesystem repository of a source
+    id that a declaration in force names (own document or composed); it
+    may take that repository away, and a repository no declaration names
+    stays the tool's to add and change. The operator's own doors
+    (`rkat config`, JSON-RPC, REST, the document) are not affected. A `set`
+    may state the section with both lists empty. The realm declares in its
+    document or through another surface, and a session run through
+    `meerkat_run` is served what is declared.
+  - *What the configuration does not reach.* A Rust host that hands the
+    factory its own skill source or skill engine serves what it declared
+    in Rust. The browser runtime profile refuses a configuration that
+    declares a skill resource (`runtime_skills`), as it refuses one with a
+    repository. A remap of `skills.identity` is not applied to a
+    declaration's keys. Nothing is served off Unix.
+
+  See "Declaring resources in configuration" in `docs/guides/skills.mdx`.
 
 - For a host: `SurfaceScheduleMobHost` (`meerkat`) has a new provided
   method, `member_keyed`, answered with `MobMemberNamed`. A mob host can
@@ -610,6 +716,63 @@ them.
     (stored state that cannot be decoded, for one) and every other resume
     refusal.
 
+- A wake that answers a caller and finds every place under the session
+  limit taken no longer breaks its member, and the limit's refusal is typed.
+  For hosts of mobs, and for Rust embedders that matched the refusal.
+  - A session service admits `max_sessions` sessions with live work at a
+    time: a session being created, a first turn that waits to start, a turn
+    that runs or has been admitted. Up to 0.9.21 a seated member whose wake
+    met that limit was recorded broken, as after a failed restore, and
+    stayed broken although the limit clears as soon as such work ends. Now
+    a wake that answers a caller ends retryable there, for a member the mob
+    owes no boot work: a host's or a peer's delivery, or a call that asks
+    for the member itself (`MobHandle::ensure_member_live`, the revival of
+    a member that a host's call finds not live, a peer message that is to
+    leave from the member). The caller is refused
+    (`MobError::MemberWakeRefused` with `resume_gate_unavailable`; a peer
+    sender is told `peer_wake_refused` with that kind and
+    `retryable: true`), nothing of a delivery is accepted or queued, and
+    the member stays dormant and not broken. The caller asks again: a later
+    wake builds the member once a place is free. This holds wherever the
+    wake gets the member's session: created at the wake (a seat's first
+    wake, a member recreated on a new session) or resumed from the session
+    the member already has. Each refused wake writes one WARN line to the
+    host's log with the member, the cause and `Max sessions reached`.
+  - A start is unchanged, and so is every wake the mob opens or owes
+    itself, with one exception below. A member that a start's restore
+    pass, the lift of a stopped mob, the retry of owed boot work or the
+    wiring of a placed peer cannot build for the limit is recorded broken,
+    with `Max sessions reached` in its reason, and so is a member that owes
+    boot work when a caller wakes it first. Such work answers no caller, so
+    the mob itself would repeat it for as long as the limit held, and every
+    member a start builds keeps its place until its first run.
+  - The exception: right after a start, the mob recovers a member the
+    start left out because its runtime registration needed a reload, and
+    it wakes that member as a host would. Past the limit the member is
+    left dormant until its next delivery, where it was recorded broken.
+    Nothing repeats that wake, and its warning names the member and the
+    limit.
+  - One case ends broken although its caller was told to ask again: a
+    member that is wired to a member placed on a member host. The refused
+    wake itself leaves the mob owing that member a wake, and that one wake
+    of the mob's own records the member broken while the limit holds.
+  - A turn of a member that is already live is unchanged. It is accepted,
+    offered three times, and when no place is free it ends failed; a caller
+    that holds the turn is told `turn abandoned: Max sessions reached
+    (<taken>/<limit>)`.
+  - The refusal is `SessionError::session_limit_reached`, a
+    `SessionError::FailedWithData` whose data is
+    `{"kind": "session_limit_reached", "active": <taken>, "max_sessions":
+    <limit>}`, read with `SessionError::is_session_limit_reached()`. It was
+    `SessionError::Agent(AgentError::InternalError(..))`: a Rust host that
+    matched that variant matches the reader now. Every code is the one the
+    refusal had: `SessionError::code()` is `AGENT_ERROR`, JSON-RPC answers
+    `-32603`, the wire error envelope and the browser runtime's envelope
+    say `AGENT_ERROR`. JSON-RPC and the browser runtime now carry the data
+    with it. Its message is `Max sessions reached (<taken>/<limit>)` and no
+    longer begins `agent error: Internal error: `; a failed turn's text
+    names it without `Internal error: `.
+
 - **A tool's definition is built once, not at every listing of the
   tools.** A session's tools are listed several times for each tool call
   (to resolve the call's plan, to validate it and to route it) and once for
@@ -848,6 +1011,13 @@ them.
   The job, which runs on a push or a dispatch only, now has 90 minutes. CI
   only.
 
+- A push's `Integration tests` and `Closure tests` jobs get longer limits:
+  the integration job 150 minutes on a push or a dispatch (was 110; a pull
+  request keeps 30) and both waves of the closure tests 180 (was 120),
+  after `Integration tests (connect-console-composition)` was cancelled at
+  110 minutes in the second its tests had passed and the two Connect
+  closure-test rows reached 107 to 115 minutes of 120. CI only.
+
 - A mob that is stopped or completed keeps its actor when a bound member host
   declares another capability record. Every status answer of a member host
   declares the host's whole capability record, and a mob asks each of its
@@ -982,6 +1152,24 @@ them.
   when that end is delivered or when its own wait ends, where before it gave
   up on that end a quarter of a second after the helper was gone.
 
+- A `delegate` that returns its helper's result with the helper's end still
+  under way (`helper: "end_pending"`) no longer waits for the record of the
+  call. That record is appended to the mob's log through the mob's own
+  queue, and a mob that is slow to retire a helper can be slow to take it:
+  the call waited for it after its own wait had ended, so a record that took
+  longer than the call's bound turned the finished result into a timeout of
+  the call. The result is now returned first and the record is written after
+  it; a record that cannot be written is one warning that names the helper
+  and the operation. The same result says whether the caller can reach the
+  helper with the member tools from what the host's member tool audience
+  said when the helper was seated, where it asked again about a helper that
+  could have left its roster. A deployment that configures nothing sees a
+  pending result sooner when its mob is slow, and nothing else. For Rust
+  callers, `DelegationExecutionOutcome::helper_hidden_from_caller()` carries
+  the audience's answer, and a retirement that returns in the instant the
+  caller's wait ends is part of the outcome (`helper_retirement()` answers
+  `Retired` or `Failed`) where it was neither in the outcome nor in the log.
+
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
   complete member state and topology epoch unchanged. The first recovery
   still marks the member retiring and advances the epoch once. This corrects
@@ -1021,6 +1209,31 @@ them.
   done anything fails with "changed during explicit-resume repoint" and
   has changed nothing, where the other call used to wait behind the
   repoint.
+
+- A mob that holds a member on a member host can be stopped and resumed by
+  the process that placed the member. A long-running controlling process (a
+  gateway, an RPC server, an SDK host) that stopped and resumed a mob with a
+  member placed on a host since that process started got an error for the
+  resume ("restore: placed member '<id>' has incompatible machine state
+  marker None", a `SharedLifecycleFailure` in Rust), and for every later
+  stop and resume in that process. The mob ran all the same, but a caller
+  that reads the resume's answer took the resume as failed. Each `rkat`
+  command is a process of its own and did not meet it, nor did a controlling
+  process that had restarted since the spawn. `meerkat-mob`: the resume
+  restores each placed member's operation binding, and that restore took
+  only a member the controlling process had recovered at its start, or one
+  that was retiring. A member the running process placed is now taken as
+  the active member it is. By source the check is in every release that
+  has member hosts (read at the tags 0.9.0, 0.9.10, 0.9.19 and 0.9.21); it
+  was run on this tree only. A resume after the revoke of a host that still
+  held a member answered the same error for the same reason, and answers
+  `Ok` now. Such a member keeps its seat until it is retired: the revoke's
+  report names it under `released_members` and the revoke does not unseat
+  it, so it reads active after the resume, as it does after the revoke in a
+  mob that keeps running. Work sent to it is refused at once, today with an
+  internal error that names a machine rejection and not yet with a typed
+  refusal, and a retire of it goes through without its host. See
+  [Multi-Host Placement](docs/guides/mobs.mdx#multi-host-placement).
 
 - A failed hosted mob create now cleans up a written creation or, if that
   cleanup fails, quarantines the retained store for this process. Through the
@@ -1151,8 +1364,8 @@ them.
   not asked, and the mob and its binding stay as they were. Free its host
   by destroying the mob, or by resetting the mob and revoking the host
   then. A mob whose journal already holds a revoke after its completion,
-  written by 0.9.21, is still refused at its start, and nothing here frees
-  it: its host quarantines that mob (`mob_quarantined`, class
+  written by an earlier release, is still refused at its start, and nothing
+  here frees it: its host quarantines that mob (`mob_quarantined`, class
   `resume_refused`) and loads its other mobs, a Meta gateway whose own mob
   it is does not start, and every call that names the mob, a destroy
   included, is answered that refusal. Its host has carried the revoke out
@@ -1968,6 +2181,30 @@ them.
   now names the record and the mob. A record that does not say which mob
   it belongs to fails every list of its table as before, since it may be
   a run of the mob that asks, and is named. No stored form changes.
+
+- A host store call no longer loses its scopes to one failed re-acquire
+  when nothing of its batch was sent. A store call checks the lease before
+  it changes memory, and its commit checks once more before its first
+  batch. When the writer stopped in between (a renew failed, or its window
+  ran out), that last check joined the re-acquire in flight, and when that
+  one attempt did not grant, the commit failed and its scopes were
+  poisoned: they refused every later call until the realm was opened
+  again, although the writer resumed at its next attempt, one renew
+  interval later. A store whose acquire can answer `Unavailable` once
+  before it grants lost a scope at such a stop every time. The commit now
+  waits at that check. It goes on, under the new token, as soon as a
+  re-acquire resumes the writer, and checks again once per renew interval
+  until then, for at most the commit retry budget
+  (`SpiRealmConfig::commit_retry_budget`, 30 s by default). A writer still
+  stopped when that time ends fails the commit and poisons its scopes as
+  before, and another writer found meanwhile ends the wait at the commit's
+  next check. While it waits the commit holds its scopes and counts as a
+  slow commit, so a read across sessions does not hold the other sessions'
+  calls back behind it; a write that Core fences with a mob's identity
+  scope backs off for as long as a commit that holds that scope waits. The
+  checks a call makes before it changes memory are unchanged: a stopped
+  writer refuses the call there with nothing changed, and a run waits and
+  writes again as before. No stored form and no trait changes.
 
 - A voice request whose worker ends without an answer is no longer dropped
   without a word. A worker's turn can end with an empty last reply once one

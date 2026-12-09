@@ -483,6 +483,11 @@ fn session_error_code(err: &meerkat_core::SessionError) -> ErrorCode {
             ErrorCode::InvalidParams
         }
         meerkat_core::SessionError::ForkInstructionRefused(_) => ErrorCode::ForkInstructionRefused,
+        // A refusal for the session limit was an agent error before it was
+        // typed, and keeps that code in this view. Its data names it.
+        meerkat_core::SessionError::FailedWithData { .. } if err.is_session_limit_reached() => {
+            ErrorCode::AgentError
+        }
         meerkat_core::SessionError::Store(_)
         | meerkat_core::SessionError::FailedWithData { .. } => ErrorCode::InternalError,
     }
@@ -1120,6 +1125,56 @@ mod tests {
             session_transport_error_code(&wrapped),
             ErrorCode::SessionNotFound
         );
+    }
+
+    /// A refusal for the session limit is typed and keeps the codes it had
+    /// as an agent error, in both views: the session transport's internal
+    /// error and the envelope's agent error. Its data is the envelope's
+    /// details. The settlement diagnostics it may carry change neither code.
+    #[test]
+    fn a_session_limit_refusal_keeps_its_codes_in_both_views() {
+        use meerkat_core::{AgentError, SessionError};
+
+        let typed = || SessionError::session_limit_reached(16, 16);
+        let before = || {
+            SessionError::Agent(AgentError::InternalError(
+                "Max sessions reached (16/16)".into(),
+            ))
+        };
+        assert_eq!(
+            session_transport_error_code(&typed()),
+            session_transport_error_code(&before())
+        );
+        assert_eq!(
+            session_transport_error_code(&typed()),
+            ErrorCode::InternalError
+        );
+
+        let wire = WireError::from(typed());
+        assert_eq!(wire.code, WireError::from(before()).code);
+        assert_eq!(wire.code, ErrorCode::AgentError);
+        assert_eq!(wire.message, "Max sessions reached (16/16)");
+        assert_eq!(
+            wire.details,
+            Some(serde_json::json!({
+                "kind": "session_limit_reached",
+                "active": 16,
+                "max_sessions": 16,
+            }))
+        );
+
+        let marker = meerkat_core::ToolDispatchSettlementFailure {
+            admission_source: meerkat_core::ToolDispatchAdmissionSource::ConfiguredGate,
+            effect_kind: meerkat_core::LiveBridgeEffectKind::ToolDispatch,
+            physical_outcome: meerkat_core::LiveBridgeEffectOutcome::Unknown,
+            failure_kind: meerkat_core::ToolDispatchTerminalErrorKind::ExecutionFailed,
+        };
+        let settled = typed().with_settlement_failures(vec![marker]);
+        assert_eq!(
+            session_transport_error_code(&settled),
+            ErrorCode::InternalError
+        );
+        assert_eq!(WireError::from(settled).code, ErrorCode::AgentError);
     }
 
     /// #1105: `MemberReloadRequired` gets its own dedicated code — exact

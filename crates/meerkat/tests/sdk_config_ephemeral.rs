@@ -152,3 +152,76 @@ async fn document_writes_refuse_admission_in_progress_with_nothing_written() {
         .unwrap();
     assert_eq!(patched.max_tokens, Some(300));
 }
+
+/// The store's writes judge a skill resource declaration as the stock
+/// surfaces do: one that is wrong without a look at the file system is
+/// refused as a validation error that names its configuration key and the
+/// reason, by a patch and by a full replace, and the document keeps its
+/// bytes. A declaration the skill source accepts is stored.
+#[cfg(all(unix, feature = "skills"))]
+#[tokio::test]
+async fn document_writes_refuse_a_wrong_skill_resource_declaration_with_nothing_written() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    std::fs::write(&path, "max_tokens = 100\n").unwrap();
+    let store = SdkConfigStore::with_path(path.clone());
+    let key = json!({
+        "source_uuid": "dc256086-0d2f-4f61-a307-320d4148107f",
+        "skill_name": "alpha",
+    });
+    let resources = |plugin_root: &str| {
+        json!({
+            "skills": [key],
+            "shared_documents": [{
+                "plugin_root": plugin_root,
+                "document": "docs/conventions.md",
+                "skills": [key],
+            }],
+        })
+    };
+    let refused = |what: &str, result: Result<(), meerkat::ConfigError>| {
+        let error = result.expect_err(what);
+        assert!(
+            matches!(error, meerkat::ConfigError::Validation(_)),
+            "{what}: {error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("skills.resources.shared_documents[0]")
+                && text.contains("plugin_root_not_absolute"),
+            "{what}: {text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "max_tokens = 100\n",
+            "{what}: the document keeps its bytes"
+        );
+    };
+
+    refused(
+        "a patch with a plugin root that is not absolute",
+        store
+            .patch(ConfigDelta(
+                json!({ "skills": { "resources": resources("plugins/team") } }),
+            ))
+            .await
+            .map(|_| ()),
+    );
+    let mut replaced = store.get().await.unwrap();
+    replaced.skills.resources = serde_json::from_value(resources("plugins/team")).unwrap();
+    refused(
+        "a full replace with a plugin root that is not absolute",
+        store.set(replaced).await,
+    );
+
+    let stored = store
+        .patch(ConfigDelta(
+            json!({ "skills": { "resources": resources("/opt/plugins/team") } }),
+        ))
+        .await
+        .expect("a declaration the skill source accepts is stored");
+    assert_eq!(
+        serde_json::to_value(&stored.skills.resources).unwrap(),
+        resources("/opt/plugins/team")
+    );
+}

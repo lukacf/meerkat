@@ -5372,6 +5372,22 @@ fn validate_config_for_commit_with_roots(
         .skills
         .build_source_identity_registry()
         .map_err(|e| ApiError::BadRequest(format!("Invalid skills source-identity config: {e}")))?;
+    // A skill resource declaration that is wrong without a look at the
+    // file system is refused here; nothing was written. The refusal's
+    // details name the configuration key and the reason code, as the data
+    // of the same refusal does on JSON-RPC.
+    meerkat::validate_skill_resource_declarations(config).map_err(|refused| {
+        match serde_json::to_value(refused.wire()) {
+            Ok(details) => ApiError::BadRequestWithData {
+                message: format!("Invalid config: {refused}"),
+                code: "CONFIG_WRITE_REFUSED".to_string(),
+                details,
+            },
+            Err(serialize_error) => ApiError::Internal(format!(
+                "failed to serialize config refusal details: {serialize_error}"
+            )),
+        }
+    })?;
     Ok(())
 }
 
@@ -10127,6 +10143,7 @@ mod tests {
     mod copilot_sign_in_at_the_door_tests;
     mod default_context_root_tests;
     mod served_hosts_tests;
+    mod skill_resources_config_tests;
     mod webhook_secret_order_tests;
     use futures::stream;
     use meerkat::{OccurrenceFailureClass, OccurrencePhase, ScheduleId};

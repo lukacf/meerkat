@@ -392,8 +392,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (anything but a positive integer) fails `meta/init`. The hygienist is
   parked, so its ceiling travels on its disabled form and nothing reads it.
 
-### Changed
-
 - A member whose wake finds every place under the session limit taken is no
   longer broken. On a gateway whose mob has more members than
   `runtime_options.max_sessions` admits at once (16 by default on the stdio
@@ -405,9 +403,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   same delivery, sent again once a turn has ended, wakes the member and
   runs. A member that messaged it is told `peer_wake_refused` with the kind
   `resume_gate_unavailable`.
-  - This holds for a member that has not run since it was seated. A member
-    that resumes a session it already has is still left broken by such a
-    wake.
+  - This holds for a member that has not run since it was seated and for
+    one that resumes a session it already has. The gateway logs one warning
+    for each refused wake, with the member and `Max sessions reached`.
   - A start that builds more members than the limit admits
     (`member_restore: "eager"`) still leaves the members past the limit
     broken, and names them in the ready report and in `meta/status`.
@@ -416,7 +414,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `meta/wait_for_turn` on its ticket answers `failed` with the limit's
     sentence, and a `meta/wait_for_completion` on the identity is not told
     of it. That sentence no longer contains `Internal error: `.
-  - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
+  - See [Session limit](docs/reference/configuration.mdx#session-limit).
 
 ### Fixed
 

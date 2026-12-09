@@ -14440,7 +14440,8 @@ pub(super) enum RetryableRestoreCause {
     /// the identity store that could not serve a store-owned member's row
     /// for this build, or holds a row of it this build cannot read; a
     /// durable provision the session answered busy, or whose store could
-    /// not serve it now):
+    /// not serve it now; at a wake, a session the service refused for its
+    /// limit on sessions with live work, [`session_limit_refused`]):
     /// the member stays Dormant with its boot obligation owed, and its retry
     /// joins the work still in flight.
     RestoreUnavailable,
@@ -16428,7 +16429,12 @@ async fn provision_durable_member_restore_body(
                         bridge_session_id: bridge_session_id.clone(),
                     },
                 }
-            } else if let Some(cause) = retryable_durable_provision_failure(&error) {
+            } else if let Some(cause) = retryable_durable_provision_failure(&error).or_else(|| {
+                // The session limit is such a cause at a wake only: a start's
+                // restore pass records a member past the limit Broken.
+                (ctx.session_limit_is_retryable && session_limit_refused(&error))
+                    .then_some(RetryableRestoreCause::RestoreUnavailable)
+            }) {
                 // Nothing was provisioned (the provision's own transaction
                 // rolled its preparation back), and the cause clears on its
                 // own: the member is not broken for it. Its restore takes a

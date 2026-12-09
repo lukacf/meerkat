@@ -522,10 +522,11 @@ them.
     stays dormant and not broken. The sender sends again: a later delivery
     wakes the member once a place is free. A member whose boot work is
     still owed is also woken again by the mob's own retry of that work.
-    This holds for a member whose session is created at the wake (a seat's
-    first wake, and a member recreated on a new session). A member that
-    resumes a session it already has is recorded broken at the limit, as
-    before.
+    This holds wherever the wake gets the member's session: created at the
+    wake (a seat's first wake, a member recreated on a new session) or
+    resumed from the session the member already has. Each refused wake
+    writes one WARN line to the host's log with the member, the cause and
+    `Max sessions reached`.
   - A start is unchanged. A member that a start's restore pass cannot build
     for the limit is recorded broken, with `Max sessions reached` in its
     reason: every member a start builds keeps its place until its first

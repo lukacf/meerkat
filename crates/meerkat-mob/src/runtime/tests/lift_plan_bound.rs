@@ -1029,7 +1029,7 @@ async fn a_lift_whose_rebuild_meets_the_session_limit_records_the_member_broken(
 /// The delay of the mob's own retry of owed boot work in the row that wakes
 /// an owed member itself: far beyond the row, so that retry never runs in
 /// it.
-const OWED_RETRY_OUT_OF_THE_ROW: Duration = Duration::from_secs(600);
+const OWED_RETRY_OUT_OF_THE_ROW: Duration = Duration::from_mins(10);
 
 /// A member the mob owes boot work is recorded broken at the session limit
 /// whoever wakes it. A lift left a seat Dormant with its boot work owed

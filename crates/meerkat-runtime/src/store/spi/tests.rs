@@ -1571,6 +1571,25 @@ fn every_store_call_names_its_own_method_to_the_scopes_it_locks() {
     }
 }
 
+// The in-memory runtime store and the realm are public types that keep
+// their locks in private members. A lock type put into such a member, or
+// taken out of it, can take an auto trait away from the public type with no
+// signature changed. The row states the three auto traits both types have,
+// so that a private member that loses one of them fails to compile here.
+#[test]
+fn the_public_store_types_keep_their_auto_traits() {
+    fn send<T: Send>() {}
+    fn sync<T: Sync>() {}
+    fn unpin<T: Unpin>() {}
+
+    send::<crate::store::InMemoryRuntimeStore>();
+    sync::<crate::store::InMemoryRuntimeStore>();
+    unpin::<crate::store::InMemoryRuntimeStore>();
+    send::<crate::store::spi::SpiRealm>();
+    sync::<crate::store::spi::SpiRealm>();
+    unpin::<crate::store::spi::SpiRealm>();
+}
+
 /// Source reading for the two guards above: code with comments and literals
 /// blanked, the functions it defines, the gate's exclusive takes, and the
 /// store calls with the name each gives.

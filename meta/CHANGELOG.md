@@ -29,8 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     alone, which writes no revision and so settles no open verdict of the
     usage audit. `recall` shows `review_by` on a record that holds a time.
     Every other action refuses a call that names `review_by` and does
-    nothing. The argument is in the input schema of every agent's `memory`
-    tool, whether or not a time is ever set.
+    nothing. A deployment that configures nothing sees its agents' tool
+    definitions change once: the input schema of the `memory` tool gains
+    this one optional argument. The tool's name and description are the
+    released ones.
   - A host does it with `review_by_ms` on `meta/agent_memory/remember` and
     `meta/agent_memory/update`, on the stdio gateway and on the Console's
     RPC: milliseconds since the Unix epoch set or move the time, `null`

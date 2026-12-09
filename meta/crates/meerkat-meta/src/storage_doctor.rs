@@ -293,6 +293,12 @@ pub const FINDING_IDENTITY_TOOL_CHOICES: &str =
 /// rollback census). Info, and its messages carry counts only. Core's mob
 /// store reader reads who created each mob.
 pub const FINDING_HOST_CREATED_MOBS: &str = "host-created-mobs";
+/// A realm's memory database whose storage of review-by times is of a later
+/// version than this build knows, as a step back from a later release
+/// leaves it. Warning: this build reads no time from such storage and
+/// writes none to it, and memory goes on working without times. The message
+/// names both versions.
+pub const FINDING_MEMORY_REVIEW_BY_LATER_VERSION: &str = "memory-review-by-later-version";
 /// Internal doctor failure (the sweep task itself failed).
 pub const FINDING_DOCTOR_INTERNAL: &str = "doctor-internal";
 
@@ -386,6 +392,18 @@ pub(crate) const MEMORY_ROOT_SPELLINGS: &[&str] = &["agent-memory", "agent-memor
 
 /// Ledger domain the per-realm memory databases stamp.
 pub(crate) const MEMORY_LEDGER_DOMAIN: &str = "meta-memory";
+
+/// Ledger domain of the review-by times a per-realm memory database may
+/// hold beside its memory tables. The store makes it at the first time that
+/// is set, never at an open, so a realm file holds it or does not, and both
+/// are in order: the inventory names the domain either way, without a
+/// version where the file does not hold it.
+pub(crate) const MEMORY_REVIEW_BY_LEDGER_DOMAIN: &str = "meta-memory-review-by";
+
+/// The ledger domains of a per-realm memory database, in the order the
+/// inventory names them.
+pub(crate) const MEMORY_LEDGER_DOMAINS: &[&str] =
+    &[MEMORY_LEDGER_DOMAIN, MEMORY_REVIEW_BY_LEDGER_DOMAIN];
 
 /// The name, below a memory root, of the directory that holds the agent
 /// memory of the mobs a launch hosts beside its launch mob: one directory
@@ -2382,17 +2400,42 @@ fn count_files_in(dir: &Path) -> usize {
 /// (`<root>/<pct-encoded-realm>.sqlite3`, feature-owned relative layout):
 /// the launch mob's realm files, directly in the root, then those of each
 /// mob the launch hosts beside it ([`memory_store_dirs`]).
+///
+/// A realm file whose storage of review-by times is of a later version
+/// than this build knows gets a warning
+/// ([`FINDING_MEMORY_REVIEW_BY_LATER_VERSION`]) in the words the memory
+/// store logs when it opens such a file.
 fn sweep_memory_root(
     memory_root: &Path,
     left_out: &MobStoresLeftOut,
     entry: &mut StorageInventoryEntry,
     out: &mut StorageDiagnosis,
 ) {
+    let known_version = crate::memory::sqlite_store::review_by::REVIEW_BY_STORAGE_VERSION;
     for store_dir in memory_store_dirs_swept(memory_root, left_out) {
         for db_path in realm_databases_in(&store_dir) {
-            entry
-                .databases
-                .push(inspect_database(&db_path, &[MEMORY_LEDGER_DOMAIN], out));
+            let inventory = inspect_database(&db_path, MEMORY_LEDGER_DOMAINS, out);
+            let stored_version = inventory
+                .domains
+                .iter()
+                .find(|(domain, _)| domain == MEMORY_REVIEW_BY_LEDGER_DOMAIN)
+                .and_then(|(_, version)| *version);
+            if let Some(stored_version) = stored_version
+                && stored_version > known_version
+            {
+                out.findings.push(
+                    StorageFinding::new(
+                        FindingSeverity::Warning,
+                        FINDING_MEMORY_REVIEW_BY_LATER_VERSION,
+                        crate::identity_first::agent_memory::review_by_later_storage_sentence(
+                            stored_version,
+                            known_version,
+                        ),
+                    )
+                    .with_path(db_path),
+                );
+            }
+            entry.databases.push(inventory);
         }
     }
 }
@@ -3263,6 +3306,12 @@ fn read_mob_creations(
         },
     )
 }
+
+/// Rows for the ledger domain of the review-by times in a realm's memory
+/// database.
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod review_by_domain_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]

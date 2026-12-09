@@ -3672,8 +3672,12 @@ pass back as `cursor`. Every page also reports `anchor_event_seq`, the event
 ledger's high-water mark when the walk began (read before the first page's
 rows; a snapshot uses its own `event_high_water_mark`), and
 `changed_since_anchor`, true when the ledger has moved past it. Events
-results carry `truncated`, `next_after_seq` (the last returned `seq`, present
-exactly when `truncated` is true) and the ledger's `event_high_water_mark`. A
+results carry `truncated`, `next_after_seq` (present exactly when `truncated`
+is true) and the ledger's `event_high_water_mark`. `next_after_seq` is the
+last returned `seq`, but for a `workgraph_events` call with `exclude_own` or
+`labels`: such a call examines a bounded stretch of the feed, and where it
+ends there with its page not full, `next_after_seq` is the last event it
+examined and the page may hold fewer events than `limit`, or none. A
 result without these fields comes from an older server and may still have
 been cut.
 

@@ -18,7 +18,8 @@
 //! killed with SIGKILL, and another gateway is launched over the same state
 //! directory. A row then counts the lines (each is one execution of the
 //! command) and reads from the model's request log what the member's model
-//! was told about the call.
+//! was told about the call. The last row runs no command: it reads only
+//! whether the directory of the process records is there.
 
 #![allow(
     clippy::expect_used,
@@ -191,16 +192,27 @@ impl Row {
         }
     }
 
-    /// One gateway over the row's state directory: the production launch,
-    /// or a candidate launch.
+    /// One gateway over the row's state directory with the roster member:
+    /// the production launch, or a candidate launch.
     fn launch(&self, label: &'static str, candidate: bool) -> Gateway {
+        self.launch_with_roster(label, candidate, vec![roster_spec(MEMBER, "worker")])
+    }
+
+    /// One gateway over the row's state directory whose roster callback
+    /// answers `roster`.
+    fn launch_with_roster(
+        &self,
+        label: &'static str,
+        candidate: bool,
+        roster: Vec<serde_json::Value>,
+    ) -> Gateway {
         Gateway::boot(Launch {
             label,
             state: self.state.path(),
             host_config: &self.host_config,
             xdg_state: self.xdg_state.path(),
             mob_config: mob_config(),
-            roster: vec![roster_spec(MEMBER, "worker")],
+            roster,
             auth_config: None,
             candidate,
         })
@@ -247,6 +259,7 @@ fn a_shell_command_in_flight_at_a_kill_is_not_run_again_by_the_next_start() {
     // The gateway is killed in the middle of the command (dropping the
     // harness's gateway sends SIGKILL and reaps it).
     drop(first);
+    let records = custody_tree(row.state.path());
 
     // The second gateway, over the same state directory. The member's run
     // is open; its round asked for the command.
@@ -260,7 +273,8 @@ fn a_shell_command_in_flight_at_a_kill_is_not_run_again_by_the_next_start() {
     second.eventually(WATCH, || executions(&file) > ran_when_told);
     let ran = executions(&file);
     eprintln!(
-        "ROW interrupted shell call: the command ran {ran} time(s); the model was told: {answers:?}"
+        "ROW interrupted shell call: the command ran {ran} time(s); the model was told: \
+         {answers:?}; the killed gateway left these process records: {records:?}"
     );
 
     assert!(
@@ -340,6 +354,14 @@ fn a_candidate_launch_settles_no_process_and_leaves_the_process_records_as_they_
     let told = second.eventually(SETTLE_TIMEOUT, || !tool_answers(&log_seen).is_empty());
     let stopped = second.eventually(SETTLE_TIMEOUT, || !alive(&pid));
     let answers = tool_answers(&row.log);
+    eprintln!(
+        "ROW candidate launch over a killed gateway's state: the killed gateway left these \
+         process records: {records:?}; the candidate left them as they were and process {pid} \
+         alive; the production launch stopped the process: {stopped}, the command ran {} \
+         time(s), the model was told: {answers:?}, and the records are now: {:?}",
+        executions(&file),
+        custody_tree(row.state.path())
+    );
     assert!(
         told,
         "the production launch gives the member's model an answer for the interrupted call\n{}",
@@ -359,6 +381,53 @@ fn a_candidate_launch_settles_no_process_and_leaves_the_process_records_as_they_
             .iter()
             .all(|answer| answer.to_lowercase().contains("uncertain")),
         "the model is told that the call's outcome is uncertain: {answers:?}"
+    );
+    second.shutdown_and_reap();
+}
+
+/// A candidate launch creates no directory for process records. Over a
+/// state directory that holds none (a production launch that built no
+/// member left it) the candidate, told of the mob's member, becomes ready
+/// and is shut down, and the directory is still not there. The production
+/// launch with that member then creates it: a member's agent is built with
+/// its process records.
+#[test]
+fn a_candidate_launch_creates_no_directory_for_process_records() {
+    let row = Row::new();
+    let custody = row.state.path().join(CUSTODY_DIR);
+
+    let mut first = row.launch_with_roster("first", false, Vec::new());
+    first.shutdown_and_reap();
+    assert!(
+        !custody.exists(),
+        "a production launch that builds no member keeps no process records: {:?}",
+        custody_tree(row.state.path())
+    );
+
+    let mut candidate = row.launch("candidate", true);
+    candidate.shutdown_and_reap();
+    assert!(
+        !custody.exists(),
+        "a candidate launch creates no directory for process records: {:?}",
+        custody_tree(row.state.path())
+    );
+
+    let mut second = row.launch("second", false);
+    second.call(
+        "meta/send",
+        json!({ "identity": MEMBER, "content": format!("{MARKER} answer in one word") }),
+    );
+    let kept = second.eventually(SETTLE_TIMEOUT, || custody.is_dir());
+    let records = custody_tree(row.state.path());
+    eprintln!(
+        "ROW candidate launch over a state with no process records: the candidate created \
+         none; the production launch with the member keeps: {records:?}"
+    );
+    assert!(
+        kept,
+        "the production launch with the member keeps process records under its state \
+         directory\n{}",
+        second.stderr_tail()
     );
     second.shutdown_and_reap();
 }

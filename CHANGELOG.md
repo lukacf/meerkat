@@ -879,6 +879,15 @@ them.
   memory in use" is printed on every runner as before, and on a runner with
   less than 48 GiB the warning is unchanged. CI only.
 
+- A voice request that waited on another gets that request's result when it
+  restarts. A worker closes its own work item as completed before it gives
+  its last answer. From that moment the request that waited on it counted as
+  ready, and anything that made the schedule look again before the worker's
+  turn had ended (the waiting request's own hand-back, a new request, another
+  worker finishing) restarted it without the result it had waited for and
+  without a word that the result was missing. It now restarts when the
+  worker it waited on has ended.
+
 - A mob no longer asks a sleeping member's session on a timer for an
   operator instruction record that session cannot take before the member
   wakes. A member seated on a conversation that stays archived until its

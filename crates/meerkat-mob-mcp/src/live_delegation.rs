@@ -462,6 +462,20 @@ impl ChannelSchedule {
             closed: false,
         }
     }
+
+    /// Whether `pending` waited on the work item of a delegation that is
+    /// still running on this channel. The result it waited for is recorded
+    /// when that delegation's terminal is realized, which can be after its
+    /// item was closed as completed.
+    fn waits_on_a_running_delegation(&self, pending: &PendingDelegation) -> bool {
+        !pending.waited_on.is_empty()
+            && self.running.iter().any(|running| {
+                self.pending
+                    .get(running)
+                    .and_then(|entry| entry.work.as_ref())
+                    .is_some_and(|work| pending.waited_on.contains(&work.id))
+            })
+    }
 }
 
 /// Drop a closed channel's schedule once nothing is queued or running on it.
@@ -5001,10 +5015,13 @@ impl ExperimentalLiveDelegationCoordinator {
     /// Start queued delegations while a worker slot is free. An item with a
     /// WorkGraph binding starts when the WorkGraph reports it ready, or when
     /// every item it waited on ended without completing; an item without one
-    /// (degraded mode) starts only when nothing else runs. Items deferred
-    /// after a busy source or a transient WorkGraph refusal are skipped until
-    /// their retry wakes the schedule again. When nothing can start, the
-    /// items still waiting are narrated as queued, once each.
+    /// (degraded mode) starts only when nothing else runs. An item that
+    /// waited on the item of a delegation still running on the channel is
+    /// held until that delegation has ended, so it starts with that
+    /// delegation's result. Items deferred after a busy source or a transient
+    /// WorkGraph refusal are skipped until their retry wakes the schedule
+    /// again. When nothing can start, the items still waiting are narrated as
+    /// queued, once each.
     ///
     /// Boxed because a worker's terminal realization pumps the schedule that
     /// starts the next worker: the future type would otherwise be recursive.
@@ -5068,6 +5085,17 @@ impl ExperimentalLiveDelegationCoordinator {
                             return false;
                         };
                         if pending.deferred {
+                            return false;
+                        }
+                        // A request that waited on another restarts with that
+                        // request's result, which is recorded when its
+                        // worker's terminal is realized. A worker closes its
+                        // own item before its last answer, so the item this
+                        // one waited on can be completed, and this one ready,
+                        // while that worker still runs. It is held until the
+                        // worker has ended: that realization runs the
+                        // schedule again.
+                        if schedule.waits_on_a_running_delegation(pending) {
                             return false;
                         }
                         match (&pending.work, &readiness) {

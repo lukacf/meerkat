@@ -92,8 +92,15 @@ const EXECUTION_PROJECTION_CAS_ATTEMPTS: usize = 8;
 const MAX_REVIEWER_QUORUM_THRESHOLD: u16 = 64;
 const DEFAULT_COLLECTION_LIMIT: usize = 100;
 /// How many public events one store read of a filtered feed asks for at
-/// least: a filtered page reads on in batches of this size until it is full.
+/// least: a filtered page reads on in batches of this size until it is full
+/// or the call has examined its budget.
 const FEED_READ_BATCH: usize = 256;
+/// How many events one call of a filtered feed examines at most: four reads
+/// of [`FEED_READ_BATCH`]. A feed that keeps few of the events it reads
+/// would otherwise read to the end of the ledger for one page; with the
+/// budget a call costs what a thousand events cost, and its caller reads on
+/// from the cursor the page hands out.
+const FEED_EVENT_BUDGET: usize = 4 * FEED_READ_BATCH;
 const MAX_COLLECTION_LIMIT: usize = 1000;
 
 /// The one sentence a caller is given as the detail of an item write
@@ -4484,10 +4491,17 @@ impl WorkGraphService {
     ///
     /// The service keeps both filters itself: it reads the store's recorded
     /// public events in sequence order and goes on reading until it holds
-    /// one event past the page or the store has no more. A page that says
-    /// `truncated` is therefore full, its `next_after_seq` is its last
-    /// event, and nothing between two kept events is lost. A feed that asks
-    /// nothing is one store read, as [`Self::events_page`] is.
+    /// one event past the page, the store has no more, or the call has
+    /// examined its budget of 1,024 events. A page that
+    /// says `truncated` is therefore either full, and its `next_after_seq`
+    /// is its last event, or it ended at the budget: then it holds the
+    /// events the call kept, which may be fewer than the limit or none, and
+    /// its `next_after_seq` is the last event the call examined. Either
+    /// way the call from `next_after_seq` reads on where this one ended, so
+    /// nothing between two kept events is lost and a caller that follows
+    /// the cursor until `truncated` is false has read the whole feed. A
+    /// feed that asks nothing is one store read, as [`Self::events_page`]
+    /// is, and has no budget: its page is cut only when it is full.
     ///
     /// Both filters read what a store records beside an event. On a store
     /// with no attributed face ([`WorkGraphStore::attributed`]) a feed that
@@ -4525,15 +4539,23 @@ impl WorkGraphService {
         let limit = filter.limit.unwrap_or(DEFAULT_COLLECTION_LIMIT);
         let wanted = limit.saturating_add(1);
         // A feed that asks nothing keeps every event it reads, so one read
-        // of the page and one event past it is the whole page.
-        let batch = if feed.asks_anything() {
-            wanted.max(FEED_READ_BATCH)
-        } else {
-            wanted
-        };
+        // of the page and one event past it is the whole page. A feed that
+        // asks anything examines its budget at most.
+        let filtered = feed.asks_anything();
         let mut kept: Vec<WorkGraphEventRecord> = Vec::new();
         let mut after_seq = filter.after_seq;
+        let mut examined = 0_usize;
+        // The last event the call examined, where it ended at its budget
+        // with the page not full.
+        let mut ended_at_the_budget = None;
         loop {
+            let batch = if filtered {
+                wanted
+                    .max(FEED_READ_BATCH)
+                    .min(FEED_EVENT_BUDGET.saturating_sub(examined).max(1))
+            } else {
+                wanted
+            };
             // The reader is part of the store's read, as in `events_page`:
             // the records are those of the events this service's reader is
             // given, so the feed filters below keep or drop nothing of an
@@ -4551,6 +4573,7 @@ impl WorkGraphService {
                 .await?;
             let exhausted = read.len() < batch;
             let last_seq = read.last().and_then(|record| record.event.seq);
+            examined = examined.saturating_add(read.len());
             for record in read {
                 if event_passes_feed(&record, &feed.labels, excluded.as_ref()) {
                     kept.push(record);
@@ -4565,17 +4588,30 @@ impl WorkGraphService {
             // Continue after the last event this read examined. A store
             // whose events carry no sequence, or whose read did not move
             // forward, cannot be continued.
-            match last_seq {
-                Some(seq) if after_seq.is_none_or(|seen| seq > seen) => after_seq = Some(seq),
+            let examined_to = match last_seq {
+                Some(seq) if after_seq.is_none_or(|seen| seq > seen) => seq,
                 _ => break,
+            };
+            if filtered && examined >= FEED_EVENT_BUDGET {
+                ended_at_the_budget = Some(examined_to);
+                break;
             }
+            after_seq = Some(examined_to);
         }
-        let truncated = kept.len() > limit;
-        kept.truncate(limit);
-        let next_after_seq = if truncated {
-            kept.last().and_then(|record| record.event.seq)
-        } else {
-            None
+        let (truncated, next_after_seq) = match ended_at_the_budget {
+            // The page is not full and the ledger goes on: the call from
+            // the last event examined reads on.
+            Some(examined_to) => (true, Some(examined_to)),
+            None => {
+                let truncated = kept.len() > limit;
+                kept.truncate(limit);
+                let next_after_seq = if truncated {
+                    kept.last().and_then(|record| record.event.seq)
+                } else {
+                    None
+                };
+                (truncated, next_after_seq)
+            }
         };
         let event_high_water_mark = self.ledger_high_water_mark(&realm_id, &namespace).await?;
         Ok(WorkGraphFeedPage::new(

@@ -925,9 +925,14 @@ them.
   not asked, and the mob and its binding stay as they were. Free its host
   by destroying the mob, or by resetting the mob and revoking the host
   then. A mob whose journal already holds a revoke after its completion,
-  written by 0.9.21, is still refused at its start. A bind is not part of
-  this: a bind in a mob that is not running is refused before anything is
-  sent, as before.
+  written by 0.9.21, is still refused at its start, and nothing here frees
+  it: its host quarantines that mob (`mob_quarantined`, class
+  `resume_refused`) and loads its other mobs, a Meta gateway whose own mob
+  it is does not start, and every call that names the mob, a destroy
+  included, is answered that refusal. Its host has carried the revoke out
+  already. What is left today is to remove that mob's store while no
+  process serves the realm. A bind is not part of this: a bind in a mob
+  that is not running is refused before anything is sent, as before.
 
 - A voice channel keeps working after the provider hands over a request on
   a user turn that holds no words. The voice provider opens a user turn for

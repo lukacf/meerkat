@@ -20621,17 +20621,22 @@ macro_rules! mob_catalog_machine_dsl {
         // completed mob keeps its bound hosts, and its destroy revokes every
         // one of them before DestroyFromAny, which takes those phases. A
         // stopped mob also takes a revoke of its own: an operator's, or the
-        // one its start takes up again. The shell refuses a completed mob's
-        // own revoke before anything is written or sent, so the Completed
-        // arm serves that mob's destroy alone. The shell applies this input
-        // after the host's own terminal receipt, so a phase that cannot take
-        // it leaves the revoke's outcome uncertain. The guards, the update
-        // and the effect are RevokeHost's, written again because the
-        // published arm keeps its name; each arm stays in its phase. A
-        // change to either transition is a change to both.
+        // one its start takes up again. A completed mob takes one only once
+        // its destroy is admitted ("completed_only_under_destroy"): its
+        // history holds no revoke after the completion otherwise, and the
+        // shell refuses such a revoke before anything is written or sent.
+        // The shell applies this input after the host's own terminal
+        // receipt, so a phase that cannot take it leaves the revoke's
+        // outcome uncertain. The other guards, the update and the effect are
+        // RevokeHost's, written again because the published arm keeps its
+        // name; each arm stays in its phase. A change to either transition
+        // is a change to both.
         transition RevokeHostNotRunning {
             per_phase [Stopped, Completed]
             on input RevokeHost { host_id, binding_generation }
+            guard "completed_only_under_destroy" {
+                self.lifecycle_phase != Phase::Completed || self.destroy_admitted == true
+            }
             guard "host_tracked" {
                 self.host_bind_phase.contains_key(host_id) == true
                 || self.replacement_host_bind_endpoints.contains_key(host_id) == true

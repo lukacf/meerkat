@@ -9803,6 +9803,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Stopped`
 - On: `RevokeHost`(host_id, binding_generation)
 - Guards:
+  - `completed_only_under_destroy`
   - `host_tracked`
   - `binding_generation_exact`
   - `placed_kickoff_custody_drained_for_host`
@@ -9813,6 +9814,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Completed`
 - On: `RevokeHost`(host_id, binding_generation)
 - Guards:
+  - `completed_only_under_destroy`
   - `host_tracked`
   - `binding_generation_exact`
   - `placed_kickoff_custody_drained_for_host`

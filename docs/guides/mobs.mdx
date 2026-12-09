@@ -4069,6 +4069,13 @@ process restarts first, it takes the revoke up again by itself and retries it
 until it goes through, pausing longer between tries (up to one minute) while
 the host stays unreachable. No command gives a started revoke up.
 
+That retry waits only for a host whose address takes no connection. A host
+that takes the connection and does not answer leaves the revoke's outcome
+unknown, and the mob's actor stops, at a start as for a caller: about 30
+seconds after each start of the controlling process, for as long as the host
+hangs. End the hung host process. Its address then refuses connections, the mob
+runs, and the revoke stays started until the host answers.
+
 A mob that is stopped or completed keeps its bound hosts. `revoke-host` works
 on a stopped mob as on a running one: the host is revoked and the mob stays
 stopped. A controlling process that restarts with a revoke still started

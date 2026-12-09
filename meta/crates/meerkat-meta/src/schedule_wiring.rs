@@ -3254,19 +3254,57 @@ impl EndedHolderGuardedMobHost {
         }
     }
 
-    /// Test builds only: the fire `fire` (its occurrence, or its schedule
-    /// for a wake outside an occurrence) was read by this guard and let
-    /// through, and the wrapped host has not been asked for its delivery
-    /// yet. A row can have one such fire stand still here
+    /// Test builds only: the fire `fire` (the correlation id of its
+    /// delivery) was read by this guard and let through, and the wrapped
+    /// host has not been asked for its delivery yet. A row can have one such
+    /// fire stand still here
     /// ([`crate::private_owners::PrivateOwners::stand_the_next_fire_let_through_still_in_tests`]).
     #[cfg(test)]
-    async fn let_through_in_tests(&self, fire: impl std::fmt::Display) {
+    async fn let_through_in_tests(&self, fire: &str) {
         if let Some(owners) = self.fires.owners.upgrade() {
             owners
                 .a_fire_is_let_through_in_tests(fire.to_string())
                 .await;
         }
     }
+
+    /// Test builds only: the wrapped host has answered the delivery asked
+    /// for the fire `fire` after this guard let it through. A row that had
+    /// the fire stand still is told
+    /// ([`crate::private_owners::PrivateOwners::the_fire_that_stood_still_is_answered_in_tests`]).
+    #[cfg(test)]
+    fn answered_in_tests(&self, fire: &str) {
+        if let Some(owners) = self.fires.owners.upgrade() {
+            owners.a_fire_let_through_is_answered_in_tests(fire);
+        }
+    }
+}
+
+/// Test builds only: the fires a delivery lane delivered to a member, by
+/// the correlation id of their delivery
+/// ([`InternalDeliveryScheduleMobHost::deliver_on_internal_lane`]). A row
+/// reads here whether a lane delivered a fire, where the member's model
+/// request would only show it later.
+#[cfg(test)]
+static LANE_DELIVERIES_IN_TESTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Test builds only: a lane delivered the fire `fire` to a member.
+#[cfg(test)]
+fn note_a_lane_delivery_in_tests(fire: &str) {
+    LANE_DELIVERIES_IN_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(fire.to_string());
+}
+
+/// Test builds only: whether a lane delivered the fire `fire` to a member.
+#[cfg(test)]
+pub(crate) fn a_lane_delivered_in_tests(fire: &str) -> bool {
+    LANE_DELIVERIES_IN_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|delivered| delivered == fire)
 }
 
 /// The Console callers' scheduled sends behind [`EndedHolderFires`]: a
@@ -3387,11 +3425,17 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
         }
         #[cfg(test)]
         {
-            self.let_through_in_tests(&occurrence.occurrence_id).await;
+            self.let_through_in_tests(&identity.correlation_id).await;
         }
-        self.inner
+        let answer = self
+            .inner
             .deliver_mob_target(occurrence, identity, binding)
-            .await
+            .await;
+        #[cfg(test)]
+        {
+            self.answered_in_tests(&identity.correlation_id);
+        }
+        answer
     }
 
     async fn probe_identity_target(
@@ -3429,11 +3473,18 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
         }
         #[cfg(test)]
         {
-            self.let_through_in_tests(&occurrence.occurrence_id).await;
+            self.let_through_in_tests(&delivery_identity.correlation_id)
+                .await;
         }
-        self.inner
+        let answer = self
+            .inner
             .deliver_identity_target(occurrence, delivery_identity, binding)
-            .await
+            .await;
+        #[cfg(test)]
+        {
+            self.answered_in_tests(&delivery_identity.correlation_id);
+        }
+        answer
     }
 
     /// The same read as [`Self::deliver_mob_target`] and
@@ -3467,11 +3518,18 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
         }
         #[cfg(test)]
         {
-            self.let_through_in_tests(&occurrence.occurrence_id).await;
+            self.let_through_in_tests(&delivery_identity.correlation_id)
+                .await;
         }
-        self.inner
+        let answer = self
+            .inner
             .deliver_owned_occurrence_with_wake(occurrence, delivery_identity, wake)
-            .await
+            .await;
+        #[cfg(test)]
+        {
+            self.answered_in_tests(&delivery_identity.correlation_id);
+        }
+        answer
     }
 
     /// The wrapped host's own answer: this guard holds no mob, and who
@@ -3528,11 +3586,18 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
             FireRead::Deliver => {
                 #[cfg(test)]
                 {
-                    self.let_through_in_tests(schedule_id).await;
+                    self.let_through_in_tests(&delivery_identity.correlation_id)
+                        .await;
                 }
-                self.inner
+                let answer = self
+                    .inner
                     .deliver_identity_wake(schedule_id, delivery_identity, binding)
-                    .await
+                    .await;
+                #[cfg(test)]
+                {
+                    self.answered_in_tests(&delivery_identity.correlation_id);
+                }
+                answer
             }
             FireRead::Kept(detail) => {
                 Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail })
@@ -5069,7 +5134,13 @@ impl InternalDeliveryScheduleMobHost {
                     )
                     .await
                 {
-                    Ok(Some(_)) => Ok(LaneDelivery::delivered(None)),
+                    Ok(Some(_)) => {
+                        #[cfg(test)]
+                        {
+                            note_a_lane_delivery_in_tests(&delivery_identity.correlation_id);
+                        }
+                        Ok(LaneDelivery::delivered(None))
+                    }
                     Ok(None) => Ok(LaneDelivery::failed(
                         format!(
                             "identity schedule delivery has no bound session bridge \
@@ -5188,10 +5259,16 @@ impl InternalDeliveryScheduleMobHost {
             // This is both useful diagnostics and a durable-carrier proof:
             // a replay of one occurrence must expose the same derived work
             // reference instead of minting a second unit of work.
-            Ok(receipt) => Some(Ok(LaneDelivery::delivered(Some(format!(
-                "work_ref={}",
-                receipt.work_ref
-            ))))),
+            Ok(receipt) => {
+                #[cfg(test)]
+                {
+                    note_a_lane_delivery_in_tests(&delivery_identity.correlation_id);
+                }
+                Some(Ok(LaneDelivery::delivered(Some(format!(
+                    "work_ref={}",
+                    receipt.work_ref
+                )))))
+            }
             Err(error) => Some(Ok(LaneDelivery::failed(
                 format!("internal schedule delivery failed (member {member_id}): {error}"),
                 meerkat::DeliveryFailureReason::RuntimeRejected,

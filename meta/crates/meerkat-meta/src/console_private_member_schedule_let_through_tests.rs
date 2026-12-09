@@ -3,35 +3,13 @@
 //! against, or no member.
 //!
 //! Each row makes its order by a standstill of its own on one fire, between
-//! the guard's read of it and its delivery, never by a wait. Each prints
-//! what it read (`ROW: ...`).
+//! a read of it and the step that follows, never by a wait, and reads what
+//! a delivery lane delivered where the lane records it, not when a model
+//! was asked. Each prints what it read (`ROW: ...`).
 
-use meerkat::{OccurrencePhase, SchedulePhase};
+use meerkat::SchedulePhase;
 
 use super::*;
-
-/// The occurrence `occurrence` of `schedule`, as the store holds it now.
-async fn the_occurrence(
-    launch: &Launch,
-    schedule: &str,
-    occurrence: &str,
-) -> Option<meerkat::Occurrence> {
-    occurrences_of(launch, schedule)
-        .await
-        .into_iter()
-        .find(|held| held.occurrence_id.to_string() == occurrence)
-}
-
-/// Whether an occurrence in `phase` is still on its way to a delivery.
-fn on_its_way(phase: &OccurrencePhase) -> bool {
-    matches!(
-        phase,
-        OccurrencePhase::Pending
-            | OccurrencePhase::Claimed
-            | OccurrencePhase::Dispatching
-            | OccurrencePhase::AwaitingCompletion
-    )
-}
 
 /// A member private to a person holds a name and has a schedule of its own.
 /// A fire of the schedule is read while the member lives, and is let
@@ -40,10 +18,8 @@ fn on_its_way(phase: &OccurrencePhase) -> bool {
 ///
 /// The fire reaches no member: the member it was read against is gone, and
 /// the member that holds the name now is not the one it was read against.
-/// It is read against that member instead, which ends it as the ended
-/// member's: its occurrence ends as a delivery that failed, nothing of the
-/// schedule reaches a model request or the later member's transcript, and
-/// the schedule is deleted.
+/// No lane delivers it, nothing of the schedule reaches a model request or
+/// the later member's transcript, and the schedule is deleted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fire_let_through_for_a_private_member_reaches_no_later_member_of_its_name() {
     const NAME: &str = "ledger";
@@ -78,44 +54,28 @@ async fn a_fire_let_through_for_a_private_member_reaches_no_later_member_of_its_
         "the member seated under the name is private to no one",
     );
 
-    // The fire goes on to its delivery.
+    // The fire goes on: its delivery is asked for and answered.
     owners.end_the_fires_standstill_in_tests();
-    let (launch_ref, schedule_ref, stood_ref) = (&launch, schedule.as_str(), stood.as_str());
-    let ended_in = eventually(move || async move {
-        the_occurrence(launch_ref, schedule_ref, stood_ref)
-            .await
-            .map(|held| held.phase)
-            .filter(|phase| !on_its_way(phase))
-    })
-    .await;
+    let answered = owners
+        .the_fire_that_stood_still_is_answered_in_tests(NEVER)
+        .await;
+    let delivered = crate::schedule_wiring::a_lane_delivered_in_tests(&stood);
     println!(
         "ROW: the fire that stood still between its read and its delivery, while the member it \
-         was read against ended and another took the name, ended as {ended_in:?}; the schedule \
-         is {:?}; its prompt reached a model request made since the name was taken: {}",
+         was read against ended and another took the name, was answered: {answered}; a lane \
+         delivered it to a member: {delivered}; the schedule is {:?}; its prompt reached a model \
+         request made since the name was taken: {}",
         launch.phase(&schedule).await,
         launch.marker_since(since)
     );
     launch.expect(
-        ended_in.is_some(),
-        "the fire that was let through comes to an end once it goes on",
+        answered,
+        "the delivery asked for the fire that was let through is answered once it goes on",
     );
     launch.expect(
-        ended_in != Some(OccurrencePhase::Completed),
-        format!(
-            "a fire read against a member that has ended since is not delivered to the member \
-             that holds the name now (its occurrence ended as {ended_in:?})"
-        ),
-    );
-    launch.expect(
-        ended_in == Some(OccurrencePhase::DeliveryFailed),
-        format!(
-            "the fire is read against the member that holds the name now, which ends it as the \
-             ended member's (its occurrence ended as {ended_in:?})"
-        ),
-    );
-    launch.expect(
-        !launch.marker_since(since),
-        "no model request made after the name was taken holds the ended member's schedule prompt",
+        !delivered,
+        "a fire read against a member that has ended since is delivered to no member: not to \
+         the member that holds the name now, which it was not read against",
     );
     launch.expect(
         launch.deleted(&schedule).await,
@@ -129,9 +89,12 @@ async fn a_fire_let_through_for_a_private_member_reaches_no_later_member_of_its_
         "the ended member's schedule stays deleted",
     );
     launch.expect(
+        !crate::schedule_wiring::a_lane_delivered_in_tests(&stood),
+        "no lane has delivered the fire once its schedule is deleted either",
+    );
+    launch.expect(
         !launch.marker_since(since),
-        "no model request made after the name was taken holds the ended member's schedule \
-         prompt, also once its schedule is deleted",
+        "no model request made after the name was taken holds the ended member's schedule prompt",
     );
     if let Some(session) = seat.and_then(|seat| seat.session) {
         launch.expect(

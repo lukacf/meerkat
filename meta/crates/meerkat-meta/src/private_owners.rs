@@ -1515,11 +1515,12 @@ struct Inner {
 #[derive(Default)]
 struct LetThroughStandstill {
     armed: std::sync::atomic::AtomicBool,
-    /// The fire that stood here: its occurrence, or its schedule for a wake
-    /// outside an occurrence.
+    /// The fire that stood here: the correlation id of its delivery.
     stood: std::sync::Mutex<Option<String>>,
     reached: tokio::sync::Notify,
     ended: tokio::sync::Notify,
+    /// The delivery asked for the fire that stood here was answered.
+    answered: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -3450,8 +3451,7 @@ impl PrivateOwners {
 
     /// Test builds only: the fire that stands still
     /// ([`Self::stand_the_next_fire_let_through_still_in_tests`]), once one
-    /// does within `wait`: its occurrence, or its schedule for a wake
-    /// outside an occurrence.
+    /// does within `wait`: the correlation id of its delivery.
     #[cfg(test)]
     pub(crate) async fn a_fire_let_through_stands_still_in_tests(
         &self,
@@ -3475,6 +3475,43 @@ impl PrivateOwners {
             .let_through_standstill_in_tests
             .ended
             .notify_one();
+    }
+
+    /// Test builds only: the delivery asked for the fire `fire` after the
+    /// guard let it through has been answered. A test that had that fire
+    /// stand still is told
+    /// ([`Self::the_fire_that_stood_still_is_answered_in_tests`]).
+    #[cfg(test)]
+    pub(crate) fn a_fire_let_through_is_answered_in_tests(&self, fire: &str) {
+        let standstill = &self.inner.let_through_standstill_in_tests;
+        let stood_here = standstill
+            .stood
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_deref()
+            == Some(fire);
+        if stood_here {
+            standstill.answered.notify_one();
+        }
+    }
+
+    /// Test builds only: whether the delivery asked for the fire that stood
+    /// still is answered within `wait`
+    /// ([`Self::a_fire_let_through_is_answered_in_tests`]).
+    #[cfg(test)]
+    pub(crate) async fn the_fire_that_stood_still_is_answered_in_tests(
+        &self,
+        wait: std::time::Duration,
+    ) -> bool {
+        tokio::time::timeout(
+            wait,
+            self.inner
+                .let_through_standstill_in_tests
+                .answered
+                .notified(),
+        )
+        .await
+        .is_ok()
     }
 
     /// Test builds only: the guard of the fires addressed to a name read

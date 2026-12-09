@@ -1090,6 +1090,29 @@ them.
   too, and the mob cannot tell the two apart: for such a member the line
   is the INFO one until the member is woken.
 
+- A host store writer no longer gives its realm up for a batch of its own
+  that a dropped commit left with the host. A commit runs on a task of its
+  own. When that task was dropped while the host held its batch (the
+  runtime it ran on ended, or the task panicked there), the scopes of the
+  batch were poisoned, which is right, but the batch was recorded nowhere:
+  the writer recorded what a batch did only when its commit returned. If
+  the host had applied the batch, the writer's next re-acquire found a
+  scope one version ahead of what it had recorded, read the batch as
+  another writer's, and poisoned the whole realm ("another writer committed
+  while this one was stopped; reopen the realm"), so every scope refused
+  until the process reopened the realm. A batch is now remembered from
+  before it is handed to the host until the host acknowledges it, as a
+  batch whose outcome stays unknown already was: the re-acquire accepts
+  each of its scopes at its previous or its next version, and the writer
+  resumes. The dropped call's scopes stay poisoned until the realm is
+  reopened, as before. The batches that write and delete chunks pass the
+  same record. Not changed: a batch that another writer committed to any
+  other scope while this one was stopped still keeps it down, and so does
+  a further batch on a remembered scope; what a re-acquire accepts for a
+  remembered batch is what it already accepted for one of unknown outcome.
+  A process that ends soon after the runtime of its commits has ended was
+  never affected: it does not re-acquire.
+
 - Destroying a session whose runtime registration holds no runtime binding
   no longer announces a destroyed runtime. `MeerkatMachine` answered
   `Destroy` with a `RuntimeDestroyed` effect whether or not the registration

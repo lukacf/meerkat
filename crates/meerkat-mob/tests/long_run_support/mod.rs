@@ -3078,19 +3078,17 @@ pub async fn restart_workers(
         // session's tail next, and publishes the run's RunFailed once that
         // repair has committed; between the first and the second a read of
         // the session's authoritative body is refused. So a settled run's
-        // RunFailed is taken from the stream before the session is read:
-        // that read waits for it, and the session's reads below come after
-        // the repair. A run that resumed has no such window, and its stream
-        // is read last, as before.
-        let settled_run_failures = if settled {
-            Some(
-                incarnation
-                    .run_failures(&killed.session, &killed.run.run_id, true)
-                    .await?,
-            )
-        } else {
-            None
-        };
+        // RunFailed is waited for on the stream before the session is read:
+        // the session's reads below then come after the repair. What that
+        // wait read is not kept. The stream is read again after the
+        // session's reads, as it always was, so that a second RunFailed
+        // that arrives during them is still seen by the rows that expect
+        // exactly one. A run that resumed has no such window.
+        if settled {
+            incarnation
+                .run_failures(&killed.session, &killed.run.run_id, true)
+                .await?;
+        }
         restarted.push(DeployRestart {
             member,
             report: report_for(&incarnation, tag, &killed.session, killed, fence_leases).await?,
@@ -3101,14 +3099,9 @@ pub async fn restart_workers(
             notices: incarnation.interrupted_notices(&killed.session).await?,
             summaries: incarnation.compaction_summaries(&killed.session).await?,
             follow_up_consumed: false,
-            killed_run_failures: match settled_run_failures {
-                Some(failures) => failures,
-                None => {
-                    incarnation
-                        .run_failures(&killed.session, &killed.run.run_id, false)
-                        .await?
-                }
-            },
+            killed_run_failures: incarnation
+                .run_failures(&killed.session, &killed.run.run_id, settled)
+                .await?,
         });
     }
     let follow_up_tag = match follow_up {

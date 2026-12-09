@@ -3080,6 +3080,13 @@ if (section()) {
   for (const job of ["clippy", "clippy-rest"]) {
     const lines = jobLines(ci, job);
     assert.ok(lines.includes(`      RUSTC_WRAPPER: ${clippyWrapper}`), `${job}: the job's RUSTC_WRAPPER is the Clippy wrapper`);
+    // Once, for the whole job: a step that named a wrapper of its own, were
+    // it sccache itself, would lint without the Clippy wrapper.
+    assert.deepEqual(
+      lines.filter((line) => /^\s*RUSTC_WRAPPER:/.test(line)),
+      [`      RUSTC_WRAPPER: ${clippyWrapper}`],
+      `${job}: the job names its RUSTC_WRAPPER once, for the whole job, and no step of it names another`,
+    );
     assert.ok(
       lines.includes("        uses: ./.github/actions/setup-sccache-ci"),
       `${job}: the job sets up sccache through the repository's action`,

@@ -17,7 +17,15 @@ use meerkat_core::lifecycle::core_executor::{
     CoreExecutorError, CoreExecutorPublicationHandle, CoreInteractionTerminalPublicationReceipt,
 };
 
-const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a row gives a settlement call that is meant to finish, and how
+/// long it waits for the settlement's task: the module's hang guard. A call
+/// answers as soon as its work is done, so a passing row waits no longer.
+/// Past its deadline the product answers
+/// `RuntimeTerminalPublicationInProgress`, which is a true answer and not the
+/// one these rows read, so the deadline has to outlast a busy host. A row
+/// that means to let a deadline pass hands a short one of its own
+/// ([`deadline_in`]).
+const BOUND: std::time::Duration = crate::meerkat_machine::tests::HANG_GUARD;
 
 fn deadline() -> meerkat_core::time_compat::Instant {
     meerkat_core::time_compat::Instant::now() + BOUND

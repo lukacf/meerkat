@@ -26895,11 +26895,11 @@ function agentMobId(agent, primaryMobId) {
   return fromRow || primaryMobId?.trim() || void 0;
 }
 function listedMobOf(agent, listed2, primaryMobId) {
-  const own8 = agentMobId(agent, primaryMobId);
-  if (own8 && listed2.has(own8)) return own8;
+  const own7 = agentMobId(agent, primaryMobId);
+  if (own7 && listed2.has(own7)) return own7;
   const primary = primaryMobId?.trim();
   if (primary && listed2.has(primary)) return primary;
-  return listed2.values().next().value ?? own8;
+  return listed2.values().next().value ?? own7;
 }
 function topologyInMobs(args) {
   const { nodes, agents, mobIds, primaryMobId, listedMobIds } = args;
@@ -27060,18 +27060,18 @@ function memberRowsOf(experience, table4) {
   }
   return rows2;
 }
-function memberDoor(rowKey, table4, rows2 = NO_MEMBER_ROWS) {
-  const row = rows2.get(rowKey);
+function memberDoor(rowKey2, table4, rows2 = NO_MEMBER_ROWS) {
+  const row = rows2.get(rowKey2);
   if (row) return { mobId: row.door, identity: row.atDoor };
-  const parsed = parseNestedMemberIdentity(rowKey);
+  const parsed = parseNestedMemberIdentity(rowKey2);
   const door = parsed ? table4.doors.get(parsed.mobId) : void 0;
-  if (!parsed || !door) return { mobId: null, identity: rowKey };
-  return door === parsed.mobId ? { mobId: door, identity: parsed.name } : { mobId: door, identity: rowKey };
+  if (!parsed || !door) return { mobId: null, identity: rowKey2 };
+  return door === parsed.mobId ? { mobId: door, identity: parsed.name } : { mobId: door, identity: rowKey2 };
 }
-function memberMobId(rowKey, table4, rows2 = NO_MEMBER_ROWS) {
-  const row = rows2.get(rowKey);
+function memberMobId(rowKey2, table4, rows2 = NO_MEMBER_ROWS) {
+  const row = rows2.get(rowKey2);
   if (row) return row.memberMobId === table4.launchMobId || !table4.doors.has(row.memberMobId) ? null : row.memberMobId;
-  const parsed = parseNestedMemberIdentity(rowKey);
+  const parsed = parseNestedMemberIdentity(rowKey2);
   if (!parsed || !table4.doors.has(parsed.mobId)) return null;
   if (table4.doors.get(parsed.mobId) !== parsed.mobId) return parsed.mobId;
   const nested = parseNestedMemberIdentity(parsed.name);
@@ -27101,8 +27101,8 @@ function memberRowKey(member, table4) {
   const name2 = nested && nested.mobId === mob ? nested.name : identity;
   return memberRowKeyOf(mob, name2, table4) ?? identity;
 }
-function memberMobNotLoaded(rowKey, table4, rows2 = NO_MEMBER_ROWS) {
-  const mob = memberMobId(rowKey, table4, rows2);
+function memberMobNotLoaded(rowKey2, table4, rows2 = NO_MEMBER_ROWS) {
+  const mob = memberMobId(rowKey2, table4, rows2);
   if (!mob) return false;
   const door = table4.doors.get(mob);
   return table4.notLoaded.has(mob) || (door ? table4.notLoaded.has(door) : false);
@@ -27306,8 +27306,8 @@ function createConsoleMobAddressing() {
       }
       rebuild();
     },
-    door: (rowKey) => memberDoor(rowKey, table4, rows2),
-    sharedKey: (rowKey) => rows2.get(rowKey) === null,
+    door: (rowKey2) => memberDoor(rowKey2, table4, rows2),
+    sharedKey: (rowKey2) => rows2.get(rowKey2) === null,
     behindTheLaunchDoor(name2) {
       const row = rows2.get(name2);
       if (row) return row.door === null;
@@ -27330,7 +27330,7 @@ function createConsoleMobAddressing() {
       };
     },
     everyMob: () => enabled ? { [CONSOLE_MOBS_SELECTOR_PARAM]: CONSOLE_MOBS_SELECTOR_EVERY } : {},
-    heldBack: (rowKey) => memberMobNotLoaded(rowKey, table4, rows2),
+    heldBack: (rowKey2) => memberMobNotLoaded(rowKey2, table4, rows2),
     onChange(listener) {
       listeners2.add(listener);
       return () => {
@@ -28377,6 +28377,7 @@ var QUESTION_SET_REFUSAL_WORDS = {
   subject_changed: "These questions changed after you opened them, so nothing was sent. Read them again, then answer.",
   not_eligible: "You are not one of the people who can answer this question, so nothing was sent. Ask an administrator if you should be.",
   not_taken: "The gateway did not take this reply, so nothing was sent. Try again; if it happens again, tell an administrator.",
+  field_invalid: "Part of this reply was not accepted, so nothing was sent. Correct it, then send again.",
   not_accepted: "The gateway did not accept this reply, so nothing was sent. Check it, then send again.",
   approver_unauthenticated: "Only a signed-in person can answer, so nothing was sent. Sign in as yourself, then send again.",
   access_denied: "You no longer have permission to answer questions here, so nothing was sent. Ask an administrator for the permission to decide, then send again.",
@@ -28384,7 +28385,30 @@ var QUESTION_SET_REFUSAL_WORDS = {
   caller_not_current: "Your sign-in ended before the reply was sent, so nothing was changed. Sign in again, then send again.",
   not_sent: "This reply was not accepted. Nothing was changed. Sign in again if you are asked to, then send again."
 };
+var QUESTION_ANSWER_REFUSAL_WORDS = {
+  unknown_choice: "This choice is not one of the question's choices. Pick one of them, then send again.",
+  free_text_not_allowed: "This question takes no written reply. Pick one of its choices, then send again.",
+  empty_free_text: "The written reply is empty. Write a reply or pick a choice, then send again.",
+  free_text_too_long: "The written reply is too long: it may hold at most ".concat(FREE_TEXT_MAX_BYTES, " bytes. Shorten it, then send again."),
+  repeated_question: "This question was answered twice in one reply. Answer it once, then send again.",
+  unanswered_given: "This question was sent as unanswered. Answer it or clear it, then send again."
+};
+var QUESTION_ANSWER_REFUSED = "This answer was not accepted. Change it, then send again.";
 var DECISION_REFUSALS = /* @__PURE__ */ new Set(["not_open", "expired", "subject_changed", "not_eligible"]);
+var REFUSED_FIELDS = /* @__PURE__ */ new Set(["answers", "decision", "presented_digest", "approver_id", "reason"]);
+var FIELD_REASONS = /* @__PURE__ */ new Set([
+  "required",
+  "malformed",
+  "not_accepted",
+  "no_answers",
+  "unknown_question",
+  "repeated_question",
+  "unanswered_given",
+  "unknown_choice",
+  "free_text_not_allowed",
+  "empty_free_text",
+  "free_text_too_long"
+]);
 var KIND_WORD = /^[a-z][a-z_]{0,63}$/;
 function rpcFailure(error48) {
   const failure2 = error48;
@@ -28397,6 +28421,15 @@ var isDenied2 = (error48) => {
   const { code: code4, kind } = rpcFailure(error48);
   return error48?.httpStatus === 403 || code4 === -32030 || kind === "access_denied";
 };
+function refusedField(value) {
+  const raw = record7(value);
+  const name2 = raw?.name;
+  if (name2 === "answer") {
+    const questionId = text4(raw?.question_id);
+    return questionId ? { name: name2, questionId } : void 0;
+  }
+  return typeof name2 === "string" && REFUSED_FIELDS.has(name2) ? { name: name2 } : void 0;
+}
 function questionSetRefusal(error48) {
   const { code: code4, kind, message, data } = rpcFailure(error48);
   const refusal = (name2, detail) => ({ kind: name2, words: QUESTION_SET_REFUSAL_WORDS[name2], ...detail ? { detail } : {} });
@@ -28405,6 +28438,11 @@ function questionSetRefusal(error48) {
     if (typeof token === "string" && DECISION_REFUSALS.has(token)) return refusal(token);
     return refusal("not_taken", typeof token === "string" && KIND_WORD.test(token) ? "The gateway's refusal: ".concat(token) : void 0);
   }
+  if (kind === "decision_field_invalid" && code4 === -32602) {
+    const field = refusedField(data?.field);
+    const reason = typeof data?.reason === "string" && FIELD_REASONS.has(data.reason) ? data.reason : void 0;
+    if (field && reason) return { ...refusal("field_invalid", message), field, reason };
+  }
   const failure2 = error48;
   if (failure2?.transportFailure === "caller_unknown" || failure2?.transportFailure === "sign_in_redirect" || failure2?.httpStatus === 401 || kind === "unauthenticated") return refusal("not_sent");
   if (kind === "caller_changed" || kind === "caller_not_current") return refusal(kind);
@@ -28412,6 +28450,17 @@ function questionSetRefusal(error48) {
   if (isDenied2(error48)) return refusal("access_denied");
   if (code4 === -32602) return refusal("not_accepted", message);
   return null;
+}
+function questionSetRefusedAnswer(set3, refusal) {
+  if (refusal?.kind !== "field_invalid" || refusal.field?.name !== "answer") return null;
+  const questionId = refusal.field.questionId;
+  if (!set3.questions.some((question) => question.id === questionId)) return null;
+  return { questionId, words: refusal.reason && QUESTION_ANSWER_REFUSAL_WORDS[refusal.reason] || QUESTION_ANSWER_REFUSED };
+}
+function sameQuestionAnswer(left, right) {
+  if (!left || !right) return left === right;
+  if (left.kind === "choice") return right.kind === "choice" && left.choiceId === right.choiceId;
+  return right.kind === "free_text" && left.text.trim() === right.text.trim();
 }
 function unavailableCapability2(error48) {
   const failure2 = error48;
@@ -28660,6 +28709,7 @@ function createQuestionSetResource(input) {
           if (refusal.kind === "access_denied") hold = { reason: "no_permission", reads: 1 };
           else if (refusal.kind === "approver_unauthenticated") hold = { reason: "sign_in", reads: 1 };
           if (hold) publish(access());
+          if (refusal.kind === "field_invalid") decisionJobs.delete(pendingId);
           setDecision(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
         }
       } finally {
@@ -28671,7 +28721,7 @@ function createQuestionSetResource(input) {
           unsettled.delete(pendingId);
           setDecision(pendingId, waiting);
         }
-        decisionJobs.delete(pendingId);
+        if (decisionJobs.get(pendingId) === job) decisionJobs.delete(pendingId);
       }
     })();
     decisionJobs.set(pendingId, job);
@@ -28760,6 +28810,9 @@ var ALERT_REFUSAL_WORDS = {
   subject_changed: "This alert changed after you opened it, so nothing was sent. Read it again, then acknowledge it.",
   not_eligible: "You are not one of the people who can acknowledge this alert, so nothing was sent. Ask an administrator if you should be.",
   not_taken: "The gateway did not take this acknowledgement, so nothing was sent. Try again; if it happens again, tell an administrator.",
+  // An acknowledgement holds nothing a person fills in: a field the
+  // gateway names in one is not theirs to correct.
+  field_invalid: "The gateway did not accept this acknowledgement, so nothing was sent. Try again; if it happens again, tell an administrator.",
   not_accepted: "The gateway did not accept this acknowledgement, so nothing was sent. Try again; if it happens again, tell an administrator.",
   approver_unauthenticated: "Only a signed-in person can acknowledge an alert, so nothing was sent. Sign in as yourself, then acknowledge it again.",
   access_denied: "You no longer have permission to acknowledge alerts here, so nothing was sent. Ask an administrator for the permission to decide, then acknowledge it again.",
@@ -29017,7 +29070,7 @@ function createAlertResource(input) {
         } else if (refusal.kind === "not_open" || refusal.kind === "expired") {
           const timedOut = refusal.kind === "not_open" && alert.deadlineAtMs !== void 0 && env2.now() >= alert.deadlineAtMs;
           remove(pendingId, timedOut ? "expired" : refusal.kind);
-        } else if (refusal.kind === "not_accepted") {
+        } else if (refusal.kind === "not_accepted" || refusal.kind === "field_invalid") {
           unsettled.set(pendingId, { phase: "refused", refusal, error: refusal.words });
         } else if (refusal.kind === "not_sent" && previous3?.phase === "failed") {
           setDecision(pendingId, previous3);
@@ -32491,6 +32544,7 @@ function FilterBar({
   chips,
   onClear,
   clearLabel = "Clear",
+  clearTestId,
   modified: modifiedProp,
   ariaLabel = "Filters",
   className,
@@ -32560,7 +32614,7 @@ function FilterBar({
         ] }) : null,
         chips?.length ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("span", { className: "cc-filterbar__chips", children: chips.map(({ key, ...chip }, index3) => /* @__PURE__ */ (0, import_jsx_runtime31.jsx)(FilterChip, { ...chip }, key ?? chip.testId ?? index3)) }) : null,
         children,
-        onClear && modified ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("button", { type: "button", className: "cc-filterbar__clear", onClick: onClear, children: clearLabel }) : null
+        onClear && modified ? /* @__PURE__ */ (0, import_jsx_runtime31.jsx)("button", { type: "button", className: "cc-filterbar__clear", "data-testid": clearTestId, onClick: onClear, children: clearLabel }) : null
       ]
     }
   );
@@ -34828,88 +34882,102 @@ var NOTICE_WORDS2 = {
 var FREE_TEXT_COUNTER_FROM = 200;
 var SOMETHING_ELSE = "Write my own reply";
 var ACTED_FOCUS_MS2 = 5e3;
-function QuestionGroup({ setId, question, answer, disabled, onChange }) {
+function QuestionGroup({ setId, question, answer, disabled, refused: refused2, onChange }) {
   const name2 = React5.useId();
   const counterId = React5.useId();
+  const refusedId = React5.useId();
   const group = React5.useRef(null);
   const freeText = answer?.kind === "free_text" ? answer.text : null;
   const bytes = freeText === null ? 0 : utf8ByteLength(freeText.trim());
   const tooLong = bytes > FREE_TEXT_MAX_BYTES;
   const counted = bytes >= FREE_TEXT_COUNTER_FROM;
   const more = question.omittedChoices ?? 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("fieldset", { ref: group, className: "cc-question", disabled, "data-testid": "question:".concat(setId, ":").concat(question.id), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("legend", { className: "cc-question__prompt", children: question.prompt }),
-    /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("div", { className: "cc-question__choices", children: [
-      question.choices.map((choice) => /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("label", { className: "cc-question__choice", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
-          "input",
+  const described = [refused2 ? refusedId : "", counted ? counterId : ""].filter(Boolean).join(" ");
+  return /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)(
+    "fieldset",
+    {
+      ref: group,
+      className: "cc-question",
+      disabled,
+      "aria-describedby": refused2 ? refusedId : void 0,
+      "data-refused": refused2 ? "true" : void 0,
+      "data-testid": "question:".concat(setId, ":").concat(question.id),
+      children: [
+        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("legend", { className: "cc-question__prompt", children: question.prompt }),
+        refused2 ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("p", { id: refusedId, className: "cc-question__refused", "data-testid": "question-refused:".concat(setId, ":").concat(question.id), children: refused2 }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("div", { className: "cc-question__choices", children: [
+          question.choices.map((choice) => /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("label", { className: "cc-question__choice", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+              "input",
+              {
+                type: "radio",
+                name: name2,
+                value: choice.id,
+                disabled,
+                checked: answer?.kind === "choice" && answer.choiceId === choice.id,
+                onChange: () => onChange({ kind: "choice", choiceId: choice.id })
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-question__label", children: choice.label }),
+            question.recommended === choice.id ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(Chip, { tone: "info", className: "cc-question__recommended", children: "Recommended" }) : null
+          ] }, choice.id)),
+          question.allowFreeText ? /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("label", { className: "cc-question__choice", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+              "input",
+              {
+                type: "radio",
+                name: name2,
+                value: "",
+                disabled,
+                checked: freeText !== null,
+                onChange: () => onChange({ kind: "free_text", text: "" })
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-question__label", children: SOMETHING_ELSE })
+          ] }) : null
+        ] }),
+        freeText !== null ? /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("div", { className: "cc-question__free", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+            "textarea",
+            {
+              className: "cc-input cc-question__free-text",
+              rows: 2,
+              value: freeText,
+              disabled,
+              "aria-label": "Your answer to: ".concat(question.prompt),
+              "aria-describedby": described || void 0,
+              "aria-invalid": tooLong || Boolean(refused2) || void 0,
+              onChange: (event) => onChange({ kind: "free_text", text: event.target.value })
+            }
+          ),
+          counted ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+            "span",
+            {
+              id: counterId,
+              className: "cc-question__count",
+              "data-tone": tooLong ? "crit" : void 0,
+              "data-testid": "question-free-count:".concat(setId, ":").concat(question.id),
+              children: "".concat(tooLong ? "Too long: " : "").concat(bytes, " of ").concat(FREE_TEXT_MAX_BYTES, " bytes")
+            }
+          ) : null
+        ] }) : null,
+        more > 0 ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("p", { className: "cc-question__more", children: "".concat(more, " more ").concat(more === 1 ? "choice is" : "choices are", " not shown.") }) : null,
+        answer && !disabled ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
+          "button",
           {
-            type: "radio",
-            name: name2,
-            value: choice.id,
-            disabled,
-            checked: answer?.kind === "choice" && answer.choiceId === choice.id,
-            onChange: () => onChange({ kind: "choice", choiceId: choice.id })
+            type: "button",
+            className: "cc-question__clear",
+            "aria-label": "Clear the answer to: ".concat(question.prompt),
+            onClick: () => {
+              onChange(void 0);
+              group.current?.querySelector("input[type='radio']")?.focus();
+            },
+            children: "Clear"
           }
-        ),
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-question__label", children: choice.label }),
-        question.recommended === choice.id ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(Chip, { tone: "info", className: "cc-question__recommended", children: "Recommended" }) : null
-      ] }, choice.id)),
-      question.allowFreeText ? /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("label", { className: "cc-question__choice", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
-          "input",
-          {
-            type: "radio",
-            name: name2,
-            value: "",
-            disabled,
-            checked: freeText !== null,
-            onChange: () => onChange({ kind: "free_text", text: "" })
-          }
-        ),
-        /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("span", { className: "cc-question__label", children: SOMETHING_ELSE })
-      ] }) : null
-    ] }),
-    freeText !== null ? /* @__PURE__ */ (0, import_jsx_runtime50.jsxs)("div", { className: "cc-question__free", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
-        "textarea",
-        {
-          className: "cc-input cc-question__free-text",
-          rows: 2,
-          value: freeText,
-          disabled,
-          "aria-label": "Your answer to: ".concat(question.prompt),
-          "aria-describedby": counted ? counterId : void 0,
-          "aria-invalid": tooLong || void 0,
-          onChange: (event) => onChange({ kind: "free_text", text: event.target.value })
-        }
-      ),
-      counted ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
-        "span",
-        {
-          id: counterId,
-          className: "cc-question__count",
-          "data-tone": tooLong ? "crit" : void 0,
-          "data-testid": "question-free-count:".concat(setId, ":").concat(question.id),
-          children: "".concat(tooLong ? "Too long: " : "").concat(bytes, " of ").concat(FREE_TEXT_MAX_BYTES, " bytes")
-        }
-      ) : null
-    ] }) : null,
-    more > 0 ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("p", { className: "cc-question__more", children: "".concat(more, " more ").concat(more === 1 ? "choice is" : "choices are", " not shown.") }) : null,
-    answer && !disabled ? /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(
-      "button",
-      {
-        type: "button",
-        className: "cc-question__clear",
-        "aria-label": "Clear the answer to: ".concat(question.prompt),
-        onClick: () => {
-          onChange(void 0);
-          group.current?.querySelector("input[type='radio']")?.focus();
-        },
-        children: "Clear"
-      }
-    ) : null
-  ] });
+        ) : null
+      ]
+    }
+  );
 }
 function AnswerSummary({ set: set3, answers, testId }) {
   return /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("dl", { className: "cc-question-set__summary", "data-testid": testId ?? "question-set-summary:".concat(set3.pendingId), children: set3.questions.map((question) => {
@@ -34920,6 +34988,9 @@ function AnswerSummary({ set: set3, answers, testId }) {
       /* @__PURE__ */ (0, import_jsx_runtime50.jsx)("dd", { className: cx("cc-question-set__sent", !answer && "is-empty"), children: words3 })
     ] }, question.id);
   }) });
+}
+function ownAnswer(answers, questionId) {
+  return Object.prototype.hasOwnProperty.call(answers, questionId) ? answers[questionId] : void 0;
 }
 function AnswerByChip({ deadlineAtMs, now: now3, testId }) {
   if (now3 < deadlineAtMs) return /* @__PURE__ */ (0, import_jsx_runtime50.jsx)(DeadlineChip, { deadlineAtMs, now: now3, testId });
@@ -34952,6 +35023,8 @@ function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decisi
   const editable2 = open && !readOnly && !partial2 && (state === "pending" || state === "failed" || state === "refused");
   const answers = questionSetAnswersOffered(set3, draft);
   const sendable = editable2 && questionSetAnswersSendable(set3, answers);
+  const named = state === "refused" ? questionSetRefusedAnswer(set3, refusal) : null;
+  const marked = named && decision?.answers && sameQuestionAnswer(ownAnswer(answers, named.questionId), ownAnswer(decision.answers, named.questionId)) ? named : null;
   const title = set3.title || "Questions from ".concat(agentName);
   const waiting = open && set3.createdAtMs !== void 0 ? formatDuration(Math.max(0, now3 - set3.createdAtMs)) : "";
   const openChat = navigation?.openAgent && agentOpenable(identity, directory) ? () => navigation.openAgent?.(identity, "chat") : null;
@@ -34967,6 +35040,16 @@ function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decisi
     if (state === "submitting" && acted !== null && Date.now() - acted < ACTED_FOCUS_MS2) sentenceRef.current?.focus();
   }, [state]);
   const cardRef = React5.useRef(null);
+  const sentHere = React5.useRef(false);
+  const markedQuestion = marked?.questionId;
+  React5.useEffect(() => {
+    if (state === "submitting") return;
+    const sent = sentHere.current;
+    sentHere.current = false;
+    if (state !== "refused" || !sent || markedQuestion === void 0) return;
+    const group = cardRef.current?.querySelector("[data-refused='true']");
+    (group?.querySelector("textarea") ?? group?.querySelector("input:checked") ?? group?.querySelector("input"))?.focus();
+  }, [state, markedQuestion]);
   const leave = React5.useRef({ slot, onLeaveFocused });
   leave.current = { slot, onLeaveFocused };
   React5.useLayoutEffect(() => () => {
@@ -35020,6 +35103,7 @@ function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decisi
           question,
           answer: answers[question.id],
           disabled: !editable2,
+          refused: marked?.questionId === question.id ? marked.words : void 0,
           onChange: (answer) => change(question.id, answer)
         },
         question.id
@@ -35036,6 +35120,7 @@ function QuestionSetCard({ set: set3, resourceStatus, readFailed = false, decisi
             "data-testid": "question-set-send:".concat(set3.pendingId),
             onClick: () => {
               actedAtMs.current = Date.now();
+              sentHere.current = true;
               void onAnswer(set3.pendingId, answers);
             },
             children: "Send answers"
@@ -51237,7 +51322,13 @@ var LAYERED = {
   maxDepth: 2,
   /** A mark's label to its right, in fixed-column layouts (Routing). */
   markLabelGap: 8,
-  minMarkRow: 24
+  minMarkRow: 24,
+  /** Between two columns of wrapped cards: no link runs there. */
+  wrapGap: 16,
+  /** Between a block's linked cards and its wrapped ones. */
+  wrapTop: 16,
+  /** Columns of wrapped cards when the layout is given no width. */
+  wrapColumns: 4
 };
 function rankItems(items, edges) {
   const ids = new Set(items.map((node2) => node2.id));
@@ -51330,12 +51421,14 @@ function orderRanks(items, edges, rank2) {
   }
   return layers.map((layer) => layer.map((node2) => node2.id));
 }
-function layoutBlock(items, edges) {
+var isCard = (node2) => node2.kind === "item" || node2.kind === "goal";
+function layoutLinked(items, edges, clearSkips) {
   if (items.length === 0) return { centres: /* @__PURE__ */ new Map(), w: 0, h: 0 };
   const rank2 = rankItems(items, edges);
   const layers = orderRanks(items, edges, rank2);
   const byId = new Map(items.map((node2) => [node2.id, node2]));
   const preds = /* @__PURE__ */ new Map();
+  const passing = /* @__PURE__ */ new Map();
   for (const edge of edges) {
     if (!byId.has(edge.from) || !byId.has(edge.to) || edge.from === edge.to) continue;
     const a2 = rank2.get(edge.from) ?? 0;
@@ -51343,19 +51436,33 @@ function layoutBlock(items, edges) {
     if (a2 === b2) continue;
     const [lo, hi] = a2 < b2 ? [edge.from, edge.to] : [edge.to, edge.from];
     (preds.get(hi) ?? preds.set(hi, []).get(hi)).push(lo);
+    if (!clearSkips) continue;
+    for (let between = Math.min(a2, b2) + 1; between < Math.max(a2, b2); between += 1) {
+      (passing.get(between) ?? passing.set(between, []).get(between)).push(lo);
+    }
   }
   const row = /* @__PURE__ */ new Map();
-  for (const layer of layers) {
+  layers.forEach((layer, r3) => {
+    const reserved = /* @__PURE__ */ new Set();
+    for (const lo of passing.get(r3) ?? []) {
+      const value = row.get(lo);
+      if (value !== void 0) reserved.add(value);
+    }
     let previous3 = -1;
     for (const id of layer) {
-      const placed = (preds.get(id) ?? []).map((pred) => row.get(pred)).filter((value2) => value2 !== void 0);
-      const desired = placed.length > 0 ? Math.round(placed.reduce((sum, value2) => sum + value2, 0) / placed.length) : previous3 + 1;
-      const value = Math.max(desired, previous3 + 1);
+      let placed = (preds.get(id) ?? []).filter((pred) => row.has(pred));
+      if (clearSkips && placed.length > 1) {
+        let far = Number.POSITIVE_INFINITY;
+        for (const pred of placed) far = Math.min(far, rank2.get(pred) ?? 0);
+        placed = placed.filter((pred) => (rank2.get(pred) ?? 0) === far);
+      }
+      const desired = placed.length > 0 ? Math.round(placed.reduce((sum, pred) => sum + row.get(pred), 0) / placed.length) : previous3 + 1;
+      let value = Math.max(desired, previous3 + 1);
+      while (reserved.has(value)) value += 1;
       row.set(id, value);
       previous3 = value;
     }
-  }
-  const isCard = (node2) => node2.kind === "item" || node2.kind === "goal";
+  });
   const colWidth = layers.map(
     (layer) => Math.max(0, ...layer.map((id) => {
       const node2 = byId.get(id);
@@ -51383,6 +51490,41 @@ function layoutBlock(items, edges) {
     }
   });
   return { centres, w: x3, h: (maxRow + 1) * rowHeight + maxRow * LAYERED.rowGap };
+}
+function layoutBlock(items, edges, wrapWidth, clearSkips) {
+  if (items.length === 0) return { centres: /* @__PURE__ */ new Map(), w: 0, h: 0 };
+  if (wrapWidth === null) return layoutLinked(items, edges, clearSkips);
+  const ids = new Set(items.map((node2) => node2.id));
+  const linked = /* @__PURE__ */ new Set();
+  for (const edge of edges) {
+    if (edge.from === edge.to || !ids.has(edge.from) || !ids.has(edge.to)) continue;
+    linked.add(edge.from);
+    linked.add(edge.to);
+  }
+  const stays = (node2) => linked.has(node2.id) || !isCard(node2) || typeof node2.rank === "number";
+  const loose = items.filter((node2) => !stays(node2)).sort(compareNodes);
+  const block = layoutLinked(items.filter(stays), edges, clearSkips);
+  if (loose.length === 0) return block;
+  const cellW = Math.max(...loose.map((node2) => node2.w));
+  const cellH = Math.max(LAYERED.minMarkRow, ...loose.map((node2) => node2.h));
+  const columns = Math.max(1, Math.floor((wrapWidth + LAYERED.wrapGap) / (cellW + LAYERED.wrapGap)));
+  const top = block.h > 0 ? block.h + LAYERED.wrapTop : 0;
+  const centres = new Map(block.centres);
+  loose.forEach((node2, index3) => {
+    const column = index3 % columns;
+    const line = Math.floor(index3 / columns);
+    centres.set(node2.id, {
+      x: column * (cellW + LAYERED.wrapGap) + node2.w / 2,
+      y: top + line * (cellH + LAYERED.rowGap) + cellH / 2
+    });
+  });
+  const across = Math.min(columns, loose.length);
+  const lines = Math.ceil(loose.length / columns);
+  return {
+    centres,
+    w: Math.max(block.w, across * cellW + (across - 1) * LAYERED.wrapGap),
+    h: top + lines * cellH + (lines - 1) * LAYERED.rowGap
+  };
 }
 function routeBetween(from, to) {
   const fx0 = from.x - from.w / 2;
@@ -51417,6 +51559,12 @@ function layoutLayered(nodes, edges, frames, options) {
   if (nodes.length === 0) return layout;
   const header = frameHeaderHeight(options.density);
   const card = itemCardSize(options.density);
+  const clearSkips = options.clearSkippedRows === true;
+  const wrapWidthAt = (depth) => {
+    if (!options.wrapLoose) return null;
+    if (!(options.width > 0)) return LAYERED.wrapColumns * card.w + (LAYERED.wrapColumns - 1) * LAYERED.wrapGap;
+    return Math.max(card.w, options.width - 2 * LAYERED.padX * depth);
+  };
   const inputs = /* @__PURE__ */ new Map();
   frames.forEach((frame2) => {
     if (!inputs.has(frame2.id)) inputs.set(frame2.id, frame2);
@@ -51526,7 +51674,7 @@ function layoutLayered(nodes, edges, frames, options) {
         }
       };
     }
-    const block = layoutBlock(tree.items, edges);
+    const block = layoutBlock(tree.items, edges, wrapWidthAt(tree.depth), clearSkips);
     const children = tree.children.map(measureFrame);
     const contentW = Math.max(block.w, ...children.map((child) => child.w), card.w);
     const childrenH = children.reduce((sum, child) => sum + child.h, 0) + Math.max(0, children.length - 1) * LAYERED.nestedGap;
@@ -51567,7 +51715,7 @@ function layoutLayered(nodes, edges, frames, options) {
       }
     };
   };
-  const rootBlock = layoutBlock(rootItems, edges);
+  const rootBlock = layoutBlock(rootItems, edges, wrapWidthAt(0), clearSkips);
   const measured2 = roots.map(measureFrame);
   const width = Math.max(rootBlock.w, ...measured2.map((frame2) => frame2.w), measured2.length > 0 && options.width > 0 ? options.width : 0);
   let y4 = LAYERED.pad;
@@ -51755,7 +51903,13 @@ function computeGraphLayout(input) {
   const nodes = toLayoutNodes(input.nodes, density, input.measure);
   const edges = toLayoutEdges(input.edges);
   const lanes = (input.lanes ?? []).map((lane) => ({ id: lane.id, label: lane.label }));
-  const options = { width: input.width ?? 0, height: input.height ?? 0, density };
+  const options = {
+    width: input.width ?? 0,
+    height: input.height ?? 0,
+    density,
+    wrapLoose: input.wrapLoose,
+    clearSkippedRows: input.clearSkippedRows
+  };
   const kind = effectiveLayoutKind(input.layout, nodes.length);
   switch (kind) {
     case "lanes":
@@ -53759,6 +53913,8 @@ var GraphView = import_react48.default.forwardRef(function GraphView2(props, ref
     layout: layoutKind,
     lanes,
     frames,
+    wrapLoose = false,
+    clearSkippedRows = false,
     center,
     density = "comfortable",
     hoverHighlight = "neighbours",
@@ -53859,7 +54015,9 @@ var GraphView = import_react48.default.forwardRef(function GraphView2(props, ref
       width: layoutWidth,
       // Lanes share the height the fit leaves them (clear of the chrome).
       height: kind === "lanes" && size.height > 0 ? Math.max(120, size.height - ZOOM.pad - fitBottom) : layoutHeight,
-      measure: measures.label
+      measure: measures.label,
+      wrapLoose,
+      clearSkippedRows
     };
     const first = computeGraphLayout(input);
     if (kind === "lanes" && first.bounds.h > 0 && size.height > 0) {
@@ -53871,7 +54029,7 @@ var GraphView = import_react48.default.forwardRef(function GraphView2(props, ref
       if (fitScale < 0.98) return computeGraphLayout({ ...input, width: layoutWidth / fitScale });
     }
     return first;
-  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, settled, size.height, fitPad, fitBottom]);
+  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, settled, size.height, fitPad, fitBottom, wrapLoose, clearSkippedRows]);
   const layoutRef = import_react48.default.useRef(layout);
   layoutRef.current = layout;
   import_react48.default.useEffect(() => {
@@ -54011,6 +54169,16 @@ var GraphView = import_react48.default.forwardRef(function GraphView2(props, ref
     userMovedRef.current = false;
     setViewport(fitRef.current, false);
   }, [setViewport]);
+  const fitBoundsRef = import_react48.default.useRef(fitBounds);
+  fitBoundsRef.current = fitBounds;
+  const fitMinScale = limits.minScale;
+  const fitAll = import_react48.default.useCallback(() => {
+    if (size.width <= 0) return;
+    const pad4 = { top: fitPad, right: fitPad, bottom: fitBottom, left: fitPad };
+    const whole = fitViewport(fitBoundsRef.current, size.width, size.height, { minScale: ZOOM.min, maxScale: 1 }, pad4);
+    if (whole.scale >= fitMinScale) doFit();
+    else setViewport(whole, true);
+  }, [setViewport, doFit, size.width, size.height, fitPad, fitBottom, fitMinScale]);
   const [labelScale, setLabelScale] = import_react48.default.useState(viewport.scale);
   import_react48.default.useEffect(() => {
     if (viewport.scale === labelScale) return void 0;
@@ -54334,12 +54502,13 @@ var GraphView = import_react48.default.forwardRef(function GraphView2(props, ref
   }, [setViewport, size.width, size.height, fitBottom]);
   import_react48.default.useImperativeHandle(ref, () => ({
     fit: doFit,
+    fitAll,
     fitTo,
     zoomBy,
     reveal,
     focusNode,
     viewport: () => viewportRef.current
-  }), [doFit, fitTo, zoomBy, reveal, focusNode]);
+  }), [doFit, fitAll, fitTo, zoomBy, reveal, focusNode]);
   const onZoom = (action) => {
     if (action === "in") zoomBy(ZOOM.buttonStep);
     else if (action === "out") zoomBy(1 / ZOOM.buttonStep);
@@ -54484,6 +54653,14 @@ var GraphView = import_react48.default.forwardRef(function GraphView2(props, ref
       if (mode === "off" || mode === "pinch" && !event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
       const rect = element3.getBoundingClientRect();
+      if (mode === "scroll" && !event.ctrlKey && !event.metaKey) {
+        const { dx, dy } = wheelPixels(event);
+        const sideways = event.shiftKey && Math.abs(dx) < Math.abs(dy);
+        const moveX = sideways ? dy : dx;
+        const moveY = sideways ? 0 : dy;
+        setViewport((current) => ({ ...current, tx: current.tx - moveX, ty: current.ty - moveY }), true);
+        return;
+      }
       if (event.shiftKey && mode === "always") {
         const { dx, dy } = wheelPixels(event);
         const delta = Math.abs(dx) > Math.abs(dy) ? dx : dy;
@@ -58079,8 +58256,8 @@ function agentDirectoryBehindDoor(base, doorMobId, table4) {
     lookup(key) {
       const trimmed = typeof key === "string" ? key.trim() : "";
       if (!trimmed) return void 0;
-      const own8 = base.lookup(trimmed);
-      if (own8 && behind(own8.id)) return own8;
+      const own7 = base.lookup(trimmed);
+      if (own7 && behind(own7.id)) return own7;
       const keyed = memberRowKey({ mob_id: doorMobId, identity: trimmed }, table4);
       const member = keyed ? base.lookup(keyed) : void 0;
       return member && behind(member.id) ? member : void 0;
@@ -58361,6 +58538,7 @@ function workGraphBlockedByText(titles) {
   if (titles.length === 0) return "";
   return titles.length > 1 ? "Blocked by ".concat(titles[0], " and ").concat(plural(titles.length - 1, "other")) : "Blocked by ".concat(titles[0]);
 }
+var WORKGRAPH_WAITS_UNSEEN_TEXT = "Waits on an item that is not shown";
 function linkId(kind, from, to) {
   return "".concat(kind, ":").concat(from, ":").concat(to);
 }
@@ -58481,6 +58659,8 @@ function workGraphCriticalPath(order2, byId, edges) {
 }
 function buildWorkGraphModel(input) {
   const now3 = input.now ?? Date.now();
+  const captured = input.capturedAt ? Date.parse(input.capturedAt) : Number.NaN;
+  const readAt = Number.isFinite(captured) ? captured : now3;
   const byId = /* @__PURE__ */ new Map();
   for (const item of input.items) {
     if (typeof item.id === "string" && item.id) byId.set(item.id, item);
@@ -58598,6 +58778,7 @@ function buildWorkGraphModel(input) {
     const ownFrame = frameId === id;
     const breadcrumb = !ownFrame && parentId && parentId !== frameId ? byId.get(parentId)?.title || "Untitled work item" : null;
     const ready = readySet ? readySet.has(id) && unresolvedBlockerIds.length === 0 && storedBlockerCount(item) === 0 : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), now3);
+    const waitsUnseen = readySet !== null && status === "open" && !readySet.has(id) && clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), readAt);
     items.set(id, {
       id,
       item,
@@ -58616,6 +58797,7 @@ function buildWorkGraphModel(input) {
       unresolvedBlockerIds,
       dependentIds: dependentsOf.get(id) ?? [],
       ready,
+      waitsUnseen,
       critical: criticalSet.has(id),
       bindings: bindingsOf.get(id) ?? []
     });
@@ -58741,7 +58923,9 @@ function buildWorkGraphModel(input) {
     criticalPath: critical,
     counts,
     readySource: readySet ? "server" : "client",
-    invalidCount
+    invalidCount,
+    finishedHeld: input.finishedHeld !== false,
+    liveComplete: input.liveComplete !== false
   };
 }
 function workGraphBlockedFoot(model) {
@@ -58759,7 +58943,7 @@ function workGraphBlockedFoot(model) {
 }
 function workGraphCardMeta(entry, model, options) {
   const priority = entry.item.priority === "high" || entry.item.priority === "low" ? humanizeEnum(entry.item.priority) : "";
-  const blockedBy = entry.unresolvedBlockerIds.length > 0 && !isWorkGraphTerminal(entry.status) ? workGraphBlockedByText(entry.unresolvedBlockerIds.map((id) => model.items.get(id)?.title ?? "an item outside this view")) : "";
+  const blockedBy = entry.unresolvedBlockerIds.length > 0 && !isWorkGraphTerminal(entry.status) ? workGraphBlockedByText(entry.unresolvedBlockerIds.map((id) => model.items.get(id)?.title ?? "an item outside this view")) : entry.waitsUnseen ? WORKGRAPH_WAITS_UNSEEN_TEXT : "";
   const owner = workGraphItemOwner(entry.item, options.directory);
   let who;
   if (entry.status === "completed") {
@@ -58767,12 +58951,13 @@ function workGraphCardMeta(entry, model, options) {
     who = by ? "Done by ".concat(by) : "Done";
   } else if (owner) who = owner.name;
   else who = isWorkGraphTerminal(entry.status) ? workGraphStatusWord(entry.status) : "Unassigned";
+  const under = options.under === void 0 ? entry.breadcrumb : options.under;
   return joinMeta(
     priority,
     blockedBy,
     who,
     !blockedBy && entry.ready ? "Ready" : "",
-    entry.breadcrumb ? "Under ".concat(entry.breadcrumb) : "",
+    under ? "Under ".concat(under) : "",
     workGraphAge(entry.item.created_at, options.now)
   );
 }
@@ -58782,7 +58967,14 @@ function hoverText(entry, ownerName) {
   if (entry.item.description) lines.push(entry.item.description);
   return lines.join("\n");
 }
-function workGraphProgressText(progress) {
+function workGraphProgressOpen(progress) {
+  return Math.max(0, progress.total - progress.completed - progress.failed);
+}
+function workGraphProgressText(progress, finishedHeld = true) {
+  if (!finishedHeld) {
+    const open = workGraphProgressOpen(progress);
+    return open > 0 ? "".concat(open, " open") : "No open items";
+  }
   return progress.total > 0 ? "".concat(progress.completed, " of ").concat(progress.total, " done") : "No items yet";
 }
 function workGraphBindingTrailer(bindings, directory, now3) {
@@ -58796,10 +58988,121 @@ function workGraphBindingTrailer(bindings, directory, now3) {
   const text18 = joinMeta(target?.name ?? "", paused ? workGraphBindingStateText(live, now3) : workGraphModeWord(live.mode));
   return text18 ? { text: text18, ...target?.name ? { avatar: agentInitial(target.name) } : {} } : null;
 }
-function buildWorkGraphGraph(model, options = {}) {
+function drawPriority(entry, selectedId) {
+  if (entry.id === selectedId) return 0;
+  if (entry.frameId === entry.id) return 1;
+  if (entry.status === "in_progress") return 2;
+  if (entry.status === "blocked") return 3;
+  if (entry.critical) return 4;
+  if (isWorkGraphTerminal(entry.status)) return 7;
+  return entry.ready ? 5 : 6;
+}
+function frameKeyOf(entry) {
+  if (!entry) return "";
+  return entry.frameId === entry.id ? entry.id : entry.frameId ?? "";
+}
+function vizEdge(model, link3, critical) {
+  const fromTitle = model.items.get(link3.from)?.title ?? "";
+  const toTitle = model.items.get(link3.to)?.title ?? "";
+  const word = workGraphEdgeWord(link3.kind);
+  return {
+    id: link3.id,
+    from: link3.from,
+    to: link3.to,
+    relation: link3.relation,
+    directed: link3.relation === "blocks" || link3.kind === "supersedes" || link3.kind === "derived_from",
+    label: word,
+    title: link3.relation === "parent" ? "".concat(fromTitle, " is also under ").concat(toTitle) : "".concat(fromTitle, " ").concat(word, " ").concat(toTitle),
+    className: "workgraph-graph__edge is-".concat(link3.kind).concat(critical.has(link3.id) ? " is-critical" : ""),
+    attributes: { "data-kind": link3.kind }
+  };
+}
+function buildWorkGraphFocus(model, focusId, options) {
+  const focusEntry = model.items.get(focusId);
+  if (!focusEntry) return null;
   const now3 = options.now ?? Date.now();
   const cap3 = options.cap ?? WORKGRAPH_GRAPH_NODE_CAP;
-  const lod = model.items.size >= WORKGRAPH_LARGE_ITEM_COUNT;
+  const selectedId = options.selectedId ?? null;
+  const walk = (next) => {
+    const found = [];
+    const seen = /* @__PURE__ */ new Set([focusId]);
+    const queue = [focusId];
+    for (let index3 = 0; index3 < queue.length; index3 += 1) {
+      for (const id of next(model.items.get(queue[index3]))) {
+        if (seen.has(id) || !model.items.has(id)) continue;
+        seen.add(id);
+        found.push(id);
+        queue.push(id);
+      }
+    }
+    return found;
+  };
+  const blockers = walk((entry) => entry.blockerIds);
+  const dependents = walk((entry) => entry.dependentIds);
+  const chain = /* @__PURE__ */ new Set([focusId, ...blockers, ...dependents]);
+  const beside = [];
+  for (const link3 of model.links) {
+    if (link3.relation === "blocks") continue;
+    const other = link3.from === focusId ? link3.to : link3.to === focusId ? link3.from : null;
+    if (other && !chain.has(other) && !beside.includes(other)) beside.push(other);
+  }
+  const wanted = [focusId, ...blockers, ...dependents, ...beside];
+  const drawnIds = new Set(wanted.slice(0, Math.max(1, cap3)));
+  if (selectedId && wanted.includes(selectedId)) drawnIds.add(selectedId);
+  const position3 = new Map(model.order.map((id, index3) => [id, index3]));
+  const drawn = [...drawnIds].map((id) => model.items.get(id)).sort((a2, b2) => (position3.get(a2.id) ?? 0) - (position3.get(b2.id) ?? 0));
+  const nodes = drawn.map((entry, index3) => {
+    const owner = workGraphItemOwner(entry.item, options.directory);
+    const statusWord2 = workGraphStatusWord(entry.status);
+    const goal = entry.goalId && entry.goalId !== entry.id ? model.items.get(entry.goalId)?.title ?? null : null;
+    return {
+      id: entry.id,
+      kind: "item",
+      label: entry.title,
+      sublabel: workGraphCardMeta(entry, model, { directory: options.directory, now: now3, doneBy: options.doneBy, under: goal }),
+      order: index3,
+      tone: statusTone(entry.status),
+      status: entry.status,
+      statusLabel: statusWord2,
+      avatar: owner && !isWorkGraphTerminal(entry.status) ? agentInitial(owner.name) : void 0,
+      className: "is-".concat(entry.status).concat(entry.id === selectedId ? " is-selected" : "").concat(entry.critical ? " is-critical" : "").concat(entry.id === focusId ? " is-focus" : ""),
+      attributes: { "data-item-id": entry.id, "data-status": entry.status, "data-focus": entry.id === focusId ? "true" : void 0 },
+      ariaLabel: "".concat(entry.title, ", ").concat(statusWord2),
+      title: hoverText(entry, owner?.name ?? ""),
+      data: { bound: entry.bindings.length > 0, critical: entry.critical }
+    };
+  });
+  const critical = new Set(model.criticalPath.edgeIds);
+  const edges = [];
+  for (const link3 of model.links) {
+    if (!drawnIds.has(link3.from) || !drawnIds.has(link3.to)) continue;
+    if (link3.relation !== "blocks" && link3.from !== focusId && link3.to !== focusId) continue;
+    edges.push(vizEdge(model, link3, critical));
+  }
+  const pathNodes = model.criticalPath.itemIds.filter((id) => drawnIds.has(id));
+  const pathEdges = model.criticalPath.edgeIds.filter((id) => edges.some((edge) => edge.id === id));
+  return {
+    nodes,
+    edges,
+    frames: [],
+    accentPath: options.highlightCriticalPath && pathNodes.length > 0 ? { nodes: pathNodes, edges: pathEdges } : null,
+    lod: false,
+    notDrawn: wanted.length - drawnIds.size,
+    hiddenCancelled: 0,
+    edgeLabels: edges.length > WORKGRAPH_EDGE_LABEL_LIMIT ? "hover" : "always",
+    crossFrameHidden: 0,
+    focus: { id: focusId, title: focusEntry.title, blockers: blockers.length, dependents: dependents.length }
+  };
+}
+function buildWorkGraphGraph(model, options = {}) {
+  if (options.focusId) {
+    const focused = buildWorkGraphFocus(model, options.focusId, options);
+    if (focused) return focused;
+  }
+  const now3 = options.now ?? Date.now();
+  const cap3 = options.cap ?? WORKGRAPH_GRAPH_NODE_CAP;
+  const filtered = options.visible !== void 0;
+  const lod = !filtered && model.items.size >= WORKGRAPH_LARGE_ITEM_COUNT;
   const selectedId = options.selectedId ?? null;
   const frameById = new Map(model.frames.map((frame2) => [frame2.id, frame2]));
   const holdsSelection = /* @__PURE__ */ new Set();
@@ -58810,7 +59113,9 @@ function buildWorkGraphGraph(model, options = {}) {
   }
   const collapsedFrames = /* @__PURE__ */ new Set();
   for (const frame2 of model.frames) {
-    if (frame2.state === "done" && (lod || !options.showDone) && !holdsSelection.has(frame2.id)) collapsedFrames.add(frame2.id);
+    if (frame2.state !== "done" || holdsSelection.has(frame2.id)) continue;
+    const open = filtered ? options.openedGoals?.has(frame2.id) === true : !lod && options.showDone === true;
+    if (!open) collapsedFrames.add(frame2.id);
   }
   const folded = (frameId) => {
     for (let current = frameId; current; current = frameById.get(current)?.parentFrameId ?? null) {
@@ -58829,6 +59134,10 @@ function buildWorkGraphGraph(model, options = {}) {
   for (const id of model.order) {
     const entry = model.items.get(id);
     const header = entry.frameId === entry.id;
+    if (filtered) {
+      if (options.visible.has(id) || id === selectedId) candidates.push(entry);
+      continue;
+    }
     if (!header && entry.status === "cancelled" && !options.showCancelled && id !== selectedId) {
       hiddenCancelled += 1;
       continue;
@@ -58841,14 +59150,18 @@ function buildWorkGraphGraph(model, options = {}) {
     candidates.push(entry);
   }
   const frameRank = new Map(model.frames.map((frame2, index3) => [frame2.id, index3]));
-  candidates.sort((a2, b2) => {
-    const aHeader = a2.frameId === a2.id ? 0 : 1;
-    const bHeader = b2.frameId === b2.id ? 0 : 1;
-    if (aHeader !== bHeader) return aHeader - bHeader;
-    const aFrame = frameRank.get(a2.frameId ?? "") ?? Number.MAX_SAFE_INTEGER;
-    const bFrame = frameRank.get(b2.frameId ?? "") ?? Number.MAX_SAFE_INTEGER;
-    return aFrame - bFrame;
-  });
+  const position3 = new Map(model.order.map((id, index3) => [id, index3]));
+  const frameOrder = (entry) => frameRank.get(entry.frameId ?? "") ?? Number.MAX_SAFE_INTEGER;
+  if (filtered) {
+    candidates.sort((a2, b2) => drawPriority(a2, selectedId) - drawPriority(b2, selectedId) || (position3.get(a2.id) ?? 0) - (position3.get(b2.id) ?? 0));
+  } else {
+    candidates.sort((a2, b2) => {
+      const aHeader = a2.frameId === a2.id ? 0 : 1;
+      const bHeader = b2.frameId === b2.id ? 0 : 1;
+      if (aHeader !== bHeader) return aHeader - bHeader;
+      return frameOrder(a2) - frameOrder(b2);
+    });
+  }
   let drawn = candidates;
   let capped = 0;
   const visibleCount = (list5) => list5.filter((entry) => !inCollapsed(entry)).length;
@@ -58867,6 +59180,26 @@ function buildWorkGraphGraph(model, options = {}) {
     drawn = kept;
   }
   const drawnIds = new Set(drawn.map((entry) => entry.id));
+  const critical = new Set(model.criticalPath.edgeIds);
+  const edges = [];
+  const crossLinks = /* @__PURE__ */ new Map();
+  let crossFrameHidden = 0;
+  for (const link3 of model.links) {
+    if (!drawnIds.has(link3.from) || !drawnIds.has(link3.to)) continue;
+    const from = model.items.get(link3.from);
+    const to = model.items.get(link3.to);
+    const crosses = frameKeyOf(from) !== frameKeyOf(to);
+    const wanted = options.crossFrameLinks === "all" || link3.from === selectedId || link3.to === selectedId;
+    if (crosses && !wanted) {
+      if (!(from && inCollapsed(from)) && !(to && inCollapsed(to))) {
+        crossLinks.set(link3.from, (crossLinks.get(link3.from) ?? 0) + 1);
+        crossLinks.set(link3.to, (crossLinks.get(link3.to) ?? 0) + 1);
+      }
+      crossFrameHidden += 1;
+      continue;
+    }
+    edges.push(vizEdge(model, link3, critical));
+  }
   const bound = (entry) => entry.bindings.length > 0;
   const nodes = drawn.map((entry, index3) => {
     const header = entry.frameId === entry.id;
@@ -58875,9 +59208,14 @@ function buildWorkGraphGraph(model, options = {}) {
     const frameGoal = header ? frameById.get(entry.id)?.parentFrameId ?? null : entry.frameId;
     const progress = header ? frameById.get(entry.id)?.progress : void 0;
     const trailing = header ? workGraphBindingTrailer(entry.bindings, options.directory, now3) : null;
+    const links = crossLinks.get(entry.id) ?? 0;
     return {
-      ...progress && progress.total > 0 ? { progress: { done: progress.completed, inProgress: progress.inProgress, blocked: progress.blocked, total: progress.total } } : {},
+      // The ring says how much of a goal is done: only with the finished
+      // items held.
+      ...progress && progress.total > 0 && model.finishedHeld ? { progress: { done: progress.completed, inProgress: progress.inProgress, blocked: progress.blocked, total: progress.total } } : {},
       ...trailing ? { trailing } : {},
+      // Kept only to place a selected item: quiet.
+      ...options.context?.has(entry.id) && entry.id !== selectedId ? { dim: true } : {},
       id: entry.id,
       kind: header ? "goal" : "item",
       label: entry.title,
@@ -58894,9 +59232,9 @@ function buildWorkGraphGraph(model, options = {}) {
         "data-status": entry.status,
         "data-goal-id": frameGoal && frameGoal !== WORKGRAPH_OTHER_FRAME_ID ? frameGoal : void 0
       },
-      ariaLabel: "".concat(entry.title, ", ").concat(statusWord2),
+      ariaLabel: links > 0 ? "".concat(entry.title, ", ").concat(statusWord2, ", ").concat(plural(links, "link"), " to other goals") : "".concat(entry.title, ", ").concat(statusWord2),
       title: hoverText(entry, owner?.name ?? ""),
-      data: { bound: bound(entry), critical: entry.critical }
+      data: { bound: bound(entry), critical: entry.critical, ...links > 0 ? { crossLinks: links } : {} }
     };
   });
   const frames = model.frames.filter((frame2) => frame2.goalId === null ? frame2.itemIds.some((id) => drawnIds.has(id)) : drawnIds.has(frame2.id)).map((frame2, index3) => {
@@ -58905,9 +59243,9 @@ function buildWorkGraphGraph(model, options = {}) {
       id: frame2.id,
       label: frame2.label,
       meta: joinMeta(
-        workGraphProgressText(frame2.progress),
+        workGraphProgressText(frame2.progress, model.finishedHeld),
         hidden > 0 ? "+".concat(hidden, " ").concat(hidden === 1 ? "item" : "items") : "",
-        // A folded goal says so: "Show done goals" in the menu opens it.
+        // A folded goal says so: double-click its header to open it.
         collapsedFrames.has(frame2.id) ? "collapsed" : ""
       ),
       parent: frame2.parentFrameId ?? void 0,
@@ -58917,25 +59255,6 @@ function buildWorkGraphGraph(model, options = {}) {
       attributes: { "data-goal-id": frame2.goalId ?? void 0, "data-frame-state": frame2.state }
     };
   });
-  const critical = new Set(model.criticalPath.edgeIds);
-  const edges = [];
-  for (const link3 of model.links) {
-    if (!drawnIds.has(link3.from) || !drawnIds.has(link3.to)) continue;
-    const fromTitle = model.items.get(link3.from)?.title ?? "";
-    const toTitle = model.items.get(link3.to)?.title ?? "";
-    const word = workGraphEdgeWord(link3.kind);
-    edges.push({
-      id: link3.id,
-      from: link3.from,
-      to: link3.to,
-      relation: link3.relation,
-      directed: link3.relation === "blocks" || link3.kind === "supersedes" || link3.kind === "derived_from",
-      label: word,
-      title: link3.relation === "parent" ? "".concat(fromTitle, " is also under ").concat(toTitle) : "".concat(fromTitle, " ").concat(word, " ").concat(toTitle),
-      className: "workgraph-graph__edge is-".concat(link3.kind).concat(critical.has(link3.id) ? " is-critical" : ""),
-      attributes: { "data-kind": link3.kind }
-    });
-  }
   const pathNodes = model.criticalPath.itemIds.filter((id) => drawnIds.has(id));
   const pathEdges = model.criticalPath.edgeIds.filter((id) => edges.some((edge) => edge.id === id));
   const accentPath = options.highlightCriticalPath && pathNodes.length > 0 ? { nodes: pathNodes, edges: pathEdges } : null;
@@ -58946,10 +59265,13 @@ function buildWorkGraphGraph(model, options = {}) {
     edges,
     frames,
     accentPath,
-    lod,
+    // With filters, the level of detail is the cap: it says when it cut.
+    lod: filtered ? capped > 0 : lod,
     notDrawn,
     hiddenCancelled,
-    edgeLabels: edges.length > WORKGRAPH_EDGE_LABEL_LIMIT ? "hover" : "always"
+    edgeLabels: edges.length > WORKGRAPH_EDGE_LABEL_LIMIT ? "hover" : "always",
+    crossFrameHidden,
+    focus: null
   };
 }
 function workGraphDefaultView(width, itemCount) {
@@ -65468,13 +65790,13 @@ function createHttpConsoleTransport2({
     },
     subscribeTimeline: (input, onFrame, options) => {
       const door = doorOf(input.identity);
-      const own8 = door?.mobId ? input.identity?.trim() : void 0;
+      const own7 = door?.mobId ? input.identity?.trim() : void 0;
       return subscribeTimelineEvents2(
         baseUrl,
-        own8 ? { ...input, identity: void 0, everyMob: () => mobs.enabled } : { ...input, everyMob: door ? false : () => mobs.enabled },
+        own7 ? { ...input, identity: void 0, everyMob: () => mobs.enabled } : { ...input, everyMob: door ? false : () => mobs.enabled },
         (frame2) => {
           const keyed = mobs.frame(frame2);
-          if (keyed && (!own8 || keyed.identity === own8)) onFrame(keyed);
+          if (keyed && (!own7 || keyed.identity === own7)) onFrame(keyed);
         },
         { signal: input.signal, onTransportState: input.onTransportState, ...options }
       );
@@ -65536,8 +65858,8 @@ function createHttpConsoleTransport2({
       if (aboutDoor?.mobId) doors.add(aboutDoor.mobId);
       let behindTheLaunchDoor = aboutDoor !== null && aboutDoor.mobId === null;
       for (const member of members) {
-        const own8 = mobs.door(member).mobId;
-        if (own8) doors.add(own8);
+        const own7 = mobs.door(member).mobId;
+        if (own7) doors.add(own7);
         else if (aboutDoor?.mobId ? memberMobId(member, mobs.table) !== null : mobs.behindTheLaunchDoor(member)) behindTheLaunchDoor = true;
       }
       if (params.mob_id === void 0 && (doors.size > 1 || doors.size === 1 && behindTheLaunchDoor)) {
@@ -65554,8 +65876,8 @@ function createHttpConsoleTransport2({
       const doorMob = params.mob_id === void 0 ? aboutDoor?.mobId ?? [...doors][0] ?? null : null;
       if (doorMob) {
         const asTheDoorKnowsIt = (name2) => {
-          const own8 = mobs.door(name2);
-          return own8.mobId === doorMob ? own8.identity : name2;
+          const own7 = mobs.door(name2);
+          return own7.mobId === doorMob ? own7.identity : name2;
         };
         for (const path2 of memberPaths) params = mapAtPath(params, path2, asTheDoorKnowsIt);
         params = { ...params, ...mobIdParam2(doorMob) };
@@ -66013,6 +66335,299 @@ function workGraphClaimOwnedBy(item, principal) {
 function workGraphMayRelease(item, caller) {
   if (!item.claim) return false;
   return workGraphClaimOwnedBy(item, caller.principal) || Boolean(caller.principal) && caller.canAdminister === true;
+}
+
+// src/lib/workgraph-read.ts
+var FINISHED = /* @__PURE__ */ new Set(["completed", "cancelled", "failed"]);
+function cutOf(snapshot, limit) {
+  if (typeof snapshot?.truncated === "boolean") return snapshot.truncated;
+  return (snapshot?.items?.length ?? 0) >= limit;
+}
+async function readWorkGraphWorkingSet(read, limit) {
+  const live = await read({ limit });
+  const items = live?.items ?? [];
+  const truncated = cutOf(live, limit);
+  return {
+    items,
+    edges: live?.edges ?? [],
+    attention: live?.attention ?? [],
+    readyItemIds: Array.isArray(live?.ready_item_ids) ? live.ready_item_ids : null,
+    capturedAt: live?.captured_at ?? null,
+    eventHighWaterMark: live?.event_high_water_mark,
+    truncated,
+    total: null,
+    liveTotal: typeof live?.total_items === "number" ? live.total_items : truncated ? null : items.length,
+    liveComplete: !truncated,
+    finishedHeld: false
+  };
+}
+async function readWorkGraphLedger(read, limit) {
+  const first = await read({ include_terminal: true, limit });
+  const items = first?.items ?? [];
+  const truncated = cutOf(first, limit);
+  const total = typeof first?.total_items === "number" ? first.total_items : null;
+  const base = {
+    capturedAt: first?.captured_at ?? null,
+    eventHighWaterMark: first?.event_high_water_mark,
+    truncated,
+    total,
+    finishedHeld: true
+  };
+  if (!truncated) {
+    return {
+      ...base,
+      items,
+      edges: first?.edges ?? [],
+      attention: first?.attention ?? [],
+      readyItemIds: Array.isArray(first?.ready_item_ids) ? first.ready_item_ids : null,
+      liveTotal: items.filter((item) => !FINISHED.has(item.status || "open")).length,
+      liveComplete: true
+    };
+  }
+  const live = await read({ limit });
+  const liveItems = live?.items ?? [];
+  const liveIds = new Set(liveItems.map((item) => item.id).filter((id) => typeof id === "string" && id !== ""));
+  const joined = [...items.filter((item) => !item.id || !liveIds.has(item.id)), ...liveItems];
+  const edgeKey3 = (edge) => "".concat(edge.kind ?? "", "\0").concat(edge.from_id ?? "", "\0").concat(edge.to_id ?? "");
+  const edges = /* @__PURE__ */ new Map();
+  for (const edge of [...first?.edges ?? [], ...live?.edges ?? []]) edges.set(edgeKey3(edge), edge);
+  const attention2 = /* @__PURE__ */ new Map();
+  let unnamed = 0;
+  for (const binding of [...first?.attention ?? [], ...live?.attention ?? []]) {
+    attention2.set(binding.binding_id || "unnamed-".concat(unnamed++), binding);
+  }
+  const firstReady = Array.isArray(first?.ready_item_ids) ? first.ready_item_ids : null;
+  const liveReady = Array.isArray(live?.ready_item_ids) ? live.ready_item_ids : null;
+  const readyItemIds = firstReady || liveReady ? [...(firstReady ?? []).filter((id) => !liveIds.has(id)), ...liveReady ?? []] : null;
+  return {
+    ...base,
+    items: joined,
+    edges: [...edges.values()],
+    attention: [...attention2.values()],
+    readyItemIds,
+    capturedAt: live?.captured_at ?? base.capturedAt,
+    eventHighWaterMark: typeof live?.event_high_water_mark === "number" ? live.event_high_water_mark : base.eventHighWaterMark,
+    liveTotal: typeof live?.total_items === "number" ? live.total_items : null,
+    liveComplete: !cutOf(live, limit)
+  };
+}
+async function readWorkGraphFinishedCounts(read, liveTotal) {
+  if (liveTotal === null) return null;
+  const all2 = await read({ include_terminal: true, limit: 0 });
+  if (typeof all2?.total_items !== "number") return null;
+  const failed = await read({ include_terminal: true, statuses: ["failed"], limit: 0 });
+  if (typeof failed?.total_items !== "number") return null;
+  const total = Math.max(0, all2.total_items - liveTotal);
+  return { total, failed: Math.min(failed.total_items, total) };
+}
+function workGraphItemReadRefused(error48) {
+  const rpc2 = error48?.rpcError;
+  if (!rpc2) return false;
+  if (rpc2.code === -32030) return true;
+  return rpc2.code === -32e3 && rpc2.data?.kind === "workgraph_error";
+}
+function sameIds(left, right) {
+  if (!left || left.size !== right.size) return false;
+  for (const id of right) if (!left.has(id)) return false;
+  return true;
+}
+var idsOf = (items) => new Set(items.map((item) => item.id).filter((id) => typeof id === "string" && id !== ""));
+async function keepItems(ledger, options) {
+  const wanted = [...new Set(options.keep ?? [])].filter((id) => id !== "");
+  const unreadable = new Set([...options.previous?.unreadable ?? []].filter((id) => wanted.includes(id)));
+  const keptItems = /* @__PURE__ */ new Map();
+  if (!options.readItem || wanted.length === 0) return { ledger, kept: [], unreadable, keptItems };
+  const held = idsOf(ledger.items);
+  const kept = [];
+  const extra = [];
+  for (const id of wanted) {
+    if (held.has(id) || unreadable.has(id)) continue;
+    let item;
+    try {
+      item = await options.readItem(id);
+    } catch {
+      const copy = options.previous?.keptItems?.get(id);
+      if (copy) {
+        extra.push(copy);
+        keptItems.set(id, copy);
+      }
+      continue;
+    }
+    if (item && item.id === id) {
+      extra.push(item);
+      kept.push(id);
+      keptItems.set(id, item);
+    } else {
+      unreadable.add(id);
+    }
+  }
+  return {
+    ledger: extra.length ? { ...ledger, items: [...ledger.items, ...extra] } : ledger,
+    kept,
+    unreadable,
+    keptItems
+  };
+}
+async function readWorkGraphPanel(read, options) {
+  if (options.finished) {
+    const held2 = await keepItems(await readWorkGraphLedger(read, options.limit), options);
+    return {
+      ledger: held2.ledger,
+      finishedCounts: null,
+      memory: { countedIds: null, finishedCounts: null, unreadable: held2.unreadable, keptItems: held2.keptItems },
+      kept: held2.kept
+    };
+  }
+  const workingSet = await readWorkGraphWorkingSet(read, options.limit);
+  const ids = idsOf(workingSet.items);
+  const previous3 = options.previous;
+  const due = options.counts === "always" || !previous3?.finishedCounts || !sameIds(previous3.countedIds, ids);
+  const finishedCounts = due ? await readWorkGraphFinishedCounts(read, workingSet.liveTotal) : previous3.finishedCounts;
+  const countedIds = due ? finishedCounts ? ids : null : previous3.countedIds;
+  const held = await keepItems(workingSet, options);
+  return {
+    ledger: held.ledger,
+    finishedCounts,
+    memory: { countedIds, finishedCounts, unreadable: held.unreadable, keptItems: held.keptItems },
+    kept: held.kept
+  };
+}
+function workGraphLedgerNotice(ledger, held, finishedHeld) {
+  if (!ledger.truncated) return null;
+  if (ledger.finishedHeld === false) {
+    return typeof ledger.liveTotal === "number" && ledger.liveTotal > held ? "Showing ".concat(held, " of ").concat(ledger.liveTotal, " open items: more are open than one read returns. The figures count the ones shown.") : "Showing the first ".concat(held, " open items; the runtime holds more. The figures count the ones shown.");
+  }
+  if (ledger.liveComplete) {
+    const finishedTotal = typeof ledger.total === "number" ? ledger.total - (held - finishedHeld) : null;
+    const finished = finishedTotal !== null && finishedTotal > finishedHeld ? "the ".concat(finishedHeld, " most recently updated of ").concat(finishedTotal, " finished ones") : "the ".concat(finishedHeld, " most recently updated finished ones");
+    return "Every open item is here, and ".concat(finished, ". The figures count the items here.");
+  }
+  return typeof ledger.total === "number" && ledger.total > held ? "Showing ".concat(held, " of ").concat(ledger.total, " items: more are open than one read returns. The figures count the ones shown.") : "Showing the first ".concat(held, " items; the runtime holds more. The figures count the ones shown.");
+}
+function workGraphEventsParams(eventHighWaterMark, limit) {
+  if (typeof eventHighWaterMark === "number" && Number.isFinite(eventHighWaterMark)) {
+    return { limit, after_seq: Math.max(0, Math.floor(eventHighWaterMark) - limit) };
+  }
+  return { limit };
+}
+var WORKGRAPH_ACTIVITY_PAGES = 4;
+async function readWorkGraphActivity(read, options) {
+  const maxPages = Math.max(1, options.maxPages ?? WORKGRAPH_ACTIVITY_PAGES);
+  let params = workGraphEventsParams(options.highWaterMark, options.limit);
+  const fromStart = typeof params.after_seq !== "number" || params.after_seq <= 0;
+  const events = [];
+  let cut = false;
+  for (let page = 0; page < maxPages; page += 1) {
+    const answer = await read(params);
+    if (!answer) {
+      cut = true;
+      break;
+    }
+    const pageEvents = answer.events ?? [];
+    events.push(...pageEvents);
+    const more = typeof answer.truncated === "boolean" ? answer.truncated : pageEvents.length >= params.limit;
+    if (!more) {
+      cut = false;
+      break;
+    }
+    cut = true;
+    const last = pageEvents[pageEvents.length - 1]?.seq;
+    const next = typeof answer.next_after_seq === "number" ? answer.next_after_seq : typeof last === "number" ? last : null;
+    if (next === null || typeof params.after_seq === "number" && next <= params.after_seq) break;
+    params = { limit: params.limit, after_seq: next };
+  }
+  return { events: [...events].reverse(), cut, fromStart };
+}
+
+// src/lib/workgraph-refresh.ts
+var WORKGRAPH_REFRESH_SETTLE_MS = 250;
+var WORKGRAPH_REFRESH_FLOOR_MS = 2e3;
+var WORKGRAPH_REFRESH_ACTIVITY_FLOOR_MS = 15e3;
+var WORKGRAPH_REFRESH_REST_FACTOR = 4;
+var systemClock = {
+  now: () => Date.now(),
+  set: (run, delayMs) => setTimeout(run, delayMs),
+  clear: (handle2) => clearTimeout(handle2)
+};
+function createWorkGraphRefreshSchedule(options) {
+  const clock3 = options.clock ?? systemClock;
+  const settleMs = options.settleMs ?? WORKGRAPH_REFRESH_SETTLE_MS;
+  const floorMs = options.floorMs ?? WORKGRAPH_REFRESH_FLOOR_MS;
+  const activityFloorMs = options.activityFloorMs ?? WORKGRAPH_REFRESH_ACTIVITY_FLOOR_MS;
+  const restFactor = options.restFactor ?? WORKGRAPH_REFRESH_REST_FACTOR;
+  let timer3 = null;
+  let inFlight = false;
+  let owed = null;
+  let lastEnd = null;
+  let lastDuration = 0;
+  const startFor = (kind) => {
+    const now3 = clock3.now();
+    if (lastEnd === null) return now3 + settleMs;
+    const rest = Math.max(kind === "ledger" ? floorMs : activityFloorMs, restFactor * lastDuration);
+    return Math.max(now3 + settleMs, lastEnd + rest);
+  };
+  const plan = (kind) => {
+    const at = startFor(kind);
+    if (timer3) {
+      if (timer3.at <= at) return;
+      clock3.clear(timer3.handle);
+      timer3 = null;
+    }
+    const planned = { handle: null, at, kind };
+    timer3 = planned;
+    planned.handle = clock3.set(() => {
+      if (timer3 !== planned) return;
+      timer3 = null;
+      run();
+    }, Math.max(0, at - clock3.now()));
+  };
+  const run = () => {
+    inFlight = true;
+    const started = clock3.now();
+    const done = () => {
+      inFlight = false;
+      lastEnd = clock3.now();
+      lastDuration = Math.max(0, lastEnd - started);
+      if (owed) {
+        const kind = owed;
+        owed = null;
+        plan(kind);
+      }
+    };
+    let flight;
+    try {
+      flight = Promise.resolve(options.refresh());
+    } catch (error48) {
+      flight = Promise.reject(error48);
+    }
+    flight.then(done, done);
+  };
+  return {
+    signal(kind = "ledger") {
+      if (inFlight) {
+        owed = owed === "ledger" || kind === "ledger" ? "ledger" : "activity";
+        return;
+      }
+      plan(kind);
+    },
+    ended(durationMs) {
+      lastEnd = clock3.now();
+      lastDuration = Math.max(0, durationMs);
+      if (timer3) {
+        const kind = timer3.kind;
+        clock3.clear(timer3.handle);
+        timer3 = null;
+        plan(kind);
+      }
+    },
+    stop() {
+      owed = null;
+      if (timer3) {
+        clock3.clear(timer3.handle);
+        timer3 = null;
+      }
+    }
+  };
 }
 
 // src/lib/topology.ts
@@ -72294,18 +72909,18 @@ function phaseTone(phase2) {
       return "neutral";
   }
 }
-function DecisionCard({ card, now: now3, own: own8 }) {
+function DecisionCard({ card, now: now3, own: own7 }) {
   const open = card.phase === "open";
   const presentations = card.presentations ?? [];
   const identityChange = isIdentityChangeDecision(card.kind);
-  const withdrawable = open && identityChange && own8?.decisionIds.has(card.decisionId) === true;
+  const withdrawable = open && identityChange && own7?.decisionIds.has(card.decisionId) === true;
   const [busy, setBusy] = import_react63.default.useState(false);
   const [refusal, setRefusal] = import_react63.default.useState(null);
   const withdraw = async () => {
-    if (!own8) return;
+    if (!own7) return;
     setBusy(true);
     setRefusal(null);
-    const refused2 = await own8.withdraw(card.decisionId);
+    const refused2 = await own7.withdraw(card.decisionId);
     setBusy(false);
     if (refused2) setRefusal(refused2);
   };
@@ -72377,7 +72992,7 @@ function DecisionCard({ card, now: now3, own: own8 }) {
     }
   );
 }
-function DecisionCardList({ cards, signedIn = false, nextAfter, onLoadMore, loadingMore = false, own: own8 }) {
+function DecisionCardList({ cards, signedIn = false, nextAfter, onLoadMore, loadingMore = false, own: own7 }) {
   const deadlines = cards.map((card) => card.phase === "open" ? card.deadlineAtMs : void 0);
   const now3 = useApprovalClock(deadlines);
   const more = nextAfter !== void 0 && onLoadMore !== void 0 ? { after: nextAfter, load: onLoadMore } : null;
@@ -72390,7 +73005,7 @@ function DecisionCardList({ cards, signedIn = false, nextAfter, onLoadMore, load
       "data-signed-in": signedIn ? "true" : "false",
       "data-testid": "decision-card-list",
       children: [
-        cards.map((card) => /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(DecisionCard, { card, now: now3, own: own8 }, card.decisionId)),
+        cards.map((card) => /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(DecisionCard, { card, now: now3, own: own7 }, card.decisionId)),
         more ? /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(
           "button",
           {
@@ -73332,14 +73947,14 @@ function ruleActions(rule, catalog) {
   return catalog.filter((action) => ruleMatchesAction(rule, action) && !allowGivesNothing(rule, action));
 }
 function ruleCoverage(rule, rules, catalog) {
-  const own8 = ruleActions(rule, catalog);
+  const own7 = ruleActions(rule, catalog);
   if (rule.effect === "deny") {
-    const overrides = rules.filter((other) => other.id !== rule.id && other.effect !== "deny" && denyCoversScope(rule, other)).map((other) => ({ rule: other, actions: ruleActions(other, catalog).filter((action) => own8.includes(action) && denyTakes(rule, other, action)) })).filter((overlap) => overlap.actions.length > 0);
+    const overrides = rules.filter((other) => other.id !== rule.id && other.effect !== "deny" && denyCoversScope(rule, other)).map((other) => ({ rule: other, actions: ruleActions(other, catalog).filter((action) => own7.includes(action) && denyTakes(rule, other, action)) })).filter((overlap) => overlap.actions.length > 0);
     return { shadowed: false, deniedBy: [], overrides };
   }
-  const deniedBy = rules.filter((other) => other.id !== rule.id && other.effect === "deny" && denyCoversScope(other, rule)).map((other) => ({ rule: other, actions: own8.filter((action) => ruleActions(other, catalog).includes(action) && denyTakes(other, rule, action)) })).filter((overlap) => overlap.actions.length > 0);
+  const deniedBy = rules.filter((other) => other.id !== rule.id && other.effect === "deny" && denyCoversScope(other, rule)).map((other) => ({ rule: other, actions: own7.filter((action) => ruleActions(other, catalog).includes(action) && denyTakes(other, rule, action)) })).filter((overlap) => overlap.actions.length > 0);
   const denied = new Set(deniedBy.flatMap((overlap) => overlap.actions));
-  return { shadowed: own8.length > 0 && own8.every((action) => denied.has(action)), deniedBy, overrides: [] };
+  return { shadowed: own7.length > 0 && own7.every((action) => denied.has(action)), deniedBy, overrides: [] };
 }
 function accessApprovers(config2) {
   const raw = config2?.approvers;
@@ -80318,18 +80933,18 @@ function toolAddedIn(draft, entry) {
   return addedTools(draft).includes(entry.name);
 }
 function withToolAdded(section, draft, entry) {
-  const own8 = entryNamed(section, entry.name);
-  if (!own8 || toolAddedIn(draft, own8)) return draft;
-  const held = addedTools(heldOf(section)).includes(own8.name);
-  if (!held && !entryAllows(section, own8, "add")) return draft;
-  return overridesOf(draft.families, [...addedTools(draft), own8.name], draft.rest);
+  const own7 = entryNamed(section, entry.name);
+  if (!own7 || toolAddedIn(draft, own7)) return draft;
+  const held = addedTools(heldOf(section)).includes(own7.name);
+  if (!held && !entryAllows(section, own7, "add")) return draft;
+  return overridesOf(draft.families, [...addedTools(draft), own7.name], draft.rest);
 }
 function withToolHandedBack(section, draft, entry) {
-  const own8 = entryNamed(section, entry.name);
-  if (!own8 || !toolAddedIn(draft, own8)) return draft;
-  const held = addedTools(heldOf(section)).includes(own8.name);
-  if (held && !entryAllows(section, own8, "hand_back")) return draft;
-  return overridesOf(draft.families, addedTools(draft).filter((name2) => name2 !== own8.name), draft.rest);
+  const own7 = entryNamed(section, entry.name);
+  if (!own7 || !toolAddedIn(draft, own7)) return draft;
+  const held = addedTools(heldOf(section)).includes(own7.name);
+  if (held && !entryAllows(section, own7, "hand_back")) return draft;
+  return overridesOf(draft.families, addedTools(draft).filter((name2) => name2 !== own7.name), draft.rest);
 }
 function toolsNotOffered(section, draft) {
   if (isReset(section, draft)) return [];
@@ -81346,8 +81961,8 @@ function identityRefusalOf(error48) {
   return refusalOf(rpc2.data, rpc2.message);
 }
 function answeredRefusalOf(error48) {
-  const own8 = identityRefusalOf(error48);
-  if (own8) return own8;
+  const own7 = identityRefusalOf(error48);
+  if (own7) return own7;
   const failure2 = error48;
   const rpc2 = failure2?.rpcError ?? failure2?.responseRpcError;
   if (rpc2) {
@@ -81489,8 +82104,8 @@ function refusalFormField(change, path2) {
   if (!path2) return null;
   const member = path2.replace(/\[\d+\]$/, "");
   if (change === "create") {
-    const own8 = /^agents\[0\]\.(.+)$/.exec(member);
-    return own8 ? CREATE_FIELDS[own8[1]] ?? null : null;
+    const own7 = /^agents\[0\]\.(.+)$/.exec(member);
+    return own7 ? CREATE_FIELDS[own7[1]] ?? null : null;
   }
   if (change === "update") return UPDATE_FIELDS[member] ?? null;
   return null;
@@ -86720,8 +87335,8 @@ function Agenda({
     onSelect(item.kind === "run" ? item.run : item.band, row);
   };
   const onKeyDown = (event) => {
-    const own8 = event.target?.getAttribute?.("data-agenda-key") ?? null;
-    const here = locate(own8 ?? focusKey ?? tabKey);
+    const own7 = event.target?.getAttribute?.("data-agenda-key") ?? null;
+    const here = locate(own7 ?? focusKey ?? tabKey);
     if (!here) return;
     const lane = lanes[here.lane];
     const item = lane.items[here.index];
@@ -87758,9 +88373,6 @@ function decisionBy(decisions, input) {
   }
   return null;
 }
-function parseWorkOrderParty(value) {
-  return partyOf(value);
-}
 function partyOf(value) {
   const raw = rawOf3(value);
   if (raw?.kind === "local") {
@@ -87837,6 +88449,25 @@ function parseWorkOrderRead(value) {
     ...terminalAtMs !== void 0 ? { terminalAtMs } : {}
   };
 }
+function parseWorkOrdersPage(value, before) {
+  const raw = rawOf3(value);
+  if (!raw || !Array.isArray(raw.orders)) return null;
+  const orders = before ? [...before.orders] : [];
+  const listed2 = new Set(orders.map((order2) => order2.id));
+  let unreadable = before?.unreadable ?? 0;
+  let repeated = before?.repeated ?? 0;
+  for (const entry of raw.orders) {
+    const order2 = parseWorkOrderRead(entry);
+    if (!order2) unreadable += 1;
+    else if (listed2.has(order2.id)) repeated += 1;
+    else {
+      listed2.add(order2.id);
+      orders.push(order2);
+    }
+  }
+  const nextCursor = textOf8(raw.next_cursor);
+  return { orders, unreadable, repeated, ...nextCursor ? { nextCursor } : {} };
+}
 function workOrdersNotShownWords(page) {
   return {
     ...page.unreadable > 0 ? { unreadable: page.unreadable === 1 ? "1 work order of the answer could not be read and is not shown." : "".concat(page.unreadable, " work orders of the answer could not be read and are not shown.") } : {},
@@ -87885,12 +88516,9 @@ function severCauseWords(order2, cause) {
 var DECLINE_REASON_WORDS = {
   offer_expired: "It was declined; the reason given: the offer's time ran out."
 };
-function endedLine(order2, side) {
+function endedLine(order2) {
   const named = order2.state === "severed" && order2.severCause ? severCauseWords(order2, order2.severCause) : order2.state === "declined" && order2.declineReason ? wordsOf2(DECLINE_REASON_WORDS, order2.declineReason) : void 0;
-  if (named) return named;
-  const own8 = wordsOf2(OWN_END_WORDS, order2.state);
-  if (own8 && own8.side === side) return own8.line;
-  return wordsOf2(ENDED_WORDS, order2.state)?.line ?? "";
+  return named ?? wordsOf2(ENDED_WORDS, order2.state)?.line ?? "";
 }
 var CLOSE_OUTCOME_WORDS = {
   completed: "Closed as completed.",
@@ -87925,24 +88553,6 @@ var KIND_WORDS2 = {
     assign: "You asked for this work: an acceptance creates the item for the acceptor."
   }
 };
-var KIND_WORDS_BEHIND = {
-  operator: {
-    transfer: "An item was offered, whole.",
-    assign: "New work was asked for."
-  },
-  acceptor: {
-    transfer: "You were offered this item, whole.",
-    assign: "You were asked to take on this work."
-  },
-  offerer: {
-    transfer: "You offered this item, whole.",
-    assign: "You asked for this work."
-  }
-};
-var OWN_END_WORDS = {
-  declined: { side: "acceptor", line: "You declined it." },
-  withdrawn: { side: "offerer", line: "You withdrew it." }
-};
 function spanWords(seconds) {
   const units = [[86400, "day"], [3600, "hour"], [60, "minute"]];
   for (const [size, name2] of units) {
@@ -87958,10 +88568,10 @@ function workOrderTermsLines(order2, formatTime2) {
   if (note) lines.push("Note from the offerer: ".concat(note));
   return lines;
 }
-function standingLines(order2, side, formatTime2, withResult) {
+function workOrderShown(order2, side, formatTime2) {
   const mark2 = workOrderMark(order2);
   const lines = [];
-  const kind = wordsOf2((mark2 === "offered" ? KIND_WORDS2 : KIND_WORDS_BEHIND)[side], order2.kind);
+  const kind = wordsOf2(KIND_WORDS2[side], order2.kind);
   if (kind) lines.push(kind);
   switch (mark2) {
     case "offered":
@@ -87978,7 +88588,7 @@ function standingLines(order2, side, formatTime2, withResult) {
       break;
     case "closed":
       lines.push(order2.closure ? wordsOf2(CLOSE_OUTCOME_WORDS, order2.closure.outcome) ?? "Closed." : "Closed.");
-      if (withResult && order2.closure?.outcome === "completed" && order2.closure.result) lines.push("Result from the holder: ".concat(order2.closure.result));
+      if (order2.closure?.outcome === "completed" && order2.closure.result) lines.push("Result from the holder: ".concat(order2.closure.result));
       if (order2.closure && order2.closure.evidence > 0) {
         lines.push(order2.closure.evidence === 1 ? "The closure names 1 piece of evidence." : "The closure names ".concat(order2.closure.evidence, " pieces of evidence."));
       }
@@ -87987,24 +88597,21 @@ function standingLines(order2, side, formatTime2, withResult) {
       lines.push("How this order stands is not known to this console. Nothing is offered for it.");
       break;
     default:
-      lines.push(endedLine(order2, side));
+      lines.push(endedLine(order2));
   }
   if (order2.state === "offered" && side !== "acceptor" && order2.acceptor.kind === "counterpart" && order2.carried !== void 0) {
     lines.push(typeof order2.carried === "string" ? DELIVERY_LINES[order2.carried] : "The host returned a delivery status this console does not recognize.");
   }
-  return lines;
-}
-function workOrderShown(order2, side, formatTime2) {
-  const mark2 = workOrderMark(order2);
-  const lines = standingLines(order2, side, formatTime2, true);
   if (mark2 === "offered") lines.push(...workOrderTermsLines(order2, formatTime2));
   else if (order2.terms.note) lines.push("Note from the offerer: ".concat(order2.terms.note));
   return { mark: mark2, ...MARK_WORDS2[mark2], lines: lines.filter(Boolean) };
 }
-function workOrderStandingLines(order2, side, formatTime2) {
-  return standingLines(order2, side, formatTime2, false).filter(Boolean);
-}
 var PARTY_WITHOUT_A_TITLE = "Another party";
+function workOrderPartyWords(party, titleOf) {
+  if (party.kind === "local") return titleOf(party.ownerId) || PARTY_WITHOUT_A_TITLE;
+  if (party.kind === "counterpart") return "Another team, through a declared exchange";
+  return "Not known";
+}
 function workOrderSubjectTitle(subject, titleOf) {
   if (subject.kind === "proposed") return subject.title;
   if (subject.kind === "item") return titleOf(subject.itemId) ?? "A work item";
@@ -88127,6 +88734,62 @@ function workOrderOperatorSeverRequest(order2, door, key) {
   if (!operationKey) return { ok: false, why: NO_KEY };
   return { ok: true, params: { ...content3, operation_key: operationKey } };
 }
+function workOrderIdOf(typed) {
+  const id = typed.trim();
+  return id.length > 0 ? id : null;
+}
+function emptyOfferDraft() {
+  return { kind: "assign", acceptor: "", title: "", description: "", itemId: "", itemRevision: null, offerExpiresAtMs: null, holderLeaseSeconds: "", note: "" };
+}
+var MAX_HOLDER_LEASE_SECONDS = 365 * 24 * 60 * 60;
+var LEASE_OUT_OF_BOUNDS = "The lease is a whole number of seconds, from 1 to ".concat(MAX_HOLDER_LEASE_SECONDS, " (365 days).");
+function offerClosedWords(door) {
+  return doorClosedWords(door);
+}
+function offerRequest(draft, door, key, nowMs) {
+  const closed = offerClosedWords(door);
+  if (closed) return { ok: false, errors: {}, why: closed };
+  const errors = {};
+  const acceptor = draft.acceptor.trim();
+  if (!acceptor) errors.acceptor = "Choose who the work is offered to.";
+  let subject = null;
+  if (draft.kind === "assign") {
+    const title = draft.title.trim();
+    const description = draft.description.trim();
+    if (!title) errors.title = "Say what the work is, in a title.";
+    else subject = { proposed: { title, ...description ? { description } : {} } };
+  } else {
+    const itemId2 = draft.itemId.trim();
+    if (!itemId2) errors.item = "Choose the item to hand over.";
+    else if (draft.itemRevision === null) errors.item = "The console did not show this item's version, so it cannot be offered. Read the item again.";
+    else subject = { item: { item_id: itemId2, item_revision: draft.itemRevision } };
+  }
+  const terms = {};
+  if (draft.offerExpiresAtMs !== null) {
+    if (!Number.isFinite(draft.offerExpiresAtMs) || draft.offerExpiresAtMs <= nowMs) errors.offer_expires_at = "The time the offer stands until must be later than now.";
+    else terms.offer_expires_at = new Date(draft.offerExpiresAtMs).toISOString();
+  }
+  const lease = draft.holderLeaseSeconds.trim();
+  if (lease) {
+    if (!/^[1-9][0-9]*$/.test(lease) || !(Number(lease) <= MAX_HOLDER_LEASE_SECONDS)) errors.holder_lease_seconds = LEASE_OUT_OF_BOUNDS;
+    else terms.holder_lease_seconds = Number(lease);
+  }
+  const note = draft.note.trim();
+  if (note) terms.note = note;
+  if (Object.keys(errors).length > 0 || !subject) return { ok: false, errors };
+  const content3 = {
+    kind: draft.kind,
+    acceptor: { kind: "member", member: acceptor },
+    subject,
+    ...Object.keys(terms).length ? { terms } : {}
+  };
+  const operationKey = keyOf(key, content3);
+  if (!operationKey) return { ok: false, errors: {}, why: NO_KEY };
+  return { ok: true, params: { operation_key: operationKey, ...content3 } };
+}
+function offerStatedTimeWords(draft, formatTime2) {
+  return draft.offerExpiresAtMs === null || !Number.isFinite(draft.offerExpiresAtMs) ? null : "The offer stands until ".concat(formatTime2(draft.offerExpiresAtMs), ". After that it can no longer be accepted.");
+}
 function parseWorkOrderOutcome(value) {
   const raw = rawOf3(value);
   if (raw?.outcome === "conflict") return { kind: "conflict" };
@@ -88138,6 +88801,7 @@ function parseWorkOrderOutcome(value) {
   return { kind: raw.outcome, orderId, ...state ? { state } : {} };
 }
 var DONE_WORDS = {
+  offer: { offered: "The work was offered. It waits for the acceptor's answer." },
   accept: { accepted: "Accepted. You hold the item under this work order." },
   decline: { declined: "Declined." },
   withdraw: { withdrawn: "Withdrawn. The offer no longer stands." },
@@ -88197,14 +88861,14 @@ var INVALID_PARAMS_CODE = -32602;
 var GATEWAY_REQUEST_NOT_READ_WORDS = "The gateway could not read the request as this console wrote it. Nothing was changed: reload the console, and tell the host's operator if it stays.";
 var FORM_VALUE_NOT_TAKEN_WORDS = "The host did not take a value of the form. Nothing was changed: the details say which value, so change it and send it again.";
 var FORM_VALUE_NOT_TAKEN_NO_DETAIL_WORDS = "The host did not take a value of the form. Nothing was changed: check the values, then send it again.";
-var WRITES_WITH_TYPED_VALUES = ["decline", "close"];
+var WRITES_WITH_TYPED_VALUES = ["offer", "decline", "close"];
 function gatewayKindOf(refusal) {
   if (wordsOf2(GATEWAY_WORDS, refusal.kind)) return refusal.kind;
   return refusal.code === ACCESS_DENIED_CODE ? "access_denied" : "";
 }
 function gatewayWords(refusal, write) {
-  const own8 = wordsOf2(GATEWAY_WORDS, gatewayKindOf(refusal));
-  if (own8) return own8.write;
+  const own7 = wordsOf2(GATEWAY_WORDS, gatewayKindOf(refusal));
+  if (own7) return own7.write;
   if (refusal.code !== INVALID_PARAMS_CODE) return GATEWAY_ERROR_WORDS;
   if (!write || !WRITES_WITH_TYPED_VALUES.includes(write)) return GATEWAY_REQUEST_NOT_READ_WORDS;
   return refusal.detail ? FORM_VALUE_NOT_TAKEN_WORDS : FORM_VALUE_NOT_TAKEN_NO_DETAIL_WORDS;
@@ -88241,6 +88905,11 @@ var REFUSAL_WORDS2 = {
 };
 var REFUSALS_WITH_A_SENTENCE = [...Object.keys(REFUSAL_WORDS2), GENERIC_REFUSAL];
 var REFUSAL_WORDS_OF_A_WRITE = {
+  offer: {
+    item_revision_moved: "The item changed since this form showed it. Nothing was changed: read the item again, then offer it as it is now.",
+    old_owner_mismatch: "You do not hold this item, so you cannot hand it over. Nothing was changed.",
+    old_owner_lease_expired: "Your hold on this item has run out, so you cannot hand it over. Nothing was changed."
+  },
   accept: {
     attention_target_occupied: "You are attending to other work now. Nothing was changed: try again later."
   },
@@ -88265,9 +88934,6 @@ var WORK_ORDERS_READ_REFUSED = "The host did not answer this read of work orders
 function workOrdersUnavailableBy(refusal) {
   return refusal.origin === "gateway" && gatewayKindOf(refusal) === "workgraph_unavailable";
 }
-function workOrdersAccessDeniedBy(refusal) {
-  return refusal.origin === "gateway" && gatewayKindOf(refusal) === "access_denied";
-}
 function workOrderReadRefusalWords(refusal) {
   if (refusal.origin === "console") return WORK_ORDERS_READ_NOT_SENT;
   if (refusal.origin === "gateway") return wordsOf2(GATEWAY_WORDS, gatewayKindOf(refusal))?.read ?? WORK_ORDERS_READ_REFUSED;
@@ -88284,421 +88950,109 @@ function workOrderRefusalSettles(refusal) {
   return refusal.kind !== "authority_not_known" && REFUSALS_WITH_A_SENTENCE.includes(refusal.kind);
 }
 
-// src/lib/work-orders-list.ts
-function rawOf4(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
-}
-function textOf9(value) {
-  return typeof value === "string" && value.length > 0 ? value : void 0;
-}
-function instantOf2(value) {
-  const text18 = textOf9(value);
-  if (!text18) return void 0;
-  const ms = Date.parse(text18);
-  return Number.isFinite(ms) ? ms : void 0;
-}
-function wordsOf3(table4, key) {
-  return Object.hasOwn(table4, key) ? table4[key] : void 0;
-}
-var NO_STATED_CAUSE = "unspecified";
-function stepsOf(decisions) {
-  if (!Array.isArray(decisions)) return [];
-  const steps = [];
-  for (const entry of decisions) {
-    const decision = rawOf4(entry);
-    const input = textOf9(decision?.input);
-    if (!decision || !input) continue;
-    const actor = rawOf4(decision.actor);
-    const atMs = instantOf2(decision.at);
-    const reason = rawOf4(decision.reason);
-    const reasonCode = textOf9(reason?.code);
-    const note = textOf9(reason?.note);
-    steps.push({
-      input,
-      ...actor ? { actor: parseWorkOrderParty(actor.party) } : {},
-      ...atMs !== void 0 ? { atMs } : {},
-      ...reasonCode && reasonCode !== NO_STATED_CAUSE ? { reasonCode } : {},
-      ...note ? { note } : {}
-    });
-  }
-  return steps;
-}
-function parseReadWorkOrder(value) {
-  const order2 = parseWorkOrderRead(value);
-  if (!order2) return null;
-  return { order: order2, steps: stepsOf(rawOf4(value)?.decisions) };
-}
-function parseWorkOrderListPage(value, before) {
-  const raw = rawOf4(value);
-  if (!raw || !Array.isArray(raw.orders)) return null;
-  const orders = before ? [...before.orders] : [];
-  const listed2 = new Set(orders.map((read) => read.order.id));
-  let unreadable = before?.unreadable ?? 0;
-  let repeated = before?.repeated ?? 0;
-  for (const entry of raw.orders) {
-    const read = parseReadWorkOrder(entry);
-    if (!read) unreadable += 1;
-    else if (listed2.has(read.order.id)) repeated += 1;
-    else {
-      listed2.add(read.order.id);
-      orders.push(read);
-    }
-  }
-  const nextCursor = textOf9(raw.next_cursor);
-  return { orders, unreadable, repeated, ...nextCursor ? { nextCursor } : {} };
-}
-var SIDE_ASKED = {
-  pending: "acceptor",
-  taken: "acceptor",
-  offered: "offerer",
-  all: null
-};
-var MERGED = ["pending", "taken", "offered", "all"];
-function workOrderWaitsForCaller(listed2) {
-  return listed2.sides.includes("acceptor") && workOrderMark(listed2.order) === "offered";
-}
-function listedWorkOrders(pages) {
-  const byId = /* @__PURE__ */ new Map();
-  for (const key of MERGED) {
-    const side = SIDE_ASKED[key];
-    for (const read of pages[key]?.orders ?? []) {
-      const listed2 = byId.get(read.order.id);
-      if (!listed2) {
-        byId.set(read.order.id, { order: read.order, steps: read.steps, sides: side ? [side] : [] });
-        continue;
-      }
-      if (side && !listed2.sides.includes(side)) listed2.sides.push(side);
-      if (read.order.version > listed2.order.version) {
-        listed2.order = read.order;
-        listed2.steps = read.steps;
-      }
-    }
-  }
-  const merged = [...byId.values()];
-  const place = new Map(merged.map((listed2, index3) => [listed2.order.id, index3]));
-  return merged.sort((left, right) => {
-    const waits = Number(workOrderWaitsForCaller(right)) - Number(workOrderWaitsForCaller(left));
-    if (waits !== 0) return waits;
-    const offered = (right.order.createdAtMs ?? Number.NEGATIVE_INFINITY) - (left.order.createdAtMs ?? Number.NEGATIVE_INFINITY);
-    if (offered !== 0 && !Number.isNaN(offered)) return offered;
-    return place.get(left.order.id) - place.get(right.order.id);
-  });
-}
-function workOrderViewerOf(listed2) {
-  return listed2.sides[0] ?? "operator";
-}
-var PRINCIPAL = "principal";
-var HOST_PRINCIPAL = "host";
-function memberOfKey(ownerId) {
-  const match = /^mob\/[^/]+\/agent\/(.+)$/.exec(ownerId.trim());
-  if (!match) return void 0;
-  const member = match[1].split("/").filter(Boolean).pop();
-  return member || void 0;
-}
-function workOrderPartyName(party, titleOf) {
-  if (party.kind === "counterpart") return "Another team";
-  if (party.kind !== "local") return "Not known";
-  const title = titleOf(party.ownerId)?.trim();
-  if (title) return title;
-  if (party.ownerKind === PRINCIPAL) return party.ownerId === HOST_PRINCIPAL ? "The host" : party.ownerId;
-  const member = memberOfKey(party.ownerId);
-  return (member ? agentDisplayName(member) : "") || PARTY_WITHOUT_A_TITLE;
-}
-function workOrderTaken(read) {
-  return read.steps.some((step) => step.input === "accept") || read.order.state === "accepted" || read.order.state === "closed";
-}
-var CALLER = "you";
-function workOrderPartiesWords(listed2, titleOf) {
-  const offerer = listed2.sides.includes("offerer") ? CALLER : workOrderPartyName(listed2.order.offerer, titleOf);
-  const acceptor = listed2.sides.includes("acceptor") ? CALLER : workOrderPartyName(listed2.order.acceptor, titleOf);
-  return workOrderTaken(listed2) ? "Offered by ".concat(offerer, ", taken by ").concat(acceptor) : "Offered by ".concat(offerer, " to ").concat(acceptor);
-}
-var WORK_ORDER_GROUPS = ["waiting", "held", "ended"];
-var GROUP_OF_MARK = {
-  offered: "waiting",
-  // An offer whose time ran out waits for nobody, though no input has
-  // recorded its end yet.
-  run_out: "ended",
-  accepted: "held",
-  stale_accepted: "held",
-  closed: "ended",
-  declined: "ended",
-  withdrawn: "ended",
-  replaced: "ended",
-  expired: "ended",
-  ended: "ended",
-  // A state or a standing this console does not know is in no group: such
-  // an order is listed while no group is chosen, and counted in none.
-  not_known: null
-};
-function workOrderGroup(order2) {
-  return GROUP_OF_MARK[workOrderMark(order2)];
-}
-var NO_WORK_ORDER_FILTER = { groups: [], mine: false };
-function own7(listed2) {
-  return listed2.sides.length > 0;
-}
-function workOrdersShownBy(orders, filter) {
-  return orders.filter((listed2) => {
-    if (filter.mine && !own7(listed2)) return false;
-    if (filter.groups.length === 0) return true;
-    const group = workOrderGroup(listed2.order);
-    return group !== null && filter.groups.includes(group);
-  });
-}
-function workOrderFilterCounts(orders, filter) {
-  const counts = { waiting: 0, held: 0, ended: 0, mine: 0 };
-  for (const listed2 of orders) {
-    if (own7(listed2)) counts.mine += 1;
-    if (filter.mine && !own7(listed2)) continue;
-    const group = workOrderGroup(listed2.order);
-    if (group) counts[group] += 1;
-  }
-  return counts;
-}
-var WORK_ORDER_GROUP_LABELS = {
-  waiting: "Waiting for an answer",
-  held: "In progress",
-  ended: "Ended"
-};
-var NO_ORDERS_IN_GROUP = {
-  waiting: "No offer waits for an answer.",
-  held: "No work is held under a work order now.",
-  ended: "No work order has ended yet."
-};
-function workOrdersNoneShownWords(filter) {
-  if (filter.groups.length === 1 && !filter.mine) return NO_ORDERS_IN_GROUP[filter.groups[0]];
-  if (filter.groups.length === 0 && filter.mine) return "You are no party of a work order here.";
-  return "No work order matches these filters.";
-}
-function workOrderListFigures(orders) {
-  const waiting = orders.filter((listed2) => workOrderWaitsForCaller(listed2)).length;
-  return {
-    total: orders.length === 1 ? "1 work order" : "".concat(orders.length, " work orders"),
-    ...waiting > 0 ? { waitingForCaller: waiting === 1 ? "1 waits for your answer" : "".concat(waiting, " wait for your answer") } : {}
-  };
-}
-var CLOSED_AS = {
-  completed: "as completed",
-  failed: "as failed",
-  cancelled: "as cancelled"
-};
-var STEP_WORDS = {
-  offer: { by: (who) => "".concat(who, " offered the work"), alone: "The work was offered" },
-  accept: { by: (who) => "".concat(who, " accepted it"), alone: "It was accepted" },
-  decline: { by: (who) => "".concat(who, " declined it"), alone: "It was declined" },
-  withdraw: { by: (who) => "".concat(who, " withdrew the offer"), alone: "The offer was withdrawn" },
-  supersede: { by: (who) => "".concat(who, " replaced it with a later offer"), alone: "A later offer replaced it" },
-  close: { by: (who) => "".concat(who, " closed it"), alone: "It was closed" },
-  hand_over: { by: (who) => "".concat(who, " handed the work on under a later work order"), alone: "The work was handed on under a later work order" },
-  expire: { by: () => "The offer's time ran out", alone: "The offer's time ran out" },
-  lapse: { by: (who) => "".concat(who, " asked for its end: its holder no longer held the item"), alone: "It ended: its holder no longer held the item" },
-  sever: { by: (who) => "".concat(who, " ended it"), alone: "The host ended it" },
-  take_back: { by: (who) => "".concat(who, " asked to take the offer back"), alone: "The offerer asked to take the offer back" }
-};
-var STEP_NOT_KNOWN = "A step this console has no words for";
-var REASON_WORDS2 = {
-  offer_expired: "Reason given: the offer's time ran out.",
-  protocol_unsupported: "Reason given: it speaks another version of work orders."
-};
-function workOrderHistory(read, titleOf) {
-  return read.steps.map((step) => {
-    const words3 = wordsOf3(STEP_WORDS, step.input);
-    let text18 = words3 ? step.actor ? words3.by(workOrderPartyName(step.actor, titleOf)) : words3.alone : STEP_NOT_KNOWN;
-    if (step.input === "close" && read.order.closure) {
-      const closedAs = wordsOf3(CLOSED_AS, read.order.closure.outcome);
-      if (closedAs) text18 = "".concat(text18, " ").concat(closedAs);
-    }
-    const reason = step.reasonCode ? wordsOf3(REASON_WORDS2, step.reasonCode) : void 0;
-    return {
-      text: text18,
-      ...step.atMs !== void 0 ? { atMs: step.atMs } : {},
-      ...reason ? { reason } : {},
-      ...step.note ? { note: step.note } : {}
-    };
-  });
-}
-function workOrderLastChangeMs(order2) {
-  return order2.terminalAtMs ?? order2.updatedAtMs ?? order2.createdAtMs;
-}
-
-// src/lib/work-order-item-titles.ts
-var ITEM_READS_AT_ONCE = 4;
-var NOTHING_READABLE = { title: null, description: null };
-function createWorkOrderItemTitles() {
-  const kept = /* @__PURE__ */ new Map();
-  const asked = /* @__PURE__ */ new Set();
-  const waiting = [];
-  const listeners2 = /* @__PURE__ */ new Set();
-  let reading = 0;
-  let version2 = 0;
-  const ended = (itemId2) => {
-    asked.delete(itemId2);
-    reading -= 1;
-    version2 += 1;
-    for (const listener of [...listeners2]) listener();
-    next();
-  };
-  const next = () => {
-    while (reading < ITEM_READS_AT_ONCE && waiting.length > 0) {
-      const { itemId: itemId2, readItem } = waiting.shift();
-      reading += 1;
-      let answer;
-      try {
-        answer = Promise.resolve(readItem(itemId2));
-      } catch (error48) {
-        answer = Promise.reject(error48);
-      }
-      answer.then(
-        (words3) => {
-          kept.set(itemId2, words3 ? { title: textOrNull(words3.title), description: textOrNull(words3.description) } : NOTHING_READABLE);
-          ended(itemId2);
-        },
-        // No answer: nothing is known of the item, and it may be asked for again.
-        () => ended(itemId2)
-      );
-    }
-  };
-  return {
-    titleOf: (itemId2) => kept.get(itemId2)?.title,
-    descriptionOf: (itemId2) => kept.get(itemId2)?.description,
-    read: (itemIds, readItem) => {
-      for (const itemId2 of itemIds) {
-        if (!itemId2 || kept.has(itemId2) || asked.has(itemId2)) continue;
-        asked.add(itemId2);
-        waiting.push({ itemId: itemId2, readItem });
-      }
-      next();
-    },
-    subscribe: (listener) => {
-      listeners2.add(listener);
-      return () => {
-        listeners2.delete(listener);
-      };
-    },
-    version: () => version2
-  };
-}
-function textOrNull(value) {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-function workOrderItemWordsIn(answer) {
-  const item = answer?.item;
-  return { title: textOrNull(item?.title), description: textOrNull(item?.description) };
-}
-function workOrderItemsWithoutTitle(orders, titled) {
-  const ids = [];
-  for (const { subject } of orders) {
-    const itemId2 = subject.kind === "item" ? subject.itemId : void 0;
-    if (itemId2 && titled(itemId2) === void 0 && !ids.includes(itemId2)) ids.push(itemId2);
-  }
-  return ids;
-}
-
 // src/panels/WorkOrdersPanel.tsx
 var import_jsx_runtime117 = require("react/jsx-runtime");
 var TONE2 = { ok: "ok", warn: "warn", crit: "crit", neutral: "neutral" };
-var OWN_LISTS = [
+var LISTS = [
   { key: "pending", asked: { list: "pending", side: "acceptor" } },
   { key: "offered", asked: { list: "mine", side: "offerer" } },
   { key: "taken", asked: { list: "mine", side: "acceptor" } }
 ];
-var OPERATOR_LISTS = [...OWN_LISTS, { key: "all", asked: { list: "all" } }];
-var GROUP_TONE = { waiting: "warn", held: "ok", ended: void 0 };
-function ownerOf(party) {
-  return party.kind === "local" ? party.ownerId : void 0;
+function rowKey(order2, side) {
+  return "".concat(side, ":").concat(order2.id);
 }
-function placeOf(order2, viewer) {
-  return "".concat(viewer, ":").concat(order2.id);
+function PartyLine({ label: label2, party, memberTitle }) {
+  return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("span", { className: "work-orders__party", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__party-label", children: label2 }),
+    /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__party-name", children: workOrderPartyWords(party, memberTitle) }),
+    party.kind === "local" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalId, { value: party.ownerId, label: "Owner", copy: false, className: "work-orders__id" }) : null
+  ] });
 }
 var PAGE_ACT_KEYS = /* @__PURE__ */ new Map();
-var PAGE_ITEM_TITLES = createWorkOrderItemTitles();
 function WorkOrdersPanel({
   api,
+  members,
+  heldItems = [],
   memberTitle = () => void 0,
   itemTitle = () => void 0,
-  readTitles = PAGE_ITEM_TITLES,
+  now: now3 = Date.now,
   newKey = () => createConsoleId("work-order"),
-  actKeys = PAGE_ACT_KEYS,
-  teamControl,
-  teamNote,
-  now: now3
+  actKeys = PAGE_ACT_KEYS
 }) {
   const [loads, setLoads] = import_react90.default.useState({});
-  const [inFlight, setInFlight] = import_react90.default.useState(0);
-  const [readAtMs, setReadAtMs] = import_react90.default.useState(void 0);
-  const [more, setMore] = import_react90.default.useState("idle");
-  const [filter, setFilter] = import_react90.default.useState(NO_WORK_ORDER_FILTER);
-  const [selected, setSelected] = import_react90.default.useState(null);
   const [said, setSaid] = import_react90.default.useState({});
   const [busy, setBusy] = import_react90.default.useState(null);
   const [opened, setOpened] = import_react90.default.useState(null);
   const [note, setNote] = import_react90.default.useState("");
   const [close, setClose] = import_react90.default.useState({ outcome: "completed", evidence: "" });
-  const [density, setDensity] = usePanelDensity("work-orders");
-  const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("work-orders");
-  const operator = api.door?.operator === true;
-  const lists = operator ? OPERATOR_LISTS : OWN_LISTS;
-  const asked = import_react90.default.useRef(lists);
-  asked.current = lists;
+  const [offer, setOffer] = import_react90.default.useState(emptyOfferDraft);
+  const [until, setUntil] = import_react90.default.useState("");
+  const [offerErrors, setOfferErrors] = import_react90.default.useState({});
+  const [operatorId, setOperatorId] = import_react90.default.useState("");
+  const [operatorLoad, setOperatorLoad] = import_react90.default.useState({ kind: "idle" });
+  const readOne = import_react90.default.useRef(api.readOne);
+  readOne.current = api.readOne;
+  const operatorTurn = import_react90.default.useRef(0);
+  const readOperatorOrder = import_react90.default.useCallback((orderId) => {
+    const ask = readOne.current;
+    if (!ask) return;
+    const mine = operatorTurn.current += 1;
+    const settle = (load) => {
+      if (operatorTurn.current === mine) setOperatorLoad(load);
+    };
+    settle({ kind: "reading" });
+    void ask(orderId).then(
+      (answer) => {
+        const order2 = parseWorkOrderRead(answer);
+        settle(order2 && order2.id === orderId ? { kind: "order", order: order2 } : { kind: "unreadable" });
+      },
+      (error48) => {
+        const refusal = workOrderRefusalOf(error48);
+        settle(refusal ? { kind: "refused", refusal } : { kind: "unreadable" });
+      }
+    );
+  }, []);
   const read = import_react90.default.useRef(api.read);
   read.current = api.read;
-  const clock3 = import_react90.default.useRef(now3 ?? Date.now);
-  clock3.current = now3 ?? Date.now;
   const turn = import_react90.default.useRef(0);
   const reload = import_react90.default.useCallback(() => {
     const mine = turn.current += 1;
-    const reading = asked.current;
-    setInFlight(reading.length);
-    setMore("idle");
-    setLoads((before) => Object.fromEntries(reading.flatMap(({ key }) => before[key] ? [[key, before[key]]] : [])));
-    for (const { key, asked: question } of reading) {
+    setLoads(Object.fromEntries(LISTS.map(({ key }) => [key, { kind: "reading" }])));
+    for (const { key, asked } of LISTS) {
       const settle = (load) => {
-        if (turn.current !== mine) return;
-        setLoads((before) => ({ ...before, [key]: load }));
-        setInFlight((count3) => Math.max(0, count3 - 1));
-        setReadAtMs(clock3.current());
+        if (turn.current === mine) setLoads((before) => ({ ...before, [key]: load }));
       };
-      void read.current(question).then(
+      void read.current(asked).then(
         (answer) => {
-          const page = parseWorkOrderListPage(answer);
+          const page = parseWorkOrdersPage(answer);
           settle(page ? { kind: "page", page } : { kind: "unreadable" });
         },
         (error48) => {
-          const refusal2 = workOrderRefusalOf(error48);
-          settle(refusal2 ? { kind: "refused", refusal: refusal2 } : { kind: "unreadable" });
+          const refusal = workOrderRefusalOf(error48);
+          settle(refusal ? { kind: "refused", refusal } : { kind: "unreadable" });
         }
       );
     }
   }, []);
   import_react90.default.useEffect(() => {
     reload();
-  }, [reload, operator]);
-  const pageOf = (key) => {
+  }, [reload]);
+  const showMore = (key, asked) => {
     const load = loads[key];
-    return load?.kind === "page" ? load.page : void 0;
-  };
-  const withMore = lists.filter(({ key }) => pageOf(key)?.nextCursor);
-  const showMore = () => {
-    if (!withMore.length || more === "reading" || inFlight > 0) return;
+    if (load?.kind !== "page" || !load.page.nextCursor || load.more === "reading") return;
     const mine = turn.current;
-    let left = withMore.length;
-    let unread = false;
-    setMore("reading");
-    for (const { key, asked: question } of withMore) {
-      const before = pageOf(key);
-      const done = (page) => {
-        if (turn.current !== mine) return;
-        if (page) setLoads((all2) => ({ ...all2, [key]: { kind: "page", page } }));
-        else unread = true;
-        left -= 1;
-        if (left === 0) setMore(unread ? "unread" : "idle");
-      };
-      void read.current(question, before.nextCursor).then(
-        (answer) => done(parseWorkOrderListPage(answer, before)),
-        () => done(null)
-      );
-    }
+    const before = load.page;
+    const settle = (next) => {
+      if (turn.current === mine) setLoads((all2) => ({ ...all2, [key]: next }));
+    };
+    settle({ kind: "page", page: before, more: "reading" });
+    void read.current(asked, before.nextCursor).then(
+      (answer) => {
+        const page = parseWorkOrdersPage(answer, before);
+        settle(page ? { kind: "page", page } : { kind: "page", page: before, more: "unread" });
+      },
+      () => settle({ kind: "page", page: before, more: "unread" })
+    );
   };
   const keys2 = import_react90.default.useRef(actKeys);
   keys2.current = actKeys;
@@ -88720,32 +89074,33 @@ function WorkOrdersPanel({
     try {
       answer = await api.send(write, params);
     } catch (error48) {
-      const refusal2 = workOrderRefusalOf(error48);
+      const refusal = workOrderRefusalOf(error48);
       setBusy(null);
-      if (!refusal2) {
+      if (!refusal) {
         setSaid((before) => ({ ...before, [at]: { tone: "warn", text: WORK_ORDER_ANSWER_UNREADABLE } }));
         reload();
-        return;
+        return false;
       }
-      if (workOrderRefusalSettles(refusal2)) keys2.current.delete(act2);
-      setSaid((before) => ({ ...before, [at]: { tone: "crit", text: workOrderRefusalWords(refusal2, write), ...refusal2.detail ? { detail: refusal2.detail } : {} } }));
+      if (workOrderRefusalSettles(refusal)) keys2.current.delete(act2);
+      setSaid((before) => ({ ...before, [at]: { tone: "crit", text: workOrderRefusalWords(refusal, write), ...refusal.detail ? { detail: refusal.detail } : {} } }));
       reload();
-      return;
+      return false;
     }
     setBusy(null);
     const outcome = parseWorkOrderOutcome(answer);
     if (!outcome) {
       setSaid((before) => ({ ...before, [at]: { tone: "warn", text: WORK_ORDER_ANSWER_UNREADABLE } }));
       reload();
-      return;
+      return false;
     }
     const words3 = workOrderOutcomeWords(write, outcome, orderId);
     if (words3.settled) keys2.current.delete(act2);
     setSaid((before) => ({ ...before, [at]: { tone: TONE2[words3.tone] ?? "neutral", text: words3.text } }));
     reload();
+    return words3.done;
   };
   const act = (order2, side, action, input = {}) => {
-    const at = placeOf(order2, side);
+    const at = rowKey(order2, side);
     const actId = "".concat(at, ":").concat(action);
     const request = workOrderActionRequest(action, order2, side, api.door, keyOf2(actId), input);
     if (request.ok === false) {
@@ -88756,7 +89111,7 @@ function WorkOrdersPanel({
     void send(at, actId, action, request.params, order2.id);
   };
   const endAsOperator = (order2) => {
-    const at = placeOf(order2, "operator");
+    const at = "operator:".concat(order2.id);
     const actId = "".concat(at, ":sever");
     const request = workOrderOperatorSeverRequest(order2, api.door, keyOf2(actId));
     if (request.ok === false) {
@@ -88764,7 +89119,22 @@ function WorkOrdersPanel({
       return;
     }
     setOpened(null);
-    void send(at, actId, "sever", request.params, order2.id);
+    void send(at, actId, "sever", request.params, order2.id).then(() => readOperatorOrder(order2.id));
+  };
+  const submitOffer = (event) => {
+    event.preventDefault();
+    const request = offerRequest(offer, api.door, keyOf2("offer"), now3());
+    if (request.ok === false) {
+      setOfferErrors(request.errors);
+      if (request.why) setSaid((before) => ({ ...before, offer: { tone: "warn", text: request.why ?? "" } }));
+      return;
+    }
+    setOfferErrors({});
+    void send("offer", "offer", "offer", request.params).then((done) => {
+      if (!done) return;
+      setOffer(emptyOfferDraft());
+      setUntil("");
+    });
   };
   const notice = (at) => {
     const line = said[at];
@@ -88774,95 +89144,55 @@ function WorkOrdersPanel({
       line.detail ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, testId: "work-order-said-details:".concat(at), children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: line.detail }) }) : null
     ] }, at);
   };
-  const firstLoad = lists.some(({ key }) => !loads[key]);
-  const refreshing = inFlight > 0;
-  const orders = listedWorkOrders(Object.fromEntries(lists.map(({ key }) => [key, pageOf(key)])));
-  const anyPage = lists.some(({ key }) => loads[key]?.kind === "page");
-  const everyOrderListed = operator && loads.all?.kind === "page";
-  const failures = lists.flatMap(({ key }) => {
-    const load = loads[key];
-    if (!load || load.kind === "page") return [];
-    if (key === "all" && load.kind === "refused" && workOrdersAccessDeniedBy(load.refusal)) return [];
-    return [load.kind === "refused" ? load.refusal : null];
-  });
-  const refusal = failures.find((failure2) => failure2 !== null) ?? null;
-  const failureWords2 = refusal ? workOrderReadRefusalWords(refusal) : "These work orders could not be read.";
-  const noLedger = failures.find((failure2) => failure2 !== null && workOrdersUnavailableBy(failure2)) ?? null;
-  const shownBy = { groups: filter.groups, mine: filter.mine && everyOrderListed };
-  const shownOrders = workOrdersShownBy(orders, shownBy);
-  const counts = workOrderFilterCounts(orders, shownBy);
-  const figures = workOrderListFigures(orders);
-  const notShown = lists.reduce(
-    (sum, { key }) => ({ unreadable: sum.unreadable + (pageOf(key)?.unreadable ?? 0), repeated: sum.repeated + (pageOf(key)?.repeated ?? 0) }),
-    { unreadable: 0, repeated: 0 }
-  );
-  const notShownWords = workOrdersNotShownWords(notShown);
-  const open = selected ? orders.find((listed2) => listed2.order.id === selected) ?? null : null;
-  const locked = busy !== null || refreshing;
-  import_react90.default.useSyncExternalStore(readTitles.subscribe, readTitles.version, readTitles.version);
-  const titleOf = (itemId2) => itemTitle(itemId2) ?? readTitles.titleOf(itemId2) ?? void 0;
-  const openSubject = open?.order.subject;
-  const openItem = openSubject?.kind === "item" ? openSubject.itemId : void 0;
-  const untitled = workOrderItemsWithoutTitle(orders.map((listed2) => listed2.order), itemTitle);
-  const wanted = openItem && !untitled.includes(openItem) ? [...untitled, openItem] : untitled;
-  const toRead = import_react90.default.useRef(wanted);
-  toRead.current = wanted;
-  const readItem = import_react90.default.useRef(api.readItem);
-  readItem.current = api.readItem;
-  const wantedKey = JSON.stringify(wanted);
-  import_react90.default.useEffect(() => {
-    const read2 = readItem.current;
-    if (!read2 || refreshing || toRead.current.length === 0) return;
-    readTitles.read(toRead.current, read2);
-  }, [readTitles, refreshing, wantedKey]);
-  const listedPlaces = new Set(orders.flatMap((listed2) => (listed2.sides.length ? listed2.sides : ["operator"]).map((viewer) => placeOf(listed2.order, viewer))));
-  const unlisted = firstLoad || refreshing ? [] : Object.keys(said).filter((at) => !listedPlaces.has(at));
-  const reread = () => {
-    setSaid((before) => Object.fromEntries(Object.entries(before).filter(([at]) => listedPlaces.has(at))));
-    reload();
-  };
-  const select = (orderId) => {
-    setSelected(orderId);
-    setOpened(null);
-  };
-  const actionsAt = (at, offered, words3, sendAction) => {
-    const answer = notice(at);
-    if (!offered.length && !words3.none && !words3.withheld.length && !answer) return null;
-    const openHere = opened?.at === at ? opened.action : null;
+  const row = (order2, side) => {
+    const at = rowKey(order2, side);
+    const shown = workOrderShown(order2, side, formatAbsoluteTime);
+    const actions = workOrderActions(order2, side, api.door);
+    const none = workOrderNoActionWords(order2, side, api.door);
+    const withheld = workOrderWithheldWords(order2, side, api.door);
+    const hinted = actions.filter((offered) => offered.hint);
+    const open = opened?.row === at ? opened.action : null;
     const closeProblem = closeDraftProblem(close);
-    const severStep = offered.find((entry) => entry.action === "sever")?.confirm;
-    return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__actions", "data-testid": "work-order-actions:".concat(at), children: [
-      offered.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "cc-btn-row", children: offered.map(({ action, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
+    const severStep = actions.find((offered) => offered.action === "sever")?.confirm;
+    return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("li", { className: "work-orders__row", "data-testid": "work-order:".concat(at), "data-mark": shown.mark, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("span", { className: "work-orders__head", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__title", children: workOrderSubjectTitle(order2.subject, itemTitle) }),
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", variant: "quiet", testId: "work-order-state", children: shown.label })
+      ] }),
+      order2.subject.kind === "proposed" && order2.subject.description ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line", children: order2.subject.description }) : null,
+      side === "acceptor" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(PartyLine, { label: "Offered by", party: order2.offerer, memberTitle }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(PartyLine, { label: "Offered to", party: order2.acceptor, memberTitle }),
+      shown.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line", children: line }, index3)),
+      actions.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "cc-btn-row", children: actions.map(({ action, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
         Button,
         {
           size: "sm",
           variant: action === "accept" ? "primary" : "default",
-          disabled: locked,
+          disabled: busy !== null,
           "data-testid": "work-order-action:".concat(at, ":").concat(action),
           onClick: () => {
             if (action === "decline" || action === "close" || action === "sever") {
               setNote("");
               setClose({ outcome: "completed", evidence: "" });
-              setOpened({ at, action });
-            } else sendAction(action);
+              setOpened({ row: at, action });
+            } else act(order2, side, action);
           },
           children: label2
         },
         action
-      )) }) : words3.none ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-no-action:".concat(at), children: words3.none }) : null,
-      offered.filter((entry) => entry.hint).map(({ action, hint }) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-action-hint:".concat(at, ":").concat(action), children: hint }, action)),
-      words3.withheld.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-withheld:".concat(at), children: line }, index3)),
-      openHere === "decline" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-decline:".concat(at), children: [
+      )) }) : none ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-order-no-action:".concat(at), children: none }) : null,
+      hinted.map(({ action, hint }) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-order-action-hint:".concat(at, ":").concat(action), children: hint }, action)),
+      withheld.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-order-withheld:".concat(at), children: line }, index3)),
+      open === "decline" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-decline:".concat(at), children: [
         /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "A note for the offerer (optional)" }),
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("textarea", { value: note, onChange: (event) => setNote(event.target.value), "data-testid": "work-order-decline-note:".concat(at) })
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "cc-btn-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: locked, onClick: () => sendAction("decline", { note }), "data-testid": "work-order-decline-send:".concat(at), children: "Decline the offer" }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: busy !== null, onClick: () => act(order2, side, "decline", { note }), "data-testid": "work-order-decline-send:".concat(at), children: "Decline the offer" }),
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => setOpened(null), children: "Cancel" })
         ] })
       ] }) : null,
-      openHere === "close" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-close:".concat(at), children: [
+      open === "close" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-close:".concat(at), children: [
         /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "How the work ended" }),
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("select", { value: close.outcome, onChange: (event) => setClose({ ...close, outcome: event.target.value }), "data-testid": "work-order-close-outcome:".concat(at), children: CLOSE_OUTCOMES.map((outcome) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("option", { value: outcome.value, children: outcome.label }, outcome.value)) })
@@ -88875,273 +89205,224 @@ function WorkOrdersPanel({
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Result for the offerer (optional)" }),
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("textarea", { value: close.result ?? "", onChange: (event) => setClose({ ...close, result: event.target.value }), "data-testid": "work-order-close-result:".concat(at) })
         ] }) : null,
-        closeProblem ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-close-problem:".concat(at), children: closeProblem }) : null,
+        closeProblem ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-order-close-problem:".concat(at), children: closeProblem }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "cc-btn-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: locked || closeProblem !== null, onClick: () => sendAction("close", { close }), "data-testid": "work-order-close-send:".concat(at), children: "Close the work order" }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: busy !== null || closeProblem !== null, onClick: () => act(order2, side, "close", { close }), "data-testid": "work-order-close-send:".concat(at), children: "Close the work order" }),
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => setOpened(null), children: "Cancel" })
         ] })
       ] }) : null,
-      openHere === "sever" && severStep ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-sever:".concat(at), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__text", "data-testid": "work-order-sever-words:".concat(at), children: severStep.words }),
+      open === "sever" && severStep ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-sever:".concat(at), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line", "data-testid": "work-order-sever-words:".concat(at), children: severStep.words }),
         /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "cc-btn-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: locked, onClick: () => sendAction("sever"), "data-testid": "work-order-sever-send:".concat(at), children: severStep.label }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: busy !== null, onClick: () => act(order2, side, "sever"), "data-testid": "work-order-sever-send:".concat(at), children: severStep.label }),
           /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => setOpened(null), children: "Cancel" })
         ] })
       ] }) : null,
-      answer
+      notice(at),
+      /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalId, { value: order2.id, label: "Work order", copy: false, className: "work-orders__id" }),
+      order2.subject.kind === "item" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalId, { value: order2.subject.itemId, label: "Item", copy: false, className: "work-orders__id" }) : null
     ] }, at);
   };
-  const actionsOf = (listed2) => {
-    const { order: order2 } = listed2;
-    if (listed2.sides.length) {
-      return listed2.sides.map((side) => actionsAt(
-        placeOf(order2, side),
-        workOrderActions(order2, side, api.door),
-        { none: workOrderNoActionWords(order2, side, api.door), withheld: workOrderWithheldWords(order2, side, api.door) },
-        (action, input) => act(order2, side, action, input)
-      ));
-    }
-    const offered = workOrderOperatorActions(order2, api.door);
-    const mark2 = workOrderMark(order2);
-    const none = !offered.length && workOrderOperatorDoor(api.door) && (mark2 === "accepted" || mark2 === "stale_accepted") ? OPERATOR_NOTHING_TO_END : null;
-    return [actionsAt(placeOf(order2, "operator"), offered, { none, withheld: [] }, () => endAsOperator(order2))];
+  const ordersOf = (key, skip) => {
+    const load = loads[key];
+    return load?.kind === "page" ? load.page.orders.filter((order2) => !skip.has(order2.id)) : [];
   };
-  const detailOf = (listed2) => {
-    const { order: order2 } = listed2;
-    const viewer = workOrderViewerOf(listed2);
-    const shown = workOrderShown(order2, viewer, formatAbsoluteTime);
-    const standing = workOrderStandingLines(order2, viewer, formatAbsoluteTime);
-    const terms = workOrderTermsLines(order2, formatAbsoluteTime);
-    const history = workOrderHistory(listed2, memberTitle);
-    const taken = workOrderTaken(listed2);
-    const result = order2.closure?.result;
-    const work = order2.subject.kind === "proposed" ? order2.subject.description : order2.subject.kind === "item" ? readTitles.descriptionOf(order2.subject.itemId) ?? void 0 : void 0;
-    const actions = actionsOf(listed2).filter(Boolean);
-    const technical = [
-      { label: "Work order", value: order2.id },
-      order2.subject.kind === "item" ? { label: "Item", value: order2.subject.itemId } : null,
-      ownerOf(order2.offerer) ? { label: "Offerer", value: ownerOf(order2.offerer) } : null,
-      ownerOf(order2.acceptor) ? { label: "Acceptor", value: ownerOf(order2.acceptor) } : null,
-      { label: "Version", value: order2.version },
-      order2.createdAtMs !== void 0 ? { label: "Offered", value: formatAbsoluteTime(order2.createdAtMs), plain: true } : null,
-      order2.updatedAtMs !== void 0 ? { label: "Last change", value: formatAbsoluteTime(order2.updatedAtMs), plain: true } : null
-    ];
-    return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(
-      DetailDrawer,
-      {
-        title: workOrderSubjectTitle(order2.subject, titleOf),
-        status: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", testId: "work-order-detail-state", children: shown.label }),
-        subtitle: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { "data-testid": "work-order-detail-parties", children: workOrderPartiesWords(listed2, memberTitle) }),
-        onClose: () => select(null),
-        testId: "work-order-detail:".concat(order2.id),
-        closeTestId: "work-order-detail-close",
-        actions: actions.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "work-orders__blocks", children: actions }) : void 0,
-        technical,
-        children: [
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(DrawerSection, { label: "Who", testId: "work-order-detail-who", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
-            KeyValueList,
-            {
-              items: [
-                { label: "Offered by", value: workOrderPartyName(order2.offerer, memberTitle), testId: "work-order-detail-offerer" },
-                { label: taken ? "Taken by" : "Offered to", value: workOrderPartyName(order2.acceptor, memberTitle), testId: "work-order-detail-acceptor" }
-              ]
-            }
-          ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(DrawerSection, { label: "How it stands", testId: "work-order-detail-standing", children: standing.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__text", children: line }, index3)) }),
-          result ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(DrawerSection, { label: "Result", testId: "work-order-detail-result", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("blockquote", { className: "work-orders__quote", children: result }),
-            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note", children: "In the words of whoever held the work. It is their report, not a check of it." })
-          ] }) : null,
-          work ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(DrawerSection, { label: "The work", testId: "work-order-detail-work", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__text", children: work }) }) : null,
-          terms.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(DrawerSection, { label: "Terms of the offer", testId: "work-order-detail-terms", children: terms.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__text", children: line }, index3)) }) : null,
-          history.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(DrawerSection, { label: "History", count: history.length, testId: "work-order-detail-history", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("ol", { className: "work-orders__history", children: history.map((step, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("li", { "data-testid": "work-order-step", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__step", children: step.text }),
-            step.atMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("time", { className: "work-orders__when", dateTime: new Date(step.atMs).toISOString(), children: formatAbsoluteTime(step.atMs) }) : null,
-            step.reason ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__note", children: step.reason }) : null,
-            step.note ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("blockquote", { className: "work-orders__quote", children: step.note }) : null
-          ] }, index3)) }) }) : null
-        ]
-      }
-    );
+  const section = (key, title, side, empty3, skip = /* @__PURE__ */ new Set()) => {
+    const load = loads[key];
+    const asked = LISTS.find((list5) => list5.key === key)?.asked;
+    const orders = ordersOf(key, skip);
+    const notShown = load?.kind === "page" ? workOrdersNotShownWords(load.page) : {};
+    return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("section", { className: "work-orders__section", "data-testid": "work-orders:".concat(key), "aria-label": title, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("h3", { className: "work-orders__heading", children: title }),
+      !load || load.kind === "reading" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(LoadingState, { label: "Reading work orders", rows: 2, testId: "work-orders-loading:".concat(key) }) : load.kind === "refused" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(Notice, { tone: "warn", role: "status", testId: "work-orders-refused:".concat(key), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { "data-testid": "work-orders-refused-text:".concat(key), children: workOrderReadRefusalWords(load.refusal) }),
+        load.refusal.detail ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, testId: "work-orders-refused-details:".concat(key), children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: load.refusal.detail }) }) : null
+      ] }) : load.kind === "unreadable" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Notice, { tone: "warn", role: "status", testId: "work-orders-unread:".concat(key), children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "These work orders could not be read." }) }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(import_jsx_runtime117.Fragment, { children: [
+        orders.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("ul", { className: "work-orders__rows", children: orders.map((order2) => row(order2, side)) }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(EmptyState, { inline: true, title: empty3 }),
+        notShown.unreadable ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-orders-unreadable:".concat(key), children: notShown.unreadable }) : null,
+        notShown.repeated ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-orders-repeated:".concat(key), children: notShown.repeated }) : null,
+        load.page.nextCursor && asked ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "cc-btn-row", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", children: "There are more than are shown here." }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", variant: "ghost", disabled: load.more === "reading", onClick: () => showMore(key, asked), "data-testid": "work-orders-more:".concat(key), children: "Show more" })
+        ] }) : null,
+        load.more === "unread" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-orders-more-unread:".concat(key), children: "The next work orders could not be read." }) : null
+      ] })
+    ] });
   };
-  const row = (listed2) => {
-    const { order: order2 } = listed2;
-    const viewer = workOrderViewerOf(listed2);
-    const shown = workOrderShown(order2, viewer, formatAbsoluteTime);
-    const changed = workOrderLastChangeMs(order2);
-    const waits = workOrderWaitsForCaller(listed2);
-    return /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
-      ListRow,
-      {
-        testId: "work-order:".concat(placeOf(order2, viewer)),
-        title: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__title", children: workOrderSubjectTitle(order2.subject, titleOf) }),
-        subtitle: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { "data-testid": "work-order-parties", children: workOrderPartiesWords(listed2, memberTitle) }),
-        meta: /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(import_jsx_runtime117.Fragment, { children: [
-          waits ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(StatusPill, { tone: "warn", testId: "work-order-needs-answer", children: "Needs your answer" }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", variant: "quiet", testId: "work-order-state", children: shown.label }),
-          changed !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(RelativeTime, { value: changed, now: now3?.() }) : null
-        ] }),
-        onActivate: () => select(selected === order2.id ? null : order2.id),
-        selected: selected === order2.id,
-        dataAttributes: { "data-mark": shown.mark }
-      },
-      order2.id
-    );
-  };
-  const summary = firstLoad ? [{ key: "loading", text: "Loading work orders", announce: false }] : anyPage ? [
-    { key: "total", text: figures.total, testId: "work-orders-total" },
-    figures.waitingForCaller ? { key: "waiting", text: figures.waitingForCaller, tone: "warn", testId: "work-orders-waiting-for-you" } : null
-  ] : [];
-  const header = /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
-    PanelHeader,
-    {
-      title: "Work orders",
-      summary,
-      summaryTestId: "work-orders-summary",
-      freshness: anyPage ? { at: readAtMs, updating: refreshing, testId: "work-orders-freshness" } : void 0,
-      refreshing: refreshing && !firstLoad,
-      actions: teamControl,
-      tools: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(IconButton, { label: "Read the work orders again", glyph: "refresh", onClick: reread, "data-testid": "work-orders-reread" }),
-      menu: {
-        label: "More actions for Work orders",
-        triggerTestId: "work-orders-menu",
-        items: standardPanelMenu({
-          density,
-          onDensityChange: setDensity,
-          showTechnicalIds,
-          onShowTechnicalIdsChange: setShowTechnicalIds,
-          getCopyData: () => ({ orders: orders.map((listed2) => ({ ...listed2.order, sides: listed2.sides })) }),
-          onRefresh: reread,
-          testIdPrefix: "work-orders"
-        })
-      }
-    }
-  );
-  let body;
-  if (firstLoad) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(LoadingState, { label: "Loading work orders", rows: 4, testId: "work-orders-loading" });
-  } else if (!anyPage && noLedger) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
-      EmptyState,
-      {
-        kind: "not-configured",
-        illustration: "not-configured",
-        role: "status",
-        title: "This team keeps no work orders",
-        body: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { "data-testid": "work-orders-refused-text", children: workOrderReadRefusalWords(noLedger) }),
-        testId: "work-orders-unavailable"
-      }
-    );
-  } else if (!anyPage) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
-      EmptyState,
-      {
-        kind: "error",
-        illustration: "error",
-        role: "status",
-        title: "Couldn't load work orders",
-        body: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { "data-testid": "work-orders-refused-text", children: failureWords2 }),
-        action: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", onClick: reread, "data-testid": "work-orders-retry", children: "Retry" }),
-        details: refusal?.detail ? [{ label: "Error", value: refusal.detail, plain: true }] : void 0,
-        testId: "work-orders-error"
-      }
-    );
-  } else if (orders.length === 0) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
-      EmptyState,
-      {
-        illustration: "work",
-        title: "No work orders yet",
-        body: everyOrderListed ? "Agents offer work to each other, and to people, with work orders. None has been made in this team." : "Agents offer work to each other, and to people, with work orders. None involves you: an offer made to you is listed here for your answer.",
-        testId: "work-orders-empty"
-      }
-    );
-  } else {
-    const main = /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__main", children: [
-      shownOrders.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(RowList, { className: "work-orders__rows", testId: "work-orders-rows", children: shownOrders.map(row) }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
-        EmptyState,
+  const operatorSection = () => {
+    if (!workOrderOperatorDoor(api.door) || !api.readOne || noLedger) return null;
+    const load = operatorLoad;
+    const order2 = load.kind === "order" ? load.order : null;
+    const at = order2 ? "operator:".concat(order2.id) : "";
+    const actions = order2 ? workOrderOperatorActions(order2, api.door) : [];
+    const shown = order2 ? workOrderShown(order2, "operator", formatAbsoluteTime) : null;
+    const step = actions.find((offered) => offered.action === "sever")?.confirm;
+    const open = order2 && opened?.row === at ? opened.action : null;
+    return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("section", { className: "work-orders__section", "data-testid": "work-orders:operator", "aria-label": "End a work order by its id", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("h3", { className: "work-orders__heading", children: "End a work order by its id" }),
+      /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", children: "For an operator of this host: a work order you are no party of is not listed here. Enter its id to read it." }),
+      /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(
+        "form",
         {
-          kind: "filtered",
-          illustration: "search",
-          title: workOrdersNoneShownWords(shownBy),
-          action: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", onClick: () => setFilter(NO_WORK_ORDER_FILTER), "data-testid": "work-orders-filter-clear", children: "Clear filters" }),
-          testId: "work-orders-none"
+          className: "work-orders__form",
+          "data-testid": "work-order-operator",
+          onSubmit: (event) => {
+            event.preventDefault();
+            const id = workOrderIdOf(operatorId);
+            if (id) readOperatorOrder(id);
+          },
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Work order id" }),
+              /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("input", { value: operatorId, onChange: (event) => setOperatorId(event.target.value), "data-testid": "work-order-operator-id" })
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", type: "submit", disabled: load.kind === "reading" || workOrderIdOf(operatorId) === null, "data-testid": "work-order-operator-read", children: "Read the work order" }) })
+          ]
         }
       ),
-      notShownWords.unreadable ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note work-orders__foot", "data-testid": "work-orders-unreadable", children: notShownWords.unreadable }) : null,
-      notShownWords.repeated ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note work-orders__foot", "data-testid": "work-orders-repeated", children: notShownWords.repeated }) : null,
-      withMore.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "cc-btn-row work-orders__foot", "data-testid": "work-orders-more-row", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__note", children: "There are more than are shown here. The counts are of what was read." }),
-        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", variant: "ghost", disabled: more === "reading" || refreshing, onClick: showMore, "data-testid": "work-orders-more", children: "Show more" })
+      load.kind === "reading" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(LoadingState, { label: "Reading the work order", rows: 1, testId: "work-order-operator-loading" }) : null,
+      load.kind === "refused" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(Notice, { tone: "warn", role: "status", testId: "work-order-operator-refused", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { "data-testid": "work-order-operator-refused-text", children: workOrderReadRefusalWords(load.refusal) }),
+        load.refusal.detail ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, testId: "work-order-operator-refused-details", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: load.refusal.detail }) }) : null
       ] }) : null,
-      more === "unread" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note work-orders__foot", "data-testid": "work-orders-more-unread", children: "The next work orders could not be read." }) : null
-    ] });
-    body = /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
-      DrawerLayout,
-      {
-        main,
-        drawer: open ? detailOf(open) : void 0,
-        open: Boolean(open),
-        onClose: () => select(null),
-        persistKey: "work-orders",
-        backLabel: "All work orders",
-        backTestId: "work-orders-detail-back",
-        testId: "work-orders-layout"
-      }
-    );
-  }
-  return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", density, showTechnicalIds, children: [
-    header,
-    teamNote ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("p", { className: "work-orders__note work-orders__band", "data-testid": "work-orders-team-note", children: teamNote }) : null,
-    anyPage && orders.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
-      FilterBar,
-      {
-        className: "work-orders__filters",
-        testId: "work-orders-filters",
-        ariaLabel: "Filter work orders",
-        chips: [
-          ...WORK_ORDER_GROUPS.map((group) => ({
-            key: group,
-            label: WORK_ORDER_GROUP_LABELS[group],
-            count: counts[group],
-            tone: GROUP_TONE[group],
-            pressed: filter.groups.includes(group),
-            onToggle: (pressed) => setFilter((before) => ({
-              ...before,
-              groups: pressed ? [...before.groups.filter((kept) => kept !== group), group] : before.groups.filter((kept) => kept !== group)
-            })),
-            testId: "work-orders-filter:".concat(group)
-          })),
-          // Only where every order of the team is listed are the caller's own a part of the list.
-          ...everyOrderListed ? [{
-            key: "mine",
-            label: "Mine",
-            count: counts.mine,
-            pressed: filter.mine,
-            onToggle: (pressed) => setFilter((before) => ({ ...before, mine: pressed })),
-            testId: "work-orders-filter:mine"
-          }] : []
-        ],
-        modified: shownBy.groups.length > 0 || shownBy.mine,
-        onClear: () => setFilter(NO_WORK_ORDER_FILTER)
-      }
-    ) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders", "data-testid": "work-orders", "aria-busy": refreshing, children: [
-      anyPage && failures.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
-        Notice,
-        {
-          tone: "warn",
-          role: "status",
-          className: "work-orders__band",
-          testId: "work-orders-partial",
-          action: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", onClick: reread, "data-testid": "work-orders-retry", children: "Read again" }),
-          children: /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("span", { "data-testid": "work-orders-partial-text", children: [
-            "Some work orders could not be read, so this list may be incomplete. ",
-            failureWords2
+      load.kind === "unreadable" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Notice, { tone: "warn", role: "status", testId: "work-order-operator-unread", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "This work order could not be read." }) }) : null,
+      order2 && shown ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__row", "data-testid": "work-order:".concat(at), "data-mark": shown.mark, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("span", { className: "work-orders__head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__title", children: workOrderSubjectTitle(order2.subject, itemTitle) }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", variant: "quiet", testId: "work-order-state", children: shown.label })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(PartyLine, { label: "Offered by", party: order2.offerer, memberTitle }),
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(PartyLine, { label: "Offered to", party: order2.acceptor, memberTitle }),
+        shown.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line", children: line }, index3)),
+        actions.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "cc-btn-row", children: actions.map(({ action, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: busy !== null, "data-testid": "work-order-action:".concat(at, ":").concat(action), onClick: () => setOpened({ row: at, action: "sever" }), children: label2 }, action)) }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-order-no-action:".concat(at), children: OPERATOR_NOTHING_TO_END }),
+        actions.filter((offered) => offered.hint).map(({ action, hint }) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-order-action-hint:".concat(at, ":").concat(action), children: hint }, action)),
+        open === "sever" && step ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-sever:".concat(at), children: [
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line", "data-testid": "work-order-sever-words:".concat(at), children: step.words }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "cc-btn-row", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", disabled: busy !== null, onClick: () => endAsOperator(order2), "data-testid": "work-order-sever-send:".concat(at), children: step.label }),
+            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => setOpened(null), children: "Cancel" })
           ] })
-        }
-      ) : null,
-      unlisted.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "work-orders__band", "data-testid": "work-orders-said-unlisted", "aria-label": "Answers about work orders that are no longer listed", children: unlisted.map((at) => notice(at)) }) : null,
-      body
+        ] }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalId, { value: order2.id, label: "Work order", copy: false, className: "work-orders__id" }),
+        order2.subject.kind === "item" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalId, { value: order2.subject.itemId, label: "Item", copy: false, className: "work-orders__id" }) : null
+      ] }) : null,
+      Object.keys(said).filter((key) => key.startsWith("operator:")).map((key) => notice(key))
+    ] });
+  };
+  const pendingLoad = loads.pending;
+  let noLedger = null;
+  for (const { key } of LISTS) {
+    const load = loads[key];
+    if (load?.kind === "refused" && workOrdersUnavailableBy(load.refusal)) noLedger = load.refusal;
+  }
+  const waiting = new Set(pendingLoad?.kind === "page" ? pendingLoad.page.orders.map((order2) => order2.id) : []);
+  const reading = LISTS.some(({ key }) => !loads[key] || loads[key].kind === "reading");
+  const listed2 = /* @__PURE__ */ new Set([
+    ...ordersOf("pending", /* @__PURE__ */ new Set()).map((order2) => rowKey(order2, "acceptor")),
+    ...ordersOf("offered", /* @__PURE__ */ new Set()).map((order2) => rowKey(order2, "offerer")),
+    ...ordersOf("taken", waiting).map((order2) => rowKey(order2, "acceptor"))
+  ]);
+  const ownPlace = (at) => at === "offer" || at.startsWith("operator:");
+  const unlisted = reading ? [] : Object.keys(said).filter((at) => !ownPlace(at) && !listed2.has(at));
+  const offerClosed = noLedger ? workOrderReadRefusalWords(noLedger) : offerClosedWords(api.door);
+  const stated = offerStatedTimeWords(offer, formatAbsoluteTime);
+  const field = (name2) => offerErrors[name2] ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "work-order-offer-error:".concat(name2), children: offerErrors[name2] }) : null;
+  return /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("div", { className: "work-orders", "data-testid": "work-orders", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
+      Button,
+      {
+        size: "sm",
+        variant: "ghost",
+        onClick: () => {
+          setSaid((before) => Object.fromEntries(Object.entries(before).filter(([at]) => ownPlace(at) || listed2.has(at))));
+          reload();
+        },
+        "data-testid": "work-orders-reread",
+        children: "Read the work orders again"
+      }
+    ) }),
+    unlisted.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "work-orders__section", "data-testid": "work-orders-said-unlisted", "aria-label": "Answers about work orders that are no longer listed", children: unlisted.map((at) => notice(at)) }) : null,
+    section("pending", "Waiting for me", "acceptor", "No offer waits for your answer."),
+    section("offered", "My orders: offered by me", "offerer", "You have offered no work."),
+    section("taken", "My orders: offered to me", "acceptor", "No other work order was offered to you.", waiting),
+    operatorSection(),
+    /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("section", { className: "work-orders__section", "data-testid": "work-orders:offer", "aria-label": "Offer work", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("h3", { className: "work-orders__heading", children: "Offer work" }),
+      offerClosed ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Notice, { tone: "neutral", role: "status", testId: "work-order-offer-closed", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: offerClosed }) }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("form", { className: "work-orders__form", onSubmit: submitOffer, "data-testid": "work-order-offer", children: [
+        heldItems.length ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "What is offered" }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("select", { value: offer.kind, onChange: (event) => setOffer({ ...offer, kind: event.target.value === "transfer" ? "transfer" : "assign" }), "data-testid": "work-order-offer-kind", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("option", { value: "assign", children: "New work, for the acceptor to take on" }),
+            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("option", { value: "transfer", children: "An item I hold, handed over whole" })
+          ] })
+        ] }) : null,
+        offer.kind === "transfer" ? /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Item" }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(
+            "select",
+            {
+              value: offer.itemId,
+              onChange: (event) => {
+                const held = heldItems.find((item) => item.id === event.target.value);
+                setOffer({ ...offer, itemId: held?.id ?? "", itemRevision: held?.revision ?? null });
+              },
+              "data-testid": "work-order-offer-item",
+              children: [
+                /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("option", { value: "", children: "Choose an item" }),
+                heldItems.map((item) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("option", { value: item.id, title: item.id, children: item.title }, item.id))
+              ]
+            }
+          ),
+          field("item")
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)(import_jsx_runtime117.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Title of the work" }),
+            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("input", { value: offer.title, onChange: (event) => setOffer({ ...offer, title: event.target.value }), "data-testid": "work-order-offer-title" }),
+            field("title")
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Description (optional)" }),
+            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("textarea", { value: offer.description, onChange: (event) => setOffer({ ...offer, description: event.target.value }), "data-testid": "work-order-offer-description" })
+          ] })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Offered to" }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("select", { value: offer.acceptor, onChange: (event) => setOffer({ ...offer, acceptor: event.target.value }), "data-testid": "work-order-offer-acceptor", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("option", { value: "", children: "Choose a member" }),
+            members.map((member) => /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("option", { value: member.name, title: member.name, children: member.title }, member.name))
+          ] }),
+          offer.acceptor ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(TechnicalId, { value: offer.acceptor, label: "Member", copy: false, className: "work-orders__id" }) : null,
+          field("acceptor")
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "The offer stands until (optional)" }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(
+            "input",
+            {
+              type: "datetime-local",
+              value: until,
+              onChange: (event) => {
+                setUntil(event.target.value);
+                setOffer({ ...offer, offerExpiresAtMs: event.target.value ? new Date(event.target.value).getTime() : null });
+              },
+              "data-testid": "work-order-offer-until"
+            }
+          ),
+          stated ? /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-order-offer-stated", children: stated }) : null,
+          field("offer_expires_at")
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Lease of the acceptor's claim, in seconds (optional)" }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("input", { value: offer.holderLeaseSeconds, inputMode: "numeric", onChange: (event) => setOffer({ ...offer, holderLeaseSeconds: event.target.value }), "data-testid": "work-order-offer-lease" }),
+          field("holder_lease_seconds")
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsxs)("label", { className: "work-orders__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("span", { children: "Note for the acceptor (optional)" }),
+          /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("textarea", { value: offer.note, onChange: (event) => setOffer({ ...offer, note: event.target.value }), "data-testid": "work-order-offer-note" })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime117.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime117.jsx)(Button, { size: "sm", variant: "primary", type: "submit", disabled: busy !== null, "data-testid": "work-order-offer-send", children: "Offer the work" }) })
+      ] }),
+      notice("offer")
     ] })
   ] });
 }
@@ -89149,16 +89430,16 @@ function WorkOrdersPanel({
 // src/lib/work-orders-door.ts
 var import_react91 = require("react");
 var WORK_ORDERS_FEATURE = "work_orders.v1";
-var WORK_ORDERS_ALL_FEATURE = "work_orders.all.v1";
 var LIST_METHODS = [CONSOLE_RPC_METHODS2.workOrderList, CONSOLE_RPC_METHODS2.workOrderPending];
 var WRITE_METHODS = [
+  CONSOLE_RPC_METHODS2.workOrderOffer,
   CONSOLE_RPC_METHODS2.workOrderWithdraw,
   CONSOLE_RPC_METHODS2.workOrderAccept,
   CONSOLE_RPC_METHODS2.workOrderDecline,
   CONSOLE_RPC_METHODS2.workOrderClose,
   CONSOLE_RPC_METHODS2.workOrderSever
 ];
-var NO_CONSOLE_WORK_ORDERS = { panel: false, writes: false, all: false };
+var NO_CONSOLE_WORK_ORDERS = { panel: false, writes: false, readOne: false };
 function consoleWorkOrdersOffer(capabilities) {
   const texts = (value) => new Set((Array.isArray(value) ? value : []).filter((entry) => typeof entry === "string"));
   const methods = texts(capabilities?.methods);
@@ -89168,17 +89449,18 @@ function consoleWorkOrdersOffer(capabilities) {
   return {
     panel,
     writes: WRITE_METHODS.every((method) => methods.has(method)),
-    all: features.has(WORK_ORDERS_ALL_FEATURE)
+    readOne: methods.has(CONSOLE_RPC_METHODS2.workOrderGet)
   };
 }
 function consoleWorkOrderDoor(input) {
   return {
     readOnly: input.readOnly,
     writes: input.offer.writes === true,
-    operator: input.offer.all === true
+    operator: input.accessEnforced === false || input.callerCanAdminister === true
   };
 }
 var WRITE_COMMANDS = {
+  offer: CONSOLE_COMMAND_NAMES2.workOrderOffer,
   withdraw: CONSOLE_COMMAND_NAMES2.workOrderWithdraw,
   accept: CONSOLE_COMMAND_NAMES2.workOrderAccept,
   decline: CONSOLE_COMMAND_NAMES2.workOrderDecline,
@@ -89262,7 +89544,7 @@ function WorkOrdersTeamMount(props) {
   (0, import_react91.useEffect)(() => {
     if (foundAsleep.current) onNotTheChoice();
   }, []);
-  return foundAsleep.current ? props.fallback ?? null : props.children;
+  return foundAsleep.current ? null : props.children;
 }
 function workOrderTeamParams(team) {
   return { ...team?.runtimeKey ? { runtime_key: team.runtimeKey } : {}, ...mobIdParam2(team?.mobId) };
@@ -89289,30 +89571,24 @@ function consoleWorkOrdersApi(input) {
   const from = (cursor) => cursor ? { cursor } : {};
   return {
     door: input.door,
-    read: (asked, cursor) => {
-      if (asked.list === "pending") return call(CONSOLE_COMMAND_NAMES2.workOrderPending, { role: "acceptor", ...from(cursor) });
-      if (asked.list === "all") return call(CONSOLE_COMMAND_NAMES2.workOrderList, { all: true, ...from(cursor) });
-      return call(CONSOLE_COMMAND_NAMES2.workOrderList, { mine: asked.side, ...from(cursor) });
-    },
+    read: (asked, cursor) => asked.list === "pending" ? call(CONSOLE_COMMAND_NAMES2.workOrderPending, { role: "acceptor", ...from(cursor) }) : call(CONSOLE_COMMAND_NAMES2.workOrderList, { mine: asked.side, ...from(cursor) }),
     send: (write, params) => call(WRITE_COMMANDS[write], params),
-    readItem: (itemId2) => call(CONSOLE_COMMAND_NAMES2.workgraphGet, { id: itemId2 }).then(
-      workOrderItemWordsIn,
-      (error48) => {
-        if (workOrderItemReadRefused(error48)) return null;
-        throw error48;
-      }
-    )
+    ...input.offer.readOne === true ? { readOne: (orderId) => call(CONSOLE_COMMAND_NAMES2.workOrderGet, { order_id: orderId }) } : {}
   };
 }
-var WORKGRAPH_REFUSED = { code: -32e3, kind: "workgraph_error" };
-var ACCESS_REFUSED_CODE = -32030;
-function workOrderItemReadRefused(error48) {
-  const failure2 = error48 ?? {};
-  if (failure2.workOrderNotSent === true) return true;
-  const answered = failure2.rpcError ?? failure2.responseRpcError;
-  if (!answered || typeof answered !== "object") return false;
-  const kind = answered.data?.kind;
-  return answered.code === ACCESS_REFUSED_CODE || answered.code === WORKGRAPH_REFUSED.code && kind === WORKGRAPH_REFUSED.kind;
+function workOrderMembers(agents, titleOf, doorOf, teamMobId) {
+  const members = [];
+  const named = /* @__PURE__ */ new Set();
+  for (const agent of agents) {
+    const rowKey2 = (agent.identity || agent.member_id || "").trim();
+    if (!rowKey2) continue;
+    const door = doorOf(rowKey2);
+    const name2 = door.identity.trim();
+    if (door.mobId !== teamMobId || !name2 || named.has(name2)) continue;
+    named.add(name2);
+    members.push({ name: name2, title: titleOf(agent).trim() || name2 });
+  }
+  return members;
 }
 function workOrderOwnerTitle(ownerId, directory) {
   const entry = directory?.lookup(ownerId) ?? workGraphOwnerMemberEntry(ownerId, directory);
@@ -89325,6 +89601,15 @@ function workOrderItemTitles(items) {
     if (item.id && title) titles.set(item.id, title);
   }
   return (itemId2) => titles.get(itemId2);
+}
+function workOrderHeldItems(items, principal) {
+  const held = [];
+  for (const item of items ?? []) {
+    if (!item.id || !workGraphClaimOwnedBy(item, principal)) continue;
+    if (typeof item.revision !== "number" || !Number.isSafeInteger(item.revision) || item.revision < 0) continue;
+    held.push({ id: item.id, title: item.title?.trim() || "A work item", revision: item.revision });
+  }
+  return held;
 }
 
 // src/lib/agent-lineage.ts
@@ -89355,6 +89640,214 @@ function topologyLineage(result) {
 
 // src/panels/WorkGraphPanel.tsx
 var import_react94 = __toESM(require("react"));
+
+// src/lib/workgraph-filter.ts
+var WORKGRAPH_OPEN_CHIPS = ["in_progress", "blocked", "ready"];
+var WORKGRAPH_FINISHED_CHIPS = ["completed", "cancelled", "failed"];
+var WORKGRAPH_NOBODY = "";
+var WORKGRAPH_DEFAULT_FILTER = Object.freeze({
+  showFinished: false,
+  statuses: Object.freeze([]),
+  holders: Object.freeze([]),
+  labels: Object.freeze([]),
+  text: "",
+  openedGoals: Object.freeze([])
+});
+function workGraphFilterNarrows(filter) {
+  return filter.statuses.length > 0 || filter.holders.length > 0 || filter.labels.length > 0 || filter.text.trim() !== "";
+}
+function workGraphFilterShowFinished(filter, show) {
+  return {
+    ...filter,
+    showFinished: show,
+    statuses: show ? filter.statuses : filter.statuses.filter((chip) => !WORKGRAPH_FINISHED_CHIPS.includes(chip))
+  };
+}
+function workGraphFilterToggle(filter, key, value, on) {
+  const current = filter[key];
+  const without = current.filter((entry) => entry !== value);
+  return { ...filter, [key]: on ? [...without, value] : without };
+}
+function workGraphFilterCleared(filter) {
+  return { ...filter, statuses: [], holders: [], labels: [], text: "" };
+}
+function workGraphHolderOf(entry, directory) {
+  const owner = workGraphItemOwner(entry.item, directory);
+  if (!owner) return { id: WORKGRAPH_NOBODY, name: "Unassigned" };
+  return { id: owner.key || "name:".concat(owner.name), name: owner.name };
+}
+var CHIP_WORDS = {
+  in_progress: "In progress",
+  blocked: "Blocked",
+  ready: "Ready",
+  completed: "Completed",
+  cancelled: "Cancelled",
+  failed: "Failed"
+};
+function chipMatches(chip, entry) {
+  if (chip === "ready") return entry.status === "open" && entry.ready;
+  return entry.status === chip;
+}
+function applyWorkGraphFilter(model, filter, options = {}) {
+  const text18 = filter.text.trim().toLowerCase();
+  const holderFilter = new Set(filter.holders);
+  const labelFilter = new Set(filter.labels);
+  const opened = new Set(filter.openedGoals);
+  const offered = filter.showFinished ? [...WORKGRAPH_OPEN_CHIPS, ...WORKGRAPH_FINISHED_CHIPS] : WORKGRAPH_OPEN_CHIPS;
+  const statusFilter = filter.statuses.filter((chip) => offered.includes(chip));
+  const narrowsStatus = filter.statuses.length > 0;
+  const underOpenedGoal = (entry) => {
+    if (opened.size === 0) return false;
+    for (let current = entry.id; current; current = model.items.get(current)?.parentId ?? null) {
+      if (opened.has(current)) return true;
+    }
+    return false;
+  };
+  const matched = /* @__PURE__ */ new Set();
+  const hidden = { completed: 0, cancelled: 0, failed: 0, total: 0, byStatus: true };
+  let finished = 0;
+  if (options.unheld) {
+    hidden.byStatus = false;
+    hidden.failed = options.unheld.failed;
+    hidden.total = options.unheld.total;
+    finished = hidden.total;
+  } else if (options.unheld === null) {
+    hidden.byStatus = false;
+    hidden.unknown = true;
+  }
+  let inScope = 0;
+  const statusCounts = new Map(offered.map((chip) => [chip, 0]));
+  const holderCounts = /* @__PURE__ */ new Map();
+  const labelCounts = /* @__PURE__ */ new Map();
+  const counted = options.unheld !== void 0;
+  for (const id of model.order) {
+    const entry = model.items.get(id);
+    const terminal = isWorkGraphTerminal(entry.status);
+    if (terminal && !counted) finished += 1;
+    if (terminal && !filter.showFinished && !underOpenedGoal(entry)) {
+      if (!counted) {
+        hidden.total += 1;
+        if (entry.status === "completed") hidden.completed += 1;
+        else if (entry.status === "cancelled") hidden.cancelled += 1;
+        else hidden.failed += 1;
+      }
+      continue;
+    }
+    inScope += 1;
+    const holder = workGraphHolderOf(entry, options.directory);
+    const labels2 = entry.item.labels ?? [];
+    const passesStatus = !narrowsStatus || statusFilter.some((chip) => chipMatches(chip, entry));
+    const passesHolder = holderFilter.size === 0 || holderFilter.has(holder.id);
+    const passesLabel = labelFilter.size === 0 || labels2.some((label2) => labelFilter.has(label2));
+    const passesText = text18 === "" || [entry.title, entry.item.description ?? "", holder.name, entry.id, ...labels2].some((value) => value.toLowerCase().includes(text18));
+    if (passesHolder && passesLabel && passesText) {
+      for (const chip of offered) {
+        if (chipMatches(chip, entry)) statusCounts.set(chip, (statusCounts.get(chip) ?? 0) + 1);
+      }
+    }
+    if (passesStatus && passesLabel && passesText) {
+      const known = holderCounts.get(holder.id);
+      if (known) known.count += 1;
+      else holderCounts.set(holder.id, { name: holder.name, count: 1 });
+    }
+    if (passesStatus && passesHolder && passesText) {
+      for (const label2 of new Set(labels2)) labelCounts.set(label2, (labelCounts.get(label2) ?? 0) + 1);
+    }
+    if (passesStatus && passesHolder && passesLabel && passesText) matched.add(id);
+  }
+  const shown = new Set(matched);
+  const context = /* @__PURE__ */ new Set();
+  const hold = (id) => {
+    for (let current = model.items.get(id)?.parentId ?? null; current && !shown.has(current); current = model.items.get(current)?.parentId ?? null) {
+      shown.add(current);
+      context.add(current);
+    }
+  };
+  for (const id of matched) hold(id);
+  for (const id of options.keep ?? []) {
+    if (!model.items.has(id) || shown.has(id)) continue;
+    shown.add(id);
+    context.add(id);
+    hold(id);
+  }
+  const byCountThenLabel = (a2, b2) => b2.count - a2.count || (a2.label < b2.label ? -1 : a2.label > b2.label ? 1 : 0);
+  return {
+    matched,
+    shown,
+    context,
+    hidden,
+    finished,
+    inScope,
+    statuses: offered.map((chip) => ({ id: chip, label: CHIP_WORDS[chip], count: statusCounts.get(chip) ?? 0 })),
+    holders: [...holderCounts.entries()].map(([id, value]) => ({ id, label: value.name, count: value.count })).sort(byCountThenLabel),
+    labels: [...labelCounts.entries()].map(([label2, count3]) => ({ id: label2, label: label2, count: count3 })).sort(byCountThenLabel)
+  };
+}
+function workGraphScopeText(view, filter) {
+  const noun = filter.showFinished || filter.openedGoals.length > 0 ? "item" : "open item";
+  const count3 = workGraphFilterNarrows(filter) ? "Showing ".concat(view.matched.size, " of ").concat(plural(view.inScope, noun)) : plural(view.inScope, noun);
+  const shown = filter.showFinished ? "".concat(count3, ", finished ones included") : count3;
+  if (view.hidden.unknown && view.hidden.total === 0) return filter.showFinished ? shown : joinMeta(shown, "finished items hidden");
+  if (view.hidden.total === 0) return shown;
+  if (!view.hidden.byStatus) {
+    const failed = view.hidden.failed ? " (".concat(view.hidden.failed, " failed)") : "";
+    return joinMeta(shown, "".concat(plural(view.hidden.total, "finished item"), " hidden").concat(failed));
+  }
+  const parts = [
+    view.hidden.completed ? "".concat(view.hidden.completed, " completed") : "",
+    view.hidden.cancelled ? "".concat(view.hidden.cancelled, " cancelled") : "",
+    view.hidden.failed ? "".concat(view.hidden.failed, " failed") : ""
+  ].filter(Boolean).join(", ");
+  return joinMeta(shown, "".concat(plural(view.hidden.total, "finished item"), " hidden (").concat(parts, ")"));
+}
+function statusRank(entry) {
+  switch (entry.status) {
+    case "in_progress":
+      return 0;
+    case "blocked":
+      return 1;
+    case "open":
+      return entry.ready ? 2 : 3;
+    case "failed":
+      return 5;
+    case "completed":
+      return 6;
+    case "cancelled":
+      return 7;
+    default:
+      return 4;
+  }
+}
+function workGraphOutlineRows(model, view) {
+  const position3 = new Map(model.order.map((id, index3) => [id, index3]));
+  const byStatusThenAge = (a2, b2) => statusRank(model.items.get(a2)) - statusRank(model.items.get(b2)) || (position3.get(a2) ?? 0) - (position3.get(b2) ?? 0);
+  const goalRank = /* @__PURE__ */ new Map();
+  model.frames.forEach((frame2, index3) => {
+    if (frame2.goalId && frame2.depth === 1) goalRank.set(frame2.goalId, index3);
+  });
+  const roots = [];
+  for (const id of model.order) {
+    if (!view.shown.has(id)) continue;
+    const parent = model.items.get(id).parentId;
+    if (!parent || !view.shown.has(parent)) roots.push(id);
+  }
+  roots.sort((a2, b2) => {
+    const aGoal = goalRank.get(a2);
+    const bGoal = goalRank.get(b2);
+    if (aGoal !== void 0 && bGoal !== void 0) return aGoal - bGoal;
+    if (aGoal !== void 0 || bGoal !== void 0) return aGoal !== void 0 ? -1 : 1;
+    return byStatusThenAge(a2, b2);
+  });
+  const rows2 = [];
+  const stack = roots.map((id) => [id, 0]).reverse();
+  while (stack.length > 0) {
+    const [id, depth] = stack.pop();
+    rows2.push({ id, depth, context: view.context.has(id) });
+    const children = model.items.get(id).childIds.filter((child) => view.shown.has(child)).sort(byStatusThenAge);
+    for (let index3 = children.length - 1; index3 >= 0; index3 -= 1) stack.push([children[index3], depth + 1]);
+  }
+  return rows2;
+}
 
 // src/lib/navigation-focus.ts
 var import_react92 = __toESM(require("react"));
@@ -89635,16 +90128,22 @@ function ItemDetails({ itemId: itemId2, item, bindings }) {
   ];
   return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(TechnicalDetails, { className: "workgraph-graph__metadata", summary: "Item details", items: technical });
 }
-function ItemActivity({ events, itemId: itemId2, titleOf }) {
+function ItemActivity({ events, activity, itemId: itemId2, titleOf }) {
   const [all2, setAll] = import_react93.default.useState(false);
-  const own8 = events.filter((event) => workGraphEventItemId(event) === itemId2);
-  if (own8.length === 0) return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: "No activity in the recent window." });
+  const own7 = events.filter((event) => workGraphEventItemId(event) === itemId2);
+  if (activity && activity.readAt === null && activity.state !== "read") {
+    return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", "data-testid": "workgraph-drawer-activity-state", children: activity.state === "failed" ? "Activity could not be read." : "Reading activity\u2026" });
+  }
+  if (own7.length === 0) {
+    return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: activity?.cut ? "No activity for this item in what was read; the read did not reach the newest events." : "No activity in the recent window." });
+  }
   return /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)(import_jsx_runtime118.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(WorkGraphActivityList, { events: own8, titleOf, limit: all2 ? void 0 : 5 }),
-    own8.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-drawer__more", onClick: () => setAll((value) => !value), children: all2 ? "Show fewer" : "Show all ".concat(own8.length) }) : null
+    /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(WorkGraphActivityList, { events: own7, titleOf, limit: all2 ? void 0 : 5 }),
+    own7.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-drawer__more", onClick: () => setAll((value) => !value), children: all2 ? "Show fewer" : "Show all ".concat(own7.length) }) : null,
+    activity?.cut ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: "Newer activity may exist than was read." }) : null
   ] });
 }
-function WorkItemDrawer({ model, itemId: itemId2, events, items, doneBy, canManage, handlers: handlers2, onSelect, returnFocus }) {
+function WorkItemDrawer({ model, itemId: itemId2, events, activity, items, doneBy, canManage, handlers: handlers2, onSelect, onFocus, returnFocus }) {
   const directory = useAgentDirectory();
   const entry = model.items.get(itemId2);
   const item = entry?.item;
@@ -89654,7 +90153,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, items, doneBy, canMana
   const priority = priorityTone(item?.priority);
   const frame2 = entry?.frameId ? model.frames.find((candidate) => candidate.id === entry.frameId) : void 0;
   const goal = entry && (entry.isGoal || entry.isNestedGoal) ? model.frames.find((candidate) => candidate.id === entry.id) : void 0;
-  const subtitle = goal ? "Goal \xB7 ".concat(workGraphProgressText(goal.progress)) : frame2 ? frame2.label : entry?.isGoal ? "Goal" : void 0;
+  const subtitle = goal ? "Goal \xB7 ".concat(workGraphProgressText(goal.progress, model.finishedHeld)) : frame2 ? frame2.label : entry?.isGoal ? "Goal" : void 0;
   const select = onSelect ? (id) => onSelect(id) : void 0;
   const actions = item && canManage ? workGraphItemActions(item, itemId2, canManage, handlers2, { variant: "default", release: true }) : null;
   const blockers = entry?.blockerIds ?? [];
@@ -89685,7 +90184,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, items, doneBy, canMana
         item?.description ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-graph__detail-description", children: item.description }) : null,
         goal ? /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)(DrawerSection, { label: "Progress", testId: "workgraph-drawer:progress", children: [
           /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)("div", { className: "workgraph-drawer__progress", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
+            model.finishedHeld ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
               ProgressRing,
               {
                 done: goal.progress.completed,
@@ -89694,15 +90193,18 @@ function WorkItemDrawer({ model, itemId: itemId2, events, items, doneBy, canMana
                 total: goal.progress.total,
                 size: 24
               }
-            ),
-            /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("span", { children: joinMeta(
-              "".concat(goal.progress.completed, " done"),
-              goal.progress.inProgress ? "".concat(goal.progress.inProgress, " in progress") : "",
-              goal.progress.blocked ? "".concat(goal.progress.blocked, " blocked") : "",
-              goal.progress.failed ? "".concat(goal.progress.failed, " failed") : "",
-              goal.progress.open ? "".concat(goal.progress.open, " open") : "",
-              goal.progress.cancelled ? "".concat(goal.progress.cancelled, " cancelled") : ""
-            ) })
+            ) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)("span", { children: [
+              joinMeta(
+                model.finishedHeld ? "".concat(goal.progress.completed, " done") : "",
+                goal.progress.inProgress ? "".concat(goal.progress.inProgress, " in progress") : "",
+                goal.progress.blocked ? "".concat(goal.progress.blocked, " blocked") : "",
+                goal.progress.failed ? "".concat(goal.progress.failed, " failed") : "",
+                goal.progress.open ? "".concat(goal.progress.open, " open") : "",
+                goal.progress.cancelled ? "".concat(goal.progress.cancelled, " cancelled") : ""
+              ) || "No open items",
+              model.finishedHeld ? null : " \xB7 finished items are not shown"
+            ] })
           ] }),
           /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)("p", { className: "workgraph-drawer__policy", children: [
             "Completion: ",
@@ -89727,7 +90229,24 @@ function WorkItemDrawer({ model, itemId: itemId2, events, items, doneBy, canMana
           const blocker = model.items.get(id);
           return blocker ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(ItemLinkRow, { entry: blocker, meta: linkMeta(blocker, directory), onSelect: select }, id) : /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("li", { className: "workgraph-drawer__link is-missing", children: "An item outside this view" }, id);
         }) }) }) : null,
+        entry?.waitsUnseen ? (
+          // The runtime says the item waits, on nothing the panel holds. Over
+          // the working set a failed or cancelled item is the likely cause,
+          // named as likely and not as the fact: an item this person is not
+          // shown, and one beyond a cut read, bring the same state.
+          /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(DrawerSection, { label: "Waits on", testId: "workgraph-drawer:waits-unseen", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: model.finishedHeld || !model.liveComplete ? "An item that is not shown here." : "An item that is not shown here. Most often one that failed or was cancelled: it still holds this item back and is hidden with the finished items." }) })
+        ) : null,
         dependents.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(DrawerSection, { label: "Unblocks", count: dependents.length, testId: "workgraph-drawer:unblocks", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("ul", { className: "workgraph-drawer__links", children: dependents.map((dependent) => /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(ItemLinkRow, { entry: dependent, meta: linkMeta(dependent, directory), onSelect: select }, dependent.id)) }) }) : null,
+        onFocus && entry && (blockers.some((id) => model.items.has(id)) || dependents.length > 0) ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("div", { className: "workgraph-drawer__focus", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
+          Button,
+          {
+            size: "sm",
+            title: "Draw this item alone with everything that blocks it and everything it blocks",
+            "data-testid": "workgraph-focus-item",
+            onClick: () => onFocus(itemId2),
+            children: "Show its dependencies"
+          }
+        ) }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(DrawerSection, { label: "Owner and timing", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
           KeyValueList,
           {
@@ -89743,20 +90262,51 @@ function WorkItemDrawer({ model, itemId: itemId2, events, items, doneBy, canMana
           /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("span", { className: "workgraph-drawer__evidence-label", children: evidence.label || humanizeEnum(evidence.kind) || "Evidence" }),
           evidence.summary ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("span", { className: "workgraph-drawer__evidence-summary", children: evidence.summary }) : null
         ] }, "".concat(evidence.kind ?? "", ":").concat(evidence.id ?? index3))) }) : /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("p", { className: "workgraph-drawer__empty", children: "None yet" }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(DrawerSection, { label: "Activity", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(ItemActivity, { events, itemId: itemId2, titleOf }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(DrawerSection, { label: "Activity", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(ItemActivity, { events, activity, itemId: itemId2, titleOf }) }),
         actions ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("div", { className: "cc-drawer__actions workgraph-drawer__actions", children: actions }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(ItemDetails, { itemId: itemId2, item, bindings: entry?.bindings ?? [] })
       ]
     }
   );
 }
+function WorkGraphItemDrawer({
+  model,
+  itemId: itemId2,
+  items,
+  events = NO_EVENTS,
+  activity,
+  canManage = false,
+  handlers: handlers2 = NO_HANDLERS,
+  onSelect,
+  onFocus
+}) {
+  const directory = useAgentDirectory();
+  const doneBy = import_react93.default.useMemo(() => workGraphDoneBy(events, directory), [events, directory]);
+  return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("div", { className: "workgraph-drawer", "data-testid": "workgraph-drawer", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
+    WorkItemDrawer,
+    {
+      model,
+      itemId: itemId2,
+      events,
+      activity,
+      items,
+      doneBy,
+      canManage,
+      handlers: handlers2,
+      onSelect,
+      onFocus
+    }
+  ) });
+}
 var NO_EVENTS = [];
 var NO_HANDLERS = {};
 var NO_RELATIONS = [];
+var WORKGRAPH_OVERVIEW_SCALE = 0.6;
 function WorkGraphZoomBar({
   graphRef,
   listen,
-  notDrawn
+  notDrawn,
+  crossFrameHidden
 }) {
   const [scale, setScale] = import_react93.default.useState(() => graphRef.current?.viewport().scale ?? 1);
   import_react93.default.useEffect(() => listen(setScale), [listen]);
@@ -89800,32 +90350,69 @@ function WorkGraphZoomBar({
       /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
         IconButton,
         {
-          label: "Fit to view",
-          title: "Fit (0)",
+          label: "Fit the whole picture",
+          title: "Show the whole picture",
           glyph: "fit",
           size: "sm",
           "data-testid": "workgraph-graph-fit",
-          onClick: () => graphRef.current?.fit()
+          onClick: () => graphRef.current?.fitAll()
         }
       )
     ] }),
-    notDrawn > 0 ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("span", { className: "workgraph-graph__overflow", "data-testid": "workgraph-graph-overflow", children: "+".concat(notDrawn, " more ").concat(notDrawn === 1 ? "item" : "items", " not drawn") }) : null
+    /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("span", { className: "workgraph-graph__hint", children: "Scroll to move, Ctrl + scroll to zoom" }),
+    crossFrameHidden > 0 ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
+      "span",
+      {
+        className: "workgraph-graph__links-note",
+        "data-testid": "workgraph-graph-links-note",
+        title: "A link between two goals is drawn when you select one of its items. The number on a card counts its links to other goals.",
+        children: "".concat(plural(crossFrameHidden, "link"), " between goals")
+      }
+    ) : null,
+    notDrawn > 0 ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
+      "span",
+      {
+        className: "workgraph-graph__overflow",
+        "data-testid": "workgraph-graph-overflow",
+        title: "The most pressing items are drawn first. Narrow the view with the filters to draw the rest.",
+        children: "+".concat(notDrawn, " more ").concat(notDrawn === 1 ? "item" : "items", " not drawn")
+      }
+    ) : null
   ] });
 }
-function renderGoalRing(node2, box) {
+function renderNodeDecor(node2, box) {
   const data = node2.data;
-  if (!data?.bound) return null;
-  if (node2.kind === "goal") {
-    return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("circle", { className: "workgraph-graph__node-goal-ring", cx: -box.w / 2 + 14, cy: 0, r: 10 });
+  if (!data) return null;
+  let ring = null;
+  if (data.bound) {
+    if (node2.kind === "goal") {
+      ring = /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("circle", { className: "workgraph-graph__node-goal-ring", cx: -box.w / 2 + 14, cy: 0, r: 10 });
+    } else {
+      const { square } = itemCardGeometry(box.w, box.h, Boolean(node2.sublabel));
+      ring = /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("circle", { className: "workgraph-graph__node-goal-ring", cx: square.x, cy: square.y, r: 10 });
+    }
   }
-  const { square } = itemCardGeometry(box.w, box.h, Boolean(node2.sublabel));
-  return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("circle", { className: "workgraph-graph__node-goal-ring", cx: square.x, cy: square.y, r: 10 });
+  const links = data.crossLinks ?? 0;
+  if (!ring && links === 0) return null;
+  const label2 = String(links);
+  const width = 12 + label2.length * 6;
+  return /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)(import_jsx_runtime118.Fragment, { children: [
+    ring,
+    links > 0 ? (
+      // On the card's top right corner, half over its edge.
+      /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)("g", { className: "workgraph-graph__node-links", transform: "translate(".concat(box.w / 2 - width / 2 - 8, " ").concat(-box.h / 2, ")"), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("rect", { x: -width / 2, y: -7, width, height: 14, rx: 7 }),
+        /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("text", { x: 0, y: 0, textAnchor: "middle", dominantBaseline: "central", children: label2 })
+      ] })
+    ) : null
+  ] });
 }
 function WorkGraphGraphView({
   items,
   edges,
   attention: attention2,
   events = NO_EVENTS,
+  activity,
   readyItemIds,
   model: givenModel,
   selectedId,
@@ -89840,7 +90427,14 @@ function WorkGraphGraphView({
   aside,
   cacheKey,
   revealRequest = null,
-  hiddenRelations = NO_RELATIONS
+  hiddenRelations = NO_RELATIONS,
+  visible,
+  context,
+  openedGoals,
+  onToggleGoal,
+  focusId = null,
+  onFocus,
+  crossFrameLinks = "selected"
 }) {
   const directory = useAgentDirectory();
   const now3 = useNow();
@@ -89859,15 +90453,21 @@ function WorkGraphGraphView({
       highlightCriticalPath,
       directory,
       now: minute * 6e4,
-      doneBy
+      doneBy,
+      visible,
+      context,
+      openedGoals,
+      focusId,
+      crossFrameLinks
     }),
-    [model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy]
+    [model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, visible, context, openedGoals, focusId, crossFrameLinks]
   );
   const graphRef = import_react93.default.useRef(null);
   const canvasRef = import_react93.default.useRef(null);
   const scaleListener = import_react93.default.useRef(null);
   const scaleFrame = import_react93.default.useRef(0);
   const latestScale = import_react93.default.useRef(null);
+  const [farOut, setFarOut] = import_react93.default.useState(false);
   const listenToScale = import_react93.default.useCallback((onScale) => {
     scaleListener.current = onScale;
     if (latestScale.current !== null) onScale(latestScale.current);
@@ -89880,7 +90480,10 @@ function WorkGraphGraphView({
     if (scaleFrame.current) return;
     const deliver = () => {
       scaleFrame.current = 0;
-      if (latestScale.current !== null) scaleListener.current?.(latestScale.current);
+      if (latestScale.current === null) return;
+      scaleListener.current?.(latestScale.current);
+      const far = latestScale.current < WORKGRAPH_OVERVIEW_SCALE;
+      setFarOut((current) => current === far ? current : far);
     };
     if (typeof requestAnimationFrame === "function") scaleFrame.current = requestAnimationFrame(deliver);
     else {
@@ -89893,6 +90496,15 @@ function WorkGraphGraphView({
   }, []);
   const selection = import_react93.default.useMemo(() => selectedId ? [selectedId] : [], [selectedId]);
   const pendingReveal = import_react93.default.useRef(null);
+  const focusKey = graph.focus?.id ?? null;
+  const shownFocus = import_react93.default.useRef(focusKey);
+  import_react93.default.useEffect(() => {
+    if (shownFocus.current === focusKey) return;
+    const leaving = focusKey === null;
+    shownFocus.current = focusKey;
+    graphRef.current?.fit();
+    if (leaving && selectedId) pendingReveal.current = selectedId;
+  }, [focusKey, selectedId]);
   import_react93.default.useEffect(() => {
     if (revealRequest) pendingReveal.current = revealRequest.id;
   }, [revealRequest]);
@@ -89938,11 +90550,13 @@ function WorkGraphGraphView({
       model,
       itemId: selectedId,
       events,
+      activity,
       items,
       doneBy,
       canManage,
       handlers: handlers2,
       onSelect,
+      onFocus: onFocus && graph.focus?.id !== selectedId ? onFocus : void 0,
       returnFocus: () => graphRef.current?.focusNode(selectedId)
     }
   ) }) : aside ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("div", { className: "workgraph-drawer", "data-testid": "workgraph-drawer", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
@@ -89957,6 +90571,18 @@ function WorkGraphGraphView({
     }
   ) }) : null;
   const main = /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)("div", { className: "workgraph-graph__main", children: [
+    graph.focus ? /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)("div", { className: "workgraph-graph__focus", "data-testid": "workgraph-focus", "data-focus-id": graph.focus.id, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(Button, { size: "sm", "data-testid": "workgraph-focus-exit", onClick: () => onFocus?.(null), children: "Back to all work" }),
+      /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)("span", { className: "workgraph-graph__focus-text", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("span", { className: "workgraph-graph__focus-label", children: "Dependencies of" }),
+        " ",
+        /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("strong", { className: "workgraph-graph__focus-title", title: graph.focus.title, children: graph.focus.title }),
+        /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("span", { className: "workgraph-graph__focus-counts", children: joinMeta(
+          graph.focus.blockers ? "".concat(graph.focus.blockers, " before it") : "nothing before it",
+          graph.focus.dependents ? "".concat(graph.focus.dependents, " after it") : "nothing after it"
+        ) })
+      ] })
+    ] }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("div", { className: "workgraph-graph__canvas", ref: canvasRef, children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
       GraphView,
       {
@@ -89965,19 +90591,25 @@ function WorkGraphGraphView({
         edges: graph.edges,
         frames: graph.frames,
         layout: "layered",
+        wrapLoose: true,
+        clearSkippedRows: true,
         density,
         selection,
         onSelect: (ids) => onSelect?.(ids.length > 0 ? ids[ids.length - 1] : null),
         onOpen: (id) => {
           onSelect?.(id);
-          if (model.frames.some((frame2) => frame2.id === id)) graphRef.current?.fitTo([id]);
+          const frame2 = graph.frames.find((candidate) => candidate.id === id);
+          if (!frame2) return;
+          if (frame2.collapsed && onToggleGoal) onToggleGoal(id);
+          else graphRef.current?.fitTo([id]);
         },
         hoverHighlight: "chain",
         accentPath: graph.accentPath,
-        edgeLabels: graph.edgeLabels,
+        edgeLabels: farOut ? "hover" : graph.edgeLabels,
         legend: "off",
         controls: false,
         minimap: "off",
+        wheelZoom: "scroll",
         hiddenRelations,
         onViewportChange,
         renderer: "svg",
@@ -90000,15 +90632,15 @@ function WorkGraphGraphView({
           edgeLabel: "workgraph-graph__edge-label",
           frame: "workgraph-graph__frame"
         },
-        renderNodeDecor: renderGoalRing,
+        renderNodeDecor,
         cacheKey: cacheKey ? "workgraph:".concat(cacheKey) : "workgraph:default",
         className: "workgraph-graph__view"
       }
     ) }),
-    /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(WorkGraphZoomBar, { graphRef, listen: listenToScale, notDrawn: graph.notDrawn }),
+    /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(WorkGraphZoomBar, { graphRef, listen: listenToScale, notDrawn: graph.notDrawn, crossFrameHidden: graph.crossFrameHidden }),
     footer2
   ] });
-  return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("div", { className: "workgraph-graph", "data-lod": graph.lod ? "true" : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("div", { className: "workgraph-graph", "data-lod": graph.lod ? "true" : void 0, "data-focus": graph.focus ? "true" : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
     DrawerLayout,
     {
       main,
@@ -90029,80 +90661,24 @@ function WorkGraphGraphView({
 var import_jsx_runtime119 = require("react/jsx-runtime");
 var workGraphViewModeMemory = null;
 var workGraphCriticalPathMemory = null;
-var workGraphShowDoneMemory = false;
-var workGraphShowCancelledMemory = false;
+var workGraphFilterMemory = WORKGRAPH_DEFAULT_FILTER;
+var workGraphAllLinksMemory = false;
 var workGraphHiddenRelationsMemory = [];
 var WORKGRAPH_LINK_TOGGLES = [
   { relation: "blocks", label: "Show blocks links" },
   { relation: "related", label: "Show related links" },
   { relation: "parent", label: "Show also-under links" }
 ];
-function buildWorkGraphPanelTree(items, edges) {
-  const byId = /* @__PURE__ */ new Map();
-  for (const item of items) {
-    if (typeof item.id === "string" && item.id) byId.set(item.id, item);
-  }
-  const parentOf = /* @__PURE__ */ new Map();
-  for (const edge of edges) {
-    if (edge.kind !== "parent") continue;
-    if (typeof edge.from_id === "string" && edge.from_id && typeof edge.to_id === "string" && edge.to_id && edge.from_id !== edge.to_id && !parentOf.has(edge.from_id)) {
-      parentOf.set(edge.from_id, edge.to_id);
-    }
-  }
-  const childrenOf = /* @__PURE__ */ new Map();
-  const roots = [];
-  for (const id of byId.keys()) {
-    const parent = parentOf.get(id);
-    if (parent && byId.has(parent)) {
-      const children = childrenOf.get(parent) || [];
-      children.push(id);
-      childrenOf.set(parent, children);
-    } else {
-      roots.push(id);
-    }
-  }
-  const sortIds = (ids) => [...ids].sort((left, right) => {
-    const leftKey = byId.get(left)?.created_at || "";
-    const rightKey = byId.get(right)?.created_at || "";
-    if (leftKey !== rightKey) return leftKey < rightKey ? -1 : 1;
-    return left < right ? -1 : left === right ? 0 : 1;
-  });
-  const rows2 = [];
-  const visited = /* @__PURE__ */ new Set();
-  const visit2 = (start2, startDepth) => {
-    const stack = [[start2, startDepth]];
-    while (stack.length > 0) {
-      const [id, depth] = stack.pop();
-      if (visited.has(id)) continue;
-      visited.add(id);
-      const item = byId.get(id);
-      if (!item) continue;
-      rows2.push({ item, itemId: id, depth });
-      const children = sortIds(childrenOf.get(id) || []);
-      for (let index3 = children.length - 1; index3 >= 0; index3 -= 1) stack.push([children[index3], depth + 1]);
-    }
-  };
-  for (const root4 of sortIds(roots)) visit2(root4, 0);
-  for (const id of sortIds([...byId.keys()])) {
-    if (!visited.has(id)) visit2(id, 0);
-  }
-  return rows2;
-}
-function workGraphEventsParams(eventHighWaterMark, limit) {
-  if (typeof eventHighWaterMark === "number" && Number.isFinite(eventHighWaterMark)) {
-    return { limit, after_seq: Math.max(0, Math.floor(eventHighWaterMark) - limit) };
-  }
-  return { limit };
-}
-function workGraphEventsNewestFirst(events) {
-  return [...events].reverse();
-}
-function workGraphSnapshotCut(snapshot, itemCount) {
-  return {
-    truncated: typeof snapshot?.truncated === "boolean" ? snapshot.truncated : itemCount >= WORKGRAPH_SNAPSHOT_LIMIT,
-    total: typeof snapshot?.total_items === "number" ? snapshot.total_items : null
-  };
-}
+var WORKGRAPH_CHIP_TONES = {
+  in_progress: "live",
+  blocked: "warn",
+  ready: "ok",
+  completed: void 0,
+  cancelled: void 0,
+  failed: "crit"
+};
+var HOST_READ_ACTIVITY = { state: "read", cut: false, readAt: null, fromStart: true };
+var WORKGRAPH_ACTIVITY_FRESH_MS = 3e4;
 function createWorkGraphRefreshSequencer() {
   let latest = 0;
   return {
@@ -90165,7 +90741,11 @@ function PriorityChip({ priority, className }) {
 var MAX_INDENT_DEPTH = 8;
 function ItemRow2({
   row,
+  context,
+  selected,
+  onOpen,
   blockers,
+  waitsUnseen,
   bindings,
   canManage,
   handlers: handlers2,
@@ -90173,25 +90753,34 @@ function ItemRow2({
   goalRevisionOf
 }) {
   const directory = useAgentDirectory();
+  const now3 = useNow();
   const { item, itemId: itemId2, depth } = row;
   const status = item.status || "open";
   const owner = workGraphItemOwner(item, directory);
-  const actions = workGraphItemActions(item, itemId2, canManage, handlers2);
+  const actions = context ? null : workGraphItemActions(item, itemId2, canManage, handlers2);
+  const age = workGraphAge(item.created_at, Math.floor(now3 / 6e4) * 6e4);
   return /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
     ListRow,
     {
       dense: true,
-      className: "workgraph-row",
+      className: cx("workgraph-row", context && "is-context"),
       testId: "workgraph-panel-item:".concat(itemId2),
-      dataAttributes: { "data-status": status, "data-depth": String(Math.min(depth, MAX_INDENT_DEPTH)) },
+      dataAttributes: {
+        "data-status": status,
+        "data-depth": String(Math.min(depth, MAX_INDENT_DEPTH)),
+        "data-context": context ? "true" : void 0
+      },
+      onActivate: onOpen ? () => onOpen(itemId2) : void 0,
+      selected,
       lead: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(StatusSquare, { status, size: 12 }),
       title: item.title || "Untitled work item",
       titleAttr: item.description || item.title || void 0,
-      subtitle: blockers?.length && !isWorkGraphTerminal(status) ? workGraphBlockedByText(blockers) : void 0,
+      subtitle: isWorkGraphTerminal(status) ? void 0 : blockers?.length ? workGraphBlockedByText(blockers) : waitsUnseen ? WORKGRAPH_WAITS_UNSEEN_TEXT : void 0,
       meta: /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(import_jsx_runtime119.Fragment, { children: [
         /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-row__status", children: workGraphStatusWord(status) }),
         /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(PriorityChip, { priority: item.priority, className: "workgraph-row__priority" }),
-        owner ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-row__owner" }) : isWorkGraphTerminal(status) ? null : /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-row__owner workgraph-row__unassigned", children: "Unassigned" })
+        owner ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-row__owner" }) : isWorkGraphTerminal(status) ? null : /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-row__owner workgraph-row__unassigned", children: "Unassigned" }),
+        age ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-row__age", title: item.created_at ? "Created ".concat(formatAbsoluteTime(item.created_at)) : void 0, children: age }) : null
       ] }),
       actions: actions ?? void 0,
       children: bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("div", { className: "workgraph-row__bindings", children: bindings.map((binding, index3) => /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
@@ -90210,12 +90799,15 @@ function ItemRow2({
 function GoalCard({
   group,
   model,
+  context,
+  isContext,
+  selectedId,
+  onOpen,
   bindings,
   bindingsOf,
   blockers,
   canManage,
-  collapsed,
-  onToggle,
+  finished,
   handlers: handlers2,
   bindingHandlers,
   goalRevisionOf
@@ -90224,7 +90816,7 @@ function GoalCard({
   const { item, itemId: itemId2 } = group.root;
   const status = item.status || "open";
   const owner = workGraphItemOwner(item, directory);
-  const actions = workGraphItemActions(item, itemId2, canManage, handlers2);
+  const actions = context ? null : workGraphItemActions(item, itemId2, canManage, handlers2);
   const goalBlockers = blockers.get(itemId2);
   const frame2 = model.frames.find((candidate) => candidate.id === itemId2);
   const progress = frame2?.progress ?? group.progress;
@@ -90233,59 +90825,93 @@ function GoalCard({
     if (binding.binding_id) technical.push({ label: "Attention binding ID", value: binding.binding_id });
     if (binding.target?.session_id) technical.push({ label: "Session ID", value: binding.target.session_id });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("article", { className: "workgraph-goal", "data-testid": "workgraph-panel-item:".concat(itemId2), "data-status": status, "data-state": frame2?.state, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph-goal__head", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph-goal__name", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(KitGlyph, { name: "flag", className: "workgraph-goal__flag" }),
-        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("h3", { className: "workgraph-goal__title", title: item.description || item.title || void 0, children: item.title || "Untitled work item" })
-      ] }),
-      progress.total > 0 ? /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("span", { className: "workgraph-goal__progress", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
-          ProgressRing,
+  return /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(
+    "article",
+    {
+      className: cx("workgraph-goal", context && "is-context", selectedId === itemId2 && "is-selected"),
+      "data-testid": "workgraph-panel-item:".concat(itemId2),
+      "data-status": status,
+      "data-state": frame2?.state,
+      "data-context": context ? "true" : void 0,
+      children: [
+        /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph-goal__head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph-goal__name", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(KitGlyph, { name: "flag", className: "workgraph-goal__flag" }),
+            /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("h3", { className: "workgraph-goal__title", title: item.description || item.title || void 0, children: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "workgraph-goal__open",
+                "aria-current": selectedId === itemId2 ? "true" : void 0,
+                "data-testid": "workgraph-goal-open:".concat(itemId2),
+                onClick: () => onOpen(itemId2),
+                children: item.title || "Untitled work item"
+              }
+            ) })
+          ] }),
+          progress.total > 0 ? /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("span", { className: "workgraph-goal__progress", children: [
+            model.finishedHeld ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+              ProgressRing,
+              {
+                done: progress.completed,
+                inProgress: progress.inProgress,
+                blocked: progress.blocked,
+                total: progress.total,
+                size: 16
+              }
+            ) : null,
+            model.finishedHeld ? "".concat(progress.completed, " of ").concat(progress.total, " done") : "".concat(workGraphProgressOpen(progress), " open")
+          ] }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("span", { className: "workgraph-goal__chips", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(PriorityChip, { priority: item.priority }),
+            /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(StatusPill, { tone: statusTone(status), children: workGraphStatusWord(status) })
+          ] }),
+          actions ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-goal__actions", children: actions }) : null,
+          owner ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-goal__owner" }) : null
+        ] }),
+        goalBlockers?.length && !isWorkGraphTerminal(status) ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("p", { className: "workgraph-goal__blocked", children: workGraphBlockedByText(goalBlockers) }) : model.items.get(itemId2)?.waitsUnseen ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("p", { className: "workgraph-goal__blocked", children: WORKGRAPH_WAITS_UNSEEN_TEXT }) : null,
+        bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("div", { className: "workgraph-goal__bindings", children: bindings.map((binding, index3) => /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+          WorkGraphAttentionRow,
           {
-            done: progress.completed,
-            inProgress: progress.inProgress,
-            blocked: progress.blocked,
-            total: progress.total,
-            size: 16
+            binding,
+            goalRevision: goalRevisionOf(binding),
+            canManage,
+            handlers: bindingHandlers
+          },
+          binding.binding_id || "binding-".concat(index3)
+        )) }) : null,
+        group.children.length ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(RowList, { className: "workgraph-goal__items", children: group.children.map((row) => /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+          ItemRow2,
+          {
+            row,
+            context: isContext(row.itemId),
+            selected: selectedId === row.itemId,
+            onOpen,
+            blockers: blockers.get(row.itemId),
+            waitsUnseen: model.items.get(row.itemId)?.waitsUnseen,
+            bindings: bindingsOf(row.itemId),
+            canManage,
+            handlers: handlers2,
+            bindingHandlers,
+            goalRevisionOf
+          },
+          row.itemId
+        )) }) : null,
+        finished ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("div", { className: "workgraph-goal__fold", children: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+          Button,
+          {
+            size: "sm",
+            variant: "ghost",
+            "aria-expanded": finished.opened,
+            "data-testid": "workgraph-goal-finished:".concat(itemId2),
+            onClick: finished.onToggle,
+            children: finished.opened ? "Hide finished items" : finished.hidden === null ? "Show finished items" : "Show ".concat(plural(finished.hidden, "finished item"))
           }
-        ),
-        "".concat(progress.completed, " of ").concat(progress.total, " done")
-      ] }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("span", { className: "workgraph-goal__chips", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(PriorityChip, { priority: item.priority }),
-        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(StatusPill, { tone: statusTone(status), children: workGraphStatusWord(status) })
-      ] }),
-      actions ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-goal__actions", children: actions }) : null,
-      owner ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-goal__owner" }) : null
-    ] }),
-    goalBlockers?.length && !isWorkGraphTerminal(status) ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("p", { className: "workgraph-goal__blocked", children: workGraphBlockedByText(goalBlockers) }) : null,
-    bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("div", { className: "workgraph-goal__bindings", children: bindings.map((binding, index3) => /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
-      WorkGraphAttentionRow,
-      {
-        binding,
-        goalRevision: goalRevisionOf(binding),
-        canManage,
-        handlers: bindingHandlers
-      },
-      binding.binding_id || "binding-".concat(index3)
-    )) }) : null,
-    group.children.length && !collapsed ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(RowList, { className: "workgraph-goal__items", children: group.children.map((row) => /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
-      ItemRow2,
-      {
-        row,
-        blockers: blockers.get(row.itemId),
-        bindings: bindingsOf(row.itemId),
-        canManage,
-        handlers: handlers2,
-        bindingHandlers,
-        goalRevisionOf
-      },
-      row.itemId
-    )) }) : null,
-    group.children.length && (collapsed || frame2?.state === "done") ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("div", { className: "workgraph-goal__fold", children: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(Button, { size: "sm", variant: "ghost", "aria-expanded": !collapsed, onClick: onToggle, children: collapsed ? "Show ".concat(plural(group.children.length, "finished item")) : "Fold finished items" }) }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(TechnicalDetails, { className: "workgraph-goal__tech", items: technical })
-  ] });
+        ) }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(TechnicalDetails, { className: "workgraph-goal__tech", items: technical })
+      ]
+    }
+  );
 }
 function ActivityBars2({ days }) {
   const max = Math.max(1, ...days.map((day) => Math.max(day.created, day.closed)));
@@ -90320,8 +90946,24 @@ function ActivityBars2({ days }) {
     }
   );
 }
+function activityOffer(activity, onRead) {
+  if (activity.state === "read" || activity.readAt !== null) return null;
+  if (activity.state === "reading") {
+    return /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-strip__none", "data-testid": "workgraph-activity-reading", children: "Reading activity\u2026" });
+  }
+  return /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(import_jsx_runtime119.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-strip__none", children: activity.state === "failed" ? "Activity could not be read." : "Not read yet." }),
+    onRead ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(Button, { size: "sm", variant: "ghost", "data-testid": "workgraph-activity-read", onClick: onRead, children: activity.state === "failed" ? "Try again" : "Show activity" }) : null
+  ] });
+}
+function noActivityText(activity) {
+  if (activity.cut) return "Activity was not read in full.";
+  return activity.fromStart ? "No activity yet" : "No activity in the recent window.";
+}
 function ActivityStrip({
   events,
+  activity,
+  onRead,
   titleOf,
   onShowAll,
   showingAll
@@ -90331,6 +90973,13 @@ function ActivityStrip({
   const minute = Math.floor(now3 / 6e4);
   const days = import_react94.default.useMemo(() => workGraphActivityDays(events, minute * 6e4, 7), [events, minute]);
   const latest = events.slice(0, 2);
+  const offer = activityOffer(activity, onRead);
+  if (offer) {
+    return /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph-strip is-unread", "data-testid": "workgraph-activity-strip", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("div", { className: "workgraph-strip__chart", children: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-strip__label", children: "Activity" }) }),
+      /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("div", { className: "workgraph-strip__latest", children: offer })
+    ] });
+  }
   return /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph-strip", "data-testid": "workgraph-activity-strip", children: [
     /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph-strip__chart", children: [
       /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-strip__label", children: "Activity \xB7 7 days" }),
@@ -90343,12 +90992,30 @@ function ActivityStrip({
       ] })
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph-strip__latest", children: [
-      latest.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-strip__none", children: "No activity yet" }) : latest.map((event, index3) => /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("span", { className: "workgraph-strip__event", children: [
+      latest.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-strip__none", children: noActivityText(activity) }) : latest.map((event, index3) => /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("span", { className: "workgraph-strip__event", children: [
         /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph-strip__sentence", children: workGraphEventSentence(event, { titleOf, directory }) }),
         " \xB7 ",
         /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(RelativeTime, { value: event.at })
       ] }, "".concat(event.seq ?? index3))),
-      events.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__all", "aria-pressed": showingAll, "data-testid": "workgraph-activity-all", onClick: onShowAll, children: showingAll ? "Hide activity" : "Show all activity (".concat(events.length, ")") }) : null
+      events.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__all", "aria-pressed": showingAll, "data-testid": "workgraph-activity-all", onClick: onShowAll, children: showingAll ? "Hide activity" : "Show all activity (".concat(events.length, ")") }) : null,
+      onRead ? /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("span", { className: "workgraph-strip__asof", children: [
+        activity.readAt !== null ? /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(import_jsx_runtime119.Fragment, { children: [
+          "read ",
+          /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(RelativeTime, { value: new Date(activity.readAt).toISOString() }),
+          " \xB7 "
+        ] }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+          Button,
+          {
+            size: "sm",
+            variant: "ghost",
+            "data-testid": "workgraph-activity-reread",
+            disabled: activity.state === "reading",
+            onClick: onRead,
+            children: activity.state === "reading" ? "Reading\u2026" : "Read again"
+          }
+        )
+      ] }) : null
     ] })
   ] });
 }
@@ -90382,6 +91049,9 @@ function WorkGraphPanel({
   data,
   canManage,
   onRefresh,
+  onWantFinished,
+  onKeepItem,
+  onReadActivity,
   onClaim,
   onClose,
   onRelease,
@@ -90396,13 +91066,18 @@ function WorkGraphPanel({
   const now3 = useNow();
   const [density, setDensity] = usePanelDensity("workgraph");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("workgraph");
+  const finishedHeld = data.finishedHeld !== false;
   const model = import_react94.default.useMemo(
-    () => buildWorkGraphModel({ items: data.items, edges: data.edges, attention: data.attention, readyItemIds: data.readyItemIds }),
-    [data.items, data.edges, data.attention, data.readyItemIds]
-  );
-  const rows2 = import_react94.default.useMemo(
-    () => buildWorkGraphPanelTree(data.items, data.edges),
-    [data.items, data.edges]
+    () => buildWorkGraphModel({
+      items: data.items,
+      edges: data.edges,
+      attention: data.attention,
+      readyItemIds: data.readyItemIds,
+      capturedAt: data.capturedAt,
+      finishedHeld,
+      liveComplete: data.liveComplete !== false
+    }),
+    [data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld, data.liveComplete]
   );
   const blockers = import_react94.default.useMemo(
     () => workGraphBlockersOf(data.items, data.edges),
@@ -90410,8 +91085,26 @@ function WorkGraphPanel({
   );
   const measureRef = import_react94.default.useRef(null);
   const width = useMeasuredWidth4(measureRef);
+  const [filter, setFilterState] = import_react94.default.useState(workGraphFilterMemory);
+  const setFilter = (next) => {
+    workGraphFilterMemory = next;
+    setFilterState(next);
+  };
   const [viewChoice, setViewChoice] = import_react94.default.useState(workGraphViewModeMemory);
-  const viewMode = viewChoice ?? workGraphDefaultView(width, model.items.size);
+  const [selectedId, setSelectedId] = import_react94.default.useState(null);
+  const selected = selectedId && model.items.has(selectedId) ? selectedId : null;
+  const keptId = viewChoice === "tree" ? null : selected;
+  const unheld = finishedHeld ? void 0 : data.finishedCounts ?? null;
+  const shownView = import_react94.default.useMemo(
+    () => applyWorkGraphFilter(model, filter, { directory, keep: keptId ? [keptId] : [], unheld }),
+    [model, filter, directory, keptId, unheld]
+  );
+  const outline = import_react94.default.useMemo(() => workGraphOutlineRows(model, shownView), [model, shownView]);
+  const rows2 = import_react94.default.useMemo(
+    () => outline.map((row) => ({ item: model.items.get(row.id).item, itemId: row.id, depth: row.depth })),
+    [outline, model]
+  );
+  const viewMode = viewChoice ?? workGraphDefaultView(width, shownView.shown.size);
   const setViewMode = (mode) => {
     workGraphViewModeMemory = mode;
     setViewChoice(mode);
@@ -90423,27 +91116,21 @@ function WorkGraphPanel({
     workGraphCriticalPathMemory = on;
     setCriticalChoice(on);
   };
-  const [showDone, setShowDoneState] = import_react94.default.useState(workGraphShowDoneMemory);
-  const setShowDone = (on) => {
-    workGraphShowDoneMemory = on;
-    setShowDoneState(on);
-  };
-  const [showCancelled, setShowCancelledState] = import_react94.default.useState(workGraphShowCancelledMemory);
-  const setShowCancelled = (on) => {
-    workGraphShowCancelledMemory = on;
-    setShowCancelledState(on);
-  };
   const [hiddenRelations, setHiddenRelationsState] = import_react94.default.useState(workGraphHiddenRelationsMemory);
   const showRelation = (relation, shown) => {
     const next = shown ? hiddenRelations.filter((value) => value !== relation) : [...hiddenRelations.filter((value) => value !== relation), relation];
     workGraphHiddenRelationsMemory = next;
     setHiddenRelationsState(next);
   };
-  const [selectedId, setSelectedId] = import_react94.default.useState(null);
+  const [allLinks, setAllLinksState] = import_react94.default.useState(workGraphAllLinksMemory);
+  const setAllLinks = (on) => {
+    workGraphAllLinksMemory = on;
+    setAllLinksState(on);
+  };
   const [activityOpen, setActivityOpen] = import_react94.default.useState(false);
-  const [unfolded, setUnfolded] = import_react94.default.useState(() => /* @__PURE__ */ new Set());
   const [allRows, setAllRows] = import_react94.default.useState(false);
-  const selected = selectedId && model.items.has(selectedId) ? selectedId : null;
+  const [focusChoice, setFocusChoice] = import_react94.default.useState(null);
+  const focusId = focusChoice && model.items.has(focusChoice) ? focusChoice : null;
   const select = (itemId2) => {
     setSelectedId(itemId2);
     if (itemId2) setActivityOpen(false);
@@ -90451,10 +91138,54 @@ function WorkGraphPanel({
   const [revealRequest, setRevealRequest] = import_react94.default.useState(null);
   const focusWorkItem = (itemId2) => {
     setViewMode("graph");
+    setFocusChoice(null);
     select(itemId2);
     setRevealRequest({ id: itemId2 });
   };
   useNavigationFocus("work-item", focusWorkItem);
+  const pane = import_react94.default.useId();
+  const toldKeep = import_react94.default.useRef(void 0);
+  import_react94.default.useEffect(() => {
+    if (toldKeep.current === selectedId) return;
+    toldKeep.current = selectedId;
+    onKeepItem?.(selectedId, pane);
+  }, [selectedId, onKeepItem, pane]);
+  const loadedOnce = Boolean(data.capturedAt);
+  const openedHeld = import_react94.default.useMemo(
+    () => filter.openedGoals.filter((id) => model.items.has(id)),
+    [filter.openedGoals, model]
+  );
+  import_react94.default.useEffect(() => {
+    if (!loadedOnce || openedHeld.length === filter.openedGoals.length) return;
+    setFilter({ ...filter, openedGoals: openedHeld });
+  }, [loadedOnce, openedHeld, filter]);
+  const wantFinished = filter.showFinished || openedHeld.length > 0;
+  const toldWantFinished = import_react94.default.useRef(null);
+  import_react94.default.useEffect(() => {
+    if (toldWantFinished.current === wantFinished) return;
+    toldWantFinished.current = wantFinished;
+    onWantFinished?.(wantFinished, pane);
+  }, [wantFinished, onWantFinished, pane]);
+  const hostCalls = import_react94.default.useRef({ onWantFinished, onKeepItem });
+  hostCalls.current = { onWantFinished, onKeepItem };
+  import_react94.default.useEffect(() => () => {
+    hostCalls.current.onWantFinished?.(false, pane);
+    hostCalls.current.onKeepItem?.(null, pane);
+  }, [pane]);
+  const unreadable = data.unreadableItemIds;
+  import_react94.default.useEffect(() => {
+    if (selectedId && unreadable?.includes(selectedId)) setSelectedId(null);
+  }, [selectedId, unreadable]);
+  const activity = data.activity ?? HOST_READ_ACTIVITY;
+  const readActivity = data.activity && onReadActivity ? onReadActivity : void 0;
+  import_react94.default.useEffect(() => {
+    if (!selected || !readActivity || activity.state === "reading") return;
+    if (activity.readAt !== null && Date.now() - activity.readAt < WORKGRAPH_ACTIVITY_FRESH_MS) return;
+    readActivity();
+  }, [selected]);
+  const visibleSet = shownView.shown;
+  const contextSet = shownView.context;
+  const openedGoals = import_react94.default.useMemo(() => new Set(filter.openedGoals), [filter.openedGoals]);
   const shellProps = {
     className: "workgraph",
     testId: "workgraph-panel",
@@ -90489,10 +91220,19 @@ function WorkGraphPanel({
   const goalRevisionOf = (binding) => workGraphGoalRevisionOf(binding, data.items);
   const titleOf = (itemId2) => model.items.get(itemId2)?.title;
   const loaded2 = Boolean(data.capturedAt);
-  const loading = !loaded2 && !data.error && !data.denied && rows2.length === 0 && data.attention.length === 0 && data.events.length === 0;
+  const loading = !loaded2 && !data.error && !data.denied && model.items.size === 0 && data.attention.length === 0 && data.events.length === 0;
   const capturedLabel = formatWorkGraphTimestamp(data.capturedAt, { date: true, seconds: true });
   const counts = model.counts;
-  const showFigures = !data.denied && !loading && model.items.size > 0;
+  const finishedFigures = finishedHeld ? { total: counts.completed + counts.cancelled + counts.failed, failed: counts.failed, known: true } : data.finishedCounts ? { ...data.finishedCounts, known: true } : { total: 0, failed: 0, known: false };
+  const finishedTotal = finishedFigures.total;
+  const liveCount = counts.total - counts.completed - counts.cancelled - counts.failed;
+  const ledgerTotal = finishedHeld ? counts.total : liveCount + finishedTotal;
+  const ledgerHasItems = model.items.size > 0 || finishedTotal > 0 || loaded2 && !finishedFigures.known;
+  const finishedPending = wantFinished && !finishedHeld;
+  const showFigures = !data.denied && !loading && ledgerHasItems;
+  const narrowed = workGraphFilterNarrows(filter);
+  const nothingShown = shownView.shown.size === 0;
+  const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;
   const visibleCount = allRows ? rows2.length : Math.min(rows2.length, WORKGRAPH_OUTLINE_ROW_CAP);
   const treeOverflowCount = rows2.length - visibleCount;
   const groups = groupWorkGraphTree(rows2, visibleCount);
@@ -90506,12 +91246,29 @@ function WorkGraphPanel({
   const renderedIds = new Set(rows2.slice(0, visibleCount).map((row) => row.itemId));
   const otherAttention = data.attention.filter((binding) => {
     const itemId2 = binding.work_ref?.item_id;
-    return !itemId2 || !renderedIds.has(itemId2);
+    if (!itemId2 || !model.items.has(itemId2)) return true;
+    return visibleSet.has(itemId2) && !renderedIds.has(itemId2);
   });
-  const isGoal = (group) => group.progress.total > 0 || group.children.length > 0 || bindingsByItem.has(group.root.itemId);
+  const isGoal = (group) => model.items.get(group.root.itemId)?.isGoal === true || group.children.length > 0 || bindingsByItem.has(group.root.itemId);
   const goals = groups.filter(isGoal);
   const looseItems = groups.filter((group) => !isGoal(group));
-  const goalDone = (group) => isWorkGraphTerminal(group.root.item.status || "open") && group.children.every((row) => isWorkGraphTerminal(row.item.status || "open"));
+  const frameById = new Map(model.frames.map((frame2) => [frame2.id, frame2]));
+  const isContext = (itemId2) => contextSet.has(itemId2);
+  const goalFolded = (goalId) => filter.showFinished && frameById.get(goalId)?.state === "done" && !openedGoals.has(goalId);
+  const goalFinished = (goalId) => {
+    if (narrowed) return null;
+    const frame2 = frameById.get(goalId);
+    if (!frame2) return null;
+    const opened = openedGoals.has(goalId);
+    const onToggle = () => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !opened));
+    if (!finishedHeld) {
+      if (finishedFigures.known && finishedTotal === 0) return null;
+      return { hidden: null, opened, onToggle };
+    }
+    const finished = frame2.allItemIds.filter((id) => isWorkGraphTerminal(model.items.get(id)?.status ?? "open")).length;
+    if (finished === 0 || filter.showFinished && frame2.state !== "done") return null;
+    return { hidden: finished, opened, onToggle };
+  };
   const bindingSubject = (binding) => {
     const itemId2 = binding.work_ref?.item_id;
     if (!itemId2) return void 0;
@@ -90538,6 +91295,11 @@ function WorkGraphPanel({
       testId: "workgraph-activity"
     }
   );
+  const activityUnread = activityOffer(activity, readActivity);
+  const activityBody = activityUnread ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("p", { className: "workgraph__activity-offer", children: activityUnread }) : /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(import_jsx_runtime119.Fragment, { children: [
+    data.events.length ? activityList : /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(EmptyState, { inline: true, title: noActivityText(activity) }),
+    data.events.length && activity.cut ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("p", { className: "workgraph__activity-note", children: "Newer activity may exist than was read." }) : null
+  ] });
   let content3;
   if (data.denied) {
     content3 = /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
@@ -90551,7 +91313,7 @@ function WorkGraphPanel({
     );
   } else if (loading) {
     content3 = viewChoice === "graph" ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(LoadingState, { variant: "graph", label: "Loading work items" }) : /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(LoadingState, { variant: "cards", rows: 3, label: "Loading work items" });
-  } else if (!loaded2 && data.error && rows2.length === 0) {
+  } else if (!loaded2 && data.error && model.items.size === 0) {
     content3 = /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
       EmptyState,
       {
@@ -90561,7 +91323,7 @@ function WorkGraphPanel({
         details: [{ label: "Error", value: data.error, plain: true }]
       }
     );
-  } else if (model.items.size === 0) {
+  } else if (!ledgerHasItems) {
     content3 = /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(import_jsx_runtime119.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
         EmptyState,
@@ -90574,6 +91336,28 @@ function WorkGraphPanel({
       ),
       data.attention.length ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(PanelSection, { label: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { title: "Attention bindings", children: "Agents on goals" }), count: data.attention.length, children: attentionList(data.attention) }) : null
     ] });
+  } else if (nothingShown && finishedPending) {
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(LoadingState, { variant: "cards", rows: 3, label: "Reading finished items" });
+  } else if (nothingShown) {
+    content3 = narrowed ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+      EmptyState,
+      {
+        kind: "filtered",
+        illustration: "search",
+        testId: "workgraph-nothing-shown",
+        title: "No work items match these filters",
+        action: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(Button, { size: "sm", onClick: () => setFilter(workGraphFilterCleared(filter)), children: "Clear filters" })
+      }
+    ) : /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+      EmptyState,
+      {
+        illustration: "work",
+        testId: "workgraph-nothing-shown",
+        title: "No open work",
+        body: shownView.hidden.total > 0 ? "Every item here is finished: ".concat(plural(shownView.hidden.total, "finished item"), " hidden.") : "Finished items are hidden.",
+        action: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(Button, { size: "sm", onClick: () => setFilter(workGraphFilterShowFinished(filter, true)), children: "Show finished items" })
+      }
+    );
   } else if (viewMode === "graph") {
     content3 = /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
       WorkGraphGraphView,
@@ -90582,12 +91366,18 @@ function WorkGraphPanel({
         edges: data.edges,
         attention: data.attention,
         events: data.events,
+        activity: data.activity,
         readyItemIds: data.readyItemIds,
         model,
         selectedId: selected ?? void 0,
         onSelect: select,
-        showDone,
-        showCancelled,
+        visible: visibleSet,
+        context: contextSet,
+        openedGoals,
+        onToggleGoal: (goalId) => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !openedGoals.has(goalId))),
+        focusId,
+        onFocus: setFocusChoice,
+        crossFrameLinks: allLinks ? "all" : "selected",
         highlightCriticalPath,
         density: density === "compact" || width !== null && width < 600 ? "compact" : "comfortable",
         canManage,
@@ -90599,6 +91389,8 @@ function WorkGraphPanel({
           ActivityStrip,
           {
             events: data.events,
+            activity,
+            onRead: readActivity,
             titleOf,
             showingAll: activityOpen && !selected,
             onShowAll: () => {
@@ -90611,43 +91403,46 @@ function WorkGraphPanel({
           title: "Activity",
           testId: "workgraph-activity-drawer",
           onClose: () => setActivityOpen(false),
-          content: data.events.length ? activityList : /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(EmptyState, { inline: true, title: "No activity yet" })
+          content: activityBody
         } : null
       }
     );
   } else {
-    content3 = /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph__outline", children: [
+    const openItem = (itemId2) => select(selected === itemId2 ? null : itemId2);
+    const outlineList = /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph__outline", children: [
       goals.length ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("div", { className: "workgraph__goals", children: goals.map((group) => {
-        const done = goalDone(group);
-        const collapsed = done && !showDone && !unfolded.has(group.root.itemId);
+        const goalId = group.root.itemId;
+        const listed2 = goalFolded(goalId) ? { ...group, children: [] } : group;
         return /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
           GoalCard,
           {
-            group,
+            group: listed2,
             model,
-            bindings: bindingsOf(group.root.itemId),
+            context: isContext(goalId),
+            isContext,
+            selectedId: selected,
+            onOpen: openItem,
+            bindings: bindingsOf(goalId),
             bindingsOf,
             blockers,
             canManage,
-            collapsed,
-            onToggle: () => setUnfolded((current) => {
-              const next = new Set(current);
-              if (next.has(group.root.itemId)) next.delete(group.root.itemId);
-              else next.add(group.root.itemId);
-              return next;
-            }),
+            finished: goalFinished(goalId),
             handlers: handlers2,
             bindingHandlers: handlers2,
             goalRevisionOf
           },
-          group.root.itemId
+          goalId
         );
       }) }) : null,
       looseItems.length ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(PanelSection, { label: goals.length ? "Other work" : "Work items", count: looseItems.length, children: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(RowList, { children: looseItems.map((group) => /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
         ItemRow2,
         {
           row: group.root,
+          context: isContext(group.root.itemId),
+          selected: selected === group.root.itemId,
+          onOpen: openItem,
           blockers: blockers.get(group.root.itemId),
+          waitsUnseen: model.items.get(group.root.itemId)?.waitsUnseen,
           bindings: [],
           canManage,
           handlers: handlers2,
@@ -90662,35 +91457,67 @@ function WorkGraphPanel({
         /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => setAllRows(true), children: "Show all" })
       ] }) : null,
       otherAttention.length ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(PanelSection, { label: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { title: "Attention bindings", children: "Agents on other goals" }), count: otherAttention.length, children: attentionList(otherAttention) }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(PanelSection, { label: "Activity", count: data.events.length || null, className: "workgraph__activity", children: data.events.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(EmptyState, { inline: true, title: "No activity yet" }) : activityList })
+      /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+        PanelSection,
+        {
+          label: "Activity",
+          count: activityUnread ? null : data.events.length || null,
+          className: "workgraph__activity",
+          action: !activityUnread && readActivity ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+            Button,
+            {
+              size: "sm",
+              variant: "ghost",
+              "data-testid": "workgraph-activity-reread",
+              disabled: activity.state === "reading",
+              onClick: readActivity,
+              children: activity.state === "reading" ? "Reading\u2026" : "Read again"
+            }
+          ) : void 0,
+          children: activityBody
+        }
+      )
     ] });
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+      DrawerLayout,
+      {
+        className: "workgraph__split",
+        main: outlineList,
+        drawer: selected ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+          WorkGraphItemDrawer,
+          {
+            model,
+            itemId: selected,
+            items: data.items,
+            events: data.events,
+            activity: data.activity,
+            canManage,
+            handlers: handlers2,
+            onSelect: select,
+            onFocus: (itemId2) => {
+              setViewMode("graph");
+              setFocusChoice(itemId2);
+            }
+          }
+        ) : null,
+        open: Boolean(selected),
+        onClose: () => select(null),
+        persistKey: "workgraph",
+        backLabel: "Back to the outline",
+        testId: "workgraph-outline-layout"
+      }
+    );
   }
   const summary = data.denied ? [] : loading ? [{ key: "loading", text: "Loading work items", announce: false }] : [
-    { key: "items", text: plural(counts.total, "item") },
+    { key: "items", text: finishedFigures.known ? plural(ledgerTotal, "item") : plural(liveCount, "open item") },
     counts.inProgress ? { key: "in-progress", text: "".concat(counts.inProgress, " in progress"), tone: "live" } : null,
     counts.blocked ? { key: "blocked", text: "".concat(counts.blocked, " blocked"), tone: "warn" } : null,
-    counts.failed ? { key: "failed", text: "".concat(counts.failed, " failed"), tone: "crit" } : null,
+    finishedFigures.failed ? { key: "failed", text: "".concat(finishedFigures.failed, " failed"), tone: "crit" } : null,
     counts.ready ? { key: "ready", text: "".concat(counts.ready, " ready"), tone: "ok" } : null,
     // Under 480 px the strip folds to four figures: TO FINISH moves here.
     width !== null && width < 480 && chainLength > 0 ? { key: "to-finish", text: "".concat(plural(chainLength, "step"), " to finish") } : null
   ];
   const viewOptions = [
-    {
-      kind: "checkbox",
-      id: "show-done",
-      label: "Show done goals",
-      checked: showDone,
-      onChange: setShowDone,
-      testId: "workgraph-menu:show-done"
-    },
-    {
-      kind: "checkbox",
-      id: "show-cancelled",
-      label: "Show cancelled",
-      checked: showCancelled,
-      onChange: setShowCancelled,
-      testId: "workgraph-menu:show-cancelled"
-    },
     {
       kind: "checkbox",
       id: "critical-path",
@@ -90716,8 +91543,71 @@ function WorkGraphPanel({
           testId: "workgraph-menu:links-".concat(toggle.relation)
         });
       }
+      viewOptions.push({
+        kind: "checkbox",
+        id: "links-between-goals",
+        label: "Draw every link between goals",
+        checked: allLinks,
+        onChange: setAllLinks,
+        testId: "workgraph-menu:links-between-goals"
+      });
     }
   }
+  const showFilters = !data.denied && !loading && ledgerHasItems;
+  const ledgerNotice = data.denied ? null : workGraphLedgerNotice(
+    {
+      truncated: data.truncated === true,
+      total: data.total ?? null,
+      liveTotal: data.liveTotal ?? null,
+      liveComplete: data.liveComplete === true,
+      finishedHeld
+    },
+    data.items.length,
+    counts.completed + counts.cancelled + counts.failed
+  );
+  const facetMenu = (kind, word, facets, chosen) => {
+    const listed2 = [...facets, ...chosen.filter((id) => !facets.some((facet) => facet.id === id)).map((id) => ({
+      id,
+      label: id === WORKGRAPH_NOBODY ? "Unassigned" : id,
+      count: 0
+    }))];
+    if (listed2.length === 0) return null;
+    const names = chosen.map((id) => listed2.find((facet) => facet.id === id)?.label ?? id);
+    const key = kind === "holder" ? "holders" : "labels";
+    return /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+      OverflowMenu,
+      {
+        label: "Filter by ".concat(word.toLowerCase()),
+        placement: "bottom-start",
+        testId: "workgraph-filter-".concat(kind, "-menu"),
+        items: listed2.map((facet) => ({
+          kind: "checkbox",
+          id: "".concat(kind, ":").concat(facet.id),
+          label: /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("span", { className: "workgraph__facet-entry", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph__facet-name", children: facet.label }),
+            /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "cc-count", children: facet.count })
+          ] }),
+          textValue: facet.label,
+          checked: chosen.includes(facet.id),
+          onChange: (on) => setFilter(workGraphFilterToggle(filter, key, facet.id, on)),
+          testId: "workgraph-filter-".concat(kind, ":").concat(facet.id === WORKGRAPH_NOBODY ? "unassigned" : facet.id)
+        })),
+        renderTrigger: (props) => /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(
+          "button",
+          {
+            type: "button",
+            ...props,
+            className: cx("cc-filter-chip", "workgraph__facet", chosen.length > 0 && "is-pressed"),
+            "data-testid": "workgraph-filter-".concat(kind),
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "cc-filter-chip__label", children: chosen.length === 0 ? word : "".concat(word, ": ").concat(names[0]).concat(names.length > 1 ? " +".concat(names.length - 1) : "") }),
+              /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(KitGlyph, { name: "chevron", className: "cc-filter-chip__glyph" })
+            ]
+          }
+        )
+      }
+    );
+  };
   const doneToday = (() => {
     const start2 = startOfToday(now3);
     let count3 = 0;
@@ -90785,26 +91675,62 @@ function WorkGraphPanel({
       }
     ),
     showFigures ? /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(GlanceStrip, { ariaLabel: "Work at a glance", testId: "workgraph-glance", className: "workgraph__glance", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+      finishedHeld ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
         FigureTile,
         {
           hero: true,
           label: "Done",
           value: counts.completed,
-          of: counts.total,
+          of: ledgerTotal,
           meter: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
             ProgressRing,
             {
               done: counts.completed,
               inProgress: counts.inProgress,
               blocked: counts.blocked,
-              total: counts.total,
+              total: ledgerTotal,
               size: 24
             }
           ),
           foot: doneToday ? "+".concat(doneToday, " today") : "none today",
           testId: "workgraph-glance:done"
         }
+      ) : finishedFigures.known ? (
+        // The finished rows are not held: the runtime says how many items
+        // finished and how many of those failed, not how each one ended.
+        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+          FigureTile,
+          {
+            hero: true,
+            label: "Finished",
+            value: finishedTotal,
+            of: ledgerTotal,
+            meter: /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+              ProgressRing,
+              {
+                done: finishedTotal - finishedFigures.failed,
+                inProgress: counts.inProgress,
+                blocked: counts.blocked,
+                total: ledgerTotal,
+                size: 24
+              }
+            ),
+            foot: finishedFigures.failed ? "".concat(finishedFigures.failed, " failed") : "none failed",
+            testId: "workgraph-glance:done"
+          }
+        )
+      ) : (
+        // The runtime did not count the finished items: the open ones lead.
+        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+          FigureTile,
+          {
+            hero: true,
+            label: "Open",
+            value: liveCount,
+            foot: "finished items are not counted",
+            testId: "workgraph-glance:done"
+          }
+        )
       ),
       /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
         FigureTile,
@@ -90869,7 +91795,55 @@ function WorkGraphPanel({
         }
       )
     ] }) : null,
-    data.truncated && !data.denied ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(Notice, { tone: "warn", flush: true, testId: "workgraph-truncated", children: typeof data.total === "number" && data.total > data.items.length ? "Showing ".concat(data.items.length, " of ").concat(data.total, " items. The figures count the ones shown.") : "Showing the first ".concat(data.items.length, " items; the runtime holds more. The figures count the ones shown.") }) : null,
+    ledgerNotice ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(Notice, { tone: "warn", flush: true, testId: "workgraph-truncated", children: ledgerNotice }) : null,
+    showFilters ? /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph__filters", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)(
+        FilterBar,
+        {
+          testId: "workgraph-filters",
+          ariaLabel: "Filter work items",
+          className: "workgraph__filterbar",
+          search: {
+            label: "Search work items",
+            value: filter.text,
+            onChange: (text18) => setFilter({ ...filter, text: text18 }),
+            placeholder: "Search work items",
+            testId: "workgraph-search"
+          },
+          chips: shownView.statuses.map((chip) => ({
+            key: chip.id,
+            label: chip.label,
+            count: chip.count,
+            pressed: filter.statuses.includes(chip.id),
+            tone: WORKGRAPH_CHIP_TONES[chip.id],
+            onToggle: (on) => setFilter(workGraphFilterToggle(filter, "statuses", chip.id, on)),
+            testId: "workgraph-filter:".concat(chip.id)
+          })),
+          modified: narrowed,
+          onClear: () => setFilter(workGraphFilterCleared(filter)),
+          clearTestId: "workgraph-filters-clear",
+          children: [
+            facetMenu("holder", "Holder", shownView.holders, filter.holders),
+            facetMenu("label", "Label", shownView.labels, filter.labels)
+          ]
+        }
+      ),
+      /* @__PURE__ */ (0, import_jsx_runtime119.jsxs)("div", { className: "workgraph__scope", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("span", { className: "workgraph__scope-text", "data-testid": "workgraph-scope", "aria-live": "polite", children: finishedPending && filter.showFinished ? "".concat(plural(shownView.inScope, "open item"), " \xB7 reading finished items\u2026") : workGraphScopeText(shownView, filter) }),
+        shownView.finished > 0 || shownView.hidden.unknown || filter.showFinished ? /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
+          Button,
+          {
+            size: "sm",
+            variant: "ghost",
+            "aria-pressed": filter.showFinished,
+            title: filter.showFinished ? "Hide completed, cancelled and failed items again" : "Show completed, cancelled and failed items too",
+            "data-testid": "workgraph-show-finished",
+            onClick: () => setFilter(workGraphFilterShowFinished(filter, !filter.showFinished)),
+            children: filter.showFinished ? "Hide finished" : "Show finished"
+          }
+        ) : null
+      ] })
+    ] }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime119.jsx)(
       StatusRow,
       {
@@ -90885,9 +91859,13 @@ function WorkGraphPanel({
       {
         className: cx(
           "workgraph__body",
-          viewMode === "graph" && model.items.size > 0 && !data.denied && !loading && "is-graph",
-          // A state on its own (no access, failed, nothing yet) sits mid-pane.
-          (data.denied || !loading && model.items.size === 0 && data.attention.length === 0) && "is-state"
+          // The Graph, and the Outline beside its drawer, fill the body and
+          // scroll inside it.
+          showsItems && viewMode === "graph" && "is-graph",
+          showsItems && viewMode !== "graph" && "is-split",
+          // A state on its own (no access, failed, nothing yet, nothing
+          // shown) sits mid-pane.
+          (data.denied || !loading && model.items.size === 0 && (ledgerHasItems || data.attention.length === 0) || !loading && model.items.size > 0 && nothingShown) && "is-state"
         ),
         children: [
           /* @__PURE__ */ (0, import_jsx_runtime119.jsx)("div", { ref: measureRef, className: "workgraph__measure", "aria-hidden": "true" }),
@@ -97896,7 +98874,7 @@ function flattenEntry(entry, options = {}) {
   if (rows2.length === 0) return rows2;
   const source = describeConversationEntrySource(entry, options);
   const dayKey = transcriptDayKey(entry.createdAt);
-  const rowKey = entry.renderKey ?? entry.id;
+  const rowKey2 = entry.renderKey ?? entry.id;
   return rows2.map((row, index3) => ({
     ...row,
     renderKey: entry.renderKey === void 0 ? void 0 : index3 === 0 ? entry.renderKey : "".concat(entry.renderKey, ":row:").concat(index3),
@@ -97904,7 +98882,7 @@ function flattenEntry(entry, options = {}) {
     assistantOccurrenceKey: entry.kind === "message" ? entry.assistantOccurrenceKey : void 0,
     interactionId: entry.interactionId,
     runId: entry.kind === "message" ? entry.runId || void 0 : void 0,
-    scrollRowId: index3 === 0 ? rowKey : "".concat(rowKey, ":row:").concat(index3),
+    scrollRowId: index3 === 0 ? rowKey2 : "".concat(rowKey2, ":row:").concat(index3),
     source,
     dayKey,
     showHeader: index3 === 0
@@ -100982,7 +101960,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "5b59ee001957".trim() : "";
+  const named = true ? "17e6b0e884a3".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -103320,6 +104298,11 @@ function emptyWorkGraphPanelData() {
     attention: [],
     events: [],
     capturedAt: null,
+    // The working set is what the app reads until a person asks for
+    // finished items, and the ledger's events are read on request.
+    finishedHeld: false,
+    finishedCounts: null,
+    activity: { state: "unread", cut: false, readAt: null },
     unavailable: false,
     denied: false,
     error: null
@@ -103710,12 +104693,24 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   });
   const [memoryData, setMemoryData] = import_react111.default.useState(emptyMemoryPanelData);
   const [workGraphData, setWorkGraphData] = import_react111.default.useState(emptyWorkGraphPanelData);
+  const workGraphFinishedWishesRef = import_react111.default.useRef(/* @__PURE__ */ new Map());
+  const workGraphFinishedAskedRef = import_react111.default.useRef(false);
+  const workGraphKeptItemsRef = import_react111.default.useRef(/* @__PURE__ */ new Map());
+  const workGraphHeldIdsRef = import_react111.default.useRef(/* @__PURE__ */ new Set());
+  const workGraphReadMemoryRef = import_react111.default.useRef(null);
+  const workGraphEventMarkRef = import_react111.default.useRef(void 0);
+  const workGraphActivityAskedRef = import_react111.default.useRef(false);
   import_react111.default.useEffect(() => {
     setMemoryDataRuntimeKey("");
     setWorkGraphDataRuntimeKey("");
     memoryDetailRequestRef.current += 1;
     setMemoryData(emptyMemoryPanelData());
     setWorkGraphData(emptyWorkGraphPanelData());
+    workGraphFinishedAskedRef.current = false;
+    workGraphHeldIdsRef.current = /* @__PURE__ */ new Set();
+    workGraphReadMemoryRef.current = null;
+    workGraphEventMarkRef.current = void 0;
+    workGraphActivityAskedRef.current = false;
   }, [panelRuntimeKey]);
   const [topologyQueryResult, setTopologyQueryResult] = import_react111.default.useState(null);
   const [topologyCapabilities, setTopologyCapabilities] = import_react111.default.useState(null);
@@ -103843,9 +104838,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const chosenMobId = mobChoice.mobId;
   const sidebarSectionNamespace = import_react111.default.useMemo(() => {
     if (!persistentSendScope) return sidebarStorageNamespace;
-    const own8 = [persistentSendScope, sidebarAgentListConfigIdentity(experience)].map((part2) => encodeURIComponent(part2)).join(":");
-    adoptSharedSectionPreferences(browserLocalStorage(), sidebarStorageNamespace, own8);
-    return own8;
+    const own7 = [persistentSendScope, sidebarAgentListConfigIdentity(experience)].map((part2) => encodeURIComponent(part2)).join(":");
+    adoptSharedSectionPreferences(browserLocalStorage(), sidebarStorageNamespace, own7);
+    return own7;
   }, [experience, persistentSendScope, sidebarStorageNamespace]);
   import_react111.default.useEffect(() => {
     pruneStaleSidebarStorage(browserLocalStorage(), sidebarStorageScope, sidebarStorageNamespace);
@@ -105447,9 +106442,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const forgetWorkOrderTeamChoice = import_react111.default.useCallback(() => {
     setWorkOrderTeamKey(null);
   }, []);
-  const workOrderKeys = import_react111.default.useRef({ principal: void 0, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() });
+  const workOrderKeys = import_react111.default.useRef({ principal: void 0, byTeam: /* @__PURE__ */ new Map() });
   if (workOrderKeys.current.principal !== workGraphClaimant) {
-    workOrderKeys.current = { principal: workGraphClaimant, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() };
+    workOrderKeys.current = { principal: workGraphClaimant, byTeam: /* @__PURE__ */ new Map() };
   }
   const workOrderKeysOf = (teamKey) => {
     let keys2 = workOrderKeys.current.byTeam.get(teamKey);
@@ -105458,14 +106453,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workOrderKeys.current.byTeam.set(teamKey, keys2);
     }
     return keys2;
-  };
-  const workOrderReadTitlesOf = (teamKey) => {
-    let titles = workOrderKeys.current.titlesByTeam.get(teamKey);
-    if (!titles) {
-      titles = createWorkOrderItemTitles();
-      workOrderKeys.current.titlesByTeam.set(teamKey, titles);
-    }
-    return titles;
   };
   const signOutOfConsole = import_react111.default.useCallback(() => callerHandlersRef.current.onSignOut(), []);
   const signOutHref = experience?.console_config?.sign_out?.href;
@@ -106028,58 +107015,129 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
   const workGraphRefreshSequencerRef = import_react111.default.useRef(createWorkGraphRefreshSequencer());
-  const refreshWorkGraphData = import_react111.default.useCallback(() => panelRefreshFlight("workgraph:".concat(panelRuntimeKey), async () => {
+  const workGraphSignalRefreshRef = import_react111.default.useRef(async () => {
+  });
+  const workGraphRefreshScheduleRef = import_react111.default.useRef(null);
+  if (!workGraphRefreshScheduleRef.current) {
+    workGraphRefreshScheduleRef.current = createWorkGraphRefreshSchedule({
+      refresh: () => workGraphSignalRefreshRef.current()
+    });
+  }
+  const readWorkGraphActivityData = import_react111.default.useCallback(() => panelRefreshFlight("workgraph-activity:".concat(panelRuntimeKey), async () => {
+    if (emptyPanelRegistry) return;
+    const workGraphTarget = controlWorkbenchTarget("workgraph");
+    workGraphActivityAskedRef.current = true;
+    setWorkGraphData((current) => ({
+      ...current,
+      activity: { state: "reading", cut: current.activity?.cut ?? false, readAt: current.activity?.readAt ?? null }
+    }));
+    try {
+      const activity = await readWorkGraphActivity(
+        async (params) => await executeHeadlessCommand(
+          CONSOLE_COMMAND_NAMES2.workgraphEvents,
+          workGraphTarget,
+          params
+        ),
+        { highWaterMark: workGraphEventMarkRef.current, limit: WORKGRAPH_EVENTS_LIMIT }
+      );
+      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      setWorkGraphData((current) => ({
+        ...current,
+        events: activity.events,
+        activity: { state: "read", cut: activity.cut, readAt: Date.now(), fromStart: activity.fromStart }
+      }));
+    } catch {
+      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      setWorkGraphData((current) => ({
+        ...current,
+        activity: { state: "failed", cut: current.activity?.cut ?? false, readAt: current.activity?.readAt ?? null }
+      }));
+    }
+  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
+  const refreshWorkGraphData = import_react111.default.useCallback((by = "person") => panelRefreshFlight("workgraph:".concat(panelRuntimeKey), async () => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
+    const startedAt = Date.now();
+    const finished = [...workGraphFinishedWishesRef.current.values()].some(Boolean);
+    workGraphFinishedAskedRef.current = finished;
     try {
-      let snapshot = null;
+      let read = null;
       let denied = false;
       try {
-        snapshot = await executeHeadlessCommand(
-          CONSOLE_COMMAND_NAMES2.workgraphSnapshot,
-          workGraphTarget,
-          { include_terminal: true, limit: WORKGRAPH_SNAPSHOT_LIMIT }
+        read = await readWorkGraphPanel(
+          async (params) => await executeHeadlessCommand(
+            CONSOLE_COMMAND_NAMES2.workgraphSnapshot,
+            workGraphTarget,
+            params
+          ),
+          {
+            limit: WORKGRAPH_SNAPSHOT_LIMIT,
+            finished,
+            counts: by === "owed" ? "changed" : "always",
+            previous: workGraphReadMemoryRef.current,
+            keep: [...workGraphKeptItemsRef.current.values()],
+            readItem: async (id) => {
+              try {
+                const answer = await executeHeadlessCommand(
+                  CONSOLE_COMMAND_NAMES2.workgraphGet,
+                  workGraphTarget,
+                  { id }
+                );
+                return answer?.item ?? null;
+              } catch (err) {
+                if (workGraphItemReadRefused(err)) return null;
+                throw err;
+              }
+            }
+          }
         );
       } catch (err) {
+        if (isCurrent()) workGraphFinishedAskedRef.current = false;
         if (jsonRpcErrorCode(err) !== -32030) throw err;
         denied = true;
       }
-      let events = [];
-      if (!denied) {
-        try {
-          const eventsResult = await executeHeadlessCommand(
-            CONSOLE_COMMAND_NAMES2.workgraphEvents,
-            workGraphTarget,
-            workGraphEventsParams(snapshot?.event_high_water_mark, WORKGRAPH_EVENTS_LIMIT)
-          );
-          events = workGraphEventsNewestFirst(eventsResult?.events || []);
-        } catch (err) {
-          if (jsonRpcErrorCode(err) !== -32030) throw err;
-        }
-      }
       if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      const ledger = read?.ledger ?? null;
+      workGraphReadMemoryRef.current = read?.memory ?? null;
+      workGraphHeldIdsRef.current = new Set(
+        (ledger?.items ?? []).map((item) => item.id).filter((id) => typeof id === "string" && id !== "")
+      );
+      workGraphEventMarkRef.current = ledger?.eventHighWaterMark;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
-      const items = snapshot?.items || [];
-      const cut = workGraphSnapshotCut(snapshot, items.length);
-      setWorkGraphData({
-        items,
-        edges: snapshot?.edges || [],
-        attention: snapshot?.attention || [],
-        events,
-        capturedAt: snapshot?.captured_at || null,
+      setWorkGraphData((current) => ({
+        items: ledger?.items ?? [],
+        edges: ledger?.edges ?? [],
+        attention: ledger?.attention ?? [],
+        // The events stay as a person's request read them.
+        events: denied ? [] : current.events,
+        activity: denied ? { state: "unread", cut: false, readAt: null } : current.activity,
+        capturedAt: ledger?.capturedAt ?? null,
         // The server's readiness (open, unblocked, children done, time
         // window open); absent on older runtimes, where the panel derives it.
-        readyItemIds: Array.isArray(snapshot?.ready_item_ids) ? snapshot.ready_item_ids : null,
-        // The server says whether it cut the page and how many items match;
+        readyItemIds: ledger?.readyItemIds ?? null,
+        // The server says whether it cut the read and how many items match;
         // only a runtime that predates those fields leaves the console to
         // guess from a full page.
-        truncated: cut.truncated,
-        total: cut.total,
+        truncated: ledger?.truncated ?? false,
+        total: ledger?.total ?? null,
+        liveTotal: ledger?.liveTotal ?? null,
+        liveComplete: ledger?.liveComplete ?? true,
+        // Whether the items include finished ones, and otherwise how many
+        // finished items the runtime counted.
+        finishedHeld: ledger?.finishedHeld ?? false,
+        finishedCounts: read?.finishedCounts ?? null,
+        // Items a pane has open that the runtime did not give by id: the
+        // pane closes them.
+        unreadableItemIds: [...read?.memory.unreadable ?? []],
         unavailable: false,
         denied,
         error: null
-      });
+      }));
+      if (by === "person" && !denied && workGraphActivityAskedRef.current) {
+        void readWorkGraphActivityData().catch(() => {
+        });
+      }
     } catch (err) {
       if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
@@ -106090,8 +107148,28 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         return;
       }
       setWorkGraphData((current) => ({ ...current, error: errorMessage(err) }));
+    } finally {
+      workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
     }
-  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
+  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
+  workGraphSignalRefreshRef.current = () => refreshWorkGraphData("owed");
+  const setWorkGraphWantsFinished = import_react111.default.useCallback((want, pane) => {
+    const wishes = workGraphFinishedWishesRef.current;
+    if (!want) {
+      wishes.delete(pane);
+      return;
+    }
+    wishes.set(pane, true);
+    if (!workGraphFinishedAskedRef.current) void refreshWorkGraphData("owed").catch(() => {
+    });
+  }, [refreshWorkGraphData]);
+  const setWorkGraphKeptItem = import_react111.default.useCallback((itemId2, pane) => {
+    const kept = workGraphKeptItemsRef.current;
+    if (itemId2) kept.set(pane, itemId2);
+    else kept.delete(pane);
+    if (itemId2 && !workGraphHeldIdsRef.current.has(itemId2)) void refreshWorkGraphData("owed").catch(() => {
+    });
+  }, [refreshWorkGraphData]);
   const queryMemoryRecords = import_react111.default.useCallback(
     async (params) => {
       try {
@@ -106387,7 +107465,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setRoutingData({ routes: [], deliveries: [] });
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
   }, [accessScope]);
-  const refreshPanelData = import_react111.default.useCallback(async ({ access = true } = {}) => {
+  const refreshPanelData = import_react111.default.useCallback(async ({ access = true, afterEvents = false, workGraph = "person" } = {}) => {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(
       (t) => t.kind === "identity-inspect"
@@ -106402,7 +107480,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     if (access && openPanels.some((t) => t.kind === "access")) refreshes.push(refreshAccessData("background"));
     if (openPanels.some((t) => t.kind === "memory")) refreshes.push(refreshMemoryData());
-    if (openPanels.some((t) => t.kind === "workgraph")) refreshes.push(refreshWorkGraphData());
+    if (openPanels.some((t) => t.kind === "workgraph")) {
+      if (afterEvents) workGraphRefreshScheduleRef.current?.signal("activity");
+      else refreshes.push(refreshWorkGraphData(workGraph));
+    }
     if (openPanels.some((t) => t.kind === "topology")) refreshes.push(refreshTopologyData());
     if (hasMobControlSurface && openPanels.some((t) => t.kind === "gating" || t.kind === "gates")) {
       refreshes.push(refreshGatingAudit());
@@ -106413,10 +107494,24 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const refreshPanelDataRef = import_react111.default.useRef(refreshPanelData);
   refreshPanelDataRef.current = refreshPanelData;
   const visiblePanelKey = JSON.stringify(visiblePanelTargets);
+  const canAdministerAccess = experience?.access?.can_administer;
+  const workGraphOnScreen = visiblePanelTargets.some((target) => target.kind === "workgraph");
+  const panelRefreshMadeForRef = import_react111.default.useRef(null);
   import_react111.default.useEffect(() => {
-    void refreshPanelDataRef.current().catch(() => {
+    const before = panelRefreshMadeForRef.current;
+    const layoutOnly = before !== null && before.accessScope === accessScope && before.panelRuntimeKey === panelRuntimeKey && before.emptyPanelRegistry === emptyPanelRegistry && before.canAdminister === canAdministerAccess;
+    panelRefreshMadeForRef.current = {
+      accessScope,
+      panelRuntimeKey,
+      emptyPanelRegistry,
+      canAdminister: canAdministerAccess,
+      workGraphOnScreen
+    };
+    void refreshPanelDataRef.current({
+      workGraph: layoutOnly && before.workGraphOnScreen && workGraphOnScreen ? "owed" : "person"
+    }).catch(() => {
     });
-  }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry, experience?.access?.can_administer]);
+  }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry, canAdministerAccess]);
   const scheduleExperienceRefresh = import_react111.default.useCallback(() => {
     if (experienceTimerRef.current !== null) return;
     experienceTimerRef.current = window.setTimeout(() => {
@@ -106424,7 +107519,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       void panelRefreshFlight("experience-events", () => loadExperience().then(() => {
       }, () => {
       }));
-      void refreshPanelDataRef.current({ access: false }).catch(() => {
+      void refreshPanelDataRef.current({ access: false, afterEvents: true }).catch(() => {
       });
     }, 150);
   }, [loadExperience, panelRefreshFlight]);
@@ -106572,11 +107667,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return target && target.kind === "agent-chat" ? [target.identity || target.memberId] : [];
   });
   const memoryRefreshTimerRef = import_react111.default.useRef(null);
-  const refreshWorkGraphDataRef = import_react111.default.useRef(refreshWorkGraphData);
-  refreshWorkGraphDataRef.current = refreshWorkGraphData;
   const workGraphPanelDockedRef = import_react111.default.useRef(false);
   workGraphPanelDockedRef.current = visiblePanelTargets.some((target) => target.kind === "workgraph");
-  const workGraphRefreshTimerRef = import_react111.default.useRef(null);
   const timelineScopeRef = import_react111.default.useRef(null);
   if (timelineScopeRef.current?.owner !== consoleController) {
     timelineScopeRef.current = { owner: consoleController, dedupe: createConsoleTimelineDedupe(), ledger: createActivityLedger() };
@@ -106666,12 +107758,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           });
         }, 250);
       }
-      if (isWorkGraphSignalFrame(frame2) && workGraphPanelDockedRef.current && workGraphRefreshTimerRef.current === null) {
-        workGraphRefreshTimerRef.current = window.setTimeout(() => {
-          workGraphRefreshTimerRef.current = null;
-          void refreshWorkGraphDataRef.current().catch(() => {
-          });
-        }, 250);
+      if (isWorkGraphSignalFrame(frame2) && workGraphPanelDockedRef.current) {
+        workGraphRefreshScheduleRef.current?.signal("ledger");
       }
     };
     let stopped = false;
@@ -106721,8 +107809,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         window.clearTimeout(experienceTimerRef.current);
       if (memoryRefreshTimerRef.current !== null)
         window.clearTimeout(memoryRefreshTimerRef.current);
-      if (workGraphRefreshTimerRef.current !== null)
-        window.clearTimeout(workGraphRefreshTimerRef.current);
+      workGraphRefreshScheduleRef.current?.stop();
     };
   }, []);
   function openAgentChat(agent, intent = "replace_focused") {
@@ -107579,7 +108666,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             const launch = mobTreeRef.current.find((mob) => mob.mobId === consoleTransport.mobAddressing?.table.launchMobId);
             const refusal = workPanelReassignRefusal(
               identity,
-              (rowKey) => consoleTransport.mobAddressing?.door(rowKey) ?? { mobId: null },
+              (rowKey2) => consoleTransport.mobAddressing?.door(rowKey2) ?? { mobId: null },
               launch ? mobFullName(launch) : "this console's first team"
             );
             if (refusal) {
@@ -108564,6 +109651,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             data: workGraphData,
             canManage: canManageWorkGraph,
             onRefresh: () => void refreshWorkGraphData(),
+            onWantFinished: setWorkGraphWantsFinished,
+            onKeepItem: setWorkGraphKeptItem,
+            onReadActivity: () => void readWorkGraphActivityData().catch(() => {
+            }),
             onClaim: workGraphPanelHandlers.onClaim,
             onClose: workGraphPanelHandlers.onClose,
             canRelease: (item) => workGraphMayRelease(item, { principal: workGraphClaimant, canAdminister: workGraphAdmin }),
@@ -108587,7 +109678,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       );
     }
     if (target.kind === "workorders" && workOrdersShown) {
-      const door = consoleWorkOrderDoor({ readOnly: consoleReadOnly, offer: workOrdersOffer });
+      const door = consoleWorkOrderDoor({
+        readOnly: consoleReadOnly,
+        offer: workOrdersOffer,
+        accessEnforced: experience ? accessEnforcing : void 0,
+        callerCanAdminister: caller?.canAdminister
+      });
       const team = workOrderTeam;
       if (!team) return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", children: [
         /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(PanelHeader, { title: "Work orders" }),
@@ -108608,31 +109704,29 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onChange: chooseWorkOrderTeam
         }
       ) : null;
-      return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
-        WorkOrdersTeamMount,
-        {
-          asleep: team.standing === "asleep" && !waking,
-          onNotTheChoice: forgetWorkOrderTeamChoice,
-          fallback: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(PanelHeader, { title: "Work orders", actions: teamControl }) }),
-          children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(PanelHeader, { title: "Work orders", actions: teamControl }),
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(PanelBody, { children: [
+          teamsNote ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "work-orders__line work-orders__line--quiet", "data-testid": "work-orders-team-note", children: teamsNote }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(WorkOrdersTeamMount, { asleep: team.standing === "asleep" && !waking, onNotTheChoice: forgetWorkOrderTeamChoice, children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
             WorkOrdersPanel,
             {
               api: consoleWorkOrdersApi({
                 door,
+                offer: workOrdersOffer,
                 run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
                 team
               }),
+              members: workOrderMembers(agents, agentDisplayTitle, memberDoorForRequest, team.mobId),
+              heldItems: workOrderHeldItems(teamItems, workGraphClaimant),
               memberTitle: (ownerId) => workOrderOwnerTitle(ownerId, agentDirectory),
               itemTitle: workOrderItemTitles(teamItems),
-              readTitles: workOrderReadTitlesOf(team.key),
-              actKeys: workOrderKeysOf(team.key),
-              teamControl,
-              teamNote: teamsNote
+              actKeys: workOrderKeysOf(team.key)
             },
             team.key
-          )
-        }
-      );
+          ) })
+        ] })
+      ] });
     }
     if (target.kind === "schedules")
       return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(

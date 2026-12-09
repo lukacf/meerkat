@@ -9420,3 +9420,8 @@ async fn an_operator_s_page_holds_no_order_whose_item_its_audience_hides() {
         );
     }
 }
+
+/// Rows on a SQLite file about a caller that is dropped while its order step
+/// waits in the store call.
+#[cfg(not(target_arch = "wasm32"))]
+mod cut_callers_on_a_file;

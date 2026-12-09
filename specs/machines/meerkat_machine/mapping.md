@@ -1975,6 +1975,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `Destroy`
   - anchors: `meerkat_machine`
   - scenarios: `retire-reset-destroy`, `session_registration_and_binding`
+- `DestroyUnbound`
+  - anchors: `meerkat_machine`
+  - scenarios: `retire-reset-destroy`, `session_registration_and_binding`
 - `RecoverInitializing`
   - anchors: `meerkat_machine`
   - scenarios: `session_registration_and_binding`

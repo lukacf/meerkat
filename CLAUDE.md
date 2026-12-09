@@ -139,11 +139,22 @@ with no build step. It is where an operation is actually run from.
 - **The runtime tells the model the truth about interrupted work.** A durable
   session commits twice per tool round. After `kill -9` in the middle of a
   tool batch the same run continues under the same run id. Every tool call
-  carries an idempotency key. A call that cannot safely be repeated, such as
-  a shell command that may already have run, is neither re-run silently nor
-  assumed finished: the model is told a restart interrupted it and the
-  outcome is uncertain, which hands the judgment to the party that can make
-  it. A deploy suspends a running turn and continues it.
+  carries an idempotency key, and a call of the interrupted round is made
+  again under the same key, so a tool whose effect must not happen twice
+  deduplicates on it. Three kinds of call are not made again, because no key
+  would make the repeat safe: a call whose process may have run, such as a
+  shell command; a message to another agent; and a detached job whose runner
+  cannot resume. The model is told that a restart interrupted them and that
+  their outcome is uncertain, which hands the judgment to the party that can
+  make it. Whether a process may have run is known from process custody
+  records, which Core keeps on Linux and macOS on a host whose agent factory
+  has a runtime root (the CLI, the RPC, REST and MCP servers, and Meerkat
+  Meta's HTTP and stdio gateways); a host without them (Windows, and a Rust
+  embedding that sets no runtime root, of which Meerkat Meta's library
+  runtime is one) makes an interrupted foreground shell command again. A
+  stdio gateway launched without a state directory keeps none either, and
+  continues no run after a restart. A deploy suspends a running turn and
+  continues it.
   `docs/guides/durable-runs.mdx`
 - **Standing members and teams.** An `AgentIdentity` survives restarts,
   redeploys and moves between hosts. Teams have role profiles, a wiring graph,
@@ -197,7 +208,8 @@ Follow one day through all four layers.
    answer this agent is allowed to see. *(Reach)*
 5. **A host dies in the middle of a tool batch.** The run continues under the
    same run id; the one shell command that may already have run is reported as
-   uncertain, not repeated. *(Run)*
+   uncertain, not repeated, because the host keeps process custody records.
+   *(Run)*
 6. **One finding calls for a change to a production setting.** The operation
    is held. *(Run)*
 7. **08:30, the on-call engineer opens the console.** "Needs you" shows the
@@ -239,8 +251,10 @@ parent's approval on their phone.
   whether their content is trusted.
 - The state of shared work is a ledger you read, not something you reconstruct
   from chat history.
-- A crash does not cost you the run, and you are told exactly which of your
-  calls has an uncertain outcome.
+- A crash does not cost you the run. A call that may already have run and
+  cannot safely be repeated is reported to you as uncertain (a shell command
+  where the host keeps process custody records); the other calls of the
+  interrupted round are made again under the same key.
 - What you may do is explicit, and a person's decision is a recorded fact.
 - If the work needs another standing colleague, you can ask for one.
 
@@ -849,20 +863,28 @@ release's product does not depend on (`require_ci_green`):
   undeclared input of a local action or a reusable workflow, a
   configuration variable `.github/actionlint.yaml` does not list (a pull
   request that adds a `vars.` name to a workflow adds it to that list), a
-  `uses:` of a local path that is no action or workflow of the tree (the
-  linter itself skips such a step without a word), and
+  step whose local action the linter looked up and did not find, however the
+  step is written (the linter itself skips such a step without a word; the
+  lint reads what the linter looked up from its debug output), a `uses`
+  that holds an expression (the linter looks nothing up for one and says
+  nothing of the step, so the lint reads this from the file's lines: the
+  key at the start of a line or inside a flow collection; an expression in
+  a `uses` written otherwise passes unread, and
+  `scripts/workflow-lint.sh` names those forms), and
   a workflow whose `on:` names `pull_request_target` (GitHub blocks that
   event by default in a public repository with no Actions policy that allows
   it, so each run ends as a startup failure with no job; `pull_request` is
   the event to use; the one workflow still started by it is the lint's one
   named exception). That configuration may hold no ignore: the lint fails
   on a `paths` or `ignore` entry in it, and a finding is settled in the
-  workflow file. The lint's own checks read lines, so each reads one
-  spelling and fails the others a workflow is written with: a step's
-  `uses: <target>` on one line (not flow style, not with the value on the
-  next line), an event as a plain name, a configuration line as a plain key
-  or item. A file written to be misread is not caught (a `uses` key spelled
-  with a YAML escape, say; the script's header names the forms). The
+  workflow file. The events of `on:` and the configuration are read as
+  lines, so each has one spelling and any other fails: an event as a plain
+  name, a configuration line as a plain key or item. A step through the
+  tooling checkout is written as `uses: ./.release-tooling/<path>` on one
+  line: only that form is read against the tree's action, and another
+  fails. A job that calls a workflow file through that prefix is read as
+  written and fails: GitHub reads such a call from the repository's own
+  tree. The
   same command must first fail on each fixture defect
   under `scripts/tests/fixtures/workflow-lint`. It does not read the steps
   inside a composite action, the `run:` scripts, the inputs of another
@@ -1019,8 +1041,10 @@ release's product does not depend on (`require_ci_green`):
   row that would select no test of its own. `scripts/affected-tests.mjs`
   prints the same part rows for a local run. A row of this lane
   whose packages name meerkat-meta
-  gets the unit jobs' steps for such a row: swap before the build, one
-  build job, the memory readings after it. In-crate documentation the
+  gets the unit jobs' steps for such a row: swap before the build, the
+  unit jobs' build-job count (one on a runner with less than 48 GiB of
+  memory, eight from there on), the memory readings after it. In-crate
+  documentation the
   crate compiles in (`include_str!` of
   its `skills/*/SKILL.md`) is a build input of that crate.
   The unit lanes run `--lib --bins` only; `closure-tests` runs the
@@ -1157,7 +1181,7 @@ release's product does not depend on (`require_ci_green`):
   300:
   caps sized from cold runs after a meerkat-core change or a release
   version bump, which recompiles every workspace crate, and the published
-  floor's from the first push after a Core release, when no cache holds the
+  floor's for the first push after a Core release, when no cache holds the
   registry copies of the new version yet.
 - `push: main` only (no budget): `main-unit` over the whole workspace (the
   unit lane's rows verbatim, then the rest of the workspace in packed
@@ -1456,7 +1480,7 @@ duplicated is the authority; heavy lanes are CI's, below):
 - `scripts/test_release_stamp_sdk_binary_digests.py` (synthetic releases and a stubbed `gh`, no network; runs when the stamp, wait or SDK client files change: the SDK binary digest stamp writes nothing unless the release manifest is complete for the tag, every `rkat-rpc` archive is within the SDKs' 256 MiB cap, re-hashes to its entry, carries a build attestation from the release workflow and holds exactly one root binary, and both SDK packages carry the tag's version; `verify`, the publish steps' gate, refuses an unstamped, wrong-version, incomplete or different table; the committed digest modules are the unstamped rendering; `scripts/release-await-binary-manifest` fails at once on a failed publisher and counts a failed API call as not yet)
 - `scripts/test-gcp-buildbuddy-workflow-gate.sh` (plans nightly, release and `buildbuddy.yml` jobs with `MEERKAT_GCP_BUILDBUDDY_ENABLED` unset and `true`: unset starts nothing in GCP and tags validate on an exact-tree CI attestation that covers the Cargo validation lanes, with Cargo otherwise; `true` keeps the full-graph route)
 - `scripts/test-gcp-buildbuddy-hardening.sh` (stubbed `gcloud`/`bb`, no network: the self-hosted control plane renders authenticated, TLS-only, executor-authorized config and installs exactly it; `ensure` creates only IAP/executor allows behind an explicit deny, never edits or re-enables a firewall rule, and refuses open, legacy, disabled or drifted rules, VMs, disks and digest-less images; executors get per-secret IAM and gRPCS only; the wrapper never sends an API key to a non-TLS endpoint, and the self-hosted path never uses the BuildBuddy Cloud key)
-- The hook harness contracts: `scripts/test-pre-push-lane-retention.sh`, `scripts/test-pre-push-machines.sh`, `scripts/test-release-packaging-isolation.sh`, `scripts/test-ci-nextest-archive.sh` on every push, and the two slow ones only when a push changes what they exercise: `scripts/test-pre-push-dispatch.sh` (the dispatcher and the hook config) and `scripts/test-pre-push-unit-status.sh` (the deterministic gate, the release-projection and harness-only classifiers, and the CI planner's path collection and hook coverage for fixture commits)
+- The hook harness contracts: `scripts/test-pre-push-lane-retention.sh`, `scripts/test-pre-push-machines.sh`, `scripts/test-release-packaging-isolation.sh`, `scripts/test-ci-nextest-archive.sh` on every push, and three only when a push changes what they exercise: the two slow ones, `scripts/test-pre-push-dispatch.sh` (the dispatcher and the hook config) and `scripts/test-pre-push-unit-status.sh` (the deterministic gate, the release-projection and harness-only classifiers, and the CI planner's path collection and hook coverage for fixture commits), and `scripts/test-pre-push-lane-retention-shared-host.sh` (the retention contract test in a shell that holds the pruner's two settings and twice at once, since it runs in whatever shell pushes and beside other pushes on the host; it takes neither setting from its caller and names its lanes for its own run)
 - `scripts/pre-push-prune-lanes.sh` (runs from the dispatcher only after a PASSED gate: keeps at most `MEERKAT_PRE_PUSH_KEEP_LANES` (default 2) `pre-push-<hash>` hook worktrees and Cargo target lanes per repo, never touching the current lane, a lane whose dispatcher lock is live, a lane referenced by any live process, a lane with any file activity inside `MEERKAT_PRE_PUSH_LANE_IDLE_SECS` (default 21600), or any non-lane name; logs one `kept:`/`pruned:` line per lane with its reason; `MEERKAT_PRE_PUSH_KEEP_LANES=all` disables it)
 
 **Manual** (`pre-commit run --hook-stage manual <id> --from-ref <base> --to-ref HEAD`):

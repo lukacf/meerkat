@@ -36,6 +36,7 @@ pub(crate) mod mob_hosting;
 pub(crate) mod mob_methods;
 pub(crate) mod operator_methods;
 pub(crate) mod params;
+pub(crate) mod pending_promotion_methods;
 pub(crate) mod purge_methods;
 pub(crate) mod question_set_methods;
 pub(crate) mod realm_mcp_methods;
@@ -3092,6 +3093,20 @@ async fn handle_unified_rpc_json_inner(
                 result["broken_members"] =
                     crate::unified_runtime::http::broken_members_json(&broken_members);
             }
+            // The agents whose stored record this build cannot read: Core
+            // holds each name reserved and nothing acts on it. Present only
+            // when there is one; a list Core refused is said to be unknown,
+            // never read as empty.
+            match crate::mob_handle_runtime::unreadable_identities_of(&mob.mob_handle()).await {
+                Ok(unreadable) if unreadable.is_empty() => {}
+                Ok(unreadable) => {
+                    result["unreadable_identities"] =
+                        crate::unified_runtime::http::unreadable_identities_json(&unreadable);
+                }
+                Err(error) => {
+                    result["unreadable_identities_error"] = Value::String(error.to_string());
+                }
+            }
             // Persisted child mobs whose stores did not restore: hosted
             // here, kept quarantined, not running. A restore that failed as
             // a whole is named instead of an empty list.
@@ -3474,6 +3489,16 @@ async fn handle_unified_rpc_json_inner(
             {
                 methods.push(verdict_methods::VERDICTS_METHOD);
                 methods.push(verdict_methods::KEEP_METHOD);
+            }
+            // The promotions a steward staged behind a gate, read by the
+            // host with their sources: served where the memory provider has
+            // the steward's surface, which keeps them. Named after every
+            // method an earlier release named.
+            if identity_ctx
+                .and_then(|ctx| ctx.agent_memory_provider.as_ref())
+                .is_some_and(|provider| provider.as_steward_store().is_some())
+            {
+                methods.push(pending_promotion_methods::PENDING_PROMOTIONS_METHOD);
             }
             // H1/H2 storage durability resolution — same object as
             // `meta/status`; `null` when the spec was composed externally
@@ -4556,6 +4581,30 @@ async fn handle_unified_rpc_json_inner(
                 agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
                     .await;
             purge_methods::handle_purge(identity_runtime, &params, response_id).await
+        }
+        "meta/agent_memory/pending_promotions" => {
+            let identity_ctx = request_identity!();
+            let identity_runtime = match identity_ctx.map(|ctx| &*ctx.runtime) {
+                Some(identity_runtime) => identity_runtime,
+                None => {
+                    return maybe_error_response(
+                        is_notification,
+                        response_id,
+                        -32601,
+                        "agent memory is not configured".to_string(),
+                    );
+                }
+            };
+            let params =
+                agent_memory_params_for(for_the_launch_mob, identity_runtime, &request.params)
+                    .await;
+            pending_promotion_methods::handle_pending_promotions(
+                runtime,
+                identity_runtime,
+                &params,
+                response_id,
+            )
+            .await
         }
         "meta/agent_memory/verdicts" => {
             let identity_ctx = request_identity!();

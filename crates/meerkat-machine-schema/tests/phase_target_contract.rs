@@ -585,3 +585,105 @@ fn a_cleanup_into_stopped_without_the_hold_is_refused() {
     );
     assert_eq!(unheld_stopped_entries(&mob), ["BeginCleanupCompleted"]);
 }
+
+// ---------------------------------------------------------------------------
+// A host's revoke outside Running
+// ---------------------------------------------------------------------------
+//
+// `RevokeHost` records a host's revoke in a running mob. A stopped mob, and
+// a completed mob under its destroy, take the same input through two arms
+// that repeat its guards, its update and its effect. What the lowering keeps
+// of the three arms must stay equal, the phases aside, and the arm for a
+// completed mob must carry exactly one guard more: its destroy is admitted.
+// A guard that names a phase inside a disjunction loses that term when it is
+// lowered, so the comparison is made on the lowered arms.
+
+/// What the lowering kept of an arm besides its phases: the named guards with
+/// their expressions, the updates and the effects.
+fn arm_body(
+    mob: &meerkat_machine_schema::MachineSchema,
+    name: &str,
+) -> (Vec<String>, String, String) {
+    let transition = mob
+        .transitions
+        .iter()
+        .find(|transition| transition.name.as_str() == name)
+        .unwrap_or_else(|| panic!("MobMachine must declare {name}"));
+    (
+        transition
+            .guards
+            .iter()
+            .map(|guard| format!("{}: {:?}", guard.name, guard.expr))
+            .collect(),
+        format!("{:?}", transition.updates),
+        format!("{:?}", transition.emit),
+    )
+}
+
+#[test]
+fn a_host_revoke_outside_running_is_revoke_host_and_asks_a_completed_mob_for_its_destroy() {
+    let mob = mob_machine();
+    let (running_guards, running_updates, running_effects) = arm_body(&mob, "RevokeHost");
+    assert!(
+        !running_guards.is_empty() && running_updates != "[]" && running_effects != "[]",
+        "RevokeHost carries guards, an update and an effect to compare with"
+    );
+
+    let (stopped_guards, stopped_updates, stopped_effects) =
+        arm_body(&mob, "RevokeHostNotRunningStopped");
+    assert_eq!(
+        stopped_guards, running_guards,
+        "a stopped mob takes a host's revoke under RevokeHost's guards and no other"
+    );
+    assert_eq!(stopped_updates, running_updates);
+    assert_eq!(stopped_effects, running_effects);
+
+    let (completed_guards, completed_updates, completed_effects) =
+        arm_body(&mob, "RevokeHostNotRunningCompleted");
+    let only_when_completed: Vec<&String> = completed_guards
+        .iter()
+        .filter(|guard| !running_guards.contains(guard))
+        .collect();
+    assert_eq!(
+        only_when_completed.len(),
+        1,
+        "a completed mob's arm carries one guard more than RevokeHost: {only_when_completed:?}"
+    );
+    assert!(
+        only_when_completed[0].starts_with("completed_only_under_destroy: ")
+            && only_when_completed[0].contains("destroy_admitted"),
+        "that guard asks for the destroy's admission: {only_when_completed:?}"
+    );
+    let shared: Vec<String> = completed_guards
+        .iter()
+        .filter(|guard| running_guards.contains(guard))
+        .cloned()
+        .collect();
+    assert_eq!(
+        shared, running_guards,
+        "a completed mob's arm keeps every guard of RevokeHost"
+    );
+    assert_eq!(completed_updates, running_updates);
+    assert_eq!(completed_effects, running_effects);
+
+    for (name, phase) in [
+        ("RevokeHostNotRunningStopped", "Stopped"),
+        ("RevokeHostNotRunningCompleted", "Completed"),
+    ] {
+        let transition = mob
+            .transitions
+            .iter()
+            .find(|transition| transition.name.as_str() == name)
+            .unwrap_or_else(|| panic!("MobMachine must declare {name}"));
+        assert_eq!(
+            transition
+                .from
+                .iter()
+                .map(|from| from.as_str())
+                .collect::<Vec<_>>(),
+            [phase],
+            "{name} is taken in its one phase"
+        );
+        assert_eq!(transition.to.as_str(), phase, "{name} stays in its phase");
+    }
+}

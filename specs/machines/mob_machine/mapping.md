@@ -2628,6 +2628,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RevokeHost`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `RevokeHostNotRunningStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RevokeHostNotRunningCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `RecoverOrdinaryHostBindRequestRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)

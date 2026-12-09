@@ -48,7 +48,8 @@
 //!   argument is judged at the call site; a read of a parameter is judged in
 //!   the body with the caller's knowledge. A native helper (typed Rust
 //!   beside the definition) takes its arguments as values and holds no
-//!   lenient read: only its arguments are judged.
+//!   lenient read: only its arguments are judged. One that is handed a state
+//!   option itself is not looked into, and no read is counted for it.
 //! * The value of a conditional, or of the result of a helper the schema
 //!   defines, can be one state option or another. A read of it is a read of
 //!   each, with what the condition establishes on its side.
@@ -64,17 +65,22 @@
 //! value itself (`x.get("value") > 1` says nothing in an executor that
 //! defaults), a sibling option that is always written together with this
 //! one, and a declared invariant. A read that rests on one of these is
-//! listed in `BASELINE`, one line for each transition and reason, with the
-//! options it reads. The reason is checked:
+//! listed in `BASELINE`. Its unit is a transition and an option: a line
+//! names a transition, the options it reads without proof and the reason
+//! they share, and stands for every read of those options in that
+//! transition. The reason is checked:
 //!
 //! * `invariant:<name>` (`+` joins several): every name is an invariant the
 //!   machine declares, named once. Started from a state in which the named
 //!   invariants hold, the walk proves every read of the option in the
-//!   transition; with any one of them left out it does not. So the line
-//!   holds wherever the invariant holds, and an arm that does not meet the
-//!   invariant's own condition cannot be listed under it.
+//!   transition, wherever it stands; with any one of them left out it does
+//!   not. So the line holds wherever the invariant holds. A read before the
+//!   guard that selects the invariant's case, a read after the arm's own
+//!   write of the option, and an arm that does not meet the invariant's
+//!   condition are refused.
 //! * `unproven`: no invariant the machine declares proves the read by
-//!   itself. Nothing declared supports the read.
+//!   itself. The line pins how many reads of the option nothing supports
+//!   (`option*2` for two), so one more of them is refused as well.
 //!
 //! The baseline can only shrink: a read it does not list fails, and so does
 //! an entry whose read is proved, gone, or renamed. The printer proposes a
@@ -1192,8 +1198,9 @@ struct Census {
     proved: usize,
     /// How many of them stand inside a loop or quantifier body.
     in_a_body: usize,
-    /// Transition and option of every read the transition does not prove.
-    open: BTreeSet<OpenRead>,
+    /// Transition and option of every read the transition does not prove,
+    /// with the number of such reads.
+    open: BTreeMap<OpenRead, usize>,
     /// Those among them whose option an update of the transition cleared.
     cleared: BTreeSet<OpenRead>,
     /// Helper calls the walk could not read, as `machine transition helper`.
@@ -1225,7 +1232,7 @@ fn census(machines: &[MachineSchema]) -> Census {
                 if read.verdict == Verdict::Cleared {
                     census.cleared.insert(open.clone());
                 }
-                census.open.insert(open);
+                *census.open.entry(open).or_default() += 1;
             }
             for helper in std::mem::take(&mut walker.opaque_calls) {
                 census
@@ -1246,11 +1253,21 @@ fn census(machines: &[MachineSchema]) -> Census {
     census
 }
 
-/// The baseline entries: each open read with its reason. One line names a
-/// machine, a transition, the options the transition reads without proof
-/// (joined by `,`) and the reason they share. A line that starts with `#`
-/// is a comment.
-fn parse_baseline(baseline: &str) -> Vec<(OpenRead, String)> {
+/// One open read the baseline lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    read: OpenRead,
+    reason: String,
+    /// On an `unproven` line, how many reads of the option nothing supports.
+    unsupported: usize,
+}
+
+/// The baseline entries. One line names a machine, a transition, the options
+/// the transition reads without proof (joined by `,`) and the reason they
+/// share. On an `unproven` line an option read more than once without
+/// support carries the number of such reads, as `option*2`. A line that
+/// starts with `#` is a comment.
+fn parse_baseline(baseline: &str) -> Vec<Entry> {
     let mut entries = Vec::new();
     let mut listed = BTreeSet::new();
     for line in baseline
@@ -1263,16 +1280,33 @@ fn parse_baseline(baseline: &str) -> Vec<(OpenRead, String)> {
             panic!("baseline line must have 4 fields: {line}");
         };
         for option in options.split(',') {
+            let (field, unsupported) = match option.split_once('*') {
+                Some((field, count)) => {
+                    let count: usize = count
+                        .parse()
+                        .unwrap_or_else(|_| panic!("baseline count is no number: {line}"));
+                    assert!(
+                        reason == UNPROVEN && count > 1,
+                        "a count stands on an `unproven` line and is more than one: {line}"
+                    );
+                    (field, count)
+                }
+                None => (option, 1),
+            };
             let read = OpenRead {
                 machine: machine.to_owned(),
                 transition: transition.to_owned(),
-                field: option.to_owned(),
+                field: field.to_owned(),
             };
             assert!(
                 listed.insert(read.clone()),
                 "baseline lists a read twice: {read}"
             );
-            entries.push((read, reason.to_owned()));
+            entries.push(Entry {
+                read,
+                reason: reason.to_owned(),
+                unsupported,
+            });
         }
     }
     entries
@@ -1369,6 +1403,9 @@ struct Drift {
     /// of the machine under which the walk proves the read, each of them
     /// needed.
     unjustified: Vec<String>,
+    /// `unproven` entries whose number of unsupported reads is not the one
+    /// the baseline pins.
+    miscounted: Vec<String>,
     /// Reads of an option an update of the same transition cleared. No
     /// baseline line accepts one.
     cleared: Vec<String>,
@@ -1381,11 +1418,11 @@ struct Drift {
 fn definedness_drift(machines: &[MachineSchema], baseline: &str) -> Drift {
     let census = census(machines);
     let entries = parse_baseline(baseline);
-    let listed: BTreeSet<&OpenRead> = entries.iter().map(|(read, _)| read).collect();
+    let listed: BTreeSet<&OpenRead> = entries.iter().map(|entry| &entry.read).collect();
     let mut drift = Drift {
         new: census
             .open
-            .iter()
+            .keys()
             .filter(|read| !listed.contains(read) && !census.cleared.contains(read))
             .map(ToString::to_string)
             .collect(),
@@ -1394,12 +1431,22 @@ fn definedness_drift(machines: &[MachineSchema], baseline: &str) -> Drift {
         unknown_shapes: census.unknown_shapes.iter().cloned().collect(),
         ..Drift::default()
     };
-    for (read, reason) in &entries {
-        if !census.open.contains(read) {
+    for Entry {
+        read,
+        reason,
+        unsupported,
+    } in &entries
+    {
+        let Some(found) = census.open.get(read) else {
             drift.stale.push(read.to_string());
             continue;
-        }
+        };
         let justified = if reason == UNPROVEN {
+            if found != unsupported {
+                drift.miscounted.push(format!(
+                    "{read}: the baseline pins {unsupported}, the walk finds {found}"
+                ));
+            }
             found_reason(machines, read) == UNPROVEN
         } else {
             machines
@@ -1442,7 +1489,10 @@ fn state_option_reads_are_proved_or_baselined() {
 fn print_definedness_baseline() {
     let machines = canonical_machine_schemas();
     let total = census(&machines);
-    let reasons: BTreeMap<OpenRead, String> = parse_baseline(BASELINE).into_iter().collect();
+    let reasons: BTreeMap<OpenRead, String> = parse_baseline(BASELINE)
+        .into_iter()
+        .map(|entry| (entry.read, entry.reason))
+        .collect();
     // Under `--nocapture` libtest has already printed `test <name> ... `
     // without a newline: start the entries on a line of their own.
     println!();
@@ -1480,18 +1530,31 @@ fn print_definedness_baseline() {
         eprintln!("# outside the contract: {count} value reads of {reads}");
     }
     // One line for each transition and reason, its options in name order. A
-    // read the baseline does not list gets the reason the walk finds.
-    let mut lines: BTreeMap<(&str, &str, String), Vec<&str>> = BTreeMap::new();
-    for read in &total.open {
+    // read the baseline does not list gets the reason the walk finds, and an
+    // `unproven` option read more than once without support its count.
+    let mut lines: BTreeMap<(&str, &str, String), Vec<String>> = BTreeMap::new();
+    let mut unsupported = 0;
+    for (read, count) in &total.open {
         let reason = reasons
             .get(read)
             .cloned()
             .unwrap_or_else(|| found_reason(&machines, read));
+        let option = if reason == UNPROVEN {
+            unsupported += count;
+            if *count > 1 {
+                format!("{}*{count}", read.field)
+            } else {
+                read.field.clone()
+            }
+        } else {
+            read.field.clone()
+        };
         lines
             .entry((&read.machine, &read.transition, reason))
             .or_default()
-            .push(&read.field);
+            .push(option);
     }
+    eprintln!("# reads nothing declared supports: {unsupported}");
     for ((machine, transition, reason), options) in lines {
         println!("{machine} {transition} {} {reason}", options.join(","));
     }
@@ -2005,6 +2068,32 @@ fn the_guards_know_the_phase_the_transition_leaves() {
     };
     assert_eq!(weakest(Section::Guard), Some(Verdict::Proved));
     assert_eq!(weakest(Section::Update), Some(Verdict::Unproved));
+
+    // What an update's own test says of the phase does not reach the
+    // effects: they are rendered in the phase the transition enters.
+    let mut transition = arm(meerkat, HOST_ARM).clone();
+    transition.guards = Vec::new();
+    transition.updates = vec![when(
+        phase_is("Idle"),
+        vec![assign(REQUEST, some(text("x")))],
+        vec![assign(REQUEST, Expr::None)],
+    )];
+    transition.emit.truncate(1);
+    let fields = &mut transition.emit[0].fields;
+    let first = fields.keys().next().cloned().expect("a payload field");
+    fields.retain(|name, _| *name == first);
+    fields.insert(
+        first,
+        Expr::IfElse {
+            condition: Box::new(phase_is("Idle")),
+            then_expr: Box::new(value_of(REQUEST)),
+            else_expr: Box::new(text("")),
+        },
+    );
+    let mut walker = Walker::new(meerkat);
+    walker.walk(&transition);
+    let verdicts: Vec<Verdict> = walker.reads.iter().map(|read| read.verdict).collect();
+    assert_eq!(verdicts, [Verdict::Cleared]);
 }
 
 #[test]
@@ -2517,7 +2606,7 @@ fn a_dropped_baseline_line_is_refused() {
     let shorter = BASELINE.replacen(dropped, "", 1);
     let reads: Vec<String> = parse_baseline(dropped)
         .into_iter()
-        .map(|(read, _)| read.to_string())
+        .map(|entry| entry.read.to_string())
         .collect();
     assert_eq!(definedness_drift(&machines, &shorter).new, reads);
 }
@@ -2543,7 +2632,7 @@ fn a_baseline_reason_must_be_declared_invariants_that_prove_the_read() {
     let refused = |reason: &str| -> Vec<String> {
         parse_baseline(line)
             .into_iter()
-            .map(|(read, _)| format!("{read} {reason}"))
+            .map(|entry| format!("{} {reason}", entry.read))
             .collect()
     };
     assert_eq!(
@@ -2655,10 +2744,139 @@ fn an_invariant_is_no_reason_on_an_arm_without_the_guard_that_selects_its_case()
     );
 }
 
+/// An invariant speaks of the state a transition starts from. A read that
+/// follows the arm's own write of the option is not covered by it: with the
+/// run id overwritten by a value of unknown standing before the arm reads
+/// it, the line is refused though the baseline lists the pair.
+#[test]
+fn an_invariant_is_no_reason_for_a_read_after_the_arms_own_write() {
+    let mut machines = canonical_machine_schemas();
+    arm(machine(&mut machines, MEERKAT), "CancelAfterBoundary")
+        .updates
+        .insert(0, assign("current_run_id", Expr::Binding("unknown".into())));
+    assert_eq!(
+        definedness_drift(&machines, BASELINE),
+        Drift {
+            unjustified: vec![format!(
+                "{MEERKAT} CancelAfterBoundary current_run_id invariant:running_has_current_run"
+            )],
+            ..Drift::default()
+        }
+    );
+}
+
+/// The binding invariant has an unbound case and a bound case, and a guard
+/// of the arm selects the bound one. A read of a bound option that stands
+/// before that guard is evaluated in both cases: the line is refused though
+/// the baseline lists the pair. (Unbound, the authority would read zero
+/// there and the interpreter would refuse the input.)
+#[test]
+fn an_invariant_is_no_reason_for_a_read_before_the_guard_that_selects_its_case() {
+    let mut machines = canonical_machine_schemas();
+    let authorize = "AuthorizeSupervisorIdle";
+    arm(machine(&mut machines, MEERKAT), authorize)
+        .guards
+        .insert(
+            0,
+            guard(Expr::Gt(
+                Box::new(Expr::Binding("epoch".into())),
+                Box::new(value_of("supervisor_bound_epoch")),
+            )),
+        );
+    assert_eq!(
+        definedness_drift(&machines, BASELINE),
+        Drift {
+            unjustified: vec![format!(
+                "{MEERKAT} {authorize} supervisor_bound_epoch invariant:supervisor_binding_consistency"
+            )],
+            ..Drift::default()
+        }
+    );
+}
+
+/// Without the guard that tests the binding kind, an arm that has nothing
+/// else to select the bound case loses its reason for all five bound
+/// options. The authorization arm keeps it: its next guard compares the
+/// bound peer id with the input, which no unbound binding satisfies.
+#[test]
+fn the_guard_on_the_binding_kind_is_what_selects_the_bound_case() {
+    let without_the_kind_guard = |name: &str| {
+        let mut machines = canonical_machine_schemas();
+        let transition = arm(machine(&mut machines, MEERKAT), name);
+        let guards = transition.guards.len();
+        transition
+            .guards
+            .retain(|guard| guard.name != "supervisor_bound");
+        assert_eq!(transition.guards.len(), guards - 1, "{name}");
+        definedness_drift(&machines, BASELINE)
+    };
+
+    let submit = "SubmitSupervisorRotationNewIdle";
+    assert_eq!(
+        without_the_kind_guard(submit),
+        Drift {
+            unjustified: [
+                "supervisor_bound_address",
+                "supervisor_bound_epoch",
+                "supervisor_bound_name",
+                "supervisor_bound_peer_id",
+                "supervisor_bound_signing_public_key",
+            ]
+            .map(|option| {
+                format!("{MEERKAT} {submit} {option} invariant:supervisor_binding_consistency")
+            })
+            .to_vec(),
+            ..Drift::default()
+        }
+    );
+
+    assert_eq!(
+        without_the_kind_guard("AuthorizeSupervisorIdle"),
+        Drift::default()
+    );
+}
+
+/// An `unproven` line pins how many reads of each of its options nothing
+/// supports. One more such read on the same arm is refused though the
+/// baseline lists the pair, and so is a pin the walk does not reach.
+#[test]
+fn an_unproven_line_pins_the_number_of_unsupported_reads() {
+    let mut machines = canonical_machine_schemas();
+    let option = "model_routing_pending_switch_target_model";
+    arm(machine(&mut machines, MEERKAT), HOST_ARM)
+        .guards
+        .push(guard(equals(value_of(option), text("x"))));
+    assert_eq!(
+        definedness_drift(&machines, BASELINE),
+        Drift {
+            miscounted: vec![format!(
+                "{MEERKAT} {HOST_ARM} {option}: the baseline pins 1, the walk finds 2"
+            )],
+            ..Drift::default()
+        }
+    );
+
+    let machines = canonical_machine_schemas();
+    let decrement = format!("{MEERKAT} DecrementFiniteSwitchTurnIdle {TURNS}");
+    let listed = format!("{decrement}*2 {UNPROVEN}");
+    assert!(BASELINE.contains(&listed));
+    let higher = BASELINE.replacen(&listed, &format!("{decrement}*3 {UNPROVEN}"), 1);
+    assert_eq!(
+        definedness_drift(&machines, &higher),
+        Drift {
+            miscounted: vec![format!(
+                "{decrement}: the baseline pins 3, the walk finds 2"
+            )],
+            ..Drift::default()
+        }
+    );
+}
+
 /// The reads the walk leaves open: `machine transition option[,option]
-/// reason`, one line for each transition and reason. The test checks every
-/// reason by walking the transition under the named invariant. In words,
-/// what that walk finds:
+/// reason`, one line for each transition and reason. On an `unproven` line
+/// `option*2` pins two reads of the option that nothing supports. The test
+/// checks every reason by walking the transition under the named invariant.
+/// In words, what that walk finds:
 ///
 /// * `invariant:supervisor_binding_consistency`: the invariant has an unbound
 ///   case, all five bound options absent, and a bound case, all five
@@ -2701,9 +2919,9 @@ MeerkatMachine CompleteUntilChangedSwitchTurnReconfigureIdle model_routing_pendi
 MeerkatMachine CompleteUntilChangedSwitchTurnReconfigureRetired model_routing_pending_switch_realtime,model_routing_pending_switch_target_model unproven
 MeerkatMachine CompleteUntilChangedSwitchTurnReconfigureRunning model_routing_pending_switch_realtime,model_routing_pending_switch_target_model unproven
 MeerkatMachine CompleteUntilChangedSwitchTurnReconfigureStopped model_routing_pending_switch_realtime,model_routing_pending_switch_target_model unproven
-MeerkatMachine DecrementFiniteSwitchTurnAttached model_routing_turn_remaining_turns unproven
-MeerkatMachine DecrementFiniteSwitchTurnIdle model_routing_turn_remaining_turns unproven
-MeerkatMachine DecrementFiniteSwitchTurnRunning model_routing_turn_remaining_turns unproven
+MeerkatMachine DecrementFiniteSwitchTurnAttached model_routing_turn_remaining_turns*2 unproven
+MeerkatMachine DecrementFiniteSwitchTurnIdle model_routing_turn_remaining_turns*2 unproven
+MeerkatMachine DecrementFiniteSwitchTurnRunning model_routing_turn_remaining_turns*2 unproven
 MeerkatMachine ResolveSupervisorAuthorizeAdmissionIdentityChangeRejectedAttached supervisor_bound_epoch invariant:supervisor_binding_consistency
 MeerkatMachine ResolveSupervisorAuthorizeAdmissionIdentityChangeRejectedIdle supervisor_bound_epoch invariant:supervisor_binding_consistency
 MeerkatMachine ResolveSupervisorAuthorizeAdmissionIdentityChangeRejectedRunning supervisor_bound_epoch invariant:supervisor_binding_consistency
@@ -2725,9 +2943,9 @@ MeerkatMachine ResolveSupervisorAuthorizeAdmissionStaleSupervisorIdle supervisor
 MeerkatMachine ResolveSupervisorAuthorizeAdmissionStaleSupervisorRetired supervisor_bound_epoch invariant:supervisor_binding_consistency
 MeerkatMachine ResolveSupervisorAuthorizeAdmissionStaleSupervisorRunning supervisor_bound_epoch invariant:supervisor_binding_consistency
 MeerkatMachine ResolveSupervisorAuthorizeAdmissionStaleSupervisorStopped supervisor_bound_epoch invariant:supervisor_binding_consistency
-MeerkatMachine RestoreConsumedFiniteSwitchTurnAttached model_routing_turn_remaining_turns,model_routing_turn_request_id unproven
-MeerkatMachine RestoreConsumedFiniteSwitchTurnIdle model_routing_turn_remaining_turns,model_routing_turn_request_id unproven
-MeerkatMachine RestoreConsumedFiniteSwitchTurnRunning model_routing_turn_remaining_turns,model_routing_turn_request_id unproven
+MeerkatMachine RestoreConsumedFiniteSwitchTurnAttached model_routing_turn_remaining_turns,model_routing_turn_request_id*2 unproven
+MeerkatMachine RestoreConsumedFiniteSwitchTurnIdle model_routing_turn_remaining_turns,model_routing_turn_request_id*2 unproven
+MeerkatMachine RestoreConsumedFiniteSwitchTurnRunning model_routing_turn_remaining_turns,model_routing_turn_request_id*2 unproven
 MeerkatMachine ResumeSupervisorRotationNextPublishAttached supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency
 MeerkatMachine ResumeSupervisorRotationNextPublishDestroyed supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency
 MeerkatMachine ResumeSupervisorRotationNextPublishIdle supervisor_rotation_next_address,supervisor_rotation_next_epoch,supervisor_rotation_next_name,supervisor_rotation_next_peer_id,supervisor_rotation_next_signing_public_key invariant:supervisor_rotation_receipt_consistency

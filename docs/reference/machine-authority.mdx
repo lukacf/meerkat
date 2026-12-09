@@ -1705,15 +1705,20 @@ and updates.
 
 A comparison of the read value, a sibling option that is written together
 with this one, and a declared invariant are not proof by the transition. A
-read that rests on one of these is listed in the test's baseline, one line for
-each transition and reason, and the test checks the reason:
+read that rests on one of these is listed in the test's baseline. The unit of
+the baseline is a transition and an option: a line names a transition, the
+options it reads without proof and the reason they share, and stands for
+every read of those options in that transition. The test checks the reason:
 
 - `invariant:<name>`: the machine declares the invariant, and the walk,
-  started from a state in which it holds, proves the read. Without the
-  invariant it does not. An arm that does not meet the invariant's own
-  condition (its phase, the guard that selects its case) cannot be listed
-  under it.
+  started from a state in which it holds, proves every read of the option in
+  the transition. Without the invariant it does not. A read before the guard
+  that selects the invariant's case, a read after the transition's own write
+  of the option, and an arm that does not meet the invariant's own condition
+  (its phase, for one) are refused.
 - `unproven`: no invariant the machine declares proves the read by itself.
+  The line pins how many reads of the option nothing supports (`option*2`
+  for two), so a further one fails the test.
 
 The baseline can only shrink: a read it does not list fails the test, and so
 does an entry whose read is proved or gone. A read of an option that an update
@@ -1736,8 +1741,9 @@ through the result of a helper the definition declares. Value reads of
 anything else (input, loop and quantifier bindings, members of records, map
 lookups, helper results that can be no state option, literal options) are
 counted by the print command and not judged, and a value read of a shape the
-test does not know fails it. Reads inside invariants are not walked, and the
-test does not make the executors agree on an absent read.
+test does not know fails it. A native helper that is handed an option is not
+looked into. Reads inside invariants are not walked, and the test does not
+make the executors agree on an absent read.
 
 ### What the models do not check
 

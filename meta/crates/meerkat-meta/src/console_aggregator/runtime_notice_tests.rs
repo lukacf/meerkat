@@ -4329,7 +4329,7 @@ async fn a_forced_pass_that_may_not_ask_for_its_members_status_reads_as_before()
             member.clone(),
             StatusUnknownBackoff {
                 unknown_reads: 1,
-                not_before: tokio::time::Instant::now() + Duration::from_secs(600),
+                not_before: tokio::time::Instant::now() + Duration::from_mins(10),
             },
         );
     let documents = fixture.document_reads();

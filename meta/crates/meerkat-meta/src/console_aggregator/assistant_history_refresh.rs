@@ -149,9 +149,7 @@ pub(super) async fn observe(
     {
         if requested && let Some(hold) = core_status_reads::settled(session_id) {
             core_status_reads::record(session_id);
-            if let Some(hold) = hold {
-                hold.pass().await;
-            }
+            hold.pass().await;
             return AssistantHistoryRefreshGate::Settled;
         }
     }
@@ -296,13 +294,15 @@ pub(crate) mod core_status_reads {
         LazyLock::new(Default::default);
     static SCRIPTED: LazyLock<Mutex<HashMap<String, Scripted>>> = LazyLock::new(Default::default);
     // The sessions whose observations answer settled without a read of
-    // Core, each with the hold on them, if a row holds them.
-    static SETTLED: LazyLock<Mutex<HashMap<String, Option<Arc<SettledHold>>>>> =
+    // Core, each with the hold its observations pass.
+    static SETTLED: LazyLock<Mutex<HashMap<String, Arc<SettledHold>>>> =
         LazyLock::new(Default::default);
 
     /// A hold on the observations of one session
     /// ([`answer_settled_when_let_go`]): an observation says that it has
-    /// arrived, and answers once it is let go.
+    /// arrived, and answers once it is let go. The hold of a session
+    /// scripted with [`answer_settled`] lets every observation go at
+    /// once.
     pub(crate) struct SettledHold {
         arrived: Semaphore,
         let_go: Semaphore,
@@ -382,10 +382,14 @@ pub(crate) mod core_status_reads {
     /// unit fixture has no runtime-backed session service to say that no
     /// commit is pending. The observation still counts.
     pub(crate) fn answer_settled(session_id: &str) {
+        let hold = Arc::new(SettledHold {
+            arrived: Semaphore::new(0),
+            let_go: Semaphore::new(Semaphore::MAX_PERMITS),
+        });
         SETTLED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(session_id.to_string(), None);
+            .insert(session_id.to_string(), hold);
     }
 
     /// [`answer_settled`], each observation held until it is let go.
@@ -397,13 +401,13 @@ pub(crate) mod core_status_reads {
         SETTLED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(session_id.to_string(), Some(Arc::clone(&hold)));
+            .insert(session_id.to_string(), Arc::clone(&hold));
         hold
     }
 
-    /// Whether the observations of `session_id` are scripted settled,
-    /// and the hold on them if there is one.
-    pub(super) fn settled(session_id: &str) -> Option<Option<Arc<SettledHold>>> {
+    /// The hold the observations of `session_id` pass, if a row scripted
+    /// them settled.
+    pub(super) fn settled(session_id: &str) -> Option<Arc<SettledHold>> {
         SETTLED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

@@ -4595,7 +4595,22 @@ async fn requests_for_a_members_newest_page_read_no_history_once_it_is_published
     .await;
 
     let reads = service.read_calls();
-    let asked = aggregator.history_passes_asked().len();
+    // The passes asked for the member once it was found: each request
+    // records the member it asks for, and then the session it found.
+    let found = || {
+        aggregator
+            .history_passes_asked()
+            .iter()
+            .filter(|asked| {
+                matches!(
+                    asked,
+                    HistoryPassAsked::OfFoundMember { session_id, .. }
+                        if *session_id == target.session_id
+                )
+            })
+            .count()
+    };
+    let asked = found();
     let observed = core_status_reads::count(&target.session_id);
     let mut answers = Vec::new();
     for _ in 0..REQUESTS {
@@ -4622,28 +4637,22 @@ async fn requests_for_a_members_newest_page_read_no_history_once_it_is_published
             page.next_cursor,
         ));
     }
+    let owed = inner
+        .assistant_history_retries
+        .lock()
+        .map_err(|_| std::io::Error::other("retry lock poisoned"))?
+        .len();
     assert_eq!(
-        aggregator.history_passes_asked().len(),
-        asked + REQUESTS,
-        "precondition: each request asked for a pass of the member"
-    );
-    assert_eq!(
-        core_status_reads::count(&target.session_id),
-        observed + REQUESTS,
-        "precondition: each of those passes ran, and asked for its member's status once"
-    );
-    assert_eq!(
-        service.read_calls(),
-        reads,
-        "no request made a pass read the session's document"
-    );
-    assert!(
-        inner
-            .assistant_history_retries
-            .lock()
-            .map_err(|_| std::io::Error::other("retry lock poisoned"))?
-            .is_empty(),
-        "no settled read is kept as owed"
+        (
+            found() - asked,
+            core_status_reads::count(&target.session_id) - observed,
+            service.read_calls() - reads,
+            owed,
+        ),
+        (REQUESTS, REQUESTS, 0, 0),
+        "each request asks for a pass of the member's session, and each of those passes \
+         runs and asks for its member's status once (the first two); none reads the \
+         session's document, and no settled read is kept as owed (the last two)"
     );
     assert!(
         answers.windows(2).all(|pair| pair[0] == pair[1]),

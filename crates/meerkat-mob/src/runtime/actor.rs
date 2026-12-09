@@ -28633,7 +28633,26 @@ impl MobActor {
         self.shutdown_actor_owned_background_work().await;
     }
 
+    /// Whether this composition holds identity reconciliation back. A
+    /// composition that does not speak for the mob (a host's candidate launch
+    /// over the shared mob store) certifies without acting, and a reconcile
+    /// pass acts before it asks the verdict that stops a candidate: it
+    /// records its decision and claims the identity's lease first, and
+    /// converges an identity that is already as its intent says without
+    /// asking at all. The fact is MobMachine's own, and it does not change
+    /// while the actor lives.
+    fn identity_reconcile_withheld(&self) -> bool {
+        self.dsl_authority.state().composition_authority
+            == mob_dsl::CompositionAuthorityKind::NonAuthoritative
+    }
+
+    /// The reconcile queue's only writer. A composition that holds
+    /// reconciliation back queues nothing, whatever asks for a pass: the
+    /// start scan, the safety scan, a host's command or a retry.
     fn enqueue_identity_reconcile(&mut self, identity: AgentIdentity) {
+        if self.identity_reconcile_withheld() {
+            return;
+        }
         if self.identity_reconcile_enqueued.insert(identity.clone()) {
             self.identity_reconcile_queue.push_back(identity);
         }
@@ -28933,6 +28952,12 @@ impl MobActor {
         decision: crate::identity::IdentityReconcileDecision,
         detail: Option<String>,
     ) {
+        // The status rows are the speaking composition's. A composition that
+        // holds reconciliation back records no decision, an intent row its
+        // scans cannot read included.
+        if self.identity_reconcile_withheld() {
+            return;
+        }
         let observed_at_ms = Self::identity_reconcile_now_ms().unwrap_or_default();
         let status = crate::identity::IdentityConvergenceStatus {
             identity: identity.clone(),

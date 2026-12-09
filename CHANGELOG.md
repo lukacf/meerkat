@@ -471,6 +471,19 @@ them.
   Stores left in this state by earlier releases open again after the upgrade,
   without rewriting those records.
 
+- A candidate launch of a mob (a composition that does not speak for it,
+  `MobCompositionAuthority::NonAuthoritative`) no longer reconciles the mob's
+  identity intents. Its actor read the intent rows at its start and on its
+  safety scan's cadence and acted on them as a speaking launch does. For a
+  host-adopted identity it claimed the identity's reconcile lease under its
+  own incarnation and rewrote the identity's convergence status under that
+  lease, and it left the lease held when it ended, for the launch after it
+  to wait out or to prove ended. For an intent row it could not read it
+  wrote a `repair_blocked` status. A candidate certifies a launch without
+  acting: it now claims no identity lease and writes no convergence status,
+  and the launch that follows it finds each identity's lease as the last
+  speaking launch left it. A speaking launch reconciles as before.
+
 - WebRTC and WebSocket token-admission guards now require a known token before
   selecting the consumed-token arm. This removes twenty guard overlaps while
   preserving the released 0.9.21 error priority, including for recovered states

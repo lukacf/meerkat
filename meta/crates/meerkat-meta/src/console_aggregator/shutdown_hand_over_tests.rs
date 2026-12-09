@@ -453,7 +453,7 @@ async fn a_shutdown_whose_log_refuses_events_says_how_many_it_left() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shutdown_says_when_events_left_the_retained_window_unwritten() {
     let retained = crate::unified_runtime::console_events::ALL_EVENTS_REPLAY_CAP;
-    let fixture = Fixture::with_drain_window(Duration::from_secs(60)).await;
+    let fixture = Fixture::with_drain_window(Duration::from_mins(1)).await;
     let events = fixture.runtime.console_events();
     let mut held = fixture.policy.hold_at("held");
     let mut waited = vec![event("held", "alpha", "run_started")];

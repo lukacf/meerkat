@@ -18132,13 +18132,23 @@ impl MobHandle {
     /// durable terminal receipt after disposing every materialized member;
     /// only then are the controlling machine facts and durable authority row
     /// cleared. Reply loss is retryable through the host's durable receipt.
+    ///
     /// A revoke whose send made no connection to the host's address (the
     /// host is down) is refused with [`MobError::HostUnreachable`]: nothing
-    /// was sent, the host stays bound and the mob keeps running, and the
-    /// same revoke goes through once the host answers at its address. A
-    /// revoke that the host's address took and that got no usable answer has
-    /// an uncertain outcome, [`MobError::HostCommandOutcomeUncertain`]: the
-    /// mob's actor stops until a cold restart.
+    /// was sent, the host stays bound and the mob keeps running. The refused
+    /// revoke stays started, and until it went through the mob treats the
+    /// host as being revoked: a bind of that host is refused; a supervisor
+    /// rotation and a destroy, reset or complete of the mob are refused as
+    /// unfinished; live-channel operations for the members placed on the
+    /// host are refused. The same revoke goes through once the host answers
+    /// at its address, and a restart of the controlling mob takes it up
+    /// again with nobody asking, pausing longer between tries (up to a
+    /// minute) while the host stays unreachable.
+    ///
+    /// A revoke that the host's address took and that got no usable answer
+    /// has an uncertain outcome, [`MobError::HostCommandOutcomeUncertain`]:
+    /// the mob's actor stops until a cold restart.
+    ///
     /// `host_id` is the canonical peer id from [`HostBindReport::host_id`].
     /// Returns the typed [`HostRevokeReport`] naming placements affected on
     /// the controlling side.

@@ -223,6 +223,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   The hygienist's error is the same text after `hygienist profile error:`.
   To keep such a bundle, write the placeholder into the bundle's text below
   the comment, at the place where its content belongs in the prompt.
+- Python and TypeScript SDKs, `agent_memory` / `agentMemory`: a memory
+  stage (`distiller`, `steward`, `hygienist`) that is given its
+  output-token ceiling under both spellings, `maxOutputTokens` and
+  `max_output_tokens`, with different values is refused by the builder,
+  with an error that names the stage and the two keys. Such a call passed
+  until now in the Python builder, which took `max_output_tokens`, and for
+  the steward and the hygienist in the TypeScript builder, which took
+  `maxOutputTokens`, each without a word. The TypeScript builder refused
+  the distiller's ceiling under either spelling (see Fixed). The same value
+  under both spellings is forwarded.
+- TypeScript SDK, `agentMemory`: the steward and the hygienist forward the
+  ceiling under the snake spelling `max_output_tokens` too, as the Python
+  builder does. The TypeScript builder let that spelling pass its check for
+  unknown options and then left it out, so the value never reached the
+  gateway and nothing said so. A caller that wrote it now has it sent: the
+  steward runs under that ceiling, and a value the gateway refuses
+  (anything but a positive integer) fails `meta/init`. The hygienist is
+  parked, so its ceiling travels on its disabled form and nothing reads it.
 
 ### Fixed
 
@@ -422,6 +440,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- Ten texts held a run of ten to thirty spaces between two words, where a
+  line of the source had been joined, and are now written with single
+  spaces: two refusals of the `meta/identity/*` family (`change_denied` on a
+  launch that gives no enabled identity policy, "This launch gives no
+  identity creation policy, ...", and `decision_not_found` for a withdrawal
+  by a caller that is neither the person that asked for the held change nor
+  the host), the skip a memory dream records for a proposal it holds while
+  the operator scope is off, the refusal at `meta/init` of a
+  `runtime_options.live` that is neither a boolean nor an object, the
+  storage provider's error for a durability slot that is not declared
+  exactly once, the error for a continuity blob that reads neither as a
+  current document nor as a released 0.8.10 envelope, and four warning
+  lines of the log; a caller that shows or logs one of them showed the gap
+  as written, and no code, kind, member or other word of them changes.
+- TypeScript SDK, `agentMemory`: the builder takes the distiller's
+  output-token ceiling, as `maxOutputTokens` or `max_output_tokens`, and
+  forwards it to the gateway as
+  `runtime_options.agent_memory.distiller.max_output_tokens`. It refused
+  the ceiling as an unsupported option, though the gateway and the Python
+  builder take it.
 - Meta's gateways mark their runtime threads, so a wait for a durable
   registry write hands its worker back to the runtime (see the Core entry
   on a durable host that stopped making progress). See

@@ -71,6 +71,30 @@
   call takes no roster. A candidate launch answers it too; it wakes no
   agent and writes nothing.
 
+### Changed
+
+- A stage of `agentMemory` (`distiller`, `steward`, `hygienist`) that is
+  given `maxOutputTokens` and `max_output_tokens` with different values is
+  refused (`agentMemory <stage> got maxOutputTokens and max_output_tokens
+  with different values`). For the steward and the hygienist such a call
+  passed until now, and `maxOutputTokens` won without a word; the
+  distiller's ceiling was refused under either spelling (see Fixed). The
+  same value under both spellings is forwarded.
+- The steward and the hygienist forward the output-token ceiling under the
+  snake spelling `max_output_tokens` too. That spelling passed the check
+  for unknown options and was then left out, so a plain JavaScript caller's
+  value was dropped without a word. A caller that wrote it now has it sent:
+  the steward runs under that ceiling, and a value the gateway refuses
+  (anything but a positive integer) fails `meta/init`. The hygienist is
+  parked, so its ceiling travels on its disabled form and nothing reads it.
+
+### Fixed
+
+- `agentMemory({ distiller })` takes the output-token ceiling of the
+  distill call, as `maxOutputTokens` or `max_output_tokens`, and forwards
+  it as `max_output_tokens`. The builder refused it as an unsupported
+  option; the steward and the hygienist already took `maxOutputTokens`.
+
 ## 0.9.21
 
 A gateway with the next-run instruction change answers `applies_at_next_run`

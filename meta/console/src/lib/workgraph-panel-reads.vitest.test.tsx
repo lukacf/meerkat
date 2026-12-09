@@ -124,20 +124,24 @@ describe("what the docked WorkGraph panel reads", () => {
     gateway.clear();
 
     await act(async () => { pushSignals(gateway, "turn-1", 40); });
-    await settle(900);
+    await waitFor(() => expect(itemReads(gateway).length).toBe(1), { timeout: 8000 });
+    const firstSeen = Date.now();
     // Forty signals: one read of the working set. Nothing joined or left
     // it, so the finished items are not counted again.
-    expect(itemReads(gateway).length).toBe(1);
     expect(countReads(gateway)).toEqual([]);
 
-    // More signals right after it: they wait for the floor.
+    // More signals right after it: they wait for the floor, two seconds
+    // from the end of the first read.
     await act(async () => { pushSignals(gateway, "turn-2", 40); });
-    await settle(900);
+    await settle(1000);
     expect(itemReads(gateway).length).toBe(1);
-    await settle(1800);
+    await waitFor(() => expect(itemReads(gateway).length).toBe(2), { timeout: 10_000 });
+    expect(Date.now() - firstSeen).toBeGreaterThanOrEqual(1500);
+    // And no third: eighty signals, two reads.
+    await settle(600);
     expect(itemReads(gateway).length).toBe(2);
     expect(eventReads(gateway)).toEqual([]);
-  }, 30_000);
+  }, 40_000);
 
   it("reads the finished rows when a person asks for them", async () => {
     const gateway = gatewayWithLedger();
@@ -163,11 +167,13 @@ describe("what the docked WorkGraph panel reads", () => {
     await waitFor(() => expect(eventReads(gateway).length).toBe(1));
 
     await settle(2200);
+    const itemsBefore = itemReads(gateway).length;
     await act(async () => { pushSignals(gateway, "turn-3", 10); });
-    await settle(900);
-    expect(itemReads(gateway).length).toBeGreaterThan(1);
+    // The signal reads the items again, and the events are left as read.
+    await waitFor(() => expect(itemReads(gateway).length).toBeGreaterThan(itemsBefore), { timeout: 8000 });
+    await settle(400);
     expect(eventReads(gateway).length).toBe(1);
-  }, 30_000);
+  }, 40_000);
 
   it("reads the ledger's events when a person asks for the activity", async () => {
     const gateway = gatewayWithLedger();

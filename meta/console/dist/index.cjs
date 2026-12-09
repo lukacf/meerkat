@@ -90964,19 +90964,24 @@ function WorkGraphPanel({
     setSelectedId(itemId2);
     if (itemId2) setActivityOpen(false);
   };
+  const readSerial = import_react94.default.useRef({ items: data.items, serial: 0 });
+  if (readSerial.current.items !== data.items) {
+    readSerial.current = { items: data.items, serial: readSerial.current.serial + 1 };
+  }
   const [revealRequest, setRevealRequest] = import_react94.default.useState(null);
   const focusWorkItem = (itemId2) => {
     setViewMode("graph");
     setFocusChoice(null);
     select(itemId2);
-    setRevealRequest({ id: itemId2 });
+    setRevealRequest({ id: itemId2, since: readSerial.current.serial });
   };
   useNavigationFocus("work-item", focusWorkItem);
   const revealMissing = revealRequest !== null && !model.items.has(revealRequest.id);
   import_react94.default.useEffect(() => {
-    if (revealMissing && finishedHeld && data.capturedAt) setRevealRequest(null);
-  }, [revealMissing, finishedHeld, data.capturedAt, model]);
-  const wantFinished = filter.showFinished || filter.openedGoals.length > 0 || revealMissing;
+    if (revealMissing && finishedHeld && revealRequest && readSerial.current.serial !== revealRequest.since) setRevealRequest(null);
+  }, [revealMissing, finishedHeld, revealRequest, model]);
+  const selectedFinished = selected !== null && isWorkGraphTerminal(model.items.get(selected)?.status ?? "open");
+  const wantFinished = filter.showFinished || filter.openedGoals.length > 0 || revealMissing || selectedFinished;
   const toldWantFinished = import_react94.default.useRef(null);
   import_react94.default.useEffect(() => {
     if (toldWantFinished.current === wantFinished) return;
@@ -101744,7 +101749,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c5264b446ce0".trim() : "";
+  const named = true ? "7d9f67c21645".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

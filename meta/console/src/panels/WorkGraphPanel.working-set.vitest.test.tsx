@@ -3,6 +3,7 @@ import { fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { WorkGraphWireEdge, WorkGraphWireEvent, WorkGraphWireItem } from "../types";
+import { NavigationFocusProvider } from "../lib/navigation-focus";
 import { WorkGraphPanel } from "./WorkGraphPanel";
 import type { WorkGraphPanelData } from "./WorkGraphPanel";
 
@@ -179,6 +180,53 @@ describe("WorkGraph panel over the working set", () => {
     expect(text(view, "workgraph-truncated")).toBe(
       "Showing 5 of 1500 open items: more are open than one read returns. The figures count the ones shown.",
     );
+  });
+});
+
+describe("WorkGraph panel, a link to an item the working set does not hold", () => {
+  const withFinished = () => workingSet({
+    items: [...LIVE, ...FINISHED],
+    edges: [...LIVE_EDGES, parent("notes", "ship"), parent("old-fix", "ship")],
+    finishedHeld: true,
+    finishedCounts: null,
+  });
+  function follow(id: string) {
+    const onWantFinished = vi.fn();
+    const element = (snapshot: WorkGraphPanelData) => (
+      <NavigationFocusProvider value={{ request: { kind: "work-item", id, serial: 3 }, done: () => {} }}>
+        <WorkGraphPanel data={snapshot} canManage={false} onRefresh={() => {}} onWantFinished={onWantFinished} />
+      </NavigationFocusProvider>
+    );
+    const view = render(element(workingSet()));
+    return { view, onWantFinished, update: (snapshot: WorkGraphPanelData) => view.rerender(element(snapshot)) };
+  }
+  const drawerTitle = (view: View) =>
+    view.queryByTestId("workgraph-graph-detail")?.querySelector(".workgraph-graph__detail-title")?.textContent ?? null;
+
+  it("asks for the finished rows, opens the item when they arrive, and keeps them while it is open", () => {
+    const { view, onWantFinished, update } = follow("notes");
+    // The working set does not hold the item: nothing is open yet.
+    expect(onWantFinished).toHaveBeenLastCalledWith(true);
+    expect(drawerTitle(view)).toBe(null);
+    update(withFinished());
+    expect(drawerTitle(view)).toBe("Write the notes");
+    // Finished items stay hidden for the rest of the panel.
+    expect(view.getByTestId("workgraph-show-finished").getAttribute("aria-pressed")).toBe("false");
+    // The open item is finished: its row is still wanted, or the next read
+    // of the working set would close its drawer.
+    expect(onWantFinished).toHaveBeenLastCalledWith(true);
+    fireEvent.click(view.getByRole("button", { name: /close/i }));
+    expect(onWantFinished).toHaveBeenLastCalledWith(false);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+
+  it("stops asking when a read that holds the finished rows does not hold the item", () => {
+    const { view, onWantFinished, update } = follow("gone");
+    expect(onWantFinished).toHaveBeenLastCalledWith(true);
+    update(withFinished());
+    expect(onWantFinished).toHaveBeenLastCalledWith(false);
+    expect(drawerTitle(view)).toBe(null);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
   });
 });
 

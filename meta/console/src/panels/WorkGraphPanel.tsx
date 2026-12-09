@@ -983,25 +983,32 @@ export function WorkGraphPanel({
     if (itemId) setActivityOpen(false);
   };
   // A link elsewhere opened an item (spec A4.7): the Graph shows it selected,
-  // with its drawer, and pans it into view.
-  const [revealRequest, setRevealRequest] = React.useState<{ id: string } | null>(null);
+  // with its drawer, and pans it into view. `since` numbers the read the
+  // panel held when the link was followed.
+  const readSerial = React.useRef({ items: data.items, serial: 0 });
+  if (readSerial.current.items !== data.items) {
+    readSerial.current = { items: data.items, serial: readSerial.current.serial + 1 };
+  }
+  const [revealRequest, setRevealRequest] = React.useState<{ id: string; since: number } | null>(null);
   const focusWorkItem = (itemId: string) => {
     setViewMode("graph");
     setFocusChoice(null);
     select(itemId);
-    setRevealRequest({ id: itemId });
+    setRevealRequest({ id: itemId, since: readSerial.current.serial });
   };
   useNavigationFocus("work-item", focusWorkItem);
   // A link from elsewhere may name a finished item, which the working set
   // does not hold: the finished rows are then asked for until it is found,
-  // or until a read that holds them does not hold it either.
+  // or until a later read that holds them does not hold it either.
   const revealMissing = revealRequest !== null && !model.items.has(revealRequest.id);
   React.useEffect(() => {
-    if (revealMissing && finishedHeld && data.capturedAt) setRevealRequest(null);
-  }, [revealMissing, finishedHeld, data.capturedAt, model]);
+    if (revealMissing && finishedHeld && revealRequest && readSerial.current.serial !== revealRequest.since) setRevealRequest(null);
+  }, [revealMissing, finishedHeld, revealRequest, model]);
   // The host reads finished rows while a person asks for them: all of them,
-  // one goal's, or the one a link named.
-  const wantFinished = filter.showFinished || filter.openedGoals.length > 0 || revealMissing;
+  // one goal's, the one a link named, or the finished one that is open (it
+  // would leave the panel with the next read of the working set).
+  const selectedFinished = selected !== null && isWorkGraphTerminal(model.items.get(selected)?.status ?? "open");
+  const wantFinished = filter.showFinished || filter.openedGoals.length > 0 || revealMissing || selectedFinished;
   const toldWantFinished = React.useRef<boolean | null>(null);
   React.useEffect(() => {
     if (toldWantFinished.current === wantFinished) return;

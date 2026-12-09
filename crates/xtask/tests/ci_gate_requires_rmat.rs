@@ -988,8 +988,16 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
         tlc_audits
             .get("timeout-minutes")
             .and_then(serde_json::Value::as_u64),
-        Some(30),
-        "a TLC shard times out at 30 minutes, as in ci.yml"
+        Some(60),
+        "a TLC shard times out at 60 minutes, as in ci.yml"
+    );
+    assert_eq!(
+        tlc_audits
+            .get("env")
+            .and_then(|env| env.get("TLC_RUN_CAP_SECS"))
+            .and_then(serde_json::Value::as_str),
+        Some("1800"),
+        "cargo.yml's tlc-audits job has ci.yml's per-run TLC cap for the same shards"
     );
     let tlc_audits_text = job_step_text(tlc_audits);
     for required in [
@@ -1523,6 +1531,7 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     let mut live_token_calls = 0;
     let mut run_start_calls = 0;
     let mut handoff_calls = 0;
+    let mut finite_approval_calls = 0;
     let mut declared_calls = 0;
     for group in groups {
         let name = group["group"].as_str().expect("group name");
@@ -1595,6 +1604,11 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
         let handoffs = calls.matches("--lib routing_handoff_tlc_controls").count();
         assert_eq!(handoffs, usize::from(name == "meerkat"));
         handoff_calls += handoffs;
+        let finite_approvals = calls
+            .matches("--lib finite_switch_approval_tlc_controls")
+            .count();
+        assert_eq!(finite_approvals, usize::from(name == "meerkat"));
+        finite_approval_calls += finite_approvals;
         let declared = calls
             .matches("--lib work_declared_release_tlc_controls")
             .count();
@@ -1625,13 +1639,15 @@ if [ "$FAIL_TLC" = 1 ]; then exit 43; fi
     );
     assert_eq!(live_token_calls, 1);
     assert_eq!(submit_rejection_calls, 1);
+    assert_eq!(finite_approval_calls, 1);
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 14);
+    assert_eq!(all.matches("nextest run").count(), 15);
     run("meerkat", "meerkat_rotation_witness_tlc_controls", false);
     run("meerkat", "recovery_cancellation_tlc_controls", false);
     run("meerkat", "image_terminal_tlc_controls", false);
     run("meerkat", "image_admission_tlc_controls", false);
+    run("meerkat", "finite_switch_approval_tlc_controls", false);
     run("meerkat", "live_token_tlc_controls", false);
     run("meerkat", "run_start_release_tlc_controls", false);
     run("meerkat", "routing_handoff_tlc_controls", false);
@@ -1847,8 +1863,15 @@ fn ci_runs_the_bounded_tlc_audits_on_machine_authority_changes() {
     assert_eq!(
         job.get("timeout-minutes")
             .and_then(serde_json::Value::as_u64),
-        Some(30),
-        "a TLC shard times out at 30 minutes: a shard (audits-r) has run past 20 hosted"
+        Some(60),
+        "a TLC shard times out at 60 minutes: a shard (audits-az) needs about 35 hosted"
+    );
+    assert_eq!(
+        job.get("env")
+            .and_then(|env| env.get("TLC_RUN_CAP_SECS"))
+            .and_then(serde_json::Value::as_str),
+        Some("1800"),
+        "one TLC run of an audit shard is capped at 1800 s: the largest control of audits-az needs 12 to 15 minutes hosted"
     );
     let job_text = job_step_text(job);
     for required in [

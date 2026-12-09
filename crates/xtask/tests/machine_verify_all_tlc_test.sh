@@ -2691,8 +2691,11 @@ run_machine_verify() {
 # The "about" figures are those runs' job times with the moved audit's own
 # time added or taken away, not yet measured as one job. Hosted time ran
 # about 1.2-3.8x the local times with 4 TLC workers recorded for these
-# audits, so size a new audit by a hosted run. The job times out at 30
-# minutes, since a shard has run past 20 hosted (audits-r 1271 s on a pull
+# audits, so size a new audit by a hosted run. The job times out at 60
+# minutes, since a shard has run past 30 hosted (audits-az was cancelled at
+# 30 on main push 48390316746, with about 35 needed, once the peer message
+# supersede audit generated four to eight times the states; before that
+# audits-r took 1271 s on a pull
 # request's run 43650149872; the durable decision audit 1598 s while it ran
 # whole in audits-j); each shard is still sized
 # to stay within about 720 s hosted. audits-n, one audit part, reaches

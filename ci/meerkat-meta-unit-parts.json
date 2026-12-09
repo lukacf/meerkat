@@ -37,6 +37,7 @@
       "console_aggregator::provenance_store_revision_tests",
       "console_aggregator::send_recovery_tests",
       "console_aggregator::send_scope::tests",
+      "console_aggregator::store::page_read_worker_tests",
       "console_aggregator::store::tests",
       "console_aggregator::types::console_turn_origin_tests",
       "console_aggregator::types::timeline_window_query_defaults",

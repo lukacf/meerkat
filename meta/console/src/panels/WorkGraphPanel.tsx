@@ -1114,6 +1114,16 @@ export function WorkGraphPanel({
   const visibleSet = shownView.shown;
   const contextSet = shownView.context;
   const openedGoals = React.useMemo(() => new Set(filter.openedGoals), [filter.openedGoals]);
+  const narrowed = workGraphFilterNarrows(filter);
+  // The goals drawn open although every item under them is finished: the
+  // ones a person opened and, while a filter narrows what is shown, all of
+  // them. The views then hold the matches and their goals alone, and a
+  // folded goal would count its matches and show none of them. (With every
+  // other hook of the panel, this one stands before the returns below.)
+  const unfoldedGoals = React.useMemo(
+    () => (narrowed ? new Set(model.frames.map((frame) => frame.id)) : openedGoals),
+    [narrowed, model, openedGoals],
+  );
 
   const shellProps = {
     className: "workgraph",
@@ -1178,15 +1188,6 @@ export function WorkGraphPanel({
   /// Finished rows were asked for and are not held yet.
   const finishedPending = wantFinished && !finishedHeld;
   const showFigures = !data.denied && !loading && ledgerHasItems;
-  const narrowed = workGraphFilterNarrows(filter);
-  // The goals drawn open although every item under them is finished: the
-  // ones a person opened and, while a filter narrows what is shown, all of
-  // them. The views then hold the matches and their goals alone, and a
-  // folded goal would count its matches and show none of them.
-  const unfoldedGoals = React.useMemo(
-    () => (narrowed ? new Set(model.frames.map((frame) => frame.id)) : openedGoals),
-    [narrowed, model, openedGoals],
-  );
   const nothingShown = shownView.shown.size === 0;
   /// The body shows items (a view of them), not a state on its own.
   const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;

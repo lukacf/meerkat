@@ -91628,6 +91628,11 @@ function WorkGraphPanel({
   const visibleSet = shownView.shown;
   const contextSet = shownView.context;
   const openedGoals = import_react94.default.useMemo(() => new Set(filter.openedGoals), [filter.openedGoals]);
+  const narrowed = workGraphFilterNarrows(filter);
+  const unfoldedGoals = import_react94.default.useMemo(
+    () => narrowed ? new Set(model.frames.map((frame2) => frame2.id)) : openedGoals,
+    [narrowed, model, openedGoals]
+  );
   const shellProps = {
     className: "workgraph",
     testId: "workgraph-panel",
@@ -91672,11 +91677,6 @@ function WorkGraphPanel({
   const ledgerHasItems = model.items.size > 0 || finishedTotal > 0 || loaded2 && !finishedFigures.known;
   const finishedPending = wantFinished && !finishedHeld;
   const showFigures = !data.denied && !loading && ledgerHasItems;
-  const narrowed = workGraphFilterNarrows(filter);
-  const unfoldedGoals = import_react94.default.useMemo(
-    () => narrowed ? new Set(model.frames.map((frame2) => frame2.id)) : openedGoals,
-    [narrowed, model, openedGoals]
-  );
   const nothingShown = shownView.shown.size === 0;
   const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;
   const visibleCount = allRows ? rows2.length : Math.min(rows2.length, WORKGRAPH_OUTLINE_ROW_CAP);
@@ -102406,7 +102406,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "9f3cf74abab9".trim() : "";
+  const named = true ? "bd33f38a9256".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

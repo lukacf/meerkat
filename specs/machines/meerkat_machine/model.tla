@@ -3755,6 +3755,8 @@ RequestFiniteSwitchTurnScopedConflictIdle(request_id, target_model, turns, targe
     /\ target_carries_transcript
     /\ (target_reasoning_effort # None)
     /\ (target_reasoning_effort # Some("Refused"))
+    /\ ~(((model_routing_baseline_model # None) /\ requires_approval /\ ~(approval_available)))
+    /\ ~((requires_approval /\ approval_available /\ approval_denied /\ (approval_reason # None)))
     /\ (IF (model_routing_turn_override_id # None) THEN TRUE ELSE (IF (model_routing_operation_override_id # None) THEN TRUE ELSE (model_routing_pending_switch_request_id # None)))
     /\ (model_routing_pending_switch_request_id # Some(request_id))
     /\ phase' = "Idle"
@@ -3770,6 +3772,8 @@ RequestFiniteSwitchTurnScopedConflictAttached(request_id, target_model, turns, t
     /\ target_carries_transcript
     /\ (target_reasoning_effort # None)
     /\ (target_reasoning_effort # Some("Refused"))
+    /\ ~(((model_routing_baseline_model # None) /\ requires_approval /\ ~(approval_available)))
+    /\ ~((requires_approval /\ approval_available /\ approval_denied /\ (approval_reason # None)))
     /\ (IF (model_routing_turn_override_id # None) THEN TRUE ELSE (IF (model_routing_operation_override_id # None) THEN TRUE ELSE (model_routing_pending_switch_request_id # None)))
     /\ (model_routing_pending_switch_request_id # Some(request_id))
     /\ phase' = "Attached"
@@ -3785,6 +3789,8 @@ RequestFiniteSwitchTurnScopedConflictRunning(request_id, target_model, turns, ta
     /\ target_carries_transcript
     /\ (target_reasoning_effort # None)
     /\ (target_reasoning_effort # Some("Refused"))
+    /\ ~(((model_routing_baseline_model # None) /\ requires_approval /\ ~(approval_available)))
+    /\ ~((requires_approval /\ approval_available /\ approval_denied /\ (approval_reason # None)))
     /\ (IF (model_routing_turn_override_id # None) THEN TRUE ELSE (IF (model_routing_operation_override_id # None) THEN TRUE ELSE (model_routing_pending_switch_request_id # None)))
     /\ (model_routing_pending_switch_request_id # Some(request_id))
     /\ phase' = "Running"

@@ -13987,6 +13987,103 @@ mod tests {
         assert_eq!(loaded.messages(), session.messages());
     }
 
+    // A head whose own strand has an overlay link is resolved through that
+    // link, also where no rewrite follows its anchor. No writer leaves a link
+    // there (a rotation settles the strand it anchors on), so this store is
+    // made by hand: a link that serves the head strand's rows from another
+    // strand, which holds the anchor's row and then rows that are not the
+    // head's. The head's own rows are all in place, and it is read as a
+    // runtime boundary, which is not held to the physical row shape. It is
+    // refused: what the link resolves is not the head's transcript.
+    #[tokio::test]
+    async fn a_head_whose_strand_has_an_overlay_link_is_resolved_through_it() {
+        let (_dir, store) = temp_store();
+        let mut session = compaction_cycles_keeping_half(&store, 0, 0, None).await;
+        append_ordinary_turns(&store, &mut session, 3).await;
+        let head = incremental(&store)
+            .load_head(session.id())
+            .await
+            .expect("load head")
+            .expect("head");
+        let anchor = head.row_lineage_anchor.as_ref().expect("anchor");
+        assert_eq!(head.rewrite_count, 0, "no rewrite follows the anchor");
+        assert_eq!(
+            (anchor.message_count(), head.message_count),
+            (1, 4),
+            "three rows follow the anchor"
+        );
+        let retained = head.clone();
+        store
+            .in_write_txn(move |tx| retain_runtime_boundary_head_metadata_in_txn(tx, &retained))
+            .await
+            .expect("retain the head as the runtime boundary");
+        let boundary = head.clone();
+        let verified = store
+            .in_read_txn(move |tx| verify_runtime_boundary_head_canonical_in_txn(tx, &boundary))
+            .await
+            .expect("the boundary verifies while its strand has no link");
+        assert_eq!(verified.session().messages(), session.messages());
+
+        let connection = open_connection(store.path()).expect("open store");
+        let other_strand = "a-strand-of-other-rows";
+        let anchor_row: Vec<u8> = connection
+            .query_row(
+                "SELECT message_json FROM session_strand_messages
+                 WHERE session_id = ?1 AND strand = ?2 AND seq = 0",
+                params![session.id().to_string(), head.strand.as_str()],
+                |row| Ok(row.get::<_, JsonColumnBytes>(0)?.into_bytes()),
+            )
+            .expect("the anchor's row");
+        let mut other_rows = vec![anchor_row];
+        for seq in 1..4 {
+            other_rows.push(
+                serde_json::to_vec(&user(&format!("another strand's row {seq}")))
+                    .expect("serialize a row"),
+            );
+        }
+        for (seq, row) in other_rows.iter().enumerate() {
+            connection
+                .execute(
+                    "INSERT INTO session_strand_messages
+                         (session_id, strand, seq, message_json, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, 0)",
+                    params![
+                        session.id().to_string(),
+                        other_strand,
+                        i64::try_from(seq).expect("a row index"),
+                        row,
+                    ],
+                )
+                .expect("insert the other strand's row");
+        }
+        // By this link the other strand serves all four rows of the head's
+        // strand, which by the link's account owns none; its own four rows
+        // stay where they are.
+        connection
+            .execute(
+                "INSERT INTO session_strand_links
+                     (session_id, strand, successor, strand_len, splice_start, splice_end,
+                      successor_end, created_at_ms)
+                 VALUES (?1, ?2, ?3, 4, 1, 1, 1, 0)",
+                params![session.id().to_string(), head.strand.as_str(), other_strand],
+            )
+            .expect("insert the overlay link");
+        drop(connection);
+
+        let boundary = head.clone();
+        let error = store
+            .in_read_txn(move |tx| {
+                verify_runtime_boundary_head_canonical_in_txn(tx, &boundary)
+                    .map(|verified| verified.session().messages().len())
+            })
+            .await
+            .expect_err("rows resolved through the link are not the head's transcript");
+        assert!(
+            matches!(error, SessionStoreError::Corrupted(ref id) if id == session.id()),
+            "unexpected refusal: {error:?}"
+        );
+    }
+
     // A resume with a run in flight verifies the runtime boundary and then
     // the physical head that runs ahead of it. The second step takes the
     // first one's result, so the boundary is verified once and the physical

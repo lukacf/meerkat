@@ -3408,6 +3408,13 @@ fn agent_definition_catalog(
                     {
                         fields.insert("durable".to_string(), Value::Bool(true));
                     }
+                    // So does what the member's profile holds in its tools
+                    // table beside the tool ids, when the member carries it.
+                    if let Some(keys) = editor_other_tool_keys(member)
+                        && let Some(fields) = template.as_object_mut()
+                    {
+                        fields.insert(OTHER_TOOL_KEYS.to_string(), Value::Object(keys.clone()));
+                    }
                     template
                 });
             }
@@ -3479,6 +3486,7 @@ fn runtime_agent_definition_source_from_definition(
     let mut document =
         project_definition_to_editor_document(definition, "", Some(&name), Value::Null)?;
     document.mob_toml = None;
+    drop_other_tool_keys(&mut document);
     let validation = validate_document(&document);
     Ok(json!({
         "id": format!("runtime_profiles_{}", sanitize_identifier(&mob_id)),
@@ -3654,6 +3662,7 @@ fn runtime_flow_registry_row_from_definition(
         Some(flow_id),
     )?;
     document.mob_toml = None;
+    drop_other_tool_keys(&mut document);
     let validation = validate_document(&document);
     let validation_value = serde_json::to_value(&validation).unwrap_or(Value::Null);
     Ok(json!({
@@ -12029,6 +12038,14 @@ fn normalize_member_update_patch(
                     .ok_or_else(|| "update_member durable must be a boolean".to_string())?;
                 normalized.insert("durable".to_string(), Value::Bool(durable));
             }
+            // The editor shows no control for these keys and carries them as
+            // the pack wrote them: a patch could drop a deny list or a grant
+            // gate, or put a server table into a profile.
+            OTHER_TOOL_KEYS => {
+                return Err(format!(
+                    "update_member cannot mutate {OTHER_TOOL_KEYS}; the editor carries a profile's other tool keys as its mob.toml holds them"
+                ));
+            }
             "role" | "schema" | "tools" | "skills" => {
                 return Err(format!(
                     "update_member cannot mutate {key}; use the dedicated Meta operation"
@@ -12780,6 +12797,13 @@ fn member_from_agent_definition(definition: &Value, members: &Value) -> Result<V
         && let Some(fields) = member.as_object_mut()
     {
         fields.insert("durable".to_string(), Value::Bool(true));
+    }
+    // A definition that carries its profile's other tool keys seeds a member
+    // that carries them.
+    if let Some(keys) = editor_other_tool_keys(definition)
+        && let Some(fields) = member.as_object_mut()
+    {
+        fields.insert(OTHER_TOOL_KEYS.to_string(), Value::Object(keys.clone()));
     }
     Ok(member)
 }
@@ -16875,6 +16899,7 @@ fn document_from_owned_value(mut value: Value) -> Result<MobpackDocument, String
         document.mob_toml = Some(text);
     }
     upgrade_legacy_deploy_command(&mut document);
+    carry_other_tool_keys_from_stored_mob_toml(&mut document);
     Ok(document)
 }
 
@@ -17069,6 +17094,16 @@ fn project_definition_to_editor_document_for_flow(
                     && let Some(fields) = member.as_object_mut()
                 {
                     fields.insert("durable".to_string(), Value::Bool(true));
+                }
+                // What the profile's tools table holds beside the tool ids
+                // above travels with the member, so an edit and the export
+                // keep it. Carried only when the table holds such a key, so
+                // documents of packs without one keep their shape.
+                let other_tool_keys = other_tool_keys_from_config(&profile.tools)?;
+                if !other_tool_keys.is_empty()
+                    && let Some(fields) = member.as_object_mut()
+                {
+                    fields.insert(OTHER_TOOL_KEYS.to_string(), Value::Object(other_tool_keys));
                 }
                 members.push(member);
             }
@@ -19572,6 +19607,19 @@ fn emit_rendered_profile(
             "rust_bundles = {}",
             toml_array(&tool_config.rust_bundles)
         ));
+    }
+    // What the profile's tools table holds beside the keys above, as the
+    // member carries it. A key the tool ids write is written from the ids
+    // alone, so the table never holds a key twice (validation refuses such a
+    // member), and TOML has no null.
+    if let Some(keys) = editor_other_tool_keys(member) {
+        let shown = editor_shown_tool_keys();
+        for (key, value) in keys {
+            if value.is_null() || shown.contains(key.as_str()) {
+                continue;
+            }
+            lines.push(format!("{} = {}", toml_key(key), toml_value(value)));
+        }
     }
     lines.push(String::new());
 
@@ -24057,6 +24105,20 @@ fn validate_member_catalog_references(
                 path: Some(format!("members[{member_index}].durable")),
             });
         }
+
+        // The export writes these keys into the profile's tools table as the
+        // member carries them; say what it cannot write, rather than drop a
+        // key or write one twice.
+        if let Some(keys) = member.get(OTHER_TOOL_KEYS).filter(|value| !value.is_null())
+            && let Some(problem) = other_tool_keys_problem(keys)
+        {
+            diagnostics.push(MobpackDiagnostic {
+                severity: "error".to_string(),
+                code: "invalid_other_tool_keys".to_string(),
+                message: format!("member {OTHER_TOOL_KEYS} {problem}"),
+                path: Some(format!("members[{member_index}].{OTHER_TOOL_KEYS}")),
+            });
+        }
     }
 }
 
@@ -24779,6 +24841,194 @@ fn editor_durable(member: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// The editor member key that carries what a profile's tools table holds
+/// beside the keys the editor shows: one JSON object, set only when it
+/// holds something.
+const OTHER_TOOL_KEYS: &str = "otherToolKeys";
+
+/// The keys of a profile's tools table that the editor shows as the member's
+/// tool ids: the switches, the `mcp:<name>` sources and the `rust:<bundle>`
+/// bundles. The export writes them from those ids.
+fn editor_shown_tool_keys() -> BTreeSet<String> {
+    let mut keys = tool_config_bool_fields()
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    keys.insert("mcp".to_string());
+    keys.insert("rust_bundles".to_string());
+    keys
+}
+
+/// A profile's tools table as meerkat serializes it.
+fn tools_table(config: &ToolConfig) -> Result<serde_json::Map<String, Value>, String> {
+    match serde_json::to_value(config) {
+        Ok(Value::Object(table)) => Ok(table),
+        Ok(_) => Err("a profile tools table did not serialize as a table".to_string()),
+        Err(err) => Err(format!("a profile tools table did not serialize: {err}")),
+    }
+}
+
+/// What a profile's tools table holds beside the keys the editor shows: the
+/// table as meerkat serializes it, without those keys and without the keys
+/// a default table serializes to the same value. No key is named here, so a
+/// key meerkat adds to the table later is carried like the others.
+fn other_tool_keys_from_config(
+    config: &ToolConfig,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let defaults = tools_table(&ToolConfig::default())?;
+    let shown = editor_shown_tool_keys();
+    Ok(tools_table(config)?
+        .into_iter()
+        .filter(|(key, value)| !shown.contains(key) && defaults.get(key) != Some(value))
+        .collect())
+}
+
+/// The tool keys an editor member carries, when it holds any.
+fn editor_other_tool_keys(member: &Value) -> Option<&serde_json::Map<String, Value>> {
+    member
+        .get(OTHER_TOOL_KEYS)
+        .and_then(Value::as_object)
+        .filter(|keys| !keys.is_empty())
+}
+
+/// True when an editor member has no carried tool keys field at all.
+fn holds_no_other_tool_keys(member: &Value) -> bool {
+    member.get(OTHER_TOOL_KEYS).is_none_or(Value::is_null)
+}
+
+/// A member's carried tool keys as meerkat reads them: read as keys of a
+/// tools table and serialized again, so that two spellings of one value
+/// compare equal. `Err` says which key does not read. It never quotes a
+/// value: a server table can hold one that is not for a diagnostic.
+fn read_other_tool_keys(
+    keys: &serde_json::Map<String, Value>,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let read = |table: serde_json::Map<String, Value>| {
+        serde_json::from_value::<ToolConfig>(Value::Object(table))
+    };
+    match read(keys.clone()) {
+        Ok(config) => other_tool_keys_from_config(&config),
+        Err(_) => {
+            let unread = keys.iter().find(|(key, value)| {
+                let mut one = serde_json::Map::new();
+                one.insert((*key).clone(), (*value).clone());
+                read(one).is_err()
+            });
+            Err(match unread {
+                Some((key, _)) => format!(
+                    "holds '{key}', which does not read as that key of a profile tools table"
+                ),
+                None => "does not read as keys of a profile tools table".to_string(),
+            })
+        }
+    }
+}
+
+/// Why the export cannot write a member's carried tool keys into its
+/// profile's tools table, when it cannot.
+fn other_tool_keys_problem(keys: &Value) -> Option<String> {
+    let Some(keys) = keys.as_object() else {
+        return Some("must be a JSON object when set".to_string());
+    };
+    let shown = editor_shown_tool_keys();
+    if let Some(key) = keys.keys().find(|key| shown.contains(key.as_str())) {
+        return Some(format!(
+            "must not hold '{key}': the member's tools write that key"
+        ));
+    }
+    read_other_tool_keys(keys).err()
+}
+
+/// The names of the carried tool keys on which an editor member and its
+/// profile disagree, both as meerkat reads them. `Err` when either side
+/// cannot be read.
+fn other_tool_keys_differing(
+    member: &Value,
+    profile_tools: &ToolConfig,
+) -> Result<BTreeSet<String>, String> {
+    let editor = match editor_other_tool_keys(member) {
+        Some(keys) => read_other_tool_keys(keys)?,
+        None => serde_json::Map::new(),
+    };
+    let profile = other_tool_keys_from_config(profile_tools)?;
+    Ok(editor
+        .keys()
+        .chain(profile.keys())
+        .filter(|key| editor.get(key.as_str()) != profile.get(key.as_str()))
+        .cloned()
+        .collect())
+}
+
+/// A runtime projection is read by every authoring caller, one without host
+/// access included, so it keeps the shape it had: what a live profile's
+/// tools table holds beside the editor's tool ids (an MCP server table with
+/// its command, environment and headers among it) is not put into it.
+fn drop_other_tool_keys(document: &mut MobpackDocument) {
+    let Some(members) = document.members.as_array_mut() else {
+        return;
+    };
+    for member in members {
+        if let Some(fields) = member.as_object_mut() {
+            fields.remove(OTHER_TOOL_KEYS);
+        }
+    }
+}
+
+/// A draft an earlier release saved from a pack whose profiles hold such
+/// keys has members without `otherToolKeys`. While the stored mob.toml is
+/// the document's source (it has no flow projection) the export still
+/// writes that text, keys included, so a member that holds none takes its
+/// own profile's from it here. The draft then validates as it did and keeps
+/// the keys once it renders from its members. A member that holds keys is
+/// left as it is, and a stored text that is not the source is not read: it
+/// can be older than the members.
+fn carry_other_tool_keys_from_stored_mob_toml(document: &mut MobpackDocument) {
+    if !needs_editor_projection(document) {
+        return;
+    }
+    let Some(mob_toml) = document
+        .mob_toml
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return;
+    };
+    let Some(members) = document.members.as_array_mut() else {
+        return;
+    };
+    if !members.iter().any(holds_no_other_tool_keys) {
+        return;
+    }
+    // A text that does not parse is reported by validation.
+    let Ok(parsed) = MobDefinition::parse_toml(mob_toml) else {
+        return;
+    };
+    let profiles = parsed
+        .definition
+        .profiles
+        .iter()
+        .map(|(name, binding)| (name.to_string(), binding))
+        .collect::<BTreeMap<_, _>>();
+    for member in members {
+        if !holds_no_other_tool_keys(member) {
+            continue;
+        }
+        let Some(ProfileBinding::Inline(profile)) = profiles.get(&editor_profile_name(member))
+        else {
+            continue;
+        };
+        // A table that does not serialize is reported by the comparison.
+        let Ok(keys) = other_tool_keys_from_config(&profile.tools) else {
+            continue;
+        };
+        if !keys.is_empty()
+            && let Some(fields) = member.as_object_mut()
+        {
+            fields.insert(OTHER_TOOL_KEYS.to_string(), Value::Object(keys));
+        }
+    }
+}
+
 fn validate_mob_settings_match_definition(
     document: &MobpackDocument,
     definition: &MobDefinition,
@@ -25181,6 +25431,30 @@ fn validate_editor_projection_matches_definition(
                 ),
                 path: Some(format!("members[{member_index}].durable")),
             });
+        }
+        // Tool keys the member does not carry would be dropped by the next
+        // export that renders from the members, so the member must hold what
+        // the profile's tools table holds beside the tool ids. The message
+        // names the keys and never a value.
+        match other_tool_keys_differing(member, &profile.tools) {
+            Ok(differing) if differing.is_empty() => {}
+            outcome => {
+                let detail = match outcome {
+                    Ok(differing) => format!(
+                        "they differ in {}",
+                        differing.into_iter().collect::<Vec<_>>().join(", ")
+                    ),
+                    Err(reason) => reason,
+                };
+                diagnostics.push(MobpackDiagnostic {
+                    severity: "error".to_string(),
+                    code: "editor_profile_other_tool_keys_mismatch".to_string(),
+                    message: format!(
+                        "editor member {OTHER_TOOL_KEYS} do not match what profile '{profile_name}' holds in its tools table in mob.toml beside the tool ids ({detail}); import the mob.toml again to carry them"
+                    ),
+                    path: Some(format!("members[{member_index}].{OTHER_TOOL_KEYS}")),
+                });
+            }
         }
         let editor_schema_id = member
             .get("schema")

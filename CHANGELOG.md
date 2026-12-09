@@ -1082,6 +1082,21 @@ them.
   the state at the deadline and that its reader reads the item before it
   acts.
 
+- A run record that cannot be read fails only its own mob's run list. The
+  SQLite run store decoded every record of its run table before it kept
+  the records of the mob that asked. Where a host gives one SQLite run
+  store to the storage of several mobs (`MobStorage::custom` takes any run
+  store), one record that could not be decoded therefore failed the run
+  list of each of those mobs, and after a restart none of them was built.
+  The list now reads which mob a record belongs to first and decodes only
+  that mob's records. The stock surfaces keep every persistent mob in a
+  database of its own, and there nothing changes but an error's text: the
+  run list of a mob with such a record failed before and fails now, and
+  the mob's build with it, as a store that cannot be read, and the error
+  now names the record and the mob. A record that does not say which mob
+  it belongs to fails every list of its table as before, since it may be
+  a run of the mob that asks, and is named. No stored form changes.
+
 - The deferred catalog notice, and the typed delta beside it, name only tools
   offered to the model. A deferred-eligible tool whose audience leaves the
   model out is not named, as it is in no model request, no search answer and

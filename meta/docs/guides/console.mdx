@@ -1509,20 +1509,25 @@ work orders, with their own tools: the panel has no form to offer work.
   Your own side of an order reads "you". Ids are technical details of the
   detail view.
 - **The work's name.** An order about new work is named by the title its
-  offer gave. An order about a work item is named by the item's title. The
+  offer gave. An order about a work item is named by the item's title, and
+  an order that was accepted is about the item its acceptance created. The
   Console takes that title from the work items it already holds; for an
-  item it does not hold (a finished item, an item of another team) the
+  item it does not hold (in a page that never showed WorkGraph it holds
+  none; it never holds a finished item or an item of another team) the
   panel asks the gateway for that one item (`meta/workgraph/get`), once in
-  the session of the page. Until the answer is there, and where you may not
-  read the item, the order reads "A work item", never the item's id.
+  the session of the page, for the orders in the list. Until the answer is
+  there, and where you may not read the item, the order reads "A work
+  item", never the item's id.
 - **Filters.** **Waiting for an answer**, **In progress** and **Ended**
   filter the list by how an order stands, each with its count. **Mine**,
   offered where every order of the team is listed, shows your own orders
   only.
 - **The detail view** adds how the order stands in words, the holder's
   result where the order was closed as completed (their own report, not a
-  check of it), the work that was asked for, the terms of the offer, and the
-  order's history: who did what, and when.
+  check of it), the work that was asked for (the description its offer gave
+  of new work, or the description of the item the order is about, which the
+  panel reads from the gateway when the detail opens), the terms of the
+  offer, and the order's history: who did what, and when.
 - **What you can do** is in the detail view: accept or decline an offer made
   to you, take back an offer you made, close what you accepted (naming
   evidence recorded on the item), and end an order you offered whose holder

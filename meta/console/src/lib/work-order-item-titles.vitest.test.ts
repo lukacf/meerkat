@@ -1,24 +1,27 @@
 /**
- * The titles a Work orders panel reads for itself: each item once in the
- * session of the page, a few at a time, an answer kept and a read without
- * an answer forgotten.
+ * What a Work orders panel reads for itself of work items: each item once
+ * in the session of the page, a few at a time, an answer kept and a read
+ * without an answer forgotten.
  *
  * No row reads through a gateway: the read is a function of the row.
  */
 import { describe, expect, it } from "vitest";
 
 import {
-  ITEM_TITLE_READS_AT_ONCE,
+  ITEM_READS_AT_ONCE,
   createWorkOrderItemTitles,
-  workOrderItemTitleIn,
+  workOrderItemWordsIn,
   workOrderItemsWithoutTitle,
+  type WorkOrderItemWords,
 } from "./work-order-item-titles";
+
+const titled = (title: string, description: string | null = null): WorkOrderItemWords => ({ title, description });
 
 /** A read whose answers the row gives: each call is kept with the
  * functions that answer it. */
 function heldRead() {
-  const calls: Array<{ itemId: string; answer: (title: string | null) => void; fail: () => void }> = [];
-  const read = (itemId: string) => new Promise<string | null>((resolve, reject) => {
+  const calls: Array<{ itemId: string; answer: (words: WorkOrderItemWords | null) => void; fail: () => void }> = [];
+  const read = (itemId: string) => new Promise<WorkOrderItemWords | null>((resolve, reject) => {
     calls.push({ itemId, answer: resolve, fail: () => reject(new Error("no answer")) });
   });
   return { calls, read };
@@ -29,8 +32,8 @@ const settled = async () => {
   for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
 };
 
-describe("the titles a Work orders panel reads for itself", () => {
-  it("reads an item once, keeps its title and tells its listeners", async () => {
+describe("what a Work orders panel reads for itself of work items", () => {
+  it("reads an item once, keeps its title and its description and tells its listeners", async () => {
     const titles = createWorkOrderItemTitles();
     const { calls, read } = heldRead();
     let told = 0;
@@ -41,10 +44,12 @@ describe("the titles a Work orders panel reads for itself", () => {
     titles.read(["item-1"], read);
     expect(calls.map((call) => call.itemId)).toEqual(["item-1"]);
     expect(titles.titleOf("item-1")).toBeUndefined();
+    expect(titles.descriptionOf("item-1")).toBeUndefined();
 
-    calls[0].answer("  Count the vault  ");
+    calls[0].answer({ title: "  Count the vault  ", description: " Before the audit. " });
     await settled();
     expect(titles.titleOf("item-1")).toBe("Count the vault");
+    expect(titles.descriptionOf("item-1")).toBe("Before the audit.");
     expect(told).toBe(1);
     expect(titles.version()).not.toBe(before);
 
@@ -55,20 +60,22 @@ describe("the titles a Work orders panel reads for itself", () => {
 
     end();
     titles.read(["item-2"], read);
-    calls[1].answer("Another");
+    calls[1].answer(titled("Another"));
     await settled();
     expect(told).toBe(1);
+    // An item without a description has none, and is known to have none.
+    expect([titles.titleOf("item-2"), titles.descriptionOf("item-2")]).toEqual(["Another", null]);
   });
 
-  it("keeps that the gateway gave no title, and does not ask again", async () => {
+  it("keeps that the gateway gave no item or no words, and does not ask again", async () => {
     const titles = createWorkOrderItemTitles();
     const { calls, read } = heldRead();
     titles.read(["refused", "untitled"], read);
     calls[0].answer(null);
-    calls[1].answer("   ");
+    calls[1].answer({ title: "   ", description: "" });
     await settled();
-    expect(titles.titleOf("refused")).toBeNull();
-    expect(titles.titleOf("untitled")).toBeNull();
+    expect([titles.titleOf("refused"), titles.descriptionOf("refused")]).toEqual([null, null]);
+    expect([titles.titleOf("untitled"), titles.descriptionOf("untitled")]).toEqual([null, null]);
     titles.read(["refused", "untitled"], read);
     expect(calls).toHaveLength(2);
   });
@@ -83,7 +90,7 @@ describe("the titles a Work orders panel reads for itself", () => {
 
     titles.read(["item-1"], read);
     expect(calls).toHaveLength(2);
-    calls[1].answer("Count the vault");
+    calls[1].answer(titled("Count the vault"));
     await settled();
     expect(titles.titleOf("item-1")).toBe("Count the vault");
   });
@@ -101,22 +108,22 @@ describe("the titles a Work orders panel reads for itself", () => {
   it("reads a few items at a time, and the next as one ends", async () => {
     const titles = createWorkOrderItemTitles();
     const { calls, read } = heldRead();
-    const ids = Array.from({ length: ITEM_TITLE_READS_AT_ONCE + 3 }, (_, index) => `item-${index}`);
+    const ids = Array.from({ length: ITEM_READS_AT_ONCE + 3 }, (_, index) => `item-${index}`);
     titles.read(ids, read);
-    expect(calls).toHaveLength(ITEM_TITLE_READS_AT_ONCE);
+    expect(calls).toHaveLength(ITEM_READS_AT_ONCE);
 
-    calls[0].answer("First");
+    calls[0].answer(titled("First"));
     await settled();
-    expect(calls).toHaveLength(ITEM_TITLE_READS_AT_ONCE + 1);
+    expect(calls).toHaveLength(ITEM_READS_AT_ONCE + 1);
     calls[1].fail();
     await settled();
-    expect(calls).toHaveLength(ITEM_TITLE_READS_AT_ONCE + 2);
+    expect(calls).toHaveLength(ITEM_READS_AT_ONCE + 2);
 
-    for (const call of calls.slice(2)) call.answer(`Title of ${call.itemId}`);
+    for (const call of calls.slice(2)) call.answer(titled(`Title of ${call.itemId}`));
     await settled();
     // The last one waited until a read ended.
     expect(calls).toHaveLength(ids.length);
-    calls[ids.length - 1].answer("Last");
+    calls[ids.length - 1].answer(titled("Last"));
     await settled();
     expect(ids.map((id) => titles.titleOf(id))).toEqual([
       "First",
@@ -136,14 +143,16 @@ describe("the titles a Work orders panel reads for itself", () => {
   });
 });
 
-describe("the title in the answer to the read of one work item", () => {
-  it("is the item's title, trimmed", () => {
-    expect(workOrderItemTitleIn({ item: { id: "item-1", title: " Count the vault " } })).toBe("Count the vault");
+describe("the words in the answer to the read of one work item", () => {
+  it("are the item's title and description, trimmed", () => {
+    expect(workOrderItemWordsIn({ item: { id: "item-1", title: " Count the vault ", description: " Before the audit. ", status: "completed" } }))
+      .toEqual({ title: "Count the vault", description: "Before the audit." });
+    expect(workOrderItemWordsIn({ item: { title: "Count the vault" } })).toEqual({ title: "Count the vault", description: null });
   });
 
-  it("is none where the answer holds none", () => {
-    for (const answer of [null, undefined, "text", 7, {}, { item: null }, { item: {} }, { item: { title: "" } }, { item: { title: "  " } }, { item: { title: 7 } }, { title: "not an item" }]) {
-      expect(workOrderItemTitleIn(answer)).toBeNull();
+  it("are none where the answer holds none", () => {
+    for (const answer of [null, undefined, "text", 7, {}, { item: null }, { item: {} }, { item: { title: "", description: "  " } }, { item: { title: 7, description: {} } }, { title: "not an item" }]) {
+      expect(workOrderItemWordsIn(answer)).toEqual({ title: null, description: null });
     }
   });
 });
@@ -153,8 +162,8 @@ describe("the items of orders that have no title", () => {
   const proposed = { subject: { kind: "proposed", title: "New work" } };
 
   it("are the items the console has no title for, each once, in the order of the orders", () => {
-    const titled = (itemId: string) => (itemId === "held" ? "A held item" : undefined);
-    expect(workOrderItemsWithoutTitle([item("b"), proposed, item("held"), item("a"), item("b")], titled)).toEqual(["b", "a"]);
+    const held = (itemId: string) => (itemId === "held" ? "A held item" : undefined);
+    expect(workOrderItemsWithoutTitle([item("b"), proposed, item("held"), item("a"), item("b")], held)).toEqual(["b", "a"]);
   });
 
   it("are none where every order is about new work or a titled item", () => {

@@ -16,7 +16,7 @@ import { CONSOLE_RPC_METHODS } from "./contract";
 import { workGraphOwnerMemberEntry } from "./workgraph-layout";
 import { mobIdParam } from "./network";
 import type { WorkOrderDoor, WorkOrderWrite } from "./work-orders";
-import { workOrderItemTitleIn } from "./work-order-item-titles";
+import { workOrderItemWordsIn } from "./work-order-item-titles";
 import type { WorkOrdersApi, WorkOrdersAsked } from "../panels/WorkOrdersPanel";
 import type { AgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
 import { mobState } from "../../../packages/console-core/src/mobs";
@@ -415,11 +415,13 @@ export function workOrderCommandError(error: unknown): unknown {
  * - Every order of the team is `orders/list` with `all: true` and nothing
  *   else: the gateway serves it to an operator of the host.
  * - A write is the door's method of that name, with the params as given.
- * - The title of one work item is the read of that item by its id
- *   (`meta/workgraph/get`), at the team's door like every other request.
- *   An answered refusal (the caller may not read the item, or the team has
- *   none of that id) and a request the console did not send are answers
- *   that give no title; anything else got no answer, and rejects.
+ * - One work item is the read of that item by its id
+ *   (`meta/workgraph/get`), at the team's door like every other request:
+ *   the panel takes its title and its description from it. An answered
+ *   refusal (the caller may not read the item, or the team has none of
+ *   that id) and a request the console did not send are answers that give
+ *   no item; anything else got no answer, and rejects. A refusal is told
+ *   by being answered, never by its code or its text.
  */
 export function consoleWorkOrdersApi(input: { door: WorkOrderDoor; run: RunWorkOrderCommand; team?: WorkOrderTeam | null }): WorkOrdersApi {
   const named = workOrderTeamParams(input.team);
@@ -436,8 +438,8 @@ export function consoleWorkOrdersApi(input: { door: WorkOrderDoor; run: RunWorkO
       return call(CONSOLE_COMMAND_NAMES.workOrderList, { mine: asked.side, ...from(cursor) });
     },
     send: (write: WorkOrderWrite, params: Record<string, unknown>) => call(WRITE_COMMANDS[write], params),
-    itemTitle: (itemId: string) => call(CONSOLE_COMMAND_NAMES.workgraphGet, { id: itemId }).then(
-      workOrderItemTitleIn,
+    readItem: (itemId: string) => call(CONSOLE_COMMAND_NAMES.workgraphGet, { id: itemId }).then(
+      workOrderItemWordsIn,
       (error: unknown) => {
         const failure = (error ?? {}) as { rpcError?: unknown; responseRpcError?: unknown; workOrderNotSent?: unknown };
         if (failure.rpcError !== undefined || failure.responseRpcError !== undefined || failure.workOrderNotSent === true) return null;

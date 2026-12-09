@@ -63,9 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   order stands. People and agents are named, an agent that left the roster
   by its own name, and ids are technical details. An order about a work
   item is named by the item's title also where the Console does not hold
-  the item (a finished item, an item of another team): the panel reads
-  that one item from the gateway by its id, once in the session of the
-  page. See
+  the item (a page that never showed WorkGraph, a finished item, an item of
+  another team): the panel reads that one item from the gateway by its id,
+  once in the session of the page, and an order's detail shows the item's
+  description as the work. See
   [Work orders](docs/guides/console.mdx#work-orders) in the Console guide.
   - An operator of the host is listed every order of the team beside its
     own, and ends one whose holder is gone from the order's detail: the form

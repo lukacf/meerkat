@@ -63,7 +63,7 @@ import {
 import {
   createWorkOrderItemTitles,
   workOrderItemsWithoutTitle,
-  type WorkOrderItemTitleRead,
+  type WorkOrderItemRead,
   type WorkOrderItemTitles,
 } from "../lib/work-order-item-titles";
 import {
@@ -121,11 +121,12 @@ export interface WorkOrdersApi {
   /** Send an action. Resolves with the gateway's answer as it is; rejects
    * with the transport's error. */
   send: (write: WorkOrderWrite, params: Record<string, unknown>) => Promise<unknown>;
-  /** Read the title of one work item by its id, for an order about an
-   * item the console holds no title of. Resolves with the title, or with
-   * null where the gateway answered and gave none; rejects where no
-   * answer came. A door without it is asked for no item. */
-  itemTitle?: WorkOrderItemTitleRead;
+  /** Read one work item by its id, for an order about an item: its title
+   * where the console holds none, and its description for the order's
+   * detail. Resolves with the item's words, or with null where the gateway
+   * answered and gave no item; rejects where no answer came. A door
+   * without it is asked for no item. */
+  readItem?: WorkOrderItemRead;
 }
 
 type Load =
@@ -443,28 +444,34 @@ export function WorkOrdersPanel({
   const open = selected ? orders.find((listed) => listed.order.id === selected) ?? null : null;
   const locked = busy !== null || refreshing;
 
-  // ── The titles of the orders' items ─────────────────────────────────
+  // ── The words of the orders' items ──────────────────────────────────
   // An order about a work item is named by the item's title: the
   // console's own title of it first. For an item the console has no title
-  // for (a finished item, an item of another team) the panel asks the
-  // gateway for that one item, once in the session of the page, and names
-  // the order by a neutral word until the answer is there. Only the items
-  // of the orders on screen are asked for.
+  // for (it holds the items of its WorkGraph read, which a page that never
+  // showed WorkGraph has not made, and which holds no finished item and no
+  // item of another team) the panel asks the gateway for that one item,
+  // once in the session of the page, and names the order by a neutral word
+  // until the answer is there. The item of the order whose detail is open
+  // is asked for too, for its description. Only the items of the orders on
+  // screen are asked for.
   React.useSyncExternalStore(readTitles.subscribe, readTitles.version, readTitles.version);
   const titleOf = (itemId: string) => itemTitle(itemId) ?? readTitles.titleOf(itemId) ?? undefined;
+  const openSubject = open?.order.subject;
+  const openItem = openSubject?.kind === "item" ? openSubject.itemId : undefined;
   const untitled = workOrderItemsWithoutTitle([...shownOrders, ...(open ? [open] : [])].map((listed) => listed.order), itemTitle);
-  const toRead = React.useRef(untitled);
-  toRead.current = untitled;
-  const readItemTitle = React.useRef(api.itemTitle);
-  readItemTitle.current = api.itemTitle;
-  const untitledKey = JSON.stringify(untitled);
+  const wanted = openItem && !untitled.includes(openItem) ? [...untitled, openItem] : untitled;
+  const toRead = React.useRef(wanted);
+  toRead.current = wanted;
+  const readItem = React.useRef(api.readItem);
+  readItem.current = api.readItem;
+  const wantedKey = JSON.stringify(wanted);
   React.useEffect(() => {
-    const readTitle = readItemTitle.current;
+    const read = readItem.current;
     // Asked once the lists are read. A read that got no answer keeps
     // nothing, and is made again after the next read of the lists.
-    if (!readTitle || refreshing || toRead.current.length === 0) return;
-    readTitles.read(toRead.current, readTitle);
-  }, [readTitles, refreshing, untitledKey]);
+    if (!read || refreshing || toRead.current.length === 0) return;
+    readTitles.read(toRead.current, read);
+  }, [readTitles, refreshing, wantedKey]);
 
   // What was said of an order that is no longer listed stays on the
   // screen: the sentence of an answer is never lost with its row.
@@ -608,6 +615,12 @@ export function WorkOrdersPanel({
     const history = workOrderHistory(listed, memberTitle);
     const taken = workOrderTaken(listed);
     const result = order.closure?.result;
+    // What the work is, as it was described: the offer's own description
+    // of new work, or the description of the item the order is about,
+    // where the panel read that item.
+    const work = order.subject.kind === "proposed"
+      ? order.subject.description
+      : order.subject.kind === "item" ? readTitles.descriptionOf(order.subject.itemId) ?? undefined : undefined;
     const actions = actionsOf(listed).filter(Boolean);
     const technical: Array<TechnicalDetail | null> = [
       { label: "Work order", value: order.id },
@@ -646,9 +659,9 @@ export function WorkOrdersPanel({
             <p className="work-orders__note">In the words of whoever held the work. It is their report, not a check of it.</p>
           </DrawerSection>
         ) : null}
-        {order.subject.kind === "proposed" && order.subject.description ? (
+        {work ? (
           <DrawerSection label="The work" testId="work-order-detail-work">
-            <p className="work-orders__text">{order.subject.description}</p>
+            <p className="work-orders__text">{work}</p>
           </DrawerSection>
         ) : null}
         {terms.length ? (

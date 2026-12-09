@@ -175,26 +175,26 @@ describe("the panel's api over the console's commands", () => {
     for (const call of calls) expect(call.params).toBe(params);
   });
 
-  it("is the lists, the writes and the read of one item's title, and nothing else: no read of one order by its id, and no offer", async () => {
+  it("is the lists, the writes and the read of one work item, and nothing else: no read of one order by its id, and no offer", async () => {
     const { calls, run } = recorded();
     const api = consoleWorkOrdersApi({ door: DOOR, run });
-    expect(Object.keys(api).sort()).toEqual(["door", "itemTitle", "read", "send"]);
+    expect(Object.keys(api).sort()).toEqual(["door", "read", "readItem", "send"]);
     expect(calls).toEqual([]);
   });
 
-  it("reads the title of one work item by its id, at the team's door, and says what the gateway answered", async () => {
+  it("reads one work item by its id, at the team's door, and says what the gateway answered of its title and description", async () => {
     const calls: Array<{ command: string; params: Record<string, unknown> }> = [];
     const answers: Record<string, unknown> = {
-      "item-1": { item: { id: "item-1", title: " Count the vault ", status: "completed" } },
+      "item-1": { item: { id: "item-1", title: " Count the vault ", description: "Before the audit.", status: "completed" } },
       "item-2": { item: { id: "item-2", title: "" } },
       "item-3": {},
     };
     const run = async (command: string, params: Record<string, unknown>) => { calls.push({ command, params }); return answers[params.id as string]; };
     const api = consoleWorkOrdersApi({ door: DOOR, run });
-    expect(await api.itemTitle?.("item-1")).toBe("Count the vault");
-    // An answer that holds no title gives none.
-    expect(await api.itemTitle?.("item-2")).toBeNull();
-    expect(await api.itemTitle?.("item-3")).toBeNull();
+    expect(await api.readItem?.("item-1")).toEqual({ title: "Count the vault", description: "Before the audit." });
+    // An answer that holds no words gives none.
+    expect(await api.readItem?.("item-2")).toEqual({ title: null, description: null });
+    expect(await api.readItem?.("item-3")).toEqual({ title: null, description: null });
     // One item by its id: the gateway's read of one item, and no list of items.
     expect(calls).toEqual([
       { command: CONSOLE_COMMAND_NAMES.workgraphGet, params: { id: "item-1" } },
@@ -204,23 +204,24 @@ describe("the panel's api over the console's commands", () => {
     // A hosted team's item is read at that team's door.
     calls.length = 0;
     const hosted = consoleWorkOrdersApi({ door: DOOR, run, team: { key: "k", label: "L", mobId: "support", runtimeKey: null, standing: "loaded" } });
-    await hosted.itemTitle?.("item-1");
+    await hosted.readItem?.("item-1");
     expect(calls).toEqual([{ command: CONSOLE_COMMAND_NAMES.workgraphGet, params: { id: "item-1", mob_id: "support" } }]);
   });
 
-  it("takes an answered refusal of an item, and a request that was not sent, as no title; an error without an answer stays an error", async () => {
-    const titleFrom = (error: unknown) => consoleWorkOrdersApi({ door: DOOR, run: async () => { throw error; } }).itemTitle?.("item-1").then((title) => ({ title }), (thrown: unknown) => ({ thrown }));
-    // The caller may not read the item, or the team has none of that id: the gateway answered.
-    const hidden = Object.assign(new Error("not found"), { rpcError: { code: -32004, message: "work item not found", data: { kind: "work_item_not_found" } } });
+  it("takes an answered refusal of an item, and a request that was not sent, as no item; an error without an answer stays an error", async () => {
+    const itemFrom = (error: unknown) => consoleWorkOrdersApi({ door: DOOR, run: async () => { throw error; } }).readItem?.("item-1").then((item) => ({ item }), (thrown: unknown) => ({ thrown }));
+    // The caller may not read the item, or the team has none of that id: the gateway answered. Which refusal it is
+    // is not read: the door's refusal of an item is its general one, with a text.
+    const hidden = Object.assign(new Error("workgraph error"), { rpcError: { code: -32602, message: "work item not found", data: { kind: "workgraph_error", detail: "work item not found" } } });
     const denied = Object.assign(new Error("403"), { httpStatus: 403, responseRpcError: { code: -32030, message: "access denied: workgraph.view", data: { kind: "access_denied" } } });
     // The console sent nothing: the method is not listed for this caller.
     const notListed = new ConsoleCapabilityUnavailableError("meta/workgraph/get", { methods: [] });
-    for (const error of [hidden, denied, notListed]) expect(await titleFrom(error)).toEqual({ title: null });
+    for (const error of [hidden, denied, notListed]) expect(await itemFrom(error)).toEqual({ item: null });
     // No answer: the item may be asked for again.
     const lost = Object.assign(new Error("timed out"), { transportFailure: "timeout" });
-    expect(await titleFrom(lost)).toEqual({ thrown: lost });
+    expect(await itemFrom(lost)).toEqual({ thrown: lost });
     const failed = new Error("connection failed");
-    expect(await titleFrom(failed)).toEqual({ thrown: failed });
+    expect(await itemFrom(failed)).toEqual({ thrown: failed });
   });
 
   it("passes an answered error on unchanged, so the panel tells the refusal by its code", async () => {

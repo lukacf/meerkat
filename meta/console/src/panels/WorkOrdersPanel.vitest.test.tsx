@@ -16,7 +16,7 @@ import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/re
 import { afterEach, describe, expect, it } from "vitest";
 
 import { WORK_ORDER_REFUSED_CODE, type WorkOrderDoor, type WorkOrderWrite } from "../lib/work-orders";
-import { createWorkOrderItemTitles } from "../lib/work-order-item-titles";
+import { createWorkOrderItemTitles, type WorkOrderItemWords } from "../lib/work-order-item-titles";
 import { WorkOrdersPanel, type WorkOrdersApi, type WorkOrdersAsked } from "./WorkOrdersPanel";
 
 type Wire = Record<string, unknown>;
@@ -58,9 +58,10 @@ interface Script {
   every: unknown;
   /** What the next write answers: an outcome, or an error to reject with. */
   next: { answer?: unknown; error?: unknown } | null;
-  /** What the read of one work item's title answers, by item id: a title,
-   * null (the gateway gave none), an error to reject with, or a function
-   * that answers. Absent: the door reads no item, and has no such read. */
+  /** What the read of one work item answers, by item id: a title (an item
+   * with no description), the item's words, null (the gateway gave no
+   * item), an error to reject with, or a function that answers. Absent:
+   * the door has no read of an item. */
   titles?: Record<string, unknown>;
   reads: WorkOrdersAsked[];
   /** The cursor each read named, beside `reads`. */
@@ -100,12 +101,16 @@ function apiOf(of: Script): WorkOrdersApi {
       return next.answer;
     },
     ...(of.titles ? {
-      itemTitle: async (itemId: string) => {
+      readItem: async (itemId: string) => {
         of.titleReads.push(itemId);
-        const title = of.titles?.[itemId];
-        if (typeof title === "function") return (title as () => Promise<string | null>)();
-        if (title && typeof title === "object" && "reject" in title) throw (title as { reject: unknown }).reject;
-        return (title ?? null) as string | null;
+        const answer = of.titles?.[itemId];
+        const words = (value: unknown): WorkOrderItemWords | null => {
+          if (typeof value === "string") return { title: value, description: null };
+          return (value ?? null) as WorkOrderItemWords | null;
+        };
+        if (typeof answer === "function") return words(await (answer as () => Promise<unknown>)());
+        if (answer && typeof answer === "object" && "reject" in answer) throw (answer as { reject: unknown }).reject;
+        return words(answer);
       },
     } : {}),
   };
@@ -1268,6 +1273,41 @@ describe("mock: the title of an order's work item", () => {
     fireEvent.click(view.getByTestId("work-orders-filter:waiting"));
     await waitFor(() => expect(titleOf(rowOf(view, "offerer:order-2"))).toBe("Lock the door"));
     expect(of.titleReads).toEqual(["item-9", "item-10"]);
+  });
+
+  it("mock: says what the work of an order about an item is in its detail: the item's description, read once when the detail opens, also where the console holds the item's title", async () => {
+    const of = script({
+      offered: [about("item-7", { state: "accepted" }), about("item-9", { id: "order-2", state: "accepted" })],
+      titles: {
+        "item-7": { title: "A title the gateway holds", description: "Cut the release branch first." },
+        "item-9": { title: "Count the vault", description: null },
+      },
+    });
+    const view = await shown(of);
+    // The list needs the title of the item the console holds none of, and nothing of the other.
+    await waitFor(() => expect(titleOf(rowOf(view, "offerer:order-2"))).toBe("Count the vault"));
+    expect(of.titleReads).toEqual(["item-9"]);
+
+    // The detail of the order whose item the console titles: the item is read for its description.
+    const detail = await detailOf(view, "offerer:order-1");
+    await waitFor(() => expect(sectionLines(detail, "work-order-detail-work")).toEqual(["Cut the release branch first."]));
+    expect(of.titleReads).toEqual(["item-9", "item-7"]);
+    // The console's own title of the item stays the order's name.
+    expect(titleOf(rowOf(view, "offerer:order-1"))).toBe("Ship the fix");
+    expect(detail.textContent).not.toContain("A title the gateway holds");
+
+    // Closed and opened again, and after another read of the lists: the item is not read again.
+    fireEvent.click(view.getByTestId("work-order-detail-close"));
+    await detailOf(view, "offerer:order-1");
+    fireEvent.click(view.getByTestId("work-orders-reread"));
+    await waitFor(() => expect(of.reads).toHaveLength(6));
+    await quiet(view);
+    expect(of.titleReads).toEqual(["item-9", "item-7"]);
+
+    // An item that has no description: the detail has no section for the work.
+    const other = await detailOf(view, "offerer:order-2");
+    expect(within(other).queryByTestId("work-order-detail-work")).toBeNull();
+    expect(of.titleReads).toEqual(["item-9", "item-7"]);
   });
 
   it("mock: asks a door that has no read of an item for none", async () => {

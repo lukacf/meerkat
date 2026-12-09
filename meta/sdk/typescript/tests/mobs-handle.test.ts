@@ -1068,6 +1068,8 @@ const IDENTITIES_ARGS: Readonly<Record<string, unknown[]>> = {
     { name: "worker-1", expectedSpecDigest: "digest-1", requestId: "request-1" },
   ],
   tools: [{ name: "worker-1" }],
+  // The preview of the mob's next start takes no argument.
+  launchPreview: [],
 };
 // A member of the class that is not a call of its own.
 const IDENTITIES_HELPERS: ReadonlySet<string> = new Set(["change"]);

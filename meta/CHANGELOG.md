@@ -52,6 +52,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
 
+- `meta/identity/launch_preview` previews what the next start of a mob
+  would do with each agent of the launch's roster, without starting
+  anything. For each agent it answers whether the start would create it,
+  keep it or change its role (or would refuse it, or cannot tell yet), and
+  whether its session looks resumable, fresh, unrestorable or unknown until
+  the start, each with a reason from a closed vocabulary and a sentence a
+  person can read. The decision is Core's own verdict for the agent's
+  declaration, read on a copy of the mob's state.
+  - A candidate launch (`mob_composition.authority = "candidate"`) answers
+    it over a mob that reads stopped, where the bootstrap status reports
+    every listed identity `mob_stopped`: this is how a host reads what an
+    authoritative start of the same roster would do before it starts one.
+    The mob is previewed as after its resume and stays stopped.
+  - It is a read. Nothing is declared, seated, moved or woken, no build is
+    composed, no first-boot row is carried out, and no store is written.
+    The bootstrap status is unchanged, except on a launch that had not read
+    its first-boot manifest yet: the preview reads it, as the roster pass
+    would, and the status then lists its pending rows. That change is in
+    the gateway's own process, and nothing is written for it.
+  - It promises nothing about a later start, which decides again on the
+    state it finds, and it names the listed agents only: a stored agent the
+    roster no longer lists is not in the answer.
+  - It takes no parameter: the roster previewed is the launch's own, and a
+    request that carries a roster is refused (`-32602`).
+  - On the Console (`agent.view`, for the launch mob) a caller is answered
+    the agents the caller may view, decided as the list of the mob's agents
+    decides them, and nothing of any other agent. The revision of the
+    stored definition is answered to the stdio host and to an administrator
+    of the Console's access configuration only.
+  - The SDKs have the call as `identities.launch_preview()` (Python) and
+    `identities.launchPreview()` (TypeScript), with the vocabularies
+    `LAUNCH_CHANGE_KINDS`, `LAUNCH_CHANGE_REASONS`, `LAUNCH_SESSION_STATES`
+    and `LAUNCH_SESSION_REASONS`. A Rust embedder calls
+    `IdentityRuntime::launch_preview`.
+  - See
+    [`meta/identity/launch_preview`](docs/api/rpc.mdx#meta%2Fidentity%2Flaunch_preview).
+
 ### Fixed
 
 - A member that holds a work item under its own name is now woken when a
@@ -262,6 +299,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   then answers the facts of the last status read that observed the member,
   or `never_observed` when none has, however often the member's status was
   read. The API reference now says so. Behaviour is unchanged.
+- Operator instructions: the gateway no longer asks the archived
+  conversation of a sleeping member on a timer for the instruction record
+  the member is owed, and no longer logs that record as failed. An identity
+  that was dropped from the roster and is named in it again is seated on
+  the conversation it had, which stays archived until the member's first
+  wake and takes no record until then. At such a start the gateway logged
+  `a member's operator instruction record failed; the member stays owed and
+  the mob goes on trying` with `failure=SESSION_NOT_FOUND`, and asked the
+  conversation again at doubling intervals up to 30 seconds until the wake.
+  It now asks once. The record waits for the member's wake, where it is
+  tried again as before; the wake only tries the write, and what it orders
+  before a run is unchanged (see
+  [Changing an agent's instructions](docs/concepts/roster.mdx#changing-an-agent%E2%80%99s-instructions)).
+  The log has one INFO line for the wait and one when the record has
+  landed, and `meta/instruction_status` shows the member `owed` with a
+  `last_failure` that says what the record waits for. What is promised
+  about when an instruction takes effect is unchanged. Core's changelog has
+  the detail.
 - **Memory stage prompts are made in one pass, and a distill call sends its
   evidence once.** Two defects in how the distiller, the memory steward and
   the hygienist made a prompt from their prompt bundle are fixed.

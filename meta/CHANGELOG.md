@@ -1783,6 +1783,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   evaluates gating actions or resolves routes against a candidate gateway
   now gets that refusal: send those calls to the authoritative launch.
 
+- Members with work order tools. A launch that has a WorkGraph offers every
+  member the work order tools, unless its mob runtime was prepared to stand
+  alone. Each such member that existed before the upgrade, and whose profile
+  leaves it at least one of the tools, is given the revised work order
+  guidance once, as one skill-context block at its next fresh run. Nothing
+  fails and nothing is configured. Core's changelog has the whole note under
+  its own Upgrade notes ("Sessions whose build mounts the work order
+  tools").
+
 - Stdio gateways with members. A persistent `rpc_gateway` now keeps a
   record of every process a member's tool starts, in `tool_process_custody`
   in its state directory, and its start settles the records an earlier

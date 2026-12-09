@@ -1557,12 +1557,15 @@ them.
   written by a later release) failed every write in its namespace. A write
   now reads the edges that end at its item and the items they start from,
   its blockers and its children, and a close also each parent of the item
-  with that parent's own children and blockers. An item or an edge the
-  write is not joined to is not read: it adds nothing to the write's cost,
-  and a record of it that cannot be decoded fails a read of it, a write
-  joined to it, and the close that would end the work of its namespace,
-  and no other write. The facts a write records (`item_ready`,
-  `lease_expired`, `namespace_terminal`) are the same. `namespace_terminal`
+  with that parent's own children and blockers. An item the write is not
+  joined to is not read, and an edge it is not joined to is not decoded:
+  the key of each edge of the namespace is still passed over, once for each
+  write and once more for each parent at a close. A record the write is not
+  joined to adds nothing else to its cost, and one that cannot be decoded
+  fails a read of it, a write joined to it, and the close that would end
+  the work of its namespace, and no other write. The facts a write records
+  (`item_ready`, `lease_expired`, `namespace_terminal`) are the same.
+  `namespace_terminal`
   needs the rest of the namespace and is asked only by a write that makes
   its own item terminal and is joined to no open item: a child closed under
   a parent that is still open does not ask. The store then reads the items
@@ -1806,7 +1809,15 @@ them.
   not decode failed every party's list, and a party that was offered nothing
   paid for a decode of every undecided offer of the realm. A party whose own
   order cannot be decoded is still told so, and so is a read that names no
-  party. Nothing stored changes.
+  party. Three limits. The cut matches the party as this release stores it:
+  an order of the asking party that states its party in another stored
+  form, which only a later release could write, is left out of that party's
+  list without an error, where it failed the list before. A party whose id
+  holds a control character is not cut: its lists still decode every order
+  of the scope, and fail on another party's order that cannot be decoded.
+  And a read that names an exchange and no party (an observer's page, the
+  host's listing of carried orders) is not cut either and decodes every
+  order of the scope, as before. Nothing stored changes.
 
 ### Security
 
@@ -1865,6 +1876,20 @@ them.
   nothing kept. A store whose acquire answers at its first poll is not
   dropped and is not affected. Run the chapter against your store before
   you upgrade.
+
+- Sessions whose build mounts the work order tools. The work order guidance
+  changed in this release (the entry under Changed on the built-in
+  `work-orders` skill has the change), and every session that existed before
+  the upgrade, whose build mounts the work order tools and shows the model
+  at least one of them, is given the revised text once: one skill-context
+  block of about 2.4 KB at the head of the input of its next fresh run. A
+  member that first resumes an interrupted run is given it at the run after.
+  The earlier text stays in the session's transcript, and the revised text
+  only narrows it. A session on a governed runtime, or one built without a
+  skill engine, is given nothing and keeps the earlier text. A new session
+  holds the revised text only, in its first prompt. Nothing fails and
+  nothing is configured: an operator sees one more block in the context of
+  each such session, once.
 
 - A mob that holds an unfinished host bind. With an earlier release a bind
   to an address that took no connection stopped the mob and left the bind

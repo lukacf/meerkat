@@ -35,6 +35,9 @@ mod test_process_isolation;
 // files shared with the integration tests name it so.
 #[cfg(test)]
 extern crate self as meerkat_meta;
+#[cfg(test)]
+#[path = "../tests/support/state_directory.rs"]
+mod test_state_directory;
 
 pub mod access;
 pub mod actor_loop_health;

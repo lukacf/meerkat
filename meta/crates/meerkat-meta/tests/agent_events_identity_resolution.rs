@@ -7,6 +7,10 @@
 //! unchanged.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+#[path = "support/state_directory.rs"]
+mod state_directory;
+use state_directory::{close_mob_state, new_state_directory, shutdown_runtime};
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -191,7 +195,7 @@ struct IdentityFixture {
 
 impl IdentityFixture {
     async fn new() -> Self {
-        let scratch = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let scratch = new_state_directory().unwrap();
         let identity = AgentIdentity::parse("voice-keeper").unwrap();
         let definition = MobDefinition::from_toml(&format!(
             r#"
@@ -315,6 +319,15 @@ comms = true
 
     async fn stop(self) {
         self.runtime.mob_handle().stop().await.unwrap();
+        shutdown_runtime(&self.runtime, Duration::from_secs(15)).await;
+        let Self {
+            runtime,
+            identity: _,
+            alias: _,
+            _scratch,
+        } = self;
+        drop(runtime);
+        close_mob_state(_scratch, Duration::from_secs(15)).await;
     }
 }
 

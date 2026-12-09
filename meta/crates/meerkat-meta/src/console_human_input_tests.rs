@@ -1,5 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::test_state_directory::{
+    close_mob_state, close_state_directory, new_state_directory, shutdown_runtime,
+};
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -105,7 +109,7 @@ impl Harness {
     }
 
     async fn build(budget: Duration, kickoff: bool, config: Option<meerkat::Config>) -> Self {
-        let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let state = new_state_directory().unwrap();
         let client = RecordingClient::new();
         let builder = match config {
             Some(config) => UnifiedRuntimeBuilder::default().meerkat_config(config),
@@ -447,12 +451,8 @@ comms = true
     }
 
     async fn stop(self) {
-        // Teardown stops the mob with the plain Stop, bounded by the mob
-        // handle's own command guard, as the console aggregator suites do.
-        // The gateway's idle-host flow-run budget
-        // (`unified_runtime::mob_stop::MOB_STOP_FLOW_SETTLE_BUDGET`, with its
-        // own paused-time deadline and refusal tests) is not a bound for a
-        // test's teardown under a loaded host.
+        // Keep the fixture's explicit Stop result. Stop pauses the actor;
+        // full shutdown below finishes its work before the state is removed.
         let stopped = self.unified.mob_handle().stop().await;
         // Even when the Stop failed: no further delivery is applied to this
         // mob. This call is synchronous; it does not join delivery work that
@@ -461,6 +461,21 @@ comms = true
         if let Err(error) = stopped {
             panic!("mob stop failed: {error}");
         }
+        shutdown_runtime(&self.unified, WAIT).await;
+        self.aggregator.unregister_runtime("human");
+        tokio::time::timeout(WAIT, self.aggregator.history_backfill_converged())
+            .await
+            .expect("test console history tasks finish after unregistering");
+        let Self {
+            unified,
+            identity_runtime,
+            bridge,
+            aggregator,
+            _state,
+            ..
+        } = self;
+        drop((unified, identity_runtime, bridge, aggregator));
+        close_mob_state(_state, WAIT).await;
     }
 }
 
@@ -833,6 +848,11 @@ async fn console_human_recall_stays_canonical_context_not_refreshed_or_paged_hum
         Message::User(user) if user.transcript_role == TranscriptUserRole::Conversational
             && user.identity.interaction_id == Some(interaction) && user.text_content() == HUMAN
     )).count(), 1);
+    history_only.unregister_runtime("human");
+    tokio::time::timeout(WAIT, history_only.history_backfill_converged())
+        .await
+        .expect("test console history tasks finish after unregistering");
+    drop(history_only);
     h.stop().await;
 }
 
@@ -2569,7 +2589,7 @@ async fn self_hosted_vision_workers_with(
 /// model. A self-hosted model without the flag stays refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_self_hosted_vision_model_takes_an_image_through_the_identity_bridge() {
-    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let state = new_state_directory().unwrap();
     let mob_id = format!("self-hosted-vision-{}", uuid::Uuid::new_v4());
     let spec = |identity: &str, profile: &str| DurableAgentSpec {
         identity: AgentIdentity::parse(identity).unwrap(),
@@ -2621,14 +2641,16 @@ async fn a_self_hosted_vision_model_takes_an_image_through_the_identity_bridge()
         seeing.is_ok(),
         "a vision = true self-hosted model takes the image turn: {seeing:?}"
     );
-    unified.shutdown().await;
+    shutdown_runtime(&unified, WAIT).await;
+    drop((unified, identity_runtime));
+    close_mob_state(state, WAIT).await;
 }
 
 /// The console's member send checks images with the same source: the
 /// `vision = true` self-hosted worker takes the image, the other is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_self_hosted_vision_model_takes_an_image_through_the_console_send() {
-    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let state = new_state_directory().unwrap();
     let unified = self_hosted_vision_workers(state.path()).await;
     let aggregator = MetaConsoleAggregator::in_memory();
     aggregator.register_runtime_handles_with_policy(
@@ -2666,6 +2688,13 @@ async fn a_self_hosted_vision_model_takes_an_image_through_the_console_send() {
     let stopped = unified.mob_handle().stop().await;
     unified.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
+    shutdown_runtime(&unified, WAIT).await;
+    aggregator.unregister_runtime("vision");
+    tokio::time::timeout(WAIT, aggregator.history_backfill_converged())
+        .await
+        .expect("test console history tasks finish after unregistering");
+    drop((unified, aggregator));
+    close_mob_state(state, WAIT).await;
 }
 
 /// The console's member rows (the snapshot walk and `meta/list_members`)
@@ -2673,7 +2702,7 @@ async fn a_self_hosted_vision_model_takes_an_image_through_the_console_send() {
 /// offers what the gate admits.
 #[tokio::test(flavor = "multi_thread")]
 async fn console_member_rows_show_a_self_hosted_model_vision_flag() {
-    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let state = new_state_directory().unwrap();
     let unified = self_hosted_vision_workers(state.path()).await;
     let expected = BTreeMap::from([
         ("blind-worker".to_string(), false),
@@ -2732,13 +2761,16 @@ async fn console_member_rows_show_a_self_hosted_model_vision_flag() {
     let stopped = unified.mob_handle().stop().await;
     unified.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
+    shutdown_runtime(&unified, WAIT).await;
+    drop(unified);
+    close_mob_state(state, WAIT).await;
 }
 
 /// `meta/send_message` to a member checks images with the same source: the
 /// `vision = true` self-hosted worker takes the image, the other is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_self_hosted_vision_model_takes_an_image_through_meta_send_message() {
-    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let state = new_state_directory().unwrap();
     let unified = self_hosted_vision_workers(state.path()).await;
     let send = |member_id: &str| {
         json!({
@@ -2776,6 +2808,9 @@ async fn a_self_hosted_vision_model_takes_an_image_through_meta_send_message() {
     let stopped = unified.mob_handle().stop().await;
     unified.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
+    shutdown_runtime(&unified, WAIT).await;
+    drop(unified);
+    close_mob_state(state, WAIT).await;
 }
 
 /// `meta/cross_mob/send` to a member of another mob of the same process
@@ -2785,8 +2820,8 @@ async fn a_self_hosted_vision_model_takes_an_image_through_meta_send_message() {
 /// the worker that takes no image is taken as before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cross_mob_send_checks_images_as_a_direct_send_to_the_member_does() {
-    let sender_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
-    let receiver_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let sender_state = new_state_directory().unwrap();
+    let receiver_state = new_state_directory().unwrap();
     let mut sender = self_hosted_vision_workers(sender_state.path()).await;
     let mut receiver = self_hosted_vision_workers(receiver_state.path()).await;
     let (sender_mob, receiver_mob) = (sender.mob_id(), receiver.mob_id());
@@ -2855,7 +2890,10 @@ async fn a_cross_mob_send_checks_images_as_a_direct_send_to_the_member_does() {
         let stopped = unified.mob_handle().stop().await;
         unified.mob_runtime().stop_runtime_delivery();
         stopped.unwrap();
+        shutdown_runtime(&unified, WAIT).await;
     }
+    close_mob_state(sender_state, WAIT).await;
+    close_mob_state(receiver_state, WAIT).await;
 }
 
 /// A `meta/cross_mob/send` the send refuses for its sending member answers
@@ -2864,8 +2902,8 @@ async fn a_cross_mob_send_checks_images_as_a_direct_send_to_the_member_does() {
 /// image the remote member's model cannot take, or text.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cross_mob_send_refused_for_its_sender_says_nothing_of_the_remote_member() {
-    let sender_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
-    let receiver_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let sender_state = new_state_directory().unwrap();
+    let receiver_state = new_state_directory().unwrap();
     let mut sender = self_hosted_vision_workers(sender_state.path()).await;
     let mut receiver = self_hosted_vision_workers(receiver_state.path()).await;
     let (sender_mob, receiver_mob) = (sender.mob_id(), receiver.mob_id());
@@ -2918,7 +2956,10 @@ async fn a_cross_mob_send_refused_for_its_sender_says_nothing_of_the_remote_memb
         let stopped = unified.mob_handle().stop().await;
         unified.mob_runtime().stop_runtime_delivery();
         stopped.unwrap();
+        shutdown_runtime(&unified, WAIT).await;
     }
+    close_mob_state(sender_state, WAIT).await;
+    close_mob_state(receiver_state, WAIT).await;
 }
 
 /// A caller a control listener admits for `members`, and the grants that
@@ -2979,7 +3020,7 @@ fn control_channel_to(
 /// takes no image is taken as before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_gateways_inject_checks_images_as_a_direct_send_to_the_member_does() {
-    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let state = new_state_directory().unwrap();
     let (caller, grants) = granted_caller(&["blind-worker", "seeing-worker"]);
     let mut receiver = self_hosted_vision_workers_with(state.path(), Some(grants)).await;
     let channel = control_channel_to(&mut receiver, caller);
@@ -3008,6 +3049,9 @@ async fn a_peer_gateways_inject_checks_images_as_a_direct_send_to_the_member_doe
     let stopped = receiver.mob_handle().stop().await;
     receiver.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
+    shutdown_runtime(&receiver, WAIT).await;
+    drop((receiver, channel));
+    close_mob_state(state, WAIT).await;
 }
 
 /// A runtime with one turn-driven member, `desk`, whose model requests
@@ -3245,9 +3289,7 @@ fn last_two_user_rows(request: &LlmRequest) -> Vec<(bool, String)> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_from_another_mob_names_its_source_kind_and_no_mob() {
     const REPORT: &str = "status: green";
-    let states: Vec<tempfile::TempDir> = (0..3)
-        .map(|_| tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap())
-        .collect();
+    let states: Vec<tempfile::TempDir> = (0..3).map(|_| new_state_directory().unwrap()).collect();
     let client = RecordingClient::new();
     let mut desk = report_desk(states[0].path(), client.clone()).await;
     let mut alpha = self_hosted_vision_workers(states[1].path()).await;
@@ -3356,6 +3398,10 @@ async fn a_report_from_another_mob_names_its_source_kind_and_no_mob() {
         let stopped = unified.mob_handle().stop().await;
         unified.mob_runtime().stop_runtime_delivery();
         stopped.unwrap();
+        shutdown_runtime(&unified, WAIT).await;
+    }
+    for state in states {
+        close_mob_state(state, WAIT).await;
     }
 }
 
@@ -3363,8 +3409,8 @@ async fn a_report_from_another_mob_names_its_source_kind_and_no_mob() {
 /// same member carries the sender's fields separately from the host's source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_cross_mob_receiver_distinguishes_plain_text_from_a_structured_report() {
-    let target_dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
-    let sender_dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let target_dir = new_state_directory().unwrap();
+    let sender_dir = new_state_directory().unwrap();
     let client = RecordingClient::new();
     let mut target = report_desk(target_dir.path(), client.clone()).await;
     let mut sender = self_hosted_vision_workers(sender_dir.path()).await;
@@ -3470,15 +3516,18 @@ async fn a_local_cross_mob_receiver_distinguishes_plain_text_from_a_structured_r
     for runtime in [target, sender] {
         runtime.mob_handle().stop().await.unwrap();
         runtime.mob_runtime().stop_runtime_delivery();
+        shutdown_runtime(&runtime, WAIT).await;
     }
+    close_mob_state(target_dir, WAIT).await;
+    close_mob_state(sender_dir, WAIT).await;
 }
 
 /// A first delivery seats a registered identity that had no native member at
 /// address lookup. Its receipt belongs to the incarnation that took the work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cross_mob_receipt_follows_the_incarnation_seated_by_admission() {
-    let target_dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
-    let sender_dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let target_dir = new_state_directory().unwrap();
+    let sender_dir = new_state_directory().unwrap();
     let client = RecordingClient::new();
     let target = report_desk_built(
         target_dir.path(),
@@ -3597,7 +3646,11 @@ async fn cross_mob_receipt_follows_the_incarnation_seated_by_admission() {
     sender.mob_handle().stop().await.unwrap();
     sender.mob_runtime().stop_runtime_delivery();
     drop(view);
-    let _report = target.shutdown().await;
+    shutdown_runtime(&target, WAIT).await;
+    shutdown_runtime(&sender, WAIT).await;
+    drop((sender, target, handle));
+    close_mob_state(target_dir, WAIT).await;
+    close_mob_state(sender_dir, WAIT).await;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3790,7 +3843,7 @@ async fn cross_mob_event_log_names_the_admitted_generation_across_replacement() 
     use crate::cross_mob_source::REPORT_RECEIVED_EVENT;
     use crate::member_comms_id::{mob_member_id, public_runtime_alias, runtime_event_alias};
 
-    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let state = new_state_directory().unwrap();
     let (desk, stock) = report_desk_with_event_log(state.path()).await;
     let handle = desk.mob_handle();
     let member = mob_member_id("desk");
@@ -3859,7 +3912,9 @@ async fn cross_mob_event_log_names_the_admitted_generation_across_replacement() 
     }
     drop(stock);
     drop(handle);
-    let _report = desk.shutdown().await;
+    shutdown_runtime(&desk, WAIT).await;
+    drop(desk);
+    close_mob_state(state, WAIT).await;
 }
 
 /// A custom bridge implementing only the old delivery contract. The witness
@@ -3935,7 +3990,7 @@ async fn plain_custom_bridge_preserves_the_present_members_source_only_notice() 
     use crate::identity_first::bridge::RECIPIENT_RECEIPT_DELIVERY;
     use crate::member_comms_id::{mob_member_id, public_runtime_alias, runtime_event_alias};
 
-    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let state = new_state_directory().unwrap();
     let (desk, stock) = report_desk_with_event_log(state.path()).await;
     let handle = desk.mob_handle();
     let member = mob_member_id("desk");
@@ -3985,7 +4040,7 @@ async fn plain_custom_bridge_preserves_the_present_members_source_only_notice() 
     .await;
     drop(legacy);
     drop(handle);
-    let _shutdown = desk.shutdown().await;
+    shutdown_runtime(&desk, WAIT).await;
 
     let [row] = rows.as_slice() else {
         panic!(
@@ -4012,6 +4067,8 @@ async fn plain_custom_bridge_preserves_the_present_members_source_only_notice() 
         payload.as_ref(),
         Some(&json!({"type": REPORT_RECEIVED_EVENT, "source": {"kind": "mob"}}))
     );
+    drop(desk);
+    close_mob_state(state, WAIT).await;
 }
 
 /// The source of a peer gateway's delivery is established from the
@@ -4024,7 +4081,7 @@ async fn plain_custom_bridge_preserves_the_present_members_source_only_notice() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_through_a_peer_gateway_names_its_source_kind_by_the_hosts_contacts() {
     const REPORT: &str = "status: green";
-    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let state = new_state_directory().unwrap();
     let client = RecordingClient::new();
     let (caller, grants) = granted_caller(&["desk"]);
     let key = caller.pubkey_b64();
@@ -4128,6 +4185,9 @@ async fn a_report_through_a_peer_gateway_names_its_source_kind_by_the_hosts_cont
     let stopped = desk.mob_handle().stop().await;
     desk.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
+    shutdown_runtime(&desk, WAIT).await;
+    drop((desk, channel));
+    close_mob_state(state, WAIT).await;
 }
 
 /// One `meta/cross_mob/send` of `text` from `sender`'s `seeing-worker` to
@@ -4160,7 +4220,7 @@ async fn a_contact_directory_given_to_the_builder_reaches_the_control_listener()
     const REPORT: &str = "status: green";
     const BUILDER: &str = "handed to the builder";
     for way in [BUILDER, "set after the build"] {
-        let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let state = new_state_directory().unwrap();
         let client = RecordingClient::new();
         let (caller, grants) = granted_caller(&["desk"]);
         let key = caller.pubkey_b64();
@@ -4215,6 +4275,9 @@ async fn a_contact_directory_given_to_the_builder_reaches_the_control_listener()
         let stopped = desk.mob_handle().stop().await;
         desk.mob_runtime().stop_runtime_delivery();
         stopped.unwrap();
+        shutdown_runtime(&desk, WAIT).await;
+        drop((channel, desk));
+        close_mob_state(state, WAIT).await;
     }
 }
 
@@ -4225,9 +4288,7 @@ async fn a_contact_directory_given_to_the_builder_reaches_the_control_listener()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_to_a_durable_identity_carries_the_host_row_and_the_event() {
     const REPORT: &str = "status: green";
-    let states: Vec<tempfile::TempDir> = (0..2)
-        .map(|_| tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap())
-        .collect();
+    let states: Vec<tempfile::TempDir> = (0..2).map(|_| new_state_directory().unwrap()).collect();
     let client = RecordingClient::new();
     let (caller, grants) = granted_caller(&["desk"]);
     let key = caller.pubkey_b64();
@@ -4294,7 +4355,12 @@ async fn a_report_to_a_durable_identity_carries_the_host_row_and_the_event() {
     let stopped = alpha.mob_handle().stop().await;
     alpha.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
-    let _report = desk.shutdown().await;
+    shutdown_runtime(&desk, WAIT).await;
+    shutdown_runtime(&alpha, WAIT).await;
+    drop((alpha, desk, channel));
+    for state in states {
+        close_mob_state(state, WAIT).await;
+    }
 }
 
 /// A member that takes no injected context, an autonomous host, is given a
@@ -4320,9 +4386,8 @@ async fn a_report_to_a_member_that_takes_no_host_row_is_delivered_once_without_i
         } else {
             "a spawned member"
         };
-        let states: Vec<tempfile::TempDir> = (0..2)
-            .map(|_| tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap())
-            .collect();
+        let states: Vec<tempfile::TempDir> =
+            (0..2).map(|_| new_state_directory().unwrap()).collect();
         let client = RecordingClient::new();
         // No contact of the desk's directory pins this caller's key.
         let (caller, grants) = granted_caller(&["desk"]);
@@ -4424,12 +4489,16 @@ async fn a_report_to_a_member_that_takes_no_host_row_is_delivered_once_without_i
         let stopped = alpha.mob_handle().stop().await;
         alpha.mob_runtime().stop_runtime_delivery();
         stopped.unwrap();
-        if identity {
-            let _report = desk.shutdown().await;
-        } else {
+        if !identity {
             let stopped = desk.mob_handle().stop().await;
             desk.mob_runtime().stop_runtime_delivery();
             stopped.unwrap();
+        }
+        shutdown_runtime(&alpha, WAIT).await;
+        shutdown_runtime(&desk, WAIT).await;
+        drop((channel, alpha, desk));
+        for state in states {
+            close_mob_state(state, WAIT).await;
         }
     }
 }
@@ -4518,7 +4587,7 @@ async fn rows_gained_by_console_send(
 /// steer handling and with a value that is not a notice mark.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_console_send_marked_urgent_is_admitted_as_an_operator_notice() {
-    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let dir = new_state_directory().unwrap();
     let owner = Box::pin(
         UnifiedRuntimeBuilder::default()
             .definition(
@@ -4624,7 +4693,9 @@ comms = true
             "a notice {case} admits nothing"
         );
     }
-    owner.shutdown().await;
+    shutdown_runtime(&owner, WAIT).await;
+    drop((owner, app, machine));
+    close_mob_state(dir, WAIT).await;
 }
 
 /// The code that reads a stored `user_input` frame's payload as released in
@@ -4694,7 +4765,7 @@ mod released_0_9_19_frame_payload {
 async fn the_v0_9_19_code_reads_an_urgent_sends_frame_as_an_unmarked_send() {
     use released_0_9_19_frame_payload as released;
 
-    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let dir = new_state_directory().unwrap();
     let owner = Box::pin(
         UnifiedRuntimeBuilder::default()
             .definition(
@@ -4796,7 +4867,9 @@ comms = true
         ),
         "the v0.9.19 code carries to the member what it carries without the key"
     );
-    owner.shutdown().await;
+    shutdown_runtime(&owner, WAIT).await;
+    drop((owner, app, machine));
+    close_mob_state(dir, WAIT).await;
 }
 
 /// An urgent notice delivered through a mob's exported bridge reaches the
@@ -4850,5 +4923,38 @@ async fn an_urgent_notice_through_the_exported_bridge_reaches_the_member_as_a_no
         1,
         "the member's session admitted the delivery as a notice"
     );
+    drop((exported, machine));
     h.stop().await;
+}
+
+/// A completed composition does not own an external store reader's lifetime.
+/// Keep a real store open across shutdown: cleanup must refuse it, preserve the
+/// database, and succeed only after the test releases that exact owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_test_state_refuses_an_external_store_owner() {
+    let state = new_state_directory().unwrap();
+    let path = state.path().to_owned();
+    let runtime = self_hosted_vision_workers(&path).await;
+    let database = path.join("event_log.sqlite3");
+    let retained = meerkat_mob::SqliteMobStores::open(&database).unwrap();
+    shutdown_runtime(&runtime, WAIT).await;
+    drop(runtime);
+
+    let (state, refusal) = close_state_directory(state, [database.clone()], WAIT)
+        .await
+        .expect_err("cleanup must refuse an external store owner");
+    assert!(
+        refusal.contains("OtherOwners"),
+        "the retained reader owns its observer: {refusal}"
+    );
+    assert!(database.is_file(), "refusal must preserve the database");
+
+    drop(retained);
+    close_state_directory(state, [database], WAIT)
+        .await
+        .expect("the released owner no longer prevents cleanup");
+    assert!(
+        !path.exists(),
+        "finished state is removed before the test returns"
+    );
 }

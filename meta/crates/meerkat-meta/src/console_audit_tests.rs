@@ -5,6 +5,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::test_state_directory::{
+    close_mob_state, close_state_directory, new_state_directory, shutdown_runtime,
+};
+
 use std::sync::Arc;
 
 use meerkat_mob::SpawnMemberSpec;
@@ -248,7 +252,7 @@ async fn tool_call_rows(router: &axum::Router, caller: &str) -> Vec<Value> {
 /// answered, and reading the log writes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn console_mutations_write_audit_rows() -> TestResult {
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let runtime = audited_runtime(state_dir.path(), "console-audit-rows", None).await?;
     spawn_workers(&runtime, &["alpha", "beta"]).await?;
     let router = console_router(&runtime);
@@ -337,7 +341,9 @@ async fn console_mutations_write_audit_rows() -> TestResult {
         "the log holds no token bytes"
     );
     assert_eq!(read["result"]["latest_seq"], json!(answers.len()));
-    let _ = runtime.shutdown().await;
+    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    drop((router, runtime));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
 
@@ -346,7 +352,7 @@ async fn console_mutations_write_audit_rows() -> TestResult {
 #[tokio::test]
 async fn a_change_refused_for_malformed_params_writes_its_row() -> TestResult {
     const MOB: &str = "console-audit-malformed-params";
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let runtime = audited_runtime(state_dir.path(), MOB, None).await?;
     let router = console_router(&runtime);
     let bob = bob();
@@ -363,7 +369,9 @@ async fn a_change_refused_for_malformed_params_writes_its_row() -> TestResult {
         assert_eq!(row["outcome"], json!("refused"), "{row:#}");
         assert_eq!(row["code"], json!(-32602), "{row:#}");
     }
-    let _ = runtime.shutdown().await;
+    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    drop((router, runtime));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
 
@@ -371,7 +379,7 @@ async fn a_change_refused_for_malformed_params_writes_its_row() -> TestResult {
 /// it decided and its action, with the outcome the owner recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn console_decide_writes_audit_row_with_decision_ref() -> TestResult {
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let runtime = audited_runtime(state_dir.path(), "console-audit-decide", None).await?;
     let gated = runtime
         .evaluate_gating_action(crate::runtime::GatingEvaluateRequest {
@@ -420,7 +428,9 @@ async fn console_decide_writes_audit_row_with_decision_ref() -> TestResult {
         json!(gated.action_id),
         "{row:#}"
     );
-    let _ = runtime.shutdown().await;
+    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    drop((router, runtime));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
 
@@ -449,7 +459,7 @@ async fn audit_read_needs_audit_view() -> TestResult {
         ..crate::access::AccessControlConfig::default()
     })
     .map_err(|error| format!("{error:?}"))?;
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let runtime = audited_runtime(state_dir.path(), "console-audit-read", Some(access)).await?;
     let router = console_router(&runtime);
 
@@ -463,7 +473,9 @@ async fn audit_read_needs_audit_view() -> TestResult {
     let allowed = console_rpc_as(&router, Some(&robot()), AUDIT, json!({})).await;
     assert!(allowed["error"].is_null(), "{allowed:#}");
     assert!(allowed["result"]["records"].is_array(), "{allowed:#}");
-    let _ = runtime.shutdown().await;
+    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    drop((router, runtime));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
 
@@ -472,7 +484,7 @@ async fn audit_read_needs_audit_view() -> TestResult {
 /// after them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn console_audit_survives_restart() -> TestResult {
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let bob = bob();
     let first = audited_runtime(state_dir.path(), "console-audit-restart", None).await?;
     let answer = console_rpc_as(
@@ -504,7 +516,9 @@ async fn console_audit_survives_restart() -> TestResult {
         vec![json!(1), json!(2)],
         "the earlier row survived and the next one follows it: {rows:#?}"
     );
-    let _ = second.shutdown().await;
+    shutdown_runtime(&second, std::time::Duration::from_secs(30)).await;
+    drop((router, second));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
 
@@ -517,7 +531,7 @@ async fn console_audit_survives_restart() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn audit_reads_report_their_retention() -> TestResult {
     let bob = bob();
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let persistent = audited_runtime(state_dir.path(), "console-audit-durable", None).await?;
     let router = console_router(&persistent);
     let audit = console_rpc_as(&router, Some(&bob), AUDIT, json!({})).await;
@@ -528,7 +542,9 @@ async fn audit_reads_report_their_retention() -> TestResult {
         json!("process"),
         "{gating:#}"
     );
-    let _ = persistent.shutdown().await;
+    shutdown_runtime(&persistent, std::time::Duration::from_secs(30)).await;
+    drop((router, persistent));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
 
     let in_memory = Box::pin(
         UnifiedRuntimeBuilder::default()
@@ -606,7 +622,7 @@ fn assert_bounded_cut_row(row: &crate::console_audit::ConsoleAuditRow) {
 /// things out, so the page that holds it stays small.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_two_megabyte_change_writes_a_bounded_row() -> TestResult {
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let runtime = audited_runtime(state_dir.path(), "console-audit-two-mb", None).await?;
     let router = console_router(&runtime);
     let mut params = serde_json::Map::new();
@@ -620,7 +636,9 @@ async fn a_two_megabyte_change_writes_a_bounded_row() -> TestResult {
     let rows = stored_rows(&runtime).await?;
     assert_eq!(rows.len(), 1, "one row");
     assert_bounded_cut_row(&rows[0]);
-    let _ = runtime.shutdown().await;
+    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    drop((router, runtime));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
 
@@ -629,7 +647,7 @@ async fn a_two_megabyte_change_writes_a_bounded_row() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_huge_multipart_change_writes_a_bounded_row() -> TestResult {
     use tower::ServiceExt;
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let runtime = audited_runtime(state_dir.path(), "console-audit-huge-multipart", None).await?;
     let router = console_router(&runtime);
     let mut params = serde_json::Map::new();
@@ -668,7 +686,9 @@ async fn a_huge_multipart_change_writes_a_bounded_row() -> TestResult {
     let rows = stored_rows(&runtime).await?;
     assert_eq!(rows.len(), 1, "one row");
     assert_bounded_cut_row(&rows[0]);
-    let _ = runtime.shutdown().await;
+    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    drop((router, runtime));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
 
@@ -827,7 +847,7 @@ async fn a_change_whose_caller_went_away_writes_its_row() -> TestResult {
 async fn audit_login_digest_is_the_decision_records_form() -> TestResult {
     use base64::Engine as _;
     use sha2::{Digest as _, Sha256};
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let runtime = audited_runtime(state_dir.path(), "console-audit-digest", None).await?;
     let router = console_router(&runtime);
     let mut claims = human_claims();
@@ -858,7 +878,9 @@ async fn audit_login_digest_is_the_decision_records_form() -> TestResult {
             Sha256::digest(token_digest.as_bytes())
         ))
     );
-    let _ = runtime.shutdown().await;
+    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    drop((router, runtime));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
 
@@ -1008,12 +1030,14 @@ async fn the_console_capabilities_list_the_audit_read() -> TestResult {
             .cloned()
             .unwrap_or_default()
     };
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let open = audited_runtime(state_dir.path(), "console-audit-capabilities", None).await?;
     let router = console_router(&open);
     let listed = console_rpc_as(&router, Some(&bob()), "meta/capabilities", json!({})).await;
     assert!(methods(&listed).contains(&json!(AUDIT)), "{listed:#}");
-    let _ = open.shutdown().await;
+    shutdown_runtime(&open, std::time::Duration::from_secs(30)).await;
+    drop((router, open));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
 
     let access = AccessController::new(crate::access::AccessControlConfig {
         enabled: true,
@@ -1021,7 +1045,7 @@ async fn the_console_capabilities_list_the_audit_read() -> TestResult {
         ..crate::access::AccessControlConfig::default()
     })
     .map_err(|error| format!("{error:?}"))?;
-    let enforced_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let enforced_dir = new_state_directory()?;
     let enforced = audited_runtime(
         enforced_dir.path(),
         "console-audit-capabilities-enforced",
@@ -1036,7 +1060,9 @@ async fn the_console_capabilities_list_the_audit_read() -> TestResult {
         !methods(&other).contains(&json!(AUDIT)),
         "a caller without audit.view is not offered the read: {other:#}"
     );
-    let _ = enforced.shutdown().await;
+    shutdown_runtime(&enforced, std::time::Duration::from_secs(30)).await;
+    drop((router, enforced));
+    close_mob_state(enforced_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
 
@@ -1045,7 +1071,7 @@ async fn the_console_capabilities_list_the_audit_read() -> TestResult {
 /// is recorded as refused, with its HTTP status and kind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_mcp_app_tool_call_writes_an_audit_row() -> TestResult {
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let runtime = audited_runtime(state_dir.path(), "console-audit-call-tool", None).await?;
     let router = console_router(&runtime);
     let bob = bob();
@@ -1059,7 +1085,9 @@ async fn an_mcp_app_tool_call_writes_an_audit_row() -> TestResult {
     assert_eq!(row["outcome"], json!("refused"));
     assert_eq!(row["code"], json!(status.as_u16()));
     assert_eq!(row["kind"], json!("mcp_app_unavailable"));
-    let _ = runtime.shutdown().await;
+    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    drop((router, runtime));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
 
@@ -1069,7 +1097,7 @@ async fn an_mcp_app_tool_call_writes_an_audit_row() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flow_editor_change_writes_an_audit_row() -> TestResult {
     use tower::ServiceExt;
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let runtime = audited_runtime(state_dir.path(), "console-audit-flow-editor", None).await?;
     let router = runtime.build_reference_app_router(state().decisions);
     for (method, params) in [
@@ -1100,7 +1128,9 @@ async fn a_flow_editor_change_writes_an_audit_row() -> TestResult {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].fields["method"], json!("meta/mobpacks/validate"));
     assert_eq!(rows[0].fields["target"]["id"], json!("flow-1"));
-    let _ = runtime.shutdown().await;
+    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    drop((router, runtime));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
 
@@ -1269,7 +1299,7 @@ async fn a_panicked_change_writes_its_row() -> TestResult {
 /// reads, each bounded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_calls_never_evict_change_rows() -> TestResult {
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let runtime = audited_runtime_with(state_dir.path(), "console-audit-flood", None, |builder| {
         builder.console_audit_limits(crate::ConsoleAuditLimits::new(
             64,
@@ -1329,7 +1359,9 @@ async fn tool_calls_never_evict_change_rows() -> TestResult {
         "the tool calls keep their own bound: {}",
         calls["result"]
     );
-    let _ = runtime.shutdown().await;
+    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    drop((router, runtime));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
 
@@ -1339,7 +1371,7 @@ async fn tool_calls_never_evict_change_rows() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unauthenticated_request_writes_no_row() -> TestResult {
     use tower::ServiceExt;
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let runtime = audited_runtime(state_dir.path(), "console-audit-anonymous", None).await?;
     let router = console_router(&runtime);
     let flow_editor = runtime.build_reference_app_router(state().decisions);
@@ -1380,7 +1412,9 @@ async fn an_unauthenticated_request_writes_no_row() -> TestResult {
     let bob = bob();
     assert_eq!(audit_rows(&router, &bob).await, Vec::<Value>::new());
     assert_eq!(tool_call_rows(&router, &bob).await, Vec::<Value>::new());
-    let _ = runtime.shutdown().await;
+    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    drop((flow_editor, router, runtime));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
 
@@ -1389,7 +1423,7 @@ async fn an_unauthenticated_request_writes_no_row() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flow_editor_draft_writes_and_executing_deploys_write_rows() -> TestResult {
     use tower::ServiceExt;
-    let state_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state_dir = new_state_directory()?;
     let runtime = audited_runtime(state_dir.path(), "console-audit-flow-writes", None).await?;
     let router = runtime.build_reference_app_router(state().decisions);
     let store = state_dir.path().join("drafts.json");
@@ -1433,7 +1467,9 @@ async fn flow_editor_draft_writes_and_executing_deploys_write_rows() -> TestResu
         "{rows:?}"
     );
     assert_eq!(rows[1].fields["target"]["id"], json!("flow-1"));
-    let _ = runtime.shutdown().await;
+    shutdown_runtime(&runtime, std::time::Duration::from_secs(30)).await;
+    drop((router, runtime));
+    close_mob_state(state_dir, std::time::Duration::from_secs(30)).await;
     Ok(())
 }
 
@@ -1591,7 +1627,19 @@ while True:
         launch: String,
         log: std::path::PathBuf,
         release: std::path::PathBuf,
-        _dir: tempfile::TempDir,
+        _dir: Option<tempfile::TempDir>,
+    }
+
+    impl AppMember {
+        async fn close(mut self) {
+            shutdown_runtime(&self.runtime, std::time::Duration::from_secs(30)).await;
+            let directory = self._dir.take().expect("fixture owns its state directory");
+            let database = directory.path().join("state/event_log.sqlite3");
+            drop(self);
+            close_state_directory(directory, [database], std::time::Duration::from_secs(30))
+                .await
+                .expect("test state retained because its observer did not settle");
+        }
     }
 
     impl Drop for AppMember {
@@ -1604,7 +1652,7 @@ while True:
     async fn app_member(
         mob_id: &str,
     ) -> Result<AppMember, Box<dyn std::error::Error + Send + Sync>> {
-        let dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+        let dir = new_state_directory()?;
         let script = dir.path().join("board_server.py");
         std::fs::write(&script, BOARD_SERVER)?;
         let log = dir.path().join("requests.log");
@@ -1699,7 +1747,7 @@ args = {args:?}
             launch,
             log,
             release,
-            _dir: dir,
+            _dir: Some(dir),
         })
     }
 
@@ -1750,7 +1798,7 @@ args = {args:?}
         assert_eq!(row["target"]["identity"], json!("worker-1"), "{row:#}");
         assert_eq!(row["target"]["tool"], json!("show_board"), "{row:#}");
         assert!(row.get("code").is_none(), "{row:#}");
-        let _ = member.runtime.shutdown().await;
+        member.close().await;
         Ok(())
     }
 
@@ -1816,7 +1864,7 @@ args = {args:?}
             ],
             "the failed call answered {failed} {failed_body:#}; the rows: {rows:#?}"
         );
-        let _ = member.runtime.shutdown().await;
+        member.close().await;
         Ok(())
     }
 }

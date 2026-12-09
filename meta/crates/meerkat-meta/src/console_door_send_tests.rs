@@ -13,6 +13,8 @@
 //! person whose rule gives the view of the second mob's agents and no
 //! send, and a person no rule names.
 
+use crate::test_state_directory::{close_mob_state, new_state_directory, shutdown_runtime};
+
 use super::*;
 
 /// The identity each of the two mobs has.
@@ -68,8 +70,7 @@ async fn runtime_with_identities(
     use crate::identity_first::{
         AgentAddressability, AgentIdentity, DurableAgentSpec, MutableRosterProvider,
     };
-    let state_dir = tempfile::tempdir_in(std::env::current_dir().expect("the working directory"))
-        .expect("a state directory");
+    let state_dir = new_state_directory().expect("a state directory");
     let roster = identities
         .into_iter()
         .map(|(name, labels)| DurableAgentSpec {
@@ -316,6 +317,7 @@ struct TwoMobsOfOneName {
     aggregator: MetaConsoleAggregator,
     app: Router,
     resolver: crate::unified_runtime::MobResolver,
+    second_registration: uuid::Uuid,
     _state_dirs: Vec<tempfile::TempDir>,
 }
 
@@ -359,7 +361,7 @@ impl TwoMobsOfOneName {
             launch.console_events(),
             Arc::new(crate::console_aggregator::AllowAllConsoleVisibilityPolicy),
         );
-        aggregator
+        let second_registration = aggregator
             .register_mob_console_events(
                 second.mob_handle().mob_id(),
                 second.mob_runtime().clone(),
@@ -378,6 +380,7 @@ impl TwoMobsOfOneName {
             aggregator,
             app,
             resolver,
+            second_registration,
             _state_dirs: state_dirs,
         }
     }
@@ -516,9 +519,30 @@ impl TwoMobsOfOneName {
     }
 
     async fn shut_down(self) {
-        drop(self.app);
-        self.launch.shutdown().await;
-        self.second.shutdown().await;
+        shutdown_runtime(&self.launch, std::time::Duration::from_secs(20)).await;
+        shutdown_runtime(&self.second, std::time::Duration::from_secs(20)).await;
+        self.aggregator.unregister_runtime(LAUNCH_REGISTRATION);
+        self.aggregator
+            .end_mob_console_events(self.second.mob_handle().mob_id(), self.second_registration);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            self.aggregator.history_backfill_converged(),
+        )
+        .await
+        .expect("test console history tasks finish after unregistering");
+        let Self {
+            launch,
+            second,
+            aggregator,
+            app,
+            resolver,
+            second_registration: _,
+            _state_dirs,
+        } = self;
+        drop((launch, second, aggregator, app, resolver));
+        for directory in _state_dirs {
+            close_mob_state(directory, std::time::Duration::from_secs(20)).await;
+        }
     }
 }
 

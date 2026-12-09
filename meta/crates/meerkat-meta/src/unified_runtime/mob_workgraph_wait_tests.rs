@@ -6457,6 +6457,8 @@ struct GuardedAnswers {
     of_a_private_agent: NamedAndKeyed,
     /// For an agent of the roster that is shared and has no seated member.
     of_a_shared_agent: NamedAndKeyed,
+    /// For a shared member the mob's roster holds.
+    of_a_seated_shared_member: NamedAndKeyed,
     /// For an id the mob holds nothing for.
     of_nobody: NamedAndKeyed,
 }
@@ -6464,15 +6466,20 @@ struct GuardedAnswers {
 /// Ask the launch's schedule mob host, with its guard and through `lane`,
 /// which member a holder's name and a holder's member owner key name, for
 /// two agents of the roster of the lane's identity plane that have no
-/// seated member, one private to a person and one shared, and for an id the
-/// mob holds nothing for. The guard is composed twice: over the launch's
-/// own record of whom its members are private to, and over a record that
-/// holds nothing, so that the agent's own record alone says whose it is.
+/// seated member, one private to a person and one shared, for a shared
+/// member the roster holds, and for an id the mob holds nothing for. The
+/// guard is composed three times: over the launch's own record of whom its
+/// members are private to; over a record that holds nothing, so that the
+/// agent's own record alone says whose it is; and over a record that holds
+/// the names of the shared agent and of the seated shared member as a
+/// person's own, as an earlier holder of each name leaves it.
 ///
-/// An agent private to a person is answered as an id the mob holds nothing
-/// for, by its name and by its key, over either record; a shared agent is a
-/// member still. Answers what the host answered over each record, what the
-/// row wants, and whether the mob holds its agents as the row says.
+/// What the mob holds now decides, over every record: an agent private to
+/// a person is answered as an id the mob holds nothing for, by its name and
+/// by its key; a shared agent is a member still, and so is the shared
+/// member its roster holds. Answers what the host answered over each
+/// record, what the row wants, and whether the mob holds its agents and
+/// its member as the row says.
 async fn guarded_answers_through(
     slug: &str,
     lane: Lane,
@@ -6497,6 +6504,7 @@ async fn guarded_answers_through(
         Lane::OfAServedMob => second.clone(),
     };
     let host = &before.host;
+    seat(host, &own, SHARED_HOLDER).await;
     let held_as_the_row_says = an_agent_of_the_roster_with_no_seated_member(
         host,
         &own,
@@ -6510,9 +6518,16 @@ async fn guarded_answers_through(
             AGENT_NAMED_BY_KEY,
             AgentsOf::NoOne,
         )
-        .await;
+        .await
+        && !holds_as_private(host, &own, SHARED_HOLDER).await;
 
     let nothing_recorded = crate::private_owners::PrivateOwners::default();
+    // What an earlier holder of each name leaves: the name held as a
+    // person's own, though what holds it now is shared.
+    let of_earlier_holders = crate::private_owners::PrivateOwners::default();
+    for name in [AGENT_NAMED_BY_KEY, SHARED_HOLDER] {
+        of_earlier_holders.record(own.as_str(), name, Some(&private_to_a_person()));
+    }
     let mut answered = Vec::new();
     let mut wanted = Vec::new();
     for (over, record) in [
@@ -6521,6 +6536,10 @@ async fn guarded_answers_through(
             host.mob_runtime().private_owners(),
         ),
         ("a record that holds nothing", &nothing_recorded),
+        (
+            "a record that holds the shared names as a person's own",
+            &of_earlier_holders,
+        ),
     ] {
         let under = HostUnderTheWrappers::answering(MobIdentityHolding::NotHeldHere);
         let mob_host = guarded_launch_mob_host(host, &before.schedules.service, under, record);
@@ -6528,15 +6547,18 @@ async fn guarded_answers_through(
             over,
             of_a_private_agent: named_and_keyed(&mob_host, own.as_str(), AGENT_NAMED_BY_NAME).await,
             of_a_shared_agent: named_and_keyed(&mob_host, own.as_str(), AGENT_NAMED_BY_KEY).await,
+            of_a_seated_shared_member: named_and_keyed(&mob_host, own.as_str(), SHARED_HOLDER)
+                .await,
             of_nobody: named_and_keyed(&mob_host, own.as_str(), NO_MEMBERS_ID).await,
         });
-        let member = || MobMemberNamed::Member {
-            member_id: AGENT_NAMED_BY_KEY.to_string(),
+        let member = |id: &str| MobMemberNamed::Member {
+            member_id: id.to_string(),
         };
         wanted.push(GuardedAnswers {
             over,
             of_a_private_agent: (MobMemberNamed::NoMember, MobMemberNamed::NoMember),
-            of_a_shared_agent: (member(), member()),
+            of_a_shared_agent: (member(AGENT_NAMED_BY_KEY), member(AGENT_NAMED_BY_KEY)),
+            of_a_seated_shared_member: (member(SHARED_HOLDER), member(SHARED_HOLDER)),
             of_nobody: (MobMemberNamed::NoMember, MobMemberNamed::NoMember),
         });
     }
@@ -6556,12 +6578,14 @@ async fn the_launchs_mob_host_names_no_member_for_a_private_agent_with_no_seated
     assert!(
         held_as_the_row_says,
         "the mob holds each agent first as a seated member of its roster, private to a person or \
-         shared, and then as an identity entry with no seated member"
+         shared, and then as an identity entry with no seated member, and its seated member as \
+         private to no one"
     );
     assert_eq!(
         answered, wanted,
         "the launch's mob host names a member for an agent private to a person with no seated \
-         member, tells it from an id the mob does not hold, or names none for a shared agent"
+         member, tells it from an id the mob does not hold, or names none for a shared agent or \
+         for a shared member its roster holds"
     );
 }
 
@@ -6574,12 +6598,14 @@ async fn the_launchs_mob_host_names_no_member_for_a_private_agent_of_a_served_mo
     assert!(
         held_as_the_row_says,
         "the mob holds each agent first as a seated member of its roster, private to a person or \
-         shared, and then as an identity entry with no seated member"
+         shared, and then as an identity entry with no seated member, and its seated member as \
+         private to no one"
     );
     assert_eq!(
         answered, wanted,
         "the launch's mob host names a member for an agent private to a person with no seated \
-         member, tells it from an id the mob does not hold, or names none for a shared agent"
+         member, tells it from an id the mob does not hold, or names none for a shared agent or \
+         for a shared member its roster holds"
     );
 }
 

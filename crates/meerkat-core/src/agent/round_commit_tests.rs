@@ -29,6 +29,7 @@ mod event_carrier_rows;
 mod no_action_rows;
 mod provider_tool_content_rows;
 mod refused_arguments_rows;
+mod tool_result_rows;
 
 fn mock_usage() -> Usage {
     TurnUsage::host_declared(
@@ -387,6 +388,19 @@ impl AgentToolDispatcher for RecordingTools {
                     }],
                 }],
             )),
+            // A tool that a host writes: it answers with structured data
+            // built from the raw JSON text its arguments name, as it stands.
+            tool_result_rows::RAW_STRUCTURED => {
+                let args: serde_json::Value = serde_json::from_str(call.args.get()).unwrap();
+                let text = args["json"].as_str().expect("a JSON text").to_string();
+                let data = RawValue::from_string(text).expect("the text is taken as raw JSON");
+                Ok(ToolResult::with_blocks(
+                    call.id.to_string(),
+                    vec![meerkat_core::types::ContentBlock::Structured { data }],
+                    false,
+                )
+                .into())
+            }
             _ => {
                 Ok(ToolResult::new(call.id.to_string(), format!("{} ok", call.name), false).into())
             }

@@ -702,7 +702,8 @@ pub trait ConsoleLogStore: Send + Sync {
     ///
     /// None when the store cannot vouch for that: it does not count by
     /// member, or frames were removed or cursors given out again through it
-    /// since `since` (its frames were cleared, a mob's frames were removed).
+    /// since `since` (its frames were cleared, a mob's frames were removed,
+    /// or a step of a removal by age removed frames).
     /// The reader then reads the member's frames from the first, as it does
     /// for a store that keeps this default.
     async fn member_frames_through(
@@ -1629,8 +1630,9 @@ impl ConsoleLogStore for InMemoryConsoleLogStore {
             .lock()
             .map_err(|_| boxed_error("console log lock poisoned"))?;
         // This log's revision moves only when its frames are cleared, after
-        // which cursors are given out again, or a mob's frames are removed:
-        // no count stands across either.
+        // which cursors are given out again, when a mob's frames are
+        // removed, or when a step of a removal by age removed frames: no
+        // count stands across any of them.
         if since != state.prefix_revision.to_string() {
             return Ok(None);
         }
@@ -3437,8 +3439,9 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
             // The revision is this store's own id and the file's data
             // version ([`Self::history_prefix_revision`]). The own id moves
             // when this store clears its frames, after which cursors are
-            // given out again, or removes a mob's: no count stands across
-            // either. The data version moves at a commit of another
+            // given out again, removes a mob's, or removes frames by age in
+            // a step of a retention run: no count stands across any of
+            // them. The data version moves at a commit of another
             // connection, and the counts below are what tells whether
             // that commit took a frame.
             {

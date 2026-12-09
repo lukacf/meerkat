@@ -104,16 +104,17 @@
 //!   member.
 //!
 //! The runtime's read waits for one lock only, the session's operations
-//! registry, and for no longer than its own stated bound: a terminal
-//! transition holds that lock across its persist, and the read waits such
-//! a write out. Past the bound, and for every other lock at once, it
-//! answers that a lock was held. Such an answer is asked again,
-//! [`MEMBER_READ_ASKS`] times in all. This read adds no timer of its own;
-//! it yields to the scheduler between its asks, so that a holder that is a
-//! task waiting for its turn runs and lets go before the next ask. A lock
-//! found held at every ask (a registry whose persist outlasts the
-//! runtime's bound each time, for one) makes the session one that could
-//! not be read: `unknown`, until a later read finds the lock free.
+//! registry, and for no longer than its own stated bound: a transition
+//! holds that lock while it applies itself and while it commits (not while
+//! the store writes its snapshot), and the read waits such a hold out. Past
+//! the bound, and for every other lock at once, it answers that a lock was
+//! held. Such an answer is asked again, [`MEMBER_READ_ASKS`] times in all.
+//! This read adds no timer of its own; it yields to the scheduler between
+//! its asks, so that a holder that is a task waiting for its turn runs and
+//! lets go before the next ask. A lock found held at every ask (a registry
+//! held past the runtime's bound each time, for one) makes the session one
+//! that could not be read: `unknown`, until a later read finds the lock
+//! free.
 //!
 //! A MOB THAT IS NOT LOADED answers the same word, from what its store
 //! holds: the stored roster's rows of the named members

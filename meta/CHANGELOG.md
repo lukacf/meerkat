@@ -319,6 +319,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- Meta's gateways mark their runtime threads, so a wait for a durable
+  registry write hands its worker back to the runtime (see the Core entry
+  on a durable host that stopped making progress). See
+  [Worker threads and thread limits](docs/guides/deployment.mdx#worker-threads-and-thread-limits).
 - A promotion whose gate ended while the gateway was down is settled when
   the gateway starts. A gate whose deadline had passed ended at the start,
   before the steward listened, so the promotion stayed pending until the

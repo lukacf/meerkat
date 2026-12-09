@@ -9902,9 +9902,9 @@ comms = true
 
     /// The identity runtime's lane has a fire read before anything is
     /// prepared or admitted for it, against the member Core holds for the
-    /// identity. A fire the read cannot decide (the record has read nothing
-    /// of the mob) is deferred with what the read said, the member's model
-    /// is not asked, and so is the wake that tells of a schedule's expiry.
+    /// identity. A fire the read cannot decide (the record owes a first
+    /// read) is deferred with what the read said, the member's model is not
+    /// asked, and so is the wake that tells of a schedule's expiry.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_identity_lane_defers_a_fire_its_read_cannot_decide() {
         let mob_id = "schedule-created-read-kept";
@@ -9914,9 +9914,10 @@ comms = true
             llm_calls,
             _temp_dir,
         } = created_member_host(mob_id).await;
-        // A record that has read nothing of the mob: it cannot say who held
-        // a name, so every read of a fire keeps it.
+        // A record that owes a first read cannot say who held a name, so
+        // every read of a fire keeps it.
         let cannot_say = crate::private_owners::PrivateOwners::default();
+        let _owed = cannot_say.owe_a_first_read_in_tests();
         host.lane.fires = Some(fires_read_over(&cannot_say, mob_id));
         a_lane_defers_what_its_read_cannot_decide(&host, mob_id, "sched-keeper", &llm_calls).await;
         runtime.shutdown().await;
@@ -9956,6 +9957,7 @@ comms = true
             .await
             .expect("member kickoff should settle");
         let cannot_say = crate::private_owners::PrivateOwners::default();
+        let _owed = cannot_say.owe_a_first_read_in_tests();
         host.lane.fires = Some(fires_read_over(&cannot_say, mob_id));
         a_lane_defers_what_its_read_cannot_decide(&host, mob_id, "digest-owner", &llm_calls).await;
         runtime.shutdown().await;

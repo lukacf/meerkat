@@ -1940,14 +1940,15 @@ async fn a_fire_takes_the_identity_first_send_and_its_governance() -> TestResult
     Ok(())
 }
 
-/// What a fire is read by where the record of who held each name has read
-/// nothing of the fixture's mob: every read of it answers that the record
-/// cannot say yet, so a lane that has the fire read sends nothing. The
-/// record is handed back with it: the read holds it weakly.
+/// What a fire is read by where the record of who held each name owes a
+/// first read: every read of it answers that the record cannot say yet, so
+/// a lane that has the fire read sends nothing. The owed read is handed
+/// back with it: it holds the record, which the read holds weakly, and the
+/// record owes the read until it is dropped.
 fn a_read_that_cannot_say(
     fixture: &Fixture,
 ) -> (
-    crate::private_owners::PrivateOwners,
+    crate::private_owners::OwedFirstReadInTests,
     crate::schedule_wiring::LaneFires,
 ) {
     let owners = crate::private_owners::PrivateOwners::default();
@@ -1958,7 +1959,7 @@ fn a_read_that_cannot_say(
         ),
         fixture.service.clone(),
     );
-    (owners, fires)
+    (owners.owe_a_first_read_in_tests(), fires)
 }
 
 /// The Console's send path has a fire read against the member it found for
@@ -1975,7 +1976,7 @@ async fn a_lane_sends_no_fire_its_read_does_not_let_through(fixture: Fixture) ->
         crate::auth::session_fence::ConsoleSessionFences::detached(),
         ungoverned(),
     );
-    let (_record, cannot_say) = a_read_that_cannot_say(&fixture);
+    let (_owed, cannot_say) = a_read_that_cannot_say(&fixture);
     let key = format!("schedule:{schedule_id}:occurrence:1");
     let refused = fire_read_by(&fixture, &open, &schedule_id, &key, Some(cannot_say)).await;
     refused_because(refused, "has not read the mob's journal yet");

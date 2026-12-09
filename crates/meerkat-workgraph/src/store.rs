@@ -1507,6 +1507,26 @@ pub trait WorkGraphStore: Send + Sync {
         Ok(crate::order_hold::WorkOrderHeldStepOutcome::Unsupported)
     }
 
+    /// [`Self::commit_order_step_while`] for a caller that owns its hold:
+    /// the same step inside the same hold, with the same answers.
+    ///
+    /// A store that runs its write on another thread than its caller's
+    /// needs a hold it can take there, which a borrowed one is not. The
+    /// SQLite store hands the step to a blocking thread with it, as it does
+    /// every other call, and the hold is then asked on that thread, inside
+    /// the store's write boundary as before.
+    ///
+    /// The provided body calls the borrowed form on the caller's thread.
+    /// So a store written against the earlier trait, and a store that
+    /// wraps another and forwards the borrowed form, answer as they did.
+    async fn commit_order_step_held(
+        &self,
+        step: WorkOrderStepCommit,
+        hold: Arc<dyn crate::order_hold::WorkOrderCommitHold>,
+    ) -> Result<crate::order_hold::WorkOrderHeldStepOutcome, WorkGraphError> {
+        self.commit_order_step_while(step, hold.as_ref()).await
+    }
+
     /// Read one order by id in one realm and namespace; `None` when there
     /// is none. A plain read: it checks no party and no authority (the
     /// service does) and writes nothing.
@@ -6032,6 +6052,37 @@ pub(crate) mod wait_read_probe {
     }
 }
 
+/// How many item rows the SQLite store decoded, counted in this crate's own
+/// tests: the rows that pin what a write reads of its realm read the count.
+/// Outside those tests the call does nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod item_read_probe {
+    #[cfg(test)]
+    thread_local! {
+        static ITEM_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// An item row was decoded from its stored text.
+    #[inline]
+    pub(crate) fn item_row_decoded() {
+        #[cfg(test)]
+        ITEM_ROWS.with(|rows| rows.set(rows.get() + 1));
+    }
+
+    /// The count since the last call.
+    #[cfg(test)]
+    pub(crate) fn take() -> usize {
+        ITEM_ROWS.with(|rows| rows.replace(0))
+    }
+
+    /// Count on this thread what another thread counted: a store operation
+    /// that ran on a blocking thread is read by the row that awaited it.
+    #[cfg(test)]
+    pub(crate) fn add(item_rows: usize) {
+        ITEM_ROWS.with(|rows| rows.set(rows.get() + item_rows));
+    }
+}
+
 fn execution_binding_key(
     realm_id: &str,
     namespace: &WorkNamespace,
@@ -6199,6 +6250,10 @@ pub(crate) fn item_matches_filter(item: &WorkItem, filter: &WorkItemFilter) -> b
         .all(|label| item.labels.contains(label))
 }
 
+/// The derived facts of one item write, read from every item and edge of
+/// the item's namespace: the form of a store that has the whole namespace
+/// at hand (the Memory store), and of a write that read it for another
+/// reason.
 pub(crate) fn enrich_item_transition_facts<'a>(
     previous: Option<&WorkItem>,
     current: &mut WorkItem,
@@ -6206,7 +6261,7 @@ pub(crate) fn enrich_item_transition_facts<'a>(
     edges: impl Iterator<Item = &'a WorkEdge>,
     event: &mut WorkGraphEvent,
 ) -> Result<(), WorkGraphError> {
-    let mut items = stored_items
+    let others = stored_items
         .filter(|item| {
             item.realm_id == current.realm_id
                 && item.namespace == current.namespace
@@ -6214,15 +6269,63 @@ pub(crate) fn enrich_item_transition_facts<'a>(
         })
         .cloned()
         .collect::<Vec<_>>();
-    items.push(current.clone());
     let scoped_edges = edges
         .filter(|edge| edge.realm_id == current.realm_id && edge.namespace == current.namespace)
         .cloned()
         .collect::<Vec<_>>();
+    enrich_item_transition_facts_from_joined(
+        previous,
+        current,
+        &others,
+        &scoped_edges,
+        || {
+            for item in &others {
+                if !WorkGraphMachine::classify_terminality(item)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        event,
+    )
+}
 
-    let current_ready = item_ready_with_graph(current, event.at, &items, &scoped_edges)?;
+/// The derived facts of one item write, read from what the write is joined
+/// to and from one question about the rest of its namespace.
+///
+/// `joined_items` and `joined_edges` hold at least: every edge that ends at
+/// the written item and the item each starts from (its blockers and its
+/// children); and, for a write that closes the item, every parent edge that
+/// starts from it, each such parent, every edge that ends at such a parent
+/// and the item each of those starts from. More than that changes nothing:
+/// the readiness and the child join of an item are read from the edges that
+/// end at it and the items they start from, and from nothing else. Each
+/// edge is there once. The written item itself is not looked for among
+/// `joined_items`: it is `current`.
+///
+/// `every_other_item_is_terminal` answers whether every item of the
+/// namespace other than the written one is terminal. It is asked only where
+/// the write makes its own item terminal and no item of `joined_items` is
+/// open: an open item among them is the answer.
+pub(crate) fn enrich_item_transition_facts_from_joined(
+    previous: Option<&WorkItem>,
+    current: &mut WorkItem,
+    joined_items: &[WorkItem],
+    joined_edges: &[WorkEdge],
+    every_other_item_is_terminal: impl FnOnce() -> Result<bool, WorkGraphError>,
+    event: &mut WorkGraphEvent,
+) -> Result<(), WorkGraphError> {
+    let mut items = joined_items
+        .iter()
+        .filter(|item| item.id != current.id)
+        .cloned()
+        .collect::<Vec<_>>();
+    items.push(current.clone());
+    let scoped_edges = joined_edges;
+
+    let current_ready = item_ready_with_graph(current, event.at, &items, scoped_edges)?;
     let previous_ready = previous
-        .map(|item| item_ready_with_graph(item, event.at, &items, &scoped_edges))
+        .map(|item| item_ready_with_graph(item, event.at, &items, scoped_edges))
         .transpose()?
         .unwrap_or(false);
     let previous_expired_claim = previous
@@ -6252,7 +6355,7 @@ pub(crate) fn enrich_item_transition_facts<'a>(
             edge.kind == crate::types::WorkEdgeKind::Parent && edge.from_id == current.id
         }) {
             if let Some(parent) = items.iter().find(|item| item.id == edge.to_id)
-                && item_ready_with_graph(parent, event.at, &items, &scoped_edges)?
+                && item_ready_with_graph(parent, event.at, &items, scoped_edges)?
             {
                 push_fact_once(
                     event,
@@ -6304,16 +6407,14 @@ pub(crate) fn enrich_item_transition_facts<'a>(
         })
         .transpose()?
         .unwrap_or(current_terminal);
-    let mut namespace_terminal = newly_terminal;
-    if namespace_terminal {
-        for item in &items {
-            if !WorkGraphMachine::classify_terminality(item)? {
-                namespace_terminal = false;
-                break;
-            }
-        }
-    }
-    if namespace_terminal {
+    // The written item is terminal where it is newly so: the namespace is
+    // done when every other item of it is terminal too. An open item among
+    // those the write is joined to already says that it is not, and the
+    // rest of the namespace is then not asked.
+    if newly_terminal
+        && !joined_to_an_open_item(&current.id, joined_items)
+        && every_other_item_is_terminal()?
+    {
         push_fact_once(
             event,
             WorkGraphFact::NamespaceTerminal {
@@ -6323,6 +6424,233 @@ pub(crate) fn enrich_item_transition_facts<'a>(
         );
     }
     Ok(())
+}
+
+/// Whether an item of `joined_items` other than `written` is open: one the
+/// item machine classes as not terminal. An item the machine cannot class
+/// answers nothing here.
+fn joined_to_an_open_item(written: &WorkItemId, joined_items: &[WorkItem]) -> bool {
+    joined_items.iter().any(|item| {
+        item.id != *written && matches!(WorkGraphMachine::classify_terminality(item), Ok(false))
+    })
+}
+
+/// What a write of one item is joined to in its namespace, as
+/// [`enrich_item_transition_facts_from_joined`] reads it. The edges are in
+/// the order of the namespace's edge list (kind, start, end), each once.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct JoinedToAWrite {
+    pub(crate) items: Vec<WorkItem>,
+    pub(crate) edges: Vec<WorkEdge>,
+}
+
+/// Read what a write of `item_id` is joined to. `closes` says that the write
+/// closes the item, which then also judges each parent it is a child of.
+///
+/// The edges that end at an item are found by one pass over the keys of the
+/// namespace's edges: the edge table's key leads with the edge's kind and
+/// start, so an end is not sought. Only the edges that match are decoded.
+/// The parent edges that start from the item are sought by that key. Each
+/// joined item is read by its own key. No other item of the namespace is
+/// read, and no other edge is decoded.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn sqlite_joined_to_a_write(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    item_id: &WorkItemId,
+    closes: bool,
+) -> Result<JoinedToAWrite, WorkGraphError> {
+    let mut edges = sqlite_edges_ending_at(conn, realm_id, namespace, item_id)?;
+    if closes {
+        let to_parents = sqlite_parent_edges_starting_from(conn, realm_id, namespace, item_id)?;
+        for to_parent in &to_parents {
+            edges.extend(sqlite_edges_ending_at(
+                conn,
+                realm_id,
+                namespace,
+                &to_parent.to_id,
+            )?);
+        }
+        edges.extend(to_parents);
+    }
+    // The order of the namespace's edge list, and each edge once: the edge
+    // from the item to a parent is found both as one that starts from the
+    // item and as one that ends at that parent.
+    edges.sort_by(|left, right| {
+        (edge_kind_key(left.kind), &left.from_id, &left.to_id).cmp(&(
+            edge_kind_key(right.kind),
+            &right.from_id,
+            &right.to_id,
+        ))
+    });
+    edges.dedup_by(|left, right| {
+        left.kind == right.kind && left.from_id == right.from_id && left.to_id == right.to_id
+    });
+    let joined_ids = edges
+        .iter()
+        .flat_map(|edge| [&edge.from_id, &edge.to_id])
+        .filter(|id| *id != item_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut items = Vec::with_capacity(joined_ids.len());
+    for id in joined_ids {
+        if let Some(item) = select_item(conn, realm_id, namespace, id)? {
+            items.push(item);
+        }
+    }
+    Ok(JoinedToAWrite { items, edges })
+}
+
+/// The edges of the namespace that end at `item_id`, of every kind, in the
+/// order of the namespace's edge list.
+#[cfg(not(target_arch = "wasm32"))]
+fn sqlite_edges_ending_at(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    item_id: &WorkItemId,
+) -> Result<Vec<WorkEdge>, WorkGraphError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT edge_json FROM workgraph_edges
+             WHERE realm_id = ?1 AND namespace = ?2 AND to_id = ?3
+             ORDER BY edge_kind ASC, from_id ASC",
+        )
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let rows = stmt
+        .query_map(
+            params![realm_id, namespace.as_str(), item_id.as_str()],
+            |row| row_json::<WorkEdge>(row, 0),
+        )
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut edges = Vec::new();
+    for row in rows {
+        edges.push(row.map_err(|err| WorkGraphError::Store(err.to_string()))?);
+    }
+    Ok(edges)
+}
+
+/// The parent edges of the namespace that start from `item_id`: one for
+/// each parent the item is a child of, in the order of the namespace's edge
+/// list.
+#[cfg(not(target_arch = "wasm32"))]
+fn sqlite_parent_edges_starting_from(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    item_id: &WorkItemId,
+) -> Result<Vec<WorkEdge>, WorkGraphError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT edge_json FROM workgraph_edges
+             WHERE realm_id = ?1 AND namespace = ?2 AND edge_kind = ?3 AND from_id = ?4
+             ORDER BY to_id ASC",
+        )
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let rows = stmt
+        .query_map(
+            params![
+                realm_id,
+                namespace.as_str(),
+                edge_kind_key(crate::types::WorkEdgeKind::Parent),
+                item_id.as_str()
+            ],
+            |row| row_json::<WorkEdge>(row, 0),
+        )
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut edges = Vec::new();
+    for row in rows {
+        edges.push(row.map_err(|err| WorkGraphError::Store(err.to_string()))?);
+    }
+    Ok(edges)
+}
+
+/// Whether every item of the namespace other than `item_id` is terminal:
+/// the one question a write asks about the rest of its namespace, and only
+/// where it makes its own item terminal and is joined to no open item.
+///
+/// The items are read from the most recently updated back, and the read
+/// ends at the first one the item machine does not class terminal. Beside
+/// work that is going on that is a row or two. A write that ends the work
+/// of its namespace reads every item of it, and so does one beside open
+/// items that were all last written before everything that is finished.
+///
+/// A record whose terminality cannot be read (it does not decode, or the
+/// item machine cannot class it) is passed over, and the read goes on: an
+/// open item behind it answers that the namespace is not done, whatever
+/// that record holds. Where the read ends with no open item and passed such
+/// a record, the answer would stand on the record, and the store cannot
+/// give it: the write fails with what reading the first such record said.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn sqlite_every_other_item_is_terminal(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    item_id: &WorkItemId,
+) -> Result<bool, WorkGraphError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT item_json FROM workgraph_items
+             WHERE realm_id = ?1 AND namespace = ?2 AND item_id != ?3
+             ORDER BY updated_at_utc DESC",
+        )
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut rows = stmt
+        .query(params![realm_id, namespace.as_str(), item_id.as_str()])
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let mut not_read: Option<WorkGraphError> = None;
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?
+    {
+        item_read_probe::item_row_decoded();
+        let terminal = row_json::<WorkItem>(row, 0)
+            .map_err(|err| WorkGraphError::Store(err.to_string()))
+            .and_then(|item| WorkGraphMachine::classify_terminality(&item));
+        match terminal {
+            Ok(false) => return Ok(false),
+            Ok(true) => {}
+            Err(error) => {
+                not_read.get_or_insert(error);
+            }
+        }
+    }
+    match not_read {
+        Some(error) => Err(error),
+        None => Ok(true),
+    }
+}
+
+/// The derived facts of the write of `current` on the SQLite store, read
+/// inside the write's transaction from what the write is joined to.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn enrich_item_transition_facts_tx(
+    conn: &Connection,
+    previous: Option<&WorkItem>,
+    current: &mut WorkItem,
+    event: &mut WorkGraphEvent,
+) -> Result<(), WorkGraphError> {
+    let closes = previous.is_some() && matches!(event.kind, WorkGraphEventKind::Closed);
+    let joined = sqlite_joined_to_a_write(
+        conn,
+        &current.realm_id,
+        &current.namespace,
+        &current.id,
+        closes,
+    )?;
+    let (realm_id, namespace, item_id) = (
+        current.realm_id.clone(),
+        current.namespace.clone(),
+        current.id.clone(),
+    );
+    enrich_item_transition_facts_from_joined(
+        previous,
+        current,
+        &joined.items,
+        &joined.edges,
+        || sqlite_every_other_item_is_terminal(conn, &realm_id, &namespace, &item_id),
+        event,
+    )
 }
 
 fn item_ready_with_graph(
@@ -6935,17 +7263,7 @@ impl SqliteWorkGraphStore {
                         admission: recorded_admission_state(admission_key, existing_digest),
                     });
                 }
-                let items = list_sqlite_items(
-                    &tx,
-                    &WorkItemFilter {
-                        realm_id: Some(item.realm_id.clone()),
-                        namespace: Some(item.namespace.clone()),
-                        include_terminal: true,
-                        ..WorkItemFilter::default()
-                    },
-                )?;
-                let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
-                enrich_item_transition_facts(None, &mut item, items.iter(), edges.iter(), &mut event)?;
+                enrich_item_transition_facts_tx(&tx, None, &mut item, &mut event)?;
                 insert_item_row_tx(&tx, &item, &targets)?;
                 insert_item_admission_tx(&tx, &item, &admission_key, &request_digest)?;
                 self.append_event_tx(&tx, &event, self.actor.as_ref(), None)?;
@@ -6984,23 +7302,7 @@ impl SqliteWorkGraphStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             let previous = select_item(&tx, &item.realm_id, &item.namespace, &item.id)?;
-            let items = list_sqlite_items(
-                &tx,
-                &WorkItemFilter {
-                    realm_id: Some(item.realm_id.clone()),
-                    namespace: Some(item.namespace.clone()),
-                    include_terminal: true,
-                    ..WorkItemFilter::default()
-                },
-            )?;
-            let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
-            enrich_item_transition_facts(
-                previous.as_ref(),
-                &mut item,
-                items.iter(),
-                edges.iter(),
-                &mut event,
-            )?;
+            enrich_item_transition_facts_tx(&tx, previous.as_ref(), &mut item, &mut event)?;
             let held = select_item_targets(&tx, &item.realm_id, &item.namespace, &item.id)?;
             let next = match &targets {
                 Some(update) => update.applied_to(&held),
@@ -7084,23 +7386,7 @@ impl SqliteWorkGraphStore {
             if let Some(occupant) = active_target_occupant_tx(&tx, &attention)? {
                 return Err(active_target_conflict(&attention, &occupant));
             }
-            let items = list_sqlite_items(
-                &tx,
-                &WorkItemFilter {
-                    realm_id: Some(item.realm_id.clone()),
-                    namespace: Some(item.namespace.clone()),
-                    include_terminal: true,
-                    ..WorkItemFilter::default()
-                },
-            )?;
-            let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
-            enrich_item_transition_facts(
-                None,
-                &mut item,
-                items.iter(),
-                edges.iter(),
-                &mut item_event,
-            )?;
+            enrich_item_transition_facts_tx(&tx, None, &mut item, &mut item_event)?;
             insert_item_row_tx(&tx, &item, &targets)?;
             insert_attention_tx(&tx, &attention)?;
             // The binding's first weighing record, in this transaction and
@@ -7273,17 +7559,7 @@ impl WorkGraphStore for OnThisThread<'_> {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-            let items = list_sqlite_items(
-                &tx,
-                &WorkItemFilter {
-                    realm_id: Some(item.realm_id.clone()),
-                    namespace: Some(item.namespace.clone()),
-                    include_terminal: true,
-                    ..WorkItemFilter::default()
-                },
-            )?;
-            let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
-            enrich_item_transition_facts(None, &mut item, items.iter(), edges.iter(), &mut event)?;
+            enrich_item_transition_facts_tx(&tx, None, &mut item, &mut event)?;
             insert_item_row_tx(&tx, &item, &targets)?;
             self.append_event_tx(&tx, &event, self.actor.as_ref(), None)?;
             tx.commit()
@@ -7463,17 +7739,12 @@ impl WorkGraphStore for OnThisThread<'_> {
                 });
             }
             WorkGraphMachine::validate_claim_request(&request, &observed_at)?;
-            let items = list_sqlite_items(
-                &tx,
-                &WorkItemFilter {
-                    realm_id: Some(realm_id.to_string()),
-                    namespace: Some(namespace.clone()),
-                    include_terminal: true,
-                    ..WorkItemFilter::default()
-                },
-            )?;
-            let edges = list_sqlite_edges(&tx, realm_id, namespace, None)?;
-            let disposition = child_join_disposition_with_graph(&previous, &items, &edges)?;
+            // What the item is joined to: its blockers and its children.
+            let joined = sqlite_joined_to_a_write(&tx, realm_id, namespace, &previous.id, false)?;
+            let (items, edges) = (joined.items.as_slice(), joined.edges.as_slice());
+            let every_other_item_is_terminal =
+                || sqlite_every_other_item_is_terminal(&tx, realm_id, namespace, &previous.id);
+            let disposition = child_join_disposition_with_graph(&previous, items, edges)?;
             if matches!(
                 disposition,
                 ChildJoinDisposition::PropagateFailure
@@ -7481,18 +7752,19 @@ impl WorkGraphStore for OnThisThread<'_> {
             ) {
                 return Ok(None);
             }
-            let unresolved = unresolved_blocker_count_with_graph(&previous, &items, &edges)?;
+            let unresolved = unresolved_blocker_count_with_graph(&previous, items, edges)?;
             let (admission_item, refresh_event) = match WorkGraphMachine::refresh_eligibility(
                 previous.clone(),
                 unresolved,
                 observed_at,
             )? {
                 Some((mut refreshed, mut event)) => {
-                    enrich_item_transition_facts(
+                    enrich_item_transition_facts_from_joined(
                         Some(&previous),
                         &mut refreshed,
-                        items.iter(),
-                        edges.iter(),
+                        items,
+                        edges,
+                        every_other_item_is_terminal,
                         &mut event,
                     )?;
                     (refreshed, Some(event))
@@ -7507,11 +7779,12 @@ impl WorkGraphStore for OnThisThread<'_> {
                 request,
                 observed_at,
             )?;
-            enrich_item_transition_facts(
+            enrich_item_transition_facts_from_joined(
                 Some(&admission_item),
                 &mut item,
-                items.iter(),
-                edges.iter(),
+                items,
+                edges,
+                every_other_item_is_terminal,
                 &mut event,
             )?;
             let changed = update_item_noting_waits_tx(&tx, &item, previous.revision, &ended_waits)?;
@@ -7610,17 +7883,12 @@ impl WorkGraphStore for OnThisThread<'_> {
                     actual: previous.revision,
                 });
             }
-            let items = list_sqlite_items(
-                &tx,
-                &WorkItemFilter {
-                    realm_id: Some(realm_id.to_string()),
-                    namespace: Some(namespace.clone()),
-                    include_terminal: true,
-                    ..WorkItemFilter::default()
-                },
-            )?;
-            let edges = list_sqlite_edges(&tx, realm_id, namespace, None)?;
-            let disposition = child_join_disposition_with_graph(&previous, &items, &edges)?;
+            // What the item is joined to: its blockers and its children.
+            let joined = sqlite_joined_to_a_write(&tx, realm_id, namespace, &previous.id, false)?;
+            let (items, edges) = (joined.items.as_slice(), joined.edges.as_slice());
+            let every_other_item_is_terminal =
+                || sqlite_every_other_item_is_terminal(&tx, realm_id, namespace, &previous.id);
+            let disposition = child_join_disposition_with_graph(&previous, items, edges)?;
             if matches!(
                 disposition,
                 ChildJoinDisposition::PropagateFailure
@@ -7628,18 +7896,19 @@ impl WorkGraphStore for OnThisThread<'_> {
             ) {
                 return Ok(None);
             }
-            let unresolved = unresolved_blocker_count_with_graph(&previous, &items, &edges)?;
+            let unresolved = unresolved_blocker_count_with_graph(&previous, items, edges)?;
             let (admission_item, refresh_event) = match WorkGraphMachine::refresh_eligibility(
                 previous.clone(),
                 unresolved,
                 request.observed_at,
             )? {
                 Some((mut refreshed, mut event)) => {
-                    enrich_item_transition_facts(
+                    enrich_item_transition_facts_from_joined(
                         Some(&previous),
                         &mut refreshed,
-                        items.iter(),
-                        edges.iter(),
+                        items,
+                        edges,
+                        every_other_item_is_terminal,
                         &mut event,
                     )?;
                     (refreshed, Some(event))
@@ -7653,11 +7922,12 @@ impl WorkGraphStore for OnThisThread<'_> {
                 unresolved,
                 matches!(disposition, ChildJoinDisposition::Satisfied),
             )?;
-            enrich_item_transition_facts(
+            enrich_item_transition_facts_from_joined(
                 Some(&admission_item),
                 &mut item,
-                items.iter(),
-                edges.iter(),
+                items,
+                edges,
+                every_other_item_is_terminal,
                 &mut event,
             )?;
             let changed = update_item_noting_waits_tx(&tx, &item, previous.revision, &ended_waits)?;
@@ -7735,23 +8005,20 @@ impl WorkGraphStore for OnThisThread<'_> {
             if WorkGraphMachine::classify_terminality(&previous)? {
                 return Ok(Some(previous));
             }
-            let items = list_sqlite_items(
-                &tx,
-                &WorkItemFilter {
-                    realm_id: Some(realm_id.to_string()),
-                    namespace: Some(namespace.clone()),
-                    include_terminal: true,
-                    ..WorkItemFilter::default()
-                },
-            )?;
-            let edges = list_sqlite_edges(&tx, realm_id, namespace, None)?;
-            let status = match child_join_disposition_with_graph(&previous, &items, &edges)? {
-                ChildJoinDisposition::PropagateFailure => crate::types::WorkStatus::Failed,
-                ChildJoinDisposition::PropagateCancellation => crate::types::WorkStatus::Cancelled,
-                ChildJoinDisposition::Waiting | ChildJoinDisposition::Satisfied => {
-                    return Ok(None);
-                }
-            };
+            // What the parent is joined to, as its close reads it: its own
+            // children and blockers, and each parent it is a child of with
+            // the children and blockers of that parent.
+            let joined = sqlite_joined_to_a_write(&tx, realm_id, namespace, &previous.id, true)?;
+            let status =
+                match child_join_disposition_with_graph(&previous, &joined.items, &joined.edges)? {
+                    ChildJoinDisposition::PropagateFailure => crate::types::WorkStatus::Failed,
+                    ChildJoinDisposition::PropagateCancellation => {
+                        crate::types::WorkStatus::Cancelled
+                    }
+                    ChildJoinDisposition::Waiting | ChildJoinDisposition::Satisfied => {
+                        return Ok(None);
+                    }
+                };
             let (mut terminal, mut item_event) = WorkGraphMachine::close_item(
                 previous.clone(),
                 crate::types::CloseWorkItemRequest {
@@ -7763,11 +8030,12 @@ impl WorkGraphStore for OnThisThread<'_> {
                 },
                 observed_at,
             )?;
-            enrich_item_transition_facts(
+            enrich_item_transition_facts_from_joined(
                 Some(&previous),
                 &mut terminal,
-                items.iter(),
-                edges.iter(),
+                &joined.items,
+                &joined.edges,
+                || sqlite_every_other_item_is_terminal(&tx, realm_id, namespace, &previous.id),
                 &mut item_event,
             )?;
             let attention = list_sqlite_attention(
@@ -8583,23 +8851,7 @@ impl WorkGraphStore for OnThisThread<'_> {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             let previous = select_item(&tx, &item.realm_id, &item.namespace, &item.id)?;
-            let items = list_sqlite_items(
-                &tx,
-                &WorkItemFilter {
-                    realm_id: Some(item.realm_id.clone()),
-                    namespace: Some(item.namespace.clone()),
-                    include_terminal: true,
-                    ..WorkItemFilter::default()
-                },
-            )?;
-            let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
-            enrich_item_transition_facts(
-                previous.as_ref(),
-                &mut item,
-                items.iter(),
-                edges.iter(),
-                &mut item_event,
-            )?;
+            enrich_item_transition_facts_tx(&tx, previous.as_ref(), &mut item, &mut item_event)?;
             let changed =
                 update_item_noting_waits_tx(&tx, &item, expected_previous_revision, &ended_waits)?;
             if changed == 0 {
@@ -11533,7 +11785,10 @@ pub(crate) fn select_item(
     conn.query_row(
         "SELECT item_json FROM workgraph_items WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3",
         params![realm_id, namespace.as_str(), id.as_str()],
-        |row| row_json(row, 0),
+        |row| {
+            item_read_probe::item_row_decoded();
+            row_json(row, 0)
+        },
     )
     .optional()
     .map_err(|err| WorkGraphError::Store(err.to_string()))
@@ -11738,7 +11993,10 @@ pub(crate) fn list_sqlite_items(
     list_sqlite_item_rows(
         conn,
         filter,
-        |row| row_json::<WorkItem>(row, 0),
+        |row| {
+            item_read_probe::item_row_decoded();
+            row_json::<WorkItem>(row, 0)
+        },
         |item| item,
     )
 }
@@ -11773,6 +12031,7 @@ fn namespace_items_filter(realm_id: &str, namespace: &WorkNamespace) -> WorkItem
 /// item, as its own reader decodes it, and the targets beside it.
 #[cfg(not(target_arch = "wasm32"))]
 fn row_item_with_targets(row: &rusqlite::Row<'_>) -> rusqlite::Result<(WorkItem, WorkItemTargets)> {
+    item_read_probe::item_row_decoded();
     let json = row.get::<_, String>(0)?;
     let decode_error = |err: serde_json::Error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))

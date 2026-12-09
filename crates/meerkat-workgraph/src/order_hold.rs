@@ -12,7 +12,10 @@ use crate::order_store::WorkOrderStepOutcome;
 /// A host's answer, held across one order step.
 ///
 /// A store calls [`Self::commit_if_current`] inside its write boundary,
-/// handing it the whole step as `commit`.
+/// handing it the whole step as `commit`, on the thread it runs its write
+/// on. A store that is handed an owned hold
+/// ([`crate::WorkGraphStore::commit_order_step_held`]) may run its write,
+/// and with it this call, on another thread than its caller's.
 pub trait WorkOrderCommitHold: Send + Sync {
     /// Invoke `commit` exactly once while the held answer still stands and
     /// return `true`; or return `false` without invoking it.

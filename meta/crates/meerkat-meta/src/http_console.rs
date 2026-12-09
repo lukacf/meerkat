@@ -7498,6 +7498,12 @@ pub(crate) struct ConsoleSendGovernance {
     /// What the send's door read for its `notice` parameter
     /// ([`Self::noticing`]): none unless the door read one.
     pub(crate) operator_notice: ConsoleSendNotice,
+    /// The fire a scheduled send is made for
+    /// ([`crate::schedule_wiring::ConsoleFire`]): the lane that makes the
+    /// send has it read against the member it found, before it reserves or
+    /// records anything for the send. None for every send that is no
+    /// schedule's fire.
+    pub(crate) fire: Option<Arc<crate::schedule_wiring::ConsoleFire>>,
 }
 
 impl ConsoleSendGovernance {
@@ -7526,6 +7532,8 @@ impl ConsoleSendGovernance {
             sender: Some(auth_context.sender(&state.decisions)),
             served_mob: ServedMob::default(),
             operator_notice: ConsoleSendNotice::Unmarked,
+            // A request's send is no schedule's fire.
+            fire: None,
         }
     }
 
@@ -7931,15 +7939,29 @@ async fn console_send_member_lane(
             ))
             .await?
         }
-        None => {
-            Box::pin(aggregator.send_for_mob(
-                request,
-                governance.served_mob.stored.as_ref(),
-                &governance.scope,
-                governance.sender.as_ref(),
-            ))
-            .await?
-        }
+        None => match governance.fire.as_deref() {
+            // A schedule's fire: the lane has it read against the member
+            // it finds for the send.
+            Some(fire) => {
+                Box::pin(aggregator.send_for_mob_of_a_fire(
+                    request,
+                    governance.served_mob.stored.as_ref(),
+                    &governance.scope,
+                    governance.sender.as_ref(),
+                    fire,
+                ))
+                .await?
+            }
+            None => {
+                Box::pin(aggregator.send_for_mob(
+                    request,
+                    governance.served_mob.stored.as_ref(),
+                    &governance.scope,
+                    governance.sender.as_ref(),
+                ))
+                .await?
+            }
+        },
     })
 }
 
@@ -8320,6 +8342,25 @@ async fn console_send_identity_first_governed(
         .agent_runtime_id
         .as_ref()
         .map(|id| id.as_str().to_string());
+    // A schedule's fire is read against the member this lane found for the
+    // send, before anything is reserved or recorded for it: the member Core
+    // holds for the identity now, to which the dispatch below is bound by
+    // that member's runtime id (a member seated since refuses it). The read
+    // is made for the member the send's name spells in the roster; an
+    // identity Core holds no member for has none to read against, and its
+    // fire is read before the send path only.
+    if let Some(fire) = governance.fire.as_deref()
+        && runtime_member_id.is_some()
+        && let (Some(member_id), Some(generation)) =
+            (status.member_id.as_deref(), status.generation)
+        && fire.names(member_id)
+        && !Box::pin(fire.lets_through(generation)).await
+    {
+        return Err(ConsoleSendError::State(
+            "the fire of a scheduled send was not let through to the member it was read against",
+        )
+        .into());
+    }
     // The caller is checked again after the reads above, right before the
     // send is reserved: a login that ended meanwhile sends nothing.
     governance
@@ -20487,6 +20528,13 @@ async fn handle_console_runtime_rpc_with_visibility(
                 && methods.contains(&"meta/workgraph/orders/list")
             {
                 feature_capabilities.push(crate::rpc::work_order_methods::WORK_ORDERS_FEATURE);
+                // And it lists every order of the mob to this caller, where
+                // the caller is an operator of the host: the door's own
+                // word for who is one, so the name and the list agree.
+                if crate::rpc::work_order_methods::console_operator(access_view) {
+                    feature_capabilities
+                        .push(crate::rpc::work_order_methods::WORK_ORDERS_ALL_FEATURE);
+                }
             }
             // The launch carries the applied exchange declaration: named to
             // a caller that may read the exchange.

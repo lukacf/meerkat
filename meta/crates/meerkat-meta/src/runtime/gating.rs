@@ -381,7 +381,15 @@ impl MetaRuntimeHandle {
             .collect();
         self.gating_audit = snapshot.audit;
         self.refresh_gating_timeouts();
-        self.flush_gating_notices();
+        // A launch restores before any observer of resolutions exists. The
+        // notices of the timeouts just applied are held for the first
+        // observer, not delivered to nobody.
+        if self.gating_resolution_observers.is_empty() {
+            self.gating_notices_held
+                .append(&mut self.gating_notice_queue);
+        } else {
+            self.flush_gating_notices();
+        }
         Ok(())
     }
 
@@ -1315,8 +1323,15 @@ impl MetaRuntimeHandle {
     /// told once the state that records them is written, and the batch
     /// that goes back to the door holds none.
     fn take_gating_notices(&mut self) -> GatingNoticeBatch {
-        let notices = std::mem::take(&mut self.gating_notice_queue);
         let observers = self.gating_resolution_observers.observers();
+        // The notices a restore held go out with the first batch an
+        // observer can receive, ahead of the notices made since.
+        let mut notices = if observers.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.gating_notices_held)
+        };
+        notices.append(&mut self.gating_notice_queue);
         if let Some(ends) = self.gating_ends_told_once_stored.as_ref()
             && ends.take_in_order(&notices, &observers)
         {
@@ -1326,6 +1341,16 @@ impl MetaRuntimeHandle {
             };
         }
         GatingNoticeBatch { notices, observers }
+    }
+
+    /// The notices this owner has for its observers now, the ones a restore
+    /// held for the first observer among them. For the caller that just
+    /// registered an observer under the owner's lock: it delivers the batch
+    /// once it has released the lock. Where the runtime keeps this owner's
+    /// state across restarts the batch holds none: the notices are handed
+    /// over to be told once that state is written, as every end is.
+    pub(crate) fn gating_notices_due(&mut self) -> GatingNoticeBatch {
+        self.take_gating_notices()
     }
 
     fn decide_gating_action_as(
@@ -3499,6 +3524,27 @@ mod withdraw_tests {
             })
             .count();
         assert_eq!(timeouts, 1);
+        assert_eq!(
+            notices.0.lock().unwrap().clone(),
+            vec![(pending_id, false, "timeout_fallback".to_string())]
+        );
+    }
+
+    /// The timeout an owner applies as it restores is told to the observer
+    /// that registers after the restore. A launch restores its gating state
+    /// before any observer exists, so the notice of a request that timed
+    /// out while no launch ran is held for the first observer, which is
+    /// told with the owner's next notices.
+    #[test]
+    fn a_timeout_applied_at_restore_is_told_to_the_observer_that_registers_after_it() {
+        let (state, pending_id) = state_with_a_request_past_its_deadline();
+        let mut live = owner();
+        live.restore_gating_state(state).expect("restores");
+        assert!(live.list_gating_pending().is_empty());
+        let notices = Arc::new(Notices::default());
+        live.register_gating_resolution_observer(notices.clone());
+        // The owner's next operation carries the notice it held.
+        let _ = live.list_gating_pending();
         assert_eq!(
             notices.0.lock().unwrap().clone(),
             vec![(pending_id, false, "timeout_fallback".to_string())]

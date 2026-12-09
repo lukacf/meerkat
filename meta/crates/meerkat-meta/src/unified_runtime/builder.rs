@@ -2539,11 +2539,17 @@ impl UnifiedRuntimeBuilder {
         if self.console_audit_limits.is_some() || self.console_tool_call_audit_limits.is_some() {
             let limits = self.console_audit_limits.unwrap_or_default();
             let tool_call_limits = self.console_tool_call_audit_limits.unwrap_or(limits);
+            // A candidate launch prunes no page of the log, whatever the
+            // bounds: the pages are the authoritative launch's.
+            let prunes = runtime.speaks_for_composition();
             runtime.console_audit = crate::console_audit::ConsoleAuditLog::over(
                 Arc::clone(&runtime.persistent_metadata),
                 limits,
             )
-            .map(|log| Arc::new(log.with_tool_call_limits(tool_call_limits)));
+            .map(|log| {
+                let log = log.with_tool_call_limits(tool_call_limits);
+                Arc::new(if prunes { log } else { log.pruning_nothing() })
+            });
         }
         // Restored before anything can evaluate a gating action.
         if self.keep_gating_state {

@@ -43,6 +43,121 @@ async fn stop_schedule_host(state: &MeerkatMcpState) {
     }
 }
 
+/// Setup must finish before the real deadline admission and archive checks.
+/// The rows below drive the timer explicitly, so this is no wall-clock wait.
+const SETUP_DEADLINE: chrono::Duration = chrono::Duration::hours(1);
+
+/// Take over the host's real schedule store after setup, with its MCP delivery
+/// adapter observing the wait at its deadline. The ordinary host admitted the
+/// wait and armed this timer; stopping it releases its executor lease and keeps
+/// its background passes from observing the deadline ahead of our occurrence.
+async fn driver_at_wait_deadline(
+    state: &MeerkatMcpState,
+    opened: &meerkat::WorkWait,
+    timer: &meerkat::ScheduleId,
+) -> meerkat::ScheduleDriver {
+    stop_schedule_host(state).await;
+    assert!(
+        chrono::Utc::now() < opened.deadline_at,
+        "setup completed before the admitted deadline"
+    );
+    assert_eq!(
+        stored_wait(state, opened).await.status,
+        meerkat::WorkWaitStatus::Waiting,
+        "setup did not already end the wait"
+    );
+    let armed = state
+        .schedule_service
+        .get(timer)
+        .await
+        .expect("the host armed its timer");
+    assert_eq!(
+        armed.trigger,
+        meerkat::TriggerSpec::Once {
+            due_at_utc: opened.deadline_at,
+        },
+        "the real timer was armed for the wait's admitted deadline"
+    );
+    // The wait machine rounds deadlines up to a whole millisecond and
+    // observations down, so observe beyond that boundary, not inside it.
+    let after_deadline = opened.deadline_at + chrono::Duration::milliseconds(1);
+    let session_host = Arc::new(super::McpScheduleTargetAdapter::new(
+        super::McpScheduleContext::from_state(state),
+    ));
+    let adapter = Arc::new(
+        state
+            .schedule_target_adapter(session_host)
+            .with_workgraph_waits_observed_by(
+                Arc::clone(state.workgraph_service.store()),
+                Arc::new(move || after_deadline),
+            ),
+    );
+    meerkat::ScheduleDriver::new(
+        state.schedule_service.clone(),
+        state.schedule_service.store(),
+        adapter.clone(),
+        adapter,
+        state.schedule_owner_id(),
+        meerkat::ScheduleDriverConfig::default(),
+    )
+}
+
+/// Make this timer due through the host's schedule API, then claim and deliver
+/// its new occurrence through the real driver. The observation clock above
+/// controls WorkGraph only: SQLite still judges due-ness with its own clock.
+/// Redefining the trigger supersedes the old pending occurrence; require the
+/// new revision to complete, with the timer's target unchanged.
+async fn complete_timer_occurrence(
+    state: &MeerkatMcpState,
+    driver: &meerkat::ScheduleDriver,
+    timer: &meerkat::ScheduleId,
+) -> meerkat::Occurrence {
+    let before = state
+        .schedule_service
+        .get(timer)
+        .await
+        .expect("read the timer");
+    let due = state
+        .schedule_service
+        .update(
+            timer,
+            meerkat::UpdateScheduleRequest {
+                expected_revision: Some(before.revision),
+                trigger: Some(meerkat::TriggerSpec::Once {
+                    due_at_utc: chrono::Utc::now() - chrono::Duration::seconds(1),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the host makes its timer due");
+    assert_eq!(due.revision.0, before.revision.0 + 1);
+    assert_eq!(due.target, before.target, "the real wait runnable is kept");
+    assert_eq!(
+        due.config.commissioning_agent, before.config.commissioning_agent,
+        "the host's commissioning authority is kept"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            driver.tick_once().await.expect("drive the real timer");
+            let occurrences = state
+                .schedule_service
+                .list_occurrences(timer)
+                .await
+                .expect("the timer's occurrences");
+            if let Some(fired) = occurrences.into_iter().find(|occurrence| {
+                occurrence.schedule_revision == due.revision
+                    && occurrence.phase == meerkat::OccurrencePhase::Completed
+            }) {
+                return fired;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the new timer occurrence completes")
+}
+
 /// Whether the tools offered to the host's own agents over its WorkGraph
 /// service now hold the wait.
 fn wait_is_offered_to_agents(state: &MeerkatMcpState) -> bool {
@@ -480,7 +595,7 @@ async fn a_wake_the_mcp_host_cannot_deliver_stays_owed_under_its_key() {
         &json!({
             "id": item_id,
             "until": "closed",
-            "deadline_at": (chrono::Utc::now() + chrono::Duration::milliseconds(300)).to_rfc3339(),
+            "deadline_at": (chrono::Utc::now() + SETUP_DEADLINE).to_rfc3339(),
             "waiter": { "kind": "session", "session_id": nobody.to_string() },
         }),
     )
@@ -492,42 +607,26 @@ async fn a_wake_the_mcp_host_cannot_deliver_stays_owed_under_its_key() {
             .expect("the receipt names the timer schedule"),
     )
     .expect("timer id");
-
-    let timer_completed = || async {
-        state
-            .schedule_service
-            .list_occurrences(&timer)
-            .await
-            .expect("the timer's occurrences")
-            .iter()
-            .any(|occurrence| occurrence.phase == meerkat::OccurrencePhase::Completed)
-    };
+    let opened: meerkat::WorkWait =
+        serde_json::from_value(receipt["wait"].clone()).expect("the receipt's wait");
+    let driver = driver_at_wait_deadline(&state, &opened, &timer).await;
+    let first = complete_timer_occurrence(&state, &driver, &timer).await;
     let waits = meerkat::WorkWaitHost::new(Arc::clone(state.workgraph_service.store()));
-    let mut owed = Vec::new();
-    for _ in 0..1500 {
-        owed = waits
-            .owed_wakes(None, 10)
-            .await
-            .expect("the owed wakes")
-            .wakes;
-        if !owed.is_empty() && timer_completed().await {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let owed = waits
+        .owed_wakes(None, 10)
+        .await
+        .expect("the owed wakes")
+        .wakes;
     assert_eq!(
         owed.len(),
         1,
         "the timed-out wait owes its waiter one wake: {owed:?}"
     );
     let key = owed[0].wake.wake_key.clone();
-    assert!(
-        timer_completed().await,
-        "the timer's run completed: an undelivered wake does not fail it"
-    );
-
-    // The host delivers again and again; the wake stays owed, the same one.
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    // A second completed occurrence proves another delivery pass happened.
+    // The undelivered wake must stay owed under the same key.
+    let second = complete_timer_occurrence(&state, &driver, &timer).await;
+    assert_ne!(first.occurrence_id, second.occurrence_id);
     let later = waits
         .owed_wakes(None, 10)
         .await
@@ -535,7 +634,10 @@ async fn a_wake_the_mcp_host_cannot_deliver_stays_owed_under_its_key() {
         .wakes;
     assert_eq!(later.len(), 1, "nothing is lost: {later:?}");
     assert_eq!(later[0].wake.wake_key, key, "the same wake under its key");
-    stop_schedule_host(&state).await;
+    driver
+        .release_executor_lease()
+        .await
+        .expect("release the fixture's firing lease");
 }
 
 /// A waiter that is durably gone: a session of the host's own agent opens a
@@ -547,7 +649,7 @@ async fn a_wake_the_mcp_host_cannot_deliver_stays_owed_under_its_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_wake_of_a_waiter_archived_before_the_deadline_ends_on_the_mcp_host() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let scripted = WaitingLlmClient::new(chrono::Duration::seconds(4));
+    let scripted = WaitingLlmClient::new(SETUP_DEADLINE);
     let state = host_state(&temp, scripted.clone()).await;
     let item_id = open_item(&state).await;
     scripted.wait_for(&item_id);
@@ -584,6 +686,12 @@ async fn the_wake_of_a_waiter_archived_before_the_deadline_ends_on_the_mcp_host(
     .expect("the receipt");
     let opened: meerkat::WorkWait =
         serde_json::from_value(receipt["wait"].clone()).expect("the receipt's wait");
+    let timer = meerkat::ScheduleId::parse(
+        receipt["timer_schedule_id"]
+            .as_str()
+            .expect("the receipt names the timer schedule"),
+    )
+    .expect("timer id");
 
     handle_tools_call(
         &state,
@@ -592,10 +700,21 @@ async fn the_wake_of_a_waiter_archived_before_the_deadline_ends_on_the_mcp_host(
     )
     .await
     .expect("the session is archived");
+    assert!(matches!(
+        super::wake_session_standing_once(
+            &state,
+            &meerkat::SessionId::parse(&session_id).expect("session id"),
+        )
+        .await
+        .expect("the host observes the durable archive"),
+        meerkat::surface::WakeSessionStanding::Ended { .. }
+    ));
     assert!(
         chrono::Utc::now() < opened.deadline_at,
         "the session was archived before the wait's deadline"
     );
+    let driver = driver_at_wait_deadline(&state, &opened, &timer).await;
+    complete_timer_occurrence(&state, &driver, &timer).await;
 
     let waits = meerkat::WorkWaitHost::new(Arc::clone(state.workgraph_service.store()));
     let waiter_wake = || async {
@@ -606,14 +725,7 @@ async fn the_wake_of_a_waiter_archived_before_the_deadline_ends_on_the_mcp_host(
             .expect("the wait is stored")
             .wake_state(meerkat::WorkWaitWakeRecipientKind::Waiter)
     };
-    let mut wake = waiter_wake().await;
-    for _ in 0..600 {
-        if wake == meerkat::WorkWaitWakeState::Undeliverable {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        wake = waiter_wake().await;
-    }
+    let wake = waiter_wake().await;
     let owed = waits
         .owed_wakes(None, 10)
         .await
@@ -637,7 +749,10 @@ async fn the_wake_of_a_waiter_archived_before_the_deadline_ends_on_the_mcp_host(
         0,
         "the archived session gets no turn"
     );
-    stop_schedule_host(&state).await;
+    driver
+        .release_executor_lease()
+        .await
+        .expect("release the fixture's firing lease");
 }
 
 /// Ask `meerkat_help` a question on `state`; returns the help session it

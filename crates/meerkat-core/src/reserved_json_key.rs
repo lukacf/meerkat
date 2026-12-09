@@ -88,6 +88,14 @@ impl JsonEntryFault {
         crate::tool_arguments_refusal::value_entry_fault(value)
     }
 
+    /// In a JSON value that is kept `enclosing` arrays or objects deep, so
+    /// that it is counted as it is kept: a value that is one entry of a
+    /// map stands one level down. The depth that is compared is the
+    /// value's own nesting and those levels.
+    pub fn in_json_value_kept_under(value: &Value, enclosing: usize) -> Option<Self> {
+        crate::tool_arguments_refusal::value_entry_fault_under(value, enclosing)
+    }
+
     /// In a typed value as it would be written as JSON text, so that every
     /// free value it holds is walked without a list of its members, and the
     /// depth is that of the whole written document. A value that cannot be
@@ -210,8 +218,9 @@ impl JsonEntryWalk {
 /// canonical form. Data in which an object uses a reserved key is not read
 /// back as it was written, and some such data cannot be written in that
 /// form at all; data nested deeper than [`MAX_JSON_NESTING`] may be written
-/// into a message that cannot be read back. A tool that a host writes can
-/// hand over such data.
+/// into a message that cannot be read back. The host data of a result is
+/// kept with it as free values, never shown to a model, and the same holds
+/// for it. A tool that a host writes can hand over such data.
 /// The tool has run by the time its result is seen, so its call is answered
 /// with a tool error that says the result was not kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,12 +229,16 @@ pub(crate) enum UnkeptToolResult {
     Fault(JsonEntryFault),
     /// Its structured data cannot be written in the canonical form.
     NotWritable,
+    /// Its host data uses a reserved key or nests too deep. The depth is
+    /// that of the host data as it is written, the map that holds it
+    /// included.
+    HostData(JsonEntryFault),
 }
 
 impl UnkeptToolResult {
     /// What keeps `result` from being kept, where something does.
     pub(crate) fn of(result: &crate::types::ToolResult) -> Option<Self> {
-        result.content.iter().find_map(|block| {
+        let structured = result.content.iter().find_map(|block| {
             let data = block.structured_data()?;
             if let Some(fault) = JsonEntryFault::in_json_text(data.get()) {
                 return Some(Self::Fault(fault));
@@ -233,12 +246,36 @@ impl UnkeptToolResult {
             crate::types::canonicalize_raw_json(data)
                 .is_err()
                 .then_some(Self::NotWritable)
-        })
+        });
+        if structured.is_some() || result.host_metadata.is_empty() {
+            return structured;
+        }
+        JsonEntryFault::in_serialized(&result.host_metadata).map(Self::HostData)
     }
 
     /// The tool error that answers the call in the result's place.
     pub(crate) fn into_tool_error(self) -> crate::error::ToolError {
         crate::error::ToolError::Other(self.to_string())
+    }
+
+    /// `result` as a session keeps it: itself, or, where something keeps
+    /// it from being kept, the tool error that answers its call in its
+    /// place, under the same call id and with its settlement failures.
+    pub(crate) fn kept_or_tool_error(
+        mut result: crate::types::ToolResult,
+    ) -> crate::types::ToolResult {
+        let Some(unkept) = Self::of(&result) else {
+            return result;
+        };
+        let tool_use_id = result.tool_use_id.clone();
+        let settlement_failures = std::mem::take(&mut result.settlement_failures);
+        crate::ops::terminal_tool_outcome_for_error(
+            tool_use_id,
+            unkept
+                .into_tool_error()
+                .with_settlement_failures(settlement_failures),
+        )
+        .result
     }
 }
 
@@ -253,6 +290,11 @@ impl fmt::Display for UnkeptToolResult {
             Self::NotWritable => f.write_str(
                 "Tool result was not kept: its structured data cannot be written as the JSON a \
                  session keeps. This does not undo any entered tool execution.",
+            ),
+            Self::HostData(fault) => write!(
+                f,
+                "Tool result was not kept: its host data uses {fault}. This does not undo any \
+                 entered tool execution."
             ),
         }
     }
@@ -496,6 +538,51 @@ mod tests {
                 free: at,
             }),
             Some(JsonEntryFault::NestedTooDeep)
+        );
+    }
+
+    /// A value that is kept some levels down is counted with those levels:
+    /// kept as one entry of a map, a value one level under the bound is the
+    /// deepest that is taken, and it is the same answer the map as written
+    /// gets. With no levels around it the answer is the value's own. A
+    /// reserved key is found whatever the levels.
+    #[test]
+    fn a_value_kept_under_other_levels_is_counted_with_them() {
+        let under: Value =
+            serde_json::from_str(&arrays(MAX_JSON_NESTING - 1)).expect("the text parses");
+        let at: Value = serde_json::from_str(&arrays(MAX_JSON_NESTING)).expect("the text parses");
+
+        assert_eq!(JsonEntryFault::in_json_value_kept_under(&at, 0), None);
+        assert_eq!(JsonEntryFault::in_json_value_kept_under(&under, 1), None);
+        assert_eq!(
+            JsonEntryFault::in_json_value_kept_under(&at, 1),
+            Some(JsonEntryFault::NestedTooDeep)
+        );
+        assert_eq!(
+            JsonEntryFault::in_json_value_kept_under(&under, 2),
+            Some(JsonEntryFault::NestedTooDeep)
+        );
+        // A value with no array or object adds no level of its own.
+        assert_eq!(
+            JsonEntryFault::in_json_value_kept_under(
+                &serde_json::json!("text"),
+                MAX_JSON_NESTING + 5
+            ),
+            None
+        );
+
+        // The same answers as for the map as it is written.
+        for (value, fault) in [(under, None), (at, Some(JsonEntryFault::NestedTooDeep))] {
+            let mut kept = serde_json::Map::new();
+            kept.insert("entry".to_string(), value.clone());
+            assert_eq!(JsonEntryFault::in_serialized(&kept), fault);
+            assert_eq!(JsonEntryFault::in_json_value_kept_under(&value, 1), fault);
+        }
+
+        let keyed = serde_json::json!({ "a": [{ "$serde_json::private::RawValue": 1 }] });
+        assert_eq!(
+            JsonEntryFault::in_json_value_kept_under(&keyed, 3),
+            Some(JsonEntryFault::ReservedKey)
         );
     }
 

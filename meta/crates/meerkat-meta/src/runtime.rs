@@ -1374,6 +1374,10 @@ impl GatingResolutionObservers {
     pub(crate) fn observers(&self) -> Vec<Arc<dyn GatingResolutionObserver>> {
         self.0.clone()
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// Resolution notices produced by one owner operation, with the observers
@@ -1585,6 +1589,10 @@ pub struct MetaRuntimeHandle {
     gating_ends_told_once_stored: Option<Arc<crate::gating_persistence::EndsToldOnceStored>>,
     /// Notices queued by the current operation; delivered when it finishes.
     gating_notice_queue: Vec<GatingResolutionNotice>,
+    /// The notices of the timeouts a restore applied while no observer was
+    /// registered, held for the first observer. At most one per request the
+    /// restored state held pending.
+    gating_notices_held: Vec<GatingResolutionNotice>,
     gating_escalation_routes: GatingEscalationRoutes,
     /// Wakes live readers when the audit changes. Carries no data.
     gating_changes: tokio::sync::broadcast::Sender<()>,

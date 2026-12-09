@@ -546,10 +546,13 @@ The blob file bridge tools are registered only when the session has a blob store
 Custom tools can return text, image, or structured content through
 `ToolResult::with_blocks(...)`. Video tool results are rejected, and
 `SkillContext` is reserved for the runtime skill-injection path. A result
-whose structured data uses an object key that begins with
-`$serde_json::private::`, a namespace the JSON layer keeps for itself, or
-that cannot be written as JSON, is not kept: the tool has run, and its call
-is answered to the model with a tool error that says so.
+whose structured data or host data (`ToolResult::host_metadata`) uses an
+object key that begins with `$serde_json::private::`, a namespace the JSON
+layer keeps for itself, or nests arrays and objects more than 96 deep, and
+a result whose structured data cannot be written as JSON, is not kept: the
+tool has run, and its call is answered to the model with a tool error that
+says so. A callback tool's result, handed to a suspended turn, is held to
+the same rule where it is staged and where it is applied.
 
 ## Image generation
 

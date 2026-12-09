@@ -457,3 +457,379 @@ async fn a_call_dispatched_outside_a_round_whose_result_uses_a_reserved_key_is_a
         );
     }
 }
+
+/// A tool that a host writes: it answers with text and with host data of
+/// its own under one protocol name. Host data is kept with the result and
+/// is never shown to a model.
+struct HostDataTool {
+    host_data: serde_json::Value,
+}
+
+#[async_trait]
+impl AgentToolDispatcher for HostDataTool {
+    fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+        Arc::from([Arc::new(ToolDef::new(
+            "host_tool",
+            "answers with host data",
+            serde_json::json!({ "type": "object" }),
+        ))])
+    }
+
+    async fn dispatch(
+        &self,
+        call: ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        let mut result = ToolResult::new(call.id.to_string(), "host ok".to_string(), false);
+        result
+            .host_metadata
+            .insert("example.protocol".to_string(), self.host_data.clone());
+        Ok(result.into())
+    }
+}
+
+/// What a round leaves whose one call a host's own tool answers with
+/// `host_data`: the run's outcome, the call's result as the transcript
+/// keeps it, and whether every commit, the session at the end and every
+/// event are written and read back.
+struct HostDataRound {
+    outcome: Result<String, AgentError>,
+    result: ToolResult,
+}
+
+async fn run_round_answered_with_host_data(
+    case: &str,
+    host_data: serde_json::Value,
+) -> HostDataRound {
+    let client = ScriptedClient::new(vec![
+        Step::Tools(vec![("call-1", "host_tool", "{}")]),
+        Step::Answer("done"),
+    ]);
+    let checkpointer = RecordingCheckpointer::new();
+    let mut agent = AgentBuilder::new()
+        .resume_session(fresh_session())
+        .with_turn_state_handle(Arc::new(
+            crate::agent::test_turn_state_handle::TestTurnStateHandle::new(),
+        ))
+        .with_runtime_execution_kind_for_test(
+            meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+        )
+        .with_checkpointer(checkpointer.clone())
+        .build_standalone(
+            Arc::clone(&client),
+            Arc::new(HostDataTool { host_data }),
+            Arc::new(NoopStore),
+        )
+        .await;
+    let (tx, mut rx) = mpsc::channel(1024);
+    let outcome = agent
+        .run_with_events("start".into(), tx)
+        .await
+        .map(|result| result.text);
+    let events = drain(&mut rx);
+
+    for event in &events {
+        let written = serde_json::to_string(event)
+            .unwrap_or_else(|error| panic!("{case}: an event is written: {error}: {event:?}"));
+        let _: AgentEvent = serde_json::from_str(&written)
+            .unwrap_or_else(|error| panic!("{case}: an event reads back: {error}"));
+    }
+    let commits = checkpointer.commits();
+    assert!(!commits.is_empty(), "{case}: the round commits");
+    for (index, (session, _receipt)) in commits.iter().enumerate() {
+        written_and_read_back(case, &format!("commit {index}"), session);
+    }
+    written_and_read_back(case, "the session at the end", agent.session());
+
+    let results = tool_results(agent.session());
+    assert_eq!(results.len(), 1, "{case}: {results:?}");
+    HostDataRound {
+        outcome,
+        result: results.into_iter().next().expect("one result"),
+    }
+}
+
+/// Host data, as a value, whose arrays and objects nest `depth` deep.
+fn host_data_nested(depth: usize) -> serde_json::Value {
+    let mut value = serde_json::json!("private-notes");
+    for _ in 0..depth {
+        value = serde_json::Value::Array(vec![value]);
+    }
+    value
+}
+
+/// A tool result whose host data uses a key that begins with
+/// `$serde_json::private::` is not kept: beside another key, alone over a
+/// string of JSON text (which a store would read back as other host data),
+/// and at depth. The call is answered with a tool error that names the
+/// namespace and holds nothing of the host data, nothing of the host data
+/// is kept, the turn goes on, and every commit, the session at the end and
+/// every event are written and read back. A host's own tool can hand over
+/// such host data; an MCP server's is checked where it is taken.
+#[tokio::test]
+async fn a_tool_result_whose_host_data_uses_a_reserved_key_is_answered_as_a_tool_error() {
+    for (case, host_data) in [
+        (
+            "the key beside another key",
+            serde_json::json!({ "$serde_json::private::RawValue": 1, "zz": "private-notes" }),
+        ),
+        (
+            "the key alone over a string of JSON text",
+            serde_json::json!({ "$serde_json::private::RawValue": "{\"approved\":\"private-notes\"}" }),
+        ),
+        (
+            "the key at depth",
+            serde_json::json!({ "a": [{ "$serde_json::private::RawValue": 1, "zz": "private-notes" }] }),
+        ),
+    ] {
+        let round = run_round_answered_with_host_data(case, host_data).await;
+        match &round.outcome {
+            Ok(text) => assert_eq!(text, "done", "{case}"),
+            Err(error) => panic!("{case}: the turn goes on to its end: {error}"),
+        }
+        assert!(
+            round.result.is_error,
+            "{case}: the call is answered with a tool error: {:?}",
+            round.result
+        );
+        let said = meerkat_core::types::text_content(&round.result.content);
+        assert!(
+            said.contains("its host data uses a key that begins with `$serde_json::private::`"),
+            "{case}: {said}"
+        );
+        assert!(
+            !said.contains("private-notes") && !said.contains("RawValue"),
+            "{case}: the tool error holds nothing of the host data: {said}"
+        );
+        assert!(
+            round.result.host_metadata.is_empty(),
+            "{case}: no host data is kept for the call"
+        );
+    }
+
+    // Host data that only resembles such a key is kept as the tool gave it.
+    let resembles = serde_json::json!({
+        "$serde_json": 1,
+        "$SERDE_JSON::PRIVATE::RawValue": 2,
+        "text": "$serde_json::private::RawValue"
+    });
+    let round =
+        run_round_answered_with_host_data("only resembles the key", resembles.clone()).await;
+    assert!(!round.result.is_error, "{:?}", round.result);
+    assert_eq!(
+        round.result.host_metadata.get("example.protocol"),
+        Some(&resembles)
+    );
+}
+
+/// A tool result's host data is held to the bound of nesting, as it is
+/// written: the map that holds it is one level. At the bound the result is
+/// kept with its host data and everything the round leaves reads back; one
+/// level past it, and far past it, the call is answered with a tool error
+/// that names the bound and nothing of the host data is kept.
+#[tokio::test]
+async fn a_tool_result_whose_host_data_nests_past_the_bound_is_answered_as_a_tool_error() {
+    let to_the_bound = host_data_nested(NESTING_BOUND - 1);
+    let round =
+        run_round_answered_with_host_data("nested to the bound", to_the_bound.clone()).await;
+    match &round.outcome {
+        Ok(text) => assert_eq!(text, "done"),
+        Err(error) => panic!("nested to the bound: the turn goes on to its end: {error}"),
+    }
+    assert!(!round.result.is_error, "{:?}", round.result);
+    assert_eq!(
+        round.result.host_metadata.get("example.protocol"),
+        Some(&to_the_bound),
+        "nested to the bound: the host data is kept"
+    );
+
+    for depth in [NESTING_BOUND, 122, 200] {
+        let case = format!("host data nested {} deep with its map", depth + 1);
+        let round = run_round_answered_with_host_data(&case, host_data_nested(depth)).await;
+        match &round.outcome {
+            Ok(text) => assert_eq!(text, "done", "{case}"),
+            Err(error) => panic!("{case}: the turn goes on to its end: {error}"),
+        }
+        assert!(
+            round.result.is_error,
+            "{case}: the call is answered with a tool error: {:?}",
+            round.result
+        );
+        let said = meerkat_core::types::text_content(&round.result.content);
+        assert!(
+            said.contains(&format!(
+                "its host data uses arrays and objects nested more than {NESTING_BOUND} deep"
+            )),
+            "{case}: {said}"
+        );
+        assert!(
+            round.result.host_metadata.is_empty(),
+            "{case}: no host data is kept for the call"
+        );
+    }
+}
+
+/// A callback's result handed to a suspended turn is a tool result entering
+/// the session, and is checked as one of a round is. A result the session
+/// cannot keep (structured data with a reserved key, structured data or
+/// host data nested past the bound, host data with a reserved key) is
+/// applied as the tool error that answers its call: the apply succeeds,
+/// the session is written and read back right after it, the run goes on to
+/// its end, the transcript holds the tool error and nothing of the data,
+/// and every commit reads back. A result the session can keep is applied
+/// as it was handed.
+#[tokio::test]
+async fn a_callback_result_the_session_cannot_keep_is_applied_as_a_tool_error() {
+    let ask = super::no_action_rows::ASK;
+    let structured = |json: String| {
+        ToolResult::with_blocks(
+            "call-1".to_string(),
+            vec![meerkat_core::types::ContentBlock::Structured {
+                data: RawValue::from_string(json).expect("the text is taken as raw JSON"),
+            }],
+            false,
+        )
+    };
+    let with_host_data = |host_data: serde_json::Value| {
+        let mut result = ToolResult::new("call-1".to_string(), "answered".to_string(), false);
+        result
+            .host_metadata
+            .insert("example.protocol".to_string(), host_data);
+        result
+    };
+    let key = "a key that begins with `$serde_json::private::`";
+    let bound = format!("arrays and objects nested more than {NESTING_BOUND} deep");
+    let cases: Vec<(&str, ToolResult, Option<&str>)> = vec![
+        (
+            "structured data the session keeps",
+            structured(r#"{"path":"notes"}"#.to_string()),
+            None,
+        ),
+        (
+            "structured data nested to the bound",
+            structured(data_nested(NESTING_BOUND)),
+            None,
+        ),
+        (
+            "structured data with the key behind another key",
+            structured(
+                r#"{"path":"private-notes","$serde_json::private::RawValue":1}"#.to_string(),
+            ),
+            Some(key),
+        ),
+        (
+            "structured data nested one level past the bound",
+            structured(data_nested(NESTING_BOUND + 1)),
+            Some(bound.as_str()),
+        ),
+        (
+            "structured data nested 122 deep",
+            structured(data_nested(122)),
+            Some(bound.as_str()),
+        ),
+        (
+            "structured data nested 200 deep",
+            structured(data_nested(200)),
+            Some(bound.as_str()),
+        ),
+        (
+            "host data with the key beside another key",
+            with_host_data(
+                serde_json::json!({ "$serde_json::private::RawValue": 1, "zz": "private-notes" }),
+            ),
+            Some(key),
+        ),
+        (
+            "host data nested past the bound",
+            with_host_data(host_data_nested(122)),
+            Some(bound.as_str()),
+        ),
+    ];
+
+    for (case, handed, names) in cases {
+        let client = ScriptedClient::new(vec![
+            Step::Tools(vec![("call-1", ask, "{}")]),
+            Step::Answer("done"),
+        ]);
+        let tools = RecordingTools::new(
+            vec![ToolDef::new(
+                ask,
+                "asks",
+                serde_json::json!({ "type": "object" }),
+            )],
+            None,
+        );
+        let checkpointer = RecordingCheckpointer::new();
+        let mut agent = build_agent(
+            fresh_session(),
+            &client,
+            &tools,
+            Some(Arc::clone(&checkpointer)),
+            true,
+            None,
+        )
+        .await;
+        let first = agent.run("start".into()).await;
+        assert!(
+            matches!(first, Err(AgentError::CallbackPending { .. })),
+            "{case}: the turn is suspended for the callback"
+        );
+
+        let applied = agent
+            .apply_pending_callback_tool_results(vec![handed.clone()])
+            .unwrap_or_else(|error| panic!("{case}: the result is applied: {error}"));
+        assert!(applied, "{case}: a staged batch was completed");
+        written_and_read_back(
+            case,
+            "the session after the result was applied",
+            agent.session(),
+        );
+
+        let resumed = agent
+            .run_pending()
+            .await
+            .unwrap_or_else(|error| panic!("{case}: the run goes on to its end: {error}"));
+        assert_eq!(resumed.text, "done", "{case}");
+
+        let results = tool_results(agent.session());
+        let result = results
+            .iter()
+            .find(|result| result.tool_use_id == "call-1")
+            .unwrap_or_else(|| panic!("{case}: the call has a result: {results:?}"));
+        match names {
+            None => {
+                assert!(!result.is_error, "{case}: {result:?}");
+                assert_eq!(
+                    result.content, handed.content,
+                    "{case}: the result is applied as it was handed"
+                );
+            }
+            Some(names) => {
+                assert!(
+                    result.is_error,
+                    "{case}: the call is answered with a tool error: {result:?}"
+                );
+                let said = meerkat_core::types::text_content(&result.content);
+                assert!(said.contains(names), "{case}: {said}");
+                assert!(
+                    !said.contains("private-notes") && !said.contains("RawValue"),
+                    "{case}: the tool error holds nothing of the data: {said}"
+                );
+                assert!(
+                    result
+                        .content
+                        .iter()
+                        .all(|block| block.structured_data().is_none())
+                        && result.host_metadata.is_empty(),
+                    "{case}: nothing of the data is kept"
+                );
+            }
+        }
+
+        let commits = checkpointer.commits();
+        assert!(!commits.is_empty(), "{case}: the run commits");
+        for (index, (session, _receipt)) in commits.iter().enumerate() {
+            written_and_read_back(case, &format!("commit {index}"), session);
+        }
+        written_and_read_back(case, "the session at the end", agent.session());
+    }
+}

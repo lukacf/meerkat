@@ -103,6 +103,25 @@ impl GatewayPeerKeys {
         Ok(keys)
     }
 
+    /// Load the keypair from `<state_dir>/peer_key.ed25519` when the file
+    /// is there, and mint none when it is not: `Ok(None)`. For a launch
+    /// that writes nothing to its state directory.
+    ///
+    /// An installation that recorded host pairings and holds no key
+    /// refuses ([`GatewayPeerKeyError::EnrolledWithoutKey`]), as
+    /// [`load_or_create`](Self::load_or_create) does.
+    pub fn load_if_present(state_dir: &Path) -> Result<Option<Self>, GatewayPeerKeyError> {
+        let key_path = state_dir.join(KEY_FILE_NAME);
+        if key_path.exists() {
+            return Self::load_existing(state_dir).map(Some);
+        }
+        let pairings = state_dir.join(crate::runtime::remote_host::HOST_PAIRING_FILE_NAME);
+        if pairings.exists() {
+            return Err(GatewayPeerKeyError::EnrolledWithoutKey { path: key_path });
+        }
+        Ok(None)
+    }
+
     /// Mint a fresh keypair held in memory only.
     ///
     /// Intended for tests and gateway profiles that do not own a state

@@ -285,6 +285,7 @@ tests = [
     "agent::state::tests::generic_fatal_llm_failure_uses_machine_terminal_cause_and_preserves_detail",
     "agent::state::tests::governed_authorization::a_compaction_summary_rebuilds_after_a_stale_read_whose_change_completed",
     "agent::state::tests::governed_authorization::a_compaction_summary_waits_out_an_owner_change_in_progress",
+    "agent::state::tests::governed_authorization::a_consented_retained_attempt_whose_result_uses_a_reserved_key_is_not_kept",
     "agent::state::tests::governed_authorization::a_controller_request_carries_no_session_reasoning_effort_level",
     "agent::state::tests::governed_authorization::a_controller_summary_carries_no_session_reasoning_effort_level",
     "agent::state::tests::governed_authorization::a_declaration_in_a_consented_retained_attempt_is_refused_typed",

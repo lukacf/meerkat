@@ -2066,9 +2066,10 @@ Nested output lookups also depend on the producer step's `output_format`:
 | Both omitted | `text` |
 
 A `json` output in which an object uses a key that begins with
-`$serde_json::private::`, a namespace the JSON layer keeps for itself, is the
-step's malformed-output fault, as output that is no JSON is: the step fails
-closed and the run record keeps nothing of that output as a value.
+`$serde_json::private::`, a namespace the JSON layer keeps for itself, or
+whose arrays and objects nest more than 96 deep, is the step's
+malformed-output fault, as output that is no JSON is: the step fails closed
+and the run record keeps nothing of that output as a value.
 
 An explicit format always wins over the schema-aware default. A profile's
 `output_schema` constrains the member's structured response; it does not

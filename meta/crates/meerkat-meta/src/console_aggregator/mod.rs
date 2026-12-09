@@ -2208,6 +2208,21 @@ impl MetaConsoleAggregator {
             .map_or(Ok(()), Err)
     }
 
+    /// As [`Self::project_runtime_events`], with the answers told one commit
+    /// at a time: `answered` gets one result for each event of a commit, in
+    /// the events' order, when that commit ended. A caller that stops
+    /// waiting knows what was answered until then.
+    pub(crate) async fn project_runtime_events_by_commit(
+        &self,
+        runtime_key: &str,
+        events: Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>,
+        mut answered: impl FnMut(Vec<ConsoleLogResult<()>>) + Send,
+    ) {
+        for commit in commits_of(events) {
+            answered(project_console_event_commit(self.inner.clone(), runtime_key, commit).await);
+        }
+    }
+
     /// Register the console events of the mob `mob`, a mob the host serves
     /// beside its default mob, with this projector: from here on each event
     /// of `console_events` (that mob's own store) is a frame of the console

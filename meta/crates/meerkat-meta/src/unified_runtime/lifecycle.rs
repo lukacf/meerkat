@@ -153,6 +153,61 @@ async fn rediscover_steps(
     Ok(Some(RediscoverReport { spawned, edges }))
 }
 
+/// What a shutdown's hand-over of console events left
+/// ([`UnifiedRuntime::drain_terminal_events_after_stop`]).
+#[derive(Default)]
+struct ConsoleHandOver {
+    /// How many events the hand-over set out to hand to the console log,
+    /// once it read them: the last event the log holds, where the event
+    /// store still keeps it, and those after it.
+    listed: Option<usize>,
+    /// How many of them the log answered for.
+    answered: usize,
+    /// How many of those the log refused.
+    refused: usize,
+    /// The events the log had not reached when the event drain window
+    /// ended ([`ConsoleHandOver::cut_short`]).
+    unreached: usize,
+    /// Events left the event store's retained window before the log held
+    /// them: how many is not known.
+    lost_before_retained: bool,
+}
+
+impl ConsoleHandOver {
+    /// The window ended before the hand-over did. `behind` is how many of
+    /// the events the event store keeps come after the last one the log
+    /// holds, where the log could say.
+    ///
+    /// The events the hand-over listed and the log did not answer for
+    /// were not stored by it. The live projection stores beside it: where
+    /// it is ahead, the log's own position is further on, and where it is
+    /// behind, the position it records is behind the hand-over's. Each
+    /// count is an upper bound of what was left, so the smaller one is
+    /// taken. A hand-over that never read its events knows the log's
+    /// position alone.
+    fn cut_short(&mut self, behind: Option<usize>) {
+        let unanswered = self
+            .listed
+            .map(|listed| listed.saturating_sub(self.answered));
+        self.unreached = match (unanswered, behind) {
+            (Some(unanswered), Some(behind)) => unanswered.min(behind),
+            (Some(count), None) | (None, Some(count)) => count,
+            (None, None) => 0,
+        };
+    }
+
+    /// How many console events the shutdown left unwritten, as far as it
+    /// can count them.
+    fn left(&self) -> usize {
+        self.refused + self.unreached
+    }
+
+    /// Whether the shutdown left console events unwritten.
+    fn left_events(&self) -> bool {
+        self.left() > 0 || self.lost_before_retained
+    }
+}
+
 impl UnifiedRuntime {
     /// Reset the mob and re-run discovery + edge reconciliation.
     ///
@@ -474,7 +529,7 @@ impl UnifiedRuntime {
             }
         });
         let (drain_result, ()) = tokio::join!(event_drain, lifecycle_projection_stop);
-        let drain = ShutdownDrainReport {
+        let mut drain = ShutdownDrainReport {
             drained_count,
             timed_out: drain_result.is_err(),
             drain_duration_ms: drain_start.elapsed().as_millis() as u64,
@@ -564,9 +619,18 @@ impl UnifiedRuntime {
         // drained, so the run's terminal reaches the router only now. Drain
         // once more and make the console frames durable before the router
         // closes and the live projection detaches, or a turn the shutdown
-        // interrupted never gets its terminal frame.
-        self.drain_terminal_events_after_stop(drain_deadline, console_drain_position)
+        // interrupted never gets its terminal frame. The same hand-over
+        // stores what still waited for the live projection when the
+        // shutdown began.
+        let console_hand_over = self
+            .drain_terminal_events_after_stop(drain_deadline, console_drain_position)
             .await;
+        // The event drain covers the console events: a shutdown that left
+        // some of them unwritten did not end its drain inside the window,
+        // and its cleanup is not complete.
+        if console_hand_over.left_events() {
+            drain.timed_out = true;
+        }
 
         // Phase 3: Close event router
         self.close_event_router().await;
@@ -634,15 +698,23 @@ impl UnifiedRuntime {
     }
 
     /// Shutdown's post-stop drain: at most two drain passes 50 ms apart, as
-    /// in Phase 1, then the console projection of every event this
-    /// shutdown's drains appended after `console_drain_position`, all
-    /// within `deadline`. Projection dedupes on the source event id, so
-    /// frames the live projection already wrote are not written twice.
+    /// in Phase 1, then the console projection of every event the console
+    /// log does not hold yet, all within `deadline`: the events that
+    /// still waited for the live projection when the shutdown began, and
+    /// the events this shutdown's drains appended. Projection dedupes on
+    /// the source event id, so frames the live projection already wrote
+    /// are not written twice, and it stores the events in commits of
+    /// several, so a commit in flight when the window ends still lands.
+    ///
+    /// Answers what the hand-over left ([`ConsoleHandOver`]), and says in
+    /// one warning how many events it left and why: the window ended, or
+    /// the log refused them.
     async fn drain_terminal_events_after_stop(
         &self,
         deadline: tokio::time::Instant,
         console_drain_position: Option<String>,
-    ) {
+    ) -> ConsoleHandOver {
+        let mut hand_over = ConsoleHandOver::default();
         let drained = tokio::time::timeout_at(deadline, async {
             for pass in 0..2 {
                 if pass > 0 {
@@ -657,33 +729,123 @@ impl UnifiedRuntime {
             let Some(projection) = self.console_projection.get() else {
                 return;
             };
-            let events = match self
-                .console_events
-                .replay_all(console_drain_position.as_deref())
-                .await
-            {
-                Ok(events) => events,
-                // The position aged out of the replay buffer: project all
-                // the buffer still holds.
-                Err(_) => self
-                    .console_events
-                    .replay_all(None)
-                    .await
-                    .unwrap_or_default(),
-            };
-            if let Err(error) = projection.project_runtime_events("default", events).await {
-                tracing::warn!(
-                    %error,
-                    "shutdown could not persist every console frame of its final drain"
-                );
-            }
+            let events = self
+                .console_events_the_log_lacks(
+                    projection,
+                    console_drain_position.as_deref(),
+                    &mut hand_over,
+                )
+                .await;
+            hand_over.listed = Some(events.len());
+            // The answers are counted commit by commit: a window that
+            // ends in the middle leaves what was answered until then.
+            projection
+                .project_runtime_events_by_commit("default", events, |answers| {
+                    hand_over.answered += answers.len();
+                    for error in answers.into_iter().filter_map(Result::err) {
+                        if hand_over.refused == 0 {
+                            tracing::warn!(
+                                %error,
+                                "shutdown could not persist every console frame of its final drain"
+                            );
+                        }
+                        hand_over.refused += 1;
+                    }
+                })
+                .await;
         })
         .await;
         if drained.is_err() {
             tracing::warn!(
                 "shutdown's post-stop event drain reached the end of the event drain window"
             );
+            let behind = match self.console_projection.get() {
+                Some(projection) => self.console_events_after_the_log(projection).await,
+                None => Some(0),
+            };
+            hand_over.cut_short(behind);
         }
+        if hand_over.unreached > 0 {
+            tracing::warn!(
+                events_left = hand_over.left(),
+                "shutdown left console events unwritten: its event drain window ended before \
+                 the console log held them"
+            );
+        } else if hand_over.refused > 0 {
+            tracing::warn!(
+                events_left = hand_over.left(),
+                "shutdown left console events unwritten: the console log refused them"
+            );
+        }
+        if hand_over.lost_before_retained {
+            tracing::warn!(
+                retained = super::console_events::ALL_EVENTS_REPLAY_CAP,
+                "shutdown could not write the console events that left the retained window \
+                 before the console log held them"
+            );
+        }
+        hand_over
+    }
+
+    /// The console events the console log does not hold yet, oldest
+    /// first: the events the runtime's event store retains from the last
+    /// one the log holds for this runtime (that one included: the
+    /// projection finds it stored, or stores a frame of it the log
+    /// refused before). Where the log holds none, every retained event.
+    /// Where the last event the log holds is no longer retained, every
+    /// retained event as well, and `hand_over` learns whether events
+    /// between the two were never written
+    /// ([`RetainedFrom`](super::console_events::RetainedFrom)). Where the
+    /// log cannot say what it holds, the events from `shutdown_position`,
+    /// the position the shutdown took at its start, and nothing is said
+    /// to be lost.
+    async fn console_events_the_log_lacks(
+        &self,
+        projection: &crate::console_aggregator::MetaConsoleAggregator,
+        shutdown_position: Option<&str>,
+        hand_over: &mut ConsoleHandOver,
+    ) -> Vec<crate::console_contracts::ConsoleIdentityEventEnvelope> {
+        let (from, by_the_log) = match projection
+            .store()
+            .source_watermark(
+                "default",
+                crate::console_aggregator::ConsoleFrameSourceKind::ConsoleEvent,
+            )
+            .await
+        {
+            Ok(held) => (held, true),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "shutdown could not read what the console log holds: it hands over the \
+                     console events of its own drains"
+                );
+                (shutdown_position.map(str::to_string), false)
+            }
+        };
+        let retained = self.console_events.retained_from(from.as_deref()).await;
+        hand_over.lost_before_retained = by_the_log && retained.gap;
+        retained.events
+    }
+
+    /// How many console events come after the last one the console log
+    /// holds for this runtime, among those the runtime's event store
+    /// retains. Where that event is no longer retained, or the log holds
+    /// none, every retained event counts. `None` where the log cannot say
+    /// what it holds.
+    async fn console_events_after_the_log(
+        &self,
+        projection: &crate::console_aggregator::MetaConsoleAggregator,
+    ) -> Option<usize> {
+        let held = projection
+            .store()
+            .source_watermark(
+                "default",
+                crate::console_aggregator::ConsoleFrameSourceKind::ConsoleEvent,
+            )
+            .await
+            .ok()?;
+        Some(self.console_events.retained_after(held.as_deref()).await)
     }
 
     /// The members' MCP servers, closed through the custody the gateway

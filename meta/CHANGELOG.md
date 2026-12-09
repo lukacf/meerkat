@@ -601,9 +601,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   before; that commit runs off the runtime's workers as well. The log's
   other writes (the removal of a streamed block's delta rows, a session
   history pass, a Console send's records) are made where they were. A
-  graceful shutdown stores the events of its own final drain by the same
-  commits; the events that still waited for the projection when the
-  shutdown began are not written, as before.
+  graceful shutdown stores its events by the same commits.
+- Console: a gateway that was shut down while its Console projection was
+  behind dropped the events that still waited, and answered that its
+  cleanup was complete. A graceful shutdown handed the Console only the
+  events its own final drain appended after the moment it began; what the
+  projection had not stored by then was lost when the projection was
+  stopped, and a restart replays nothing, because a runtime's event store
+  is in memory. A shutdown now hands over every event the Console log
+  does not hold yet, within the event drain window it already has
+  (`drain_timeout`), by the same commits of up to 64 events.
+  When the window ends first, or the log refuses events, the gateway's
+  log says in a warning which of the two it was and how many events were
+  left; when more events waited than the event store retains (its latest
+  4,096), it says that the earlier ones were never written. In each case
+  the shutdown does not report its cleanup as complete:
+  `UnifiedRuntimeShutdownReport::cleanup_completed()` is false,
+  `meta/shutdown` answers `runtime_cleanup_completed: false`, and the
+  drain in `runtime_cleanup_diagnostics` reads `timed_out`. The report's
+  `drain.timed_out` now stands for console events left unwritten as well
+  as for an event drain that ran out of its window; no field is added.
+  An SDK that checks the shutdown's answer therefore reports a shutdown
+  that lost Console events, where it reported none before.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made

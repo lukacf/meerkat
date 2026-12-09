@@ -169,6 +169,81 @@ fn events_left(warnings: &str) -> Option<usize> {
         .ok()
 }
 
+/// What a runtime's event store keeps for a reader that holds its events up
+/// to one of them: the events from that one, and whether events left the
+/// store before the reader held them. A reader that names the newest event
+/// that left missed none; one that names an earlier event, or an event of an
+/// earlier process, missed every event that left since; one that holds no
+/// event is told of no gap. This is what a shutdown reads to say whether
+/// events left the retained window unwritten.
+#[tokio::test]
+async fn an_event_store_says_whether_events_left_before_a_reader_held_them() {
+    use crate::unified_runtime::console_events::{ALL_EVENTS_REPLAY_CAP, ConsoleEventStore};
+
+    let store = ConsoleEventStore::new();
+    for index in 0..10 {
+        let early = event(&format!("early-{index}"), "alpha", "tool_call_requested");
+        store.append_envelope(early).await;
+    }
+    // The marker the store opens with, then the ten.
+    let early = ids(&store.replay_all(None).await.expect("the kept events"));
+    assert_eq!(early.len(), 11);
+
+    let from_a_kept_one = store.retained_from(Some(&early[3])).await;
+    assert_eq!(ids(&from_a_kept_one.events), early[3..]);
+    assert!(
+        !from_a_kept_one.gap,
+        "the store keeps the event the reader holds"
+    );
+    assert_eq!(store.retained_after(Some(&early[3])).await, 7);
+    assert_eq!(store.retained_after(Some(&early[10])).await, 0);
+
+    // No event has left the store: whatever the reader names, it missed
+    // none.
+    let of_an_earlier_process = store.retained_from(Some("console-evt-of-an-earlier-process"));
+    let of_an_earlier_process = of_an_earlier_process.await;
+    assert_eq!(ids(&of_an_earlier_process.events), early);
+    assert!(!of_an_earlier_process.gap, "no event has left the store");
+    assert!(!store.retained_from(None).await.gap);
+    assert_eq!(store.retained_after(None).await, 11);
+
+    // Two events more than the store keeps: the marker and `early-0` leave.
+    for index in 0..ALL_EVENTS_REPLAY_CAP - 9 {
+        let late = event(&format!("late-{index}"), "alpha", "tool_call_requested");
+        store.append_envelope(late).await;
+    }
+    let kept = ids(&store.replay_all(None).await.expect("the kept events"));
+    assert_eq!(kept.len(), ALL_EVENTS_REPLAY_CAP);
+    assert_eq!(kept[0], early[2], "the two oldest events left the store");
+
+    let newest_that_left = store.retained_from(Some(&early[1])).await;
+    assert_eq!(newest_that_left.events.len(), ALL_EVENTS_REPLAY_CAP);
+    assert!(
+        !newest_that_left.gap,
+        "a reader that holds the newest event that left missed none"
+    );
+    assert!(
+        store.retained_from(Some(&early[0])).await.gap,
+        "a reader that holds an earlier event missed the one that left after it"
+    );
+    assert!(
+        store
+            .retained_from(Some("console-evt-of-an-earlier-process"))
+            .await
+            .gap,
+        "a reader that holds an event of an earlier process missed the events that left"
+    );
+    assert!(
+        !store.retained_from(None).await.gap,
+        "a reader that holds no event is told of no gap"
+    );
+    assert_eq!(
+        store.retained_after(Some(&early[1])).await,
+        ALL_EVENTS_REPLAY_CAP,
+        "every kept event comes after an event the store no longer keeps"
+    );
+}
+
 /// The events that still wait for the live projection when a graceful
 /// shutdown begins are stored before the shutdown answers, in their order,
 /// and the shutdown's event drain is reported as ended inside its window.

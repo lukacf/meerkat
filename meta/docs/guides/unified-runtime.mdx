@@ -810,6 +810,17 @@ task only until its terminal shutdown deadline. Receiving the report does
 not prove that the task has exited or that dropping the runtime will free
 the state directory immediately for another runtime in the same process.
 
+`report.cleanup_completed()` is the one answer a host should act on; a
+gateway sends it as `runtime_cleanup_completed` in its `meta/shutdown`
+answer. It is false when a phase did not reach its boundary, and that
+includes the Console: a shutdown hands the Console every event its log does
+not hold yet, within the event drain window (`drain_timeout`), and when
+events are left unstored at the stop (the window ended first, the log
+refused events, or more events waited than the runtime retains)
+`report.drain.timed_out` is set and the cleanup is not complete. The
+gateway's log says which of these it was, and how many events were left
+where it can count them.
+
 A runtime whose launch declares its mob to its mob set
 (`MobBootstrapSpec::declared`) is ended by `shutdown()`. In this release
 such a runtime that is dropped without it does not settle: the mob set

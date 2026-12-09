@@ -57,6 +57,22 @@ pub(crate) struct ConsoleEventStore {
     host: Arc<HostStores>,
 }
 
+/// What a console event store keeps for a reader that holds its events up
+/// to one of them ([`ConsoleEventStore::retained_from`]).
+pub(crate) struct RetainedFrom {
+    /// The kept events from the one the reader holds, that one first. Every
+    /// kept event where the store does not keep that one, or the reader
+    /// holds none.
+    pub(crate) events: Vec<ConsoleIdentityEventEnvelope>,
+    /// Events after the one the reader holds left the store before the
+    /// reader held them. It is said of a reader that names an event: one
+    /// that names the newest event that left the store missed none, one
+    /// that names any other event the store does not keep (an earlier one,
+    /// or one of an earlier process) missed every event that left since.
+    /// A reader that holds no event is told of no gap.
+    pub(crate) gap: bool,
+}
+
 /// What one mob's store holds for itself: its state, the lock of its
 /// projection and its channel.
 #[derive(Clone)]
@@ -98,6 +114,7 @@ impl MobStore {
             projection_lock: Arc::new(Mutex::new(())),
             state: Arc::new(RwLock::new(ConsoleEventReplayState {
                 all_events: VecDeque::from([bootstrap]),
+                last_event_past_retention: None,
                 pending_by_identity: BTreeMap::new(),
                 active_interaction_by_identity: BTreeMap::new(),
                 active_run_by_identity: BTreeMap::new(),
@@ -120,6 +137,9 @@ impl MobStore {
 struct ConsoleEventReplayState {
     /// The newest events of every identity, the only events the store keeps.
     all_events: VecDeque<ConsoleIdentityEventEnvelope>,
+    /// The newest event that left `all_events` when a newer one took its
+    /// place: `None` while the store still keeps the first event it had.
+    last_event_past_retention: Option<String>,
     pending_by_identity: BTreeMap<String, VecDeque<PendingInteraction>>,
     // Legacy content-match association, retained only for old boundaries.
     active_interaction_by_identity: BTreeMap<String, String>,
@@ -416,7 +436,12 @@ impl ConsoleEventStore {
                 return false;
             }
             state.all_events.push_back(envelope.clone());
-            trim_deque(&mut state.all_events, ALL_EVENTS_REPLAY_CAP);
+            while state.all_events.len() > ALL_EVENTS_REPLAY_CAP {
+                let Some(past) = state.all_events.pop_front() else {
+                    break;
+                };
+                state.last_event_past_retention = Some(past.event_id);
+            }
         }
         let _ = self.event_tx.send(envelope);
         true
@@ -695,6 +720,49 @@ impl ConsoleEventStore {
             .all_events
             .back()
             .map(|event| event.event_id.clone())
+    }
+
+    /// The events the store keeps for a reader that holds its events up to
+    /// `held`, and whether events left the store before that reader held
+    /// them ([`RetainedFrom`]).
+    pub(crate) async fn retained_from(&self, held: Option<&str>) -> RetainedFrom {
+        let state = self.state.read().await;
+        let held = held.filter(|held| !held.trim().is_empty());
+        let kept_at = held.and_then(|held| {
+            state
+                .all_events
+                .iter()
+                .position(|event| event.event_id == held)
+        });
+        match kept_at {
+            Some(index) => RetainedFrom {
+                events: state.all_events.iter().skip(index).cloned().collect(),
+                gap: false,
+            },
+            None => RetainedFrom {
+                events: state.all_events.iter().cloned().collect(),
+                gap: match (held, state.last_event_past_retention.as_deref()) {
+                    (Some(held), Some(past)) => held != past,
+                    _ => false,
+                },
+            },
+        }
+    }
+
+    /// How many of the events the store keeps come after `held`: every one
+    /// of them where the store does not keep `held`.
+    pub(crate) async fn retained_after(&self, held: Option<&str>) -> usize {
+        let state = self.state.read().await;
+        let kept_at = held.and_then(|held| {
+            state
+                .all_events
+                .iter()
+                .position(|event| event.event_id == held)
+        });
+        match kept_at {
+            Some(index) => state.all_events.len().saturating_sub(index + 1),
+            None => state.all_events.len(),
+        }
     }
 
     pub(crate) async fn reserve_interaction_value(

@@ -577,14 +577,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and the registration as they are: a restart of the process; a new
   registration of the runtime (`unregister_runtime`, then registering it
   again), since what a registration's passes keep goes with it; and
-  `clear_timeline_frames`, which removes the stored frames of the default
-  mob with what the passes keep, after which the passes store the history
-  again. A log that lost frames of a member needs none of them: the next
-  pass that the method, a request for the member's newest page or an event
-  at the end of a stretch of the session asks for notices it, reads the
-  session in full and stores the missing history again. No call repairs a
-  frame whose payload was rewritten in place under its key, before this
-  change or after it.
+  `clear_timeline_frames`, which removes every stored frame of the default
+  mob with what the passes keep: the passes store the history again, the
+  event frames are gone, and so it is no repair tool. A log that lost
+  frames of a member needs none of them: the next pass that the method, a
+  request for the member's newest page or an event at the end of a stretch
+  of the session asks for notices it, reads the session in full and stores
+  the missing history again. No call repairs a frame whose payload was
+  rewritten in place under its key, before this change or after it.
 
 ### Fixed
 

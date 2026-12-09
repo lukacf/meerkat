@@ -196,9 +196,12 @@ them.
   answers the operator for that order's id, so the page reaches no order
   that read does not: an order whose item an item audience hides from the
   operator is no row. The filter selects and pages as it does for
-  `orders_page`, over every order of the scope. A service the host did not
-  mark, a bound actor that is no host principal, and a filter that says
-  `mine` are served the actor's own orders, as `orders_page` serves them.
+  `orders_page`, over every order of the scope. A service the host bound
+  and did not mark, and one whose bound actor is no host principal, is
+  refused as invalid input, in words that name the mark, whatever the
+  filter says; a service bound to no actor is refused `actor_required`, as
+  everywhere. Under the mark a filter that says `mine` is served the
+  actor's own part. Nothing is written for the page.
   `orders_page` is unchanged: an operator's mark widens nothing there.
   Nothing changes on the wire, in a store or in the agent-facing tools: a
   member's `workgraph_order_list` lists its own orders as before.

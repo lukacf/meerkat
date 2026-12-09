@@ -87,7 +87,11 @@
 //!   at binding ([`WorkGraphService::as_order_operator`]); Core cannot
 //!   tell one from any other principal, so an unmarked principal is a
 //!   party of an order or nobody. A marked operator reads ONE order by its
-//!   id, for the version its sever must name, and lists none.
+//!   id, for the version its sever must name, and lists none: its own page
+//!   holds its own orders. The page of every order of its scope is a
+//!   separate read the host asks for by name
+//!   ([`WorkGraphService::operator_orders_page`]), made of that read by
+//!   id, and refused without the mark.
 //! - **A holder on the other side of an exchange is ended by the other
 //!   side.** The offerer's and an operator's sever of such an order is
 //!   `counterpart_decides`. The other side ends its half by its closure,
@@ -382,7 +386,8 @@ pub trait WorkOrderHostFacts: Send + Sync {
     /// [`WorkGraphService::get_order`] and for each order of a
     /// [`WorkGraphService::orders_page`], for an order the reader offered
     /// to the other side of an exchange whose stored state is `offered`
-    /// (and for an operator the host marked, on its one read by id). The
+    /// (and for an operator the host marked, on its read of an order by its
+    /// id and on each order of its page of every order). The
     /// answer is shown to that reader as it is given
     /// ([`WorkOrderRead::carried`]) and decides nothing: no input stands on
     /// it, no commit holds it and nothing is written. A host that mirrors
@@ -1398,7 +1403,8 @@ impl WorkGraphService {
     /// of them. The actor's own page ([`Self::orders_page`]) lists an
     /// operator no order it is no party of, and an operator makes no other
     /// input on such an order. A service without the mark treats a
-    /// principal that is no party of an order as nobody.
+    /// principal that is no party of an order as nobody, and is refused the
+    /// page of every order.
     #[must_use]
     pub fn as_order_operator(mut self) -> Self {
         self.order_operator = true;
@@ -2806,22 +2812,40 @@ impl WorkGraphService {
     /// scope in place of the actor's own.
     ///
     /// The mark is the host's word, set by host code alone, and nothing a
-    /// request carries stands in for it: a service the host did not mark,
-    /// and one whose bound actor is no host principal, is served the
-    /// actor's own orders, as [`Self::orders_page`] serves them. So is a
-    /// filter that says `mine`, which asks for the actor's own part. The
-    /// observer's mark ([`Self::observing_orders`]) plays no part in this
-    /// page.
+    /// request carries stands in for it. A service the host bound and did
+    /// not mark, and one whose bound actor is no host principal, asked for
+    /// a read its binding does not give: it is refused as invalid input
+    /// ([`WorkGraphError::InvalidInput`], in words that name the mark),
+    /// whatever the filter says, and nothing is read for it. The page has
+    /// no smaller answer. A service bound to no actor is refused as it is
+    /// everywhere ([`WorkOrderRefusal::ActorRequired`]). Under the mark, a
+    /// filter that says `mine` asks for the actor's own part, and that page
+    /// is the actor's own. The observer's mark
+    /// ([`Self::observing_orders`]) plays no part in this page. Nothing is
+    /// written for it.
     pub async fn operator_orders_page(
         &self,
         filter: WorkOrderFilter,
     ) -> Result<(Vec<WorkOrderRead>, Option<String>), WorkOrderError> {
+        // The page is the host's to give. A service bound to no actor is
+        // refused as everywhere; one the host bound and did not mark is
+        // told which mark is missing.
+        self.order_actor()?;
+        if !self.is_order_operator() {
+            return Err(WorkGraphError::InvalidInput(
+                "the page of every work order is served only under the host's operator mark on a \
+                 bound host principal, and this service carries none"
+                    .to_string(),
+            )
+            .into());
+        }
         self.order_page(filter, true).await
     }
 
     /// One page of orders: the bound actor's own, or every order of the
     /// scope where `of_the_scope` asks for them and the host marked the
-    /// actor as an operator.
+    /// actor as an operator ([`Self::operator_orders_page`] asks only
+    /// under the mark).
     async fn order_page(
         &self,
         filter: WorkOrderFilter,

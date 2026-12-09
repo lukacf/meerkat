@@ -11111,6 +11111,20 @@ macro_rules! meerkat_catalog_machine_dsl {
                             self.live_result_recovery_replacement_by_channel.get_cloned(source).get("value")))))
         }
 
+        // Closed status is retained only after revoking the channel identity
+        // and removing its session binding. New binding rejects revoked ids.
+        // Besides post-transition checks, this is a hard recovery contract
+        // in every build: custom/copied full states must preserve both facts.
+        // Durable bridge recovery restores neither this close projection nor
+        // channel/session bindings; it is not full-state deserialization.
+        invariant live_closed_channels_are_revoked_and_unbound {
+            for_all(channel_id in self.live_close_status_by_channel.keys(),
+                self.live_close_status_by_channel.get_copied(channel_id)
+                    != Some(LiveClosePublicStatus::Closed)
+                || (self.live_revoked_execution_channels.contains(channel_id)
+                    && !self.live_channel_session_by_channel.contains_key(channel_id)))
+        }
+
         invariant live_close_settlement_deferral_is_for_closed_channels {
             for_all(channel_id in self.live_close_settlement_deferred_channels,
                 !self.live_execution_runtime_id_by_channel.contains_key(channel_id)

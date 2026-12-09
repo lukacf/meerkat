@@ -10757,6 +10757,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `live_channel_state_requires_registered_session`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `live_closed_channels_are_revoked_and_unbound`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `live_close_settlement_deferral_is_for_closed_channels`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)

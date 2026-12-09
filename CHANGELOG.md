@@ -37,6 +37,7 @@ them.
 
 ### Breaking
 
+- **Rust hosts (behavior change):** recovering a host-constructed or copied full machine state now returns `RecoveredStateInvariantRejected` naming `live_closed_channels_are_revoked_and_unbound` when a closed live channel is not revoked or remains bound to a session.
 - **Rust hosts (behavior change):** recovering a host-constructed or copied full machine state that combines a pending finite routing switch with an active finite override now returns `RecoveredStateInvariantRejected`, while pending until-changed switches remain valid.
 
 - **Custom callers of `MobMachineAuthority::recover_from_state` (behavior

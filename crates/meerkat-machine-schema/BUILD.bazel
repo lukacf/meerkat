@@ -3253,6 +3253,7 @@ rust_test(
         "tests/transition_arm_exclusivity/bounded_successor_controls.rs",
         "tests/transition_arm_exclusivity/finite_admission_controls.rs",
         "tests/transition_arm_exclusivity/kickoff_phase_controls.rs",
+        "tests/transition_arm_exclusivity/live_closed_controls.rs",
         "tests/transition_arm_exclusivity/live_context_invariant_controls.rs",
         "tests/transition_arm_exclusivity/live_supersession_controls.rs",
         "tests/transition_arm_exclusivity/map_congruence_controls.rs",

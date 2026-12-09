@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.22
+
 ### Added
 
 - `RunCompletedEvent` and `TurnCompletedEvent` gain an optional `usage`

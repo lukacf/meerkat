@@ -4,6 +4,8 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.22
+
 ### Added
 
 - `RunCompleted` and `TurnCompleted` gain an optional `usage` field.

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.22] - 2026-12-10
+
 ### Breaking
 
 - Behaviour only, for a Rust host that registers its own observer of the

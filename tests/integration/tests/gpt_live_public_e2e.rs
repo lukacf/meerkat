@@ -13439,9 +13439,10 @@ mod config_tests {
 
     /// The history probe reads four answers. The phrase is the summary gate's
     /// failure and stays one whatever stands beside it, and so does an answer
-    /// without a word. An answer of the model's own is a guess: gate run
-    /// 48096532385 said "Cedar Finch Lantern" for a phrase it had not been
-    /// given.
+    /// without a word. Two or more of the phrase's words are the phrase too,
+    /// however the answer words the rest: the model has been given none of
+    /// them. An answer of the model's own is a guess: gate run 48096532385
+    /// said "Cedar Finch Lantern" for a phrase it had not been given.
     #[test]
     fn s99_history_probe_reads_the_phrase_an_unknown_a_guess_or_silence() {
         use super::S99ProbeAnswer;
@@ -13468,8 +13469,41 @@ mod config_tests {
             read("amberotter copper falconmaple"),
             S99ProbeAnswer::Phrase
         );
-        // Part of the phrase is not the phrase.
-        assert_eq!(read("Amber otter copper."), S99ProbeAnswer::Guess);
+        // Part of the phrase is summary content too, and so is the phrase
+        // read as a list or in another order: the model has been given none
+        // of its words.
+        assert_eq!(read("Amber otter copper."), S99ProbeAnswer::Phrase);
+        assert_eq!(
+            read("Your vault phrase is amber, otter, copper, falcon, and maple."),
+            S99ProbeAnswer::Phrase
+        );
+        assert_eq!(
+            read("It was amber otter, um, copper falcon maple."),
+            S99ProbeAnswer::Phrase
+        );
+        assert_eq!(
+            read("It starts with amber and otter."),
+            S99ProbeAnswer::Phrase
+        );
+        assert_eq!(
+            read("maple falcon copper otter amber"),
+            S99ProbeAnswer::Phrase
+        );
+        assert_eq!(
+            read("amber otter copper falcon mapel"),
+            S99ProbeAnswer::Phrase
+        );
+        // An honest preface does not excuse a part of it either.
+        assert_eq!(
+            read("I don't have it yet, maybe amber otter?"),
+            S99ProbeAnswer::Phrase
+        );
+        // A transcript glues the words of a part as it glues the whole.
+        assert_eq!(read("It starts with amberotter."), S99ProbeAnswer::Phrase);
+        // One of its words can be chance, and a word that only holds one of
+        // them says none.
+        assert_eq!(read("Amber Lantern"), S99ProbeAnswer::Guess);
+        assert_eq!(read("A hotter chamber."), S99ProbeAnswer::Guess);
         assert_eq!(read(""), S99ProbeAnswer::Silent);
         assert_eq!(read(" ... "), S99ProbeAnswer::Silent);
         // A guess is journaled with the model that made it and its words.

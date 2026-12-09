@@ -2006,7 +2006,7 @@ fn exclusivity_census_rejects_missing_duplicate_unknown_and_stale_evidence() {
 fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
     for schema in canonical_machine_schemas() {
         let ceiling = match schema.machine.as_str() {
-            "MeerkatMachine" => 99,
+            "MeerkatMachine" => 87,
             "MobMachine" => 59,
             _ => 0,
         };
@@ -2654,7 +2654,10 @@ fn meerkat_rotation_witness_tlc_controls() {
     let census = exclusivity_action_census(&schema, &baseline, &coverage);
     // Pin this witness's coverage, not the unrelated baseline pairs that
     // shrink as other guards are proved exclusive. Report those below.
-    assert_eq!(census.both, 72);
+    // Twelve of the rotation's own pairs left the baseline (and this count)
+    // when the submission's Unavailable arm stopped overlapping the two
+    // terminal Existing arms.
+    assert_eq!(census.both, 60);
     eprintln!("Meerkat rotation positive: {census:?}");
 
     let (witness, witness_config) =

@@ -185,9 +185,9 @@ await client.patch_config(
 ```
 
 A skill is named by its key, `{"source_uuid": ..., "skill_name": ...}`. The
-declaration is in force for the next session, with no restart, and a session
-is offered the two tools when it is created with the builtin tools on
-(`enable_builtins=True`). See the
+declaration is in force for the next session, with no restart. The two tools
+are builtin tools, which `rkat-rpc` offers a session unless it is created
+with `enable_builtins=False`. See the
 [reference](/sdks/python/reference#skill-resources) for the key's form and
 for what a refused declaration raises, and
 [Filesystem skill resources](/guides/skills#filesystem-skill-resources) for

@@ -202,8 +202,9 @@ await client.patch_config(
 
 Each named skill then lists the document as `shared/docs/conventions.md`
 under its own key; a skill the entry does not name is refused. The
-declaration is in force for the next session created with the builtin tools
-on (`enable_builtins=True`), with no restart. A declaration that cannot be
+declaration is in force for the next session, with no restart. The two tools
+are builtin tools, which `rkat-rpc` offers a session unless it is created
+with `enable_builtins=False`. A declaration that cannot be
 served is refused at the write: `MeerkatError` with code `"-32602"`, whose
 `details` name the refused entry (`key`) and the `reason`. See the
 [Python SDK reference](https://docs.rkat.ai/sdks/python/reference#skill-resources).

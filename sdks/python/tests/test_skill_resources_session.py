@@ -262,14 +262,19 @@ class _Scene:
         }
 
     async def turn(
-        self, client: MeerkatClient, calls: list[_Call], *, builtins: bool = True
+        self,
+        client: MeerkatClient,
+        calls: list[_Call],
+        *,
+        builtins: bool | None = None,
     ) -> _Turn:
         """Run one session turn in which the model makes ``calls``.
 
-        The session is created with the builtin tools on unless ``builtins``
-        says otherwise: the two resource tools are builtin tools. Returns the
-        tool names the model was offered and the result of each call, in the
-        order of ``calls``, as the session's history holds them.
+        The session is created as the SDK creates one when nothing is said
+        about the builtin tools, which ``rkat-rpc`` then offers; ``builtins``
+        states the choice. The two resource tools are builtin tools. Returns
+        the tool names the model was offered and the result of each call, in
+        the order of ``calls``, as the session's history holds them.
         """
         seen = len(self.chat.offered)
         self.chat.plan(calls)
@@ -407,12 +412,17 @@ async def test_two_named_skills_list_and_read_one_shared_document(
                 f"the stored skills section does not hold the declaration: {stored}"
             )
             # In force for the next session of the process that wrote it:
-            # nothing is restarted.
+            # nothing is restarted. The session says nothing about the
+            # builtin tools, which rkat-rpc then offers.
             at_once = await scene.turn(operator, _every_call())
             # The two tools are builtin tools: a session created without the
-            # builtin tools is offered neither.
+            # builtin tools is offered neither, and one that asks for them is
+            # offered both.
             without_builtins, _ = await scene.turn(
                 operator, [(_LIST, _key("alpha"))], builtins=False
+            )
+            with_builtins, _ = await scene.turn(
+                operator, [(_LIST, _key("alpha"))], builtins=True
             )
         finally:
             await operator.close()
@@ -433,6 +443,7 @@ async def test_two_named_skills_list_and_read_one_shared_document(
     _assert_serves_what_was_declared(at_once, "in the process that wrote it")
     _assert_serves_what_was_declared(after_a_restart, "in the next process")
     assert _LIST not in without_builtins and _READ not in without_builtins, without_builtins
+    assert {_LIST, _READ} <= set(with_builtins), with_builtins
 
 
 @pytest.mark.asyncio

@@ -650,8 +650,9 @@ await client.patchConfig({
 
 Each named skill then lists the document as `shared/docs/conventions.md`
 under its own key; a skill the entry does not name is refused. The
-declaration is in force for the next session created with the builtin tools
-on (`enableBuiltins: true`), with no restart. A declaration that cannot be
+declaration is in force for the next session, with no restart. The two tools
+are builtin tools, which `rkat-rpc` offers a session unless it is created
+with `enableBuiltins: false`. A declaration that cannot be
 served is refused at the write: `MeerkatError` with code `"-32602"`, whose
 `details` name the refused entry (`key`) and the `reason`. See the
 [TypeScript SDK guide](https://docs.rkat.ai/sdks/typescript/overview#skill-resources).

@@ -233,12 +233,13 @@ async function withScene(row) {
     }),
     /**
      * Run one session turn in which the model makes `calls`. The session is
-     * created with the builtin tools on unless `builtins` says otherwise:
-     * the two resource tools are builtin tools. Returns the tool names the
-     * model was offered and the result of each call, in the order of
-     * `calls`, as the session's history holds them.
+     * created as the SDK creates one when nothing is said about the builtin
+     * tools, which `rkat-rpc` then offers; `builtins` states the choice. The
+     * two resource tools are builtin tools. Returns the tool names the model
+     * was offered and the result of each call, in the order of `calls`, as
+     * the session's history holds them.
      */
-    async turn(client, calls, { builtins = true } = {}) {
+    async turn(client, calls, { builtins } = {}) {
       const seen = chat.offered.length;
       chat.plan(calls);
       let timer;
@@ -353,6 +354,7 @@ describe("skill resources against a real rkat-rpc", () => {
       const operator = await scene.connect(realm);
       let atOnce;
       let withoutBuiltins;
+      let withBuiltins;
       try {
         await operator.patchConfig(scene.scriptedModel(realm));
         const written = await operator.patchConfig({
@@ -364,12 +366,17 @@ describe("skill resources against a real rkat-rpc", () => {
           `the stored skills section does not hold the declaration: ${JSON.stringify(written.config.skills)}`,
         );
         // In force for the next session of the process that wrote it:
-        // nothing is restarted.
+        // nothing is restarted. The session says nothing about the builtin
+        // tools, which rkat-rpc then offers.
         atOnce = await scene.turn(operator, everyCall());
         // The two tools are builtin tools: a session created without the
-        // builtin tools is offered neither.
+        // builtin tools is offered neither, and one that asks for them is
+        // offered both.
         ({ offered: withoutBuiltins } = await scene.turn(operator, [[LIST, key("alpha")]], {
           builtins: false,
+        }));
+        ({ offered: withBuiltins } = await scene.turn(operator, [[LIST, key("alpha")]], {
+          builtins: true,
         }));
       } finally {
         await operator.close();
@@ -396,6 +403,7 @@ describe("skill resources against a real rkat-rpc", () => {
         !withoutBuiltins.includes(LIST) && !withoutBuiltins.includes(READ),
         String(withoutBuiltins),
       );
+      assert.ok(withBuiltins.includes(LIST) && withBuiltins.includes(READ), String(withBuiltins));
     });
   });
 

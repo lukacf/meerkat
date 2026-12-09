@@ -13,7 +13,10 @@
 //! - a call that finds the lock taken is counted before it joins the queue,
 //!   under the record's mutex, in the same hold in which it tried the lock;
 //! - a release reads the counts under the same mutex, and when they are all
-//!   zero it lets its locks go before it gives the mutex up.
+//!   zero it lets its locks go before it gives the mutex up;
+//! - a wait that is given up in a queue, which may have been assigned the
+//!   lock by then, reads the count of its lock the same way, and when no
+//!   other call is counted it is dropped before the mutex is given up.
 //!
 //! So no call joins a queue between the look that found it empty and the
 //! release made in place. A call is uncounted when it has the lock, or when
@@ -21,9 +24,10 @@
 //!
 //! Lock orders. The record's mutex is a leaf: no other lock is waited for
 //! under it. A lock is tried under it, and an in-place release drops its
-//! tokio guards under it (tokio's own short lock of the lock's queue, which
-//! holds no counted call then). It is never held across an await: no
-//! function that takes it is async past the point where it gives it up.
+//! tokio guards under it, as a wait given up in place drops its place in
+//! the lock's queue (tokio's own short lock of the lock's queue, which holds
+//! no counted call then). It is never held across an await: no function
+//! that takes it is async past the point where it gives it up.
 //!
 //! Only waits made through the record are counted. A call that waits for a
 //! gate of another adapter, held with the scopes
@@ -706,23 +710,40 @@ impl<'a> Queued<'a> {
         }
     }
 
-    /// Take this call out of the count; whether other calls are still
-    /// queued for the lock.
-    fn leave(&mut self) -> bool {
+    /// Take this call out of the count, and let `wait` go, its place in the
+    /// lock's own queue when it has one. tokio may have assigned the lock to
+    /// that wait already, and letting it go then hands the lock on. So it is
+    /// let go as a release is made: on the release thread when other calls
+    /// are counted for the lock, and otherwise in place, in the same hold of
+    /// the record's mutex as the look at the count. No call joins the queue
+    /// between the two: a call that finds the lock taken is counted before
+    /// the look, or tries after the wait is gone.
+    fn leave<W: Send + 'static>(&mut self, wait: Option<W>) {
         let Some(key) = self.key.take() else {
-            return false;
+            return;
         };
         let mut queues = self.record.queues();
         if let (LockKey::Gate(gate), Records::WholeGate { arrival, .. }) = (&key, self.records) {
             queues.whole_left(*gate, arrival);
         }
-        let others_queued = queues.leave(&key);
-        if let (false, Records::Scope { cell, .. }) = (others_queued, self.records) {
+        if queues.leave(&key) {
+            drop(queues);
+            if let Some(wait) = wait {
+                ReleaseThread::of_process().make_off_worker(Box::new(move || drop(wait)));
+            }
+            return;
+        }
+        if let Records::Scope { cell, .. } = self.records {
             // No call is queued for the scope any more: none is left to
             // take it from the queue.
             queues.let_go.remove(&cell);
         }
-        others_queued
+        if let Some(wait) = wait {
+            #[cfg(test)]
+            test_seam::a_wait_is_about_to_be_left_in_place();
+            // Under the record's mutex: no call joins the queue meanwhile.
+            drop(wait);
+        }
     }
 
     /// Take this call out of the count as the lock's new holder.
@@ -753,15 +774,16 @@ impl<'a> Queued<'a> {
 
 impl Drop for Queued<'_> {
     fn drop(&mut self) {
-        self.leave();
+        // Counted and not waiting: it has no place in the lock's own queue.
+        self.leave(None::<()>);
     }
 }
 
 /// A call's wait in a lock's queue.
 ///
-/// Dropped before it has the lock, it leaves the queue on the release thread
-/// when other calls are queued behind it: tokio may have assigned the lock
-/// to this wait already, and leaving the queue then hands the lock on.
+/// Dropped before it has the lock, it leaves the queue as a release is made
+/// ([`Queued::leave`]): tokio may have assigned the lock to this wait
+/// already, and leaving the queue then hands the lock on.
 pub(crate) struct QueuedLock<'a, G: 'static> {
     queued: Queued<'a>,
     acquire: Option<Pin<Box<dyn Future<Output = G> + Send>>>,
@@ -789,22 +811,15 @@ impl<G: 'static> Future for QueuedLock<'_, G> {
 
 impl<G: 'static> Drop for QueuedLock<'_, G> {
     fn drop(&mut self) {
-        let others_queued = self.queued.leave();
-        let Some(acquire) = self.acquire.take() else {
-            return;
-        };
-        if others_queued {
-            ReleaseThread::of_process().make_off_worker(Box::new(move || drop(acquire)));
-            return;
-        }
-        #[cfg(test)]
-        test_seam::a_wait_is_about_to_be_left_in_place();
-        drop(acquire);
+        let wait = self.acquire.take();
+        self.queued.leave(wait);
     }
 }
 
 /// A place for a row to stand where a wait that is given up in a queue is
-/// about to be dropped in place. Compiled for this crate's tests only.
+/// about to be dropped in place: after the look at the count that found no
+/// other call, and under the record's mutex. Compiled for this crate's
+/// tests only.
 #[cfg(test)]
 pub(crate) mod test_seam {
     use std::cell::RefCell;

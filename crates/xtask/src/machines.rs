@@ -43,6 +43,8 @@ mod image_admission;
 mod image_terminal;
 mod live_context_deferral;
 mod live_token;
+#[cfg(test)]
+mod mob_generation_recovery;
 mod mob_member_removal;
 mod mob_placed_completion_custody;
 mod mob_placed_kickoff_custody;

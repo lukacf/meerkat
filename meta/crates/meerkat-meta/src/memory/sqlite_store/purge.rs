@@ -37,7 +37,8 @@ use std::collections::HashSet;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::{
-    SqliteAgentMemoryStore, load_record_of_scope, mint_token, now_ms, run_blocking, sql_err,
+    SqliteAgentMemoryStore, first_revision_id, load_record_of_scope, mint_token, now_ms,
+    run_blocking, sql_err,
 };
 use crate::identity_first::agent_memory::{
     AgentMemoryError, AgentMemoryPurgeError, AgentMemoryPurgeResult,
@@ -103,6 +104,10 @@ impl SqliteAgentMemoryStore {
                     status: head.status.kind_str(),
                 }));
             }
+            // A purged record holds no review-by time. A forget by this
+            // store dropped it already; one by a binary that knows no times
+            // left its row, which goes here, by the record's id.
+            super::review_by::drop_time_of_record(&tx, &first_revision_id(&tx, &head.id)?)?;
             let author = serde_json::to_value(author)
                 .map_err(|err| AgentMemoryError::Parse(err.to_string()))?;
             let token = mint_token("purge");
@@ -222,11 +227,7 @@ impl SqliteAgentMemoryStore {
             let mut stmt = conn
                 .prepare(&format!("SELECT * FROM \"{table}\""))
                 .map_err(sql_err)?;
-            let columns: Vec<String> = stmt
-                .column_names()
-                .into_iter()
-                .map(str::to_string)
-                .collect();
+            let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
             let mut rows = stmt.query([]).map_err(sql_err)?;
             while let Some(row) = rows.next().map_err(sql_err)? {
                 for (index, column) in columns.iter().enumerate() {

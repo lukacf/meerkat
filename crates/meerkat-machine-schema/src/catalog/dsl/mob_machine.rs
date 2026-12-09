@@ -5873,6 +5873,12 @@ macro_rules! mob_catalog_machine_dsl {
                         || left.input_id != right.input_id)))
         }
 
+        invariant kickoff_starting_excludes_pending_and_cancelled {
+            for_all(identity in self.member_kickoff_starting,
+                self.member_kickoff_pending.contains(identity) == false
+                && self.member_kickoff_cancelled.contains(identity) == false)
+        }
+
         invariant placed_kickoff_custody_sets_are_disjoint {
             for_all(obligation in self.pending_placed_kickoff_outcomes,
                 self.resolved_placed_kickoff_outcomes.contains(obligation) == false)
@@ -46425,3 +46431,7 @@ mod origin_custody_guard_tests {
 #[cfg(test)]
 #[path = "mob_binding_helpers_tests.rs"]
 mod binding_helper_tests;
+
+#[cfg(test)]
+#[path = "kickoff_phase_recovery_tests.rs"]
+mod kickoff_phase_recovery_tests;

@@ -1049,11 +1049,19 @@ check "lint-unplaced-miss: a path outside the repository is given as the linter 
 # A `uses` that holds an expression. GitHub evaluates none there, and the
 # linter gives up on such a step without a word: it looks no action up, so
 # its debug output says nothing of the step. This one thing is read from the
-# file's lines: a `uses` key, plain or quoted, in block or flow style, with
-# `${{` in its value on the same line, or on the line after a key that has no
-# value on its own; a job's `uses` the same way. A comment, another key and a
-# script that hold `${{` are none.
-uses_expression='a `uses` may hold no expression: GitHub evaluates none there, and the linter looks no action up for such a step, so nothing checks it [uses-expression]'
+# file's lines, for a step's `uses` and a job's, behind a plain or a quoted
+# key:
+# - a key at the start of a line's text, after the dashes of a sequence and
+#   an anchor or a tag: `${{` in the rest of that line, or in a line after it
+#   that is indented more than the key (the value on the next line, a scalar
+#   that goes on over lines, a block scalar and each of its lines);
+# - a key inside a flow collection, after `{`, `[` or `,`: `${{` in the
+#   quoted scalar after it, behind a tag, an escaped quote or a doubled one.
+# None: a comment after the value, another key that ends in the word, a
+# script, the `with:` of a step (under a key that follows a dash, and under
+# one on a line of its own), and in flow style an expression in another
+# value of the line.
+uses_expression="a \`uses\` may hold no expression: GitHub evaluates none there, and the linter looks no action up for such a step, so nothing checks it [uses-expression]"
 make_repo uses-expression
 cat > "$TEST_ROOT/repo-uses-expression/.github/workflows/forms.yml" <<'EOF'
 name: Forms
@@ -1077,17 +1085,44 @@ jobs:
         run: echo "${{ github.sha }}"
   call:
     uses: ./.github/workflows/${{ 'build' }}.yml
+  more:
+    runs-on: ubuntu-24.04
+    steps:
+      - &anchored uses: ./.github/actions/${{ 'used-more' }}
+      - !!str uses: ./.github/actions/used-more${{ '' }}
+      - {name: After a comma, 'uses':'./.github/''actions''/${{ ''used-more'' }}'}
+      - {uses: !!str "./.github/\"actions\"/${{ 'used-more' }}"}
+      - uses: ./.github/actions/used-more
+          ${{ 'on a second line' }}
+      - uses: >-
+          ./.github/actions/
+
+          ${{ 'used-more' }}
+      - uses: |-
+          #${{ 'a line of a block scalar' }}
+      - uses: ./.github/actions/used-more
+        with:
+          component: ${{ github.sha }}
+      - name: The key on a line of its own
+        uses: ./.github/actions/used-more
+        with:
+          component: ${{ github.sha }}
+      - {uses: ./.github/actions/used-more, with: {component: "${{ github.sha }}"}}
+      - {uses: "./.github/actions/used-more", with: {reuses: "${{ github.sha }}"}}
+  pair:
+    runs-on: ubuntu-24.04
+    steps: [uses: "./.github/actions/${{ 'used-more' }}"]
 EOF
 run_lint lint-uses-expression uses-expression "$STANDINS/pinned"
 check "lint-uses-expression: a \`uses\` that holds an expression is exit 1" exit_is 1
-for found in "7:7" "8:7" "9:7" "12:11" "13:7" "14:7" "21:5"; do
+for found in "7:7" "8:7" "9:7" "12:11" "13:7" "14:7" "21:5" "25:7" "26:7" "27:7" "28:7" "30:11" "34:11" "36:11" "48:5"; do
   check "lint-uses-expression: found at ${found}" has_line stdout ".github/workflows/forms.yml:${found}: ${uses_expression}"
 done
-check "lint-uses-expression: and nowhere else (a comment, another key, a script, a step with none)" \
-  test "$(grep -c -F '[uses-expression]' "$case_dir/stdout")" = 7
+check "lint-uses-expression: and nowhere else (a comment, another key, a script, a step's with, another value of a flow line)" \
+  test "$(grep -c -F '[uses-expression]' "$case_dir/stdout")" = 15
 
 run_lint lint-uses-expression-files uses-expression "$STANDINS/pinned" -- .github/workflows/forms.yml
-check "lint-uses-expression-files: a named file is held to the same" test "$(grep -c -F '[uses-expression]' "$case_dir/stdout")" = 7
+check "lint-uses-expression-files: a named file is held to the same" test "$(grep -c -F '[uses-expression]' "$case_dir/stdout")" = 15
 
 # The tooling checkout prefix is removed for a step's action only. A job that
 # calls a workflow file through it goes to the linter as it is written:

@@ -3738,6 +3738,7 @@ async fn a_roster_member_no_successor_serves_is_retired_with_a_warning_that_name
                               member's session recorded cannot be read";
 
     let lines = RetiredForSuccessorLines::default();
+    let _anchor = crate::test_diagnostics::capture_anchor();
     let _logging =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(lines.clone()));
     let alice = identity("personal:alice");

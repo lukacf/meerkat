@@ -1402,6 +1402,8 @@ async fn a_warm_after_a_reprofiling_reset_waits_out_the_kickoff_wake_in_flight()
     use tracing_subscriber::layer::SubscriberExt as _;
 
     let (door_waits, mut door_waited) = tokio::sync::watch::channel(false);
+    // Keep a second registration alive while the door's event drives the test.
+    let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
     let _log_signal = tracing::subscriber::set_default(
         tracing_subscriber::registry().with(
             DoorWaitSignal(door_waits).with_filter(

@@ -154,37 +154,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   run had ended, however many rounds that took, and it had no deadline. What
   a caller meets now:
   - **An answer within about 10 seconds, whatever the member is doing.** A
-    member inside a run answers at once with the identity's tool record as
-    it was last written, in the same result shape
+    member inside a run answers at once with the tool record this process
+    last wrote for the identity, in the same result shape
     (`{identity, session_id, tools, record_revision, published_at_ms}`),
-    when that record is of the member's session and was written since this
-    process started. It builds nothing and writes nothing; the first warm
-    that finds the member idle writes the record again. For any other
-    member the read of its live tools is given 10 seconds. An idle or an
-    unmaterialized member answers and is recorded as before.
-  - **A record written before this process started is not answered for a
-    member in a run.** A restart keeps a member's session, so that record
-    is of the same session, but the member this process built may offer
-    other tools, after an upgrade, for one. Such a member is read like one
-    without a record. A tool record is never dated before the start of the
-    process that wrote it, which is how the two are told apart.
+    when that record is of the member's session. It reads neither the
+    member's session nor the store, builds nothing and writes nothing; the
+    first warm that finds the member idle writes the record again. For any
+    other member the read of its live tools is given 10 seconds. An idle or
+    an unmaterialized member answers and is recorded as before.
+  - **Only a record this process wrote answers for a member in a run, and
+    only while it is of the member as it was last built.** A record another
+    process wrote is never answered: a restart keeps a member's session, so
+    the store holds the earlier process's record of that very session, and
+    a second process over the same state directory writes there too, while
+    the member this process built may offer other tools. A record written
+    before the member was last built, or before its customizer tools were
+    last published, is not answered either. And a runtime that no build
+    preparer reports to answers no record for a member in a run, since
+    nothing tells it when a member is built again: that is a Rust host that
+    composes with `UnifiedRuntime::bootstrap`, declares no agent customizer
+    and installs none, and not the gateways or a `UnifiedRuntimeBuilder`
+    composition. In each of these cases the member is read like one for
+    which no record is written.
   - **A retryable refusal where the call used to wait.** A warm of a live
     member whose session did not answer within those 10 seconds, and for
     which no such record answers, is refused `-32052` with `data.kind`
     `identity_wake_retryable` and `data.retryable` true. No tool record is
     written; a member the warm itself built stays built. There are two
     cases, and the refusal's text says which one was met. The member is in
-    a run that lasts longer, and no record of its session is written since
-    this process started: a build's record is written once the member's
-    session has answered, and a run that reaches the session first (a
-    kickoff, the input of the delivery that woke the member, a run a start
-    continued where nothing holds the member for its tools) delays it to
-    the end of that run. Such a warm used to wait for the whole run and
-    then answer. Or the runtime reports no open run and the session is
-    busy, settling a run that just ended, for one. In both cases ask again:
-    the warm answers once the run has ended or the record is written. Both
-    SDKs raise the refusal as `IdentityHistoryUnavailableError`, whose
-    `retryable` is true; neither treats it as final.
+    a run that lasts longer, and no record answers for it: a build's record
+    is written once the member's session has answered, and a run that
+    reaches the session first (a kickoff, the input of the delivery that
+    woke the member, a run a start continued where nothing holds the member
+    for its tools) delays it to the end of that run. Such a warm used to
+    wait for the whole run and then answer. Or the runtime reports no open
+    run and the session is busy, settling a run that just ended, for one.
+    In both cases ask again: the warm answers once the run has ended or the
+    record is written. Both SDKs raise the refusal as
+    `IdentityHistoryUnavailableError`, whose `retryable` is true; neither
+    treats it as final.
   - A run that opens while a warm is reading costs that warm the 10 seconds
     once; the record then answers.
   - **A warm no longer holds a graceful shutdown.** A warm that waited
@@ -204,11 +212,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   published them, let the member's runs start, and only then read what the
   member offers to write its tool record. When the run it had just let
   start reached the member's session first, that read, and with it the
-  start, waited for the whole run. The record is now written before the
-  member's runs may start, with a bound of 10 seconds, so a start never
-  waits for a member's run, and the record of a restored member always
-  lists the tools its runs are offered. A wake or a delivery that publishes
-  a held member's tools writes the record the same way.
+  start, waited for the whole run. The record is now asked for before the
+  member's runs may start: the member's session, which takes a read while
+  it is held, is given 10 seconds, and what it answers is written. So a
+  start never waits for a member's run, and that record lists the tools the
+  member's runs are offered. When the read does not answer in time or
+  fails, or the write fails, the runs start all the same and the record
+  stays as the build's report wrote it, without the published tools, until
+  the next write; a warm of the member in a run then answers no record. A
+  wake or a delivery that publishes a held member's tools asks the same
+  way, and a publication that knows no session of the member writes no
+  record.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made

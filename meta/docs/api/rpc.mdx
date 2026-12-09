@@ -611,7 +611,7 @@ holds none, the refusal is the `-32602` with
 | `-32014` | `meta/init` fail-closed storage refusal: file-name twins the storage layout refuses to pick between, a session/runtime/blob/metadata/console store that failed to open (formerly a silent in-memory fallback), an uncreatable state root, a state directory that `meta_gateway storage-migrate-native` has not migrated or that another Meta runtime holds, memory storage requested under `persistent_state`, or a provider credentials root (`runtime_options.provider_credentials_root`, or `meta_gateway`'s top-level `provider_credentials_root`) that cannot be created or opened (see [Provider credentials](/reference/configuration#provider-credentials)), or a native realm (`runtime_options.native_realm`) the state root does not hold (`data.kind` `native_realm_unknown`) or whose storage cannot be resolved there (`native_realm_unreadable`, as is launch state that `runtime_options.member_auth_binding`'s init checks cannot read, with or without a native realm; see [Native realm and member auth binding](/reference/configuration#native-realm-and-member-auth-binding)) (see [Upgrading to Meta 0.9.4](/guides/upgrading-to-0-9-4#startup-refusals)). The message carries the remediation. The gateway writes the error response (or, for an accepted init, the `failed` settlement) and exits. After startup the same code refuses an identity whose first-boot manifest row Core contradicts (`first_boot_row_refused`, on its wakes and sends) or that is still pending (`first_boot_row_pending`, retryable, on reset, `delete_identity` and the delivery verbs), and every wake and delivery while the manifest is unreadable (`first_boot_manifest_unreadable`). It also refuses, for good, a send, a dispatch or a member mutation by a name the gateway has not registered whose record Core cannot read (`identity_name_unreadable`: written by a newer release, or contradicted by the mob's journal); repair the mob's store, or run a release that reads it. | first-boot refusals, one shape per kind: `{kind: "first_boot_manifest_unreadable", path, retryable: false}`; `{kind: "first_boot_row_refused", identity, row_kind, manifest_session, core_session, retryable: false}`; `{kind: "first_boot_row_pending", identity, row_kind, waiting_for, operation, remedy, retryable: true}`, where `remedy` is `add_to_roster` (no roster lists the identity) or `wake_identity` (the roster lists it and its row waits to be carried out); `{kind: "identity_name_unreadable", identity, remedy: "repair_or_upgrade", retryable: false}`; native realm refusals: `{kind: "native_realm_unknown", realm_id, state_root}` and `{kind: "native_realm_unreadable", realm_id, reason}`, or `{kind: "native_realm_unreadable", reason}` for launch state the member auth binding's checks cannot read |
 | `-32007` | `meta/dispatch` with `expected_scope`: the saved delivery scope no longer matches the identity's binding. Nothing was submitted and nothing was retargeted. Reified as `StaleScopeError` in both SDKs (`STALE_DELIVERY_SCOPE_CODE`). | `{kind: "stale_delivery_scope", admission_possible: false, mismatch}` |
 | `-32051` | Core cannot resume the identity's last session while Meta seats the identity on it (its first seat on a session, a seat on its last session after Core retired it, or the one-time revival of an archived session): the session is archived and its lifecycle refuses revival, or Core holds durable authority or lifecycle rows for it without a session body it can load. Final: nothing was seated, the identity reads `broken` unless Core still holds it as a member, and `meta/delete_identity` starts it over. A member Core already holds and cannot restore is Core's to settle: Core holds it Broken (the identity reads `broken` with no `wake_refusal`), and a delivery to it is refused by Core's wake. A session Core holds no copy of is never replaced by a fresh one: Meta starts no fresh session in its place (a delivery answers `-32052` `identity_session_absent`, and a first-boot `Resume` row `-32014` `first_boot_row_refused`). `IdentityUnresumableError` in both SDKs. | `{kind: "identity_unresumable", identity, session_id, reason, remedy: "delete_identity", retryable: false}`; `reason` is `archived_not_revivable` or `contradictory_durable_authority` |
-| `-32052` | Core's history for the identity cannot be read now, or the wake failed in a way a retry can clear: nothing was spawned. This includes a send or dispatch to an identity a host adopted whose intent declares a live member that Core has not brought live yet (after a restart, until the previous process's identity lease expires): Meta never wakes it and queues nothing, and the same request, sent again, is delivered once Core holds the member. Or a delivery reached a member whose session Core holds no durable copy of: nothing was delivered, Core settles the member, and Meta starts no fresh session in its place; deliver again. Or a send, dispatch or peer message reached a member of a stopped mob, a live member included (a peer sender sees `peer_wake_refused` with the reason `mob_not_running`). Or `meta/retire` reached a member that is being woken or has work in flight: Core does not release it now, nothing was interrupted, and the retire succeeds once the member is quiescent. Or Core refused a `meta/reset` or `meta/delete_identity` before any of it started (the mob is not running, or another lifecycle operation of the member is in progress): nothing was retired, the rotation is not recorded, and no later start carries it out; ask again. Or a seat, reset, delete or role move could not read the head of Core's member lifecycle journal, or could not record the lifecycle side effects it owes: nothing was asked of Core; retry. A reset is never refused because the member has work in flight: it ends that work (see [Reset and work in flight](#reset-and-work-in-flight)). Or a send to an identity whose host governs its input was held: every bind of the host's binder answered "not now" until the door's wait budget ended, so nothing was submitted; send the same input again. `IdentityHistoryUnavailableError` in both SDKs, with its `kind`. | `{kind: "identity_history_unavailable", identity?, retryable: true}` (`identity` when the refusal names one), `{kind: "governed_input_held", condition, waited_ms, binds, input_id, submitted: false, retryable: true}` (`condition` is the last answer's, such as `source_held`; `waited_ms` is at most the door's budget), `{kind: "identity_wake_retryable", identity, session_id, retryable: true}` (`session_id` may be `null`) or `{kind: "identity_session_absent", identity, session_id, retryable: true}` |
+| `-32052` | Core's history for the identity cannot be read now, or the wake failed in a way a retry can clear: nothing was spawned. This includes a send or dispatch to an identity a host adopted whose intent declares a live member that Core has not brought live yet (after a restart, until the previous process's identity lease expires): Meta never wakes it and queues nothing, and the same request, sent again, is delivered once Core holds the member. Or a delivery reached a member whose session Core holds no durable copy of: nothing was delivered, Core settles the member, and Meta starts no fresh session in its place; deliver again. Or a send, dispatch or peer message reached a member of a stopped mob, a live member included (a peer sender sees `peer_wake_refused` with the reason `mob_not_running`). Or `meta/retire` reached a member that is being woken or has work in flight: Core does not release it now, nothing was interrupted, and the retire succeeds once the member is quiescent. Or Core refused a `meta/reset` or `meta/delete_identity` before any of it started (the mob is not running, or another lifecycle operation of the member is in progress): nothing was retired, the rotation is not recorded, and no later start carries it out; ask again. Or a seat, reset, delete or role move could not read the head of Core's member lifecycle journal, or could not record the lifecycle side effects it owes: nothing was asked of Core; retry. A reset is never refused because the member has work in flight: it ends that work (see [Reset and work in flight](#reset-and-work-in-flight)). Or a send to an identity whose host governs its input was held: every bind of the host's binder answered "not now" until the door's wait budget ended, so nothing was submitted; send the same input again. Or `meta/identity/warm` reached a live member whose session did not answer the read of its tools within 10 seconds (it is in a run and no tool record answers for it, or it is settling a run that just ended): no tool record was written and the member stays as it is, a member that warm itself built included; ask again (see [`meta/identity/warm`](#meta%2Fidentity%2Fwarm)). `IdentityHistoryUnavailableError` in both SDKs, with its `kind`. | `{kind: "identity_history_unavailable", identity?, retryable: true}` (`identity` when the refusal names one), `{kind: "governed_input_held", condition, waited_ms, binds, input_id, submitted: false, retryable: true}` (`condition` is the last answer's, such as `source_held`; `waited_ms` is at most the door's budget), `{kind: "identity_wake_retryable", identity, session_id, retryable: true}` (`session_id` may be `null`) or `{kind: "identity_session_absent", identity, session_id, retryable: true}` |
 | `-32053` | A host adopted the identity (Core holds an identity intent row for it), so Meta's lifecycle verbs leave it alone. A send or dispatch to it answers `-32053` only when its intent declares no live member, when Core reports its convergence blocked (`repair_blocked`, `quarantined`, `tombstoned`, `drain_blocked`), or when Meta cannot read one of them; otherwise it answers `-32052`. `IdentityHostAdoptedError` in both SDKs. | `{kind: "identity_host_adopted", identity, retryable: false}` |
 | `-32055` | `meta/fork_member` (Console) refused a side chat. `kind: "fork_source_unavailable"` when the agent cannot be forked now, and nothing was forked: `cause` is `running` (it is working or owes queued work; fork again when it is idle), `no_session` (it has no conversation: it is a seat that was never woken, and it is not woken for the fork), `remote_read_unavailable` or `authority_unavailable` (its alias could not be pinned to a current identity; `detail` carries the identity authority's refusal). `kind: "fork_source_changed"` when the agent moved to another session between the fork's checks and the fork (it was reset or respawned in between), and `kind: "unwired_seat_unavailable"` (`wiring.rule` `seated_with_peers` with `peers`) when a seated side chat had peer edges after all: either side chat is retired again, and `retired` says whether that succeeded. | `{kind, source_member_id?, cause?, detail?, wiring?, agent_identity?, retired?}` |
 | `-32056` | A console change refused for its caller (`POST /console/rpc` and `/console/rpc/multipart`, and the Flow Editor RPC `POST /flow-editor/rpc`). `caller_changed`: the request's `expected_caller_scope` names another caller than its token is (read `meta/console/whoami` again). `caller_not_current`: the caller's login ended (its token expired, its sessions were revoked or its login signed out) before the change was made (the console checks right before it hands the change to its owner, the Flow Editor right before it writes the draft store or runs `rkat`), and nothing was changed; a console decision whose person's login ends while the decision waits is `-32057` instead. `POST /console/send` and `/console/send/recover` answer HTTP `409` `caller_changed` and `401` `caller_not_current`; `/console/mcp-apps/call-tool` answers `409` `caller_changed`, and a call whose caller's login ended while it ran gets the route's `403` `mcp_app_unavailable`. | `{kind}` |
@@ -6046,26 +6046,42 @@ reconciled, bounded.
 A warm never waits for a run of the member. A member that is inside a run
 (one a delivery started, or one a start continued after a stop or a crash)
 takes no read until that run has ended, so the call answers at once with the
-identity's tool record as it was last written, in the same result shape,
-when that record is of the member's session and was written since this
-process started. It builds nothing and writes nothing: `record_revision` and
-`published_at_ms` are those of the last write, and the first warm that finds
-the member idle writes the record again. The record of a member a start
-restores is written when its tools are published, before its runs may start,
-so it lists the tools those runs are offered.
+tool record this process last wrote for the identity, in the same result
+shape, when that record is of the member's session. It reads neither the
+member's session nor the store, builds nothing and writes nothing:
+`record_revision` and `published_at_ms` are those of that write, and the
+first warm that finds the member idle writes the record again. The record of
+a member a start restores is asked for when its tools are published, before
+its runs may start: the member's session, which takes a read while it is
+held, is given 10 seconds, and what it answers is written, so that record
+lists the tools those runs are offered. When the read does not answer in
+time or fails, or the write fails, the member's runs start all the same and
+nothing is remembered: a warm of the member in a run is then refused, as
+below, until the run has ended.
 
-A record written before this process started is not answered for a member
-in a run. A restart keeps a member's session, so that record is of the same
-session, but the member this process built may offer other tools (after an
-upgrade, for one). The two are told apart by the record's date: a record is
-never dated before the start of the process that wrote it. A clock set back
-between the two processes can make an earlier record pass for a later one;
-it cannot make a record of this process look earlier. For a mob that a
-process starts later in its life, the start that counts is that mob's.
+Only a record this process wrote answers for a member in a run, and only
+while it is of the member as it was last built:
+
+- A record another process wrote is never answered. A restart keeps a
+  member's session, so the store holds the earlier process's record of that
+  very session, and a second process over the same state directory writes
+  there too; the member this process built may offer other tools.
+- A record written before the member was last built, or before its
+  customizer tools were last published, is not answered either. A record
+  whose tools were read before that and written after it counts as written
+  before.
+- A runtime that no build preparer reports to answers no record for a member
+  in a run, since nothing tells it when a member is built again. That is a
+  Rust host that composes with `UnifiedRuntime::bootstrap`, declares no agent
+  customizer and installs none. The gateways and `UnifiedRuntimeBuilder`
+  compositions are not affected.
+
+In each of these cases the member is read like one for which no record is
+written.
 
 The read of a member's live tools is given 10 seconds, for a member that is
-not in a run and for a member in a run for which no such record is written
-(a build's record is written once the member's session has answered, which a
+not in a run and for a member in a run for which no such record answers (a
+build's record is written once the member's session has answered, which a
 run that starts at once can delay to its end). A run that opens while the
 read waits answers the record at the end of those 10 seconds.
 
@@ -6080,10 +6096,12 @@ its session, `-32001` for an unknown identity, `-32053` for a host-adopted
 one. A live member whose session did not answer the read within its 10
 seconds is refused `-32052` too (`data.kind` `identity_wake_retryable`), and
 no tool record is written; a member the warm itself built stays built. Either
-the member is in a run and no record of its session is written since this
-process started, or the runtime reports no open run of it (it is settling a
-run that just ended, for one). The refusal's text says which; ask again: the
-warm answers once the run has ended or the record is written. A candidate
+the member is in a run and no record answers for it (this process has
+written none of its session since the member was last built or its tools
+were last published, or nothing reports the member's builds to the runtime),
+or the runtime reports no open run of it (it is settling a run that just
+ended, for one). The refusal's text says which; ask again: the warm answers
+once the run has ended or the record is written. A candidate
 launch refuses the method. The Console serves it on
 `POST /console/rpc` with the same result and codes, for a caller its
 visibility policy shows the identity to, under the `agent.respawn` action.

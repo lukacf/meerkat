@@ -60,6 +60,9 @@ mod send_recovery;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod send_recovery_tests;
 mod send_scope;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+mod shutdown_hand_over_tests;
 mod state;
 mod store;
 // The thread a send records is used outside tests; the delivery into it is

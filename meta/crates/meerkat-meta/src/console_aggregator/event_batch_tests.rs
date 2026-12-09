@@ -17,11 +17,11 @@ const SESSION: &str = "0199f3c2-0000-7000-8000-000000000002";
 const MESSAGE: &str = "0199f3c2-9b1e-7e2a-8c41-6d2f0a1b3c50";
 const WORKER: &str = "worker";
 /// How long a row waits for the projection before it fails.
-const PATIENCE: Duration = Duration::from_secs(30);
+pub(super) const PATIENCE: Duration = Duration::from_secs(30);
 
 /// A member's console event as the runtime's event store hands it to the
 /// projection. It names no session, so it is stored with no member witness.
-fn event(event_id: &str, identity: &str, kind: &str) -> ConsoleIdentityEventEnvelope {
+pub(super) fn event(event_id: &str, identity: &str, kind: &str) -> ConsoleIdentityEventEnvelope {
     ConsoleIdentityEventEnvelope {
         event_id: event_id.to_string(),
         interaction_id: None,
@@ -73,14 +73,14 @@ fn text_block() -> Vec<ConsoleIdentityEventEnvelope> {
     ]
 }
 
-fn ids(events: &[ConsoleIdentityEventEnvelope]) -> Vec<String> {
+pub(super) fn ids(events: &[ConsoleIdentityEventEnvelope]) -> Vec<String> {
     events.iter().map(|event| event.event_id.clone()).collect()
 }
 
 /// The payload policy of the fixture's registration. It changes no payload;
 /// it holds the projection at one event for as long as a row keeps it there.
 #[derive(Default)]
-struct HoldAtEvent {
+pub(super) struct HoldAtEvent {
     hold: std::sync::Mutex<Option<Hold>>,
 }
 
@@ -92,28 +92,28 @@ struct Hold {
 
 /// A row's end of a hold: it hears when the projection is at the event, and
 /// lets it go on. Dropped, it lets the projection go on as well.
-struct Held {
+pub(super) struct Held {
     reached: tokio::sync::mpsc::UnboundedReceiver<()>,
     let_go: std::sync::mpsc::Sender<()>,
 }
 
 impl Held {
     /// Wait until the projection is at the held event.
-    async fn reached(&mut self) {
+    pub(super) async fn reached(&mut self) {
         tokio::time::timeout(PATIENCE, self.reached.recv())
             .await
             .expect("the projection reaches the held event")
             .expect("the hold stands");
     }
 
-    fn let_go(self) {
+    pub(super) fn let_go(self) {
         let _ = self.let_go.send(());
     }
 }
 
 impl HoldAtEvent {
     /// Hold the projection when it prepares the frame of `event_id`.
-    fn hold_at(&self, event_id: &str) -> Held {
+    pub(super) fn hold_at(&self, event_id: &str) -> Held {
         let (reached_tx, reached_rx) = tokio::sync::mpsc::unbounded_channel();
         let (let_go_tx, let_go_rx) = std::sync::mpsc::channel();
         *self.hold.lock().expect("hold") = Some(Hold {

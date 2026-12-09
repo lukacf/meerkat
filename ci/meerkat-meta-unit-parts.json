@@ -334,6 +334,7 @@
       "console_aggregator::mob_writers::tests",
       "console_aggregator::runtime_notice_tests",
       "console_aggregator::runtime_plane_writer_tests",
+      "console_aggregator::shutdown_hand_over_tests",
       "console_aggregator::state::tests",
       "console_aggregator::tool_application_projection::tests",
       "console_contracts::tests",

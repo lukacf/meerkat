@@ -1,0 +1,285 @@
+//! Rows on what a graceful shutdown hands to the Console: the events that
+//! still waited for the live projection when the shutdown began are stored
+//! within the shutdown's event drain window, and a shutdown that leaves
+//! events unwritten says so and does not report its cleanup as complete.
+//!
+//! The rows run a runtime whose own event store feeds its own Console
+//! projection, over a real console log file, and shut it down as a host
+//! does.
+#![allow(clippy::expect_used)]
+
+use meerkat::{AgentFactory, Config, build_ephemeral_service};
+use meerkat_client::TestClient;
+use meerkat_mob::{MobDefinition, MobStorage};
+
+use super::event_batch_tests::{HoldAtEvent, PATIENCE, event, ids};
+use super::*;
+use crate::console_contracts::ConsoleIdentityEventEnvelope;
+use crate::mob_handle_runtime::{MobBootstrapOptions, MobBootstrapSpec};
+
+/// The key the runtime registers its own console events under.
+const RUNTIME: &str = "default";
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    log: std::path::PathBuf,
+    runtime: Arc<UnifiedRuntime>,
+    policy: Arc<HoldAtEvent>,
+}
+
+impl Fixture {
+    /// A runtime with no member whose shutdown drains events for
+    /// `drain_window`, with its Console projection over a console log file
+    /// and the marker its event store opens with already stored.
+    async fn with_drain_window(drain_window: Duration) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session_path = dir.path().join("sessions");
+        std::fs::create_dir_all(&session_path).expect("session path");
+        let log = dir.path().join("console.sqlite3");
+        let factory = AgentFactory::new(&session_path).comms(true);
+        let session_service = Arc::new(build_ephemeral_service(factory, Config::default(), 8));
+        let definition = MobDefinition::from_toml(&format!(
+            r#"
+[mob]
+id = "{}"
+
+[profiles.worker]
+model = "gpt-5.5"
+external_addressable = true
+
+[profiles.worker.tools]
+comms = true
+"#,
+            super::tests::unique_console_mob_id("console-shutdown-hand-over")
+        ))
+        .expect("definition parses");
+        let spec = MobBootstrapSpec::new(definition, MobStorage::in_memory(), session_service)
+            .with_options(MobBootstrapOptions {
+                allow_ephemeral_sessions: true,
+                notify_orchestrator_on_resume: true,
+                default_llm_client: Some(Arc::new(TestClient::for_provider(
+                    meerkat_core::Provider::OpenAI,
+                ))),
+            });
+        let mut runtime = Box::pin(
+            UnifiedRuntime::builder()
+                .mob_spec(spec)
+                .module_config(crate::types::MetaConfig {
+                    modules: Vec::new(),
+                    discovery: crate::types::DiscoverySpec {
+                        namespace: "shutdown-hand-over".to_string(),
+                        modules: Vec::new(),
+                    },
+                    pre_spawn: Vec::new(),
+                })
+                .timeout(Duration::from_secs(5))
+                .drain_timeout(drain_window)
+                .build(),
+        )
+        .await
+        .expect("runtime boots");
+        runtime.set_console_log_store(Arc::new(
+            SqliteConsoleLogStore::open(&log).expect("sqlite store"),
+        ));
+        let policy = Arc::new(HoldAtEvent::default());
+        runtime
+            .initialize_console_projection_with_policy(policy.clone())
+            .expect("the runtime's console projection");
+        let fixture = Self {
+            _dir: dir,
+            log,
+            runtime: Arc::new(runtime),
+            policy,
+        };
+        let opening = fixture
+            .runtime
+            .console_events()
+            .latest_event_id()
+            .await
+            .expect("the event store opens with its marker");
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        while fixture.watermark().await.as_deref() != Some(opening.as_str()) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the projection stores the marker its event store opens with"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        fixture
+    }
+
+    /// The last event of the runtime that the console log holds.
+    async fn watermark(&self) -> Option<String> {
+        self.runtime
+            .console_log_store()
+            .source_watermark(RUNTIME, ConsoleFrameSourceKind::ConsoleEvent)
+            .await
+            .expect("watermark")
+    }
+
+    /// Of `events`, those whose frame the log file holds, in cursor order,
+    /// read by a connection of the row's own.
+    fn stored_of(&self, events: &[ConsoleIdentityEventEnvelope]) -> Vec<String> {
+        let wanted: BTreeSet<String> = ids(events).into_iter().collect();
+        let conn = rusqlite::Connection::open(&self.log).expect("a second connection");
+        let mut statement = conn
+            .prepare("SELECT id FROM console_frames ORDER BY cursor_seq")
+            .expect("statement");
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("rows")
+            .map(|id| id.expect("id"))
+            .filter(|id| wanted.contains(id))
+            .collect()
+    }
+}
+
+/// The count a shutdown's warning gives for the console events it left.
+fn events_left(warnings: &str) -> Option<usize> {
+    let (_, after) = warnings.split_once("events_left=")?;
+    after
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
+/// The events that still wait for the live projection when a graceful
+/// shutdown begins are stored before the shutdown answers, in their order,
+/// and the shutdown's event drain is reported as ended inside its window.
+///
+/// The live projection is held inside the commit of one event while two
+/// hundred more wait in its channel; the shutdown hands over what the log
+/// does not hold yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_stores_the_events_that_still_waited_for_the_projection() {
+    let fixture = Fixture::with_drain_window(Duration::from_secs(20)).await;
+    let events = fixture.runtime.console_events();
+    let mut held = fixture.policy.hold_at("held");
+    let mut waited = vec![event("held", "alpha", "run_started")];
+    events.append_envelope(waited[0].clone()).await;
+    held.reached().await;
+    waited.extend(
+        (0..200).map(|index| event(&format!("waiting-{index}"), "alpha", "tool_call_requested")),
+    );
+    for envelope in &waited[1..] {
+        events.append_envelope(envelope.clone()).await;
+    }
+
+    let report = fixture.runtime.shutdown().await;
+    let stored = fixture.stored_of(&waited);
+    held.let_go();
+
+    assert_eq!(
+        stored,
+        ids(&waited),
+        "every event that waited when the shutdown began is in the log when it answers"
+    );
+    assert!(
+        !report.drain.timed_out,
+        "the shutdown's event drain ended inside its window"
+    );
+}
+
+/// A shutdown whose event drain window ends before the log holds the events
+/// that waited says how many it left, in one warning, and does not report
+/// its cleanup as complete.
+///
+/// Another connection holds the log's write lock for longer than the
+/// window, so nothing of the hundred events that wait can be stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_whose_window_ends_first_says_how_many_events_it_left() {
+    let fixture = Fixture::with_drain_window(Duration::from_millis(1_500)).await;
+    let events = fixture.runtime.console_events();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let log = fixture.log.clone();
+        move || {
+            let conn = rusqlite::Connection::open(log).expect("a second connection");
+            conn.execute_batch("BEGIN IMMEDIATE")
+                .expect("the write lock");
+            locked_tx.send(()).expect("the row waits");
+            // Until the row lets go, or ends.
+            let _ = release_rx.recv_timeout(PATIENCE);
+            conn.execute_batch("COMMIT").expect("release");
+        }
+    });
+    locked_rx
+        .recv_timeout(PATIENCE)
+        .expect("the other connection holds the log");
+    let waited: Vec<_> = (0..100)
+        .map(|index| event(&format!("waiting-{index}"), "alpha", "tool_call_requested"))
+        .collect();
+    for envelope in &waited {
+        events.append_envelope(envelope.clone()).await;
+    }
+
+    let (report, warnings) =
+        crate::test_diagnostics::capture_warnings(fixture.runtime.shutdown()).await;
+    let stored = fixture.stored_of(&waited);
+    let _ = release_tx.send(());
+    holder.join().expect("the other connection's thread");
+
+    assert_eq!(
+        stored,
+        Vec::<String>::new(),
+        "the log was held by another connection for the whole window"
+    );
+    assert!(
+        report.drain.timed_out,
+        "the event drain is reported as not ended inside its window"
+    );
+    assert!(
+        !report.cleanup_completed(),
+        "a shutdown that left console events does not report its cleanup as complete"
+    );
+    let left = events_left(&warnings);
+    assert!(
+        left.is_some_and(|left| left >= waited.len()),
+        "the shutdown warns with the count of the events it left: {left:?} in {warnings}"
+    );
+}
+
+/// When more events waited than the runtime's event store retains, the
+/// shutdown stores the events the store still holds and says that the
+/// events before them were not written: its cleanup is not reported as
+/// complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_says_when_events_left_the_retained_window_unwritten() {
+    let retained = crate::unified_runtime::console_events::ALL_EVENTS_REPLAY_CAP;
+    let fixture = Fixture::with_drain_window(Duration::from_secs(60)).await;
+    let events = fixture.runtime.console_events();
+    let mut held = fixture.policy.hold_at("held");
+    let mut waited = vec![event("held", "alpha", "run_started")];
+    events.append_envelope(waited[0].clone()).await;
+    held.reached().await;
+    waited.extend(
+        (0..retained + 100)
+            .map(|index| event(&format!("waiting-{index}"), "alpha", "tool_call_requested")),
+    );
+    for envelope in &waited[1..] {
+        events.append_envelope(envelope.clone()).await;
+    }
+
+    let (report, warnings) =
+        crate::test_diagnostics::capture_warnings(fixture.runtime.shutdown()).await;
+    let stored = fixture.stored_of(&waited);
+    held.let_go();
+
+    let still_held = &waited[waited.len() - retained..];
+    assert_eq!(
+        stored,
+        ids(still_held),
+        "the events the event store still held are in the log when the shutdown answers"
+    );
+    assert!(
+        report.drain.timed_out && !report.cleanup_completed(),
+        "a shutdown that could not write every event does not report its cleanup as complete"
+    );
+    assert!(
+        warnings.contains("left the retained"),
+        "the shutdown warns that events left the retained window unwritten: {warnings}"
+    );
+}

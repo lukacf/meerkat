@@ -5930,10 +5930,12 @@ mod tests {
     }
 
     /// A host command whose outcome stayed uncertain says which command, for
-    /// which host, and that the actor stopped, in its data. It has no wire
-    /// code, keeps the internal class, and its text is the command's own
-    /// sentence around the cause. The shared reply of the fail-stop carries
-    /// the same data.
+    /// which host, and that the actor stopped, in its data; a rebind also
+    /// says the supervisor epoch it asked the host to take, which its text
+    /// names too. The other two commands have no epoch, and their data has
+    /// no such key. It has no wire code, keeps the internal class, and its
+    /// text is the command's own sentence around the cause. The shared reply
+    /// of the fail-stop carries the same data.
     #[test]
     fn host_command_outcome_uncertain_names_the_command_the_host_and_the_stop() {
         let cause = || {
@@ -5942,20 +5944,23 @@ mod tests {
                 reason: "bind host failed".to_string(),
             })
         };
-        for (command, name, words) in [
+        for (command, name, epoch, words) in [
             (
                 MobHostCommand::BindHost,
                 "bind_host",
+                None,
                 "BindHost outcome for host 'host-west' is uncertain after request send: ",
             ),
             (
                 MobHostCommand::RevokeHost,
                 "revoke_host",
+                None,
                 "RevokeHost outcome for host 'host-west' is uncertain after remote delivery or terminal acceptance: ",
             ),
             (
                 MobHostCommand::RebindHost { epoch: 7 },
                 "rebind_host",
+                Some(7_u64),
                 "RebindHost outcome for host 'host-west' epoch 7 is uncertain after request delivery: ",
             ),
         ] {
@@ -5968,16 +5973,22 @@ mod tests {
             let data = err
                 .structured_data()
                 .expect("an uncertain outcome has data");
+            let mut expected = serde_json::json!({
+                "kind": "mob_host_command_outcome_uncertain",
+                "command": name,
+                "host_id": "host-west",
+                "cause": "bridge command rejected (Internal): bind host failed",
+                "cause_data": null,
+                "actor_stopped": true,
+            });
+            if let Some(epoch) = epoch {
+                expected["epoch"] = serde_json::json!(epoch);
+            }
+            assert_eq!(data, expected, "{name}");
             assert_eq!(
-                data,
-                serde_json::json!({
-                    "kind": "mob_host_command_outcome_uncertain",
-                    "command": name,
-                    "host_id": "host-west",
-                    "cause": "bridge command rejected (Internal): bind host failed",
-                    "cause_data": null,
-                    "actor_stopped": true,
-                }),
+                data.get("epoch").is_some(),
+                epoch.is_some(),
+                "{name}: the epoch key is present for a rebind only, never null"
             );
             assert_eq!(data["kind"], MobError::HOST_COMMAND_OUTCOME_UNCERTAIN_KIND);
             assert!(err.wire_detail().is_none(), "{name} has no wire detail");

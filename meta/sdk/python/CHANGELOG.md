@@ -52,6 +52,25 @@ All notable changes to the Python SDK are documented here.
   - An answer that says both `kept` and `not_applied` is refused.
   - The six types are exported.
 
+- `identities.launch_preview()` reads what the next start of the mob would
+  do with each agent of the launch's roster, without starting anything
+  (`meta/identity/launch_preview`). It returns a `LaunchPreview`:
+  `identities`, one `LaunchPreviewAgent` per agent in name order (`name`,
+  `change`, `role`, `session`), and `revision`, the revision of the mob's
+  stored definition (`None` for a Console caller that is no administrator
+  of the access configuration, and for a mob whose store holds no
+  definition). A `LaunchChange` carries `kind` (`create`, `keep`,
+  `change_role`, `refused` or `unknown`), `reason` and `detail`, a sentence
+  a person can read; a `LaunchRole` carries `stored` and `requested`; a
+  `LaunchSession` carries `state` (`resumable`, `fresh`, `unrestorable` or
+  `unknown_until_launch`), `reason` and `detail`. The four vocabularies are
+  closed and checked against the gateway's own: `LAUNCH_CHANGE_KINDS`,
+  `LAUNCH_CHANGE_REASONS`, `LAUNCH_SESSION_STATES` and
+  `LAUNCH_SESSION_REASONS`. The preview promises nothing about a later
+  start, and it names the listed agents only: a stored agent the roster no
+  longer lists is not in it. The call takes no roster. A candidate launch
+  answers it too; it wakes no agent and writes nothing.
+
 ## 0.9.21
 
 A gateway with the next-run instruction change answers `applies_at_next_run`

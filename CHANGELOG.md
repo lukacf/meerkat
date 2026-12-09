@@ -144,7 +144,7 @@ them.
   the pass starts again at the same point. A store may answer that state
   itself: its acquire voids the grant the earlier call on that handle was
   not returned and grants above it, carrying what remained of the voided
-  grant's lease; the token the holder held then renews `FencedOut` naming
+  grant's lease, never more than the lease the store declared; the token the holder held then renews `FencedOut` naming
   that grant, the holder goes on under it, every lease lapses again, and
   the pass starts again at the same point. The row cannot tell that answer
   from a grant that carries a lease no grant left, and takes both. It takes

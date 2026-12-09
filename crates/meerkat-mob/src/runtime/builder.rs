@@ -13462,6 +13462,7 @@ impl MobBuilder {
                 external_peer_reciprocal_trust_targets: BTreeMap::new(),
                 host_binding_incarnations,
                 host_runtime_incarnations: BTreeMap::new(),
+                deferred_host_facts_refreshes: Default::default(),
                 next_peer_delivery_ticket: 0,
                 peer_delivery_tasks: tokio::task::JoinSet::new(),
                 peer_delivery_inflight: BTreeMap::new(),
@@ -13511,6 +13512,7 @@ impl MobBuilder {
                 identity_admission_closed: BTreeSet::new(),
                 identity_active_intent_revisions: BTreeMap::new(),
                 identity_reconcile_safety_cursor: None,
+                identity_reconcile_withheld_census: Default::default(),
                 identity_reconcile_failures: Arc::new(RwLock::new(BTreeMap::new())),
                 identity_reconcile_backoff: BTreeMap::new(),
                 deferred_member_custody: super::actor::DeferredMemberCustodyRegistry::default(),
@@ -14427,8 +14429,14 @@ pub(super) enum RetryableRestoreCause {
     /// store that could not serve it now ([`restore_error_is_retryable`];
     /// the identity store that could not serve a store-owned member's row
     /// for this build, or holds a row of it this build cannot read; a
-    /// durable provision the session answered busy, or whose store could
-    /// not serve it now):
+    /// durable provision whose session service could not serve it now: the
+    /// session answered busy, or its store, its runtime authority, its
+    /// external write authority or its provider credential could not be
+    /// had now, see [`retryable_durable_provision_failure`]; the session
+    /// actor that a release, a retirement or a stop of the member removed,
+    /// still ending at the bound of the restore's wait for it, see
+    /// [`previous_session_actor_still_ending`]; the session's identity still
+    /// held in the process with no live session of it):
     /// the member stays Dormant with its boot obligation owed, and its retry
     /// joins the work still in flight.
     RestoreUnavailable,
@@ -14477,13 +14485,21 @@ pub(super) const RESUME_AUTHORITY_VERDICTS: usize = 4;
 /// if it is: nothing was provisioned, and the cause clears on its own. The
 /// session's durable authority moved under the resume verdict the provision
 /// carried (the owner's typed reason: a fresh verdict reads the session as
-/// it then stands), the session answered busy, or its store could not serve
-/// the build now
+/// it then stands), or the member's session service could not serve the
+/// build now for a cause [`session_error_is_retryable`] names: the session
+/// answered busy, its store could not serve the build
 /// ([`super::actor::SessionStoreFailureClass::Unavailable`], a transcript
-/// revision conflict with a concurrent writer included). Every other cause
-/// fails the member's restore, as before: a session another runtime owner
-/// hosts or whose hosting claim cannot be taken among them, which clear only
-/// when that owner lets go, and every other resume refusal.
+/// revision conflict with a concurrent writer included), its external write
+/// authority could not be checked without waiting, or the build could not
+/// get its provider credential now.
+///
+/// Two things are read more narrowly here than that classifier reads them.
+/// A session another runtime owner hosts, and a hosting claim that cannot be
+/// taken, clear only when that owner lets go: they fail the member's
+/// restore. Runtime authority that could not be acquired is read by its
+/// reason ([`runtime_authority_reason_clears`]): only a reason that passes
+/// with nothing changed by a person is retried. Every other cause fails the
+/// member's restore, as before, and so does every other resume refusal.
 #[cfg(feature = "runtime-adapter")]
 fn retryable_durable_provision_failure(error: &MobError) -> Option<RetryableRestoreCause> {
     use crate::error::SessionResumeUnavailableReason;
@@ -14492,12 +14508,9 @@ fn retryable_durable_provision_failure(error: &MobError) -> Option<RetryableRest
     fn session_error_clears(error: &SessionError) -> bool {
         match error {
             SessionError::WithSettlementFailures { error, .. } => session_error_clears(error),
-            SessionError::Busy { .. } => true,
-            SessionError::Store(source) => {
-                super::actor::session_store_failure_class(source.as_ref())
-                    == super::actor::SessionStoreFailureClass::Unavailable
-            }
-            _ => false,
+            SessionError::ServedElsewhere { .. } | SessionError::HostingUnavailable { .. } => false,
+            SessionError::RuntimeUnavailable { reason } => runtime_authority_reason_clears(*reason),
+            other => session_error_is_retryable(other),
         }
     }
 
@@ -14511,6 +14524,47 @@ fn retryable_durable_provision_failure(error: &MobError) -> Option<RetryableRest
             Some(RetryableRestoreCause::RestoreUnavailable)
         }
         _ => None,
+    }
+}
+
+/// Whether runtime authority that could not be acquired for `reason` can be
+/// acquired by asking again, with nothing changed by a person. It can when
+/// something holds it now (the custody of the controller's credential, the
+/// session's turn boundary, the input's source), when what was observed or
+/// prepared is stale (the authority or the policy changed, the preparation
+/// names another incarnation), when an original's admission is not settled
+/// yet, and when the controller's credential could not be prepared for a
+/// kind that clears on its own
+/// ([`meerkat_core::AuthErrorKind::clears_on_its_own`]).
+///
+/// Every other reason fails the member's restore and is the member's
+/// recorded failure: a policy or an authority that is not there (among
+/// their producers are an owner that is gone and a governed input with no
+/// host, which no waiting changes), an executor or a scope that is not
+/// supported, model facts the client cannot report, a replacement owner that
+/// is not empty, a controller credential that is not usable (it needs a
+/// refresh, a new authorization or a lease; the provider credential path
+/// reads the same facts as not clearing on their own), a credential
+/// preparation that failed for any other kind (a missing key among them),
+/// and a reason this build does not know. The reason's type is
+/// non-exhaustive in another crate, so a reason added later is the member's
+/// recorded failure here until it is named in this function.
+#[cfg(feature = "runtime-adapter")]
+fn runtime_authority_reason_clears(
+    reason: meerkat_core::authorization::ControllerReadinessFailure,
+) -> bool {
+    use meerkat_core::authorization::ControllerReadinessFailure as Reason;
+
+    match reason {
+        Reason::Busy
+        | Reason::AuthorityChanged
+        | Reason::PolicyChanged
+        | Reason::OriginalAdmissionPending
+        | Reason::TurnBoundaryHeld
+        | Reason::SourceHeld
+        | Reason::PreparationStale => true,
+        Reason::CredentialPreparationFailed { kind } => kind.clears_on_its_own(),
+        _ => false,
     }
 }
 
@@ -15315,6 +15369,45 @@ async fn apply_member_restore_step(
     apply_member_restore_plan(ctx, commit, successors, &candidate.entry, plan).await
 }
 
+/// Join the exit of the session actor that a release, a retirement or a stop
+/// of the member removed in this process, before the member's durable
+/// session `bridge_session_id` is resumed. In a process that removed no
+/// actor of the session (a boot) the service retains none and the join
+/// returns at once, as it does on a service that retains no removed actor.
+///
+/// The join is bounded by a retirement's whole budget
+/// ([`super::provisioner::MEMBER_RETIRE_TOTAL_TIMEOUT`]), the time the
+/// removal itself was given. `Some(reason)` says the actor was still ending
+/// at the bound: the member's restore ends retryable
+/// ([`RetryableRestoreCause::RestoreUnavailable`]) with no resume verdict
+/// read and nothing provisioned, and the member's next wake joins the exit
+/// again. A wake holds its member's effect slot while it waits here, and
+/// nothing of the mob's actor. A start waits here in its restore pass: the
+/// member's plan keeps one of the pass's places
+/// ([`MobBuilder::with_resume_restore_concurrency`]) and the members after
+/// it in roster order are applied only after it, so the start answers later
+/// by up to one bound for each member that waits here; members that wait
+/// at the same time share it.
+#[cfg(feature = "runtime-adapter")]
+async fn previous_session_actor_still_ending(
+    session_service: &dyn MobSessionService,
+    bridge_session_id: &SessionId,
+) -> Option<String> {
+    let bound = super::provisioner::MEMBER_RETIRE_TOTAL_TIMEOUT;
+    tokio::time::timeout(
+        bound,
+        session_service.await_removed_actor_exit(bridge_session_id),
+    )
+    .await
+    .is_err()
+    .then(|| {
+        format!(
+            "the previous session actor of durable session '{bridge_session_id}' was still \
+             ending after {bound:?}; the session is resumed once it has ended"
+        )
+    })
+}
+
 /// Restore one member up to and including its provision, writing nothing
 /// another member's restore reads. Its MobMachine inputs are applied to its
 /// own fork of `base`; the plan says what its turn writes.
@@ -15775,9 +15868,26 @@ async fn restore_resumed_member_body(
         row_tool_overrides,
     };
 
-    let outcome = if matches!(entry.member_ref, MemberRef::Session { .. })
-        && session_service.supports_persistent_sessions()
-    {
+    let persistent_session = matches!(entry.member_ref, MemberRef::Session { .. })
+        && session_service.supports_persistent_sessions();
+    // A release, a retirement and a stop of the member answer once its
+    // registration is closed. The session actor they removed ends afterwards,
+    // and until its task has ended its agent still holds the session's
+    // identity claim: a restore that built the session in that stretch (the
+    // wake of a member released a moment earlier) was refused the identity
+    // with no live session to adopt. The restore joins that exit first, before
+    // it reads the session's resume verdict.
+    let previous_actor_still_ending = if persistent_session {
+        previous_session_actor_still_ending(session_service.as_ref(), &bridge_session_id).await
+    } else {
+        None
+    };
+    let outcome = if let Some(reason) = previous_actor_still_ending {
+        SeatedMemberRestoreOutcome::Retryable {
+            reason,
+            cause: RetryableRestoreCause::RestoreUnavailable,
+        }
+    } else if persistent_session {
         use super::session_service::ResumeRejectionKind;
 
         // Typed observation FIRST: Active and Revivable both flow into the
@@ -16399,6 +16509,25 @@ async fn provision_durable_member_restore_body(
                     None => MemberRestoreProvisionOutcome::AlreadyLive {
                         bridge_session_id: bridge_session_id.clone(),
                     },
+                }
+            } else if identity_in_use {
+                // The build was refused this session's identity and no
+                // session of it is live to adopt: another holder in this
+                // process still has the identity, and the restore had nothing
+                // to wait for (a session actor that is still ending on a
+                // service that retains no removed actor, so the join before
+                // the resume verdict returned at once). Nothing was
+                // provisioned, and a holder that is ending gives the identity
+                // back: the member is not broken for it, and its next wake
+                // asks again. A holder that keeps the identity keeps the
+                // member Dormant; each wake is then refused with this cause
+                // and written as a warning that names the session.
+                MemberRestoreProvisionOutcome::Retryable {
+                    reason: format!(
+                        "the identity of durable session '{bridge_session_id}' is still held in \
+                         this process and the session is not live: {error}"
+                    ),
+                    cause: RetryableRestoreCause::RestoreUnavailable,
                 }
             } else if let Some(cause) = retryable_durable_provision_failure(&error) {
                 // Nothing was provisioned (the provision's own transaction
@@ -22739,6 +22868,218 @@ mod tests {
             recovered_host_revocation_pause(Some(back), &unreachable),
             Duration::from_secs(4),
             "and the pauses of an unreachable host grow again from there"
+        );
+    }
+
+    /// Which failures of the provision of a durable member's restore end it
+    /// for a retry. A failure of the member's session service that clears on
+    /// its own does: what `session_error_is_retryable` names, except a
+    /// session another runtime owner hosts and a hosting claim that cannot
+    /// be taken (they clear only when that owner lets go), and with runtime
+    /// authority read by its reason. Runtime authority that is held or
+    /// stale now is asked for again; runtime authority that is missing for
+    /// a reason nobody's waiting changes (a policy or an authority that is
+    /// not there, a scope or an executor that is not supported, a
+    /// credential that needs a refresh, a new sign-in or a key) fails the
+    /// restore, and so does a reason this build does not know.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn a_durable_provision_is_retried_for_the_self_clearing_session_failures_only() {
+        use meerkat_core::AuthErrorKind;
+        use meerkat_core::handles::CredentialUseDisposition;
+        use meerkat_core::service::{SessionError, SessionProviderAuthFailure};
+        use meerkat_runtime::traits::ControllerReadinessFailure as Reason;
+
+        fn credential(kind: AuthErrorKind) -> SessionError {
+            SessionError::provider_auth_failure(SessionProviderAuthFailure {
+                kind,
+                provider: meerkat_core::Provider::OpenAI,
+                realm_id: None,
+                binding_id: None,
+            })
+        }
+        fn runtime_authority(reason: Reason) -> SessionError {
+            SessionError::RuntimeUnavailable { reason }
+        }
+        fn write_fence_backoff() -> SessionError {
+            SessionError::ExternalWriteFenceBackoff {
+                reason: "the write authority could not be checked without waiting".to_string(),
+            }
+        }
+        let answer = |error: SessionError| {
+            retryable_durable_provision_failure(&MobError::SessionError(error))
+        };
+
+        let clearing = vec![
+            (
+                "busy".to_string(),
+                SessionError::Busy {
+                    id: SessionId::new(),
+                },
+            ),
+            (
+                "store failure of unknown kind".to_string(),
+                SessionError::Store(Box::new(std::io::Error::other(
+                    "the store cannot serve the build now",
+                ))),
+            ),
+            ("write fence backoff".to_string(), write_fence_backoff()),
+            (
+                "credential source unavailable".to_string(),
+                credential(AuthErrorKind::SourceUnavailable),
+            ),
+            (
+                "credential store unavailable".to_string(),
+                credential(AuthErrorKind::CredentialStoreUnavailable),
+            ),
+            (
+                "credential lookup pending".to_string(),
+                credential(AuthErrorKind::CredentialAccessPending),
+            ),
+            (
+                "runtime authority busy, with settlement failures".to_string(),
+                SessionError::WithSettlementFailures {
+                    error: Box::new(runtime_authority(Reason::Busy)),
+                    failures: Vec::new(),
+                },
+            ),
+        ]
+        .into_iter()
+        .chain(
+            [
+                Reason::Busy,
+                Reason::AuthorityChanged,
+                Reason::PolicyChanged,
+                Reason::OriginalAdmissionPending,
+                Reason::TurnBoundaryHeld,
+                Reason::SourceHeld,
+                Reason::PreparationStale,
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::SourceUnavailable,
+                },
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::CredentialStoreUnavailable,
+                },
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::CredentialAccessPending,
+                },
+            ]
+            .into_iter()
+            .map(|reason| {
+                (
+                    format!("runtime authority: {reason:?}"),
+                    runtime_authority(reason),
+                )
+            }),
+        );
+        let mut not_retried = Vec::new();
+        for (name, error) in clearing {
+            if answer(error) != Some(RetryableRestoreCause::RestoreUnavailable) {
+                not_retried.push(name);
+            }
+        }
+        assert!(
+            not_retried.is_empty(),
+            "a provision that failed for a cause that clears on its own ends for a retry \
+             (RestoreUnavailable); recorded as the member's failure instead: {not_retried:?}"
+        );
+
+        let lasting = vec![
+            (
+                "served elsewhere".to_string(),
+                SessionError::ServedElsewhere {
+                    id: SessionId::new(),
+                },
+            ),
+            (
+                "hosting claim unavailable".to_string(),
+                SessionError::HostingUnavailable {
+                    id: SessionId::new(),
+                },
+            ),
+            (
+                "credential needs a new sign-in".to_string(),
+                credential(AuthErrorKind::UserReauthRequired),
+            ),
+            (
+                "credential missing".to_string(),
+                credential(AuthErrorKind::MissingSecret),
+            ),
+            (
+                "credential needs a refresh".to_string(),
+                credential(AuthErrorKind::RefreshRequired),
+            ),
+            (
+                "write fence conflict".to_string(),
+                SessionError::ExternalWriteFenceConflict {
+                    reason: "the write authority was superseded".to_string(),
+                },
+            ),
+            (
+                "session not found".to_string(),
+                SessionError::NotFound {
+                    id: SessionId::new(),
+                },
+            ),
+        ]
+        .into_iter()
+        .chain(
+            [
+                Reason::PolicyUnavailable,
+                Reason::AuthorityUnavailable,
+                Reason::ExecutorUnavailable,
+                Reason::FactsUnavailable,
+                Reason::UnsupportedScope,
+                Reason::ReplacementNotEmpty,
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::ReauthRequired,
+                },
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::LeaseAbsent,
+                },
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::RefreshDisallowed,
+                },
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::RefreshRequired,
+                },
+                Reason::CredentialUnusable {
+                    disposition: CredentialUseDisposition::AlreadyRefreshing,
+                },
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::MissingSecret,
+                },
+                Reason::CredentialPreparationFailed {
+                    kind: AuthErrorKind::UserReauthRequired,
+                },
+            ]
+            .into_iter()
+            .map(|reason| {
+                (
+                    format!("runtime authority: {reason:?}"),
+                    runtime_authority(reason),
+                )
+            }),
+        );
+        let mut retried = Vec::new();
+        for (name, error) in lasting {
+            if answer(error).is_some() {
+                retried.push(name);
+            }
+        }
+        assert!(
+            retried.is_empty(),
+            "a provision that failed for a cause that does not clear on its own fails the \
+             member's restore; retried instead: {retried:?}"
+        );
+
+        let shared = MobError::SharedLifecycleFailure(Arc::new(MobError::SessionError(
+            write_fence_backoff(),
+        )));
+        assert_eq!(
+            retryable_durable_provision_failure(&shared),
+            Some(RetryableRestoreCause::RestoreUnavailable),
+            "the cause is read through the shared lifecycle envelope"
         );
     }
 

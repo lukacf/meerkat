@@ -69,10 +69,11 @@ use crate::order_store::{
 use crate::store::{
     AttentionItemWriteMark, AttentionMarkedWriteError, SqliteWorkGraphStore,
     active_target_conflict, active_target_occupant_in, current_revision_tx, duplicate_edge_error,
-    enrich_item_transition_facts, insert_edge_tx, insert_event_record_tx, insert_item_row_tx,
-    judge_checklist_waits_of_linked_parent_tx, list_sqlite_edges, list_sqlite_items,
-    mark_order_step_item_write_tx, order_step_commit_call_failed, order_step_item_write_actor,
-    row_json, select_attention, select_item, update_attention_tx, update_item_noting_waits_tx,
+    enrich_item_transition_facts, enrich_item_transition_facts_tx, insert_edge_tx,
+    insert_event_record_tx, insert_item_row_tx, judge_checklist_waits_of_linked_parent_tx,
+    list_sqlite_edges, list_sqlite_items, mark_order_step_item_write_tx,
+    order_step_commit_call_failed, order_step_item_write_actor, row_json, select_attention,
+    select_item, update_attention_tx, update_item_noting_waits_tx,
 };
 use crate::targets::WorkItemTargets;
 use crate::types::{
@@ -626,9 +627,11 @@ fn check_order_item_part(
                     item.id
                 )));
             }
-            let stored_items = scope_items(tx, &item.realm_id, &item.namespace)?;
-            let stored_edges = list_sqlite_edges(tx, &item.realm_id, &item.namespace, None)?;
             if let Some((edge, _)) = &parent_edge {
+                // A new edge is judged by what can be reached from its
+                // ends, so an insert under a parent reads the namespace.
+                let stored_items = scope_items(tx, &item.realm_id, &item.namespace)?;
+                let stored_edges = list_sqlite_edges(tx, &item.realm_id, &item.namespace, None)?;
                 // The edge table holds one edge per kind and pair of items.
                 if stored_edges.iter().any(|existing| {
                     existing.kind == edge.kind
@@ -640,15 +643,17 @@ fn check_order_item_part(
                 let mut existing_items = stored_items.clone();
                 existing_items.push(item.clone());
                 WorkGraphMachine::validate_link(edge, &existing_items, &stored_edges)?;
-            }
-            if let Some(last) = events.last_mut() {
-                enrich_item_transition_facts(
-                    None,
-                    &mut item,
-                    stored_items.iter(),
-                    stored_edges.iter(),
-                    last,
-                )?;
+                if let Some(last) = events.last_mut() {
+                    enrich_item_transition_facts(
+                        None,
+                        &mut item,
+                        stored_items.iter(),
+                        stored_edges.iter(),
+                        last,
+                    )?;
+                }
+            } else if let Some(last) = events.last_mut() {
+                enrich_item_transition_facts_tx(tx, None, &mut item, last)?;
             }
             Ok(ItemPartCheck::Ready(PreparedItemPart::Insert {
                 item,
@@ -672,15 +677,7 @@ fn check_order_item_part(
             }
             check_order_attention_updates(tx, &attention_updates)?;
             if let Some(last) = events.last_mut() {
-                let stored_items = scope_items(tx, &item.realm_id, &item.namespace)?;
-                let stored_edges = list_sqlite_edges(tx, &item.realm_id, &item.namespace, None)?;
-                enrich_item_transition_facts(
-                    Some(&previous),
-                    &mut item,
-                    stored_items.iter(),
-                    stored_edges.iter(),
-                    last,
-                )?;
+                enrich_item_transition_facts_tx(tx, Some(&previous), &mut item, last)?;
             }
             Ok(ItemPartCheck::Ready(PreparedItemPart::Cas {
                 item,

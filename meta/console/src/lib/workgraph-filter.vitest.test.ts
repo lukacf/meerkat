@@ -341,4 +341,21 @@ describe("the graph draws what the filters show", () => {
     expect(drawn.includes("open-0")).toBe(true);
     expect(graph.notDrawn).toBe(38);
   });
+
+  it("keeps a selected item that lies past the cap, where it lies, and draws the others as without it", () => {
+    const many: WorkGraphWireItem[] = Array.from({ length: 12 }, (_, index) => item(`p${index}`, index));
+    const base = buildWorkGraphModel({ items: many, edges: [], readyItemIds: [], now: NOW });
+    const view = applyWorkGraphFilter(base, WORKGRAPH_DEFAULT_FILTER);
+    const drawn = (selectedId: string | null) =>
+      buildWorkGraphGraph(base, { now: NOW, visible: view.shown, cap: 5, selectedId });
+    const none = drawn(null);
+    const last = drawn("p11");
+    const ids = (graph: typeof none) => graph.nodes.map((node) => node.id);
+    expect(ids(none)).toEqual(["p0", "p1", "p2", "p3", "p4"]);
+    // The selected item is one card more than the cap and comes after the
+    // others: the cards drawn without a selection are drawn with one, in the
+    // same order, so that selecting a card moves none.
+    expect(ids(last)).toEqual(["p0", "p1", "p2", "p3", "p4", "p11"]);
+    expect([none.notDrawn, last.notDrawn]).toEqual([7, 6]);
+  });
 });

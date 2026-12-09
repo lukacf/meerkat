@@ -1003,6 +1003,11 @@ struct CallingLlmAssistantTurn {
     /// turn is otherwise ordinary; only the accounting axis is absent, and
     /// absence is carried as absence rather than substituted.
     usage: Option<TurnUsage>,
+    /// The tool calls of the response whose arguments were refused where
+    /// they entered, by call id. The message holds an empty argument object
+    /// for each; the round answers it with a tool error and takes no first
+    /// commit, so a restart never dispatches what was kept for it.
+    refused_arguments: BTreeMap<String, crate::ToolArgumentsRefusal>,
 }
 
 /// Accumulated outcome of one dispatched tool batch.
@@ -2350,10 +2355,13 @@ where
     /// takes no round commits (see [`Agent::round_commit_allowed`]), when the
     /// message carries an image, because the cursor travels in the session
     /// head, which media externalization does not reach, and for a message
-    /// without an assistant message id, which recovery could not match. A
-    /// round that skips it dispatches its calls without one; a crash inside it
-    /// asks the model again, and only a call with the same name and arguments
-    /// under the same call id meets the same dedupe key.
+    /// without an assistant message id, which recovery could not match. The
+    /// caller skips it for a fourth kind of round, one with a call whose
+    /// arguments were refused where they entered: the staged message would
+    /// keep an empty argument object for that call. A round that skips it
+    /// dispatches its calls without one; a crash inside it asks the model
+    /// again, and only a call with the same name and arguments under the
+    /// same call id meets the same dedupe key.
     ///
     /// A first commit that fails, or that the checkpointer does not make
     /// durable (it returns no receipt), fails the round before any of its
@@ -8154,12 +8162,28 @@ where
         resumed: ResumedToolRound,
     ) -> Result<CallingLlmStep, AgentError> {
         let tool_defs = self.apply_calling_llm_tool_scope(ctx).await?;
-        let assistant_msg = resumed.assistant_message.clone();
+        // The staged calls are checked as the calls of a fresh response are:
+        // a call whose arguments are refused where they enter the session
+        // keeps an empty argument object and is not dispatched again. It is
+        // answered as a call whose outcome is unknown, since the run that
+        // staged it may have dispatched it
+        // ([`Agent::partition_resumed_calls`]). A round this build stages
+        // holds no such call, since a round with a refused call takes no
+        // first commit; a round staged any other way meets the same check.
+        let mut assistant_msg = resumed.assistant_message.clone();
+        let mut refused_arguments = BTreeMap::new();
+        super::settle_refused_tool_use_blocks(&mut assistant_msg.blocks, &mut refused_arguments)
+            .map_err(|error| {
+                AgentError::InternalError(format!(
+                    "failed to settle refused tool-call arguments: {error}"
+                ))
+            })?;
         let assistant = CallingLlmAssistantTurn {
             assistant_text: assistant_msg.to_string(),
             stop_reason: assistant_msg.stop_reason.unwrap_or(StopReason::ToolUse),
             // Accounted when the model answered, before the restart.
             usage: None,
+            refused_arguments,
             assistant_msg,
         };
         self.run_calling_llm_tool_phase(ctx, false, &tool_defs, assistant, Some(resumed))
@@ -10548,6 +10572,17 @@ where
         // ends the run, so the next provider turn always mints a fresh id and
         // an id is never on two committed rows.
         *ctx.reserved_assistant_message = None;
+        // Tool calls whose arguments are refused where they enter the
+        // session: the ones reported with the response, and every call whose
+        // arguments use a key the JSON layer reserves for itself. From here
+        // on each is a call with an empty argument object, and its round
+        // answers it with a tool error in place of dispatching it.
+        let mut result = result;
+        let refused_arguments = result.settle_refused_tool_arguments().map_err(|error| {
+            AgentError::InternalError(format!(
+                "failed to settle refused tool-call arguments: {error}"
+            ))
+        })?;
         let response_controller = if *ctx.controller_feedback {
             self.tool_dispatch_context
                 .work_authorization()
@@ -11030,6 +11065,7 @@ where
             assistant_text,
             stop_reason,
             usage: turn_usage,
+            refused_arguments,
         }))
     }
     /// Tool-call turn: admission, dispatch, outcome collection, and the
@@ -11053,6 +11089,7 @@ where
             assistant_msg,
             stop_reason,
             usage,
+            refused_arguments,
             ..
         } = assistant;
         if in_extraction {
@@ -11140,7 +11177,14 @@ where
         // resumed round's first commit is the tail it resumed from. Boxed so
         // the checkpoint future stays out of this driver's frame, which sits
         // beneath the executing tools.
+        //
+        // A round with a call whose arguments were refused takes none: its
+        // message keeps an empty argument object for that call, and a run
+        // resumed from it would dispatch the call with it. A crash inside
+        // such a round asks the model again, as in any round without a first
+        // commit.
         if resumed.is_none()
+            && refused_arguments.is_empty()
             && let Err(error) = Box::pin(self.commit_round_tools_pending(ctx, &assistant_msg)).await
         {
             self.terminalize_round_failure(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
@@ -11162,9 +11206,13 @@ where
             .map(|(tool_index, (tc, args))| (tool_index, tc, args))
             .collect::<Vec<_>>();
         let (indexed_calls, mut interrupted_calls) = match resumed.as_ref() {
-            Some(round) => self.partition_resumed_calls(round, indexed_calls),
+            Some(round) => self.partition_resumed_calls(round, indexed_calls, &refused_arguments),
             None => (indexed_calls, Vec::new()),
         };
+        // A fresh response's calls with refused arguments: none of them was
+        // dispatched. A resumed round's were answered by the split above.
+        let (indexed_calls, mut calls_with_refused_arguments) =
+            answer_refused_arguments(indexed_calls, &refused_arguments);
         let CallingLlmToolAdmission {
             executable_tool_calls,
             mut refused_tool_calls,
@@ -11175,6 +11223,7 @@ where
             interrupt_resumed_refusals(&mut refused_tool_calls);
         }
         refused_tool_calls.append(&mut interrupted_calls);
+        refused_tool_calls.append(&mut calls_with_refused_arguments);
 
         // Execute all allowed tool calls in parallel, bounding
         // concurrency with a semaphore and applying the typed
@@ -11190,7 +11239,10 @@ where
         // the permit wait, the fence wait counts against the call's own
         // deadline: a call whose deadline passes while it waits ends as a
         // tool timeout although it never started, and a call that starts
-        // after a wait runs with what is left of its deadline.
+        // after a wait runs with what is left of its deadline. Every call's
+        // deadline counts from the batch's one start, and a call that gets
+        // its permit with less than the floor left of its deadline
+        // (`tool_call_start_floor`) ends as a tool timeout there, unstarted.
         let suspendable_run = self.suspendable_run_id();
         let fence = self
             .checkpointer
@@ -11205,7 +11257,8 @@ where
             executable_tool_calls,
             fence.clone(),
             // The session's outer bound, as its host set it by now: read
-            // once for the batch, applied to each call from its own start.
+            // once for the batch, applied to every call from the batch's
+            // start.
             self.tool_call_outer_bound
                 .as_ref()
                 .and_then(|slot| slot.get()),
@@ -11246,10 +11299,20 @@ where
     /// dispatched again (each through admission, with its pre-tool hooks,
     /// visibility check and review, as any call), and the results of the
     /// calls that are not, at their own positions in the batch.
+    ///
+    /// A staged call whose arguments this resume refused
+    /// (`refused_arguments`) is not dispatched again and is answered as a
+    /// call whose outcome is unknown, whatever its class and whatever its
+    /// process custody evidence says (also that its process never started):
+    /// only a build without the check stages such a call, and the run that
+    /// staged it may have dispatched it. Its class is not asked, since the
+    /// execution plan that tells a detached call is resolved from the call's
+    /// arguments.
     fn partition_resumed_calls(
         &self,
         round: &ResumedToolRound,
         calls: Vec<(usize, ToolCallOwned, ToolCallArguments)>,
+        refused_arguments: &BTreeMap<String, crate::ToolArgumentsRefusal>,
     ) -> (
         Vec<(usize, ToolCallOwned, ToolCallArguments)>,
         Vec<ToolDispatchResult>,
@@ -11257,7 +11320,13 @@ where
         let mut rerun = Vec::with_capacity(calls.len());
         let mut interrupted = Vec::new();
         for (tool_index, tc, args) in calls {
-            match self.resumed_call_disposition(round, &tc) {
+            let disposition = match refused_arguments.get(tc.id.as_str()) {
+                Some(refusal) => ResumedCallDisposition::Interrupted {
+                    reason: refusal.interrupted_staged_call_reason(),
+                },
+                None => self.resumed_call_disposition(round, &tc),
+            };
+            match disposition {
                 ResumedCallDisposition::Rerun => rerun.push((tool_index, tc, args)),
                 ResumedCallDisposition::Interrupted { reason } => {
                     let error = ToolError::OutcomeUncertain {
@@ -11284,7 +11353,9 @@ where
     ///   declares itself non-resumable,
     ///
     /// which get an outcome-uncertain result instead: they are not run again,
-    /// and the model decides.
+    /// and the model decides. A staged call whose arguments the resume
+    /// refused does not come here: [`Agent::partition_resumed_calls`]
+    /// answers it before its class is asked.
     fn resumed_call_disposition(
         &self,
         round: &ResumedToolRound,
@@ -12404,6 +12475,9 @@ where
             assistant_text,
             stop_reason,
             usage,
+            // A response without tool calls has none whose arguments were
+            // refused.
+            refused_arguments: _,
         } = assistant;
         // No tool calls - we're done with the agentic loop
         let final_text = assistant_text.clone();
@@ -12803,6 +12877,34 @@ type ToolDispatchResult = (
     u64,
 );
 
+/// Take the calls whose arguments were refused where they entered out of a
+/// round's batch. Each is answered with an invalid-arguments tool error at
+/// its own position in the batch, and none of them reaches a hook, a review
+/// or its tool; the other calls go on to admission.
+fn answer_refused_arguments(
+    calls: Vec<(usize, ToolCallOwned, ToolCallArguments)>,
+    refused: &BTreeMap<String, crate::ToolArgumentsRefusal>,
+) -> (
+    Vec<(usize, ToolCallOwned, ToolCallArguments)>,
+    Vec<ToolDispatchResult>,
+) {
+    if refused.is_empty() {
+        return (calls, Vec::new());
+    }
+    let mut admitted = Vec::with_capacity(calls.len());
+    let mut answered = Vec::new();
+    for (tool_index, tc, args) in calls {
+        match refused.get(tc.id.as_str()) {
+            Some(refusal) => {
+                let error = ToolError::invalid_arguments(tc.name.as_str(), refusal.to_string());
+                answered.push((tool_index, tc, Err(error), 0));
+            }
+            None => admitted.push((tool_index, tc, args)),
+        }
+    }
+    (admitted, answered)
+}
+
 struct CallingLlmToolAdmission {
     executable_tool_calls: Vec<(usize, ToolCallOwned)>,
     refused_tool_calls: Vec<ToolDispatchResult>,
@@ -13021,6 +13123,13 @@ fn dispatch_tool_calls_fenced_boxed<T: AgentToolDispatcher + ?Sized + 'static>(
     outer_bound: Option<crate::ToolCallOuterBound>,
 ) -> ToolDispatchFuture {
     Box::pin(async move {
+        // One start for the whole batch, taken before any call's future is
+        // made: every call counts its deadline from it. A clock per call,
+        // started at the call's own first poll, puts a later call's deadline
+        // behind an earlier one's by what the earlier call did before it
+        // yielded. A call queued behind one that timed out then got the
+        // freed slot a moment before its own deadline, and was started.
+        let batch_started = crate::time_compat::Instant::now();
         let dispatch_semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
         let dispatch_futures: Vec<_> = executable_tool_calls
             .into_iter()
@@ -13042,12 +13151,13 @@ fn dispatch_tool_calls_fenced_boxed<T: AgentToolDispatcher + ?Sized + 'static>(
                     ),
                 };
                 async move {
-                    let start = crate::time_compat::Instant::now();
-                    // The call's own timer starts here: a tool that owns its
-                    // wait counts what the call's deadline leaves from it.
+                    let start = batch_started;
+                    // The call's timer counts from the batch's start: a tool
+                    // that owns its wait counts what the call's deadline
+                    // leaves from it.
                     let tool_dispatch_context = tool_dispatch_context.with_dispatch_started(start);
                     // The session's outer bound: what the caller it runs for
-                    // has left at this call's start, less the room the
+                    // has left at the batch's start, less the room the
                     // session needs to report. One more contributor of the
                     // chain, so the narrowest deadline wins; the context
                     // carries the same duration for a tool that owns its
@@ -13151,15 +13261,21 @@ fn dispatch_tool_calls_fenced_boxed<T: AgentToolDispatcher + ?Sized + 'static>(
                                 // own timer, and a starved runtime notices a freed
                                 // slot and a passed deadline in the same turn: a
                                 // call admitted after its deadline times out here,
-                                // without entering its body.
-                                if matches!(
-                                    effective_timeout,
-                                    Some(timeout) if start.elapsed() >= timeout
-                                ) {
-                                    return Err(ToolError::timeout(
-                                        tc.name.clone(),
-                                        advertised_timeout_ms,
-                                    ));
+                                // without entering its body. So does a call that
+                                // gets its slot with less than the floor left of
+                                // its deadline: what it would start is cut a
+                                // moment later (`tool_call_start_floor`).
+                                if let Some(timeout) = effective_timeout {
+                                    let left = timeout.saturating_sub(start.elapsed());
+                                    if left.is_zero()
+                                        || left
+                                            < crate::tool_execution::tool_call_start_floor(timeout)
+                                    {
+                                        return Err(ToolError::timeout(
+                                            tc.name.clone(),
+                                            advertised_timeout_ms,
+                                        ));
+                                    }
                                 }
                                 if let Some(fence) = fence.as_ref()
                                     && !fence.admits_call().await
@@ -25627,6 +25743,466 @@ mod tests {
             1,
             "the queued call must expire before its tool body is entered"
         );
+    }
+
+    /// A call queued behind a call that times out is not entered. Both calls
+    /// have the same deadline and there is one dispatch slot: the first call's
+    /// timeout frees the slot at the moment the queued call's own deadline
+    /// comes due. The first call spends a few milliseconds before it yields
+    /// (here: resolving its plan), which is the time by which a per-call clock
+    /// would put the queued call's deadline behind the first one's.
+    #[tokio::test]
+    async fn a_call_queued_behind_a_call_that_times_out_is_not_entered() {
+        struct SlowToResolve {
+            tools: Arc<[Arc<ToolDef>]>,
+            resolved: std::sync::atomic::AtomicUsize,
+            body_entries: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for SlowToResolve {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            fn resolve_execution_plan(
+                &self,
+                _call: ToolCallView<'_>,
+                _dispatch_context: &crate::ToolDispatchContext,
+                resolution_context: &crate::ToolExecutionResolutionContext,
+            ) -> Result<crate::ResolvedToolExecutionPlan, crate::ToolExecutionResolutionError>
+            {
+                // The first call of the batch takes a moment before it yields.
+                if self
+                    .resolved
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                crate::ToolExecutionContract::default()
+                    .resolve_default(resolution_context.deadlines().clone())
+                    .map_err(Into::into)
+            }
+
+            async fn dispatch(
+                &self,
+                _call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.body_entries
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending().await
+            }
+        }
+
+        let mut entered_queued = 0;
+        for _ in 0..20 {
+            let body_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dispatcher = Arc::new(SlowToResolve {
+                tools: Arc::from([Arc::new(ToolDef::new(
+                    "never_answers",
+                    "never answers",
+                    serde_json::json!({"type": "object"}),
+                ))]),
+                resolved: std::sync::atomic::AtomicUsize::new(0),
+                body_entries: Arc::clone(&body_entries),
+            });
+            let calls = (0..2)
+                .map(|index| {
+                    (
+                        index,
+                        ToolCallOwned {
+                            id: format!("call-{index}"),
+                            name: "never_answers".to_string(),
+                            args: serde_json::value::RawValue::from_string("{}".to_string())
+                                .unwrap(),
+                        },
+                    )
+                })
+                .collect();
+            let results = dispatch_tool_calls_boxed(
+                dispatcher,
+                crate::ToolDispatchContext::default(),
+                std::time::Duration::from_millis(40),
+                std::collections::HashMap::new(),
+                1,
+                calls,
+            )
+            .await;
+            for (_, _, result, _) in &results {
+                assert!(
+                    matches!(result, Err(ToolError::Timeout { timeout_ms: 40, .. })),
+                    "both calls time out at their 40 ms: {result:?}"
+                );
+            }
+            if body_entries.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+                entered_queued += 1;
+            }
+        }
+        assert_eq!(
+            entered_queued, 0,
+            "in {entered_queued} of 20 batches the queued call entered its tool body a moment before its own deadline"
+        );
+    }
+
+    /// Every call of a batch counts its deadline from one start, the
+    /// dispatch of the batch: the dispatch context of each call names the
+    /// same instant, also for a call behind one that takes a moment before
+    /// it yields (here: resolving its plan). A tool that owns its wait reads
+    /// that instant, so the calls of one batch end their waits together.
+    #[tokio::test]
+    async fn the_calls_of_a_batch_count_their_deadline_from_one_start() {
+        struct StartRecorder {
+            tools: Arc<[Arc<ToolDef>]>,
+            resolved: std::sync::atomic::AtomicUsize,
+            starts: Mutex<Vec<Option<crate::time_compat::Instant>>>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for StartRecorder {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            fn resolve_execution_plan(
+                &self,
+                _call: ToolCallView<'_>,
+                _dispatch_context: &crate::ToolDispatchContext,
+                resolution_context: &crate::ToolExecutionResolutionContext,
+            ) -> Result<crate::ResolvedToolExecutionPlan, crate::ToolExecutionResolutionError>
+            {
+                // The first call of the batch takes a moment before it yields.
+                if self
+                    .resolved
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                crate::ToolExecutionContract::default()
+                    .resolve_default(resolution_context.deadlines().clone())
+                    .map_err(Into::into)
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                Ok(ToolResult::new(call.id.to_string(), "done".to_string(), false).into())
+            }
+
+            async fn dispatch_with_context(
+                &self,
+                call: ToolCallView<'_>,
+                context: &ToolDispatchContext,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.starts.lock().unwrap().push(context.dispatch_started());
+                self.dispatch(call).await
+            }
+        }
+
+        let dispatcher = Arc::new(StartRecorder {
+            tools: Arc::from([Arc::new(ToolDef::new(
+                "answers",
+                "answers at once",
+                serde_json::json!({"type": "object"}),
+            ))]),
+            resolved: std::sync::atomic::AtomicUsize::new(0),
+            starts: Mutex::new(Vec::new()),
+        });
+        let calls = (0..2)
+            .map(|index| {
+                (
+                    index,
+                    ToolCallOwned {
+                        id: format!("call-{index}"),
+                        name: "answers".to_string(),
+                        args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let results = dispatch_tool_calls_boxed(
+            Arc::clone(&dispatcher),
+            crate::ToolDispatchContext::default(),
+            std::time::Duration::from_secs(10),
+            std::collections::HashMap::new(),
+            2,
+            calls,
+        )
+        .await;
+        for (_, _, result, _) in &results {
+            assert!(result.is_ok(), "both calls are answered: {result:?}");
+        }
+
+        let starts = dispatcher.starts.lock().unwrap().clone();
+        assert_eq!(starts.len(), 2, "both calls reached the tool: {starts:?}");
+        let first = starts[0].expect("the loop says when the first call's dispatch started");
+        let second = starts[1].expect("the loop says when the second call's dispatch started");
+        assert_eq!(
+            second.saturating_duration_since(first),
+            std::time::Duration::ZERO,
+            "the second call of the batch counts its deadline from a later start than the first"
+        );
+    }
+
+    /// A call that gets its dispatch slot with less than the floor left of
+    /// its deadline is not started. There is one slot; the first call holds
+    /// it for 1.9 seconds and is answered; the queued call has a deadline of
+    /// two seconds, so it gets the slot with at most a tenth of a second
+    /// left, under the fifth of a second that is its floor (a tenth of its
+    /// deadline). It is answered with its timeout at that moment and its
+    /// tool body is not entered.
+    #[tokio::test]
+    async fn a_call_that_gets_its_slot_with_less_than_the_floor_left_is_not_entered() {
+        let (results, body_entries) = dispatch_one_queued_call(
+            std::time::Duration::from_millis(1_900),
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            results[0].is_ok(),
+            "the call that held the slot is answered: {:?}",
+            results[0]
+        );
+        assert!(
+            matches!(
+                &results[1],
+                Err(ToolError::Timeout {
+                    name,
+                    timeout_ms: 2_000,
+                }) if name == "queued"
+            ),
+            "the queued call is answered with the timeout of its own two seconds: {:?}",
+            results[1]
+        );
+        assert_eq!(
+            body_entries, 1,
+            "the queued call entered its tool body with less than a tenth of its deadline left"
+        );
+    }
+
+    /// The other side of the floor: a call that gets its slot with more than
+    /// the floor left is started and runs with what is left. The first call
+    /// holds the one slot for 50 milliseconds; the queued call has a
+    /// deadline of ten seconds and a floor of one second.
+    #[tokio::test]
+    async fn a_call_that_gets_its_slot_with_the_floor_left_is_entered() {
+        let (results, body_entries) = dispatch_one_queued_call(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+        for result in &results {
+            assert!(result.is_ok(), "both calls are answered: {result:?}");
+        }
+        assert_eq!(body_entries, 2, "both calls entered their tool body");
+    }
+
+    /// A call that is not started at the floor gives its dispatch slot back
+    /// at once: the next queued call gets the slot in the same moment and is
+    /// started. There is one slot. The first call holds it for 2.75 seconds
+    /// and is answered. The second has a deadline of three seconds, so it
+    /// gets the slot with a quarter of a second left, under its floor of
+    /// three tenths, and is not started. The third has the loop's default
+    /// deadline: it is started when the first is answered, not a quarter of
+    /// a second later when the second call's deadline comes due.
+    #[tokio::test]
+    async fn a_call_that_is_not_started_at_the_floor_gives_its_slot_to_the_next_call() {
+        struct RecordsEntries {
+            tools: Arc<[Arc<ToolDef>]>,
+            released: Mutex<Option<crate::time_compat::Instant>>,
+            entered: Mutex<Vec<(String, crate::time_compat::Instant)>>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for RecordsEntries {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.entered
+                    .lock()
+                    .unwrap()
+                    .push((call.name.to_string(), crate::time_compat::Instant::now()));
+                if call.name == "occupies_slot" {
+                    tokio::time::sleep(std::time::Duration::from_millis(2_750)).await;
+                    *self.released.lock().unwrap() = Some(crate::time_compat::Instant::now());
+                }
+                Ok(ToolResult::new(call.id.to_string(), "done".to_string(), false).into())
+            }
+        }
+
+        let names = ["occupies_slot", "queued", "waits_behind"];
+        let dispatcher = Arc::new(RecordsEntries {
+            tools: names
+                .iter()
+                .map(|name| {
+                    Arc::new(ToolDef::new(
+                        *name,
+                        "a tool of the row",
+                        serde_json::json!({"type": "object"}),
+                    ))
+                })
+                .collect(),
+            released: Mutex::new(None),
+            entered: Mutex::new(Vec::new()),
+        });
+        let calls = names
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                (
+                    index,
+                    ToolCallOwned {
+                        id: format!("call-{index}"),
+                        name: name.to_string(),
+                        args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let results = dispatch_tool_calls_boxed(
+            Arc::clone(&dispatcher),
+            crate::ToolDispatchContext::default(),
+            std::time::Duration::from_mins(1),
+            std::collections::HashMap::from([(
+                "queued".to_string(),
+                std::time::Duration::from_secs(3),
+            )]),
+            1,
+            calls,
+        )
+        .await;
+
+        assert!(
+            results[0].2.is_ok(),
+            "the call that held the slot is answered: {:?}",
+            results[0].2
+        );
+        assert!(
+            matches!(
+                &results[1].2,
+                Err(ToolError::Timeout {
+                    name,
+                    timeout_ms: 3_000,
+                }) if name == "queued"
+            ),
+            "the second call is answered with the timeout of its own three seconds: {:?}",
+            results[1].2
+        );
+        assert!(
+            results[2].2.is_ok(),
+            "the third call is started and answered: {:?}",
+            results[2].2
+        );
+        let entered = dispatcher.entered.lock().unwrap().clone();
+        let entered_names: Vec<&str> = entered.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            entered_names,
+            ["occupies_slot", "waits_behind"],
+            "the first and the third call entered their tool body, the second did not"
+        );
+        let released = dispatcher
+            .released
+            .lock()
+            .unwrap()
+            .expect("the first call gave the slot up");
+        let waited = entered[1].1.saturating_duration_since(released);
+        assert!(
+            waited < std::time::Duration::from_millis(125),
+            "the third call was started {waited:?} after the slot was given up: the call that \
+             was not started held the slot until its own deadline"
+        );
+    }
+
+    /// Two calls through the loop's dispatch with one dispatch slot: the
+    /// first, `occupies_slot`, holds the slot for `held` and is answered;
+    /// the second, `queued`, has the deadline `queued_deadline` and answers
+    /// at once when it is entered. Answers the two results in call order and
+    /// how many calls entered their tool body.
+    async fn dispatch_one_queued_call(
+        held: std::time::Duration,
+        queued_deadline: std::time::Duration,
+    ) -> (
+        Vec<Result<crate::ops::ToolDispatchOutcome, ToolError>>,
+        usize,
+    ) {
+        struct HoldsTheSlot {
+            tools: Arc<[Arc<ToolDef>]>,
+            held: std::time::Duration,
+            body_entries: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for HoldsTheSlot {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.body_entries
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if call.name == "occupies_slot" {
+                    tokio::time::sleep(self.held).await;
+                }
+                Ok(ToolResult::new(call.id.to_string(), "done".to_string(), false).into())
+            }
+        }
+
+        let body_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatcher = Arc::new(HoldsTheSlot {
+            tools: Arc::from([
+                Arc::new(ToolDef::new(
+                    "occupies_slot",
+                    "holds the sole dispatch slot",
+                    serde_json::json!({"type": "object"}),
+                )),
+                Arc::new(ToolDef::new(
+                    "queued",
+                    "answers at once when it is entered",
+                    serde_json::json!({"type": "object"}),
+                )),
+            ]),
+            held,
+            body_entries: Arc::clone(&body_entries),
+        });
+        let calls = ["occupies_slot", "queued"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                (
+                    index,
+                    ToolCallOwned {
+                        id: format!("call-{index}"),
+                        name: name.to_string(),
+                        args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let results = dispatch_tool_calls_boxed(
+            dispatcher,
+            crate::ToolDispatchContext::default(),
+            std::time::Duration::from_mins(1),
+            std::collections::HashMap::from([("queued".to_string(), queued_deadline)]),
+            1,
+            calls,
+        )
+        .await;
+        let entered = body_entries.load(std::sync::atomic::Ordering::SeqCst);
+        let results = results
+            .into_iter()
+            .map(|(_, _, result, _)| result)
+            .collect();
+        (results, entered)
     }
 
     #[tokio::test]

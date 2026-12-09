@@ -9,16 +9,17 @@ use super::*;
 /// ride the unscoped `agent.memory.read`. A request whose scope does not
 /// parse is held to the mob action, so a caller without it learns nothing
 /// from the parse.
-pub(super) fn forget_in_scope_requirements(params: &Value) -> Vec<(&'static str, Option<String>)> {
+pub(super) fn forget_in_scope_requirements(params: &Value) -> Vec<ConsoleRequirement> {
     let kind = params
         .get("scope")
         .and_then(|scope| scope.get("kind"))
         .and_then(Value::as_str)
         .map(str::trim);
-    match kind {
-        Some("realm") => vec![(crate::access::ACTION_AGENT_MEMORY_DELETE, None)],
-        _ => vec![(crate::access::ACTION_MOB_MEMORY_DELETE, None)],
-    }
+    let action = match kind {
+        Some("realm") => crate::access::ACTION_AGENT_MEMORY_DELETE,
+        _ => crate::access::ACTION_MOB_MEMORY_DELETE,
+    };
+    vec![(action, ConsoleRequirementTarget::NoAgent)]
 }
 
 /// Retire a record of a shared scope as the Console's caller: the author

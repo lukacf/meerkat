@@ -953,7 +953,7 @@ several phases does not establish which shared phase was exercised. The seven
 machines requiring all-transition coverage retain that separate successor
 gate.
 
-The CI profile currently leaves 99 unresolved MeerkatMachine pairs and 59
+The CI profile currently leaves 87 unresolved MeerkatMachine pairs and 59
 MobMachine pairs blocked by empty domains. Every other machine has a zero
 allowance. The Mob count includes pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
@@ -1025,11 +1025,16 @@ Known-Some payload extraction removes fifteen supervisor epoch checker gaps,
 leaving 200. It adds structural proofs, not reachable-state coverage.
 Declaring the placed-binding helpers in the symbolic DSL removes five more
 checker gaps, leaving 195.
+The supervisor rotation submission's Unavailable arm then excludes a replay
+that matches a retained terminal receipt, which the Existing arm declared
+before it answers. Twelve real overlaps go, leaving 183. All twelve were
+blocked by an empty domain in the CI profile, so the Meerkat empty-domain
+count falls from 99 to 87 and its ceiling with it.
 The measured action-firing ratchet now allows 12 unresolved pairs with neither
 action firing for MeerkatMachine and 2 for MobMachine, and zero for every
-other machine: 14 of 195 in total. This differs from the 158 pairs blocked by
+other machine: 14 of 183 in total. This differs from the 146 pairs blocked by
 empty domains in the ordinary CI profiles. The nightly lane does not claim
-that all 195 pairs have been
+that all 183 pairs have been
 exercised, or that one representative owner covers every claim.
 
 The declared-rows proof extracts only scalar conditions independent of the
@@ -1233,8 +1238,9 @@ optional-session table pins the both-absent case that would otherwise escape.
 This adds no arithmetic assumption about native `u64` overflow and no new
 invariant. All twelve pairs remain in the baseline, attributed to the named
 invariant. With the playback, supervisor epoch and placed-binding helper gaps
-removed and the supersession attribution below, the baseline has 195 entries:
-108 invariant-attributed and 87 unproven, including the custody, kickoff-phase and
+and the twelve rotation replay overlaps removed and the supersession
+attribution below, the baseline has 183 entries: 108 invariant-attributed and
+75 unproven, including the custody, kickoff-phase and
 retained-correlation attributions below.
 
 Three supersession pairs use the existing
@@ -1682,6 +1688,62 @@ overlaps a guarded sibling whenever that sibling is enabled, even if ordinary
 Rust dispatch would use the unguarded arm as a final fallback. Write an explicit
 complementary guard when the arms must be exclusive. This verification feature
 supplements bounded TLC exploration with checks of concrete Rust executions.
+
+### State option reads
+
+`self.field.get("value")` on a state field of type `Option<T>` is a lenient
+read. Where the option is absent the executors of a machine do not agree: the
+generated authority takes the default of the payload type, the kernel
+interpreter refuses the transition, and the TLA+ model reads its own "none"
+value. The contract test
+`crates/meerkat-machine-schema/tests/option_read_definedness.rs` keeps such
+reads out of the canonical machines. It walks every transition in the order
+the executors evaluate it (the guards in declaration order, the updates in
+order, the effect payloads against the state the updates leave) and requires
+each read's option to be present at that point by the transition's own guards
+and updates.
+
+A comparison of the read value, a sibling option that is written together
+with this one, and a declared invariant are not proof by the transition. A
+read that rests on one of these is listed in the test's baseline. The unit of
+the baseline is a transition and an option: a line names a transition, the
+options it reads without proof and the reason they share, and stands for
+every read of those options in that transition. The test checks the reason:
+
+- `invariant:<name>`: the machine declares the invariant, and the walk,
+  started from a state in which it holds, proves every read of the option in
+  the transition. Without the invariant it does not. The invariant is no
+  reason for a read before the guard that selects its case, for a read that
+  follows the transition's own write of the option, or on an arm that does
+  not meet the invariant's own condition (its phase, for one).
+- `unproven`: no invariant the machine declares proves the read by itself.
+  The line pins how many reads of the option nothing supports (`option*2`
+  for two), so a further one fails the test.
+
+The baseline can only shrink: a read it does not list fails the test, and so
+does an entry whose read is proved or gone. A read of an option that an update
+of the same transition has cleared is refused outright; no baseline line
+accepts it. A guard that tests the option, or an option-typed payload field in
+place of the read, takes an entry off the baseline; a declared invariant that
+proves the read gives an `unproven` line its reason.
+
+Print the current entries and counts, with a proposed reason for every read
+the baseline does not list:
+
+```bash
+./scripts/repo-cargo test -p meerkat-machine-schema \
+  --features transition-exclusivity-checks --test option_read_definedness \
+  -- --ignored --nocapture print_definedness_baseline
+```
+
+The test covers state options, read directly, through a conditional, or
+through the result of a helper the definition declares. Value reads of
+anything else (input, loop and quantifier bindings, members of records, map
+lookups, helper results that can be no state option, literal options) are
+counted by the print command and not judged, and a value read of a shape the
+test does not know fails it. A native helper that is handed an option is not
+looked into. Reads inside invariants are not walked, and the test does not
+make the executors agree on an absent read.
 
 ### What the models do not check
 

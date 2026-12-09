@@ -80,6 +80,35 @@ pub struct CurrentSessionWorkGraphToolDispatcher {
     /// ([`crate::write_unit`]), which is why the place is owned and not
     /// borrowed from this adapter.
     in_order: Arc<RwLock<()>>,
+    /// The definitions built for the wrapped tools' wait and status read
+    /// of the latest listing ([`BoundDefinitions`]).
+    bound_definitions: BoundDefinitions,
+}
+
+/// The wait and the status read as a [`CurrentSessionWorkGraphToolDispatcher`]
+/// has built them from the wrapped tools' own, for the wrapped definitions
+/// of its latest listing.
+///
+/// A shown definition is read from the wrapped definition and from whether
+/// the adapter is bound to a session or to an owner, which is set when the
+/// adapter is built and never changes. So it is built once for a wrapped
+/// definition and listed for as long as the wrapped tools list that same
+/// definition. Each entry holds the wrapped definition it was built from,
+/// which is how the next listing recognises it: while the entry lives no
+/// other definition can be that object.
+///
+/// Every listing keeps the entries of the definitions it listed and no
+/// other: nothing is kept of a wrapped definition that is listed no more.
+/// The entries go with the adapter.
+#[derive(Default)]
+struct BoundDefinitions {
+    of_latest_listing: std::sync::Mutex<Vec<BoundDefinition>>,
+}
+
+struct BoundDefinition {
+    /// The wrapped tools' definition `shown` was built from.
+    wrapped: Arc<ToolDef>,
+    shown: Arc<ToolDef>,
 }
 
 /// Who the waits opened through one adapter wake. Set by the composition
@@ -117,6 +146,7 @@ impl CurrentSessionWorkGraphToolDispatcher {
             inner,
             waiter: BoundWaiter::Session(current_session_id),
             in_order: Arc::new(RwLock::new(())),
+            bound_definitions: BoundDefinitions::default(),
         }
     }
 
@@ -130,6 +160,7 @@ impl CurrentSessionWorkGraphToolDispatcher {
             inner,
             waiter: BoundWaiter::Owner(owner_key),
             in_order: Arc::new(RwLock::new(())),
+            bound_definitions: BoundDefinitions::default(),
         }
     }
 
@@ -210,6 +241,43 @@ impl CurrentSessionWorkGraphToolDispatcher {
         }
         Arc::new(rewritten)
     }
+
+    /// The definitions an agent is shown for `wrapped`, in its order: the
+    /// wait and the status read as this adapter built them from these same
+    /// wrapped definitions at an earlier listing, built now where it has
+    /// not, and every other tool as it is.
+    fn shown_tool_defs<'a>(
+        &self,
+        wrapped: impl Iterator<Item = &'a Arc<ToolDef>>,
+    ) -> Vec<Arc<ToolDef>> {
+        let mut kept = self
+            .bound_definitions
+            .of_latest_listing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut listed = Vec::new();
+        let shown = wrapped
+            .map(|tool| {
+                if !binds_waiter(tool.name.as_str()) {
+                    return Arc::clone(tool);
+                }
+                let shown = kept
+                    .iter()
+                    .find(|known| Arc::ptr_eq(&known.wrapped, tool))
+                    .map_or_else(
+                        || self.shown_tool_def(tool),
+                        |known| Arc::clone(&known.shown),
+                    );
+                listed.push(BoundDefinition {
+                    wrapped: Arc::clone(tool),
+                    shown: Arc::clone(&shown),
+                });
+                shown
+            })
+            .collect();
+        *kept = listed;
+        shown
+    }
 }
 
 fn plan_refusal(tool_name: &str, error: ToolError) -> ToolExecutionResolutionError {
@@ -231,12 +299,7 @@ fn plan_refusal(tool_name: &str, error: ToolError) -> ToolExecutionResolutionErr
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
-        self.inner
-            .tools()
-            .iter()
-            .map(|tool| self.shown_tool_def(tool))
-            .collect::<Vec<_>>()
-            .into()
+        self.shown_tool_defs(self.inner.tools().iter()).into()
     }
 
     async fn resolve_tool_application(
@@ -256,12 +319,14 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
     }
 
     fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
-        self.inner
-            .tool_catalog()
+        let wrapped = self.inner.tool_catalog();
+        let shown = self.shown_tool_defs(wrapped.iter().map(|entry| &entry.tool));
+        wrapped
             .iter()
-            .map(|entry| {
+            .zip(shown)
+            .map(|(entry, tool)| {
                 let mut shown = entry.clone();
-                shown.tool = self.shown_tool_def(&entry.tool);
+                shown.tool = tool;
                 shown
             })
             .collect::<Vec<_>>()
@@ -477,6 +542,8 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
             // The same session's place: this value is the only owner of
             // the adapter here, so no call holds or waits for it.
             in_order: owned.in_order,
+            // Built again from what the rebound tools list.
+            bound_definitions: BoundDefinitions::default(),
         });
         Ok(if bound {
             BindOutcome::Bound(rewrapped)
@@ -516,6 +583,9 @@ impl AgentToolDispatcher for CurrentSessionWorkGraphToolDispatcher {
         self.inner.observes_bindings_only()
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod kept_definition_rows;
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]

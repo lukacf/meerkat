@@ -10243,7 +10243,10 @@ fn input_facts_is_gated_by_the_agent_view_grant_on_its_identity() {
     });
     assert_eq!(
         console_rpc_access_requirements("meta/input_facts", &params),
-        Some(vec![(ACTION_AGENT_VIEW, Some(identity.to_string()))]),
+        Some(vec![(
+            ACTION_AGENT_VIEW,
+            ConsoleRequirementTarget::from(identity)
+        )]),
     );
     assert_eq!(
         console_rpc_access_requirements("meta/input_facts", &params),

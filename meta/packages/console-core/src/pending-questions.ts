@@ -581,10 +581,14 @@ export function createQuestionSetResource(input: {
    * successful read after it. The gateway's read does not say whether the
    * person may decide again, so the cards then offer Send again. */
   let hold: { reason: "sign_in" | "no_permission"; reads: number } | undefined;
-  /** The refusals that wait for a read: the gateway answers an id that is
-   * not pending the same way as an answer it does not accept, and only the
-   * list says which it was. By the set's id, what the card says if the set
-   * is still listed. */
+  /** What a reply left to be shown once it is over and no reply is on its
+   * way, by the set's id: what the card says if the set is still listed. A
+   * refusal that waits for a read: the gateway answers an id that is not
+   * pending the same way as an answer it does not accept, and only the list
+   * says which it was; and a refusal that does not say the set is open as
+   * it was leaves it to the list to say what the set is now. And a reply
+   * whose answer was lost: whether to send again is for the list that is
+   * read after it to say. */
   const unsettled = new Map<string, QuestionSetDecisionState>();
   const access = (): Pick<QuestionSetSnapshot, "readOnly" | "readOnlyReason"> => {
     if (input.readOnly === true) return { readOnly: true, readOnlyReason: input.readOnlyReason };
@@ -669,17 +673,27 @@ export function createQuestionSetResource(input: {
           const slot = places.get(old.pendingId);
           places.delete(old.pendingId);
           if (slot === undefined) continue;
-          // After a send this console could not confirm, the line says so.
-          lines.push({ slot, kind: own(snapshot.decisions, old.pendingId)?.phase === "failed" ? "sent_unconfirmed" : "gone", atMs: now });
+          // After a send this console could not confirm, the line says so:
+          // also when the set leaves in the very read after that send, while
+          // the card still reads as sending and "Not confirmed" waits.
+          const last = unsettled.get(old.pendingId) ?? own(snapshot.decisions, old.pendingId);
+          lines.push({ slot, kind: last?.phase === "failed" ? "sent_unconfirmed" : "gone", atMs: now });
         }
         for (const set of sets) if (!places.has(set.pendingId)) places.set(set.pendingId, ++lastPlace);
         const closed = snapshot.closed.filter((old) => !ids.has(old.set.pendingId));
-        // A reply the gateway did not accept, without saying whether its set
-        // is still there: still listed, the card says so; no longer listed,
-        // the set went with the others above.
+        // What a reply left to be shown, a refusal or "Not confirmed": no
+        // longer listed, the set went with the others above; still listed,
+        // the card says so. A reply that is still registered shows it when
+        // it ends, in the step in which it gives up its registration: shown
+        // here, the card would offer a Send and a Dismiss that are handed to
+        // that reply and send nothing, for as long as the reply waits for a
+        // read that a refresh asked for meanwhile.
         let decisions = snapshot.decisions;
-        for (const [id, refused] of unsettled) if (ids.has(id)) decisions = { ...decisions, [id]: refused };
-        unsettled.clear();
+        for (const [id, waiting] of Array.from(unsettled)) {
+          if (ids.has(id) && decisionJobs.has(id)) continue;
+          if (ids.has(id)) decisions = { ...decisions, [id]: waiting };
+          unsettled.delete(id);
+        }
         // What the gateway said of the person holds through the decide's own
         // read; the successful read after it lets the cards offer Send again.
         if (hold) { if (hold.reads > 0) hold.reads -= 1; else hold = undefined; }
@@ -765,7 +779,12 @@ export function createQuestionSetResource(input: {
             phase: "unavailable", action, error: "Answers are unavailable with current access",
           });
         } else if (!refusal) {
-          setDecision(pendingId, { phase: "failed", action, ...sent, error: errorText(error) });
+          // The answer was lost, or it does not confirm the outcome: the
+          // reply may have arrived. Whether to send again is for the list
+          // that is read after it to say, so "Not confirmed" waits for that
+          // read as a refusal does. Shown at once, its card would offer a
+          // Send and a Dismiss that send nothing until the reply is over.
+          unsettled.set(pendingId, { phase: "failed", action, ...sent, error: errorText(error) });
         } else if (refusal.kind === "not_open" || refusal.kind === "expired") {
           // The gateway says the set is no longer answerable: its card goes.
           // A reply after the deadline is refused `not_open` too (the
@@ -778,17 +797,15 @@ export function createQuestionSetResource(input: {
           // reply, and a page whose clock is not the gateway's.
           const timedOut = refusal.kind === "not_open" && set.deadlineAtMs !== undefined && env.now() >= set.deadlineAtMs;
           remove(pendingId, timedOut ? "expired" : refusal.kind);
-        } else if (refusal.kind === "not_accepted") {
-          // The set reads as sending until a read has said whether it is
-          // still listed; it is never shown as refused before that.
-          unsettled.set(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
         } else if (refusal.kind === "not_sent" && previous?.phase === "failed") {
           // Like the capability refusal above: a retry that never reached
           // the gateway's decide says nothing about the earlier reply, which
-          // may have arrived. The card stays "Not confirmed", and the line
-          // of a set that then leaves still says so.
-          setDecision(pendingId, previous);
-        } else {
+          // may have arrived. The card goes back to "Not confirmed" once
+          // this retry is over, and the line of a set that then leaves
+          // still says so.
+          unsettled.set(pendingId, previous);
+        } else if (refusal.kind === "field_invalid" || refusal.kind === "access_denied" || refusal.kind === "approver_unauthenticated") {
+          // The refusals that say what holds now are shown at once.
           // What the gateway said of the person holds for every card: each
           // would be refused in turn.
           if (refusal.kind === "access_denied") hold = { reason: "no_permission", reads: 1 };
@@ -801,22 +818,46 @@ export function createQuestionSetResource(input: {
           // is not handed this one's job.
           if (refusal.kind === "field_invalid") decisionJobs.delete(pendingId);
           setDecision(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
+        } else {
+          // Every other refusal waits for the read that follows it. A reply
+          // the gateway did not accept does not say whether its set is still
+          // there. A set that changed, a person who is not one of those who
+          // can answer, a caller the gateway did not take and a request that
+          // was not sent do not say that the set is open as it was. The set
+          // reads as sending until that read has ended and is never shown as
+          // refused before: until then this reply is not over, and its card
+          // would offer a Send and a Dismiss that send nothing.
+          unsettled.set(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
         }
       } finally {
         ++decisionGeneration;
         --deciding;
         if (!disposed && !denied) await refresh(true);
-        // The read that follows the decision settles a refusal that waited
-        // for it. When that read failed, the last list stands: the reply was
-        // not accepted, and the next read that succeeds says the rest. (While
-        // another decision is on its way, its own read settles this one.)
-        const waiting = unsettled.get(pendingId);
-        if (waiting && deciding === 0 && !disposed && !denied) {
-          unsettled.delete(pendingId);
-          setDecision(pendingId, waiting);
+        // This reply is over. It gives up its registration before anything
+        // of it is shown, so that the card never shows a refusal or "Not
+        // confirmed" while a Send would still be handed to this reply. A
+        // later reply to the same set may hold the registration by now
+        // (after a reply at fault in one field): then that reply, not this
+        // one, settles what waits under the set's id.
+        const registered = decisionJobs.get(pendingId) === job;
+        if (registered) decisionJobs.delete(pendingId);
+        // The reads that followed the decision said whether the set is still
+        // listed, and what waited for them is shown now. When the read
+        // failed, the last list stands: the reply was not accepted, or not
+        // confirmed, and the next read that succeeds says the rest. While
+        // another decision is on its way no read is applied and nothing is
+        // shown, so what this reply left stays behind without a reply of its
+        // own. The last reply to end shows it with its own: everything that
+        // waits, except what a reply that is not over yet will show itself.
+        // Without this, a reply that ended first would read as sending, with
+        // nothing on its way, whenever the read after the last reply fails.
+        if (deciding === 0 && !disposed && !denied) {
+          for (const [id, waiting] of Array.from(unsettled)) {
+            if (decisionJobs.has(id)) continue;
+            unsettled.delete(id);
+            setDecision(id, waiting);
+          }
         }
-        // A later reply to the same set may hold the registration by now.
-        if (decisionJobs.get(pendingId) === job) decisionJobs.delete(pendingId);
       }
     })();
     decisionJobs.set(pendingId, job);

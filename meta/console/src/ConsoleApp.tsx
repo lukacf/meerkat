@@ -148,10 +148,11 @@ import {
   workGraphConflictRefreshRequest,
 } from "./lib/workgraph-actions";
 import {
+  WORKGRAPH_COUNT_AGE_MS,
   readWorkGraphActivity, readWorkGraphPanel, workGraphItemReadRefused,
   type WorkGraphPanelRead, type WorkGraphPanelReadMemory,
 } from "./lib/workgraph-read";
-import { createWorkGraphRefreshSchedule, type WorkGraphRefreshSchedule } from "./lib/workgraph-refresh";
+import { createWorkGraphRefreshSchedule, type WorkGraphRefreshCause, type WorkGraphRefreshSchedule } from "./lib/workgraph-refresh";
 import { createConsoleId } from "./lib/id";
 import {
   createConsoleTopologyMutationRequest,
@@ -276,14 +277,13 @@ import type { ConsoleHealthSnapshot, WorkGraphWireItem } from "./types";
 import { SchedulesSection } from "./panels/SchedulesSection";
 import { SchedulesPanel } from "./panels/SchedulesPanel";
 import { WorkOrdersPanel, type WorkOrderActKeys } from "./panels/WorkOrdersPanel";
+import { createWorkOrderItemTitles, type WorkOrderItemTitles } from "./lib/work-order-item-titles";
 import {
   NO_CONSOLE_WORK_ORDERS,
   consoleWorkOrderDoor,
   consoleWorkOrdersApi,
   consoleWorkOrdersOffer,
-  workOrderHeldItems,
   workOrderItemTitles,
-  workOrderMembers,
   workOrderOwnerTitle,
   workOrderTeamItems,
   workOrderTeamOption,
@@ -4088,10 +4088,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }, []);
   // The keys of the unanswered acts, one store per signed-in caller and
   // per team: a key kept for one person's act is never sent as another's,
-  // and an act on one team's order never reuses another team's key.
-  const workOrderKeys = React.useRef<{ principal: string | undefined; byTeam: Map<string, WorkOrderActKeys> }>({ principal: undefined, byTeam: new Map() });
+  // and an act on one team's order never reuses another team's key. The
+  // titles the panel read of the items of a team's orders are kept the
+  // same way, for the session of the page: what the gateway answered one
+  // caller about an item is never shown to another.
+  const workOrderKeys = React.useRef<{ principal: string | undefined; byTeam: Map<string, WorkOrderActKeys>; titlesByTeam: Map<string, WorkOrderItemTitles> }>({ principal: undefined, byTeam: new Map(), titlesByTeam: new Map() });
   if (workOrderKeys.current.principal !== workGraphClaimant) {
-    workOrderKeys.current = { principal: workGraphClaimant, byTeam: new Map() };
+    workOrderKeys.current = { principal: workGraphClaimant, byTeam: new Map(), titlesByTeam: new Map() };
   }
   const workOrderKeysOf = (teamKey: string): WorkOrderActKeys => {
     let keys = workOrderKeys.current.byTeam.get(teamKey);
@@ -4100,6 +4103,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workOrderKeys.current.byTeam.set(teamKey, keys);
     }
     return keys;
+  };
+  const workOrderReadTitlesOf = (teamKey: string): WorkOrderItemTitles => {
+    let titles = workOrderKeys.current.titlesByTeam.get(teamKey);
+    if (!titles) {
+      titles = createWorkOrderItemTitles();
+      workOrderKeys.current.titlesByTeam.set(teamKey, titles);
+    }
+    return titles;
   };
   // Signing out: this browser forgets what this user queued and drafted
   // here, the console's other tabs leave at once, then the browser goes to
@@ -4766,11 +4777,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const workGraphRefreshSequencerRef = React.useRef(createWorkGraphRefreshSequencer());
   // What a signal owes is started by the refresh schedule (one in flight,
   // one owed, a floor between two); every refresh tells it when it ended.
-  const workGraphSignalRefreshRef = React.useRef<() => Promise<void>>(async () => {});
+  const workGraphSignalRefreshRef = React.useRef<(cause: WorkGraphRefreshCause) => Promise<void>>(async () => {});
   const workGraphRefreshScheduleRef = React.useRef<WorkGraphRefreshSchedule | null>(null);
   if (!workGraphRefreshScheduleRef.current) {
     workGraphRefreshScheduleRef.current = createWorkGraphRefreshSchedule({
-      refresh: () => workGraphSignalRefreshRef.current(),
+      refresh: (cause) => workGraphSignalRefreshRef.current(cause),
     });
   }
   /// The ledger's events, read when a person asks for the activity or opens
@@ -4815,8 +4826,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   /// was asked for. One that is owed ("owed": a signal that the ledger
   /// changed, a pane's wish for finished rows, an item a pane opened that is
   /// not held) reads what it needs: the working set, the counts only when
-  /// an item joined or left it, and no activity.
-  const refreshWorkGraphData = React.useCallback((by: "person" | "owed" = "person") => panelRefreshFlight(`workgraph:${panelRuntimeKey}`, async () => {
+  /// an item joined or left it, and no activity. `ledgerSignal` says that an
+  /// owed refresh answers a signal about the ledger itself: it then counts
+  /// again as well when the last count is a minute old, for the item that
+  /// was created and finished between two reads.
+  const refreshWorkGraphData = React.useCallback((by: "person" | "owed" = "person", ledgerSignal = false) => panelRefreshFlight(`workgraph:${panelRuntimeKey}`, async () => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
@@ -4849,6 +4863,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             limit: WORKGRAPH_SNAPSHOT_LIMIT,
             finished,
             counts: by === "owed" ? "changed" : "always",
+            countsOlderThanMs: by === "owed" && ledgerSignal ? WORKGRAPH_COUNT_AGE_MS : null,
             previous: workGraphReadMemoryRef.current,
             keep: [...workGraphKeptItemsRef.current.values()],
             readItem: async (id) => {
@@ -4937,7 +4952,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
-  workGraphSignalRefreshRef.current = () => refreshWorkGraphData("owed");
+  workGraphSignalRefreshRef.current = (cause) => refreshWorkGraphData("owed", cause.ledger);
   /// A pane says whether a person asked it for finished items (all of them,
   /// or a goal's). A wish that appears is read for, unless the newest read
   /// already asked for the finished rows: another pane wished first, or the
@@ -8235,12 +8250,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // Work orders: only where the gateway serves them to this caller. A
     // pane kept from an earlier visit shows nothing of them otherwise.
     if (target.kind === "workorders" && workOrdersShown) {
-      const door = consoleWorkOrderDoor({
-        readOnly: consoleReadOnly,
-        offer: workOrdersOffer,
-        accessEnforced: experience ? accessEnforcing : undefined,
-        callerCanAdminister: caller?.canAdminister,
-      });
+      const door = consoleWorkOrderDoor({ readOnly: consoleReadOnly, offer: workOrdersOffer });
       const team = workOrderTeam;
       // A shared console whose registry lists no team runtime has no team
       // to ask.
@@ -8270,33 +8280,34 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         />
       ) : null;
       return (
-        <PanelShell className="work-orders-panel" testId="work-orders-panel">
-          <PanelHeader title="Work orders" actions={teamControl} />
-          <PanelBody>
-            {teamsNote ? <p className="work-orders__line work-orders__line--quiet" data-testid="work-orders-team-note">{teamsNote}</p> : null}
-            <WorkOrdersTeamMount asleep={team.standing === "asleep" && !waking} onNotTheChoice={forgetWorkOrderTeamChoice}>
-            <WorkOrdersPanel
-              // One panel per team: its lists, its drafts and what it said are that team's.
-              key={team.key}
-              api={consoleWorkOrdersApi({
-                door,
-                offer: workOrdersOffer,
-                run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
-                team,
-              })}
-              // The members a team's order door can name are the agents
-              // behind that team's door, each as that door knows it.
-              members={workOrderMembers(agents, agentDisplayTitle, memberDoorForRequest, team.mobId)}
-              heldItems={workOrderHeldItems(teamItems, workGraphClaimant)}
-              // An owner's key names its mob: the roster reads it as the
-              // member of that mob, whichever team is shown.
-              memberTitle={(ownerId) => workOrderOwnerTitle(ownerId, agentDirectory)}
-              itemTitle={workOrderItemTitles(teamItems)}
-              actKeys={workOrderKeysOf(team.key)}
-            />
-            </WorkOrdersTeamMount>
-          </PanelBody>
-        </PanelShell>
+        <WorkOrdersTeamMount
+          asleep={team.standing === "asleep" && !waking}
+          onNotTheChoice={forgetWorkOrderTeamChoice}
+          // Nothing of a team that is not the person's choice is shown: the frame alone, which reads nothing.
+          fallback={(
+            <PanelShell className="work-orders-panel" testId="work-orders-panel">
+              <PanelHeader title="Work orders" actions={teamControl} />
+            </PanelShell>
+          )}
+        >
+          <WorkOrdersPanel
+            // One panel per team: its list, its drafts and what it said are that team's.
+            key={team.key}
+            api={consoleWorkOrdersApi({
+              door,
+              run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
+              team,
+            })}
+            // An owner's key names its mob: the roster reads it as the
+            // member of that mob, whichever team is shown.
+            memberTitle={(ownerId) => workOrderOwnerTitle(ownerId, agentDirectory)}
+            itemTitle={workOrderItemTitles(teamItems)}
+            readTitles={workOrderReadTitlesOf(team.key)}
+            actKeys={workOrderKeysOf(team.key)}
+            teamControl={teamControl}
+            teamNote={teamsNote}
+          />
+        </WorkOrdersTeamMount>
       );
     }
     if (target.kind === "schedules")

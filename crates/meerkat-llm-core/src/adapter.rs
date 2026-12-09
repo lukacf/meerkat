@@ -8,8 +8,8 @@ use meerkat_core::lifecycle::run_primitive::{ProviderParamsOverride, ProviderTag
 use meerkat_core::schema::{CompiledSchema, SchemaError};
 use meerkat_core::{
     AgentError, AgentEvent, AgentLlmClient, AgentLlmRequestAttempt, AssistantMessageId,
-    LlmStreamResult, Message, OutputSchema, Provider, RequestAttemptAuthority, StopReason, ToolDef,
-    Usage,
+    LlmStreamResult, Message, OutputSchema, Provider, RefusedToolArguments,
+    RequestAttemptAuthority, StopReason, ToolDef, Usage,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -457,6 +457,9 @@ impl LlmClientAdapter {
         }
         let mut stream = self.client.stream_prepared(request);
         let mut assembler = BlockAssembler::new();
+        // Completed tool calls whose arguments could not be carried into
+        // their blocks. The caller answers each in place of dispatching it.
+        let mut refused_tool_arguments = Vec::new();
         let mut reasoning_started = false;
         let mut stop_reason = StopReason::EndTurn;
         let mut stop_detail = None;
@@ -470,6 +473,9 @@ impl LlmClientAdapter {
                     LlmEvent::AssistantOutput { blocks } => {
                         assembler = BlockAssembler::from_final_blocks(blocks);
                         reasoning_started = false;
+                        // The final blocks replace what was assembled so
+                        // far, and the refusals recorded for it with it.
+                        refused_tool_arguments.clear();
                     }
                     LlmEvent::TextDelta { delta, meta } => {
                         assembler.on_text_delta(&delta, meta);
@@ -540,12 +546,18 @@ impl LlmClientAdapter {
                         args,
                         meta,
                     } => {
-                        let args_raw = match serde_json::to_string(&args)
-                            .ok()
-                            .and_then(|json| serde_json::value::RawValue::from_string(json).ok())
-                        {
-                            Some(raw) => raw,
-                            None => fallback_raw_value(),
+                        let args_raw = match carried_tool_arguments(&id, &args) {
+                            Ok(raw) => raw,
+                            Err(refused) => {
+                                // The call's block gets `null`, never an
+                                // empty object: nothing that reads the block
+                                // without the refusal takes it for a call
+                                // without arguments. The refused arguments
+                                // are dropped here; the report holds their
+                                // size only.
+                                refused_tool_arguments.push(refused);
+                                Box::<serde_json::value::RawValue>::default()
+                            }
                         };
                         let _ = assembler.on_tool_call_complete(id, name, args_raw, meta);
                     }
@@ -629,14 +641,26 @@ impl LlmClientAdapter {
         Ok(
             LlmStreamResult::new(assembler.finalize(), stop_reason, usage)
                 .with_cache_breakpoint_claims(cache_breakpoint_claims)
-                .with_stop_detail(stop_detail),
+                .with_stop_detail(stop_detail)
+                .with_refused_tool_arguments(refused_tool_arguments),
         )
     }
 }
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-fn fallback_raw_value() -> Box<serde_json::value::RawValue> {
-    serde_json::value::RawValue::from_string("{}".to_string()).expect("static JSON is valid")
+/// The arguments of the completed tool call `tool_use_id` as the JSON text
+/// its block carries, or the call as refused: an object in the arguments
+/// uses a key the JSON layer reserves for itself
+/// ([`meerkat_core::ToolArgumentsRefusal`]), or they cannot be written as
+/// JSON text.
+fn carried_tool_arguments(
+    tool_use_id: &str,
+    args: &serde_json::Value,
+) -> Result<Box<serde_json::value::RawValue>, RefusedToolArguments> {
+    if let Some(refused) = RefusedToolArguments::of_value(tool_use_id, args) {
+        return Err(refused);
+    }
+    serde_json::value::to_raw_value(args)
+        .map_err(|_| RefusedToolArguments::not_json(tool_use_id, args))
 }
 
 struct LlmClientAdapterAttempt {
@@ -1572,6 +1596,152 @@ mod tests {
             meerkat_core::assistant_blocks_have_visible_or_actionable_output(result.blocks()),
             "non-empty reasoning delta should survive to the core commit predicate"
         );
+        Ok(())
+    }
+
+    /// Arguments the adapter cannot carry into a tool-use block (here: an
+    /// object that uses a key the JSON layer reserves for itself) are never
+    /// replaced by an empty argument object, which a tool would accept as a
+    /// call without arguments.
+    #[tokio::test]
+    async fn arguments_the_adapter_cannot_carry_are_not_replaced_by_an_empty_object()
+    -> Result<(), String> {
+        let adapter = LlmClientAdapter::new(
+            Arc::new(ScriptedClient {
+                events: vec![
+                    Ok(LlmEvent::ToolCallComplete {
+                        id: "call-1".to_string(),
+                        name: "probe".to_string(),
+                        args: serde_json::json!({
+                            "path": "notes.txt",
+                            "$serde_json::private::RawValue": "{}"
+                        }),
+                        meta: None,
+                    }),
+                    Ok(LlmEvent::Done {
+                        outcome: LlmDoneOutcome::success(StopReason::ToolUse),
+                    }),
+                ],
+            }),
+            "scripted-model".to_string(),
+        );
+
+        let result = adapter
+            .stream_response(
+                &[Message::User(UserMessage::text("call the tool"))],
+                &[],
+                1024,
+                None,
+                None,
+            )
+            .await
+            .map_err(|err| format!("the response is assembled: {err}"))?;
+
+        let [AssistantBlock::ToolUse { id, args, .. }] = result.blocks() else {
+            return Err(format!(
+                "one tool-use block is assembled: {:?}",
+                result.blocks()
+            ));
+        };
+        assert_eq!(id, "call-1");
+        assert_ne!(
+            args.get(),
+            "{}",
+            "the call does not carry an empty argument object in place of its arguments"
+        );
+        Ok(())
+    }
+
+    /// What the adapter does with such arguments: the call's block carries
+    /// `null`, and the response reports the call as refused, with the size
+    /// of its arguments and nothing of them. A call beside it keeps its
+    /// arguments and is not reported. A response the provider finalizes as
+    /// blocks replaces what was assembled, and the refusals with it: the
+    /// agent loop checks the arguments of the final blocks itself.
+    #[tokio::test]
+    async fn the_adapter_reports_the_calls_whose_arguments_it_cannot_carry() -> Result<(), String> {
+        let reserved = "$serde_json::private::RawValue";
+        let refused_call = Ok(LlmEvent::ToolCallComplete {
+            id: "call-1".to_string(),
+            name: "probe".to_string(),
+            args: serde_json::json!({ "path": "notes.txt", reserved: "{}" }),
+            meta: None,
+        });
+        let carried_call = Ok(LlmEvent::ToolCallComplete {
+            id: "call-2".to_string(),
+            name: "probe".to_string(),
+            args: serde_json::json!({ "path": "notes.txt" }),
+            meta: None,
+        });
+        let done = Ok(LlmEvent::Done {
+            outcome: LlmDoneOutcome::success(StopReason::ToolUse),
+        });
+        let respond = |events: Vec<Result<LlmEvent, LlmError>>| async move {
+            LlmClientAdapter::new(
+                Arc::new(ScriptedClient { events }),
+                "scripted-model".to_string(),
+            )
+            .stream_response(
+                &[Message::User(UserMessage::text("call the tools"))],
+                &[],
+                1024,
+                None,
+                None,
+            )
+            .await
+            .map_err(|err| format!("the response is assembled: {err}"))
+        };
+
+        let result = respond(vec![
+            refused_call.clone(),
+            carried_call.clone(),
+            done.clone(),
+        ])
+        .await?;
+        let [
+            AssistantBlock::ToolUse { args: refused, .. },
+            AssistantBlock::ToolUse { args: carried, .. },
+        ] = result.blocks()
+        else {
+            return Err(format!("two tool-use blocks: {:?}", result.blocks()));
+        };
+        assert_eq!(refused.get(), "null");
+        assert_eq!(carried.get(), r#"{"path":"notes.txt"}"#);
+        let [reported] = result.refused_tool_arguments() else {
+            return Err(format!(
+                "one refused call: {:?}",
+                result.refused_tool_arguments()
+            ));
+        };
+        assert_eq!(reported.tool_use_id(), "call-1");
+        assert_eq!(
+            reported.refusal(),
+            &meerkat_core::ToolArgumentsRefusal::ReservedKey
+        );
+        assert_eq!(
+            reported.arguments_bytes(),
+            format!("{{\"{reserved}\":\"{{}}\",\"path\":\"notes.txt\"}}").len(),
+            "the report holds the size of the refused arguments as JSON text"
+        );
+        let said = format!("{reported:?} {}", reported.refusal());
+        assert!(
+            !said.contains("notes.txt") && !said.contains("RawValue"),
+            "the report holds nothing of the refused arguments: {said}"
+        );
+
+        let finalized = respond(vec![
+            refused_call,
+            Ok(LlmEvent::AssistantOutput {
+                blocks: vec![AssistantBlock::Text {
+                    text: "final".to_string(),
+                    meta: None,
+                }],
+            }),
+            done,
+        ])
+        .await?;
+        assert!(matches!(finalized.blocks(), [AssistantBlock::Text { .. }]));
+        assert!(finalized.refused_tool_arguments().is_empty());
         Ok(())
     }
 

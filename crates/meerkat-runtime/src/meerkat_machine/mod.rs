@@ -12775,7 +12775,7 @@ pub struct MeerkatMachineShared {
     /// One-shot hold armed by a test: the next unregister teardown saga this
     /// machine starts waits here (entered, release) before it tears down.
     /// Per-machine unregister caller grace override set by a test.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     test_unregister_caller_wait_grace: StdMutex<Option<std::time::Duration>>,
     #[cfg(feature = "test-support")]
     test_unregister_saga_hold: StdMutex<
@@ -14942,7 +14942,7 @@ impl MeerkatMachine {
                 test_unregister_wait_witness: StdMutex::new(None),
                 #[cfg(feature = "test-support")]
                 test_unregister_saga_live_lease_signal: StdMutex::new(None),
-                #[cfg(feature = "test-support")]
+                #[cfg(any(test, feature = "test-support"))]
                 test_unregister_caller_wait_grace: StdMutex::new(None),
                 #[cfg(any(test, feature = "test-support"))]
                 test_user_interrupt_ack_timeout: StdMutex::new(USER_INTERRUPT_ACK_TIMEOUT),
@@ -15238,7 +15238,7 @@ impl MeerkatMachine {
                 test_unregister_wait_witness: StdMutex::new(None),
                 #[cfg(feature = "test-support")]
                 test_unregister_saga_live_lease_signal: StdMutex::new(None),
-                #[cfg(feature = "test-support")]
+                #[cfg(any(test, feature = "test-support"))]
                 test_unregister_caller_wait_grace: StdMutex::new(None),
                 #[cfg(any(test, feature = "test-support"))]
                 test_user_interrupt_ack_timeout: StdMutex::new(USER_INTERRUPT_ACK_TIMEOUT),

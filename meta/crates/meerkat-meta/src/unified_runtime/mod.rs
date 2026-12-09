@@ -527,6 +527,10 @@ pub struct UnifiedRuntimeCore {
     /// Sole reconnect task. Probes are observations only and are aborted and
     /// joined before the control listener and mob authority shut down.
     remote_host_reconnect_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    /// What the gateway's start found of the trust it is missing, set once
+    /// by the gateway when it became ready and read by `meta/status`. A
+    /// report only: nothing reads it to refuse, repair or send anything.
+    start_missing_trust: std::sync::OnceLock<cross_mob::StartMissingTrust>,
 
     // Optional ABAC enforcement shared by the console/SSE surfaces.
     access_controller: Option<crate::access::AccessController>,
@@ -1120,10 +1124,20 @@ impl UnifiedRuntime {
             )
             .map(|policy| Arc::new(policy) as Arc<dyn EdgeDiscovery>);
         let state_dir_claims = mob_runtime.state_dir_claim_refs();
+        // A candidate launch appends its own audit rows and prunes no page:
+        // the pages are the authoritative launch's.
+        let prunes_the_console_audit = mob_runtime.speaks_for_composition();
         let console_audit = crate::console_audit::ConsoleAuditLog::over(
             Arc::clone(&persistent_metadata),
             crate::console_audit::ConsoleAuditLimits::default(),
         )
+        .map(|log| {
+            if prunes_the_console_audit {
+                log
+            } else {
+                log.pruning_nothing()
+            }
+        })
         .map(Arc::new);
         let console_attention =
             crate::console_replies::ConsoleAttention::over(Arc::clone(&persistent_metadata))
@@ -1287,6 +1301,7 @@ impl UnifiedRuntime {
                 remote_host_lifecycle: std::sync::RwLock::new(None),
                 remote_host_lifecycle_error: std::sync::RwLock::new(None),
                 remote_host_reconnect_task: tokio::sync::Mutex::new(None),
+                start_missing_trust: std::sync::OnceLock::new(),
                 access_controller: None,
                 durable_decisions: crate::durable_decisions::RuntimeDecisions::unavailable(),
                 console_session_fences: crate::auth::session_fence::ConsoleSessionFences::detached(
@@ -1881,22 +1896,33 @@ impl UnifiedRuntime {
     /// the observer inside the call that ends the gate. So does a launch
     /// that does not speak for its composition (a candidate): the stored
     /// state is another launch's, no write of it is made for an observer
-    /// there, and the launch says so in its log when one is registered.
+    /// there, and the launch says so in a warning of its census when one is
+    /// registered.
+    ///
+    /// The first observer is also told of the timeouts the launch applied
+    /// when it restored its gating state: that restore runs before any
+    /// observer exists, and its notices are held for this one. They are
+    /// told as every end is: once the state that records them is written
+    /// where the runtime keeps it, and inside this call where it does not.
     pub async fn register_gating_resolution_observer(
         &self,
         observer: Arc<dyn crate::runtime::GatingResolutionObserver>,
     ) {
         if !self.speaks_for_composition() {
-            tracing::info!(
+            tracing::warn!(
                 "candidate launch census: an observer of the ends of gating requests is \
                  registered; no write of the gating state is made for it in this launch, \
                  before it is told or afterwards"
             );
         }
-        self.module_runtime
-            .lock()
-            .await
-            .register_gating_resolution_observer(observer);
+        let due = {
+            let mut owner = self.module_runtime.lock().await;
+            owner.register_gating_resolution_observer(observer);
+            owner.gating_notices_due()
+        };
+        // Delivered after the owner's lock is released: an observer may
+        // take other owners.
+        due.deliver();
     }
 
     /// Test builds only: how many gating-resolution observers are

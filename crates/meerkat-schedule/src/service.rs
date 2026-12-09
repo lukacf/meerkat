@@ -85,6 +85,9 @@ pub struct ScheduleService {
     /// The host runnable names whose schedules are the host's own objects
     /// ([`Self::reserve_host_owned_runnable`]). Shared by every clone.
     host_owned_runnables: Arc<std::sync::Mutex<BTreeSet<crate::HostRunnableName>>>,
+    /// The realm this service's schedules stand in
+    /// ([`Self::stand_in_realm`]). Shared by every clone.
+    realm: Arc<std::sync::Mutex<Option<meerkat_core::RealmId>>>,
 }
 
 /// The refusal of a caller's schedule on a host runnable the host keeps for
@@ -640,7 +643,31 @@ impl ScheduleService {
                     .chain(kept(WORKGRAPH_WAIT_CARRIER_RUNNABLE))
                     .collect(),
             )),
+            realm: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Say which realm this service's schedules stand in: the realm of the
+    /// host that fires them, which is the realm a session the host creates
+    /// for a fire stands in when its create spec names none. A host states
+    /// it from its own persistence, never from a request. A create spec
+    /// that names another realm is not built at the fire
+    /// ([`crate::SessionMaterializationSpec::fire_refusal`]); where a host
+    /// states none, a spec that names any realm is not built.
+    pub fn stand_in_realm(&self, realm: Option<meerkat_core::RealmId>) {
+        *self
+            .realm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = realm;
+    }
+
+    /// The realm this service's schedules stand in
+    /// ([`Self::stand_in_realm`]), when its host stated one.
+    pub fn realm(&self) -> Option<meerkat_core::RealmId> {
+        self.realm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Keep the host runnable `runnable` for the host: from now on a

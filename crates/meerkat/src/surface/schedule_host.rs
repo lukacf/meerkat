@@ -2203,6 +2203,21 @@ impl SharedScheduleTargetAdapter {
                         materialized_session_id: Some(bound),
                     });
                 }
+                // The stored spec is judged where its session would be
+                // built, whoever wrote it and whenever: a member no writer
+                // may write, or a realm that is not the schedule's own (the
+                // realm this host's schedule service stands in), builds no
+                // session. The occurrence fails naming the member, and the
+                // schedule stays for its writer to change.
+                if let Some(refusal) = create.fire_refusal(self.schedule_service.realm().as_ref()) {
+                    return Err(immediate_delivery_failure(
+                        occurrence,
+                        format!("no session is created for this schedule: {refusal}"),
+                        DeliveryFailureReason::TargetMaterializationFailed,
+                        Some(delivery_identity.correlation_id.clone()),
+                        None,
+                    ));
+                }
                 match self
                     .session_host
                     .materialize_session(occurrence, create)
@@ -11955,7 +11970,7 @@ mod tests {
     /// refuses such a spec, so it is put on the occurrence itself.
     fn with_stored_create_spec(
         mut occurrence: Occurrence,
-        write: fn(&mut SessionMaterializationSpec),
+        write: impl FnOnce(&mut SessionMaterializationSpec),
     ) -> Occurrence {
         let TargetBinding::Session(binding) = &mut occurrence.target_snapshot else {
             panic!("expected a session target binding");
@@ -12077,6 +12092,70 @@ mod tests {
             (OccurrencePhase::Completed, None, 1),
             "a spec with members of its own builds: {detail:?}"
         );
+    }
+
+    /// THE SESSION A SCHEDULE CREATES STANDS IN THE SCHEDULE'S OWN REALM:
+    /// the realm the host's schedule service stands in. A stored spec that
+    /// names another realm builds no session, whoever wrote it; one that
+    /// names that realm, and one that names none, build as before. Where
+    /// the host states no realm, a spec that names none still builds, and
+    /// one that names any is not built: nothing shows it to be the
+    /// schedule's own.
+    #[tokio::test]
+    async fn a_fire_builds_a_session_only_in_the_schedules_own_realm() {
+        let realm = |slug: &str| meerkat_core::RealmId::parse(slug).expect("realm id");
+        for (case, stated, named, built) in [
+            ("none named, a realm stated", Some("home"), None, true),
+            (
+                "the schedule's own realm named",
+                Some("home"),
+                Some("home"),
+                true,
+            ),
+            ("another realm named", Some("home"), Some("another"), false),
+            ("none named, none stated", None, None, true),
+            ("a realm named, none stated", None, Some("home"), false),
+        ] {
+            let store =
+                Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+            let service = ScheduleService::new(store);
+            service.stand_in_realm(stated.map(realm));
+            let planned = planned_commissioned_occurrence(&service).await;
+            let occurrence = with_stored_create_spec(planned.clone(), |spec| {
+                spec.realm_id = named.map(str::to_string);
+            });
+
+            let (phase, reason, detail, materialized) =
+                deliver_under_host_agent(service.clone(), None, &occurrence).await;
+
+            if built {
+                assert_eq!(
+                    (phase, reason, materialized),
+                    (OccurrencePhase::Completed, None, 1),
+                    "{case}: {detail:?}"
+                );
+            } else {
+                assert_eq!(
+                    (phase, reason, materialized),
+                    (
+                        OccurrencePhase::DeliveryFailed,
+                        Some(DeliveryFailureReason::TargetMaterializationFailed),
+                        0
+                    ),
+                    "{case}: {detail:?}"
+                );
+                assert!(
+                    detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.contains("realm_id")),
+                    "{case}: the detail names the member: {detail:?}"
+                );
+                assert!(
+                    service.get(&planned.schedule_id).await.is_ok(),
+                    "{case}: the schedule stays"
+                );
+            }
+        }
     }
 
     #[tokio::test]

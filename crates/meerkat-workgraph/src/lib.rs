@@ -226,8 +226,8 @@ pub use store::{
     AttentionLedgerHostStartOutcome, AttentionMarkedWriteError, AttentionTurnsClosed,
     AttentionWitnessPlace, DisabledWorkGraphStore, MemoryWorkGraphStore, WorkGraphAdmissionFence,
     WorkGraphAttributedStore, WorkGraphAudienceHistory, WorkGraphAudienceKeeping,
-    WorkGraphEventFilter, WorkGraphNamespaceRead, WorkGraphStore, WorkGraphStoreKind,
-    WorkItemAdmissionInsert,
+    WorkGraphEventFilter, WorkGraphEventRecordsRead, WorkGraphNamespaceRead, WorkGraphStore,
+    WorkGraphStoreKind, WorkItemAdmissionInsert,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{

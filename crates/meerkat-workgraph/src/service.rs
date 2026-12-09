@@ -101,6 +101,15 @@ const FEED_READ_BATCH: usize = 256;
 /// budget a call costs what a thousand events cost, and its caller reads on
 /// from the cursor the page hands out.
 const FEED_EVENT_BUDGET: usize = 4 * FEED_READ_BATCH;
+/// How many bytes of stored events one call of a filtered feed examines
+/// before it ends: the call ends at the event that reaches them. The event
+/// budget bounds a call over events of ordinary size; an item event holds
+/// the whole item, so a thousand events of large items would still be
+/// hundreds of megabytes read and decoded for one page.
+const FEED_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+/// How many bytes of stored events one store read of a filtered feed holds
+/// at a time: a quarter of the call's budget.
+const FEED_READ_BATCH_BYTES: usize = FEED_BYTE_BUDGET / 4;
 const MAX_COLLECTION_LIMIT: usize = 1000;
 
 /// The one sentence a caller is given as the detail of an item write
@@ -4586,7 +4595,9 @@ impl WorkGraphService {
     /// The service keeps both filters itself: it reads the store's recorded
     /// public events in sequence order and goes on reading until it holds
     /// one event past the page, the store has no more, or the call has
-    /// examined its budget of 1,024 events. A page that
+    /// examined its budget: 1,024 events, or 32 MiB of events as the store
+    /// holds them where that comes first (the call ends at the event that
+    /// reaches them, so it always examines at least one). A page that
     /// says `truncated` is therefore either full, and its `next_after_seq`
     /// is its last event, or it ended at the budget: then it holds the
     /// events the call kept, which may be fewer than the limit or none, and
@@ -4658,21 +4669,27 @@ impl WorkGraphService {
         let wanted = limit.saturating_add(1);
         // A feed that asks nothing keeps every event it reads, so one read
         // of the page and one event past it is the whole page. A feed that
-        // asks anything examines its budget at most.
+        // asks anything examines its budget at most, of events and of the
+        // bytes the store holds them at.
         let filtered = feed.asks_anything();
         let mut kept: Vec<WorkGraphEventRecord> = Vec::new();
         let mut after_seq = filter.after_seq;
         let mut examined = 0_usize;
+        let mut examined_bytes = 0_usize;
         // The last event the call examined, where it ended at its budget
         // with the page not full.
         let mut ended_at_the_budget = None;
         loop {
-            let batch = if filtered {
-                wanted
-                    .max(FEED_READ_BATCH)
-                    .min(FEED_EVENT_BUDGET.saturating_sub(examined).max(1))
+            let (batch, batch_bytes) = if filtered {
+                (
+                    wanted
+                        .max(FEED_READ_BATCH)
+                        .min(FEED_EVENT_BUDGET.saturating_sub(examined).max(1)),
+                    FEED_READ_BATCH_BYTES
+                        .min(FEED_BYTE_BUDGET.saturating_sub(examined_bytes).max(1)),
+                )
             } else {
-                wanted
+                (wanted, usize::MAX)
             };
             // The reader is part of the store's read, as in `events_page`:
             // the records are those of the events this service's reader is
@@ -4680,19 +4697,19 @@ impl WorkGraphService {
             // item the reader is not given, and the page's cut and its
             // continuation are of what the reader is given.
             let read = attributed
-                .list_public_event_records_for_reader(
+                .read_public_event_records_for_reader(
                     WorkGraphEventFilter {
                         after_seq,
                         limit: Some(batch),
                         ..filter.clone()
                     },
+                    batch_bytes,
                     self.reader_grant(),
                 )
                 .await?;
-            let exhausted = read.len() < batch;
-            let last_seq = read.last().and_then(|record| record.event.seq);
-            examined = examined.saturating_add(read.len());
-            for record in read {
+            examined = examined.saturating_add(read.records.len());
+            examined_bytes = examined_bytes.saturating_add(read.bytes);
+            for record in read.records {
                 if event_passes_feed(&record, &feed.labels, excluded.as_ref()) {
                     kept.push(record);
                     if kept.len() == wanted {
@@ -4700,17 +4717,17 @@ impl WorkGraphService {
                     }
                 }
             }
-            if kept.len() == wanted || exhausted {
+            if kept.len() == wanted {
                 break;
             }
-            // Continue after the last event this read examined. A store
-            // whose events carry no sequence, or whose read did not move
-            // forward, cannot be continued.
-            let examined_to = match last_seq {
+            // Continue after the last event this read examined, where the
+            // store says that the ledger goes on. A read that did not move
+            // forward cannot be continued.
+            let examined_to = match read.continues_after {
                 Some(seq) if after_seq.is_none_or(|seen| seq > seen) => seq,
                 _ => break,
             };
-            if filtered && examined >= FEED_EVENT_BUDGET {
+            if filtered && (examined >= FEED_EVENT_BUDGET || examined_bytes >= FEED_BYTE_BUDGET) {
                 ended_at_the_budget = Some(examined_to);
                 break;
             }

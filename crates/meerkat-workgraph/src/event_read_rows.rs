@@ -401,20 +401,18 @@ async fn a_members_feed_without_its_own_events_ends_at_its_budget_and_its_cursor
     }
 }
 
-/// ONE CALL OF A FEED EXAMINES ITS BUDGET OF BYTES AND NO MORE. Eighty
-/// events of half a mebibyte each, 40 MiB, are fewer events than one read
-/// asks for and more bytes than one call examines. A feed whose label no
-/// item carries ends its first call once it has examined its bytes, at the
-/// event that reached them, says that more follow and hands out that event
-/// as the cursor; the call from the cursor reads the rest and says that
-/// nothing follows.
-#[tokio::test]
-async fn a_feed_over_large_events_ends_at_its_bytes_and_its_cursor_reads_on() {
-    const LARGE: usize = 512 * 1024;
-    const LARGE_EVENTS: usize = 80;
-    let (_dir, path, store) = sqlite_store();
-    let service = WorkGraphService::new(Arc::clone(&store));
-    service
+/// The size of the description of a large event of these rows, and how many
+/// such events a ledger of them holds behind its first event: 40 MiB in
+/// fewer events than one read asks for.
+const LARGE: usize = 512 * 1024;
+const LARGE_EVENTS: usize = 80;
+
+/// A SQLite store whose ledger is one item's creation and, behind it,
+/// [`LARGE_EVENTS`] copies of that event with a description of [`LARGE`]
+/// bytes in its item; with the sequences of its events.
+async fn a_ledger_of_large_events() -> (tempfile::TempDir, Arc<dyn WorkGraphStore>, Vec<i64>) {
+    let (dir, path, store) = sqlite_store();
+    WorkGraphService::new(Arc::clone(&store))
         .create(an_item("the first item"))
         .await
         .expect("the first item");
@@ -437,6 +435,20 @@ async fn a_feed_over_large_events_ends_at_its_bytes_and_its_cursor_reads_on() {
     });
     let ledger = sequences(&store).await;
     assert_eq!(ledger.len(), LARGE_EVENTS + 1, "the scene");
+    (dir, store, ledger)
+}
+
+/// ONE CALL OF A FEED EXAMINES ITS BUDGET OF BYTES AND NO MORE. Eighty
+/// events of half a mebibyte each, 40 MiB, are fewer events than one read
+/// asks for and more bytes than one call examines. A feed whose label no
+/// item carries ends its first call once it has examined its bytes, at the
+/// event that reached them, says that more follow and hands out that event
+/// as the cursor; the call from the cursor reads the rest and says that
+/// nothing follows.
+#[tokio::test]
+async fn a_feed_over_large_events_ends_at_its_bytes_and_its_cursor_reads_on() {
+    let (_dir, store, ledger) = a_ledger_of_large_events().await;
+    let service = WorkGraphService::new(Arc::clone(&store));
 
     let feed = WorkGraphFeedFilter::default()
         .with_labels(BTreeSet::from(["a label no item carries".to_string()]));
@@ -468,6 +480,137 @@ async fn a_feed_over_large_events_ends_at_its_bytes_and_its_cursor_reads_on() {
         "the call from the cursor reads the {} large events left, which are within one budget \
          of bytes, and says that nothing follows",
         LARGE_EVENTS - large_examined
+    );
+}
+
+/// ONE STORE READ OF EVENT RECORDS HOLDS ITS BYTES AND NO MORE. Over the
+/// same eighty large events a read that asks for 256 events and 8 MiB ends
+/// at the event with which its records reach 8 MiB, and says where to read
+/// on; reading on from there walks every event once, in order, and the
+/// read at the ledger's end says that nothing follows. So 256 events are
+/// not one read where they are large. For a reader of every audience and
+/// for a reader that is judged event by event.
+#[tokio::test]
+async fn one_store_read_of_event_records_ends_at_its_bytes() {
+    const BYTES: usize = 8 * 1024 * 1024;
+    let (_dir, store, ledger) = a_ledger_of_large_events().await;
+    let attributed = store
+        .attributed()
+        .expect("the SQLite store records who wrote an event");
+    for reader in [
+        WorkGraphAudienceGrant::host(),
+        WorkGraphAudienceGrant::outside_every_audience(),
+    ] {
+        let mut after_seq = None;
+        let mut walked = Vec::new();
+        let mut reads = 0;
+        loop {
+            let read = attributed
+                .read_public_event_records_for_reader(
+                    WorkGraphEventFilter {
+                        after_seq,
+                        limit: Some(256),
+                        ..the_ledger()
+                    },
+                    BYTES,
+                    &reader,
+                )
+                .await
+                .expect("a bounded read");
+            reads += 1;
+            assert!(
+                read.bytes < BYTES + 2 * LARGE,
+                "{reader:?}: one read held {} bytes of events: more than its {BYTES} and the \
+                 event that reaches them",
+                read.bytes
+            );
+            walked.extend(read.records.iter().map(|record| seq_of(&record.event)));
+            match read.continues_after {
+                Some(seq) => {
+                    assert_eq!(
+                        Some(seq),
+                        walked.last().copied(),
+                        "{reader:?}: a read goes on after its last record"
+                    );
+                    after_seq = Some(seq);
+                }
+                None => break,
+            }
+            assert!(reads <= ledger.len(), "{reader:?}: the walk ends");
+        }
+        assert_eq!(
+            walked, ledger,
+            "{reader:?}: reading on walks every event once"
+        );
+        assert!(
+            reads >= LARGE_EVENTS * LARGE / (BYTES + LARGE),
+            "{reader:?}: {LARGE_EVENTS} events of {LARGE} bytes were {reads} reads of {BYTES} \
+             bytes"
+        );
+    }
+}
+
+/// A STORE THAT DOES NOT BOUND ITS READS IN BYTES IS READ BY EVENTS. The
+/// memory store keeps the provided read: it ends at its limit, reports no
+/// size, and says that the ledger goes on where it is as long as its
+/// limit, so a caller reads on until a read comes back short.
+#[tokio::test]
+async fn a_store_with_the_provided_bounded_read_is_read_by_its_limit() {
+    let store: Arc<dyn WorkGraphStore> = Arc::new(MemoryWorkGraphStore::new());
+    let service = WorkGraphService::new(Arc::clone(&store));
+    for title in ["one", "two", "three"] {
+        service.create(an_item(title)).await.expect("an item");
+    }
+    let ledger = sequences(&store).await;
+    let attributed = store
+        .attributed()
+        .expect("the memory store records who wrote an event");
+    let reader = WorkGraphAudienceGrant::host();
+    let two = attributed
+        .read_public_event_records_for_reader(
+            WorkGraphEventFilter {
+                limit: Some(2),
+                ..the_ledger()
+            },
+            1,
+            &reader,
+        )
+        .await
+        .expect("the first read");
+    assert_eq!(
+        (
+            two.records
+                .iter()
+                .map(|record| seq_of(&record.event))
+                .collect::<Vec<_>>(),
+            two.bytes,
+            two.continues_after
+        ),
+        (ledger[..2].to_vec(), 0, Some(ledger[1])),
+        "a read as long as its limit goes on after its last record"
+    );
+    let rest = attributed
+        .read_public_event_records_for_reader(
+            WorkGraphEventFilter {
+                after_seq: two.continues_after,
+                limit: Some(2),
+                ..the_ledger()
+            },
+            1,
+            &reader,
+        )
+        .await
+        .expect("the read from there");
+    assert_eq!(
+        (
+            rest.records
+                .iter()
+                .map(|record| seq_of(&record.event))
+                .collect::<Vec<_>>(),
+            rest.continues_after
+        ),
+        (ledger[2..].to_vec(), None),
+        "a read shorter than its limit is the ledger's end"
     );
 }
 

@@ -2088,10 +2088,53 @@ fn item_revision_event_seq_in<'a>(
 /// fills a page with the events the reader is given.
 const READER_EVENT_BATCH: usize = 256;
 
+/// How many bytes of stored events one such read of the SQLite store holds
+/// at a time: a batch ends at the event that reaches them, so a batch of
+/// large events is not read whole to be judged.
+#[cfg(not(target_arch = "wasm32"))]
+const READER_EVENT_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
 /// How many events a reader's mark asks the ledger for first, from its
 /// newest event: the newest event is nearly always one the reader is given.
 #[cfg(not(target_arch = "wasm32"))]
 const READER_NEWEST_FIRST_BATCH: usize = 4;
+
+/// What one bounded read of event records answers
+/// ([`WorkGraphAttributedStore::read_public_event_records_for_reader`]):
+/// the records, how large the store holds them, and whether the ledger goes
+/// on behind them.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct WorkGraphEventRecordsRead {
+    /// The records of the public events the reader is given, in sequence
+    /// order.
+    pub records: Vec<WorkGraphEventRecord>,
+    /// The size in bytes of those records as the store holds them. Zero
+    /// from a store that does not say.
+    pub bytes: usize,
+    /// The sequence to read on after, where the read ended at its limit or
+    /// at its bytes: the ledger may hold more events behind it. `None`
+    /// where the read reached the end of the ledger. It is the sequence of
+    /// the last record of `records`, so it names no event the reader is not
+    /// given.
+    pub continues_after: Option<i64>,
+}
+
+impl WorkGraphEventRecordsRead {
+    /// A read that answered `records`, held at `bytes` in the store, and
+    /// goes on after `continues_after` (`None` at the end of the ledger).
+    pub fn new(
+        records: Vec<WorkGraphEventRecord>,
+        bytes: usize,
+        continues_after: Option<i64>,
+    ) -> Self {
+        Self {
+            records,
+            bytes,
+            continues_after,
+        }
+    }
+}
 
 /// The face of a store that records, in the mutation that appends an event,
 /// who wrote the event and the labels its item carried before it. A store
@@ -2137,6 +2180,41 @@ pub trait WorkGraphAttributedStore: Send + Sync {
         filter: WorkGraphEventFilter,
         reader: &crate::WorkGraphAudienceGrant,
     ) -> Result<Vec<WorkGraphEventRecord>, WorkGraphError>;
+
+    /// One read of [`Self::list_public_event_records_for_reader`] that is
+    /// bounded in bytes as well as in events: it ends at the filter's
+    /// `limit`, or at the record with which the records it holds reach
+    /// `max_bytes` of stored events, whichever comes first, and says
+    /// whether the ledger goes on behind its last record. It answers at
+    /// least one record where the reader is given one, however large. A
+    /// caller that reads events to keep a few of them reads on with it, a
+    /// bounded stretch at a time, where a read by events alone would hold
+    /// every large event of a batch at once.
+    ///
+    /// The default asks [`Self::list_public_event_records_for_reader`] and
+    /// is bounded by the filter's `limit` alone: it reports no size, and
+    /// says that the ledger goes on where the read is as long as its
+    /// limit. A store whose events can be large should override it, as the
+    /// SQLite store does.
+    async fn read_public_event_records_for_reader(
+        &self,
+        filter: WorkGraphEventFilter,
+        max_bytes: usize,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<WorkGraphEventRecordsRead, WorkGraphError> {
+        let _ = max_bytes;
+        let limit = filter.limit;
+        let records = self
+            .list_public_event_records_for_reader(filter, reader)
+            .await?;
+        let continues_after = match limit {
+            Some(limit) if records.len() >= limit => {
+                records.last().and_then(|record| record.event.seq)
+            }
+            _ => None,
+        };
+        Ok(WorkGraphEventRecordsRead::new(records, 0, continues_after))
+    }
 }
 
 /// The labels `previous` carried, when `item` no longer carries exactly
@@ -9413,9 +9491,24 @@ impl WorkGraphAttributedStore for SqliteWorkGraphStore {
         })
         .await
     }
+
+    async fn read_public_event_records_for_reader(
+        &self,
+        filter: WorkGraphEventFilter,
+        max_bytes: usize,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<WorkGraphEventRecordsRead, WorkGraphError> {
+        let reader = reader.clone();
+        sqlite_hand_over::hand_over(self, move |store| {
+            sqlite_hand_over::answered(
+                store.read_public_event_records_for_reader(filter, max_bytes, &reader),
+            )
+        })
+        .await
+    }
 }
 
-// The two reads of event records, on the thread that calls them: what the
+// The reads of event records, on the thread that calls them: what the
 // attributed face above hands to a blocking thread, and what the view's
 // own reads call.
 #[cfg(not(target_arch = "wasm32"))]
@@ -9429,18 +9522,42 @@ impl OnThisThread<'_> {
 
     async fn list_public_event_records_for_reader(
         &self,
-        mut filter: WorkGraphEventFilter,
+        filter: WorkGraphEventFilter,
         reader: &crate::WorkGraphAudienceGrant,
     ) -> Result<Vec<WorkGraphEventRecord>, WorkGraphError> {
         if reader.reads_every_audience() {
             return self.list_public_event_records(filter).await;
+        }
+        // The page is what the bounded read answers when no size ends it.
+        Ok(self
+            .read_public_event_records_for_reader(filter, usize::MAX, reader)
+            .await?
+            .records)
+    }
+
+    async fn read_public_event_records_for_reader(
+        &self,
+        mut filter: WorkGraphEventFilter,
+        max_bytes: usize,
+        reader: &crate::WorkGraphAudienceGrant,
+    ) -> Result<WorkGraphEventRecordsRead, WorkGraphError> {
+        if reader.reads_every_audience() {
+            return self.with_observation(|conn| {
+                let read = read_sqlite_public_event_records(conn, &filter, max_bytes)?;
+                let bytes = read.rows.iter().map(|(_, size)| *size).sum();
+                Ok(WorkGraphEventRecordsRead::new(
+                    read.rows.into_iter().map(|(record, _)| record).collect(),
+                    bytes,
+                    read.continues_after,
+                ))
+            });
         }
         let (Some(realm_id), Some(namespace), false) = (
             filter.realm_id.clone(),
             filter.namespace.clone(),
             filter.all_namespaces,
         ) else {
-            return Ok(Vec::new());
+            return Ok(WorkGraphEventRecordsRead::new(Vec::new(), 0, None));
         };
         // One observation holds the page and the rows its events are judged
         // by: the items the events name and their parents, read by key.
@@ -9455,30 +9572,35 @@ impl OnThisThread<'_> {
             );
             let visible_limit = filter.limit.unwrap_or(usize::MAX);
             let mut page = Vec::new();
+            let mut bytes = 0_usize;
             while page.len() < visible_limit {
                 let wanted = (visible_limit - page.len()).max(READER_EVENT_BATCH);
                 filter.limit = Some(wanted);
-                let batch = list_sqlite_public_event_records(conn, &filter)?;
-                let ledger_ended = batch.len() < wanted;
-                let last_seq = batch.last().and_then(|record| record.event.seq);
-                for record in batch {
-                    if page.len() == visible_limit {
-                        break;
+                // A batch ends at its events or at its bytes: events that
+                // are read to be judged are not all held at once.
+                let batch =
+                    read_sqlite_public_event_records(conn, &filter, READER_EVENT_BATCH_BYTES)?;
+                for (record, size) in batch.rows {
+                    if !judgment.reads_event(&record.event)? {
+                        continue;
                     }
-                    if judgment.reads_event(&record.event)? {
-                        page.push(record);
+                    let seq = record.event.seq;
+                    bytes = bytes.saturating_add(size);
+                    page.push(record);
+                    // The read ends at an event the reader is given: at its
+                    // limit, or at the bytes it was asked to hold.
+                    if page.len() == visible_limit || bytes >= max_bytes {
+                        return Ok(WorkGraphEventRecordsRead::new(page, bytes, seq));
                     }
                 }
-                match last_seq {
-                    Some(seq)
-                        if !ledger_ended && filter.after_seq.is_none_or(|after| seq > after) =>
-                    {
+                match batch.continues_after {
+                    Some(seq) if filter.after_seq.is_none_or(|after| seq > after) => {
                         filter.after_seq = Some(seq);
                     }
                     _ => break,
                 }
             }
-            Ok(page)
+            Ok(WorkGraphEventRecordsRead::new(page, bytes, None))
         })
     }
 }
@@ -11938,7 +12060,25 @@ fn list_sqlite_public_event_rows<T>(
     if limit == 0 {
         return Ok(Vec::new());
     }
+    let (sql, params) = sqlite_public_event_rows_statement(filter, limit);
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(params.iter()), read_row)
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|err| WorkGraphError::Store(err.to_string()))
+}
 
+/// The statement that reads the rows (`seq`, `event_json`) of the public
+/// events of `filter` in sequence order, cut at `limit`, with its
+/// parameters.
+#[cfg(not(target_arch = "wasm32"))]
+fn sqlite_public_event_rows_statement(
+    filter: &WorkGraphEventFilter,
+    limit: usize,
+) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
     let mut clauses = vec![
         "event_kind != 'ExecutionBound'".to_string(),
         "event_kind != 'ExecutionTransitioned'".to_string(),
@@ -11964,14 +12104,64 @@ fn list_sqlite_public_event_rows<T>(
         clauses.join(" AND "),
         params.len()
     );
+    (sql, params)
+}
+
+/// The rows of one read of event records, with where it ended.
+#[cfg(not(target_arch = "wasm32"))]
+struct SqliteEventRecordRows {
+    /// Each record with the size in bytes of its stored JSON.
+    rows: Vec<(WorkGraphEventRecord, usize)>,
+    /// The sequence of the last row, where the read ended at its limit or
+    /// at its bytes and the ledger may hold more; `None` where the ledger
+    /// had no further row.
+    continues_after: Option<i64>,
+}
+
+/// The public events of `filter` as recorded, in sequence order, read one
+/// row at a time: the read ends at the filter's `limit`, or at the row
+/// with which the rows it holds reach `max_bytes` of stored JSON, whichever
+/// comes first. A row past the one that ends the read is not read.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_sqlite_public_event_records(
+    conn: &Connection,
+    filter: &WorkGraphEventFilter,
+    max_bytes: usize,
+) -> Result<SqliteEventRecordRows, WorkGraphError> {
+    let limit = filter.limit.unwrap_or(usize::MAX);
+    let mut read = SqliteEventRecordRows {
+        rows: Vec::new(),
+        continues_after: None,
+    };
+    if limit == 0 {
+        return Ok(read);
+    }
+    let (sql, params) = sqlite_public_event_rows_statement(filter, limit);
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), read_row)
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(params.iter()))
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|err| WorkGraphError::Store(err.to_string()))
+    let mut bytes = 0_usize;
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| WorkGraphError::Store(err.to_string()))?
+    {
+        let seq = row
+            .get::<_, i64>(0)
+            .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        let (mut record, size) = row_json_with_size::<WorkGraphEventRecord>(row, 1)
+            .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        record.event.seq = Some(seq);
+        bytes = bytes.saturating_add(size);
+        read.rows.push((record, size));
+        if read.rows.len() == limit || bytes >= max_bytes {
+            read.continues_after = Some(seq);
+            break;
+        }
+    }
+    Ok(read)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -12340,10 +12530,21 @@ pub(crate) fn row_json<T: serde::de::DeserializeOwned>(
     row: &rusqlite::Row<'_>,
     index: usize,
 ) -> rusqlite::Result<T> {
+    row_json_with_size(row, index).map(|(value, _)| value)
+}
+
+/// The JSON column `index` of `row` as a `T`, with the size in bytes of
+/// the stored text.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn row_json_with_size<T: serde::de::DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<(T, usize)> {
     let json = row.get::<_, String>(index)?;
-    serde_json::from_str(&json).map_err(|err| {
+    let value = serde_json::from_str(&json).map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(err))
-    })
+    })?;
+    Ok((value, json.len()))
 }
 
 #[cfg(test)]

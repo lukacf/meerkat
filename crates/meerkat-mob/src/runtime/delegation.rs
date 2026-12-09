@@ -2155,7 +2155,12 @@ impl DelegationExecutionService {
     /// still in flight is answered at the limit, and a helper whose end
     /// takes longer than `bounds.end_within` is answered then: both as
     /// [`DelegationHelperEnd::EndPending`], with the task going on to end
-    /// the helper and logging how that went.
+    /// the helper and logging how that went. What the task told by the end
+    /// of the caller's wait is the caller's all the same: when that wait
+    /// ends, the caller closes the channel it listens on and reads it once
+    /// more, so an answer, a completed turn's result or a retirement told
+    /// in that instant is in the call's answer, and what the task tells
+    /// after it comes back to the task, which logs it.
     ///
     /// The task holds the limit's timer, the two ends it listens on (the
     /// helper's turn and the caller) and what its own spawn named, and no
@@ -2216,7 +2221,7 @@ impl DelegationExecutionService {
         }
         let max_run = bounds.max_run;
         let answer_by = max_run.saturating_add(bounds.end_within);
-        let (report_tx, report_rx) = tokio::sync::oneshot::channel();
+        let (report_tx, mut report_rx) = tokio::sync::oneshot::channel();
         // The run goes on after the caller is answered, to end its helper:
         // it holds a work guard from here to its end.
         let work_guard = self.handle.work_guards.take("delegation_run");
@@ -2227,17 +2232,22 @@ impl DelegationExecutionService {
         tokio::pin!(deadline);
         let report = tokio::select! {
             biased;
-            report = report_rx => report,
-            // The run's task has not settled in the time the caller waits
-            // for it. Dropping the receiver tells the task that nobody
-            // listens any more, which ends the helper if that is not under
-            // way already.
-            () = &mut deadline => {
-                return Err(unseated(DelegationExecutionError::MaxRunElapsed {
-                    max_run,
-                    ended: DelegationHelperEnded::pending(),
-                }));
-            }
+            report = &mut report_rx => report,
+            // The caller's wait is over. What the run told by now is the
+            // caller's all the same, and is answered below as if it had come
+            // a moment earlier. A run that has told nothing has not settled
+            // in the time the caller waits for it: the closed receiver tells
+            // the task that nobody listens any more, which ends the helper
+            // if that is not under way already.
+            () = &mut deadline => match Self::told_by_now(&mut report_rx) {
+                Some(report) => Ok(report),
+                None => {
+                    return Err(unseated(DelegationExecutionError::MaxRunElapsed {
+                        max_run,
+                        ended: DelegationHelperEnded::pending(),
+                    }));
+                }
+            },
         };
         match report {
             Ok(RunReport::Settled(answer)) => *answer,
@@ -2299,28 +2309,29 @@ impl DelegationExecutionService {
     }
 
     /// What a caller whose own wait has ended reads on a channel its run
-    /// tells one thing on.
-    fn told_by_now<T>(_told: &mut tokio::sync::oneshot::Receiver<T>) -> Option<T> {
-        None
+    /// tells one thing on: the run's report, a completed turn's result
+    /// after the run's limit, or how the helper's retirement went.
+    ///
+    /// The channel is closed first, so that the run's send and this read
+    /// cannot miss each other: what the run told before the close is read
+    /// here and is the caller's answer, and what it tells after it is
+    /// refused to the run, which logs it. Nothing told is in neither.
+    fn told_by_now<T>(told: &mut tokio::sync::oneshot::Receiver<T>) -> Option<T> {
+        told.close();
+        told.try_recv().ok()
     }
 
     /// What the caller of a completed delegation knows of its helper's
     /// retirement at the moment its own wait has ended, with `retired` the
-    /// channel its run tells the retirement's outcome on.
-    /// [`RetirementToldByNow::NotYet`]: the caller answers that the
-    /// retirement is still under way.
-    ///
-    /// The channel is closed first, so that the run's send and this read
-    /// cannot miss each other: an outcome the run told before the close is
-    /// read here and is the caller's answer, and one it tells after it is
-    /// refused to the run, which logs it. No outcome is in neither.
+    /// channel its run tells the retirement's outcome on
+    /// ([`Self::told_by_now`]). [`RetirementToldByNow::NotYet`]: the caller
+    /// answers that the retirement is still under way.
     fn retirement_told_by_now(
         retired: &mut tokio::sync::oneshot::Receiver<Option<String>>,
     ) -> RetirementToldByNow {
-        retired.close();
-        match retired.try_recv() {
-            Ok(retirement_error) => RetirementToldByNow::Told(retirement_error),
-            Err(_) => RetirementToldByNow::NotYet,
+        match Self::told_by_now(retired) {
+            Some(retirement_error) => RetirementToldByNow::Told(retirement_error),
+            None => RetirementToldByNow::NotYet,
         }
     }
 

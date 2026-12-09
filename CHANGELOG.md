@@ -990,7 +990,9 @@ them.
   no longer runs. One answer can come later than before: when the helper is
   gone before the cancelled turn's end has reached the call, the call answers
   when that end is delivered or when its own wait ends, where before it gave
-  up on that end a quarter of a second after the helper was gone.
+  up on that end a quarter of a second after the helper was gone. A finished
+  turn whose end reaches the call in the very instant its own wait ends is
+  answered as a result too.
 
 - A `delegate` that returns its helper's result with the helper's end still
   under way (`helper: "end_pending"`) no longer waits for the record of the
@@ -1004,11 +1006,14 @@ them.
   helper with the member tools from what the host's member tool audience
   said when the helper was seated, where it asked again about a helper that
   could have left its roster. A deployment that configures nothing sees a
-  pending result sooner when its mob is slow, and nothing else. For Rust
-  callers, `DelegationExecutionOutcome::helper_hidden_from_caller()` carries
-  the audience's answer, and a retirement that returns in the instant the
-  caller's wait ends is part of the outcome (`helper_retirement()` answers
-  `Retired` or `Failed`) where it was neither in the outcome nor in the log.
+  pending result sooner when its mob is slow, and one answer that differs: a
+  retirement that returns in the very instant the call's wait ends is in the
+  result, which then has no `helper` field and names a failed retirement's
+  error in `retirement_error`, where it said `helper: "end_pending"`. For
+  Rust callers, `DelegationExecutionOutcome::helper_hidden_from_caller()`
+  carries the audience's answer, and such a retirement is part of the
+  outcome (`helper_retirement()` answers `Retired` or `Failed`) where it was
+  neither in the outcome nor in the log.
 
 - Replaying the same `RecoverRosterMemberRetiring` signal now leaves the
   complete member state and topology epoch unchanged. The first recovery

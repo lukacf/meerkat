@@ -303,14 +303,19 @@ segments:
    restart. Repair it in the store first, or go back knowing that.
 
 What the two calls need of the store: for a session that is not in memory,
-one read of its rows and of no chunk, so a whole document above 256 KiB,
-which sits in a chunk, is not read; for each session that holds segments,
-one load of its body and one save that writes its documents whole. The first
-call after a restart therefore reads the rows of every session at rest,
-since Core keeps no list of the sessions that hold segments. The calls work
-through the sessions up to 16 at once, each under its own scope as any call
-on it, and they remember a session they found whole until its body is
-loaded, so a second call does not read it again.
+one read of its rows, with the chunks its rows refer to, and of no chunk a
+live entry refers to, so a whole document above 256 KiB, which is such an
+entry, is not read; for each session that holds segments, one load of its
+body and one save that writes its documents whole. The first call after a
+restart therefore reads the rows of every session at rest, since Core keeps
+no list of the sessions that hold segments. The rows of a session that
+holds segments carry the segments themselves, so examining it reads about
+what a load of it reads (see the table above): the save goes on from the
+rows it read, and the listing reads them again at every call until the
+session is saved whole. The calls work through the sessions up to 16 at
+once, each under its own scope as any call on it, and they remember a
+session they found whole until its body is loaded, so a second call does
+not read it again.
 
 After the save, memory holds the documents of every session it saved that
 is not archived (an idle session's, a retired or destroyed member's), as

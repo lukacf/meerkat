@@ -203,8 +203,9 @@ them.
   `SpiRuntimeStore::save_session_documents_whole`. It is refused while the
   store declares the segmented layout, and nothing calls it at an open. It
   examines every session of the realm (a session that is not in memory
-  costs a read of its rows and of no chunk, so the first call after a
-  restart reads the rows of every session at rest and no whole document
+  costs a read of its rows and of the chunk of no entry, so the first call
+  after a restart reads the rows of every session at rest, which for a
+  session that holds segments carry the segments, and no whole document
   above 256 KiB) and saves each one that holds segments whole in one batch
   that re-bases the session's scope, so that the manifests, the segments and
   every row that carried one leave the store with it; a session in the

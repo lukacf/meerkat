@@ -39,6 +39,8 @@ use syn::visit::Visit;
 
 mod detached_delivery;
 mod exclusivity_groups;
+#[cfg(test)]
+mod finite_switch;
 mod image_admission;
 mod image_terminal;
 mod live_context_deferral;

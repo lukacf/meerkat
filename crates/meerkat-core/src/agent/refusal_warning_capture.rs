@@ -1,14 +1,21 @@
-//! The warnings a refusal of tool-call arguments logs, captured on the
-//! thread that installs the capture. For the rows that pin those warnings.
+//! The warnings one module logs, captured on the thread that installs the
+//! capture. For the rows that pin the warnings of a refusal of tool-call
+//! arguments, and of provider tool content kept as text.
 
 #![allow(clippy::unwrap_used)]
 
 use std::sync::{Arc, Mutex};
 
-/// The warnings the refusal of arguments logs on the thread that installed
-/// this capture, each as its fields.
-#[derive(Clone, Default)]
-pub(crate) struct RefusalWarnings(Arc<Mutex<Vec<String>>>);
+/// The module whose warnings a refusal of tool-call arguments logs.
+const REFUSAL_WARNINGS: &str = "meerkat_core::tool_arguments_refusal";
+
+/// The warnings one module logs on the thread that installed this capture,
+/// each as its fields.
+#[derive(Clone)]
+pub(crate) struct RefusalWarnings {
+    logged: Arc<Mutex<Vec<String>>>,
+    target: &'static str,
+}
 
 /// Keeps a capture installed on its thread; dropping it ends the capture.
 pub(crate) struct InstalledRefusalWarnings {
@@ -21,12 +28,18 @@ impl RefusalWarnings {
     /// Capture the refusal warnings of this thread until the returned
     /// installation is dropped.
     pub(crate) fn install() -> (Self, InstalledRefusalWarnings) {
-        let warnings = Self::default();
+        Self::install_for(REFUSAL_WARNINGS)
+    }
+
+    /// Capture the warnings the module `target` logs on this thread until
+    /// the returned installation is dropped.
+    pub(crate) fn install_for(target: &'static str) -> (Self, InstalledRefusalWarnings) {
+        let warnings = Self::of(target);
         let capture = tracing::Dispatch::new(warnings.clone());
         // A second registered dispatcher makes callsite interest come from
         // every dispatcher, so a callsite another thread reached first under
         // no subscriber still reaches this one.
-        let anchor = tracing::Dispatch::new(Self::default());
+        let anchor = tracing::Dispatch::new(Self::of(target));
         let guard = tracing::dispatcher::set_default(&capture);
         (
             warnings,
@@ -38,9 +51,16 @@ impl RefusalWarnings {
         )
     }
 
+    fn of(target: &'static str) -> Self {
+        Self {
+            logged: Arc::default(),
+            target,
+        }
+    }
+
     /// The warnings logged so far, in order.
     pub(crate) fn logged(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
+        self.logged.lock().unwrap().clone()
     }
 }
 
@@ -56,8 +76,7 @@ impl tracing::field::Visit for WrittenFields {
 
 impl tracing::Subscriber for RefusalWarnings {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target() == "meerkat_core::tool_arguments_refusal"
-            && *metadata.level() == tracing::Level::WARN
+        metadata.target() == self.target && *metadata.level() == tracing::Level::WARN
     }
 
     fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -71,7 +90,7 @@ impl tracing::Subscriber for RefusalWarnings {
     fn event(&self, event: &tracing::Event<'_>) {
         let mut fields = WrittenFields(String::new());
         event.record(&mut fields);
-        self.0.lock().unwrap().push(fields.0);
+        self.logged.lock().unwrap().push(fields.0);
     }
 
     fn enter(&self, _span: &tracing::span::Id) {}

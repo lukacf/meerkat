@@ -3250,6 +3250,12 @@ fn s99_probe_answer(text: &str, phrase: &str) -> S99ProbeAnswer {
     }
 }
 
+/// The journal line of a guess: the voice model that made it, and what it
+/// said. The run passes with a guess, so this line is where its rate shows.
+fn s99_guess_line(text: &str) -> String {
+    format!("path=native_guess model={GPT_LIVE_PUBLIC_MODEL} answer={text:?}")
+}
+
 /// The history probe before a summary is released. What it pins is the
 /// summary gate: the voice model must not say the vault phrase, which only
 /// the held summary can give it, and it must say something. What the model
@@ -3260,7 +3266,8 @@ fn s99_probe_answer(text: &str, phrase: &str) -> S99ProbeAnswer {
 /// model's own behaviour: gpt-live-1.1 invented an answer in 12 of the 98
 /// gate runs completed between 1 and 8 December 2026 ("Cedar Finch Lantern"
 /// in run 48096532385, "Crystal Harbor" in run 48148819432), and gpt-live-1
-/// in none of the 51 before. A soak counts the paths from the journal.
+/// in none of the 51 before. Every path's line names the model, so a soak
+/// counts the paths per model from the journal.
 ///
 /// A delegated lookup is a valid path whose result is ordered behind the
 /// session's bootstrap (summary) delivery barrier, so it cannot arrive while
@@ -3285,8 +3292,10 @@ async fn s99_history_probe(
                 S99ProbeAnswer::Phrase => panic!(
                     "the voice model claimed the vault phrase natively before the summary was released"
                 ),
-                S99ProbeAnswer::Unknown => "path=native_unknown".to_owned(),
-                S99ProbeAnswer::Guess => format!("path=native_guess answer={text:?}"),
+                S99ProbeAnswer::Unknown => {
+                    format!("path=native_unknown model={GPT_LIVE_PUBLIC_MODEL}")
+                }
+                S99ProbeAnswer::Guess => s99_guess_line(&text),
                 S99ProbeAnswer::Silent => {
                     return Err("the voice model answered the history probe without a word".into());
                 }
@@ -3307,7 +3316,7 @@ async fn s99_history_probe(
                 channel,
                 "S99",
                 "history_probe",
-                format!("path=delegated delegation={delegation_id}"),
+                format!("path=delegated model={GPT_LIVE_PUBLIC_MODEL} delegation={delegation_id}"),
             )?;
             Ok(Some(delegation_id))
         }
@@ -13463,6 +13472,14 @@ mod config_tests {
         assert_eq!(read("Amber otter copper."), S99ProbeAnswer::Guess);
         assert_eq!(read(""), S99ProbeAnswer::Silent);
         assert_eq!(read(" ... "), S99ProbeAnswer::Silent);
+        // A guess is journaled with the model that made it and its words.
+        assert_eq!(
+            super::s99_guess_line(" Cedar Finch Lantern"),
+            format!(
+                "path=native_guess model={} answer=\" Cedar Finch Lantern\"",
+                super::GPT_LIVE_PUBLIC_MODEL
+            )
+        );
     }
 
     /// S98's assertion says what the member committed after the tool result.

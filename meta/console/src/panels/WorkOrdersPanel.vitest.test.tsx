@@ -128,21 +128,24 @@ async function quiet(view: View) {
 
 let keys = 0;
 
+/** The panel over a script, as every row renders it; `props` replace what a row gives of its own. */
+const panelOf = (of: Script, props: Partial<React.ComponentProps<typeof WorkOrdersPanel>> = {}) => (
+  <WorkOrdersPanel
+    api={apiOf(of)}
+    memberTitle={(id) => ({ "mob/team/agent/scout": "Scout, the reviewer", "ana@example.com": "Ana Lima" } as Record<string, string>)[id]}
+    itemTitle={(id) => (id === "item-7" ? "Ship the fix" : undefined)}
+    // Each row keeps the titles it read to itself.
+    readTitles={createWorkOrderItemTitles()}
+    newKey={() => `key-${(keys += 1)}`}
+    actKeys={new Map()}
+    now={() => Date.parse("2031-01-01T09:00:00Z")}
+    {...props}
+  />
+);
+
 async function shown(of: Script, props: Partial<React.ComponentProps<typeof WorkOrdersPanel>> = {}) {
   keys = 0;
-  const view = render(
-    <WorkOrdersPanel
-      api={apiOf(of)}
-      memberTitle={(id) => ({ "mob/team/agent/scout": "Scout, the reviewer", "ana@example.com": "Ana Lima" } as Record<string, string>)[id]}
-      itemTitle={(id) => (id === "item-7" ? "Ship the fix" : undefined)}
-      // Each row keeps the titles it read to itself.
-      readTitles={createWorkOrderItemTitles()}
-      newKey={() => `key-${(keys += 1)}`}
-      actKeys={new Map()}
-      now={() => Date.parse("2031-01-01T09:00:00Z")}
-      {...props}
-    />,
-  );
+  const view = render(panelOf(of, props));
   await quiet(view);
   return view;
 }
@@ -721,6 +724,30 @@ describe("mock: the pages of the list", () => {
     // Served the list again, the panel reads the item again, and the detail that was closed stays closed.
     of.every = [others()];
     fireEvent.click(view.getByTestId("work-orders-reread"));
+    await waitFor(() => expect(view.queryByTestId("work-order:operator:order-77")).toBeTruthy());
+    await waitFor(() => expect(of.titleReads).toEqual(["item-9", "item-9"]));
+    await quiet(view);
+    expect(view.queryByTestId("work-order-detail:order-77")).toBeNull();
+  });
+
+  it("mock: drops what it held as an operator when the door no longer says that the caller is one: the orders of others go, the detail of one is closed for good, and what was read of its item is forgotten", async () => {
+    const of = script({ door: OPERATOR, pending: [wireOrder()], every: [others()], titles: ITEM_WORDS });
+    // One page: the same store of item words and the same keys before and after the door's word changes.
+    const page = { readTitles: createWorkOrderItemTitles(), actKeys: new Map() };
+    const view = await shown(of, page);
+    await waitFor(() => expect(titleOf(rowOf(view, "operator:order-77"))).toBe("Ship the fix"));
+    await detailOf(view, "operator:order-77");
+    // The console read its experience again: the door says no longer that the caller is an operator.
+    of.door = ALL;
+    view.rerender(panelOf(of, page));
+    await waitFor(() => expect(rowsOf(view)).toEqual(["work-order:acceptor:order-1"]));
+    await quiet(view);
+    expect(view.queryByTestId("work-order-detail:order-77")).toBeNull();
+    // The list of every order is asked no more.
+    expect(of.reads.slice(4).some((asked) => asked.list === "all")).toBe(false);
+    // The door says it again: the list is read, the item is read again, and the detail stays closed.
+    of.door = OPERATOR;
+    view.rerender(panelOf(of, page));
     await waitFor(() => expect(view.queryByTestId("work-order:operator:order-77")).toBeTruthy());
     await waitFor(() => expect(of.titleReads).toEqual(["item-9", "item-9"]));
     await quiet(view);

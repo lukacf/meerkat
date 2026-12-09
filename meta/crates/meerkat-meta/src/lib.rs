@@ -88,6 +88,7 @@ pub mod governance;
 pub(crate) mod host_blob_stores;
 pub mod host_store;
 pub(crate) mod host_store_documents;
+pub(crate) mod host_tool_call;
 pub(crate) mod hosted_mob_state;
 pub mod http_auth;
 pub mod http_console;

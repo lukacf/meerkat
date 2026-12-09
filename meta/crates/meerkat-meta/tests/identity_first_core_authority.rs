@@ -75,7 +75,8 @@ use meerkat_meta::identity_first::{
     ContinuityStoreError, CustomizerError, DeclaredIdentityAnswer, DurabilityPolicy,
     DurableAgentSpec, FencingToken, FirstBootManifest, FirstBootRow, FirstBootRowKind,
     FirstBootWait, IdentityFirstRuntimeContext, IdentityRuntime, IdentityRuntimeConfig,
-    IdentityRuntimeError, LeaseAcquireResult, LeaseError, LeaseGrant, LeaseProvider,
+    IdentityRuntimeError, LaunchChangeKind, LaunchChangeReason, LaunchSessionReason,
+    LaunchSessionState, LeaseAcquireResult, LeaseError, LeaseGrant, LeaseProvider,
     LeaseRenewResult, ManagedPeerEdge, RestoreFlowResult, RestoreOutcome, RosterContext,
     RosterError, SessionBridge, SessionSnapshot, TopologyContext, TopologyError,
 };
@@ -3082,6 +3083,81 @@ async fn a_first_boot_resume_row_whose_session_core_does_not_hold_starts_no_fres
         std::fs::read(&manifest_path).expect("the manifest is kept"),
         written,
         "a refused row keeps the manifest unchanged"
+    );
+    boot.assert_continuity_and_leases_unread();
+    boot.stop().await;
+}
+
+/// A launch previews such a row as its start answers it. The start's roster
+/// pass has refused the agent by its row; the launch's preview of the next
+/// start says the same: the agent is refused by its first-boot row
+/// (`first_boot_row_refused`), and nothing is said of its session. It does
+/// not say the agent is kept on a session that cannot be continued, which
+/// would promise it a seat no start gives it.
+///
+/// RED: preview the agent by Core's verdict and its session's standing
+/// alone. Core's preview owes the agent its seat on the row's session, and
+/// the session store holds no copy of that session: the entry reads `keep`,
+/// `seat_owed`, with an `unrestorable` session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_refuses_a_first_boot_resume_row_whose_session_core_does_not_hold() {
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    std::fs::create_dir_all(&state).expect("create the state directory");
+    let mob_id = unique_mob_id("first-boot-absent-preview");
+    let alice = id("personal:alice");
+    let roster = vec![spec("personal:alice"), spec("personal:bob")];
+    FirstBootManifest::write_new(
+        &state,
+        vec![FirstBootRow::Resume {
+            identity: alice.clone(),
+            session: SessionId::new(),
+        }],
+    )
+    .expect("write the manifest");
+
+    let boot = Boot::start(&state, &mob_id, &roster).await;
+    let outcomes = boot.compile_outcomes(&roster).await;
+    assert!(
+        matches!(
+            outcomes.outcomes.get(&alice),
+            Some(RestoreOutcome::Refused(error))
+                if matches!(error.as_ref(), IdentityRuntimeError::FirstBootRowRefused { .. })
+        ),
+        "the start refuses alice by her row: {:?}",
+        outcomes.outcomes.get(&alice)
+    );
+
+    let preview = boot
+        .runtime()
+        .launch_preview()
+        .await
+        .expect("the preview reads");
+    let previewed = preview
+        .identities
+        .iter()
+        .find(|entry| entry.name == alice)
+        .unwrap_or_else(|| panic!("alice is previewed: {preview:?}"));
+    assert_eq!(
+        (previewed.change.kind, previewed.change.reason),
+        (
+            LaunchChangeKind::Refused,
+            LaunchChangeReason::FirstBootRowRefused
+        ),
+        "the preview answers the row as the start does: {previewed:?}"
+    );
+    assert_eq!(
+        (previewed.session.state, previewed.session.reason),
+        (
+            LaunchSessionState::UnknownUntilLaunch,
+            LaunchSessionReason::NotDecided
+        ),
+        "nothing is said of a refused agent's session: {previewed:?}"
+    );
+    assert!(
+        previewed.change.detail.contains("first-boot row")
+            && previewed.change.detail.contains("no durable copy"),
+        "the sentence names the cause: {previewed:?}"
     );
     boot.assert_continuity_and_leases_unread();
     boot.stop().await;

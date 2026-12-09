@@ -2202,7 +2202,10 @@ impl UnifiedRuntimeBuilder {
                     // lies; fresh deployments get the canonical
                     // `agent-memory/` root.
                     let memory_path = layout.agent_memory_root()?.path;
-                    let store = open_bundled_memory_store(&memory_path)?;
+                    let store = open_bundled_memory_store(
+                        &memory_path,
+                        mob_spec.composition_authority.speaks_for_composition(),
+                    )?;
                     bundled_memory_store = Some(store.clone());
                     Some(Arc::new(store))
                 }
@@ -2537,11 +2540,17 @@ impl UnifiedRuntimeBuilder {
         if self.console_audit_limits.is_some() || self.console_tool_call_audit_limits.is_some() {
             let limits = self.console_audit_limits.unwrap_or_default();
             let tool_call_limits = self.console_tool_call_audit_limits.unwrap_or(limits);
+            // A candidate launch prunes no page of the log, whatever the
+            // bounds: the pages are the authoritative launch's.
+            let prunes = runtime.speaks_for_composition();
             runtime.console_audit = crate::console_audit::ConsoleAuditLog::over(
                 Arc::clone(&runtime.persistent_metadata),
                 limits,
             )
-            .map(|log| Arc::new(log.with_tool_call_limits(tool_call_limits)));
+            .map(|log| {
+                let log = log.with_tool_call_limits(tool_call_limits);
+                Arc::new(if prunes { log } else { log.pruning_nothing() })
+            });
         }
         // Restored before anything can evaluate a gating action.
         if self.keep_gating_state {
@@ -4356,15 +4365,23 @@ fn root_host_store_mob_storage_failure(
     }
 }
 
-/// Open the bundled agent memory store under `memory_path`.
+/// Open the bundled agent memory store under `memory_path`, for a launch
+/// that speaks for its composition (`speaks`) or for a candidate launch,
+/// whose store makes nothing in the directory and writes to no realm file.
 #[allow(
     clippy::result_large_err,
     reason = "UnifiedRuntimeBuilderError is the published builder error; boxing it would change that public type"
 )]
 fn open_bundled_memory_store(
     memory_path: &std::path::Path,
+    speaks: bool,
 ) -> Result<crate::memory::sqlite_store::SqliteAgentMemoryStore, UnifiedRuntimeBuilderError> {
-    crate::memory::sqlite_store::SqliteAgentMemoryStore::open(memory_path).map_err(|e| {
+    let opened = if speaks {
+        crate::memory::sqlite_store::SqliteAgentMemoryStore::open(memory_path)
+    } else {
+        crate::memory::sqlite_store::SqliteAgentMemoryStore::open_for_candidate_launch(memory_path)
+    };
+    opened.map_err(|e| {
         UnifiedRuntimeBuilderError::Io(format!(
             "failed to open agent memory store at {}: {e}",
             memory_path.display()

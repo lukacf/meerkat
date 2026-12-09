@@ -967,6 +967,38 @@ pub struct SqliteAgentMemoryStore {
     /// clones of a value and by the stores it makes for the mobs its launch
     /// hosts.
     speaks_for_composition: Arc<AtomicBool>,
+    /// Set once this value was told that the launch it serves does NOT
+    /// speak for its composition ([`Self::serve_a_launch`],
+    /// [`Self::open_for_candidate_launch`]): a candidate launch, which runs
+    /// on the directory of the authoritative launch and is to change
+    /// nothing in it. Such a value makes no directory and no realm file,
+    /// and writes to no realm file that is there. A value no launch told
+    /// anything (a host's own open, the offline tools) is not such a value:
+    /// it opens a realm as before. Shared as `speaks_for_composition` is.
+    serves_a_candidate: Arc<AtomicBool>,
+    /// What this value left unwritten while it served a candidate launch,
+    /// by realm ([`LeftByACandidateLaunch`]). Shared by the clones of a
+    /// value; a hosted mob's store keeps its own.
+    left_by_a_candidate: Arc<Mutex<std::collections::BTreeMap<String, LeftByACandidateLaunch>>>,
+}
+
+/// What the store of a candidate launch left unwritten in one realm, by
+/// kind. Each count is of something the store of a launch that speaks for
+/// the composition would have written or done: the realm's
+/// `candidate launch census` warning says them, so that the log of a
+/// candidate shows what a launch that speaks would have changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LeftByACandidateLaunch {
+    /// Staged batches older than a day, which the open of a launch that
+    /// speaks deletes.
+    pub(crate) staged_batches: u64,
+    /// Memory files of an earlier release, which that open imports.
+    pub(crate) memory_files: u64,
+    /// Usage marks that were asked for and not written: the count a recall
+    /// leaves on each record it answers, and an injection's.
+    pub(crate) usage_marks: u64,
+    /// Rows of the injection ledger that were asked for and not written.
+    pub(crate) injections: u64,
 }
 
 impl HostedStores {
@@ -1026,13 +1058,54 @@ impl SqliteAgentMemoryStore {
 
 impl SqliteAgentMemoryStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, AgentMemoryError> {
-        let root = root.into();
+        let store = Self::over(root.into())?;
+        fs::create_dir_all(&store.root).map_err(|err| AgentMemoryError::Io(err.to_string()))?;
+        Ok(store)
+    }
+
+    /// [`Self::open`] for the store of a candidate launch, which runs on
+    /// the directory of the authoritative launch and is to change nothing
+    /// in it. The value is told at once that its launch does not speak for
+    /// the composition, and, unlike [`Self::open`], it makes no directory:
+    /// a root that is not there stays so.
+    ///
+    /// Through such a value:
+    ///
+    /// - A realm with no file is answered as an empty realm, from memory.
+    ///   No directory, no realm file and no lock file is made for it.
+    /// - A realm with a file is opened as every open opens it, the schema
+    ///   step of the open included, and from there its connection takes no
+    ///   write. The open deletes no staged batch and imports no memory file
+    ///   of an earlier release (it renames none).
+    /// - A usage mark and a row of the injection ledger are not written
+    ///   and do not fail their caller: a recall answers.
+    /// - Any other write is refused by the connection, whatever asks for
+    ///   it.
+    /// - What an earlier start's releases of hosted mobs' memory left is
+    ///   not removed.
+    ///
+    /// What was left to the authoritative launch is counted by kind and
+    /// said in the realm's `candidate launch census` warning each time a
+    /// count grows.
+    ///
+    /// A host that keeps a bundled store inside a memory provider of its own
+    /// type opens that store with this function for a candidate launch. The
+    /// library builder tells the bundled store which launch it serves where
+    /// it is given that store as the memory provider; a store inside a
+    /// provider of the host's own type is told nothing.
+    pub fn open_for_candidate_launch(root: impl Into<PathBuf>) -> Result<Self, AgentMemoryError> {
+        let store = Self::over(root.into())?;
+        store.serve_a_launch(false);
+        Ok(store)
+    }
+
+    /// A store value over `root`, which it does not make.
+    fn over(root: PathBuf) -> Result<Self, AgentMemoryError> {
         if root.as_os_str().is_empty() {
             return Err(AgentMemoryError::InvalidConfig(
                 "agent memory root path must not be empty".to_string(),
             ));
         }
-        fs::create_dir_all(&root).map_err(|err| AgentMemoryError::Io(err.to_string()))?;
         Ok(Self {
             root,
             scope_floor_records: DEFAULT_SCOPE_FLOOR_RECORDS,
@@ -1045,6 +1118,8 @@ impl SqliteAgentMemoryStore {
             evidence_resolver: Arc::new(Mutex::new(None)),
             event_sink: Arc::new(Mutex::new(None)),
             speaks_for_composition: Arc::new(AtomicBool::new(false)),
+            serves_a_candidate: Arc::new(AtomicBool::new(false)),
+            left_by_a_candidate: Arc::default(),
         })
     }
 
@@ -1057,14 +1132,105 @@ impl SqliteAgentMemoryStore {
     /// counts them and says how many in one log line: a candidate launch's,
     /// and one that nothing told (it is opened as that).
     ///
-    /// What composes the store over a launch says so before a realm is
-    /// opened through it: a realm this value opened earlier stays as that
-    /// open left it until a later value opens it. The answer is the
-    /// launch's own fact, and it holds for every clone of the value and for
-    /// the stores it makes for the mobs its launch hosts.
+    /// A value told that its launch does not speak for the composition
+    /// writes to no realm file from then on: what
+    /// [`Self::open_for_candidate_launch`] says of a realm holds for every
+    /// realm it uses after this call. A realm it opened before it was told
+    /// has a connection that takes writes, so the value forgets the
+    /// connections it holds, and the ones of the stores it made for hosted
+    /// mobs ([`Self::forget_realm_connections`]): the next use of such a
+    /// realm opens it again, as a candidate's.
+    ///
+    /// A value told that its launch speaks keeps a realm it opened earlier
+    /// as that open left it, until a later value opens it. The answer is
+    /// the launch's own fact, and it holds for every clone of the value and
+    /// for the stores it makes for the mobs its launch hosts.
     pub(crate) fn serve_a_launch(&self, speaks_for_composition: bool) {
         self.speaks_for_composition
             .store(speaks_for_composition, Ordering::SeqCst);
+        self.serves_a_candidate
+            .store(!speaks_for_composition, Ordering::SeqCst);
+        if !speaks_for_composition {
+            self.forget_realm_connections();
+        }
+    }
+
+    /// Forget the realm connections this value holds, and the ones the
+    /// stores it made for hosted mobs hold: the next use of a realm opens
+    /// it anew. An operation that is on such a connection now finishes on
+    /// it.
+    ///
+    /// The mark that the value serves a candidate launch is set before this
+    /// is called, and an open reads the mark under its cache's lock, which
+    /// is taken here. So a connection that was opened without the mark is
+    /// in its cache when the cache is emptied, and one that is opened
+    /// afterwards is opened with the mark.
+    fn forget_realm_connections(&self) {
+        self.connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let hosted = self
+            .hosted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for of_the_mob in hosted.by_dir.values() {
+            for cache in of_the_mob.connections.iter().filter_map(Weak::upgrade) {
+                cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+            }
+        }
+    }
+
+    /// Whether this value serves a candidate launch.
+    fn serves_a_candidate(&self) -> bool {
+        self.serves_a_candidate.load(Ordering::SeqCst)
+    }
+
+    /// Count `more` among what this value left unwritten in `realm`, and
+    /// say the realm's census line with every count so far, by kind. It is
+    /// said each time a count grows, so the last one of a launch holds its
+    /// totals. Nothing is counted or said for nothing.
+    fn leave_to_the_authoritative_launch(&self, realm: &str, more: LeftByACandidateLaunch) {
+        if more == LeftByACandidateLaunch::default() {
+            return;
+        }
+        let left = {
+            let mut by_realm = self
+                .left_by_a_candidate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let left = by_realm.entry(realm.to_string()).or_default();
+            left.staged_batches = left.staged_batches.saturating_add(more.staged_batches);
+            left.memory_files = left.memory_files.saturating_add(more.memory_files);
+            left.usage_marks = left.usage_marks.saturating_add(more.usage_marks);
+            left.injections = left.injections.saturating_add(more.injections);
+            *left
+        };
+        tracing::warn!(
+            realm,
+            staged_batches = left.staged_batches,
+            memory_files = left.memory_files,
+            usage_marks = left.usage_marks,
+            injections = left.injections,
+            "candidate launch census: the agent memory realm is read and not written; counted \
+             by kind is what the store of the authoritative launch would have done: staged \
+             batches older than a day deleted, memory files of an earlier release imported, \
+             usage marks written, injection ledger rows written"
+        );
+    }
+
+    /// Test builds only: what this value left unwritten in `realm` so far.
+    #[cfg(test)]
+    pub(crate) fn left_by_a_candidate_launch(&self, realm: &str) -> LeftByACandidateLaunch {
+        self.left_by_a_candidate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(realm)
+            .copied()
+            .unwrap_or_default()
     }
 
     fn gate(&self) -> Option<Arc<dyn LlmWriteGate>> {
@@ -1204,6 +1370,8 @@ impl SqliteAgentMemoryStore {
             // The mob is hosted by the launch this store serves: what that
             // launch is holds for the mob's store too.
             speaks_for_composition: Arc::clone(&self.speaks_for_composition),
+            serves_a_candidate: Arc::clone(&self.serves_a_candidate),
+            left_by_a_candidate: Arc::default(),
         })
     }
 
@@ -1321,11 +1489,30 @@ impl SqliteAgentMemoryStore {
     /// for a mob by its typed id, takes a directory out of its mob's name.
     /// One that still cannot be removed is logged and stays for the next
     /// start.
+    ///
+    /// The store of a candidate launch removes nothing: it counts what the
+    /// releases left and leaves it to the authoritative launch's next
+    /// start.
     pub(crate) fn finish_releases_of_hosted_mobs(&self) {
         let hosted_dir = self.root.join(HOSTED_MOBS_DIR);
         let Ok(entries) = fs::read_dir(&hosted_dir) else {
             return;
         };
+        if self.serves_a_candidate() {
+            let left = entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_str().is_some_and(is_released_name))
+                .count();
+            if left > 0 {
+                tracing::warn!(
+                    left,
+                    "candidate launch census: what earlier releases of hosted mobs' agent \
+                     memory left is not removed; the authoritative launch removes it at its \
+                     next start"
+                );
+            }
+            return;
+        }
         let hosted = self
             .hosted
             .lock()
@@ -1691,6 +1878,12 @@ impl SqliteAgentMemoryStore {
             return Ok(existing.clone());
         }
         let path = self.path_for_realm(realm);
+        if self.serves_a_candidate() {
+            let conn = self.open_realm_of_a_candidate_launch(realm, &path)?;
+            let shared = Arc::new(Mutex::new(conn));
+            connections.insert(realm.to_string(), shared.clone());
+            return Ok(shared);
+        }
         let profile = if self.owner.is_some() {
             // A hosted mob's store opens no realm file before its
             // directory is its own, and its open makes no parent: the
@@ -1747,6 +1940,91 @@ impl SqliteAgentMemoryStore {
         let shared = Arc::new(Mutex::new(conn));
         connections.insert(realm.to_string(), shared.clone());
         Ok(shared)
+    }
+
+    /// The connection of `realm` for the store of a candidate launch
+    /// ([`Self::open_for_candidate_launch`]): one that takes no write.
+    ///
+    /// A realm with no file is an empty realm in memory, with this build's
+    /// schema: nothing is made on disk for it, and what the realm holds once
+    /// the authoritative launch writes it is not this value's to hold.
+    ///
+    /// A realm with a file is opened as a file that is there, and the
+    /// schema step every open applies is applied. Then the work an open
+    /// does for a launch that speaks is counted and left: the staged
+    /// batches it would delete, the memory files of an earlier release it
+    /// would import, and the usage-audit verdicts it would settle. The
+    /// first two are counted for the realm's census line
+    /// ([`Self::leave_to_the_authoritative_launch`]); the verdicts have
+    /// their own line.
+    fn open_realm_of_a_candidate_launch(
+        &self,
+        realm: &str,
+        path: &Path,
+    ) -> Result<Connection, AgentMemoryError> {
+        let there = match fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(AgentMemoryError::Io(error.to_string())),
+        };
+        if !there {
+            let mut conn = meerkat_sqlite::open(
+                Path::new(":memory:"),
+                meerkat_sqlite::ConnectionProfile::PRIMARY,
+            )
+            .map_err(sqlite_store_err)?;
+            meerkat_sqlite::apply_domain_migrations(&mut conn, &META_MEMORY_DOMAIN)
+                .map_err(sqlite_store_err)?;
+            conn.pragma_update(None, "query_only", true)
+                .map_err(sql_err)?;
+            return Ok(conn);
+        }
+        // A hosted mob's realm file is opened only in a directory that is
+        // the mob's own, asked before the open and again after it, as for
+        // every open; the directory is never made here.
+        self.owned_before(false)?;
+        let mut conn = meerkat_sqlite::open(
+            path,
+            meerkat_sqlite::ConnectionProfile::Primary { create: false },
+        )
+        .map_err(sqlite_store_err)?;
+        self.owned_before(false)?;
+        meerkat_sqlite::apply_domain_migrations(&mut conn, &META_MEMORY_DOMAIN)
+            .map_err(sqlite_store_err)?;
+        // What every open of a realm file says once: a storage of review-by
+        // times of a later version than this build knows. One read of the
+        // ledger, and nothing written.
+        review_by::warn_of_a_later_storage(&conn, realm);
+        let staged_past_their_day: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM stage WHERE created_at_ms < ?1 AND token NOT IN \
+                 (SELECT stage_token FROM pending_promotions WHERE status = 'pending')",
+                params![(now_ms().saturating_sub(STAGE_GC_MAX_AGE_MS)) as i64],
+                |row| row.get(0),
+            )
+            .map_err(sql_err)?;
+        audit_verdicts::leave_retired_at_open(&conn, realm)?;
+        let memory_files = fs::read_dir(markdown_import_realm_dir(&self.root, realm))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "md"))
+                    .count()
+            })
+            .unwrap_or(0);
+        // From here the connection takes no write: SQLite refuses one on a
+        // connection in query-only mode.
+        conn.pragma_update(None, "query_only", true)
+            .map_err(sql_err)?;
+        self.leave_to_the_authoritative_launch(
+            realm,
+            LeftByACandidateLaunch {
+                staged_batches: u64::try_from(staged_past_their_day).unwrap_or(0),
+                memory_files: u64::try_from(memory_files).unwrap_or(u64::MAX),
+                ..LeftByACandidateLaunch::default()
+            },
+        );
+        Ok(conn)
     }
 
     /// One-shot migration (§7.3): un-imported markdown files for this realm
@@ -1937,6 +2215,30 @@ impl SqliteAgentMemoryStore {
         // created under the id has its directory that file would be made
         // in that mob's directory.
         self.refused_once_released()?;
+        if self.serves_a_candidate() {
+            // The store of a candidate launch makes nothing: no directory
+            // for a hosted mob that has none, and for a realm with no file
+            // no lock file of the fence either. Such a realm is admitted
+            // as a missing database is: an exclusive maintenance fence over
+            // it is honoured, and no lock file is made.
+            self.owned_before(false)?;
+            let path = self.path_for_realm(realm);
+            let _fence = if path.exists() {
+                Some(
+                    meerkat_sqlite::OperationGuard::for_database(&path)
+                        .map_err(sqlite_store_err)?,
+                )
+            } else {
+                meerkat_sqlite::OperationGuard::admit_missing_database(&path)
+                    .map_err(sqlite_store_err)?;
+                None
+            };
+            let conn = self.realm_connection(realm)?;
+            let mut guard = conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return f(&mut guard);
+        }
         // A hosted mob's store touches its directory only where the
         // directory is the mob's own, and it asks before the guard, which
         // makes its lock file in a directory that stands: a directory of
@@ -2588,6 +2890,38 @@ impl SqliteAgentMemoryStore {
         ids: &[MemoryId],
         event: UsageEvent,
     ) -> Result<(), AgentMemoryError> {
+        if self.serves_a_candidate() {
+            // No mark is written on a candidate launch, and the caller's
+            // read is not failed for it: each mark the store of a launch
+            // that speaks would have written is counted for its realm.
+            for realm in self.known_realms()? {
+                let marks = self.with_realm_conn(&realm, |conn| {
+                    let mut marks = 0_u64;
+                    for id in ids {
+                        let held: Option<i64> = conn
+                            .query_row(
+                                "SELECT 1 FROM records WHERE memory_id = ?1",
+                                params![id],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(sql_err)?;
+                        if held.is_some() {
+                            marks = marks.saturating_add(1);
+                        }
+                    }
+                    Ok(marks)
+                })?;
+                self.leave_to_the_authoritative_launch(
+                    &realm,
+                    LeftByACandidateLaunch {
+                        usage_marks: marks,
+                        ..LeftByACandidateLaunch::default()
+                    },
+                );
+            }
+            return Ok(());
+        }
         let now = now_ms();
         for realm in self.known_realms()? {
             self.with_realm_conn(&realm, |conn| {
@@ -2640,6 +2974,17 @@ impl SqliteAgentMemoryStore {
         entries: &[InjectionLogEntry],
     ) -> Result<(), AgentMemoryError> {
         if entries.is_empty() {
+            return Ok(());
+        }
+        if self.serves_a_candidate() {
+            // As a usage mark: not written on a candidate launch, counted.
+            self.leave_to_the_authoritative_launch(
+                realm,
+                LeftByACandidateLaunch {
+                    injections: u64::try_from(entries.len()).unwrap_or(u64::MAX),
+                    ..LeftByACandidateLaunch::default()
+                },
+            );
             return Ok(());
         }
         self.with_realm_conn(realm, |conn| {
@@ -6776,6 +7121,7 @@ mod tests {
     use crate::identity_first::agent_memory::{AgentMemorySelection, markdown_import_file_path};
     use std::error::Error;
 
+    mod candidate_launch;
     mod forget_log;
     mod review_by;
 
@@ -7141,6 +7487,7 @@ mod tests {
             // The store's own blocking call, on this thread, under a
             // subscriber of this thread that keeps every line at every level.
             let captured = CapturedLog::default();
+            let _anchor = crate::test_diagnostics::capture_anchor();
             let subscriber = tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::TRACE)
                 .with_ansi(false)

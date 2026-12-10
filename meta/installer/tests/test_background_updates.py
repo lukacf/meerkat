@@ -513,7 +513,7 @@ async def test_a_step_record_that_is_not_current_cannot_suspend_the_update(backg
 
 
 @pytest.mark.parametrize("condition", ["wait-ran-out", "cap"])
-async def test_a_followed_update_start_is_bounded_and_rolls_back(background, monkeypatch, condition):
+async def test_a_followed_update_start_is_bounded_and_rolls_back(background, monkeypatch, unflushed_writes, condition):
     service, directory, target, old, private, identity, manager, _ = background
     monkeypatch.setattr(services, "SERVICE_START_TIMEOUT", .2)
     monkeypatch.setattr(services, "SERVICE_UPDATE_TIMEOUT", 3)
@@ -725,6 +725,81 @@ async def test_the_steps_of_the_previous_versions_start_suspend_the_updates_own_
     assert manager.starts == [service.implementation.identity, old["build_id"]]
     assert manager.stops == [service.implementation.identity]
     assert (target / ".env").read_bytes() == private
+
+
+# The three rows below judge the allowances by what becomes of the update, not
+# by a count of looks, so a slow host cannot hide a change of the code: each
+# start would end in readiness, at a time that only a wrong wait lasts to, or
+# that only the right one does.
+
+async def test_the_allowance_of_the_previous_versions_start_is_a_cap(background, monkeypatch, unflushed_writes):
+    service, directory, target, old, private, identity, manager, _ = background
+    monkeypatch.setattr(services, "SERVICE_START_TIMEOUT", 2)
+    monkeypatch.setattr(services, "SERVICE_PENDING_MAX_WAIT", .8)
+    monkeypatch.setattr(services, "SERVICE_UPDATE_TIMEOUT", 12)
+    # The candidate reports nothing. The previous version reports steps for
+    # 4.5 s and would then be ready. Its start limit and its whole allowance
+    # end 2.8 s after its start, so it is not waited for. A wait without a cap
+    # on that allowance is still there at 4.5 s and puts it back; so is one
+    # that never counts the allowance as used, and suspends for it again at
+    # every look the start limit has left.
+    manager.steps_end_after = 4.5
+    manager.behaviors = ["ack-only", "following-then-ready"]
+    with pytest.raises(RuntimeError, match="needs recovery"):
+        await asyncio.wait_for(services.update_background(directory, manager, "update", update_id=identity), 60)
+    result = read_receipt(directory)
+    assert result["update"]["status"] == "recovery-needed" and result["build_id"] == old["build_id"]
+    assert manager.starts == [service.implementation.identity, old["build_id"]]
+    assert manager.stops == [service.implementation.identity, old["build_id"]]
+    assert (target / ".env").read_bytes() == private
+
+
+async def test_pending_admission_after_steps_is_waited_for_by_the_shared_allowance_once(
+        background, monkeypatch, unflushed_writes):
+    service, directory, target, old, private, identity, manager, _ = background
+    monkeypatch.setattr(services, "SERVICE_START_TIMEOUT", .6)
+    monkeypatch.setattr(services, "SERVICE_PENDING_MAX_WAIT", 3.2)
+    monkeypatch.setattr(services, "SERVICE_UPDATE_TIMEOUT", 10)
+    # The candidate reports nothing and leaves the shared allowance whole. The
+    # previous version reports steps for 0.2 s; then the admission of its
+    # agents is pending, and would end in readiness 5.5 s after its start. The
+    # wait ends 4.0 s after the start: the steps' 0.2 s, the shared allowance
+    # and the start limit. A wait that goes on with what the steps had left of
+    # their own allowance when pending admission takes over lasts 7.0 s, and
+    # puts the previous version back.
+    manager.steps_end_after = .2
+    manager.admission_ends_after = 5.3
+    manager.behaviors = ["ack-only", "following-then-pending"]
+    with pytest.raises(RuntimeError, match="needs recovery"):
+        await asyncio.wait_for(services.update_background(directory, manager, "update", update_id=identity), 60)
+    result = read_receipt(directory)
+    assert result["update"]["status"] == "recovery-needed" and result["build_id"] == old["build_id"]
+    assert manager.starts == [service.implementation.identity, old["build_id"]]
+    assert manager.stops == [service.implementation.identity, old["build_id"]]
+
+
+async def test_pending_admission_after_steps_still_suspends_the_updates_own_budget(
+        background, monkeypatch, unflushed_writes):
+    service, directory, target, old, private, identity, manager, _ = background
+    monkeypatch.setattr(services, "SERVICE_START_TIMEOUT", .4)
+    # An allowance is as long as the update's own budget, as it is unscaled.
+    monkeypatch.setattr(services, "SERVICE_PENDING_MAX_WAIT", 4)
+    monkeypatch.setattr(services, "SERVICE_UPDATE_TIMEOUT", 4)
+    # The candidate reports nothing and takes its start limit. The previous
+    # version reports steps for 0.2 s, then the admission of its agents is
+    # pending for 3.5 s and ends in readiness: longer than the update's own
+    # budget has left, inside the shared allowance. A wait that stops
+    # suspending the update's budget when pending admission takes over from
+    # steps ends the update there.
+    manager.steps_end_after = .2
+    manager.admission_ends_after = 3.5
+    manager.behaviors = ["ack-only", "following-then-pending"]
+    await asyncio.wait_for(services.update_background(directory, manager, "update", update_id=identity), 60)
+    result = read_receipt(directory)
+    assert result["update"]["status"] == "rolled-back" and result["build_id"] == old["build_id"]
+    assert result["health"] == "ready" and result["startup_steps"] is None and result["admission_health"] is None
+    assert manager.starts == [service.implementation.identity, old["build_id"]]
+    assert manager.stops == [service.implementation.identity]
 
 
 @pytest.mark.parametrize("after_pending", ["unknown", "cancel", "failed-then-stalled-fallback", "stalled-observation"])

@@ -1889,6 +1889,27 @@ def test_remote_startup_steps_and_limits_are_the_local_workers(package):
     assert sentences.count(None) == 27 and len(set(sentences)) == 26
     assert 'Tool connection 2 of 3 is ready: Issue tracker.' in sentences
     assert 'Agent 2 of 2 is being built: planner:main.' in sentences
+    # The helper's step function is the worker's, statement for statement:
+    # the same syntax tree once the docstring is dropped and the worker's
+    # `definition` is read as the helper's `spec`. The table runs both; this
+    # holds for every branch that no record of the table reaches.
+    import ast
+
+    def statements(path, parameter):
+        [function] = [node for node in ast.parse(Path(path).read_text()).body
+                      if isinstance(node, ast.FunctionDef) and node.name == 'startup_step']
+        first = function.body[0]
+        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and type(first.value.value) is str:
+            function.body = function.body[1:]
+        for node in ast.walk(function):
+            if isinstance(node, ast.Name) and node.id == parameter:
+                node.id = 'spec'
+            elif isinstance(node, ast.arg) and node.arg == parameter:
+                node.arg = 'spec'
+        return ast.dump(function.args), [ast.dump(statement) for statement in function.body]
+
+    helper_steps, worker_steps = statements(package / 'remote_operations.py', 'spec'), statements(worker.__file__, 'definition')
+    assert helper_steps == worker_steps and len(helper_steps[1]) >= 9
 
 
 def stepping_app(body, *, ready=True):
@@ -2149,6 +2170,9 @@ async def test_supervisor_refuses_a_step_line_that_carries_readiness(package, tm
 # under and the sentence that must end it; {agent} is the sentence of the
 # first configured agent's step.
 LINES_WITHOUT_A_PAUSE = {
+    'lines-that-are-no-step-from-the-first-line': (
+        "while True:\n    step('agent_restored')\n", {'START_TIMEOUT': 2},
+        'Native startup did not report readiness before exit or the time limit.'),
     'steps-up-to-the-limit-of-the-whole-start': (
         "while True:\n    step('agent', identity=spec['agents'][0]['identity'])\n", {'STARTUP_STEPS_TIMEOUT': 2},
         'The application did not finish starting within 2 seconds. Its last reported step: {agent}'),
@@ -2166,6 +2190,12 @@ LINES_WITHOUT_A_PAUSE = {
         'Its last startup phase: restore.'),
     'lines-that-are-no-step-while-the-agent-runtime-starts': (
         "step('runtime_starting')\nwhile True:\n    step('agent_restored')\n", {'STARTUP_STEPS_TIMEOUT': 2},
+        'The agent runtime did not finish starting within 2 seconds, the limit of a whole start.'),
+    # A phase the gateway reported before the agent runtime's start began is
+    # a step like any other and is not that start's last phase.
+    'a-phase-reported-before-the-agent-runtime-starts': (
+        "step('gateway_phase', phase='restore')\nstep('runtime_starting')\nwhile True:\n    step('agent_restored')\n",
+        {'STARTUP_STEPS_TIMEOUT': 2},
         'The agent runtime did not finish starting within 2 seconds, the limit of a whole start.'),
 }
 
@@ -2250,7 +2280,9 @@ def scripted_start(module, package, tmp_path, monkeypatch, events):
                 'supervisor_pid': pid, 'source_digest': receipt['source_digest'], 'ready': False,
                 'observed_at': 1_000_000 + clock.now, **health})
         code, output = observe(arguments, **kwargs)
-        return code, output.replace('MainPID=317', 'MainPID=' + str(pid))
+        # The unit's main process is the script's, whatever state the unit is in.
+        return code, '\n'.join('MainPID=' + str(pid) if row.startswith('MainPID=') else row
+                               for row in output.splitlines())
     operations.manager = manager
     return operations, clock
 
@@ -2317,8 +2349,13 @@ def test_start_command_keeps_waiting_while_its_own_console_check_trails_the_supe
     # The same after that limit: the command ends as soon as it sees it.
     ([(100, 'active', 317, followed(1, 'Starting the agent runtime.', 'runtime')),
       (600, 'activating', 0, {})], 600, 'Starting the agent runtime.'),
+    # A unit that is being stopped runs its supervisor no more, by its
+    # manager's word, while the process and its record are still there.
+    ([(100, 'active', 317, followed(1, 'Starting the agent runtime.', 'runtime')),
+      (600, 'deactivating', 317, followed(1, 'Starting the agent runtime.', 'runtime'))],
+     600, 'Starting the agent runtime.'),
 ], ids=['no-step', 'silence-after-a-step', 'runtime-start-under-way', 'steps-without-end', 'console-never-confirmed',
-        'another-supervisor', 'supervisor-gone-late'])
+        'another-supervisor', 'supervisor-gone-late', 'unit-being-stopped'])
 def test_start_command_wait_ends_by_the_limits_of_the_steps_it_followed(package, tmp_path, monkeypatch, events, ends,
                                                                          last):
     module = load_helper()
@@ -2338,6 +2375,60 @@ def test_start_command_wait_ends_by_the_limits_of_the_steps_it_followed(package,
             counted = record['steps']
             expected.append(record['step'])
     assert shown == expected
+
+
+@pytest.mark.parametrize('unread', ['the-record', 'the-source', 'the-record-names-another-process'])
+def test_one_look_that_reads_nothing_of_the_followed_supervisor_ends_no_start(package, tmp_path, monkeypatch, unread):
+    module = load_helper()
+    # The supervisor follows the agent runtime's start from 10 s on, so the
+    # command waits to the limit of the whole start. At 400 s, past the limit
+    # a start without steps has, one look reads nothing of it: its record is
+    # replaced as it is written and a read that meets the replacement is
+    # refused; or the package's source cannot be read that once; or the
+    # record read is one that another process left.
+    operations, clock = scripted_start(module, package, tmp_path, monkeypatch, [
+        (10, 'active', 317, followed(1, 'Starting the agent runtime.', 'runtime'))])
+    name = 'source_digest' if unread == 'the-source' else 'ordinary'
+    read, refused = getattr(module, name), []
+    def refused_once(*arguments, **limits):
+        if 400 <= clock.now < 401 and (unread == 'the-source' or arguments[0] == operations.health_path):
+            refused.append(clock.now)
+            if unread == 'the-record-names-another-process':
+                return json.dumps({**json.loads(read(*arguments, **limits)), 'supervisor_pid': 316}).encode()
+            raise module.DestinationError('An installation file has unsafe ownership, permissions or size.')
+        return read(*arguments, **limits)
+    monkeypatch.setattr(module, name, refused_once)
+    shown = []
+    with pytest.raises(module.DestinationError) as failure:
+        operations.start(progress=shown.append)
+    assert refused == [400]
+    # The manager ran the followed supervisor throughout, so that look was no
+    # news: the command waited on, to the limit of the whole start.
+    assert str(failure.value) == (
+        'The service has not reported verified native readiness. Its owned unit remains available for status or stop.'
+        ' Its last reported startup step: Starting the agent runtime.')
+    assert 1210 <= clock.now < 1212
+    assert shown == ['Starting the agent runtime.']
+
+
+@pytest.mark.parametrize('error', [BrokenPipeError(32, 'Broken pipe'), ValueError('I/O operation on closed file.')],
+                         ids=['nobody-reads-it', 'it-is-closed'])
+def test_a_step_that_cannot_be_shown_ends_no_command(monkeypatch, capsys, error):
+    module = load_helper()
+    module.startup_progress('Starting the agent runtime.')
+    assert capsys.readouterr() == ('', 'Starting the agent runtime.\n')
+
+    class Unwritable:
+        def write(self, text):
+            raise error
+
+        def flush(self):
+            raise error
+
+    # The command's error output takes nothing more. The step is not shown
+    # and the command goes on with its wait.
+    monkeypatch.setattr(module.sys, 'stderr', Unwritable())
+    assert module.startup_progress('The agent runtime is ready.') is None
 
 
 def test_status_shows_the_step_only_of_the_units_own_supervisor_before_readiness(package, tmp_path, monkeypatch):

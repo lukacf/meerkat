@@ -89,14 +89,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   **Installation support** replaces them.
 - Forge: a package installed as a background service by its own commands
   follows the same steps under the same limits. Its service ends a start as
-  Forge does; its `start` and `restart` commands print each step and wait
-  250 seconds after the last one, to at most 1,210 seconds and for all of
-  those while the agent runtime starts, where they waited 250 seconds in
-  all; until the application is ready `status` shows the last step as
-  `startup`. The update of an application that runs as a background
-  service no longer ends after 270 seconds while the new version still
-  reports its start: a start that reports steps suspends that wait and the
-  update's own 1,200 seconds, for at most 1,200 seconds. When the new
+  Forge does; its `start` and `restart` commands print the steps they find
+  (they look once a second) and wait 250 seconds after the last one, to at
+  most 1,210 seconds and for all of those while the agent runtime starts,
+  where they waited 250 seconds in all; until the application is ready
+  `status` shows the last step as `startup`. The update of an application
+  that runs as a background service no longer ends after 270 seconds while
+  the new version still reports its start: a start that reports steps
+  suspends that wait and the update's own 1,200 seconds, for at most 1,200
+  seconds. A service that still runs the support files of an earlier Forge
+  reports no step to the update and keeps the 270 seconds. When the new
   version does not pass and the previous version is started again, the
   steps of that start suspend both in the same way for up to 1,200 seconds
   of their own, so an update can now take up to 3,600 seconds where it

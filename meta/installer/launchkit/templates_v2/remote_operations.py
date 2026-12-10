@@ -681,13 +681,17 @@ class Operations:
         return self.observe()[0]
 
     def observe(self):
-        """The status, and the unit's current supervisor as its health record shows it, or None.
+        """The status, and the unit's main process as its manager shows it, or None when it runs none.
 
-        The supervisor is read only from the process the manager runs now, on
-        the current source: its pid and, until the Console confirms its
-        readiness, its record of the last startup step it followed. The status
-        shows that step's sentence and count while the unit is not ready, and
-        a start command renews its own wait by the record.
+        With the process comes what its own health record says of it on the
+        current source: until the Console confirms its readiness, its record
+        of the last startup step it followed. That is None when the record
+        says nothing of this process or could not be read this once: the
+        record is replaced as it is written, and a read that meets the
+        replacement is refused. Whether the process is there is the manager's
+        word alone. The status shows the step's sentence and count while the
+        unit is not ready, and a start command renews its own wait by the
+        record.
         """
         if not self.path.exists():
             return {'status': 'not-installed', 'ready': False, 'scope': 'native-bootstrap-and-console'}, None
@@ -699,18 +703,20 @@ class Operations:
             'scope': 'native-bootstrap-and-console', 'source_digest': receipt['source_digest'],
             'custom_interfaces_verified': False, 'external_workflows_verified': False}
         try:
+            pid = int(observed.get('MainPID', '0'))
+        except ValueError:
+            pid = 0
+        supervisor = {'pid': pid, 'startup': None} if observed.get('ActiveState') == 'active' and pid > 0 else None
+        try:
             result['source_current'] = source_digest(self.root) == receipt['source_digest']
         except (OSError, ValueError):
             result['source_current'] = False
-        if not result['source_current']:
-            return result, None
-        supervisor = None
+        if not result['source_current'] or supervisor is None:
+            return result, supervisor
         try:
             health = json.loads(ordinary(self.health_path, private=True, maximum=MAX_READY))
-            pid = int(observed.get('MainPID', '0'))
-            if (observed.get('ActiveState') != 'active' or pid <= 0
-                    or health.get('supervisor_pid') != pid or health.get('source_digest') != receipt['source_digest']):
-                return result, None
+            if health.get('supervisor_pid') != pid or health.get('source_digest') != receipt['source_digest']:
+                return result, supervisor
             startup = startup_record(health.get('startup'))
             supervisor = {'pid': pid, 'startup': startup}
             if health.get('ready') is not True or not 0 <= time.time() - health.get('observed_at', 0) <= 15:
@@ -740,9 +746,10 @@ class Operations:
         the supervisor's own: STARTUP_STEP_SILENCE without one, the whole
         start's limit while the agent runtime starts, STARTUP_STEPS_TIMEOUT in
         all. The first supervisor that reports a step is the one followed;
-        once it is gone without readiness the wait is the one a start without
-        steps has, so a unit that fails and is started again by its manager
-        does not hold this command.
+        once its manager runs it no more without readiness the wait is the
+        one a start without steps has, so a unit that fails and is started
+        again by its manager does not hold this command. A look that cannot
+        read the supervisor's record says nothing of it and ends nothing.
         """
         # Verify an existing receipt before executing checks or touching a unit.
         if self.path.exists() or self.path.is_symlink():
@@ -769,7 +776,8 @@ class Operations:
                 followed = supervisor['pid']
             if followed is not None:
                 if supervisor is None or supervisor['pid'] != followed:
-                    # It ended without readiness: the wait a start without steps has.
+                    # Its manager runs it no more: it ended without readiness,
+                    # and the wait is the one a start without steps has.
                     deadline = unfollowed
                 elif startup is not None and startup != record:
                     if progress is not None and (record is None or record['steps'] != startup['steps']):
@@ -777,6 +785,8 @@ class Operations:
                     record = startup
                     deadline = max(unfollowed, limit if startup['waiting'] == 'runtime'
                                    else min(time.monotonic() + STARTUP_STEP_SILENCE + 10, limit))
+                # A look that read nothing of it, or nothing new, is no news:
+                # the wait stays as its last record left it.
             time.sleep(1)
         raise DestinationError('The service has not reported verified native readiness. Its owned unit remains available for status or stop.'
                                + ('' if record is None else ' Its last reported startup step: ' + record['step']))
@@ -1174,8 +1184,15 @@ namespace['receive_archive'](archive, root, sys.argv[2], sys.argv[3])
 
 
 def startup_progress(sentence):
-    """Show one followed startup step beside the command's result, which stays on standard output."""
-    print(sentence, file=sys.stderr, flush=True)
+    """Show one followed startup step beside the command's result, which stays on standard output.
+
+    A step that cannot be shown, because nobody reads the command's error
+    output any more, ends nothing: the wait and the result are what they were.
+    """
+    try:
+        print(sentence, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def main():

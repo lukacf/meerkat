@@ -102,14 +102,26 @@ them.
     failed to start. A host whose C library cannot be told is not refused,
     and an `rkat` on `PATH` is still used through its `rpc` subcommand.
 
-  The release's digest stamp now reads each `rkat-rpc` archive with the SDKs'
-  own reader, so a release cannot pin an archive an SDK would refuse; the two
-  SDK suites and the stamp's test reach one verdict on each archive of
-  `sdks/test-fixtures/release-archives`. The SDK suites run on Linux in CI;
-  the dispatch-only workflow `sdk-installer-rows.yml` runs the installer rows
-  on Windows and macOS. The deploying guide's container example and the
-  quickstart's manual download now check the archive before unpacking it and
-  take only its one binary.
+  A release now keeps an archive the SDKs refuse from being published. A
+  published archive is never replaced and an SDK package pins its digest, so
+  such an archive could never be installed by an SDK of its version. Each
+  release build job reads every archive it packs with the SDKs' own reader,
+  in the step that packs it and before the archive is attested or uploaded
+  (`scripts/check-release-archive-shape`), and fails on an extra member or an
+  extension header. The jobs that can pack on a macOS runner pack through
+  `scripts/release-pack-archive`: plain ustar, and no AppleDouble member,
+  which the macOS tar writes beside a file that carries an extended
+  attribute. The digest stamp reads each `rkat-rpc` archive through the same
+  check, so a release cannot pin an archive an SDK would refuse. The two SDK
+  suites and the stamp's test reach one verdict on each archive of
+  `sdks/test-fixtures/release-archives`, and the archives 0.9.22 published
+  pass the check (the 14 that were read: every binary for three targets,
+  `rkat-rpc` for all five). The SDK suites run on Linux in CI; the
+  dispatch-only workflow `sdk-installer-rows.yml` runs the installer rows on
+  Windows and macOS, and on macOS the release's packing over a file that
+  carries an extended attribute. The deploying guide's container example and
+  the quickstart's manual download now check the archive before unpacking it
+  and take only its one binary.
 
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.

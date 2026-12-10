@@ -534,8 +534,13 @@ rename into the cache and the removal of the staging directory differ on the
 other two. The rows download nothing from a release and run no released
 binary: they serve the archives of `sdks/test-fixtures/release-archives`,
 which the release's digest stamp test
-(`scripts/test_release_stamp_sdk_binary_digests.py`) reads as well. No gate
-reads this workflow's result.
+(`scripts/test_release_stamp_sdk_binary_digests.py`) reads as well. On
+`macos-15` the workflow also runs the release's packing where the release
+runs it: it packs a file that carries an extended attribute with
+`scripts/release-pack-archive`, reads the archive back with
+`scripts/check-release-archive-shape`, and reports in a notice what the plain
+`tar` command packed from the same file. No gate reads this workflow's
+result.
 
 What runs where (`pull_request` is budgeted; `push: main` is not; a push to a
 `release/**` integration branch runs the same push-only lanes as `main`, so

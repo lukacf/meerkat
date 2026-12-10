@@ -309,6 +309,37 @@ so the check fails the rebuilt binaries; on the GitHub-hosted backend the
 rebuilt binaries are built with Cargo and are not linked that way. Whether
 the check then passes there is not established.
 
+Every archive is read back before it leaves the job that packs it. A
+published archive is never replaced, and the Python and TypeScript SDK
+packages of its version pin its digest; the SDKs install only from an archive
+that holds the one binary at its root and nothing else (see
+[SDK Bootstrap](#sdk-bootstrap)). An archive with a second member or an
+extension header would therefore be published and could never be installed by
+an SDK of its version. Three things keep that from happening, in this order:
+
+- The two jobs whose packing step can run on a macOS runner (the
+  GitHub-hosted backend's matrix job and its Intel macOS job) pack through
+  `scripts/release-pack-archive`: plain ustar, which has no room for a pax or
+  GNU extension header, and no AppleDouble member, which the macOS tar
+  otherwise writes beside a file that carries an extended attribute. The
+  BuildBuddy lanes pack on Linux, and the Windows archives are zipped on
+  Linux inside the cross-build action.
+- Each build job runs `scripts/check-release-archive-shape` on every archive
+  in the step that packs it, before the archive is stamped with its source
+  commit, attested or uploaded. The script reads the archive with the SDKs'
+  own reader and fails the job on anything but the one binary the asset is
+  named for. The Windows archives are read back inside the action.
+- The digest stamp refuses to pin an archive that reader refuses (below).
+
+Each job runs both scripts from its checkout of the workflow's own commit,
+which lists them and the reader, so an asset recovery of an earlier tag packs
+and checks the same way. `make release-doctor` checks these lines (check
+`archive-shape`), and the stamp's self-test runs each job's commands in a
+directory that holds exactly what the job checks out. What the macOS tar
+packs is shown only on a macOS runner: `sdk-installer-rows.yml` packs a file
+that carries an extended attribute there and reads it back, and reports what
+the plain command packed.
+
 ## Homebrew Tap
 
 The featured CLI install path is the Homebrew tap:
@@ -357,11 +388,15 @@ archives against it, verifies each archive's build attestation
 subject that names the exact asset, version included, with the archive's
 sha256; up to three attempts per archive), takes the digest of the binary
 inside each verified archive, and stamps both SDKs. It reads each archive
-with the SDKs' own reader (`sdks/python/meerkat/_release_archive.py`), so it
-refuses exactly what an SDK would refuse after downloading it: an archive
-that holds anything but the one `rkat-rpc` binary at its root (a second or
-nested member, a link, an extension header), or a binary over the SDKs' 1 GiB
-cap. It also refuses an incomplete
+through `scripts/check-release-archive-shape`, the check the build jobs run,
+which uses the SDKs' own reader (`sdks/python/meerkat/_release_archive.py`),
+so it refuses exactly what an SDK would refuse after downloading it: an
+archive that holds anything but the one `rkat-rpc` binary at its root (a
+second or nested member, a link, an extension header), or a binary over the
+SDKs' 1 GiB cap. By then the archive is published, so this refusal is the
+last of the three defences described under
+[Binary Artifacts](#binary-artifacts), not the first. It also refuses an
+incomplete
 manifest, an archive that does not re-hash, carries no attestation that
 passes or exceeds the SDKs' 256 MiB download cap, and SDK packages of
 another version; nothing is stamped then and neither package publishes.

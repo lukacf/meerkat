@@ -61,3 +61,31 @@ jobs:
           npm install --ignore-scripts
           npm run build
           node --test tests/binary_integrity.test.js tests/release_archive.test.js
+      # The release packs its macOS archives on runners of this image. Beside
+      # a file that carries an extended attribute the system tar writes an
+      # AppleDouble member, which the SDKs refuse. The release packs through
+      # scripts/release-pack-archive and reads each archive back with
+      # scripts/check-release-archive-shape; this step runs the two here, on
+      # such a file, and reports what the plain command would have packed.
+      - name: Release packing on macOS
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          mkdir -p "${work}/stage" "${work}/plain" "${work}/dist"
+          printf 'packed on a macOS runner\n' > "${work}/stage/rkat-rpc"
+          chmod 755 "${work}/stage/rkat-rpc"
+          xattr -w com.example.release-row "an extended attribute" "${work}/stage/rkat-rpc"
+          xattr -l "${work}/stage/rkat-rpc"
+          asset="rkat-rpc-0.0.0-aarch64-apple-darwin.tar.gz"
+          tar -czf "${work}/plain/${asset}" -C "${work}/stage" rkat-rpc
+          members="$(tar -tzf "${work}/plain/${asset}" | tr '\n' ' ')"
+          if python3 scripts/check-release-archive-shape "${work}/plain/${asset}"; then
+            echo "::notice::plain tar on this image packed an archive the SDKs install from (members: ${members})"
+          else
+            echo "::notice::plain tar on this image packed an archive the SDKs refuse (members: ${members})"
+          fi
+          scripts/release-pack-archive "${work}/dist/${asset}" "${work}/stage" rkat-rpc
+          echo "release-pack-archive packed: $(tar -tzf "${work}/dist/${asset}" | tr '\n' ' ')"
+          python3 scripts/check-release-archive-shape "${work}/dist/${asset}"

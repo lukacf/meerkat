@@ -8,8 +8,36 @@
     "model_sha256": "a0e1e2ef8b519611715cff1a5f7f8778dc0db87dadddabbaced04e0ad844fe3a",
     "config_sha256": "1a84bc1fa295a9df7173dc48aac037ccccd75245b5d14143330a6421299264ff",
     "incoming_companion_sha256": "1c10a6ff89bf21d5677742b311058eee72bb48f9e10ee74ac7821e270e62186d",
-    "output_companion_sha256": "f9df31c2421bcc98660a7273ce38b523350cc57b9124ae07616375785f34063a",
+    "output_companion_sha256": "4d49dc341c69cc7daf4f6a37217ef382eeaa25682e6423dfd1fdec79fed02457",
     "admitted_transitions": {
+      "CensusCreating": [
+        "InputSamples_Census_begin"
+      ],
+      "CensusGone": [
+        "InputSamples_Census_begin"
+      ],
+      "CensusHeld": [
+        "InputSamples_Census_begin"
+      ],
+      "CensusLoading": [
+        "InputSamples_Census_begin"
+      ],
+      "CensusManaged": [
+        "InputSamples_Census_begin"
+      ],
+      "CensusQuarantined": [
+        "InputSamples_Census_begin"
+      ],
+      "CensusRetrying": [
+        "InputSamples_Census_begin"
+      ],
+      "CensusUnloading": [
+        "InputSamples_Census_begin"
+      ],
+      "DeclareCreating": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
       "DeclareDormant": [
         "BOOLEAN",
         "InputSamples_Declare_begin"
@@ -22,8 +50,64 @@
         "BOOLEAN",
         "InputSamples_Declare_begin"
       ],
+      "DeclareGone": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareHeld": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareLoading": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareManaged": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareQuarantined": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareRetrying": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareUnloading": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "ReadStopCreating": [
+        "BOOLEAN"
+      ],
       "ReadStopDormantKnown": [
         "BOOLEAN"
+      ],
+      "ReadStopGone": [
+        "BOOLEAN"
+      ],
+      "ReadStopHeld": [
+        "BOOLEAN"
+      ],
+      "ReadStopLoading": [
+        "BOOLEAN"
+      ],
+      "ReadStopManaged": [
+        "BOOLEAN"
+      ],
+      "ReadStopQuarantined": [
+        "BOOLEAN"
+      ],
+      "ReadStopRetrying": [
+        "BOOLEAN"
+      ],
+      "ReadStopUnloading": [
+        "BOOLEAN"
+      ],
+      "RegisterCreating": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
       ],
       "RegisterDormant": [
         "BOOLEAN",
@@ -34,6 +118,18 @@
         "InputSamples_Register_begin"
       ],
       "RegisterDormantLaunchOwned": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterGone": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterHeld": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterLoading": [
         "BOOLEAN",
         "InputSamples_Register_begin"
       ],
@@ -61,7 +157,35 @@
         "BOOLEAN",
         "InputSamples_Register_begin"
       ],
+      "RegisterQuarantined": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterRetrying": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterUnloading": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "ReleaseHeldCreating": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldDormant": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldGone": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
       "ReleaseHeldKept": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldLoading": [
         "MobStoreRestoreOutcomeValues",
         "InputSamples_ReleaseHeld_begin"
       ],
@@ -73,6 +197,14 @@
         "MobStoreRestoreOutcomeValues",
         "InputSamples_ReleaseHeld_begin"
       ],
+      "ReleaseHeldQuarantined": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldRetrying": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
       "ReleaseHeldSettled": [
         "MobStoreRestoreOutcomeValues",
         "InputSamples_ReleaseHeld_begin"
@@ -80,6 +212,18 @@
       "ReleaseHeldSettledDeclared": [
         "MobStoreRestoreOutcomeValues",
         "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldUnloading": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldWhileManaged": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "RequestCreateCreating": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
       ],
       "RequestCreateDormant": [
         "BOOLEAN",
@@ -112,6 +256,38 @@
       "RequestCreateDormantNotDeclared": [
         "BOOLEAN",
         "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateGone": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateHeld": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateLoading": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateManaged": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateQuarantined": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateRetrying": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateUnloading": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestLoadCreating": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
       ],
       "RequestLoadDormant": [
         "MobStoreLoadTriggerValues",
@@ -149,6 +325,58 @@
         "MobStoreLoadTriggerValues",
         "InputSamples_RequestLoad_begin"
       ],
+      "RequestLoadGone": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadHeld": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadLoading": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadManaged": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadQuarantined": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadRetrying": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadUnloading": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestRetryCreating": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryDormant": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryGone": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryHeld": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryLoading": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryManaged": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
       "RequestRetryQuarantined": [
         "MobStoreRetryTriggerValues",
         "InputSamples_RequestRetry_begin"
@@ -165,7 +393,19 @@
         "MobStoreRetryTriggerValues",
         "InputSamples_RequestRetry_begin"
       ],
+      "RequestRetryRetrying": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryUnloading": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
       "ResolveCreateCreatedDeclared": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateDormant": [
         "MobStoreCreateOutcomeValues",
         "BOOLEAN"
       ],
@@ -177,7 +417,47 @@
         "MobStoreCreateOutcomeValues",
         "BOOLEAN"
       ],
+      "ResolveCreateGone": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateHeld": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateLoading": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateManaged": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateQuarantined": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateRetrying": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateUnloading": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveLoadCreating": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadDormant": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
       "ResolveLoadFailed": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadGone": [
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
       ],
@@ -189,6 +469,14 @@
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
       ],
+      "ResolveLoadQuarantined": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadRetrying": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
       "ResolveLoadSettled": [
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
@@ -197,7 +485,31 @@
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
       ],
+      "ResolveLoadUnloading": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadWhileHeld": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadWhileManaged": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryCreating": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryDormant": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
       "ResolveRetryFailed": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryGone": [
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
       ],
@@ -205,7 +517,15 @@
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
       ],
+      "ResolveRetryLoading": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
       "ResolveRetryManaged": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryQuarantined": [
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
       ],
@@ -217,11 +537,55 @@
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
       ],
+      "ResolveRetryUnloading": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryWhileHeld": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryWhileManaged": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
       "ResolveUnloadBusy": [
         "MobStoreUnloadOutcomeValues",
         "MobStoreStopValues"
       ],
       "ResolveUnloadClosed": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadCreating": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadDormant": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadGone": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadHeld": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadLoading": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadQuarantined": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadRetrying": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadWhileManaged": [
         "MobStoreUnloadOutcomeValues",
         "MobStoreStopValues"
       ]
@@ -243,6 +607,34 @@
       "cfg:MobStoreUnloadOutcomeValues": "{\"Closed\", \"Busy\"}"
     },
     "binding_orders": {
+      "CensusCreating": [
+        "begin"
+      ],
+      "CensusGone": [
+        "begin"
+      ],
+      "CensusHeld": [
+        "begin"
+      ],
+      "CensusLoading": [
+        "begin"
+      ],
+      "CensusManaged": [
+        "begin"
+      ],
+      "CensusQuarantined": [
+        "begin"
+      ],
+      "CensusRetrying": [
+        "begin"
+      ],
+      "CensusUnloading": [
+        "begin"
+      ],
+      "DeclareCreating": [
+        "vacant",
+        "begin"
+      ],
       "DeclareDormant": [
         "begin",
         "vacant"
@@ -255,8 +647,64 @@
         "vacant",
         "begin"
       ],
+      "DeclareGone": [
+        "vacant",
+        "begin"
+      ],
+      "DeclareHeld": [
+        "vacant",
+        "begin"
+      ],
+      "DeclareLoading": [
+        "vacant",
+        "begin"
+      ],
+      "DeclareManaged": [
+        "vacant",
+        "begin"
+      ],
+      "DeclareQuarantined": [
+        "vacant",
+        "begin"
+      ],
+      "DeclareRetrying": [
+        "vacant",
+        "begin"
+      ],
+      "DeclareUnloading": [
+        "vacant",
+        "begin"
+      ],
+      "ReadStopCreating": [
+        "stopped"
+      ],
       "ReadStopDormantKnown": [
         "stopped"
+      ],
+      "ReadStopGone": [
+        "stopped"
+      ],
+      "ReadStopHeld": [
+        "stopped"
+      ],
+      "ReadStopLoading": [
+        "stopped"
+      ],
+      "ReadStopManaged": [
+        "stopped"
+      ],
+      "ReadStopQuarantined": [
+        "stopped"
+      ],
+      "ReadStopRetrying": [
+        "stopped"
+      ],
+      "ReadStopUnloading": [
+        "stopped"
+      ],
+      "RegisterCreating": [
+        "holder_ended",
+        "begin"
       ],
       "RegisterDormant": [
         "begin",
@@ -267,6 +715,18 @@
         "holder_ended"
       ],
       "RegisterDormantLaunchOwned": [
+        "holder_ended",
+        "begin"
+      ],
+      "RegisterGone": [
+        "holder_ended",
+        "begin"
+      ],
+      "RegisterHeld": [
+        "holder_ended",
+        "begin"
+      ],
+      "RegisterLoading": [
         "holder_ended",
         "begin"
       ],
@@ -291,7 +751,35 @@
         "holder_ended",
         "begin"
       ],
+      "RegisterQuarantined": [
+        "holder_ended",
+        "begin"
+      ],
+      "RegisterRetrying": [
+        "holder_ended",
+        "begin"
+      ],
+      "RegisterUnloading": [
+        "holder_ended",
+        "begin"
+      ],
+      "ReleaseHeldCreating": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldDormant": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldGone": [
+        "outcome",
+        "begin"
+      ],
       "ReleaseHeldKept": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldLoading": [
         "outcome",
         "begin"
       ],
@@ -303,12 +791,32 @@
         "outcome",
         "begin"
       ],
+      "ReleaseHeldQuarantined": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldRetrying": [
+        "outcome",
+        "begin"
+      ],
       "ReleaseHeldSettled": [
         "outcome",
         "begin"
       ],
       "ReleaseHeldSettledDeclared": [
         "outcome",
+        "begin"
+      ],
+      "ReleaseHeldUnloading": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldWhileManaged": [
+        "outcome",
+        "begin"
+      ],
+      "RequestCreateCreating": [
+        "launch",
         "begin"
       ],
       "RequestCreateDormant": [
@@ -333,6 +841,38 @@
         "begin"
       ],
       "RequestCreateDormantNotDeclared": [
+        "begin"
+      ],
+      "RequestCreateGone": [
+        "launch",
+        "begin"
+      ],
+      "RequestCreateHeld": [
+        "launch",
+        "begin"
+      ],
+      "RequestCreateLoading": [
+        "launch",
+        "begin"
+      ],
+      "RequestCreateManaged": [
+        "launch",
+        "begin"
+      ],
+      "RequestCreateQuarantined": [
+        "launch",
+        "begin"
+      ],
+      "RequestCreateRetrying": [
+        "launch",
+        "begin"
+      ],
+      "RequestCreateUnloading": [
+        "launch",
+        "begin"
+      ],
+      "RequestLoadCreating": [
+        "trigger",
         "begin"
       ],
       "RequestLoadDormant": [
@@ -371,6 +911,58 @@
         "trigger",
         "begin"
       ],
+      "RequestLoadGone": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadHeld": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadLoading": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadManaged": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadQuarantined": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadRetrying": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadUnloading": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryCreating": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryDormant": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryGone": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryHeld": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryLoading": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryManaged": [
+        "trigger",
+        "begin"
+      ],
       "RequestRetryQuarantined": [
         "trigger",
         "begin"
@@ -387,7 +979,19 @@
         "trigger",
         "begin"
       ],
+      "RequestRetryRetrying": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryUnloading": [
+        "trigger",
+        "begin"
+      ],
       "ResolveCreateCreatedDeclared": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateDormant": [
         "outcome",
         "in_memory"
       ],
@@ -399,7 +1003,47 @@
         "outcome",
         "in_memory"
       ],
+      "ResolveCreateGone": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateHeld": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateLoading": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateManaged": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateQuarantined": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateRetrying": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateUnloading": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveLoadCreating": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadDormant": [
+        "outcome",
+        "class"
+      ],
       "ResolveLoadFailed": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadGone": [
         "outcome",
         "class"
       ],
@@ -411,6 +1055,14 @@
         "outcome",
         "class"
       ],
+      "ResolveLoadQuarantined": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadRetrying": [
+        "outcome",
+        "class"
+      ],
       "ResolveLoadSettled": [
         "outcome",
         "class"
@@ -419,7 +1071,31 @@
         "outcome",
         "class"
       ],
+      "ResolveLoadUnloading": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadWhileHeld": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadWhileManaged": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryCreating": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryDormant": [
+        "outcome",
+        "class"
+      ],
       "ResolveRetryFailed": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryGone": [
         "outcome",
         "class"
       ],
@@ -427,7 +1103,15 @@
         "outcome",
         "class"
       ],
+      "ResolveRetryLoading": [
+        "outcome",
+        "class"
+      ],
       "ResolveRetryManaged": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryQuarantined": [
         "outcome",
         "class"
       ],
@@ -439,11 +1123,463 @@
         "outcome",
         "class"
       ],
+      "ResolveRetryUnloading": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryWhileHeld": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryWhileManaged": [
+        "outcome",
+        "class"
+      ],
       "ResolveUnloadBusy": [
         "outcome",
         "stop"
       ],
       "ResolveUnloadClosed": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadCreating": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadDormant": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadGone": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadHeld": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadLoading": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadQuarantined": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadRetrying": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadWhileManaged": [
+        "outcome",
+        "stop"
+      ]
+    },
+    "dead_bindings": {
+      "CensusCreating": [
+        "begin"
+      ],
+      "CensusGone": [
+        "begin"
+      ],
+      "CensusHeld": [
+        "begin"
+      ],
+      "CensusLoading": [
+        "begin"
+      ],
+      "CensusManaged": [
+        "begin"
+      ],
+      "CensusQuarantined": [
+        "begin"
+      ],
+      "CensusRetrying": [
+        "begin"
+      ],
+      "CensusUnloading": [
+        "begin"
+      ],
+      "DeclareCreating": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareDormantBeginNotAhead": [
+        "vacant"
+      ],
+      "DeclareDormantDeclared": [
+        "vacant"
+      ],
+      "DeclareGone": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareHeld": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareLoading": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareManaged": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareQuarantined": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareRetrying": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareUnloading": [
+        "begin",
+        "vacant"
+      ],
+      "ReadStopCreating": [
+        "stopped"
+      ],
+      "ReadStopGone": [
+        "stopped"
+      ],
+      "ReadStopHeld": [
+        "stopped"
+      ],
+      "ReadStopLoading": [
+        "stopped"
+      ],
+      "ReadStopManaged": [
+        "stopped"
+      ],
+      "ReadStopQuarantined": [
+        "stopped"
+      ],
+      "ReadStopRetrying": [
+        "stopped"
+      ],
+      "ReadStopUnloading": [
+        "stopped"
+      ],
+      "RegisterCreating": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterDormant": [
+        "holder_ended"
+      ],
+      "RegisterDormantBeginNotAhead": [
+        "holder_ended"
+      ],
+      "RegisterDormantLaunchOwned": [
+        "holder_ended"
+      ],
+      "RegisterGone": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterHeld": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterLoading": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterQuarantined": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterRetrying": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterUnloading": [
+        "begin",
+        "holder_ended"
+      ],
+      "ReleaseHeldCreating": [
+        "begin",
+        "outcome"
+      ],
+      "ReleaseHeldDormant": [
+        "begin",
+        "outcome"
+      ],
+      "ReleaseHeldGone": [
+        "begin",
+        "outcome"
+      ],
+      "ReleaseHeldLoading": [
+        "begin",
+        "outcome"
+      ],
+      "ReleaseHeldQuarantined": [
+        "begin",
+        "outcome"
+      ],
+      "ReleaseHeldRetrying": [
+        "begin",
+        "outcome"
+      ],
+      "ReleaseHeldUnloading": [
+        "begin",
+        "outcome"
+      ],
+      "ReleaseHeldWhileManaged": [
+        "begin",
+        "outcome"
+      ],
+      "RequestCreateCreating": [
+        "begin",
+        "launch"
+      ],
+      "RequestCreateGone": [
+        "begin",
+        "launch"
+      ],
+      "RequestCreateHeld": [
+        "begin",
+        "launch"
+      ],
+      "RequestCreateLoading": [
+        "begin",
+        "launch"
+      ],
+      "RequestCreateManaged": [
+        "begin",
+        "launch"
+      ],
+      "RequestCreateQuarantined": [
+        "begin",
+        "launch"
+      ],
+      "RequestCreateRetrying": [
+        "begin",
+        "launch"
+      ],
+      "RequestCreateUnloading": [
+        "begin",
+        "launch"
+      ],
+      "RequestLoadCreating": [
+        "begin",
+        "trigger"
+      ],
+      "RequestLoadGone": [
+        "begin",
+        "trigger"
+      ],
+      "RequestLoadHeld": [
+        "begin",
+        "trigger"
+      ],
+      "RequestLoadLoading": [
+        "begin",
+        "trigger"
+      ],
+      "RequestLoadManaged": [
+        "begin",
+        "trigger"
+      ],
+      "RequestLoadQuarantined": [
+        "begin",
+        "trigger"
+      ],
+      "RequestLoadRetrying": [
+        "begin",
+        "trigger"
+      ],
+      "RequestLoadUnloading": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryCreating": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryDormant": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryGone": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryHeld": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryLoading": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryManaged": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryRetrying": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryUnloading": [
+        "begin",
+        "trigger"
+      ],
+      "ResolveCreateDormant": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveCreateGone": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveCreateHeld": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveCreateLoading": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveCreateManaged": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveCreateQuarantined": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveCreateRetrying": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveCreateUnloading": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveLoadCreating": [
+        "class",
+        "outcome"
+      ],
+      "ResolveLoadDormant": [
+        "class",
+        "outcome"
+      ],
+      "ResolveLoadGone": [
+        "class",
+        "outcome"
+      ],
+      "ResolveLoadHeld": [
+        "class"
+      ],
+      "ResolveLoadManaged": [
+        "class"
+      ],
+      "ResolveLoadQuarantined": [
+        "class",
+        "outcome"
+      ],
+      "ResolveLoadRetrying": [
+        "class",
+        "outcome"
+      ],
+      "ResolveLoadSettled": [
+        "class"
+      ],
+      "ResolveLoadSettledDeclared": [
+        "class"
+      ],
+      "ResolveLoadUnloading": [
+        "class",
+        "outcome"
+      ],
+      "ResolveLoadWhileHeld": [
+        "class",
+        "outcome"
+      ],
+      "ResolveLoadWhileManaged": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetryCreating": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetryDormant": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetryGone": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetryHeld": [
+        "class"
+      ],
+      "ResolveRetryLoading": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetryManaged": [
+        "class"
+      ],
+      "ResolveRetryQuarantined": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetrySettled": [
+        "class"
+      ],
+      "ResolveRetrySettledDeclared": [
+        "class"
+      ],
+      "ResolveRetryUnloading": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetryWhileHeld": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetryWhileManaged": [
+        "class",
+        "outcome"
+      ],
+      "ResolveUnloadBusy": [
+        "stop"
+      ],
+      "ResolveUnloadCreating": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadDormant": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadGone": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadHeld": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadLoading": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadQuarantined": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadRetrying": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadWhileManaged": [
         "outcome",
         "stop"
       ]
@@ -456,8 +1592,36 @@
     "model_sha256": "a0e1e2ef8b519611715cff1a5f7f8778dc0db87dadddabbaced04e0ad844fe3a",
     "config_sha256": "c861a0c840a208a29a4a701035d34493248c0ae6752b6ef08ae238f3a2181031",
     "incoming_companion_sha256": "1c10a6ff89bf21d5677742b311058eee72bb48f9e10ee74ac7821e270e62186d",
-    "output_companion_sha256": "f9df31c2421bcc98660a7273ce38b523350cc57b9124ae07616375785f34063a",
+    "output_companion_sha256": "4d49dc341c69cc7daf4f6a37217ef382eeaa25682e6423dfd1fdec79fed02457",
     "admitted_transitions": {
+      "CensusCreating": [
+        "InputSamples_Census_begin"
+      ],
+      "CensusGone": [
+        "InputSamples_Census_begin"
+      ],
+      "CensusHeld": [
+        "InputSamples_Census_begin"
+      ],
+      "CensusLoading": [
+        "InputSamples_Census_begin"
+      ],
+      "CensusManaged": [
+        "InputSamples_Census_begin"
+      ],
+      "CensusQuarantined": [
+        "InputSamples_Census_begin"
+      ],
+      "CensusRetrying": [
+        "InputSamples_Census_begin"
+      ],
+      "CensusUnloading": [
+        "InputSamples_Census_begin"
+      ],
+      "DeclareCreating": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
       "DeclareDormant": [
         "BOOLEAN",
         "InputSamples_Declare_begin"
@@ -470,8 +1634,64 @@
         "BOOLEAN",
         "InputSamples_Declare_begin"
       ],
+      "DeclareGone": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareHeld": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareLoading": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareManaged": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareQuarantined": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareRetrying": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "DeclareUnloading": [
+        "BOOLEAN",
+        "InputSamples_Declare_begin"
+      ],
+      "ReadStopCreating": [
+        "BOOLEAN"
+      ],
       "ReadStopDormantKnown": [
         "BOOLEAN"
+      ],
+      "ReadStopGone": [
+        "BOOLEAN"
+      ],
+      "ReadStopHeld": [
+        "BOOLEAN"
+      ],
+      "ReadStopLoading": [
+        "BOOLEAN"
+      ],
+      "ReadStopManaged": [
+        "BOOLEAN"
+      ],
+      "ReadStopQuarantined": [
+        "BOOLEAN"
+      ],
+      "ReadStopRetrying": [
+        "BOOLEAN"
+      ],
+      "ReadStopUnloading": [
+        "BOOLEAN"
+      ],
+      "RegisterCreating": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
       ],
       "RegisterDormant": [
         "BOOLEAN",
@@ -482,6 +1702,18 @@
         "InputSamples_Register_begin"
       ],
       "RegisterDormantLaunchOwned": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterGone": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterHeld": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterLoading": [
         "BOOLEAN",
         "InputSamples_Register_begin"
       ],
@@ -509,7 +1741,35 @@
         "BOOLEAN",
         "InputSamples_Register_begin"
       ],
+      "RegisterQuarantined": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterRetrying": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "RegisterUnloading": [
+        "BOOLEAN",
+        "InputSamples_Register_begin"
+      ],
+      "ReleaseHeldCreating": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldDormant": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldGone": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
       "ReleaseHeldKept": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldLoading": [
         "MobStoreRestoreOutcomeValues",
         "InputSamples_ReleaseHeld_begin"
       ],
@@ -521,6 +1781,14 @@
         "MobStoreRestoreOutcomeValues",
         "InputSamples_ReleaseHeld_begin"
       ],
+      "ReleaseHeldQuarantined": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldRetrying": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
       "ReleaseHeldSettled": [
         "MobStoreRestoreOutcomeValues",
         "InputSamples_ReleaseHeld_begin"
@@ -528,6 +1796,18 @@
       "ReleaseHeldSettledDeclared": [
         "MobStoreRestoreOutcomeValues",
         "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldUnloading": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "ReleaseHeldWhileManaged": [
+        "MobStoreRestoreOutcomeValues",
+        "InputSamples_ReleaseHeld_begin"
+      ],
+      "RequestCreateCreating": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
       ],
       "RequestCreateDormant": [
         "BOOLEAN",
@@ -560,6 +1840,38 @@
       "RequestCreateDormantNotDeclared": [
         "BOOLEAN",
         "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateGone": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateHeld": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateLoading": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateManaged": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateQuarantined": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateRetrying": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestCreateUnloading": [
+        "BOOLEAN",
+        "InputSamples_RequestCreate_begin"
+      ],
+      "RequestLoadCreating": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
       ],
       "RequestLoadDormant": [
         "MobStoreLoadTriggerValues",
@@ -597,6 +1909,58 @@
         "MobStoreLoadTriggerValues",
         "InputSamples_RequestLoad_begin"
       ],
+      "RequestLoadGone": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadHeld": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadLoading": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadManaged": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadQuarantined": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadRetrying": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestLoadUnloading": [
+        "MobStoreLoadTriggerValues",
+        "InputSamples_RequestLoad_begin"
+      ],
+      "RequestRetryCreating": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryDormant": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryGone": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryHeld": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryLoading": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryManaged": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
       "RequestRetryQuarantined": [
         "MobStoreRetryTriggerValues",
         "InputSamples_RequestRetry_begin"
@@ -613,7 +1977,19 @@
         "MobStoreRetryTriggerValues",
         "InputSamples_RequestRetry_begin"
       ],
+      "RequestRetryRetrying": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
+      "RequestRetryUnloading": [
+        "MobStoreRetryTriggerValues",
+        "InputSamples_RequestRetry_begin"
+      ],
       "ResolveCreateCreatedDeclared": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateDormant": [
         "MobStoreCreateOutcomeValues",
         "BOOLEAN"
       ],
@@ -625,7 +2001,47 @@
         "MobStoreCreateOutcomeValues",
         "BOOLEAN"
       ],
+      "ResolveCreateGone": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateHeld": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateLoading": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateManaged": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateQuarantined": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateRetrying": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveCreateUnloading": [
+        "MobStoreCreateOutcomeValues",
+        "BOOLEAN"
+      ],
+      "ResolveLoadCreating": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadDormant": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
       "ResolveLoadFailed": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadGone": [
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
       ],
@@ -637,6 +2053,14 @@
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
       ],
+      "ResolveLoadQuarantined": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadRetrying": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
       "ResolveLoadSettled": [
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
@@ -645,7 +2069,31 @@
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
       ],
+      "ResolveLoadUnloading": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadWhileHeld": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveLoadWhileManaged": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryCreating": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryDormant": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
       "ResolveRetryFailed": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryGone": [
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
       ],
@@ -653,7 +2101,15 @@
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
       ],
+      "ResolveRetryLoading": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
       "ResolveRetryManaged": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryQuarantined": [
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
       ],
@@ -665,11 +2121,55 @@
         "MobStoreRestoreOutcomeValues",
         "MobQuarantineClassValues"
       ],
+      "ResolveRetryUnloading": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryWhileHeld": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
+      "ResolveRetryWhileManaged": [
+        "MobStoreRestoreOutcomeValues",
+        "MobQuarantineClassValues"
+      ],
       "ResolveUnloadBusy": [
         "MobStoreUnloadOutcomeValues",
         "MobStoreStopValues"
       ],
       "ResolveUnloadClosed": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadCreating": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadDormant": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadGone": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadHeld": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadLoading": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadQuarantined": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadRetrying": [
+        "MobStoreUnloadOutcomeValues",
+        "MobStoreStopValues"
+      ],
+      "ResolveUnloadWhileManaged": [
         "MobStoreUnloadOutcomeValues",
         "MobStoreStopValues"
       ]
@@ -691,6 +2191,34 @@
       "cfg:MobStoreUnloadOutcomeValues": "{\"Closed\", \"Busy\"}"
     },
     "binding_orders": {
+      "CensusCreating": [
+        "begin"
+      ],
+      "CensusGone": [
+        "begin"
+      ],
+      "CensusHeld": [
+        "begin"
+      ],
+      "CensusLoading": [
+        "begin"
+      ],
+      "CensusManaged": [
+        "begin"
+      ],
+      "CensusQuarantined": [
+        "begin"
+      ],
+      "CensusRetrying": [
+        "begin"
+      ],
+      "CensusUnloading": [
+        "begin"
+      ],
+      "DeclareCreating": [
+        "vacant",
+        "begin"
+      ],
       "DeclareDormant": [
         "begin",
         "vacant"
@@ -703,8 +2231,64 @@
         "vacant",
         "begin"
       ],
+      "DeclareGone": [
+        "vacant",
+        "begin"
+      ],
+      "DeclareHeld": [
+        "vacant",
+        "begin"
+      ],
+      "DeclareLoading": [
+        "vacant",
+        "begin"
+      ],
+      "DeclareManaged": [
+        "vacant",
+        "begin"
+      ],
+      "DeclareQuarantined": [
+        "vacant",
+        "begin"
+      ],
+      "DeclareRetrying": [
+        "vacant",
+        "begin"
+      ],
+      "DeclareUnloading": [
+        "vacant",
+        "begin"
+      ],
+      "ReadStopCreating": [
+        "stopped"
+      ],
       "ReadStopDormantKnown": [
         "stopped"
+      ],
+      "ReadStopGone": [
+        "stopped"
+      ],
+      "ReadStopHeld": [
+        "stopped"
+      ],
+      "ReadStopLoading": [
+        "stopped"
+      ],
+      "ReadStopManaged": [
+        "stopped"
+      ],
+      "ReadStopQuarantined": [
+        "stopped"
+      ],
+      "ReadStopRetrying": [
+        "stopped"
+      ],
+      "ReadStopUnloading": [
+        "stopped"
+      ],
+      "RegisterCreating": [
+        "holder_ended",
+        "begin"
       ],
       "RegisterDormant": [
         "begin",
@@ -715,6 +2299,18 @@
         "holder_ended"
       ],
       "RegisterDormantLaunchOwned": [
+        "holder_ended",
+        "begin"
+      ],
+      "RegisterGone": [
+        "holder_ended",
+        "begin"
+      ],
+      "RegisterHeld": [
+        "holder_ended",
+        "begin"
+      ],
+      "RegisterLoading": [
         "holder_ended",
         "begin"
       ],
@@ -739,7 +2335,35 @@
         "holder_ended",
         "begin"
       ],
+      "RegisterQuarantined": [
+        "holder_ended",
+        "begin"
+      ],
+      "RegisterRetrying": [
+        "holder_ended",
+        "begin"
+      ],
+      "RegisterUnloading": [
+        "holder_ended",
+        "begin"
+      ],
+      "ReleaseHeldCreating": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldDormant": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldGone": [
+        "outcome",
+        "begin"
+      ],
       "ReleaseHeldKept": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldLoading": [
         "outcome",
         "begin"
       ],
@@ -751,12 +2375,32 @@
         "outcome",
         "begin"
       ],
+      "ReleaseHeldQuarantined": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldRetrying": [
+        "outcome",
+        "begin"
+      ],
       "ReleaseHeldSettled": [
         "outcome",
         "begin"
       ],
       "ReleaseHeldSettledDeclared": [
         "outcome",
+        "begin"
+      ],
+      "ReleaseHeldUnloading": [
+        "outcome",
+        "begin"
+      ],
+      "ReleaseHeldWhileManaged": [
+        "outcome",
+        "begin"
+      ],
+      "RequestCreateCreating": [
+        "launch",
         "begin"
       ],
       "RequestCreateDormant": [
@@ -781,6 +2425,38 @@
         "begin"
       ],
       "RequestCreateDormantNotDeclared": [
+        "begin"
+      ],
+      "RequestCreateGone": [
+        "launch",
+        "begin"
+      ],
+      "RequestCreateHeld": [
+        "launch",
+        "begin"
+      ],
+      "RequestCreateLoading": [
+        "launch",
+        "begin"
+      ],
+      "RequestCreateManaged": [
+        "launch",
+        "begin"
+      ],
+      "RequestCreateQuarantined": [
+        "launch",
+        "begin"
+      ],
+      "RequestCreateRetrying": [
+        "launch",
+        "begin"
+      ],
+      "RequestCreateUnloading": [
+        "launch",
+        "begin"
+      ],
+      "RequestLoadCreating": [
+        "trigger",
         "begin"
       ],
       "RequestLoadDormant": [
@@ -819,6 +2495,58 @@
         "trigger",
         "begin"
       ],
+      "RequestLoadGone": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadHeld": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadLoading": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadManaged": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadQuarantined": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadRetrying": [
+        "trigger",
+        "begin"
+      ],
+      "RequestLoadUnloading": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryCreating": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryDormant": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryGone": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryHeld": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryLoading": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryManaged": [
+        "trigger",
+        "begin"
+      ],
       "RequestRetryQuarantined": [
         "trigger",
         "begin"
@@ -835,7 +2563,19 @@
         "trigger",
         "begin"
       ],
+      "RequestRetryRetrying": [
+        "trigger",
+        "begin"
+      ],
+      "RequestRetryUnloading": [
+        "trigger",
+        "begin"
+      ],
       "ResolveCreateCreatedDeclared": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateDormant": [
         "outcome",
         "in_memory"
       ],
@@ -847,7 +2587,47 @@
         "outcome",
         "in_memory"
       ],
+      "ResolveCreateGone": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateHeld": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateLoading": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateManaged": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateQuarantined": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateRetrying": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveCreateUnloading": [
+        "outcome",
+        "in_memory"
+      ],
+      "ResolveLoadCreating": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadDormant": [
+        "outcome",
+        "class"
+      ],
       "ResolveLoadFailed": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadGone": [
         "outcome",
         "class"
       ],
@@ -859,6 +2639,14 @@
         "outcome",
         "class"
       ],
+      "ResolveLoadQuarantined": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadRetrying": [
+        "outcome",
+        "class"
+      ],
       "ResolveLoadSettled": [
         "outcome",
         "class"
@@ -867,7 +2655,31 @@
         "outcome",
         "class"
       ],
+      "ResolveLoadUnloading": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadWhileHeld": [
+        "outcome",
+        "class"
+      ],
+      "ResolveLoadWhileManaged": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryCreating": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryDormant": [
+        "outcome",
+        "class"
+      ],
       "ResolveRetryFailed": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryGone": [
         "outcome",
         "class"
       ],
@@ -875,7 +2687,15 @@
         "outcome",
         "class"
       ],
+      "ResolveRetryLoading": [
+        "outcome",
+        "class"
+      ],
       "ResolveRetryManaged": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryQuarantined": [
         "outcome",
         "class"
       ],
@@ -887,11 +2707,463 @@
         "outcome",
         "class"
       ],
+      "ResolveRetryUnloading": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryWhileHeld": [
+        "outcome",
+        "class"
+      ],
+      "ResolveRetryWhileManaged": [
+        "outcome",
+        "class"
+      ],
       "ResolveUnloadBusy": [
         "outcome",
         "stop"
       ],
       "ResolveUnloadClosed": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadCreating": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadDormant": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadGone": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadHeld": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadLoading": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadQuarantined": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadRetrying": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadWhileManaged": [
+        "outcome",
+        "stop"
+      ]
+    },
+    "dead_bindings": {
+      "CensusCreating": [
+        "begin"
+      ],
+      "CensusGone": [
+        "begin"
+      ],
+      "CensusHeld": [
+        "begin"
+      ],
+      "CensusLoading": [
+        "begin"
+      ],
+      "CensusManaged": [
+        "begin"
+      ],
+      "CensusQuarantined": [
+        "begin"
+      ],
+      "CensusRetrying": [
+        "begin"
+      ],
+      "CensusUnloading": [
+        "begin"
+      ],
+      "DeclareCreating": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareDormantBeginNotAhead": [
+        "vacant"
+      ],
+      "DeclareDormantDeclared": [
+        "vacant"
+      ],
+      "DeclareGone": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareHeld": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareLoading": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareManaged": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareQuarantined": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareRetrying": [
+        "begin",
+        "vacant"
+      ],
+      "DeclareUnloading": [
+        "begin",
+        "vacant"
+      ],
+      "ReadStopCreating": [
+        "stopped"
+      ],
+      "ReadStopGone": [
+        "stopped"
+      ],
+      "ReadStopHeld": [
+        "stopped"
+      ],
+      "ReadStopLoading": [
+        "stopped"
+      ],
+      "ReadStopManaged": [
+        "stopped"
+      ],
+      "ReadStopQuarantined": [
+        "stopped"
+      ],
+      "ReadStopRetrying": [
+        "stopped"
+      ],
+      "ReadStopUnloading": [
+        "stopped"
+      ],
+      "RegisterCreating": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterDormant": [
+        "holder_ended"
+      ],
+      "RegisterDormantBeginNotAhead": [
+        "holder_ended"
+      ],
+      "RegisterDormantLaunchOwned": [
+        "holder_ended"
+      ],
+      "RegisterGone": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterHeld": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterLoading": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterQuarantined": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterRetrying": [
+        "begin",
+        "holder_ended"
+      ],
+      "RegisterUnloading": [
+        "begin",
+        "holder_ended"
+      ],
+      "ReleaseHeldCreating": [
+        "begin",
+        "outcome"
+      ],
+      "ReleaseHeldDormant": [
+        "begin",
+        "outcome"
+      ],
+      "ReleaseHeldGone": [
+        "begin",
+        "outcome"
+      ],
+      "ReleaseHeldLoading": [
+        "begin",
+        "outcome"
+      ],
+      "ReleaseHeldQuarantined": [
+        "begin",
+        "outcome"
+      ],
+      "ReleaseHeldRetrying": [
+        "begin",
+        "outcome"
+      ],
+      "ReleaseHeldUnloading": [
+        "begin",
+        "outcome"
+      ],
+      "ReleaseHeldWhileManaged": [
+        "begin",
+        "outcome"
+      ],
+      "RequestCreateCreating": [
+        "begin",
+        "launch"
+      ],
+      "RequestCreateGone": [
+        "begin",
+        "launch"
+      ],
+      "RequestCreateHeld": [
+        "begin",
+        "launch"
+      ],
+      "RequestCreateLoading": [
+        "begin",
+        "launch"
+      ],
+      "RequestCreateManaged": [
+        "begin",
+        "launch"
+      ],
+      "RequestCreateQuarantined": [
+        "begin",
+        "launch"
+      ],
+      "RequestCreateRetrying": [
+        "begin",
+        "launch"
+      ],
+      "RequestCreateUnloading": [
+        "begin",
+        "launch"
+      ],
+      "RequestLoadCreating": [
+        "begin",
+        "trigger"
+      ],
+      "RequestLoadGone": [
+        "begin",
+        "trigger"
+      ],
+      "RequestLoadHeld": [
+        "begin",
+        "trigger"
+      ],
+      "RequestLoadLoading": [
+        "begin",
+        "trigger"
+      ],
+      "RequestLoadManaged": [
+        "begin",
+        "trigger"
+      ],
+      "RequestLoadQuarantined": [
+        "begin",
+        "trigger"
+      ],
+      "RequestLoadRetrying": [
+        "begin",
+        "trigger"
+      ],
+      "RequestLoadUnloading": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryCreating": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryDormant": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryGone": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryHeld": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryLoading": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryManaged": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryRetrying": [
+        "begin",
+        "trigger"
+      ],
+      "RequestRetryUnloading": [
+        "begin",
+        "trigger"
+      ],
+      "ResolveCreateDormant": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveCreateGone": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveCreateHeld": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveCreateLoading": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveCreateManaged": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveCreateQuarantined": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveCreateRetrying": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveCreateUnloading": [
+        "in_memory",
+        "outcome"
+      ],
+      "ResolveLoadCreating": [
+        "class",
+        "outcome"
+      ],
+      "ResolveLoadDormant": [
+        "class",
+        "outcome"
+      ],
+      "ResolveLoadGone": [
+        "class",
+        "outcome"
+      ],
+      "ResolveLoadHeld": [
+        "class"
+      ],
+      "ResolveLoadManaged": [
+        "class"
+      ],
+      "ResolveLoadQuarantined": [
+        "class",
+        "outcome"
+      ],
+      "ResolveLoadRetrying": [
+        "class",
+        "outcome"
+      ],
+      "ResolveLoadSettled": [
+        "class"
+      ],
+      "ResolveLoadSettledDeclared": [
+        "class"
+      ],
+      "ResolveLoadUnloading": [
+        "class",
+        "outcome"
+      ],
+      "ResolveLoadWhileHeld": [
+        "class",
+        "outcome"
+      ],
+      "ResolveLoadWhileManaged": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetryCreating": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetryDormant": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetryGone": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetryHeld": [
+        "class"
+      ],
+      "ResolveRetryLoading": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetryManaged": [
+        "class"
+      ],
+      "ResolveRetryQuarantined": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetrySettled": [
+        "class"
+      ],
+      "ResolveRetrySettledDeclared": [
+        "class"
+      ],
+      "ResolveRetryUnloading": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetryWhileHeld": [
+        "class",
+        "outcome"
+      ],
+      "ResolveRetryWhileManaged": [
+        "class",
+        "outcome"
+      ],
+      "ResolveUnloadBusy": [
+        "stop"
+      ],
+      "ResolveUnloadCreating": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadDormant": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadGone": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadHeld": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadLoading": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadQuarantined": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadRetrying": [
+        "outcome",
+        "stop"
+      ],
+      "ResolveUnloadWhileManaged": [
         "outcome",
         "stop"
       ]

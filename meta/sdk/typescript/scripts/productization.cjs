@@ -65,6 +65,10 @@ function runGatewayCases() {
       "tests/identities-real-gateway.test.ts",
       "tests/mob-announcements.test.ts",
       "tests/schedule-fire-real-gateway.test.ts",
+      "tests/session-identity-config-root-real-gateway.test.ts",
+      // Three of this file's rows. Its other twelve need an rkat built from
+      // the tree, which this check does not name, and are skipped here.
+      "tests/mob-hosts-real-gateway.test.ts",
     ], {
       cwd: sdk, encoding: "utf8",
       env: { ...env, HOME: home, USERPROFILE: home, TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot },
@@ -143,6 +147,10 @@ function runGatewayCases() {
     "announcement_sources_round_trip",
     "records a declared runnable with no handler as delivery_failed/runtime_rejected",
     "records an undeclared runnable as misfired/target_missing without an SDK callback",
+    "keeps the agent's key pair under the root the builder names",
+    "a mob without hosts lists none",
+    "a bind that reaches no host leaves a requested host that a revoke clears",
+    "a mob this gateway does not serve is refused before any bind",
   ];
   // Match TAP results, not '# Subtest:' headings. A skipped suite, a TODO or
   // a repeated result must not produce a pass receipt, even on exit zero.

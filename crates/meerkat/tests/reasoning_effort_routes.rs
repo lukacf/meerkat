@@ -1700,7 +1700,7 @@ async fn gemini_4_hydrogen_sends_low_to_xhigh_and_refuses_minimal_at_the_build()
         let expected = fixture.resolution(EffortLevel::Xhigh);
         assert_eq!(
             request_reports(&events),
-            [expected.clone()],
+            std::slice::from_ref(&expected),
             "{backend:?}: the request reports the level"
         );
         assert_eq!(

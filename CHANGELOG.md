@@ -97,6 +97,19 @@ them.
   is written. `CompactionConfig`, the compactor's own configuration, and the
   `Compactor` trait are unchanged.
 
+- Behaviour-only (not measured by the gate): a turn that fails because the
+  session refused a tool call's session effect is answered with
+  `data.error.kind` `fatal_failure`, where it was `runtime_apply_failure`
+  (on a realm with SQLite stores the answer carried no turn error at all:
+  see Fixed). The JSON-RPC code stays `-32603`, and the message loses its
+  `agent error: ` prefix. A caller that matched `runtime_apply_failure` for
+  this failure meets `fatal_failure`. The session behind the answer keeps
+  the failed turn in its history, where it kept nothing of it, and a
+  session created with a deferred first turn is still there after such a
+  first turn, where it was gone and answered `session not found` (see
+  Fixed). Both kinds were already in the turn error vocabulary of the
+  Python and TypeScript SDKs, which treat them alike.
+
 - **Schedules that create a session (behavior change):** a create spec (`create` of a `materialize_on_demand_session` target) that earlier releases took is refused from this release when it carries one of the members below, and a schedule already stored with such a spec no longer builds its session. A host or an agent that wrote such a spec notices.
   - Refused on every door: among `labels` and the labels of `peer_meta`, the keys a mob states for its member (`mob_id`, `role`, `profile_name`, `meerkat_id` and `agent_identity`) and any key that is `meerkat` or begins with `meerkat.`, in any letter case; in `app_context`, a top-level key that is `meerkat` or begins with `meerkat.`; a label key the host keeps for itself (`ScheduleService::reserve_session_label`); a `comms_name` of a mob member's form (`<mob>/<role>/<member>`); and a `realm_id` that is not the schedule's own realm, which is the realm the host's schedule service states. Where the service states none, any `realm_id` is refused. The key `profile_name` is refused in a create spec only: the doors that create a session take it as a label, as before.
   - Refused from an agent's schedule tools as well: any `comms_name`, a `realm_id` that is not the realm the agent's own session was built in, and any `instance_id`, `backend` or `config_generation`. `keep_alive` stays the agent's to write. These are judged when an agent writes or resumes a schedule and not when a schedule fires, since a stored spec does not say who wrote it.
@@ -421,6 +434,34 @@ them.
   archive is written again after its read by `tar` in any spelling or by
   `zip`. The release guide lists what a pass of the check does not say.
 
+- An approval file store that holds no record is opened without a sync
+  call once it exists. Up to 0.9.22 every open of `approvals.json` synced
+  each directory from the filesystem root down to the store, then the store
+  file and its directory, also for a realm that had never stored an
+  approval: 13 sync calls at every host start for a realm directory 11
+  levels deep. The open that creates the store still does that, once. A
+  later open that finds the store file without a record, and without the
+  marker of an unfinished commit, still resolves the path and opens every
+  directory of it, and syncs none: that store was published behind those
+  barriers, and a record is only ever added or replaced, never removed. A
+  host that opened the store this way syncs the chain of directories once:
+  before the first record it stores is acknowledged, and before it serves
+  a record or settles an unfinished commit of another owner of the file. A
+  store that holds a record is opened as before, at every open. The
+  chain's directory syncs are now issued together: each is still made,
+  also after another has failed, and each must succeed. A directory on the
+  path that cannot be opened is reported at the start, as before. What
+  moves is the report of a directory that opens and cannot be synced, for a
+  store that exists without a record: it fails the first approval the host
+  stores, or the first read that would serve a record, with nothing
+  written, where it used to leave the approval service unavailable from
+  the start. `rkat realm delete` and `rkat realm prune` now sync the realms
+  root after each realm they remove, and report a removal whose sync fails
+  as failed; until now a removal reached the disk only when something else
+  synced that directory, which the walk at a sibling realm's open did by
+  the way. The file's format and the store's files are unchanged, and on a
+  platform without a directory barrier the store still refuses to open.
+
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The
   compiler stays private to `xtask`; digest manifests and drift checks guard
@@ -565,6 +606,38 @@ them.
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
+
+- A Rust embedding that drives an agent itself (`Agent::run`, with no
+  runtime in front of it) can run that agent again after a run that failed
+  on a refused session effect. A tool call can ask the session to record
+  something (a deferred tool request, for one), and the generated authority
+  can refuse it. The agent returned that failure without ending its turn,
+  so the same agent refused every later run before any model call
+  (`runtime turn-state handle rejected StartConversationRun`, the turn
+  machine rejecting `Prepare` from the phase `Running`) until it was built
+  again. The turn now ends as a failed turn before the error is returned,
+  in a tool round and in a retained consent attempt, and likewise when the
+  turn's machine refuses a declaration of no action. The calls of the
+  failed round keep the results their tools returned, so a later request
+  sends each call with its result; before, the round's calls stayed in the
+  session without one. A session behind the runtime (JSON-RPC, REST, MCP)
+  met the same failure in a way that depended on its realm's stores, and
+  all of it is repaired. On a realm with SQLite stores the session lost
+  its registration: the failed turn was answered `-32603`
+  `runtime completion waiter failed: runtime session unregistered before
+  terminal failure` (`data.reason` `completion_authority_unavailable`, no
+  turn error), its input was not consumed, and the session's next
+  `turn/start` was answered `-32603` `session <id> became serving without
+  exact attachment authority`. On a realm with JSONL stores the turn was
+  answered as a failed turn (`runtime_apply_failure`), its input was not
+  consumed, and the session ran its next turn; with stores in memory the
+  session ran on as well and kept nothing of the failed turn. Now the
+  turn ends as a failed turn (`fatal_failure`) with every store: its input
+  is consumed after one attempt, the session keeps the turn (its prompt,
+  the model's call and the call's result) and runs its next turn. And a
+  session created with a deferred first turn (`initial_turn: "deferred"`)
+  whose first turn fails this way is kept and runs its next turn, where it
+  was torn down and the next `turn/start` was answered `session not found`.
 
 - A member seated under another member's session is reloaded and retired
   when its own registration needs a durability reload. Such a member (one
@@ -791,6 +864,34 @@ them.
   delivery is acknowledged as any delivery for a session without a
   registration is. The two removals are in the source since 0.9.0 (the
   archive's) and 0.9.6 (the settlement's).
+
+- A stop and resume of a mob in one process no longer answers an internal
+  error when the mob has an owner and an external member. An external
+  member is bound to a peer process and to no local session; it is spawned
+  under a session its host supplies, and that session owns the member's
+  operation. A mob has an owner when it was created for a session. After a
+  stop, a resume on the same handle bound the member's operation a second
+  time, under the mob's owner. A peer has one live operation binding, and
+  the one the member's spawn had reserved was still live, so the second
+  binding was refused and the resume answered
+  `internal error: member peer '<id>' is already bound to a different or
+  exact placed lifecycle operation`. The member stayed on the roster,
+  MobMachine held no restore failure for it, and a retirement after the
+  failed resume succeeded. It made no difference whether the member had
+  been spawned under the mob's owner or under another session. A resume
+  now keeps the binding the member's spawn reserved, with the operation
+  where the spawn registered it, as it keeps a session member's binding
+  under the session that spawned it; it moves no binding, and a member
+  without one is bound as before. Not affected: a mob without an owner
+  (its resume binds no operation for such a member), a cold start (a new
+  process holds none of the earlier one's bindings), a resume after a cold
+  start, and members placed on a member host. Before this release a
+  process restart clears it: the mob starts from its store and serves the
+  member. One case is left as it was: a binding whose owner's operations
+  registry is no longer live (sealed, or retired with its owner) is not
+  kept, and a resume still answers the same error for it. By source the
+  path is in 0.9.0 through 0.9.22; it was run on the development tree
+  only. No error code, wire shape or public type changes.
 
 - `meerkat-mob-mcp`: a healthy mob store is no longer quarantined by an
   earlier load's late answer. A load of a mob's store books its result at

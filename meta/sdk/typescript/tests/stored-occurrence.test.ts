@@ -130,6 +130,12 @@ describe("the occurrences before the one a restarted host waits for", () => {
       /must not be called back for the occurrence of ordinal 1/);
   });
 
+  it("fail when the second host was called back for one the first host delivered", () => {
+    // As it was in every other way: the callback alone is the fault.
+    assert.throws(() => assertEarlierOccurrencesSettled([delivered], [delivered], ["occurrence-1", "occurrence-2"]),
+      /must not be called back for the occurrence of ordinal 1/);
+  });
+
   it("fail when a pending one was delivered by the second host", () => {
     assert.throws(() => assertEarlierOccurrencesSettled([pending], [delivered], ["occurrence-2"]),
       /was due a whole interval before the second host started/);

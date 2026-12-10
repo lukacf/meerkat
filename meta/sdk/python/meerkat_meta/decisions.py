@@ -265,12 +265,13 @@ class DecisionPresentation:
 
         Nothing is added to the answer and nothing is guessed: an answer
         that holds no part builds a presentation that shows none, which the
-        gateway does not count without a link. A member of the answer this
-        SDK does not know is passed over. The digest, the part size and the
-        parts are not taken beside the answer. An answer that is not a
-        rendering answer raises ``TypeError`` or ``ValueError`` as the
-        constructor does, the message naming the answer's own member under
-        ``rendering`` (``rendering.parts[1].part_digest``).
+        gateway refuses without a link (``presentation_incomplete``). A
+        member of the answer this SDK does not know is passed over. The
+        digest, the part size and the parts are not taken beside the answer.
+        An answer that is not a rendering answer raises ``TypeError`` or
+        ``ValueError`` as the constructor does, the message naming the
+        answer's own member under ``rendering``
+        (``rendering.parts[1].part_digest``).
 
         For a summary that showed no part, build the presentation directly
         with ``parts_shown=[]`` and its ``link``.

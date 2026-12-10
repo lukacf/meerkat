@@ -26,8 +26,10 @@ presents it (``decisions_present``):
    as a mapping, and the nearest value the typed form accepts passes the
    gateway's value check.
 
-The gateway process gets the question rows' environment, built from an allow
-list: no provider key reaches it whatever its name, and none is set as a
+The gateway process takes this process's environment, so each row first
+makes that environment an allow list with the question rows' helper: every
+name that is not on it is removed, whatever it is called, and comes back when
+the row ends. No provider key reaches the gateway, and none is set as a
 placeholder.
 
 The rows run when META_GATEWAY_BIN names a built rpc_gateway. They are

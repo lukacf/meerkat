@@ -381,6 +381,29 @@ def test_a_presentation_refuses_a_member_of_the_wrong_type(member, value):
     assert str(refused.value).startswith(member), str(refused.value)
 
 
+def test_every_position_of_the_parts_holds_a_part():
+    # The TypeScript rows refuse the hole of a sparse array where it stands.
+    # A Python sequence has no hole: every position holds a value, and one
+    # that is no part, None included, is refused at its position, in the
+    # parts given and in the parts of a rendering answer.
+    part = public_type("DecisionCanonicalPart")
+    with pytest.raises(TypeError) as refused:
+        replace(presentation(), parts_shown=[part(0, 3, DIGEST), None, part(2, 3, DIGEST)])
+    assert str(refused.value) == "parts_shown[1] must be a DecisionCanonicalPart"
+    with pytest.raises(TypeError) as refused:
+        from_rendering(
+            rendering_answer(
+                parts=[
+                    {"index": 0, "count": 3, "part_digest": DIGEST},
+                    None,
+                    {"index": 2, "count": 3, "part_digest": DIGEST},
+                ]
+            ),
+            **shown(),
+        )
+    assert str(refused.value) == "rendering.parts[1] must be a mapping"
+
+
 @pytest.mark.parametrize(
     "member", ["audience", "subject_digest", "parts_shown", "channel_ref", "message_ref", "at_ms"]
 )
@@ -574,7 +597,7 @@ def test_what_only_the_gateway_can_say_is_not_refused_when_the_value_is_built():
     # past the gateway's byte limit or with a control character, an approver
     # id with a space, a reviewer that is no principal key, a time of 0, a
     # part outside its own count and a presentation that shows nothing all
-    # build: the gateway refuses them, or does not count them, and says so.
+    # build: the gateway refuses each of them, in its own words.
     part = public_type("DecisionCanonicalPart")
     value = public_type("DecisionPresentation")(
         audience=public_type("DecisionApproverAudience")("team owners"),

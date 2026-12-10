@@ -302,7 +302,10 @@ export class DecisionPresentation {
     const audience = checkedAudience(given.audience);
     const subjectDigest = digestRule("subjectDigest", text("subjectDigest", given.subjectDigest));
     if (!Array.isArray(given.partsShown)) throw new TypeError("partsShown must be an array");
-    const partsShown = given.partsShown.map((part: unknown, position: number) => {
+    // `Array.from` visits every position, the hole of a sparse array too,
+    // which `map` passes over: a hole is refused where it stands and is never
+    // kept and sent as null.
+    const partsShown = Array.from(given.partsShown, (part: unknown, position: number) => {
       const path = `partsShown[${position}]`;
       knownMembers(`${path}.`, memberObject(path, part), ["index", "count", "partDigest"], "a part");
       return checkedPart(path, part, "partDigest");
@@ -341,11 +344,12 @@ export class DecisionPresentation {
    *
    * Nothing is added to the answer and nothing is guessed: an answer that
    * holds no part builds a presentation that shows none, which the gateway
-   * does not count without a link. A member of the answer this SDK does not
-   * know is passed over. The digest, the part size and the parts are not
-   * taken beside the answer. An answer that is not a rendering answer is
-   * refused as the constructor refuses, the message naming the answer's own
-   * member under `rendering` (`rendering.parts[1].part_digest`).
+   * refuses without a link (`presentation_incomplete`). A member of the
+   * answer this SDK does not know is passed over. The digest, the part size
+   * and the parts are not taken beside the answer. An answer that is not a
+   * rendering answer is refused as the constructor refuses, the message
+   * naming the answer's own member under `rendering`
+   * (`rendering.parts[1].part_digest`).
    *
    * For a summary that showed no part, build the presentation with the
    * constructor, `partsShown: []` and its `link`.
@@ -372,7 +376,9 @@ export class DecisionPresentation {
         ? undefined
         : checkedPartSize("rendering.max_part_bytes", rendering.max_part_bytes);
     if (!Array.isArray(rendering.parts)) throw new TypeError("rendering.parts must be an array");
-    const partsShown = rendering.parts.map((part: unknown, position: number) =>
+    // Every position, a hole included, as in the constructor: a hole is
+    // refused here, under the answer's own name.
+    const partsShown = Array.from(rendering.parts, (part: unknown, position: number) =>
       checkedPart(`rendering.parts[${position}]`, part, "part_digest"),
     );
     return new DecisionPresentation({

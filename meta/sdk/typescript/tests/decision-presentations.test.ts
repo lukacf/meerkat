@@ -395,6 +395,17 @@ const malformed: [string, unknown, string][] = [
   ["maxPartBytes", -1, "maxPartBytes"],
   ["maxPartBytes", 2 ** 32, "maxPartBytes"],
   ["extra", "a closed request", "extra"],
+  // A hole of a sparse array is a position too. It is refused where it
+  // stands: it is not passed over, and so it is never sent as null.
+  ["partsShown", new Array(1), "partsShown[0] must be an object"],
+  [
+    "partsShown",
+    Object.assign(new Array(3), {
+      0: { index: 0, count: 3, partDigest: DIGEST },
+      2: { index: 2, count: 3, partDigest: DIGEST },
+    }),
+    "partsShown[1] must be an object",
+  ],
 ];
 for (const [index, [member, value, path]] of malformed.entries()) {
   it(`a typed presentation refuses malformed case ${index}: ${path}`, () => {
@@ -596,7 +607,7 @@ it("what only the gateway can say is not refused when the value is built", () =>
   // past the gateway's byte limit or with a control character, an approver
   // id with a space, a reviewer that is no principal key, a time of 0, a
   // part outside its own count and a presentation that shows nothing all
-  // build: the gateway refuses them, or does not count them, and says so.
+  // build: the gateway refuses each of them, in its own words.
   const Presentation = presentationType();
   const wire = new Presentation({
     audience: { kind: "approver", approverId: "team owners" },
@@ -745,6 +756,19 @@ const notARendering: [unknown, string][] = [
   ],
   [{ subject_digest: DIGEST, parts: [], max_part_bytes: "8" }, "rendering.max_part_bytes "],
   [{ subject_digest: DIGEST, parts: [], max_part_bytes: 0 }, "rendering.max_part_bytes "],
+  // A hole among the answer's parts is refused where it stands, under the
+  // answer's own name.
+  [{ subject_digest: DIGEST, parts: new Array(1) }, "rendering.parts[0] must be an object"],
+  [
+    {
+      subject_digest: DIGEST,
+      parts: Object.assign(new Array(3), {
+        0: { index: 0, count: 3, part_digest: DIGEST },
+        2: { index: 2, count: 3, part_digest: DIGEST },
+      }),
+    },
+    "rendering.parts[1] must be an object",
+  ],
 ];
 for (const [index, [answer, path]] of notARendering.entries()) {
   it(`fromRendering refuses what is not a rendering answer: case ${index}`, () => {

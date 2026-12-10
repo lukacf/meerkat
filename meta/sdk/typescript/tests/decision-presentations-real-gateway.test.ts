@@ -27,9 +27,10 @@
  *    as a record, and the nearest value the typed form accepts passes the
  *    gateway's value check.
  *
- * The gateway process gets an environment built from an allow list, not this
- * process's environment with names removed: no provider key reaches it
- * whatever its name, and none is set as a placeholder.
+ * The gateway process takes this process's environment, so each row first
+ * makes that environment an allow list: every name that is not on it is
+ * removed, whatever it is called, and comes back when the row ends. No
+ * provider key reaches the gateway, and none is set as a placeholder.
  *
  * The rows run when META_RPC_GATEWAY_BIN names a built rpc_gateway. They are
  * skipped only when the variable is not set; a variable that is set and

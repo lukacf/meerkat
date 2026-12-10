@@ -210,29 +210,43 @@ class _GeneratedBody(io.RawIOBase):
         return b"\x5a" * count
 
 
-def test_the_download_goes_to_disk_in_pieces_and_is_never_held_whole(monkeypatch, tmp_path):
-    total = 8 * MIB
-    destination = tmp_path / "download"
+def _traced_download(monkeypatch, destination: Path, total: int):
+    """Download a generated body of ``total`` bytes to ``destination``:
+    its digest, the peak of traced memory during the call, and the body."""
     body = _GeneratedBody(total, destination)
     _CannedHttps(monkeypatch, {RELEASE_URL: (200, None, body, {"Content-Length": str(total)})})
-
     tracemalloc.start()
     try:
         digest = MeerkatClient._fetch_rkat_rpc_archive(RELEASE_URL, destination)
         _current, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
+    return digest, peak, body
+
+
+def test_the_download_goes_to_disk_in_pieces_and_is_never_held_whole(monkeypatch, tmp_path):
+    piece = client_module._RKAT_RPC_DOWNLOAD_PIECE_BYTES
+    # What a download whose body is one piece costs. The request and the copy
+    # of a piece cost what the platform makes them cost (the whole call peaks
+    # at 0.33 MiB on Linux and passed 1.1 MiB on Windows); the row is about
+    # what 127 further pieces add to it.
+    _digest, one_piece, _body = _traced_download(monkeypatch, tmp_path / "one-piece", piece)
+
+    total = 8 * MIB
+    destination = tmp_path / "download"
+    digest, peak, body = _traced_download(monkeypatch, destination, total)
 
     assert destination.stat().st_size == total
     expected = hashlib.sha256()
     for _ in range(total // MIB):
         expected.update(b"\x5a" * MIB)
     assert digest == expected.hexdigest()
-    piece = client_module._RKAT_RPC_DOWNLOAD_PIECE_BYTES
     assert max(body.sizes) <= piece, "no read asks for more than one piece"
     assert len(body.sizes) > total // piece, "the body is read piece by piece"
     assert body.on_disk_at_last_read >= total - 2 * piece, "earlier pieces are on disk already"
-    assert peak < MIB, f"the 8 MiB body peaked at {peak} bytes of memory"
+    assert peak < one_piece + 4 * piece, (
+        f"the 8 MiB body peaked at {peak} bytes of memory, a body of one piece at {one_piece}"
+    )
 
 
 def _tar_gz_of_zeros(path: Path, name: str, size: int) -> None:

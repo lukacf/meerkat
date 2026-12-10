@@ -137,9 +137,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Forge: a start that Forge runs follows the steps the application reports
   (an application built by this Forge reports them, and Forge shows them)
   and ends after 240 seconds without a step or 1,200 seconds in all, where
-  every start had 240 seconds in all; an application that reports no step,
-  and a package started from a terminal by its own commands, keep that one
-  limit. From `Starting the agent runtime.` to `The agent runtime is ready.`
+  every start had 240 seconds in all; an application that reports no step
+  keeps that one limit.
+  From `Starting the agent runtime.` to `The agent runtime is ready.`
   only the 1,200 seconds apply, because a restart that restores agents
   which were in the middle of a run is silent for the length of the restore
   (in one measurement with a debug gateway on one computer about 25 seconds
@@ -147,6 +147,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   one processor core), at the price that a gateway which hangs there
   without exiting is noticed only when the 1,200 seconds end; see "A start
   runs out of time" in Forge's troubleshooting page.
+  A background service is started by the support files saved when it was
+  installed, so one installed by an earlier Forge keeps the one limit, and
+  its application reports no step, until **Apply support update** under
+  **Installation support** replaces them.
+- Forge: a package installed as a background service by its own commands
+  follows the same steps under the same limits. Its service ends a start as
+  Forge does; its `start` and `restart` commands print the steps they find
+  (they look once a second) and wait 250 seconds after the last one, to at
+  most 1,210 seconds and for all of those while the agent runtime starts,
+  where they waited 250 seconds in all; until the application is ready
+  `status` shows the last step as `startup`. The update of an application
+  that runs as a background service no longer ends after 270 seconds while
+  the new version still reports its start: a start that reports steps
+  suspends that wait and the update's own 1,200 seconds, for at most 1,200
+  seconds. A service that still runs the support files of an earlier Forge
+  reports no step to the update and keeps the 270 seconds. When the new
+  version does not pass and the previous version is started again, the
+  steps of that start suspend both in the same way for up to 1,200 seconds
+  of their own, so an update can now take up to 3,600 seconds where it
+  took up to 2,400.
 - Forge: an agent team that Forge compiles installs Meta 0.9.22, where it
   installed 0.9.11: the `meerkat-meta` 0.9.22 client, pinned by its SHA-256,
   and the `rpc_gateway` and `meta_gateway` of the `meta-v0.9.22` release,
@@ -226,6 +246,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that a type checker reports the read of a mapping member.
 
 ### Fixed
+
+- The Console shows a session's runtime notices after a restart interrupted
+  one of its tool processes. Core writes a notice of kind
+  `tool_process_recovery` for that (since Core 0.8.49), and the Console's
+  list of notice kinds lacked it, so a session notice snapshot holding one
+  was dropped whole: none of its notices were shown from it and its settled
+  attempts were lost, so a settled live notice could show again; nothing was
+  logged. The list now holds the kind, and it and the projection's other
+  wire vocabularies are held equal to Core's wire schema by a Console test,
+  so a kind Core adds fails the Console's tests until the list has it.
+  Notice blocks of type `tool_process_interrupted` and `fork_boundary` were
+  and are shown, as dividers.
 
 - A member whose own profile puts an identity tool behind a grant is no
   longer left broken by the start that follows a kill of the gateway
@@ -341,6 +373,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - A limit: a candidate does not find out whether the document store can
     be opened. A store that cannot be opened, or one a later release must
     step, meets the authoritative launch, not the candidate.
+- `meta/compact_member` no longer leaves its temporary threshold on a
+  member without saying so. The call's first rebuild seats the member with
+  the temporary threshold. Through 0.9.22 a call that failed after that
+  seat could end with the threshold still on the member's seat and an
+  answer that named none, and the member then compacted at its next run and
+  again every third model request, across a gateway restart too (the known
+  issue in the Upgrade notes of 0.9.22 describes it for a first rebuild
+  whose wake fails). Now every failure the verb answers once that seat was
+  asked for either leaves no seat of the member with the threshold or ends
+  its message with "the temporary threshold may still be on the member".
+  Taken off: a first rebuild that fails after its seat
+  (`compact_member_rebuild_failed` at stage `floor_install`) has the member
+  seated once more on the same session without the threshold, or, where the
+  same-session step does not serve the member, retires it and seats it
+  again at once without the threshold; and a maintenance turn that is
+  refused for certain at its admission is followed by the restoring
+  rebuild, so that the call answers `compact_member_admission_failed` at
+  stage `profile_restored` (through 0.9.22: stage `dispatch`, with nothing
+  restored).
+  Said: a first rebuild whose removal was refused, or whose step that seats
+  the member with the threshold started and did not finish (both
+  `compact_member_rebuild_failed` at stage `floor_install`); a restoring
+  rebuild whose step did not answer that it was carried out
+  (`compact_member_rebuild_failed` at stage `profile_restore`, whose
+  message now tells that apart from a step that did take the threshold off
+  before the rebuild failed, and from a member that another incarnation
+  replaced); a call superseded by a successor on the same session
+  (`compact_member_superseded`); a terminal that is not definite
+  (`compact_member_completion_failed` at stage `terminal`); the three
+  answers given while the operation goes on (stage `terminal_pending`, and
+  `compact_member_admission_pending`); and the busy answer of a later call
+  that finds an earlier call's threshold.
+  Where a call was entitled to take the threshold off and could not, or was
+  superseded on the same session, the next `meta/compact_member` for the
+  identity takes it off before anything else. Through 0.9.22, after a
+  failed restoring rebuild the next call was refused `compact_member_busy`
+  until the gateway restarted, and in the other cases it was taken with the
+  threshold still on the seat and no record of it. After a terminal that is
+  not definite, later calls still answer `compact_member_busy` until the
+  gateway restarts.
+  Kinds and data are unchanged; messages grow, and the stage of a restored
+  admission failure is new. Taking the threshold off costs one more seat of
+  the member: its generation advances, a run it has in flight is ended as a
+  respawn ends it, and for an agent the host's configuration declares the
+  host's `customize_build` is asked for that seat. The host is asked before
+  anything is retired: a host that refuses the build keeps the member on
+  its seat with the threshold, the answer says so, and the removal is owed.
+  While it is owed the member compacts every third model request, and a
+  turn on a short conversation can fail with "compaction is irreducible at
+  the configured retention".
+  Taking the threshold off can leave a member without a seat in two ways.
+  A member that is retired with no build composed for a successor (an agent
+  placed on another host, a member that holds no session, a member whose
+  session is kept in memory only, a composition whose session bridge does
+  not say whether a session outlives its member) is left without one when
+  the host refuses to compose its seat after the retire. A member the
+  same-session step does not serve is left without one when Meerkat refuses
+  the seat after the retire. It holds no seat until its next
+  delivery wakes it. For that time a compaction call for the identity fails
+  with nothing seated, a session kept in a store reads archived, and a
+  gateway restart ends the mobs the session owns, as a restart between the
+  retire and the wake of any rebuild of such a member does (read from the
+  source; not run). The threshold is off, the answer is the plain failure
+  and the gateway logs a warning.
+  Not changed: an owed removal is tried again only by the next
+  `meta/compact_member` for the identity, not at the member's next
+  delivery, and a gateway restart forgets that it is owed; a gateway that
+  stops while the threshold is on the seat leaves it there with no record,
+  and nothing at a start takes it off; no RPC method reads whether a seat
+  carries the threshold, or how an operation ended after an early answer
+  (the gateway's log has it); and a member that an earlier release left
+  with the threshold keeps it through the upgrade. The
+  `meta/compact_member` section of the RPC reference lists the answers and
+  what clears the threshold.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Changed). The gateway reads
   whose member's session it is from its stored record of the session, and

@@ -175,6 +175,13 @@ them.
 
 ### Fixed
 
+- `meerkat-machine-kernels` with `test-oracle`: the public oracle now
+  evaluates the peer projection and host/peer comparison used by
+  `RecoverCommittedPlacedSpawnRunning`, fixing an unknown-helper error for
+  valid placed-member recovery. Duplicate member peers and host IDs used
+  as member peers remain refused; production transitions and stored formats
+  are unchanged.
+
 - TLA model generation preserves structural enum domains whose variants share
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without

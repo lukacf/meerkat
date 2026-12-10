@@ -1123,10 +1123,14 @@ impl MobOpsAdapter {
     /// unregister has finished: the runtime's binding preparation joins an
     /// unregister in flight before it registers the session again.
     ///
-    /// A `Sealed` registry (a durability-reload discard) is not stale here:
-    /// the reload moves this exact binding to its cold successor by exact
-    /// compare. An `Open` registry, a claimed or placed binding, and an
-    /// admission the registry cannot answer are not stale either.
+    /// A `Sealed` registry is not stale here. A durability-reload discard
+    /// seals the registry of a registration that stays, and the reload
+    /// moves this exact binding to its cold successor by exact compare. The
+    /// runtime also seals the registry of a registration it removes without
+    /// an unregister (a predecessor settlement's own, an archive's
+    /// recovered one); this check does not ask which of them sealed it. An
+    /// `Open` registry, a claimed or placed binding, and an admission the
+    /// registry cannot answer are not stale either.
     fn is_unregistered_session_binding(
         existing: &MemberOpsBinding,
         child_session_id: &SessionId,
@@ -2047,7 +2051,8 @@ impl MobOpsAdapter {
     /// the same coordinator left mid-retirement.
     ///
     /// A registry that is no longer its owner's live lifecycle authority
-    /// (sealed by a ReloadRequired discard, or retired with its owner) is an
+    /// (sealed by a ReloadRequired discard or by the removal of its
+    /// registration without an unregister, or retired with its owner) is an
     /// ended owner context even while it still lists a non-terminal
     /// operation: its recovered successor, not this revival, owns that
     /// operation, so it is neither continued nor mutated here.

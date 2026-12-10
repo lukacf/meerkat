@@ -63,6 +63,23 @@
 //! member is. One that cannot read the mob's membership now is asked
 //! again.
 //!
+//! The holder of an item that is named by a session owner key is a mob
+//! member where the session host's own record of that session says the
+//! session is a member's
+//! ([`SurfaceScheduleSessionHost::recover_session_target_identity`]): the
+//! record decides, not the key. Its wake is then that member's, as if the
+//! claim had named the member by its member owner key: it is woken only in
+//! the realm of the member's own mob, its mob's host is asked which member
+//! it wakes as a holder under the member's id, and a wake that is delivered
+//! reaches the member's current session through the mob host's identity
+//! delivery. The session the key names is asked for no delivery. While the
+//! record cannot be read the session is not woken in a member's place: what
+//! the session host states of the session itself stands, so a session that
+//! has ended ends its wake, and a wake that would be delivered to the
+//! session stays owed and is asked for again. A session whose record names
+//! no member is woken as a session, in every realm, and so is every waiter
+//! that is a session.
+//!
 //! An agent key that holds a name alone in the realm of a mob names a
 //! possible member of that mob: the members of a mob write to the WorkGraph
 //! realm of their mob and to no other, so the realm names the mob. That is
@@ -188,11 +205,11 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use super::{
-    MobIdentityHolding, MobMemberNamed, ScheduleMandateGate, ScheduledPromptDispatch,
-    ScheduledSessionAgentBinding, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
-    WakePromptDelivery, WakeSessionStanding, async_completion_dispatch,
-    mob_member_schedule_identity, optional_schedule_host_sleep, wait_for_worker_shutdown,
-    work_wait_wake_turn_context,
+    MobIdentityHolding, MobMemberNamed, MobMemberScheduleIdentity, ScheduleMandateGate,
+    ScheduledPromptDispatch, ScheduledSessionAgentBinding, SurfaceScheduleMobHost,
+    SurfaceScheduleSessionHost, WakePromptDelivery, WakeSessionStanding, async_completion_dispatch,
+    mob_member_schedule_identity, optional_schedule_host_sleep, parse_mob_member_schedule_identity,
+    wait_for_worker_shutdown, work_wait_wake_turn_context,
 };
 
 /// The host runnable every wait deadline is armed on. The schedule target
@@ -877,18 +894,25 @@ enum MemberRef {
     /// By a name alone, in the mob whose realm the wait is in: the mob's
     /// host says, inside a fired occurrence, which member the name names.
     Name(String),
+    /// By a session owner key: the key names a session, and the session
+    /// host's record of that session says it is a member's. The id is the
+    /// one the member's mob holds it under, as that record names it.
+    OfItsSession(String),
 }
 
 impl MemberRef {
     /// Who the wake is for, for a detail written before any host was
     /// asked: what a canonical key says, and of a name only that it is one.
-    /// What a host answers about a name is written beside neither the name
-    /// nor the mob.
+    /// What a host answers about a name, or about the session a key names,
+    /// is written beside neither the name nor the mob.
     fn described(&self, mob_id: &str) -> String {
         match self {
             Self::Id(agent_identity) => format!("member {mob_id}/{agent_identity}"),
             Self::Name(_) => {
                 "a holder named by its name in the mob of the wait's realm".to_string()
+            }
+            Self::OfItsSession(_) => {
+                "a holder that is a member's session in the mob of the wait's realm".to_string()
             }
         }
     }
@@ -1027,6 +1051,17 @@ struct SetAsideWake {
     asked_at: DateTime<Utc>,
 }
 
+/// What a wait host remembers of the sessions of holders: for a wake whose
+/// holder a session owner key names, the member the session host's stored
+/// record named for that session.
+#[derive(Default)]
+struct HoldersMembers {
+    /// The passes begun so far.
+    pass: u64,
+    /// By wake key: the pass that last resolved the wake, and the member.
+    by_wake: BTreeMap<String, (u64, MobMemberScheduleIdentity)>,
+}
+
 /// The wait host of one schedule target adapter.
 pub(crate) struct WorkGraphWaitHost {
     waits: WorkWaitHost,
@@ -1087,6 +1122,17 @@ pub(crate) struct WorkGraphWaitHost {
     /// not at every pass. It is not stored: a host that starts reports each
     /// owed wake once.
     reported: std::sync::Mutex<BTreeMap<String, WorkWaitWakeOwedReason>>,
+    /// The member the session host's stored record named for the session of
+    /// a holder, by the key of the holder's wake. The answer is a read of a
+    /// whole committed session, so a wake is asked for once while it is
+    /// owed and not at every pass. Only that a record names a member is
+    /// kept: that it names none is asked again at every pass, because the
+    /// record of a session the store does not hold yet can come to name
+    /// one. The bound: an entry goes when its wake ends in a pass of this
+    /// host, and at the end of any pass that did not resolve its wake, so
+    /// after a pass the map holds entries only for wakes that pass found
+    /// owed. It is not stored: a host that starts asks again.
+    holders_members: std::sync::Mutex<HoldersMembers>,
     /// Set by a run of a reserved runnable that left a due wait a later
     /// pass may observe: the list of due waits could not be read, or the
     /// observation of a wait failed. The host's own task takes it and
@@ -1149,6 +1195,7 @@ impl WorkGraphWaitHost {
             timers_known,
             set_aside: std::sync::Mutex::new(BTreeMap::new()),
             reported: std::sync::Mutex::new(BTreeMap::new()),
+            holders_members: std::sync::Mutex::new(HoldersMembers::default()),
             observe_due_again: std::sync::atomic::AtomicBool::new(false),
             clock,
         }))
@@ -1339,6 +1386,16 @@ impl WorkGraphWaitHost {
             .await
     }
 
+    /// For how many owed wakes this host remembers the member of the
+    /// holder's session.
+    #[cfg(test)]
+    pub(crate) fn holders_members_remembered(&self) -> usize {
+        self.holders_members
+            .lock()
+            .map(|known| known.by_wake.len())
+            .unwrap_or(0)
+    }
+
     /// One pass that first observes the waits due at `observed_at`. The
     /// pass is held from before the observation: a wait this run ends is
     /// delivered by this run, before the pass its notice causes.
@@ -1403,6 +1460,7 @@ impl WorkGraphWaitHost {
     ) -> WorkWaitDeliveryPass {
         let mut pass = WorkWaitDeliveryPass::default();
         let mut after = None;
+        self.begin_pass_of_holders_members();
         loop {
             let page = match self.waits.owed_wakes(after.as_ref(), WAIT_PAGE_LIMIT).await {
                 Ok(page) => page,
@@ -1436,6 +1494,7 @@ impl WorkGraphWaitHost {
                 _ => break,
             }
         }
+        self.end_pass_of_holders_members();
         let firing = match carrier {
             PassCarrier::Fired(occurrence) => {
                 // The wakes this occurrence could not deliver are carried
@@ -2606,6 +2665,12 @@ impl WorkGraphWaitHost {
                                     )
                                     .await
                                 }
+                                MemberRef::OfItsSession(member_id) => {
+                                    self.deliver_to_the_member_of_the_holders_session(
+                                        occurrence, &mob_id, member_id, owed, &identity,
+                                    )
+                                    .await
+                                }
                             };
                             self.note_member_outcome(&wake.wake_key, &outcome, observed_at);
                             if let WakeOutcome::Owed { reason, .. } = &outcome
@@ -2810,6 +2875,50 @@ impl WorkGraphWaitHost {
         }
         if let Ok(mut set_aside) = self.set_aside.lock() {
             set_aside.remove(wake_key);
+        }
+        if let Ok(mut known) = self.holders_members.lock() {
+            known.by_wake.remove(wake_key);
+        }
+    }
+
+    /// A pass begins: what it resolves of the sessions of holders is
+    /// marked with its number.
+    fn begin_pass_of_holders_members(&self) {
+        if let Ok(mut known) = self.holders_members.lock() {
+            known.pass = known.pass.wrapping_add(1);
+        }
+    }
+
+    /// A pass has read the wakes that are owed: what is remembered of a
+    /// wake it did not resolve goes. Such a wake is owed no more, or the
+    /// pass could not read it; one that is owed still is asked for again.
+    fn end_pass_of_holders_members(&self) {
+        if let Ok(mut known) = self.holders_members.lock() {
+            let pass = known.pass;
+            known
+                .by_wake
+                .retain(|_, (resolved_in, _)| *resolved_in == pass);
+        }
+    }
+
+    /// The member remembered for the holder's session of the wake
+    /// `wake_key`, marked as resolved in the pass now running.
+    fn remembered_holders_member(&self, wake_key: &str) -> Option<MobMemberScheduleIdentity> {
+        let mut known = self.holders_members.lock().ok()?;
+        let pass = known.pass;
+        let (resolved_in, member) = known.by_wake.get_mut(wake_key)?;
+        *resolved_in = pass;
+        Some(member.clone())
+    }
+
+    /// Remember, for the pass now running, the member the stored record
+    /// named for the holder's session of the wake `wake_key`.
+    fn remember_holders_member(&self, wake_key: &str, member: &MobMemberScheduleIdentity) {
+        if let Ok(mut known) = self.holders_members.lock() {
+            let pass = known.pass;
+            known
+                .by_wake
+                .insert(wake_key.to_string(), (pass, member.clone()));
         }
     }
 
@@ -3138,7 +3247,7 @@ impl WorkGraphWaitHost {
                 MobMemberNamed::NoMember => {
                     return WakeOutcome::owed(
                         WorkWaitWakeOwedReason::NoMemberWokenHere,
-                        "the mob of the wait's realm holds no member under the holder's key that its host wakes as a holder",
+                        NO_HOLDER_UNDER_THE_KEY,
                     );
                 }
                 MobMemberNamed::NotNow => {
@@ -3250,6 +3359,78 @@ impl WorkGraphWaitHost {
         }
     }
 
+    /// Deliver a wake to the mob member whose session a holder's session
+    /// owner key names. The session host's record of that session names the
+    /// member and its mob ([`Self::resolve_recipient`]), which is the mob of
+    /// the wait's realm, and the wake goes the way of a holder named by its
+    /// member owner key ([`Self::deliver_to_keyed_member`]): the mob's host
+    /// is asked first, here, inside the fired occurrence `carrier` and for
+    /// this delivery alone, which member it wakes as a holder under the
+    /// member's id ([`SurfaceScheduleMobHost::member_keyed`]).
+    ///
+    /// A member, and an answer that states nothing: the wake is delivered
+    /// to the member by that id, through the mob host's identity delivery,
+    /// which reaches the member's current session, whichever session the
+    /// claim named. As for a holder named by its name, the wake is judged
+    /// once more for the member's own member owner key
+    /// ([`WorkWaitHost::owed_wake_as_also_given_to`]): the member is told
+    /// what the key the claim wrote and the member are both given. No
+    /// member: this host delivers the wake to nobody; the wait is told, and
+    /// ends the wake at its age. A mob host that cannot read the mob's
+    /// membership now leaves the wake to be asked for again.
+    ///
+    /// The session host is asked to deliver nothing to the session the
+    /// claim names. The claim wrote a session id and nothing of a member:
+    /// which member that session is comes from a host's record, so no
+    /// detail names the mob or the member, as for the member a holder's
+    /// name names, and the words of the answer that wakes nobody are the
+    /// ones a member owner key is answered with.
+    async fn deliver_to_the_member_of_the_holders_session(
+        &self,
+        carrier: &Occurrence,
+        mob_id: &str,
+        member_id: &str,
+        owed: &WorkWaitOwedWake,
+        identity: &ScheduleDeliveryIdentity,
+    ) -> WakeOutcome {
+        match self.mob_host.member_keyed(mob_id, member_id).await {
+            MobMemberNamed::NoMember => {
+                return WakeOutcome::owed(
+                    WorkWaitWakeOwedReason::NoMemberWokenHere,
+                    NO_HOLDER_UNDER_THE_KEY,
+                );
+            }
+            MobMemberNamed::NotNow => {
+                return WakeOutcome::owed(
+                    WorkWaitWakeOwedReason::NotWakeableNow,
+                    "the membership of the mob of the wait's realm cannot be read now",
+                );
+            }
+            // A member, or no statement: the delivery to the member
+            // decides.
+            _ => {}
+        }
+        let Ok(member_key) = WorkOwnerKey::mob_agent(mob_id, member_id) else {
+            return WakeOutcome::owed(
+                WorkWaitWakeOwedReason::RecipientMobUnanswered,
+                "the record of the holder's session names a member that no member owner key names",
+            );
+        };
+        let owed = self
+            .waits
+            .owed_wake_as_also_given_to(owed, &member_key)
+            .await;
+        self.deliver_to_member_called(
+            MemberWords::ByTheHoldersSession,
+            carrier,
+            mob_id,
+            member_id,
+            &owed,
+            identity,
+        )
+        .await
+    }
+
     /// What an earlier occurrence found for the wake of a holder its mob's
     /// host names no member for, where this occurrence leaves it at that:
     /// the mob host answered that the holder's name, or the id of its
@@ -3338,6 +3519,15 @@ impl WorkGraphWaitHost {
     ///   not passed. From then on no host is asked whom the name names:
     ///   this host delivers the wake to nobody, as it does in a realm that
     ///   is no mob's.
+    ///
+    /// A third rule reads one record. A holder named by a session owner key
+    /// is a mob member where the session host's own record of that session
+    /// says the session is a member's
+    /// ([`Self::member_of_the_holders_session`]): its wake is then that
+    /// member's, under the first rule, and is delivered by the member's
+    /// mob host and not to the session the key names. A session whose
+    /// record names no member, and every waiter that is a session, is woken
+    /// as a session.
     async fn resolve_recipient(
         &self,
         owed: &WorkWaitOwedWake,
@@ -3361,13 +3551,54 @@ impl WorkGraphWaitHost {
             }
         };
         if owner_key.kind == WorkOwnerKind::Session {
-            return match SessionId::parse(&owner_key.id) {
-                Ok(session_id) => self.resolve_session(session_id, owed).await,
-                Err(_) => RecipientResolution::owed(
+            let Ok(session_id) = SessionId::parse(&owner_key.id) else {
+                return RecipientResolution::owed(
                     WorkWaitWakeOwedReason::RecipientNotFound,
                     "the session owner key does not hold a session id",
-                ),
+                );
             };
+            if holds_the_item {
+                match self.member_of_the_holders_session(&session_id, owed).await {
+                    // The holder is that member: the rule of a member owner
+                    // key decides where it is woken, and its mob's host
+                    // whether. The session the key names is asked for
+                    // nothing more.
+                    Ok(Some(member)) => {
+                        if meerkat_core::mob_id_of_realm(&owed.realm_id)
+                            != Some(member.mob_id.as_str())
+                        {
+                            return RecipientResolution::owed(
+                                WorkWaitWakeOwedReason::NoMemberWokenHere,
+                                "this host delivers the wake of a holder that is a member's session only in the realm of that member's mob",
+                            );
+                        }
+                        return RecipientResolution::Member {
+                            mob_id: member.mob_id,
+                            member: MemberRef::OfItsSession(member.member),
+                        };
+                    }
+                    // No member's session, as far as the record says: a
+                    // session, woken as one.
+                    Ok(None) => {}
+                    // While the record cannot be read no member is woken,
+                    // and the session is not woken in a member's place.
+                    // What the session host states of the session itself
+                    // stands as before: one that has ended, one this host
+                    // never delivers to and one it cannot find are answered
+                    // as they were. Where the session would be woken, fixed
+                    // words are kept of it and nothing of the error.
+                    Err(_) => {
+                        return match self.resolve_session(session_id, owed).await {
+                            RecipientResolution::Session(_) => RecipientResolution::owed(
+                                WorkWaitWakeOwedReason::NotWakeableNow,
+                                HOLDERS_SESSION_RECORD_CANNOT_BE_READ,
+                            ),
+                            stated => stated,
+                        };
+                    }
+                }
+            }
+            return self.resolve_session(session_id, owed).await;
         }
         if let Some(member) = owner_key.as_mob_agent() {
             // The rule attention targets follow: a member's realm is the
@@ -3418,6 +3649,44 @@ impl WorkGraphWaitHost {
                 owner_key.kind.as_str()
             ),
         )
+    }
+
+    /// Which mob member the session `session_id`, named by a holder's
+    /// session owner key, is the session of, as the session host's own
+    /// record of the session says: the recovery a schedule's session target
+    /// has ([`SurfaceScheduleSessionHost::recover_session_target_identity`]),
+    /// asked as it is asked for a schedule's resumable session. `None`
+    /// where the record names no member, where it names an identity that is
+    /// no mob member's, and for a session host that states nothing, which
+    /// is the trait's own answer. The key holds what a claim wrote; what
+    /// decides is the stored record, never the key.
+    ///
+    /// The record is read once for a wake while the wake is owed: a member
+    /// it named is remembered for the wake's key until the wake ends
+    /// ([`HoldersMembers`]). That it names no member, and that it could not
+    /// be read, is remembered by nobody and asked again at the next pass.
+    async fn member_of_the_holders_session(
+        &self,
+        session_id: &SessionId,
+        owed: &WorkWaitOwedWake,
+    ) -> Result<Option<MobMemberScheduleIdentity>, ScheduleDomainError> {
+        let wake_key = &owed.wake.wake_key;
+        if let Some(member) = self.remembered_holders_member(wake_key) {
+            return Ok(Some(member));
+        }
+        let named = SessionTargetBinding::ResumableSession {
+            session_id: session_id.clone(),
+            action: wake_action(owed),
+        };
+        let member = self
+            .session_host
+            .recover_session_target_identity(&named)
+            .await?
+            .and_then(|identity| parse_mob_member_schedule_identity(identity.identity()));
+        if let Some(member) = &member {
+            self.remember_holders_member(wake_key, member);
+        }
+        Ok(member)
     }
 
     /// Whether a session can be woken. A session the session host states is
@@ -3678,6 +3947,11 @@ enum MemberWords<'a> {
     /// answers about that member stands beside neither the mob nor a name
     /// in any detail or log line, so nothing a host answered is written.
     OfTheHoldersName,
+    /// The member whose session a holder's session owner key names: fixed
+    /// words alone, as for the member a holder's name names. Which member
+    /// that session is comes from a host's record, and neither it nor what
+    /// a mob host answers about it stands in any detail or log line.
+    ByTheHoldersSession,
 }
 
 impl MemberWords<'_> {
@@ -3689,6 +3963,7 @@ impl MemberWords<'_> {
                 agent_identity,
             } => format!("member {mob_id}/{agent_identity}"),
             Self::OfTheHoldersName => "the member the holder's name names".to_string(),
+            Self::ByTheHoldersSession => "the member the holder's session is".to_string(),
         }
     }
 
@@ -3697,10 +3972,23 @@ impl MemberWords<'_> {
     fn with_the_mob_hosts(self, said: String, answered: impl std::fmt::Display) -> String {
         match self {
             Self::OfItsKey { .. } => format!("{said}: {answered}"),
-            Self::OfTheHoldersName => said,
+            Self::OfTheHoldersName | Self::ByTheHoldersSession => said,
         }
     }
 }
+
+/// What is written of a holder's wake where the mob's host wakes no member
+/// as a holder under the id its question was put for: the id a member owner
+/// key holds, or the id of the member a session owner key's session is. One
+/// text for both, which names neither the mob nor the id.
+const NO_HOLDER_UNDER_THE_KEY: &str = "the mob of the wait's realm holds no member under the holder's key that its host wakes as a holder";
+
+/// What is written of a holder's wake while the record of the holder's
+/// session cannot be read and the session would be woken as a session
+/// otherwise. Fixed words: what the session host answered is the error of a
+/// read of a stored session, and nothing of it is kept or quoted.
+const HOLDERS_SESSION_RECORD_CANNOT_BE_READ: &str =
+    "the record of the holder's session cannot be read now";
 
 /// The turn a wake is delivered as: the prompt, and the wake's typed facts
 /// as the turn's request-only context.

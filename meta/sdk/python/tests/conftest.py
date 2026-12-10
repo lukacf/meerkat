@@ -66,6 +66,9 @@ _GATEWAY_CASES = {
         "test_a_typed_presentation_that_shows_nothing_is_refused_incomplete_by_the_gateway",
         "test_the_typed_value_rules_are_the_gateways_own_and_no_stricter",
     ),
+    "test_question_opens_while_host_is_connected_real_gateway.py": (
+        "test_a_question_an_agent_asks_while_the_host_is_connected_is_noticed_read_and_answered",
+    ),
     "test_work_orders_real_gateway.py": (
         "test_the_host_declares_reads_offers_is_refused_by_code_and_accepts",
         "test_an_apply_and_the_read_say_that_this_run_declared_the_table",
@@ -78,8 +81,8 @@ _GATEWAY_CASES = {
 
 def pytest_addoption(parser):
     parser.addoption("--require-gateway-cases", action="store_true",
-                     help="Require all named memory, decision presentation and work-order cases "
-                          "against META_GATEWAY_BIN")
+                     help="Require all named memory, decision presentation, question and work-order "
+                          "cases against META_GATEWAY_BIN")
 
 
 def pytest_configure(config):

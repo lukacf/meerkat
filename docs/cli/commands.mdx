@@ -1064,6 +1064,12 @@ Multi-host notes:
   member is placed there: a bind, a supervisor rotation or a status poll that
   finds the declaration gone names `member_work_orders` as the missing
   capability. Retire such members before starting the host without the flag.
+  Before the host goes back to an earlier release, start it once on this
+  release without the flag and bind it anew (`rkat mob revoke-host`, then
+  `rkat mob bind-host`) or rotate the supervisor, so that its stored binding
+  record no longer names the declaration: a 0.9.22 `rkat mob host` reads
+  every stored binding record when it starts and stops on one it cannot
+  read.
 - `rkat mob bind-host` consumes the descriptor JSON written by
   `rkat mob host --descriptor-out`; the 0600 descriptor carries a single-use
   bootstrap token, and the bind report (host id, authority epoch, capability

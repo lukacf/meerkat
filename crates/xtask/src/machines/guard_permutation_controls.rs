@@ -527,24 +527,26 @@ fn export_canonical_profile(
     ] {
         std::fs::write(directory.join(name), bytes).expect("canonical profile input");
     }
-    let (decision, reason, transitions, recipes, orders) = match admission {
+    let (decision, reason, transitions, recipes, orders, dead) = match admission {
         Some(value) => (
             "optimized",
-            "public admission API returned Some for this exact profile",
+            "private admission API returned Some for this exact profile",
             string_lists(&value.transitions),
             json_map(&value.domain_recipes),
             string_lists(&value.binding_orders),
+            string_lists(&value.dead_bindings),
         ),
         None => (
             "fallback",
-            "public admission API returned None for this exact profile",
+            "private admission API returned None for this exact profile",
+            String::new(),
             String::new(),
             String::new(),
             String::new(),
         ),
     };
     let receipt = format!(
-        "{{\"schema\":1,\"evidence_kind\":\"native API preparation, not a runtime JVM sidecar\",\"profile\":{profile:?},\"admission\":{decision:?},\"reason\":{reason:?},\"admitted_transitions\":{{{transitions}}},\"domain_recipes\":{{{recipes}}},\"binding_orders\":{{{orders}}}}}\n"
+        "{{\"schema\":1,\"evidence_kind\":\"native API preparation, not a runtime JVM sidecar\",\"profile\":{profile:?},\"admission\":{decision:?},\"reason\":{reason:?},\"admitted_transitions\":{{{transitions}}},\"domain_recipes\":{{{recipes}}},\"binding_orders\":{{{orders}}},\"dead_bindings\":{{{dead}}}}}\n"
     );
     std::fs::write(directory.join("native-admission.json"), receipt)
         .expect("canonical native admission receipt");

@@ -87,6 +87,9 @@ struct LoginCall {
 struct Wire {
     login: StdMutex<Vec<LoginCall>>,
     backup: StdMutex<Vec<String>>,
+    /// Run by the API-key binding's server when it refuses a key, before it
+    /// answers: what the host records while that request is under way.
+    on_refused_key: StdMutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Wire {
@@ -193,6 +196,14 @@ async fn backup_messages(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(body["model"].as_str().unwrap_or_default().to_string());
     if body.to_string().contains(REFUSED_KEY_PROMPT) {
+        if let Some(refused) = wire
+            .on_refused_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            refused();
+        }
         return (
             StatusCode::UNAUTHORIZED,
             axum::Json(serde_json::json!({
@@ -1589,6 +1600,257 @@ async fn a_turn_on_a_binding_with_a_profile_names_the_binding_alone() {
     assert!(
         !reason.contains(&format!("{}_sign_in", host.realm)),
         "the credential account is not named: {reason}"
+    );
+}
+
+/// A session with a fallback chain whose own sign-in requires a new one. A
+/// refused credential is not a failure the chain answers, so the turn ends
+/// on the session's own binding and names it. The backup is not asked and
+/// the session stays on the route it had.
+#[tokio::test]
+async fn a_session_with_a_chain_names_its_own_refused_sign_in_and_does_not_fall_back() {
+    let stage = Stage::new("new_sign_in_chain").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session(true)
+        .await
+        .expect("the session starts on the sign-in with its fallback");
+    assert_eq!(
+        host.turn(&session, "a first turn").await,
+        answered(LOGIN_ANSWER),
+        "control: the session answers on the sign-in"
+    );
+
+    host.owner
+        .mark_reauth_required(&host.lease_key())
+        .expect("the lease takes the provider's refusal");
+    let turn = host.turn(&session, "a turn after the refusal").await;
+    eprintln!("LN-RECORD: the turn of the session with a chain returned: {turn:?}");
+    let error = failed_turn_error(&turn);
+    assert_eq!(
+        error["reason"],
+        serde_json::json!({
+            "reason_type": "auth_reauth_required",
+            "binding_key": format!("{}/{LOGIN_BINDING}", host.realm),
+            "message": format!(
+                "provider authentication failed: provider=openai kind=user_reauth_required \
+                 binding={}/{LOGIN_BINDING}",
+                host.realm
+            ),
+        }),
+        "the turn names the session's own binding: {error}"
+    );
+    assert_eq!(
+        stage.servers.wire.backup_calls(),
+        0,
+        "control: the chain is not consulted for a refused credential"
+    );
+    assert_eq!(
+        host.live_route(&session).await,
+        (
+            LOGIN_MODEL.to_string(),
+            Some(binding(&host.realm, LOGIN_BINDING))
+        ),
+        "control: the session stays on its own route"
+    );
+}
+
+/// A session that runs on its fallback target fails on that target's
+/// credential. The reason is read for the credential the failing request
+/// ran on and names that binding, never the binding the session started on.
+///
+/// While the first binding's sign-in requires a new one and the target's
+/// credential stands, a key the provider refuses keeps the auth reason.
+/// When the host records, while the target's request is under way, that the
+/// target's credential requires a new sign-in, the reason names the target's
+/// binding. (The record is written by hand here, by the server as it refuses
+/// the key: a static key does not reach that state by itself, a sign-in
+/// whose refresh is refused inside the request does.)
+#[tokio::test]
+async fn a_turn_on_a_fallback_target_names_the_targets_binding_never_the_first_one() {
+    let stage = Stage::new("new_sign_in_target").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session(true)
+        .await
+        .expect("the session starts on the sign-in with its fallback");
+    let (fell_back, events) = host.rate_limited_turn(&session, "the session").await;
+    assert_eq!(
+        fell_back,
+        answered(BACKUP_ANSWER),
+        "control: the rate-limited turn is answered by the fallback; \
+         its model fallback events: {events:?}"
+    );
+    assert_eq!(
+        host.live_route(&session).await,
+        (
+            BACKUP_MODEL.to_string(),
+            Some(binding(&host.realm, BACKUP_BINDING))
+        ),
+        "control: the session runs on the API-key binding"
+    );
+
+    host.owner
+        .mark_reauth_required(&host.lease_key())
+        .expect("the first binding's lease takes the provider's refusal");
+    let turn = host.turn(&session, REFUSED_KEY_PROMPT).await;
+    eprintln!("LN-RECORD: the target's turn while the first sign-in is refused returned: {turn:?}");
+    let error = failed_turn_error(&turn);
+    assert_eq!(
+        error["reason"],
+        serde_json::json!({"reason_type": "llm_auth_error"}),
+        "control: the target's credential requires no new sign-in, whatever the first \
+         binding's does: {error}"
+    );
+
+    let target_lease = LeaseKey::from_credential_identity(&host.backup_credential);
+    let owner = host.owner.clone();
+    *stage
+        .servers
+        .wire
+        .on_refused_key
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move || {
+        // The row reads the lease afterwards: a mark the lease refused
+        // shows there.
+        let _ = owner.mark_reauth_required(&target_lease);
+    }));
+    let sent_before = stage.servers.wire.backup_calls();
+    let turn = host.turn(&session, REFUSED_KEY_PROMPT).await;
+    eprintln!(
+        "LN-RECORD: the target's turn whose credential is refused inside the request \
+         returned: {turn:?}"
+    );
+    host.record_backup_lease("after the refusal inside the request");
+    assert_eq!(
+        stage.servers.wire.backup_calls(),
+        sent_before + 1,
+        "control: the request was sent on the target's credential"
+    );
+    assert_eq!(
+        host.owner
+            .snapshot(&LeaseKey::from_credential_identity(&host.backup_credential))
+            .phase,
+        Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
+        "control: the host recorded the refusal while the request was under way"
+    );
+    let error = failed_turn_error(&turn);
+    assert_eq!(
+        error["kind"], "llm_failure",
+        "the failure's kind stays: {error}"
+    );
+    assert_eq!(
+        error["reason"],
+        serde_json::json!({
+            "reason_type": "auth_reauth_required",
+            "binding_key": format!("{}/{BACKUP_BINDING}", host.realm),
+            "message": format!(
+                "provider authentication failed: provider=anthropic kind=user_reauth_required \
+                 binding={}/{BACKUP_BINDING}",
+                host.realm
+            ),
+        }),
+        "the reason names the binding whose credential failed: {error}"
+    );
+}
+
+/// Control. A turn that starts on a fallback target whose credential already
+/// requires a new sign-in does not reach a request: it is held before one,
+/// with the reason a held fallback target always had, which names the
+/// target's provider and model. (The lease is marked by hand: a static key
+/// does not reach that state by itself.)
+#[tokio::test]
+async fn a_turn_that_starts_on_a_refused_fallback_target_is_held_before_any_request() {
+    let stage = Stage::new("held_target").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session(true)
+        .await
+        .expect("the session starts on the sign-in with its fallback");
+    let (fell_back, events) = host.rate_limited_turn(&session, "the session").await;
+    assert_eq!(
+        fell_back,
+        answered(BACKUP_ANSWER),
+        "control: the rate-limited turn is answered by the fallback; \
+         its model fallback events: {events:?}"
+    );
+
+    host.owner
+        .mark_reauth_required(&LeaseKey::from_credential_identity(&host.backup_credential))
+        .expect("the target's lease is marked");
+    host.record_backup_lease("after it was marked");
+    let sent_before = stage.servers.wire.backup_calls();
+    let held = host.turn(&session, "a later turn on the target").await;
+    eprintln!("LN-RECORD: the turn that starts on the refused target returned: {held:?}");
+    let error = failed_turn_error(&held);
+    assert_eq!(
+        (
+            &error["kind"],
+            &error["reason"],
+            stage.servers.wire.backup_calls()
+        ),
+        (
+            &serde_json::json!("fatal_failure"),
+            &serde_json::json!({
+                "reason_type": "model_fallback_resume_held",
+                "provider": "anthropic",
+                "model": BACKUP_MODEL,
+                "reason": "auth_unavailable",
+            }),
+            sent_before
+        ),
+        "a turn that starts on a refused fallback target is held before any request, \
+         as before: {error}"
+    );
+}
+
+/// Control. A new sign-in on the binding heals the session that was
+/// refused: its next turn is answered with the new sign-in, and nothing of
+/// the refusal stays with the session.
+#[tokio::test]
+async fn a_new_sign_in_heals_the_session_whose_turn_was_refused() {
+    let stage = Stage::new("new_sign_in_heals").await;
+    let host = stage.host();
+    host.sign_in(FIRST_SIGN_IN).await;
+    let session = host
+        .create_session(false)
+        .await
+        .expect("the session starts on the sign-in");
+    assert_eq!(
+        host.turn(&session, "a first turn").await,
+        answered(LOGIN_ANSWER),
+        "control: the session answers on the sign-in"
+    );
+
+    host.owner
+        .mark_reauth_required(&host.lease_key())
+        .expect("the lease takes the provider's refusal");
+    let refused = host.turn(&session, "a turn after the refusal").await;
+    assert_eq!(
+        failed_turn_error(&refused)["kind"],
+        "llm_failure",
+        "control: the turn fails on the refused sign-in: {refused:?}"
+    );
+
+    // A later publication than the first sign-in's, to the millisecond.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    host.sign_in(SECOND_SIGN_IN).await;
+    host.record_lease("after the new sign-in");
+    let healed = host.turn(&session, "a turn after the new sign-in").await;
+    eprintln!("LN-RECORD: the same session's turn after a new sign-in returned: {healed:?}");
+    assert_eq!(
+        healed,
+        answered(LOGIN_ANSWER),
+        "the same session answers again on the new sign-in, and a completed turn carries no error"
+    );
+    let last = stage.servers.wire.login_calls().last().cloned();
+    assert_eq!(
+        last.map(|call| call.authorization),
+        Some(format!("Bearer {SECOND_SIGN_IN}")),
+        "the healed turn is sent with the new sign-in's token"
     );
 }
 

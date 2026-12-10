@@ -76,6 +76,8 @@ async fn refused_call(state: &MeerkatMcpState, tool: &str, arguments: Value) -> 
 const SOURCE_TOKEN: &str = "stub-source-token-do-not-print";
 const MINTED_TOKENS: [&str; 3] = ["derived-one", "derived-two", "derived-three"];
 const COPILOT_ACCOUNT: &str = "github_copilot_door_account";
+/// The refresh token of a sign-in that renews itself.
+const SOURCE_REFRESH_TOKEN: &str = "stub-refresh-token-do-not-print";
 
 /// The credential strings `document` contains, anywhere in its text.
 fn credentials_named_in(document: &Value) -> Vec<&'static str> {
@@ -83,6 +85,7 @@ fn credentials_named_in(document: &Value) -> Vec<&'static str> {
     std::iter::once(SOURCE_TOKEN)
         .chain(MINTED_TOKENS)
         .chain(std::iter::once(COPILOT_ACCOUNT))
+        .chain(std::iter::once(SOURCE_REFRESH_TOKEN))
         .filter(|secret| text.contains(secret))
         .collect()
 }
@@ -263,6 +266,8 @@ struct CopilotDoor {
     requests: Arc<dyn Fn() -> u64 + Send + Sync>,
     token_store: Arc<dyn meerkat_core::auth::TokenStore>,
     identity: meerkat_core::AuthCredentialIdentity,
+    /// The door's clock: the time it was opened at, every time.
+    clock: Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
 }
 
 impl CopilotDoor {
@@ -363,6 +368,7 @@ impl CopilotDoor {
             .open_with_refresh_authority()
             .expect("the scene's credential store opens");
         let token_store = persistence.token_store();
+        let clock = frozen_clock();
         let (factory, requests) = AgentFactory::new(temp.path().join("sessions"))
             .runtime_root(temp.path().join("runtime"))
             .project_root(temp.path().join("project"))
@@ -371,7 +377,7 @@ impl CopilotDoor {
             .with_provider_auth_persistence(persistence)
             // The account's clock stands still: its next listing is never
             // due inside a row, so a refused run asks the account nothing.
-            .with_scripted_copilot_clock_for_tests(frozen_clock())
+            .with_scripted_copilot_clock_for_tests(Arc::clone(&clock))
             .with_scripted_copilot_answers_for_tests(answers);
         let config_store: Arc<dyn meerkat_core::ConfigStore> = Arc::new(
             meerkat_core::MemoryConfigStore::new(config.clone(), meerkat_models::canonical()),
@@ -414,6 +420,7 @@ impl CopilotDoor {
                     account,
                 },
             ),
+            clock,
         };
         door.sign_in().await;
         door
@@ -450,6 +457,42 @@ impl CopilotDoor {
             .save(&meerkat_core::AdmissionGuard::none(), &key, &marked)
             .await
             .expect("the sign-in is stored");
+    }
+
+    /// A later sign-in on the account that is due for its own refresh at
+    /// once: it holds a refresh token, and by the door's clock its GitHub
+    /// token expires inside the refresh window. Published to the door's
+    /// auth lease and stored, marked with that publication, as a login
+    /// does.
+    async fn sign_in_due_for_refresh(&self) {
+        let tokens = meerkat_core::auth::PersistedTokens {
+            auth_mode: meerkat_core::auth::PersistedAuthMode::GithubCopilotOauth,
+            primary_secret: Some(SOURCE_TOKEN.to_string()),
+            refresh_token: Some(SOURCE_REFRESH_TOKEN.to_string()),
+            id_token: None,
+            expires_at: Some((self.clock)() + chrono::Duration::seconds(30)),
+            last_refresh: Some(chrono::Utc::now()),
+            scopes: vec!["read:user".to_string()],
+            account_id: None,
+            metadata: Value::Null,
+        };
+        let transition = meerkat_core::publish_token_lifecycle_acquired_for_identity(
+            &self.state.runtime_adapter.generated_auth_lease_handle(),
+            &self.identity,
+            &tokens,
+        )
+        .expect("the later sign-in is published to the lease");
+        let key = meerkat_core::auth::TokenKey::from_credential_identity(&self.identity);
+        let marked = meerkat_core::mark_tokens_lifecycle_published_for_transition(
+            &key,
+            &tokens,
+            &transition,
+        )
+        .expect("the stored sign-in carries its publication");
+        self.token_store
+            .save(&meerkat_core::AdmissionGuard::none(), &key, &marked)
+            .await
+            .expect("the later sign-in is stored");
     }
 
     fn phase(&self) -> Option<meerkat_core::handles::AuthLeasePhase> {
@@ -1047,6 +1090,105 @@ async fn copilot_door_a_live_turn_on_a_refused_sign_in_names_the_binding() {
         "the turn names the binding that needs a new sign-in: {answer}"
     );
     assert_names_no_credential("a live turn on a refused sign-in", &answer);
+}
+
+/// What the refusing token endpoint of the next row says beside its code.
+const REFRESH_REFUSAL_WORDS: &str = "the endpoint's own words about the refused grant";
+
+/// The script of an account whose sign-in refresh is refused: one token and
+/// its listing for the build, then the answer to the sign-in's own refresh
+/// grant, a refusal.
+fn an_account_whose_refresh_is_refused() -> Vec<(u16, Value)> {
+    vec![
+        (
+            200,
+            json!({
+                "token": MINTED_TOKENS[0],
+                "expires_at": chrono::Utc::now().timestamp() + 3600,
+                "refresh_in": 1800,
+                "endpoints": {"api": "https://127.0.0.1:9"}
+            }),
+        ),
+        (
+            200,
+            json!({
+                "data": [{
+                    "id": COPILOT_MODEL,
+                    "policy": {"state": "enabled"},
+                    "supported_endpoints": ["/responses"],
+                    "capabilities": {"supports": {"reasoning_effort": ["low", "medium", "high"]}}
+                }]
+            }),
+        ),
+        (
+            400,
+            json!({
+                "error": "invalid_grant",
+                "error_description": REFRESH_REFUSAL_WORDS,
+            }),
+        ),
+    ]
+}
+
+/// At the door, the refusal arrives inside the turn: a live session on the
+/// account, a sign-in that is due for its own refresh, and a refresh grant
+/// the endpoint refuses. That same `meerkat_resume` answers the typed turn
+/// error whose reason names the binding to sign in to. The answer holds
+/// none of the endpoint's words and names no credential.
+#[tokio::test]
+async fn copilot_door_a_turn_whose_refresh_is_refused_names_the_binding_in_that_turn() {
+    let door = CopilotDoor::open_scripted(an_account_whose_refresh_is_refused()).await;
+    let session_id = door.live_session(None).await;
+    door.sign_in_due_for_refresh().await;
+
+    let answer = refused_call(
+        &door.state,
+        "meerkat_resume",
+        json!({"session_id": session_id.to_string(), "prompt": "a turn"}),
+    )
+    .await;
+    println!("MCP DOOR [live turn, refresh refused in the turn] {answer}");
+    assert_eq!(
+        (door.requests)(),
+        3,
+        "control: the turn asked for the sign-in's refresh once, and for nothing else"
+    );
+    assert_eq!(
+        door.phase(),
+        Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
+        "control: the refused refresh leaves the lease requiring a new sign-in"
+    );
+    assert_eq!(
+        answer["code"], -32603,
+        "the code such a failed turn always had here: {answer}"
+    );
+    assert!(
+        answer["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("Agent error: ")),
+        "the text such a failed turn always had here: {answer}"
+    );
+    assert_eq!(
+        answer["data"]["error"]["kind"], "llm_failure",
+        "the turn error is the answer's data: {answer}"
+    );
+    assert_eq!(
+        answer["data"]["error"]["reason"],
+        json!({
+            "reason_type": "auth_reauth_required",
+            "binding_key": format!("{COPILOT_REALM}/{COPILOT_BINDING}"),
+            "message": format!(
+                "provider authentication failed: provider=openai kind=user_reauth_required \
+                 binding={COPILOT_REALM}/{COPILOT_BINDING}"
+            ),
+        }),
+        "the turn that met the refusal names the binding itself: {answer}"
+    );
+    assert!(
+        !answer.to_string().contains(REFRESH_REFUSAL_WORDS),
+        "the endpoint's words do not reach the answer: {answer}"
+    );
+    assert_names_no_credential("a live turn whose refresh is refused", &answer);
 }
 
 // ---------------------------------------------------------------------------

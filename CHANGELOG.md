@@ -205,6 +205,16 @@ them.
   See "Compaction settings" in `docs/concepts/configuration.mdx` and "The
   notice that a compaction is near" in `docs/guides/memory.mdx`. (#3507)
 
+- `PersistentSessionService::session_summary(id)` answers what `list`
+  answers for one session, read from that session's own entry of the
+  session catalog: `None` where the listing leaves the session out (no
+  entry, archived, its runtime retired or destroyed). A caller that asks
+  about one session should ask it and not list: over a host store `list`
+  waits for every save in flight in the realm, and `session_summary` does
+  not wait for a save of the session. It is a method of the persistent
+  service's own type. The `SessionService` trait, the ephemeral service and
+  every wire shape are unchanged.
+
 - Recovery controls cover terminal supervisor rotations alongside
   distinct-ID terminal history and verify rejection of malformed stored
   rotation receipts.
@@ -414,6 +424,52 @@ them.
   the first of these. The removal of a registration by an archive is the
   case in which no registration follows: a delivery routed while the
   archive held its recovered registration is applied at that next pass.
+
+- Over a host store, a read of a session no longer waits for a save of
+  that session. A save changes Core's memory of the session first and holds
+  the session until the host has answered, and until now every read of the
+  session waited for that answer. What a reader can rely on now:
+  1. A read is never told a state the host did not hold.
+  2. While a save's call is outstanding, the session's status answers at
+     once the state before that save, and from the moment the host has
+     answered the save's batch, that save's state. The status is the
+     session's entry as `list` gives it (`session_summary(id)`, see Added)
+     and the lifecycle record its runtime reads. That holds for every kind
+     of save and in every state of the session, also for a session that has
+     not been loaded since the process started and for one whose stored
+     document is damaged. A status read answers its state or the error it
+     meets.
+  3. A read built from the session's document does the same once the
+     document is in memory: `read(id)`, which JSON-RPC's `session/read`
+     makes, `read_history`, the transcript revisions and the instruction
+     activation records. When a save is the session's first use in the
+     process it loads the document from the host before it sends its batch,
+     and such a read waits for that load and not for the batch.
+  4. Once a save's call has returned successfully, every read that begins
+     after it answers that save's state or a later one. After a save that
+     failed, or whose outcome is unknown, every read of the session answers
+     the session's typed refusal until the realm is reopened, a read that
+     was waiting for the session at that moment included.
+  5. After a crash the host holds the state the last read reported or a
+     later one, never an older one.
+
+  What these reads report is the last committed state, so it can be one
+  save behind the session. Still waiting for saves in flight: `list(query)`
+  and every other read that answers for every session of the realm, a read
+  with an argument of its own (one input's state, one receipt), and every
+  call that changes the session. In memory this costs about 1.3 KB for the
+  status of each session a read or a call has named since the open, nothing
+  for a session nothing has asked about, about 0.8 KB for an id that names
+  no session once a read or a call names it, and about 4 KB in the status's
+  place once the session's document is in memory, whatever the document's
+  length. While a save of a new document is outstanding, the previous
+  document stays in memory beside the new one until the batch settled: a
+  whole document of 64 KiB or more was kept for that time already, and a
+  whole document under 64 KiB and a segmented document are now kept too.
+  The figures were measured on the in-memory test host in an unoptimised
+  build. The session contracts reference (read and list) states the five
+  points, and the host store reference (Reads While A Save Is In Flight)
+  says what Core keeps to answer this way.
 
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
@@ -675,6 +731,22 @@ them.
   stored wait that its call never judged: where the timer had already run,
   that wait is timed out when a host starts or another wait schedule of
   the store runs (the entry under Known issues).
+
+- JSON-RPC no longer lists every session of the realm to answer for one.
+  `session/read`, and the lookup of a session's owner that the router makes
+  before a session-scoped method, listed the whole session catalog and
+  picked one entry out of it: one `session/read` on a SQLite realm of 10,
+  100 and 1,000 sessions read 21, 201 and 2,001 catalog rows, and reads 3
+  at each of those sizes now. Over a host store the listing waits for every
+  save in flight in the realm and refuses while any session's scope
+  refuses. So a read of one session waited for another session's save, and
+  a read of a healthy session answered an error (`failed to list
+  runtime-owned session catalog`) while another session's save had failed.
+  Both now read the one session's catalog entry (`session_summary`, see
+  Added): a session is read while another session's save is outstanding,
+  and beside a session that refuses. `session/list` lists as before, and
+  still waits and refuses that way. The row counts were taken in an
+  unoptimised build with a counter that is not in the product.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.

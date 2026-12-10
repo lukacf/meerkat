@@ -2494,24 +2494,6 @@ impl ToolScope {
     }
 
     /// Replace the durable tool visibility state carried by this projection bridge.
-    ///
-    /// The deferred authority catalog is replaced first, and takes the
-    /// states before this build's names, as a build's first step and the
-    /// boundary refresh take theirs: a name the owner's state or the
-    /// restored state holds a load of keeps the source that load was
-    /// witnessed with, and this build's deferred tools fill the names
-    /// neither state holds. A restore is therefore not refused because a
-    /// same-name tool of another source waits in this build, and that tool
-    /// is never the loaded one: projection still compares each mounted
-    /// tool's source with its witness. The owner's state comes before the
-    /// restored one, as the owner's guard requires; where the two hold loads
-    /// of one name from two sources, the restore is refused.
-    ///
-    /// The filter authority catalog keeps its own order: this build's tools,
-    /// then the witnesses the states retain, then the restored state's
-    /// inherited ceiling pinned to its witnesses. A filter name outside that
-    /// ceiling that was witnessed with one source is not backed beside a
-    /// same-name tool of another source, and that restore is refused.
     pub fn set_visibility_state(
         &self,
         visibility_state: SessionToolVisibilityState,
@@ -2528,7 +2510,8 @@ impl ToolScope {
                 self.visibility_owner.visibility_state()?,
             )
         };
-        let mut deferred_authority_catalog = std::collections::BTreeMap::new();
+        let mut deferred_authority_catalog =
+            deferred_authority_catalog_for_base_tools(&base_tools, &deferred_tool_names);
         extend_deferred_authority_catalog_from_visibility_state(
             &mut deferred_authority_catalog,
             &current_visibility_state,
@@ -2537,11 +2520,6 @@ impl ToolScope {
             &mut deferred_authority_catalog,
             &visibility_state,
         );
-        for (name, witness) in
-            deferred_authority_catalog_for_base_tools(&base_tools, &deferred_tool_names)
-        {
-            deferred_authority_catalog.entry(name).or_insert(witness);
-        }
         self.visibility_owner
             .replace_deferred_tool_authority_catalog(deferred_authority_catalog)?;
 
@@ -4517,10 +4495,17 @@ mod tests {
     /// it was loaded from, as that build defines it, unless a filter of the
     /// stored state hides it. A tool of the build that does not wait is
     /// offered as any tool that does not wait, whatever its source. Nothing
-    /// is offered under the name where no tool carries it or where a tool of
-    /// another source waits under it: that tool is never the loaded one, the
-    /// load stays bound to its first source, and a load of that tool is
-    /// refused for as long as the owner holds the first one.
+    /// is offered under the name where no tool carries it.
+    ///
+    /// Where a tool of another source waits under the name beside a load of
+    /// it, the two owners differ. The owner the load was made on holds the
+    /// load itself, and its state comes before the build's tools: the build
+    /// is not refused, that tool is never the loaded one, the load stays
+    /// bound to its first source, and a load of that tool is refused for as
+    /// long as the owner holds the first one. A new owner holds nothing, so
+    /// the stored load is held against the tool the build mounts, and the
+    /// restore is refused as it was: a stored session does not outrank the
+    /// mounted tools.
     ///
     /// A restore replaces the owner's state with the stored one. Where the
     /// stored state holds no load, the owner holds none after the build, and
@@ -4622,7 +4607,16 @@ mod tests {
         };
         let first = Some("owner-a");
         let loaded = ["deferred: deferred tool", "visible"];
-        let refused = "refused, also after a boundary";
+        // A tool of another source waits beside a load of the name: kept and
+        // never the loaded one on the owner that holds the load, refused at
+        // the restore on a new owner.
+        let beside_a_load = || {
+            if kept {
+                left(&["visible"], first, "refused, also after a boundary")
+            } else {
+                Err("restore: ReplaceVisibilityState refused".to_string())
+            }
+        };
 
         let mut forms = vec![
             (
@@ -4694,7 +4688,7 @@ mod tests {
                     waits(),
                     as_the_load_left_it,
                 ),
-                left(&["visible"], first, refused),
+                beside_a_load(),
             ),
             (
                 form(
@@ -4725,7 +4719,7 @@ mod tests {
                     waits(),
                     policy_denies_the_name,
                 ),
-                left(&["visible"], first, refused),
+                beside_a_load(),
             ),
             (
                 form(
@@ -4743,7 +4737,7 @@ mod tests {
                     waits(),
                     ceiling_without_the_name,
                 ),
-                left(&["visible"], first, refused),
+                beside_a_load(),
             ),
             (
                 form(
@@ -4781,7 +4775,7 @@ mod tests {
                     waits(),
                     ceiling_of_a_fork_source,
                 ),
-                left(&["visible"], first, refused),
+                beside_a_load(),
             ));
         }
         forms
@@ -4826,10 +4820,12 @@ mod tests {
     }
 
     /// The same builds at a cold start: a new owner, and the state the
-    /// session stored when it had loaded the tool.
+    /// session stored when it had loaded the tool. One kind of build is
+    /// refused, as it was: a tool of another source waits under the name
+    /// beside the stored load. The table states it as the restore's refusal.
     #[cfg(feature = "workspace-tests")]
     #[test]
-    fn a_whole_build_at_a_cold_start_is_refused_for_no_form_of_a_loaded_name() {
+    fn a_whole_build_at_a_cold_start_is_refused_only_beside_a_waiting_tool_of_another_source() {
         let differing = builds_after_a_load_that_differ(false);
         assert!(
             differing.is_empty(),
@@ -4839,12 +4835,12 @@ mod tests {
         );
     }
 
-    /// What the restore gives a build is what a boundary already gives a
-    /// session that is not built again. When another source takes the name
-    /// of a loaded tool at a boundary, the boundary applies, the other
-    /// source's tool is not offered, the load stays bound to its first
-    /// source, and a load of the other source's tool is refused, also after
-    /// one more boundary.
+    /// What a build on the owner that holds a load is given is what a
+    /// boundary already gives a session that is not built again. When
+    /// another source takes the name of a loaded tool at a boundary, the
+    /// boundary applies, the other source's tool is not offered, the load
+    /// stays bound to its first source, and a load of the other source's
+    /// tool is refused, also after one more boundary.
     #[cfg(feature = "workspace-tests")]
     #[test]
     fn a_boundary_at_which_another_source_takes_a_loaded_name_keeps_the_load_on_its_first_source() {
@@ -4933,87 +4929,79 @@ mod tests {
         }
     }
 
-    /// With the load kept on the source it was witnessed with, a same-name
-    /// tool of another source is never the loaded one, on the owner the load
-    /// was made on and on a new one: it is not offered after the build or
-    /// after a later boundary, the load still names its first source, and
-    /// the session cannot load the other source's tool. The name stays with
-    /// its first source for the session's life.
+    /// On the owner a load was made on, a same-name tool of another source is
+    /// never the loaded one: it is not offered after the build or after a
+    /// later boundary, the load still names its first source, and the session
+    /// cannot load the other source's tool, before that boundary or after it.
+    /// The name stays with its first source for as long as the owner holds
+    /// the load. (At a cold start that build is refused: the table of
+    /// [`builds_after_a_load`] holds it.)
     #[cfg(feature = "workspace-tests")]
     #[test]
     fn a_kept_load_shadows_a_same_name_tool_of_another_source() {
-        for kept in [true, false] {
-            let earlier = kept_owner_with_a_loaded_tool();
-            let stored = earlier.visibility_state().unwrap();
-            let owner = if kept {
-                earlier
-            } else {
-                Arc::new(super::GeneratedTestToolVisibilityOwner::new())
-            };
-            let other = tool_with_provenance("deferred", "owner-b");
-            let base: Arc<[Arc<ToolDef>]> =
-                vec![tools(&["visible"])[0].clone(), Arc::clone(&other)].into();
-            let scope = ToolScope::new_with_visibility_owner(
-                Arc::clone(&base),
-                HashSet::new(),
-                raw_set(&["deferred"]),
-                generated_visibility_owner_from(Arc::clone(&owner)),
-            )
-            .unwrap_or_else(|err| panic!("kept {kept}: the first step: {err}"));
+        let owner = kept_owner_with_a_loaded_tool();
+        let stored = owner.visibility_state().unwrap();
+        let other = tool_with_provenance("deferred", "owner-b");
+        let base: Arc<[Arc<ToolDef>]> =
+            vec![tools(&["visible"])[0].clone(), Arc::clone(&other)].into();
+        let scope = ToolScope::new_with_visibility_owner(
+            Arc::clone(&base),
+            HashSet::new(),
+            raw_set(&["deferred"]),
+            generated_visibility_owner_from(Arc::clone(&owner)),
+        )
+        .expect("the first step is not refused");
+        scope
+            .set_visibility_state(stored)
+            .expect("the restore is not refused");
+        assert_eq!(
+            scope.visible_tool_names().unwrap(),
+            BTreeSet::from(["visible".into()]),
+            "the other source's tool is not offered"
+        );
+        let first_source = |scope: &ToolScope| {
             scope
-                .set_visibility_state(stored)
-                .unwrap_or_else(|err| panic!("kept {kept}: the restore: {err}"));
-            assert_eq!(
-                scope.visible_tool_names().unwrap(),
-                BTreeSet::from(["visible".into()]),
-                "kept {kept}: the other source's tool is not offered"
-            );
-            let first_source = |scope: &ToolScope| {
-                scope
-                    .visibility_state()
-                    .unwrap()
-                    .requested_witnesses
-                    .get("deferred")
-                    .and_then(|witness| witness.last_seen_provenance.as_ref())
-                    .map(|provenance| provenance.source_id.to_string())
-            };
-            assert_eq!(
-                first_source(&scope),
-                Some("owner-a".to_string()),
-                "kept {kept}: the load names the source it was witnessed with"
-            );
+                .visibility_state()
+                .unwrap()
+                .requested_witnesses
+                .get("deferred")
+                .and_then(|witness| witness.last_seen_provenance.as_ref())
+                .map(|provenance| provenance.source_id.to_string())
+        };
+        assert_eq!(
+            first_source(&scope),
+            Some("owner-a".to_string()),
+            "the load names the source it was witnessed with"
+        );
 
-            let load_of_the_other_source = || {
-                scope
-                    .add_requested_deferred_authorities(&[crate::DeferredToolLoadAuthority::new(
-                        "deferred",
-                        crate::ToolVisibilityWitness {
-                            last_seen_provenance: other.provenance.clone(),
-                        },
-                    )])
-                    .expect_err("the session cannot load the other source's tool")
-                    .to_string()
-            };
-            let refused = load_of_the_other_source();
-            assert!(
-                refused.contains("RequestDeferredTools"),
-                "kept {kept}: the refusal is the generated authority's: {refused}"
-            );
-            let applied = scope
-                .apply_staged(base)
-                .unwrap_or_else(|err| panic!("kept {kept}: a later boundary: {err}"));
-            assert_eq!(
-                applied.visible_names,
-                vec!["visible".to_string()],
-                "kept {kept}: a later boundary does not offer it either"
-            );
-            assert_eq!(first_source(&scope), Some("owner-a".to_string()));
-            let refused_again = load_of_the_other_source();
-            assert!(
-                refused_again.contains("RequestDeferredTools"),
-                "kept {kept}: the load is refused after that boundary too: {refused_again}"
-            );
-        }
+        let load_of_the_other_source = || {
+            scope
+                .add_requested_deferred_authorities(&[crate::DeferredToolLoadAuthority::new(
+                    "deferred",
+                    crate::ToolVisibilityWitness {
+                        last_seen_provenance: other.provenance.clone(),
+                    },
+                )])
+                .expect_err("the session cannot load the other source's tool")
+                .to_string()
+        };
+        let refused = load_of_the_other_source();
+        assert!(
+            refused.contains("RequestDeferredTools"),
+            "the refusal is the generated authority's: {refused}"
+        );
+        let applied = scope.apply_staged(base).expect("a later boundary applies");
+        assert_eq!(
+            applied.visible_names,
+            vec!["visible".to_string()],
+            "a later boundary does not offer it either"
+        );
+        assert_eq!(first_source(&scope), Some("owner-a".to_string()));
+        let refused_again = load_of_the_other_source();
+        assert!(
+            refused_again.contains("RequestDeferredTools"),
+            "the load is refused after that boundary too: {refused_again}"
+        );
     }
 
     /// A PIN of what a restore does with a deny, which the restore's deferred

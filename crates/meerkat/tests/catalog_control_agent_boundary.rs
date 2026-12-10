@@ -1413,11 +1413,13 @@ impl AgentToolDispatcher for SwappableSourceDispatcher {
 }
 
 /// An agent over a [`SwappableSourceDispatcher`] and the catalog control
-/// tools, with a scripted model, built from `session` when one is given.
+/// tools, with a scripted model, built from `session` when one is given and
+/// on a runtime registration when `on_registration` holds its bindings.
 async fn agent_over_a_swappable_source(
     source: &Arc<SwappableSourceDispatcher>,
     client: &Arc<ScriptedCallsClient>,
     session: Option<Session>,
+    on_registration: Option<meerkat_core::RuntimeBuildMode>,
 ) -> Result<meerkat::DynAgent, String> {
     let session_dispatcher: Arc<dyn AgentToolDispatcher> = source.clone();
     let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
@@ -1437,12 +1439,23 @@ async fn agent_over_a_swappable_source(
     if let Some(session) = session {
         builder = builder.resume_session(session);
     }
+    if let Some(mode) = on_registration {
+        builder = builder.runtime_build_mode(mode);
+    }
     let agent = builder
         .build(build_client, tools, store)
         .await
         .map_err(|err| err.to_string())?;
     visibility_provider.set_scope(agent.tool_scope().clone());
     Ok(agent)
+}
+
+/// The next run of an agent built on a runtime registration is stamped as
+/// the runtime stamps the run of a content turn.
+fn stamp_the_next_run_as_a_runtime_turn(agent: &mut meerkat::DynAgent) {
+    agent.set_runtime_execution_kind(Some(
+        meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+    ));
 }
 
 /// The turn in which the session loads `orders_lookup` from the source that
@@ -1534,7 +1547,7 @@ async fn a_load_of_a_name_another_source_took_is_refused_and_the_run_goes_on() {
         source: Mutex::new("first"),
     });
     let client = Arc::new(ScriptedCallsClient::new());
-    let mut agent = agent_over_a_swappable_source(&source, &client, None)
+    let mut agent = agent_over_a_swappable_source(&source, &client, None, None)
         .await
         .expect("the session builds");
     load_from_the_first_source(&mut agent, &client).await;
@@ -1543,17 +1556,60 @@ async fn a_load_of_a_name_another_source_took_is_refused_and_the_run_goes_on() {
     the_shadowed_name_is_refused_and_the_run_goes_on(&mut agent, &client).await;
 }
 
-/// The same after a cold start. The session that loaded `orders_lookup`
-/// from one source is built again from what it stored, over tools in which
-/// another source carries the name. The build is not refused, and the
-/// model's load of the name does not fail the run.
+/// The same after the session is built again on the runtime registration it
+/// loaded the tool on, as a recovery path leaves one: the agent ends, the
+/// registration stays, and the session is built again from what it stored
+/// over tools in which another source carries the name. The registration
+/// holds the load, so the build is not refused, and the model's load of the
+/// name does not fail the run.
 #[tokio::test]
-async fn a_session_built_again_beside_another_source_refuses_its_name_and_the_run_goes_on() {
+async fn a_session_built_again_on_its_registration_beside_another_source_refuses_its_name() {
     let source = Arc::new(SwappableSourceDispatcher {
         source: Mutex::new("first"),
     });
     let client = Arc::new(ScriptedCallsClient::new());
-    let mut agent = agent_over_a_swappable_source(&source, &client, None)
+    let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+    let session = Session::new();
+    let bindings = machine
+        .prepare_bindings(session.id().clone())
+        .await
+        .expect("the session's runtime registration");
+    let on_registration = || {
+        Some(meerkat_core::RuntimeBuildMode::SessionOwned(
+            bindings.clone(),
+        ))
+    };
+
+    let mut agent =
+        agent_over_a_swappable_source(&source, &client, Some(session), on_registration())
+            .await
+            .expect("the session builds on its registration");
+    stamp_the_next_run_as_a_runtime_turn(&mut agent);
+    load_from_the_first_source(&mut agent, &client).await;
+    let stored = agent.session().clone();
+    drop(agent);
+
+    *source.source.lock().unwrap() = "second";
+    let mut rebuilt =
+        agent_over_a_swappable_source(&source, &client, Some(stored), on_registration())
+            .await
+            .expect("the session is built again on its registration beside the other source");
+    stamp_the_next_run_as_a_runtime_turn(&mut rebuilt);
+    the_shadowed_name_is_refused_and_the_run_goes_on(&mut rebuilt, &client).await;
+}
+
+/// A cold start is another matter, and stays as it was. A new owner holds no
+/// load, so the load the session stored is held against the tool the build
+/// mounts: built again from what it stored over tools in which another
+/// source carries the name behind the catalog, the session is refused at the
+/// restore of its tool visibility.
+#[tokio::test]
+async fn a_session_built_again_at_a_cold_start_beside_another_source_is_refused() {
+    let source = Arc::new(SwappableSourceDispatcher {
+        source: Mutex::new("first"),
+    });
+    let client = Arc::new(ScriptedCallsClient::new());
+    let mut agent = agent_over_a_swappable_source(&source, &client, None, None)
         .await
         .expect("the session builds");
     load_from_the_first_source(&mut agent, &client).await;
@@ -1561,8 +1617,13 @@ async fn a_session_built_again_beside_another_source_refuses_its_name_and_the_ru
     drop(agent);
 
     *source.source.lock().unwrap() = "second";
-    let mut rebuilt = agent_over_a_swappable_source(&source, &client, Some(stored))
+    let refusal = agent_over_a_swappable_source(&source, &client, Some(stored), None)
         .await
-        .expect("the session is built again beside the other source's tool");
-    the_shadowed_name_is_refused_and_the_run_goes_on(&mut rebuilt, &client).await;
+        .err()
+        .expect("a cold start beside the other source's waiting tool is refused");
+    assert!(
+        refusal.contains("failed to restore canonical tool visibility state")
+            && refusal.contains("ReplaceVisibilityState"),
+        "the refusal is the restore's: {refusal}"
+    );
 }

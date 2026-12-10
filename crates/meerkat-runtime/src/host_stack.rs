@@ -53,9 +53,18 @@
 //! could not spawn without reporting them, so the first refusal anyone sees
 //! is the `{name}-main` thread; [`HostStackError::ThreadLimit`] reports it
 //! with the worker count, the limits Linux exposes, and the knob.
+//!
+//! Idle memory return. `RKAT_IDLE_MEMORY_RETURN_SECS` sets how many seconds
+//! apart the host looks at its sessions, to hand the memory its allocator
+//! holds free back to the system once they are idle
+//! ([`crate::idle_memory_return`]). Unset, the host takes
+//! [`HOST_IDLE_MEMORY_RETURN_DEFAULT_SECS`], which is 0: off. A value that
+//! is not a whole number of seconds is refused before the runtime starts.
 
 use std::future::Future;
 use std::num::NonZeroUsize;
+
+use crate::idle_memory_return::IdleMemoryReturn;
 
 /// Worker and main-future stack budget for every Meerkat host binary.
 pub const HOST_WORKER_STACK_BUDGET: usize = 8 * 1024 * 1024;
@@ -68,6 +77,16 @@ pub const HOST_WORKER_STACK_FLOOR: usize = 64 * 1024;
 
 /// Environment variable that sets the Tokio worker count of a host runtime.
 pub const HOST_WORKER_THREADS_ENV: &str = "RKAT_WORKER_THREADS";
+
+/// Environment variable that sets the idle memory return of a host: the
+/// seconds between two looks at its sessions, 0 for off
+/// ([`crate::idle_memory_return`]).
+pub const HOST_IDLE_MEMORY_RETURN_ENV: &str = "RKAT_IDLE_MEMORY_RETURN_SECS";
+
+/// The idle memory return of a host that does not set
+/// [`HOST_IDLE_MEMORY_RETURN_ENV`], in seconds between two looks: 0, off.
+/// The one place that decides what an unset variable means.
+pub const HOST_IDLE_MEMORY_RETURN_DEFAULT_SECS: u64 = 0;
 
 /// The variable std reads for the stack of every thread it sizes itself.
 const RUST_MIN_STACK_ENV: &str = "RUST_MIN_STACK";
@@ -123,6 +142,15 @@ pub enum HostStackError {
     )]
     #[non_exhaustive]
     InvalidWorkerThreads { name: String, raw: String },
+    /// The idle memory return variable holds something other than a whole
+    /// number of seconds.
+    #[error(
+        "{name}={raw:?} is not a whole number of seconds; refusing to guess. \
+         Set the seconds between two looks at the process's sessions, or 0 to \
+         turn the idle memory return off."
+    )]
+    #[non_exhaustive]
+    InvalidIdleMemoryReturn { name: String, raw: String },
     /// The OS refused the main thread with EAGAIN after the runtime launched
     /// its workers: the process is, almost always, at its thread limit.
     #[error(
@@ -214,6 +242,7 @@ pub struct HostStackBudget {
     bytes: usize,
     overridden_by: Option<String>,
     worker_threads: Option<WorkerThreads>,
+    idle_memory_return: Option<IdleMemoryReturn>,
 }
 
 /// A worker count and the variable that set it.
@@ -231,6 +260,7 @@ impl HostStackBudget {
             bytes: HOST_WORKER_STACK_BUDGET,
             overridden_by: None,
             worker_threads: None,
+            idle_memory_return: IdleMemoryReturn::from_secs(HOST_IDLE_MEMORY_RETURN_DEFAULT_SECS),
         }
     }
 
@@ -238,7 +268,8 @@ impl HostStackBudget {
     /// and the first one that is set decides; hosts that once had their own
     /// variable pass it after [`HOST_WORKER_STACK_ENV`] so old invocations
     /// keep working. The worker count comes from [`HOST_WORKER_THREADS_ENV`],
-    /// then `TOKIO_WORKER_THREADS`. A value that is not valid UTF-8 is
+    /// then `TOKIO_WORKER_THREADS`, and the idle memory return from
+    /// [`HOST_IDLE_MEMORY_RETURN_ENV`]. A value that is not valid UTF-8 is
     /// refused like any other value that is not a number.
     pub fn from_env(names: &[&str]) -> Result<Self, HostStackError> {
         Self::from_lookup(names, env_lookup)
@@ -258,6 +289,7 @@ impl HostStackBudget {
             budget.overridden_by = Some(name.to_string());
         }
         budget.worker_threads = resolve_worker_threads(&lookup)?;
+        budget.idle_memory_return = resolve_idle_memory_return(&lookup)?;
         Ok(budget)
     }
 
@@ -284,6 +316,13 @@ impl HostStackBudget {
     #[must_use]
     pub fn worker_threads_set_by(&self) -> Option<&'static str> {
         self.worker_threads.map(|workers| workers.set_by)
+    }
+
+    /// The idle memory return [`HOST_IDLE_MEMORY_RETURN_ENV`] set, or the
+    /// default; `None` is off. [`Self::run`] starts it.
+    #[must_use]
+    pub fn idle_memory_return(&self) -> Option<IdleMemoryReturn> {
+        self.idle_memory_return
     }
 
     /// Build a multi-thread Tokio runtime whose workers and blocking threads
@@ -316,6 +355,10 @@ impl HostStackBudget {
     /// size. `make` rather than a future so nothing large crosses a thread
     /// boundary and the future needs no `Send`. A panic in the future is
     /// resumed on the caller.
+    ///
+    /// When the budget carries an idle memory return
+    /// ([`Self::idle_memory_return`]) its task is started on the runtime
+    /// before the future is made, and ends with the runtime.
     pub fn run<T, F, Fut>(&self, name: &str, make: F) -> Result<T, HostStackError>
     where
         F: FnOnce() -> Fut + Send + 'static,
@@ -473,6 +516,26 @@ fn resolve_worker_threads(
 /// worker per available CPU; apply `Some` with `Builder::worker_threads`.
 pub fn worker_threads_from_env() -> Result<Option<NonZeroUsize>, HostStackError> {
     Ok(resolve_worker_threads(env_lookup)?.map(|workers| workers.count))
+}
+
+/// [`HOST_IDLE_MEMORY_RETURN_ENV`]: a whole number of seconds between two
+/// looks, 0 for off. Unset, it is [`HOST_IDLE_MEMORY_RETURN_DEFAULT_SECS`].
+fn resolve_idle_memory_return(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<IdleMemoryReturn>, HostStackError> {
+    // ROWS FIRST: the variable is not read yet.
+    let _ = lookup;
+    Ok(IdleMemoryReturn::from_secs(
+        HOST_IDLE_MEMORY_RETURN_DEFAULT_SECS,
+    ))
+}
+
+/// The idle memory return for a host that builds its own Tokio runtime:
+/// [`HOST_IDLE_MEMORY_RETURN_ENV`], validated as [`HostStackBudget::from_env`]
+/// does. `None` is off; start `Some` with [`crate::idle_memory_return::spawn`]
+/// on the runtime the host's sessions run on.
+pub fn idle_memory_return_from_env() -> Result<Option<IdleMemoryReturn>, HostStackError> {
+    resolve_idle_memory_return(env_lookup)
 }
 
 /// The thread-start hook for a host that builds its own multi-thread Tokio
@@ -657,7 +720,8 @@ fn rlimit_nproc(read: &impl Fn(&str) -> Option<String>) -> Option<u64> {
 }
 
 /// Run a host's main future on the documented budget, honouring
-/// [`HOST_WORKER_STACK_ENV`] and [`HOST_WORKER_THREADS_ENV`].
+/// [`HOST_WORKER_STACK_ENV`], [`HOST_WORKER_THREADS_ENV`] and
+/// [`HOST_IDLE_MEMORY_RETURN_ENV`].
 pub fn run_host<T, F, Fut>(name: &str, make: F) -> Result<T, HostStackError>
 where
     F: FnOnce() -> Fut + Send + 'static,
@@ -1236,6 +1300,98 @@ mod tests {
                 "The runtime starts 1 worker thread (one per available CPU); raise the limit."
             ),
             "{hint}"
+        );
+    }
+
+    /// OFF UNLESS A HOST ASKS. One constant says what an unset variable
+    /// means, and it means off; 0 is off as well; a number of seconds turns
+    /// the idle memory return on with that period.
+    #[test]
+    fn the_idle_memory_return_is_off_until_the_variable_sets_seconds() {
+        assert_eq!(HOST_IDLE_MEMORY_RETURN_ENV, "RKAT_IDLE_MEMORY_RETURN_SECS");
+        assert_eq!(HOST_IDLE_MEMORY_RETURN_DEFAULT_SECS, 0);
+        assert_eq!(HostStackBudget::default_budget().idle_memory_return(), None);
+
+        let period = |pairs: &[(&str, &str)]| {
+            HostStackBudget::from_lookup(&[HOST_WORKER_STACK_ENV], env(pairs))
+                .unwrap_or_else(|error| panic!("{pairs:?} must resolve: {error}"))
+                .idle_memory_return()
+                .map(|setting| setting.period())
+        };
+        assert_eq!(period(&[]), None);
+        assert_eq!(period(&[(HOST_IDLE_MEMORY_RETURN_ENV, "0")]), None);
+        assert_eq!(
+            period(&[(HOST_IDLE_MEMORY_RETURN_ENV, "60")]),
+            Some(std::time::Duration::from_mins(1))
+        );
+        assert_eq!(
+            period(&[(HOST_IDLE_MEMORY_RETURN_ENV, " 300 ")]),
+            Some(std::time::Duration::from_mins(5))
+        );
+        // The variable decides nothing else, and nothing else decides it.
+        let budget = HostStackBudget::from_lookup(
+            &[HOST_WORKER_STACK_ENV],
+            env(&[
+                (HOST_IDLE_MEMORY_RETURN_ENV, "60"),
+                (HOST_WORKER_THREADS_ENV, "3"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(budget.bytes(), HOST_WORKER_STACK_BUDGET);
+        assert_eq!(budget.worker_threads().map(NonZeroUsize::get), Some(3));
+    }
+
+    /// A BAD VALUE IS REFUSED AT START: the budget does not resolve, so the
+    /// host stops before its runtime exists, and the message names the
+    /// variable and the value.
+    #[test]
+    fn an_idle_memory_return_that_is_not_whole_seconds_is_refused() {
+        for raw in ["soon", "-1", "1.5", "60s", ""] {
+            let error = HostStackBudget::from_lookup(
+                &[HOST_WORKER_STACK_ENV],
+                env(&[(HOST_IDLE_MEMORY_RETURN_ENV, raw)]),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    HostStackError::InvalidIdleMemoryReturn { name, raw: refused }
+                        if name == HOST_IDLE_MEMORY_RETURN_ENV && refused == raw
+                ),
+                "{raw:?}: {error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("RKAT_IDLE_MEMORY_RETURN_SECS={raw:?}"))
+                    && message.contains("whole number of seconds"),
+                "{message}"
+            );
+        }
+    }
+
+    /// The host's run starts the idle memory return's task on its runtime
+    /// when the budget carries one, and starts nothing when it does not.
+    #[test]
+    fn run_starts_the_idle_memory_return_only_when_the_budget_carries_one() {
+        let tasks_beside_the_main_future = |pairs: &[(&str, &str)]| {
+            HostStackBudget::from_lookup(&[HOST_WORKER_STACK_ENV], env(pairs))
+                .unwrap()
+                .run("idle-memory-row", || async {
+                    tokio::runtime::Handle::current()
+                        .metrics()
+                        .num_alive_tasks()
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            tasks_beside_the_main_future(&[]),
+            0,
+            "a host that does not ask starts nothing"
+        );
+        assert_eq!(
+            tasks_beside_the_main_future(&[(HOST_IDLE_MEMORY_RETURN_ENV, "3600")]),
+            1,
+            "the task runs beside the main future"
         );
     }
 }

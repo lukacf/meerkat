@@ -106,6 +106,8 @@ mod hook_observation;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host_stack;
 pub mod identifiers;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod idle_memory_return;
 pub mod ingress_types;
 pub mod input;
 pub mod input_acknowledgement;

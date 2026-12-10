@@ -1,0 +1,298 @@
+//! Idle memory return: while every session of the process is idle, hand the
+//! memory the C library's allocator holds free back to the system.
+//!
+//! WHY. A process that runs many sessions frees most of what a burst of
+//! turns allocates. glibc keeps what was freed inside its arenas, so the
+//! resident memory of the process stays near its last peak although the
+//! process holds little of it. One `malloc_trim(0)` gives the free pages of
+//! every arena back to the system.
+//!
+//! WHEN. One task looks at the sessions of every machine of the process
+//! each [`IdleMemoryReturn::period`]. The process is idle when two
+//! successive looks found the same sessions, none of them changed in
+//! between and none with a run in flight. Memory is returned once per idle
+//! stretch: after a return the next one waits for activity, and two returns
+//! are never less than a minute apart.
+//!
+//! Work that only stands does not keep the process from being idle: an
+//! operation that is open for hours, or an input that was admitted and is
+//! not taken up, allocates nothing while it stands. Its arrival and its end
+//! each move the session's generation, and that is activity.
+//!
+//! OFF UNLESS A HOST ASKS. The stock host binaries start the task when
+//! [`crate::host_stack::HOST_IDLE_MEMORY_RETURN_ENV`] sets a number of
+//! seconds ([`crate::host_stack::HostStackBudget::run`]); a host that builds
+//! its own Tokio runtime reads the same variable with
+//! [`crate::host_stack::idle_memory_return_from_env`] and calls [`spawn`].
+//!
+//! Observation only. A look reads each session's quiescence generation and
+//! whether a run of it is in flight, and waits for no lock; it authors no
+//! machine fact, and nothing decides on its answer but this task.
+//!
+//! glibc only (`target_os = "linux"` with `target_env = "gnu"`). On any
+//! other target the allocator has no such call: the task says so once and
+//! ends.
+
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The setting of the idle memory return: how far apart two looks at the
+/// sessions of the process are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleMemoryReturn {
+    period: Duration,
+}
+
+impl IdleMemoryReturn {
+    /// A look every `secs` seconds. `None` for 0: the idle memory return is
+    /// off.
+    #[must_use]
+    pub const fn from_secs(secs: u64) -> Option<Self> {
+        if secs == 0 {
+            None
+        } else {
+            Some(Self {
+                period: Duration::from_secs(secs),
+            })
+        }
+    }
+
+    /// The time between two looks. Memory is returned at the second of two
+    /// looks that agree, so between one and two periods after the last
+    /// activity.
+    #[must_use]
+    pub const fn period(&self) -> Duration {
+        self.period
+    }
+}
+
+/// Two returns of memory are at least this far apart, whatever the period.
+pub(crate) const MIN_RETURN_SPACING: Duration = Duration::from_mins(1);
+
+/// A return of at least this much is said at INFO; a smaller one at DEBUG.
+const NOTABLE_RETURN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether this target's allocator can return its free memory. ROWS FIRST:
+/// the allocator is not called yet, on any target.
+const SUPPORTED: bool = false;
+
+/// One session as a look found it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionSample {
+    /// Which use of which registration of the session was read: a session
+    /// registered again, or taken over in place, reads another value.
+    pub(crate) registration: u64,
+    /// The session's quiescence generation. Every change of the session
+    /// moves it forward (an input that arrives or ends, an operation that
+    /// opens or closes, a run that begins or returns), so two samples of one
+    /// registration with one generation are samples of an unchanged session.
+    pub(crate) generation: u64,
+    /// A run of the session is in flight. The one fact that says "at work"
+    /// by itself: a run can stand in one model call or one tool call for a
+    /// long time without moving the generation.
+    pub(crate) run_in_flight: bool,
+}
+
+/// One look at the sessions of the process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdleLook<K: Eq + Hash> {
+    /// A lock the look does not wait for was held: something is at work.
+    Unreadable,
+    /// Every session of the process, by a key that names it.
+    Sessions(HashMap<K, SessionSample>),
+}
+
+/// What a look decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdleDecision {
+    /// Nothing is to be done now.
+    Wait,
+    /// The process is idle and a return is due.
+    ReturnMemory,
+}
+
+/// The idle decision over successive looks.
+///
+/// Pure: it holds what the last look found, whether memory was returned
+/// since the last activity, and when it was last returned. It reads no
+/// clock and no session: the caller hands it each look and the time.
+#[derive(Debug)]
+#[allow(dead_code)] // ROWS FIRST: the decision that reads these comes next.
+pub(crate) struct IdleTracker<K: Eq + Hash> {
+    /// The sessions of the last look that could be read.
+    last_look: Option<HashMap<K, SessionSample>>,
+    /// Memory was returned and no activity was seen since.
+    returned_since_activity: bool,
+    /// When memory was last returned, on the caller's clock.
+    last_return: Option<Duration>,
+}
+
+impl<K: Eq + Hash> IdleTracker<K> {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_look: None,
+            returned_since_activity: false,
+            last_return: None,
+        }
+    }
+
+    /// Take one look, made at `at` on a clock that only moves forward.
+    ///
+    /// The process is idle at this look when the look before it found the
+    /// same sessions, each with the same registration and generation, and no
+    /// session has a run in flight. A look that differs from the one before
+    /// it, that finds a run in flight, or that could not read the sessions,
+    /// is activity: it arms the next return. An idle look answers
+    /// [`IdleDecision::ReturnMemory`] once, when the return is armed and the
+    /// last return is at least [`MIN_RETURN_SPACING`] ago; an armed return
+    /// that is too close to the last one waits for a later idle look.
+    pub(crate) fn observe(&mut self, look: IdleLook<K>, at: Duration) -> IdleDecision {
+        // ROWS FIRST: nothing is decided yet. Every look is answered "wait".
+        let _ = (look, at, MIN_RETURN_SPACING);
+        IdleDecision::Wait
+    }
+}
+
+/// What one return of free memory gave back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MemoryReturned {
+    /// By how much the resident anonymous memory of the process fell across
+    /// the call, when the system let it be read. Other threads allocate and
+    /// free meanwhile, so it is an indication and not a measure.
+    pub(crate) bytes: Option<u64>,
+    /// How long the call took.
+    pub(crate) took: Duration,
+}
+
+/// The return of free memory as the task calls it: a seam, so that a row
+/// counts the calls where the process would call the allocator.
+pub(crate) trait ReturnFreeMemory: Send + Sync + 'static {
+    /// Return the allocator's free memory to the system. Called on a
+    /// blocking thread: it takes as long as the allocator needs to walk what
+    /// it holds.
+    fn return_free_memory(&self) -> MemoryReturned;
+}
+
+/// The C library's allocator of this process.
+pub(crate) struct CLibraryAllocator;
+
+impl ReturnFreeMemory for CLibraryAllocator {
+    /// ROWS FIRST: nothing is called and nothing is returned, on any
+    /// target.
+    fn return_free_memory(&self) -> MemoryReturned {
+        MemoryReturned {
+            bytes: None,
+            took: Duration::ZERO,
+        }
+    }
+}
+
+/// `RssAnon` of a `/proc/<pid>/status` text, in bytes.
+#[cfg(test)]
+fn resident_anonymous_bytes_of(status: &str) -> Option<u64> {
+    let line = status.lines().find(|line| line.starts_with("RssAnon:"))?;
+    let kib: u64 = line
+        .trim_start_matches("RssAnon:")
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    kib.checked_mul(1024)
+}
+
+/// Start the idle memory return on `runtime`: a task that looks at the
+/// sessions of every machine of this process each `setting.period()` and
+/// returns the C library's free memory to the system when the process is
+/// idle (see the [module](self)).
+///
+/// For a host that builds its own Tokio runtime; [`crate::host_stack::run_host`]
+/// and [`crate::host_stack::HostStackBudget::run`] start it themselves when
+/// [`crate::host_stack::HOST_IDLE_MEMORY_RETURN_ENV`] is set. Start it once
+/// per process: each task returns memory on its own word. The task ends with
+/// the runtime, or when the returned handle is aborted.
+///
+/// The task says that it is on at its first look, one period after its
+/// start, when the host's log subscriber is installed. On a target whose
+/// allocator has no call that returns free memory (anything but glibc) it
+/// says that instead, and ends.
+pub fn spawn(
+    runtime: &tokio::runtime::Handle,
+    setting: IdleMemoryReturn,
+) -> tokio::task::JoinHandle<()> {
+    runtime.spawn(async move {
+        if SUPPORTED {
+            run(
+                setting,
+                crate::meerkat_machine::process_idle_look,
+                Arc::new(CLibraryAllocator),
+            )
+            .await;
+        } else {
+            tokio::time::sleep(setting.period()).await;
+            tracing::warn!(
+                "idle memory return is set, but this target's allocator has no call that \
+                 returns free memory to the system (glibc only): nothing is returned"
+            );
+        }
+    })
+}
+
+/// The task: one look each period, and a return of free memory on a
+/// blocking thread whenever the tracker asks for one.
+async fn run<K: Eq + Hash>(
+    setting: IdleMemoryReturn,
+    mut look: impl FnMut() -> IdleLook<K>,
+    memory: Arc<dyn ReturnFreeMemory>,
+) {
+    let began = tokio::time::Instant::now();
+    let mut tracker = IdleTracker::new();
+    let mut announced = false;
+    loop {
+        tokio::time::sleep(setting.period()).await;
+        if !announced {
+            announced = true;
+            tracing::info!(
+                period_secs = setting.period().as_secs(),
+                "idle memory return is on: free memory goes back to the system when the \
+                 sessions of this process are idle"
+            );
+        }
+        if tracker.observe(look(), began.elapsed()) != IdleDecision::ReturnMemory {
+            continue;
+        }
+        let memory = Arc::clone(&memory);
+        match tokio::task::spawn_blocking(move || memory.return_free_memory()).await {
+            Ok(returned) => report(returned),
+            Err(error) => {
+                tracing::warn!(%error, "idle memory return: the return of free memory did not complete");
+            }
+        }
+    }
+}
+
+/// Say what a return gave back: at INFO from [`NOTABLE_RETURN_BYTES`], at
+/// DEBUG below it.
+fn report(returned: MemoryReturned) {
+    let took_ms = u64::try_from(returned.took.as_millis()).unwrap_or(u64::MAX);
+    match returned.bytes {
+        Some(bytes) if bytes >= NOTABLE_RETURN_BYTES => tracing::info!(
+            returned_mib = bytes / (1024 * 1024),
+            took_ms,
+            "idle memory return: free memory returned to the system"
+        ),
+        Some(bytes) => tracing::debug!(
+            returned_kib = bytes / 1024,
+            took_ms,
+            "idle memory return: free memory returned to the system"
+        ),
+        None => tracing::debug!(
+            took_ms,
+            "idle memory return: free memory returned to the system; how much could not be read"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests;

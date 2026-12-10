@@ -1,0 +1,118 @@
+//! The idle pass: one read-only look at the sessions of every machine of
+//! this process, for the idle memory return ([`crate::idle_memory_return`]).
+//!
+//! Observation only. For each session the pass takes two facts inside one
+//! hold of the session authority's lock, the lock every bump of the
+//! session's quiescence generation is made under: the generation, and
+//! whether a run is in flight (the definition the quiescence read of one
+//! session uses). It takes the runtime's map of sessions by a try and no
+//! other lock: nothing it could wait on behind I/O, no store, no driver, no
+//! operations registry. It authors no machine fact, and nothing decides on
+//! its answer but whether the process hands the memory its allocator holds
+//! free back to the system.
+//!
+//! THE LIST OF MACHINES. A process can hold more than one machine: a host's
+//! own, and one built only to mint a handle. The idle memory return is one
+//! task for the whole process, started by the host, which knows no machine.
+//! So every machine joins a process-wide list when it is built and leaves
+//! it when its last handle is dropped. The list holds weak handles: it
+//! keeps no machine alive. A pass upgrades them for the length of the pass
+//! and lets them go outside the list's lock, because a machine whose other
+//! handles went away meanwhile is dropped by the pass, and a machine's drop
+//! takes that lock to leave the list.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
+
+use meerkat_core::types::SessionId;
+
+use super::{MeerkatMachine, MeerkatMachineShared};
+use crate::idle_memory_return::{IdleLook, SessionSample};
+
+/// One session of one machine, as a pass names it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct IdlePassSession {
+    /// The machine's address: its identity while it lives. Compared, never
+    /// dereferenced.
+    pub(super) machine: usize,
+    pub(super) session_id: SessionId,
+}
+
+/// The machines of this process.
+static MACHINES: StdMutex<Vec<Weak<MeerkatMachineShared>>> = StdMutex::new(Vec::new());
+
+/// Add a machine that was just built to the process's list. ROWS FIRST: no
+/// machine is listed yet.
+pub(super) fn enlist(machine: &Arc<MeerkatMachineShared>) {
+    let _ = machine;
+}
+
+/// Take a machine that is being dropped off the process's list. ROWS FIRST:
+/// no machine is listed yet.
+pub(super) fn delist(machine: &MeerkatMachineShared) {
+    let _ = machine;
+}
+
+/// The machines of this process that are alive now. The list's lock is
+/// free again when this returns: the caller drops the handles outside it.
+fn live_machines() -> Vec<MeerkatMachine> {
+    let listed = MACHINES.lock().unwrap_or_else(PoisonError::into_inner);
+    listed
+        .iter()
+        .filter_map(Weak::upgrade)
+        .map(|shared| MeerkatMachine { shared })
+        .collect()
+}
+
+/// One look at the sessions of every machine of this process.
+pub(crate) fn process_idle_look() -> IdleLook<IdlePassSession> {
+    idle_look_over(&live_machines())
+}
+
+/// One look at the sessions of `machines`. A machine whose sessions cannot
+/// be read without waiting makes the whole look unreadable: something is at
+/// work there.
+pub(super) fn idle_look_over(machines: &[MeerkatMachine]) -> IdleLook<IdlePassSession> {
+    let mut sessions = HashMap::new();
+    for machine in machines {
+        let Some(sampled) = machine.idle_pass_sessions() else {
+            return IdleLook::Unreadable;
+        };
+        let address = Arc::as_ptr(&machine.shared).addr();
+        for (session_id, sample) in sampled {
+            sessions.insert(
+                IdlePassSession {
+                    machine: address,
+                    session_id,
+                },
+                sample,
+            );
+        }
+    }
+    IdleLook::Sessions(sessions)
+}
+
+impl MeerkatMachine {
+    /// Every session of this machine as an idle pass reads it, or `None`
+    /// when the runtime's map of sessions is held for writing (a
+    /// registration, an executor claim): the pass does not wait for it, and
+    /// the caller takes that as "at work".
+    ///
+    /// Each session is sampled inside ONE hold of its authority's lock, a
+    /// plain lock that is never held across an await or a blocking wait: the
+    /// generation belongs to the state it is read with. Nothing is changed.
+    pub(crate) fn idle_pass_sessions(&self) -> Option<Vec<(SessionId, SessionSample)>> {
+        // ROWS FIRST: no session is read yet.
+        None
+    }
+}
+
+/// Whether `machine` is in the process's list.
+#[cfg(test)]
+pub(super) fn is_listed(machine: *const MeerkatMachineShared) -> bool {
+    MACHINES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|listed| std::ptr::eq(listed.as_ptr(), machine))
+}

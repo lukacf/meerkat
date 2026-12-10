@@ -1418,6 +1418,10 @@ pub mod dsl;
 pub(crate) mod dsl_authority;
 mod dsl_effects;
 mod durability_health;
+#[cfg(not(target_arch = "wasm32"))]
+mod idle_pass;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use idle_pass::process_idle_look;
 #[cfg(feature = "live")]
 mod live_context_preparation;
 mod llm_reconfigure;
@@ -15034,6 +15038,18 @@ impl MeerkatMachine {
                 test_before_finalized_unregister_removal: StdMutex::new(None),
             }),
         }
+        .listed_for_the_idle_pass()
+    }
+
+    /// Put this newly built machine on the process's list for the idle pass
+    /// (`idle_pass`), which the idle memory return reads. The list keeps no
+    /// machine alive, and the machine leaves it when its last handle is
+    /// dropped. On wasm32, which has no idle memory return, this does
+    /// nothing.
+    fn listed_for_the_idle_pass(self) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        idle_pass::enlist(&self.shared);
+        self
     }
 
     /// Create an ordinary persistent adapter with shared execution custody.
@@ -15329,7 +15345,8 @@ impl MeerkatMachine {
                 #[cfg(test)]
                 test_before_finalized_unregister_removal: StdMutex::new(None),
             }),
-        })
+        }
+        .listed_for_the_idle_pass())
     }
 
     /// The realm's governed persistent machine, staged before its native
@@ -16254,6 +16271,9 @@ mod registration_use_tests;
 #[cfg(test)]
 mod quiescence_read_tests;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod idle_pass_tests;
+
 #[cfg(test)]
 mod durability_gate_wait_tests;
 
@@ -16280,6 +16300,9 @@ impl Drop for MeerkatMachineShared {
     /// (an exported configured-attachment authority) may still observe one of
     /// its agent bindings as current.
     fn drop(&mut self) {
+        // The process's list of machines names this one no longer.
+        #[cfg(not(target_arch = "wasm32"))]
+        idle_pass::delist(self);
         for entry in self.sessions.get_mut().values() {
             entry.agent_binding.retire();
             entry.tool_surface_gate.retire();

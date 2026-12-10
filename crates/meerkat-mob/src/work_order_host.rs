@@ -784,6 +784,13 @@ pub(crate) fn member_bound_workgraph_service(
 /// seat still writes as its member. A build with no member binding, or one
 /// whose binding lowers to no key, states no caller, and the resolver is
 /// asked for each call as before.
+///
+/// The caller is stated here and nowhere else: where the mob's provisioner
+/// builds the surface of a member it seats. A member binding on a build is
+/// no proof by itself that the session runs in its mob (the factory restores
+/// a stored binding at any resume), so a build the mob did not provision,
+/// over a host's own tools, states nothing and its calls are bound as that
+/// host binds any session's.
 pub(crate) fn member_workgraph_tool_surface(
     service: &meerkat::WorkGraphService,
     build: &meerkat_core::service::SessionBuildOptions,

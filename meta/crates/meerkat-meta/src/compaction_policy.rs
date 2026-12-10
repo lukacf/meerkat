@@ -93,7 +93,10 @@ pub fn with_meta_compaction_defaults(mut config: Config) -> Config {
 /// unknown keys, so a typo would silently inherit the model-aware default —
 /// the exact failure mode this module exists to remove. Meta's config
 /// surfaces reject the typo instead.
-pub const COMPACTION_POLICY_KEYS: [&str; 6] = [
+///
+/// A slice, so that a key added later changes the list and not the
+/// constant's type.
+pub const COMPACTION_POLICY_KEYS: &[&str] = &[
     "auto_compact_threshold",
     "recent_turn_budget",
     "max_summary_tokens",
@@ -347,6 +350,25 @@ mod tests {
         let error = parse_compaction_policy(&json!({ "near_notice": "off" }))
             .expect_err("a switch that is no boolean must fail closed");
         assert!(error.contains("is invalid"), "{error}");
+    }
+
+    /// The key list is read as a slice, whatever its length, and names the
+    /// near-compaction switch beside the keys it named before. (The binding
+    /// below does not compile against an array, so this row also holds the
+    /// constant's type.)
+    #[test]
+    fn the_policy_key_list_is_a_slice_that_names_the_near_notice_switch() {
+        let keys: &[&str] = COMPACTION_POLICY_KEYS;
+        for key in [
+            "auto_compact_threshold",
+            "recent_turn_budget",
+            "max_summary_tokens",
+            "min_turns_between_compactions",
+            "history_retained_rewrites",
+            "near_notice",
+        ] {
+            assert!(keys.contains(&key), "the list names {key}: {keys:?}");
+        }
     }
 
     /// A host's configuration document can state the switch, and the host

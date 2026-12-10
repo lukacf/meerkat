@@ -9,10 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking
 
-- `meerkat_meta::COMPACTION_POLICY_KEYS` is a `[&str; 6]` (it was a
-  `[&str; 5]`): it names the new key `near_notice` (see Added). Rust code
-  that writes the array's length in a type no longer compiles until it says
-  6; code that iterates the keys or asks `contains` is not affected.
+- `meerkat_meta::COMPACTION_POLICY_KEYS` is a slice, `&[&str]` (it was a
+  `[&str; 5]`), and names the new key `near_notice` (see Added). Rust code
+  that writes the array type, takes the constant where an array is expected
+  or destructures it no longer compiles until it reads a `&[&str]`, and a
+  loop over the constant by value now yields `&&str` where it yielded
+  `&str`; `iter()`, `contains`, `len` and indexing read as before. A key
+  added later changes the list and not the constant's type.
 
 ### Added
 

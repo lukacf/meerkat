@@ -497,6 +497,7 @@ path-classifier-selftest-classifiers:
 tlc-lane-selftest:
 	@echo "$(GREEN)Self-testing the TLC lane's parts over a stand-in tlc...$(NC)"
 	@bash scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts
+	@python3 scripts/tests/test_exclusivity_guard_prefix.py
 
 buildbuddy-install:
 	@echo "$(GREEN)Installing pinned BuildBuddy CLI...$(NC)"
@@ -733,8 +734,9 @@ machine-verify: xtask-build
 	./crates/xtask/tests/machine_verify_all_tlc_test.sh $(XTASK_BIN) $(if $(MACHINE_VERIFY_PART),--part $(MACHINE_VERIFY_PART))
 
 # Every group validates the whole nightly partition before its model sweep.
-# Generic real TLC controls run once, in session_document; without a group
-# the local target still runs every companion and all the generic controls.
+# Generic semantic/enum/OOM controls run once in session_document. Generic
+# guard-prefix and permutation controls run once in workgraph for scheduling;
+# they are generic controls. With no group, every companion and control runs once.
 machine-verify-exclusivity: xtask-build
 	./scripts/repo-cargo test \
 		$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-schema) \
@@ -753,9 +755,45 @@ machine-verify-exclusivity: xtask-build
 			--lib exclusivity_tlc_oom_is_a_visible_failure; \
 	fi
 	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = workgraph ]; then \
+		guard_prefix_root=; \
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
-			--lib workgraph_claim_witness_tlc_controls; \
+			--lib workgraph_claim_witness_tlc_controls && \
+		python3 scripts/tests/test_exclusivity_guard_prefix.py && \
+		guard_prefix_root=$$(mktemp -d "$${TMPDIR:-/tmp}/meerkat-guard-prefix-controls.XXXXXX") && \
+		MEERKAT_GUARD_PREFIX_CONTROLS="$$guard_prefix_root/exports" ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib guard_prefix_controls:: && \
+		python3 scripts/verify-exclusivity-guard-prefix.py --suite guard-prefix \
+			--exports "$$guard_prefix_root/exports" --output "$$guard_prefix_root/tlc"; \
+		guard_prefix_status=$$?; \
+		if [ -n "$${guard_prefix_root:-}" ]; then \
+			if [ "$$guard_prefix_status" -eq 0 ]; then \
+				rm -rf -- "$$guard_prefix_root" || exit $$?; \
+			else \
+				printf 'Guard-prefix controls failed (status %s); inputs and results retained at %s\n' "$$guard_prefix_status" "$$guard_prefix_root" >&2; \
+			fi; \
+		fi; \
+		[ "$$guard_prefix_status" -eq 0 ] || exit "$$guard_prefix_status"; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = workgraph ]; then \
+		guard_permutation_root=; \
+		guard_permutation_root=$$(mktemp -d "$${TMPDIR:-/tmp}/meerkat-guard-permutation-controls.XXXXXX") && \
+		MEERKAT_GUARD_PERMUTATION_CONTROLS="$$guard_permutation_root/exports" ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib guard_permutation_controls:: && \
+		python3 scripts/verify-exclusivity-guard-prefix.py --suite guard-permutation \
+			--exports "$$guard_permutation_root/exports" --output "$$guard_permutation_root/tlc"; \
+		guard_permutation_status=$$?; \
+		if [ -n "$${guard_permutation_root:-}" ]; then \
+			if [ "$$guard_permutation_status" -eq 0 ]; then \
+				rm -rf -- "$$guard_permutation_root" || exit $$?; \
+			else \
+				printf 'Guard-permutation controls failed (status %s); inputs and results retained at %s\n' "$$guard_permutation_status" "$$guard_permutation_root" >&2; \
+			fi; \
+		fi; \
+		[ "$$guard_permutation_status" -eq 0 ] || exit "$$guard_permutation_status"; \
 	fi
 
 	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = mob ]; then \

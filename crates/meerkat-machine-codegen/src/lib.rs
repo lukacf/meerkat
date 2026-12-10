@@ -14,7 +14,13 @@
 #![cfg_attr(test, allow(clippy::expect_used))]
 
 #[cfg_attr(test, allow(dead_code))]
-mod artifacts;
+mod artifacts {
+    include!("artifacts.rs");
+
+    // Keep compiler tests in their owning crate when xtask includes the renderer.
+    #[cfg(test)]
+    include!("artifacts_tests.rs");
+}
 mod render;
 
 #[cfg(not(test))]

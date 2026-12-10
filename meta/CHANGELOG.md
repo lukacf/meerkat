@@ -7,8 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- `meerkat_meta::COMPACTION_POLICY_KEYS` is a slice, `&[&str]` (it was a
+  `[&str; 5]`), and names the new key `near_notice` (see Added). Rust code
+  that writes the array type, takes the constant where an array is expected
+  or destructures it no longer compiles until it reads a `&[&str]`, and a
+  loop over the constant by value now yields `&&str` where it yielded
+  `&str`; `iter()`, `contains`, `len` and indexing read as before. A key
+  added later changes the list and not the constant's type.
+
 ### Added
 
+- The gateway writes a line for each member its start leaves broken, with
+  the reason: `the mob's start left this member broken` at WARN, with
+  `member`, `code` (Core's refusal code, `none` where Core recorded none)
+  and `reason`. Its ready warning counted and named the members without a
+  reason, so the cause was readable only from `broken_members`. The lines
+  are bounded as the names in the ready warning are, at eight: the reason
+  of a ninth member is read from `meta/status`. Shown by rows over the real
+  gateway: one line for one member left broken, eight for nine.
 - Python and TypeScript SDKs: a typed `DecisionPresentation` for what a host
   showed of a durable decision. `MobHandle.decisions_present` /
   `decisionsPresent` and the `presentation` of a `DecisionAttestation` take
@@ -27,6 +45,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and everything that depends on the held decision stay with the gateway,
   which answers as before. A mapping is still accepted in both places and
   is sent as it is.
+- Python and TypeScript SDKs: a host can name the root of the members'
+  comms key pairs. `MetaBuilder.session_identity_config_root(path)` (Python)
+  and `MetaBuilder.sessionIdentityConfigRoot(path)` (TypeScript) send
+  `runtime_options.session_identity_config_root`, which the gateway already
+  takes and the Rust builder already sets. With it the gateway keeps each
+  member session's key pair under `<path>/.rkat/session_comms_identity` and
+  looks nowhere else; without it the key pairs stay under the per-user
+  default of the account that runs the gateway, as before. Until now a host
+  on either SDK could send the key only from a hand-built `meta/init`
+  payload. It matters for a state directory that moves to another machine:
+  a restored member's comms endpoint must match the one its state recorded,
+  and a start that does not find the key pairs brings every restored member
+  up broken. The option's row in the configuration reference is new as
+  well. An empty path is refused by both builders before anything is sent.
 - Python and TypeScript SDKs: a host can observe the gateway's startup
   phases while `connect()` waits. `MetaBuilder.on_init_progress(handler)`
   (Python) and `MetaBuilder.onInitProgress(handler)` (TypeScript) call the
@@ -50,6 +82,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Nothing changes on the wire or in the gateway, which has sent these
   notifications since Meta 0.9.0; an older gateway that answers `meta/init`
   once never calls the handler.
+
+- **A host can switch Meerkat's near-compaction notice off for its
+  members.** A member whose context nears a compaction is told once, by a
+  system notice that names `memory_handover`. A host that asks its agents
+  for the handover itself can now declare `near_notice: false` in its
+  compaction policy: `runtime_options.compaction` of `rpc_gateway`, the
+  `compaction` key of `meta_gateway`, and
+  `UnifiedRuntimeBuilder::compaction` for a Rust host. No notice is given
+  then, and nothing else changes: members are offered `memory_handover` as
+  before, a recorded handover is carried through every compaction, and the
+  policy's other keys mean what they meant. A host that states the key in
+  the Meerkat host config its gateway starts from (`[compaction]
+  near_notice`, through `meerkat_config_path`, which the SDK builders set
+  with `meerkat_config` and `meerkatConfig`) is heard as well. Where both
+  are given, the switch is kept from the host config when the policy does
+  not state it; every other key is the policy's, as before (a policy
+  replaces the host config's `[compaction]` section, an empty policy
+  included, so a policy that states only `near_notice` resets the other
+  keys too). A policy that does not state the key, on a host config that
+  does not either, behaves as before. The key takes effect for the members
+  built after the gateway starts with it. It needs Meerkat Core of this
+  release. (#3507)
+
+- Forge: the terminal command drives only the server of its own folder's
+  build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
+  runtime selected for Forge's own setup team: its Meta and Core versions
+  and, for a selected gateway file, the file's digest; `null` without a
+  selection; never a path. The browser pages do not read it. `meta-forge
+  version` shows the Forge release, the agent team runtime and the guide
+  runtime of its folder and of the server. Every other command that drives
+  the server stops with exit code 80 and names both sides when one of the
+  three differs. A server that does not report its guide runtime is served,
+  and the command says so on standard error.
 - Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
   folder, drives a running Forge from the same computer, over SSH too: talk
   to the guide, accept a plan, install an agent team on this computer and
@@ -73,6 +138,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   one processor core), at the price that a gateway which hangs there
   without exiting is noticed only when the 1,200 seconds end; see "A start
   runs out of time" in Forge's troubleshooting page.
+- Forge: an agent team that Forge compiles installs Meta 0.9.22, where it
+  installed 0.9.11: the `meerkat-meta` 0.9.22 client, pinned by its SHA-256,
+  and the `rpc_gateway` and `meta_gateway` of the `meta-v0.9.22` release,
+  checked against that release's checksum manifests. The models a team may
+  name are those of the 0.9.22 catalog: the earlier ones and
+  `claude-fable-5-2`, `gemini-4-carbon`, `gemini-4-hydrogen`,
+  `gemini-4-neon`, `gpt-6.2-astra`, `gpt-6.2-sol` and `gpt-live-1.1`. The
+  Guide rows of Forge's release inputs name the same release. A team that
+  is installed keeps the release it was compiled for, as before: Forge does
+  not update an installed agent team, and a package of another release
+  unpacked over one does not start and leaves its state as it is. To move
+  to 0.9.22, install the new package as a new team. Custom applications
+  keep their own runtime selection, and the published Forge 0.3.1 package
+  is as it was.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Fixed), which changes what
   a gateway answers for such a holder. A shared member named so in the realm
@@ -98,6 +177,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     the host gives the item to both, and otherwise only that a wait on the
     item ended.
 
+- Grant gates and identity tools: a member whose profile both denies an
+  identity tool and puts it behind a grant (`tools.deny` and
+  `tools.grant_gated` name the same identity tool) is now built, and the
+  deny wins (the tool is not offered and a call of it is refused
+  `access_denied`), where its build was refused before (`'<tool>' is
+  grant-gated, but the build's tool policy refuses it`). A member whose
+  profile gates an identity tool on a launch that offers no identity tool
+  is built now too, where its build was refused before (`... but no tool
+  source of this build provides it`): no identity tool is offered and a
+  call of the name is answered `tool_not_found`. Both come with the change
+  under Fixed for a member whose own profile puts an identity tool behind a
+  grant.
 - Python and TypeScript SDKs: the declared type of
   `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
   the mapping (Python `DecisionPresentation | dict[str, Any] | None`,
@@ -110,6 +201,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A member whose own profile puts an identity tool behind a grant is no
+  longer left broken by the start that follows a kill of the gateway
+  process. Such a profile names, as a tool of its `tools.grant_gated`, one
+  of `identity_create`, `identity_update`, `identity_archive`,
+  `identity_unarchive`, `identity_remove`, `identity_list`, `identity_get`
+  and `identity_directory`. Since 0.9.15 by the code, and confirmed by runs
+  on the published 0.9.21 and 0.9.22 gateways, such a member that was in a
+  run when the process was killed (a model turn is enough: no tool call
+  need be in flight) was named in `broken_members` by the next start, with
+  an `error` that reads `failed to restore durable session '<id>': session
+  error: agent error: scoped tool grant gate refused: 'identity_archive' is
+  grant-gated, ...`, a gated identity tool as the name. On a release from
+  0.9.15 to 0.9.22, bring such a member back by stopping the gateway
+  normally (`meta/shutdown`) and starting it again within fifteen minutes,
+  the time a normal stop keeps a turn for: that start lists no broken
+  member and resumes the run the member was in. A later start ends the run
+  instead of resuming it. Do not reload the member before the stop
+  (`meta/reload_member` is refused and ends the run in the same way), and
+  do not retire, respawn or reset it. The cause: a member is offered the
+  identity tools only while the host's identity surface is mounted on its
+  session, and a start after a kill restores a member that was in a run
+  before the gateway has mounted that surface. A member's own grant gate
+  refuses its build for a gated tool name the build does not mount, so the
+  build was refused for the identity tool's name. The hook every member
+  build passes now hands Core each identity tool name of the member's own
+  gate as an entry the gate installs where the build mounts the tool. Such
+  an entry never refuses a build and gates the tool from the moment it
+  appears: the start builds the member, the member's run goes on at that
+  start, the gated tool is not offered, and a call of it is held
+  `tool_grant_required` in the words it had before the kill. Only the eight
+  names are handed over. A gate that names any other tool the build does
+  not mount is refused as before, a misspelt identity tool name included,
+  at a member's first build and at the start after a kill, which names that
+  tool. Two builds that were refused are built now, and neither opens a
+  tool. On a launch that offers no identity tool (it gives no identity
+  policy), a profile that gates one builds its member, and a call of the
+  name is answered `tool_not_found`. A profile that both denies an identity
+  tool and gates it builds its member, and the deny wins: the tool is not
+  offered and a call of it is refused `access_denied`. Not changed: a gate
+  that names a tool of the host's agent customizer, which Known issues
+  describes. Shown by rows over the real gateway with a scripted model (a
+  command in flight at the kill, a model turn at the kill alone and with an
+  input queued, two kills in a row, a misspelt gate at the first build and
+  at the start after a kill, the two builds that were refused) and by rows
+  of the hook with Core's factory.
 - The Console names the skill, and says why, when a preloaded skill does not
   resolve. Its row for a `skill_resolution_failed` event read "Skill
   resolution failed" with the bare name of the reason (`not_found`, `load`)
@@ -120,6 +256,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- Forge: installing a package's gateway and maintenance tool no longer
+  holds them in memory. The package's installer kept each downloaded
+  archive whole, asked the decompressor for its whole size limit at once (1
+  GiB and more for a Meta package, whatever the size of the binary) and
+  held both unpacked binaries until both were verified. Measured with two
+  binaries of 24 MiB each, an install held 1,120 MiB at its peak for a Meta
+  package and 608 MiB for a 0.8 package; it now holds 4.6 MiB, the same for
+  binaries of 200 MiB. Each archive goes to a file as it is received, with
+  its SHA-256 and its size limit kept as it goes; each binary goes from
+  there to a second file the same way; and the files are renamed into place
+  once every binary is verified. They are staged in a folder of the
+  install's own in the package's private `.bin`, so `.bin` needs room for
+  both binaries and one archive at once, beside what is installed. An
+  install that fails, or is asked to end (SIGTERM, SIGHUP), removes its
+  folder. The folder of an install that was killed is removed by the next
+  install in that package before it stages anything; an install that still
+  runs is never touched, so two at once both succeed. A request to end that
+  the caller had ignored, as under `nohup`, stays ignored. Once an install
+  is done, `.bin` holds what it installed and nothing else. Every check is
+  as it was, and the receipts are unchanged.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Changed). The gateway reads
   whose member's session it is from its stored record of the session, and
@@ -146,37 +302,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Known issues
 
-- Since 0.9.15 by the code, and confirmed by runs on the published 0.9.21
-  and 0.9.22 gateways: the start that follows a kill of the gateway process
-  leaves a member broken when the member's own profile puts an identity
-  tool behind a grant and the member was in a run when the process was
-  killed. Such a profile names, as a tool of its `tools.grant_gated`, one
-  of `identity_create`, `identity_update`, `identity_archive`,
-  `identity_unarchive`, `identity_remove`, `identity_list`, `identity_get`
-  and `identity_directory`. A model turn is enough for the run: no tool
-  call need be in flight. The start names the member in `broken_members`
-  (the result of `meta/init`, and `meta/status`), `meta/status_identity`
-  gives its state as `broken`, and the start's warning that it left members
-  broken counts and names it, without the reason. The member's `error`
-  reads `failed to restore durable session '<id>': session error: agent
-  error: scoped tool grant gate refused: 'identity_archive' is
-  grant-gated, ...`, with a gated identity tool as the name. While that
-  process runs, `meta/send` to the member is refused with the same text. To
-  bring the member back, stop the gateway normally (`meta/shutdown`) and
-  start it again within fifteen minutes, the time a normal stop keeps a
-  turn for. That start lists no broken member and resumes the run the
-  member was in, with nothing sent to the member. A later start lists no
-  broken member either, but ends the run instead of resuming it (run at
-  sixteen minutes): the member is built at its next message, and its model
-  is told that the run was interrupted and its input not queued again. Do
-  not reload the member before the stop: `meta/reload_member` is refused
-  with the same text and ends the run in the same way. Do not retire,
-  respawn or reset the member either. A member without a grant gate is not
-  affected, and neither is a start that follows a normal stop. The 0.9.22
-  notes do not name this. The repair is planned.
-- A gate that names a tool of the host's agent customizer is affected more
-  widely: a member in a run at any stop, a normal one included, is broken
-  at the next start and at the starts after it. Its `error` in
+- A member whose own profile puts a tool of the host's agent customizer
+  behind a grant (the profile names the tool in its `tools.grant_gated`),
+  and that is in a run at a stop of the gateway, a normal stop included, is
+  broken at the next start and at the starts after it. Its `error` in
   `broken_members` ends `scoped tool grant gate refused: '<tool>' is
   grant-gated, but no tool source of this build provides it`. Until it is
   repaired, either give the tool from the host's session builder
@@ -187,7 +316,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   goes on, but the tool is open while the entry is out; declare the entry
   again at a start that finds the member idle. A normal stop and start
   alone does not help. This stands on runs of a gateway built from the
-  0.9.22 tag, after a normal stop. The repair is planned.
+  0.9.22 tag, after a normal stop. A gate that names an identity tool is
+  repaired: see the entry under Fixed on a member whose own profile puts an
+  identity tool behind a grant. The repair of this one is planned.
+
+### Upgrade notes
+
+- Hosts that declare `near_notice` in a compaction policy and later go back
+  to 0.9.22. A 0.9.22 gateway that is handed
+  `runtime_options.compaction.near_notice` (or the key in `meta_gateway`'s
+  `compaction`) refuses to start, naming the unsupported field: remove the
+  key from the policy before the rollback. A 0.9.22 gateway ignores the key
+  in the Meerkat host config, and its members are told again.
 
 ## [0.9.22] - 2026-12-10
 

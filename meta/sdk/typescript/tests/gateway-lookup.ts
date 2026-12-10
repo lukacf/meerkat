@@ -21,11 +21,18 @@
  * A lookup that finds nothing says every path it looked at and the command
  * that builds a gateway. `META_RPC_GATEWAY_BIN` is the caller's to read: the
  * rows of this suite that take a named gateway never look for a built one.
+ *
+ * `npm test` runs its test processes under a temporary home, and a wrapper
+ * asked under that home would name a root in it. A lookup that is given no
+ * environment reads this process's with the caller's homes put back
+ * (`asStarted` in own-homes.ts).
  */
 import { execFileSync } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { asStarted } from "./own-homes.js";
 
 export const BUILD_COMMAND = "./scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway";
 /** Both wrappers build into this root when the caller sets it. */
@@ -79,7 +86,7 @@ function canBeRun(path: string): boolean {
  * The gateway this tree built, Meta's lane before the repository's: the first
  * `debug/rpc_gateway` that can be run.
  */
-export function findBuiltGateway(env: NodeJS.ProcessEnv = process.env): BuiltGateway {
+export function findBuiltGateway(env: NodeJS.ProcessEnv = asStarted(process.env)): BuiltGateway {
   // A root the caller set is one place, whichever wrapper names it first.
   const shared = Boolean(env[SHARED_ROOT]);
   const lookedAt: Array<readonly [string, string]> = [];

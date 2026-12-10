@@ -17,6 +17,8 @@ import type {
   SourceVersionConflictError as VersionConflictError,
 } from "../dist/index.js";
 
+import { enterOwnHomes } from "./own-homes.js";
+
 const { Meta, MetaRuntime, RpcError, parseCapabilitiesResult, parseErrorEvent } = sdk;
 
 // The announcement names are read from the module namespace, so a missing
@@ -702,6 +704,14 @@ describe("mob announcement sources on a real gateway", () => {
     const { tmpdir } = await import("node:os");
     const { join } = await import("node:path");
     const dir = mkdtempSync(join(tmpdir(), "meta-announcements-"));
+    // The gateway takes this process's environment when the runtime is built.
+    // It gets homes under the row's directory, so that it writes nothing
+    // under the caller's home.
+    const leaveOwnHomes = enterOwnHomes(dir);
+    const leave = (): void => {
+      leaveOwnHomes();
+      rmSync(dir, { recursive: true, force: true });
+    };
     const mobToml = join(dir, "mob.toml");
     writeFileSync(
       mobToml,
@@ -730,7 +740,11 @@ describe("mob announcement sources on a real gateway", () => {
       .persistentState(join(dir, "state"))
       .rosterProvider(roster as any)
       .mobAnnouncements()
-      .build();
+      .build()
+      .catch((error: unknown) => {
+        leave();
+        throw error;
+      });
     try {
       const handle = runtime.mobHandle();
       const capabilities = await handle.capabilities();
@@ -909,8 +923,11 @@ describe("mob announcement sources on a real gateway", () => {
       assert.equal(cancelledTemplate.template.state, "cancelled");
       assert.deepEqual(cancelledTemplate.children.map((child: any) => child.state), ["cancelled"]);
     } finally {
-      await runtime.shutdown();
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        await runtime.shutdown();
+      } finally {
+        leave();
+      }
     }
   });
 });

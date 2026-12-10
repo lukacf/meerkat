@@ -6,7 +6,6 @@
 // responses and the cache lives in a temporary directory.
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -25,6 +24,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { MeerkatClient } from "../dist/client.js";
 import { BinaryIntegrityError, MeerkatError } from "../dist/index.js";
 import { CONTRACT_VERSION } from "../dist/generated/types.js";
+import { tarGz } from "./support/release_archive.mjs";
 
 const LINUX = { target: "x86_64-unknown-linux-gnu", archiveExt: "tar.gz", binaryName: "rkat-rpc" };
 const BINARY = Buffer.from("#!/bin/sh\necho genuine rkat-rpc\n");
@@ -33,15 +33,6 @@ const RELEASE_URL = `https://github.com/lukacf/meerkat/releases/download/v${CONT
 const UNSTAMPED = { version: "", archives: {} };
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
-
-function tarGz(root, binary) {
-  const source = mkdtempSync(path.join(root, "archive-source-"));
-  writeFileSync(path.join(source, LINUX.binaryName), binary, { mode: 0o755 });
-  const archivePath = path.join(root, `archive-${sha256(binary).slice(0, 12)}.tar.gz`);
-  execFileSync("tar", ["-czf", archivePath, "-C", source, LINUX.binaryName]);
-  rmSync(source, { recursive: true, force: true });
-  return readFileSync(archivePath);
-}
 
 function stamped(archive, binary, version = CONTRACT_VERSION) {
   return {
@@ -61,7 +52,8 @@ const SEAMS = [
   "platformTarget",
   "binaryCacheRoot",
   "pinnedDigests",
-  "runCommand",
+  "extractReleaseBinary",
+  "hostLibc",
   "commandPath",
   "ensureDownloadedBinary",
   "releaseArchiveMaxBytes",
@@ -69,13 +61,22 @@ const SEAMS = [
 let root;
 let release;
 
+/** Download to a file, as the installer does; the bytes the file holds. */
+async function fetched(url = RELEASE_URL) {
+  const destination = path.join(root, "download");
+  const digest = await MeerkatClient.fetchReleaseArchive(url, destination);
+  const data = readFileSync(destination);
+  assert.equal(digest, sha256(data), "the digest is the downloaded file's");
+  return data;
+}
+
 beforeEach(() => {
   for (const seam of SEAMS) saved[seam] = MeerkatClient[seam];
   saved.fetch = globalThis.fetch;
   saved.binPath = process.env.MEERKAT_BIN_PATH;
   delete process.env.MEERKAT_BIN_PATH;
   root = mkdtempSync(path.join(os.tmpdir(), "meerkat-ts-integrity-"));
-  const archive = tarGz(root, BINARY);
+  const archive = tarGz(LINUX.binaryName, BINARY);
   release = {
     archive,
     served: archive,
@@ -89,10 +90,12 @@ beforeEach(() => {
   MeerkatClient.platformTarget = () => LINUX;
   MeerkatClient.binaryCacheRoot = () => release.cacheRoot;
   MeerkatClient.pinnedDigests = () => release.table;
-  const runCommand = saved.runCommand;
-  MeerkatClient.runCommand = async (command, args) => {
+  // The rows here are about digests, not about the host they run on.
+  MeerkatClient.hostLibc = () => ({ family: "glibc", version: [2, 39] });
+  const extractReleaseBinary = saved.extractReleaseBinary;
+  MeerkatClient.extractReleaseBinary = async (...args) => {
     release.extractions += 1;
-    return runCommand.call(MeerkatClient, command, args);
+    return extractReleaseBinary.apply(MeerkatClient, args);
   };
   globalThis.fetch = async (url, init) => {
     release.requests.push({ url: String(url), redirect: init?.redirect });
@@ -124,8 +127,8 @@ describe("rkat-rpc auto-download integrity", () => {
     assert.equal(release.requests.length, 1, "a verified cache hit makes no request");
   });
 
-  it("refuses a tampered archive before anything is written or extracted", async () => {
-    release.served = tarGz(root, Buffer.from("#!/bin/sh\necho tampered\n"));
+  it("refuses a tampered archive before anything is extracted or installed", async () => {
+    release.served = tarGz(LINUX.binaryName, Buffer.from("#!/bin/sh\necho tampered\n"));
 
     await assert.rejects(MeerkatClient.ensureDownloadedBinary(), (error) => {
       assert.ok(error instanceof BinaryIntegrityError);
@@ -338,9 +341,9 @@ describe("rkat-rpc release download transport", () => {
       return responses[String(url)]();
     };
 
-    const body = await MeerkatClient.fetchReleaseArchive(RELEASE_URL);
+    const body = await fetched();
 
-    assert.deepEqual(Buffer.from(body), Buffer.from("archive bytes"));
+    assert.deepEqual(body, Buffer.from("archive bytes"));
     assert.deepEqual(release.requests, [
       { url: RELEASE_URL, redirect: "manual" },
       { url: cdn, redirect: "manual" },
@@ -353,7 +356,7 @@ describe("rkat-rpc release download transport", () => {
       return new Response(null, { status: 302, headers: { location: "http://release-assets.example/x" } });
     };
 
-    await assert.rejects(MeerkatClient.fetchReleaseArchive(RELEASE_URL), (error) => {
+    await assert.rejects(fetched(), (error) => {
       assert.equal(error.code, "BINARY_DOWNLOAD_FAILED");
       assert.match(error.message, /http:\/\/release-assets\.example/);
       return true;
@@ -362,10 +365,7 @@ describe("rkat-rpc release download transport", () => {
   });
 
   it("refuses a plain http URL without a request", async () => {
-    await assert.rejects(
-      MeerkatClient.fetchReleaseArchive(RELEASE_URL.replace("https:", "http:")),
-      { code: "BINARY_DOWNLOAD_FAILED" },
-    );
+    await assert.rejects(fetched(RELEASE_URL.replace("https:", "http:")), { code: "BINARY_DOWNLOAD_FAILED" });
     assert.deepEqual(release.requests, []);
   });
 
@@ -375,7 +375,7 @@ describe("rkat-rpc release download transport", () => {
         status: 200,
       });
 
-    await assert.rejects(MeerkatClient.fetchReleaseArchive(RELEASE_URL), (error) => {
+    await assert.rejects(fetched(), (error) => {
       assert.ok(!(error instanceof BinaryIntegrityError));
       assert.equal(error.code, "BINARY_DOWNLOAD_FAILED");
       assert.match(error.message, /socket hang up/);
@@ -387,7 +387,7 @@ describe("rkat-rpc release download transport", () => {
     globalThis.fetch = async () =>
       new Response(Buffer.alloc(10, 120), { status: 200, headers: { "content-length": "100" } });
 
-    await assert.rejects(MeerkatClient.fetchReleaseArchive(RELEASE_URL), (error) => {
+    await assert.rejects(fetched(), (error) => {
       assert.ok(!(error instanceof BinaryIntegrityError));
       assert.equal(error.code, "BINARY_DOWNLOAD_FAILED");
       assert.match(error.message, /10 of 100/);
@@ -395,33 +395,66 @@ describe("rkat-rpc release download transport", () => {
     });
   });
 
-  it("refuses an archive declared larger than the cap without reading it", async () => {
+  it("refuses an archive declared larger than the cap without reading or writing it", async () => {
     globalThis.fetch = async () =>
       new Response(new ReadableStream({ pull() { throw new Error("an oversized archive was read"); } }), {
         status: 200,
         headers: { "content-length": String(256 * 1024 * 1024 + 1) },
       });
 
-    await assert.rejects(MeerkatClient.fetchReleaseArchive(RELEASE_URL), (error) => {
+    await assert.rejects(fetched(), (error) => {
       assert.equal(error.code, "BINARY_DOWNLOAD_TOO_LARGE");
       assert.match(error.message, /256 MiB/);
       return true;
     });
+    assert.equal(existsSync(path.join(root, "download")), false, "nothing is written for a refused length");
   });
 
   it("refuses an archive that streams past the cap", async () => {
     MeerkatClient.releaseArchiveMaxBytes = () => 16;
     globalThis.fetch = async () => new Response(Buffer.alloc(17, 120), { status: 200 });
 
-    await assert.rejects(MeerkatClient.fetchReleaseArchive(RELEASE_URL), { code: "BINARY_DOWNLOAD_TOO_LARGE" });
+    await assert.rejects(fetched(), { code: "BINARY_DOWNLOAD_TOO_LARGE" });
   });
 
   it("accepts an archive at the cap", async () => {
     MeerkatClient.releaseArchiveMaxBytes = () => 16;
     globalThis.fetch = async () => new Response(Buffer.alloc(16, 120), { status: 200 });
 
-    assert.deepEqual(Buffer.from(await MeerkatClient.fetchReleaseArchive(RELEASE_URL)), Buffer.alloc(16, 120));
+    assert.deepEqual(await fetched(), Buffer.alloc(16, 120));
   });
+
+  it("says where a download could not be stored, and does not blame the connection", async () => {
+    globalThis.fetch = async () => new Response(Buffer.from("archive bytes"), { status: 200 });
+    const destination = path.join(root, "no-such-directory", "download");
+
+    await assert.rejects(MeerkatClient.fetchReleaseArchive(RELEASE_URL, destination), (error) => {
+      assert.ok(error instanceof MeerkatError);
+      assert.ok(!(error instanceof BinaryIntegrityError));
+      assert.equal(error.code, "BINARY_DOWNLOAD_FAILED");
+      assert.ok(error.message.includes(`could not be written to ${destination}`), error.message);
+      assert.match(error.message, /ENOENT/);
+      assert.match(error.message, /Nothing was installed/);
+      assert.doesNotMatch(error.message, /Failed to download/, "the connection is not at fault");
+      return true;
+    });
+  });
+
+  it(
+    "says where a download ran out of room",
+    { skip: process.platform === "linux" ? false : "needs /dev/full" },
+    async () => {
+      globalThis.fetch = async () => new Response(Buffer.from("archive bytes"), { status: 200 });
+
+      await assert.rejects(MeerkatClient.fetchReleaseArchive(RELEASE_URL, "/dev/full"), (error) => {
+        assert.equal(error.code, "BINARY_DOWNLOAD_FAILED");
+        assert.ok(error.message.includes("could not be written to /dev/full"), error.message);
+        assert.match(error.message, /ENOSPC/);
+        assert.doesNotMatch(error.message, /Failed to download/, "the connection is not at fault");
+        return true;
+      });
+    },
+  );
 
   it("refuses an endless redirect chain", async () => {
     globalThis.fetch = async (url, init) => {
@@ -429,7 +462,7 @@ describe("rkat-rpc release download transport", () => {
       return new Response(null, { status: 302, headers: { location: `${cdn}?hop=${release.requests.length}` } });
     };
 
-    await assert.rejects(MeerkatClient.fetchReleaseArchive(RELEASE_URL), { code: "BINARY_DOWNLOAD_FAILED" });
+    await assert.rejects(fetched(), { code: "BINARY_DOWNLOAD_FAILED" });
     assert.ok(release.requests.length <= 6, `stopped after ${release.requests.length} requests`);
   });
 });

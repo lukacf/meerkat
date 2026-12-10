@@ -133,11 +133,20 @@ recent_turn_budget = 4             # recent complete turns kept verbatim
 max_summary_tokens = 4096          # max_tokens of the summary call
 min_turns_between_compactions = 3  # model calls between token-triggered runs
 history_retained_rewrites = 4      # older pre-compaction bodies are retired
+# near_notice = false              # do not tell a session a compaction is near
 ```
 
 - Included in the stock `rkat`, `rkat-rpc`, `rkat-rest`, `rkat-mcp` and web
   runtime builds; Rust embedders need the `session-compaction` feature. All
   values must be greater than 0.
+- A session whose context nears a compaction is told once, by a system
+  notice that names `memory_handover`. `near_notice = false` switches that
+  notice off for a host that asks for the handover itself; the tool stays
+  offered and a recorded handover is still carried through every
+  compaction. This key is inherited by itself down a realm chain (the
+  section's other keys are replaced together), is read when a session's
+  agent is built, and is the host's: an agent, a mob profile and a mobpack
+  cannot set it.
 - Checked before every model call except a session's first, so it can run
   between tool rounds. It triggers when the last reported input tokens, the
   estimated history or the forecast request reaches the threshold, or when

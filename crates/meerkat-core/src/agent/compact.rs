@@ -833,6 +833,10 @@ fn estimate_content_blocks(blocks: &[crate::types::ContentBlock]) -> (u64, u64) 
 fn estimate_transcript_pressure(
     messages: &[Message],
 ) -> Result<TranscriptPressure, CompactionError> {
+    crate::digest_observability::record_transcript_pass(
+        crate::digest_observability::TranscriptPass::PressureEstimate,
+        messages.len(),
+    );
     let mut tokens: u64 = 0;
     let mut content_bytes: u64 = 0;
     for msg in messages {

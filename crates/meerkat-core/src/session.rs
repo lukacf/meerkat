@@ -7946,6 +7946,10 @@ impl Session {
         &self,
         messages: &[Message],
     ) -> Result<Vec<Message>, ModelBoundaryProjectionError> {
+        crate::digest_observability::record_transcript_pass(
+            crate::digest_observability::TranscriptPass::BoundaryProjection,
+            messages.len(),
+        );
         // Every operator-instruction entry row read here holds the bytes its
         // typed identity names: the transcript buffer verifies each row once,
         // and a row cannot change in place without dropping that record.
@@ -7961,6 +7965,12 @@ impl Session {
                 .get(crate::fork_notice::SESSION_FORK_SEED_KEY),
         );
         let forked = crate::fork_notice::project_fork_rows(self.id(), messages, copied.as_ref());
+        if forked.is_some() {
+            crate::digest_observability::record_transcript_pass(
+                crate::digest_observability::TranscriptPass::BoundaryCopy,
+                messages.len(),
+            );
+        }
         let messages = forked.as_deref().unwrap_or(messages);
         // A key whose newest activation row is the session's own keeps that
         // row's body; a torn document that retired it fails closed. The
@@ -7973,6 +7983,10 @@ impl Session {
             }
         })?;
         let prompts = crate::types::materialize_latest_system_prompt_versions(messages);
+        crate::digest_observability::record_transcript_pass(
+            crate::digest_observability::TranscriptPass::BoundaryCopy,
+            messages.len(),
+        );
         let mut projected =
             project_instruction_activation_rows(self.id(), &prompts).map_err(|reason| {
                 ModelBoundaryProjectionError {
@@ -7980,6 +7994,10 @@ impl Session {
                     reason,
                 }
             })?;
+        crate::digest_observability::record_transcript_pass(
+            crate::digest_observability::TranscriptPass::BoundaryCopy,
+            prompts.len(),
+        );
         // Operator-instruction entries a fork copied read as history in the
         // child.
         operator_instructions::project_verified_operator_instruction_messages_in_place(

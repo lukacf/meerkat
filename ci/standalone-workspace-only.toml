@@ -53,6 +53,7 @@ modules = [
     "agent::state::tests::reasoning_effort_across_a_fallback",
     "agent::structured_output_tests",
     "agent::test_turn_state_handle",
+    "agent::transcript_pass_tests",
     "agent::usage_degradation_tests",
 ]
 tests = [

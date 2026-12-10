@@ -55,6 +55,8 @@ pub(crate) mod test_turn_state_handle;
 mod tool_application_execution;
 #[cfg(test)]
 mod tool_delegate_tests;
+#[cfg(all(test, feature = "workspace-tests"))]
+mod transcript_pass_tests;
 #[cfg(test)]
 mod usage_accounting_tests;
 #[cfg(all(test, feature = "workspace-tests"))]

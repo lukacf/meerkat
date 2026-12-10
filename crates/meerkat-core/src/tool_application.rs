@@ -31,6 +31,10 @@ impl ToolApplicationObservation {
     /// Project only unambiguous tool-use/result pairs from one complete
     /// canonical transcript. Duplicate ids are omitted, never last-wins.
     pub fn from_messages(messages: &[Message]) -> Vec<Self> {
+        crate::digest_observability::record_transcript_pass(
+            crate::digest_observability::TranscriptPass::ObservationWalk,
+            messages.len(),
+        );
         let mut calls = BTreeMap::<&str, Vec<(usize, &str)>>::new();
         let mut results = BTreeMap::<&str, Vec<(usize, &crate::ToolResult)>>::new();
         for (index, message) in messages.iter().enumerate() {

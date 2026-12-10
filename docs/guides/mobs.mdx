@@ -4586,10 +4586,13 @@ handler. What follows from it:
   whether the same call delivered twice or the member asking again after a
   lost reply, is answered the first receipt with `outcome: "replayed"` and
   writes nothing. A work order request takes no row of the member operator
-  request ledger. The key is recorded for the member in its seat, so a retry
-  after the member was spawned again (a new generation) is another caller's
-  key: it is judged as a new input, on the order's state and version, and is
-  refused with nothing written.
+  request ledger and counts against none of its limits: the four requests
+  have no quota of their own, and what bounds them is the order service (a
+  page of the pending list holds at most 1,000 orders, 100 when no limit is
+  given; a write is made once per input key). The key is recorded for the
+  member in its seat, so a retry after the member was spawned again (a new
+  generation) is another caller's key: it is judged as a new input, on the
+  order's state and version, and is refused with nothing written.
 - **When the controlling host cannot be reached,** the call ends as the
   tool's typed timeout after its budget (two attempts within 90 seconds). The
   member does not learn from it whether an accept arrived; asking again with

@@ -657,12 +657,13 @@ them.
   a fallback is committed its request is rebuilt for the target and judged
   once more, and there the target's own request defaults were read as
   requirements of the caller that the target did not keep. A field of the
-  request that equals the target's own default is no requirement of the
-  caller now: the request rebuilt for the target is admitted, and so is a
-  failed request that names a provider parameter with the value the
-  target's own default already carries. A provider-specific parameter the
-  caller set (`provider_params.provider_tag`) that the target does not
-  carry still skips the target, with the same reason. A target without
+  request that equals a default the target's request carries is no
+  requirement of the caller now: the request rebuilt for the target is
+  admitted, and so is a failed request that names a provider parameter
+  with the value the target's own default already carries. A
+  provider-specific parameter the caller set
+  (`provider_params.provider_tag`) that the target does not carry still
+  skips the target, with the same reason. A target without
   request defaults of its own (a custom model, or a catalog model whose row
   names no prompt-cache default, such as GPT-5.5) fell back before and
   still does. Every release since 0.8.49 has this defect.

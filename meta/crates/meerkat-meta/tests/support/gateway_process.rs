@@ -331,6 +331,29 @@ pub fn start_model(log: ModelLog) -> String {
 // Child gateway process
 // ---------------------------------------------------------------------------
 
+/// The door a launch's host gives its members' tools through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostToolsDoor {
+    /// The host's session builder (`callback/build_agent`): the tools are in
+    /// the member's build.
+    SessionBuilder,
+    /// The host's agent customizer
+    /// (`callback/agent_customizer/customize_build`).
+    AgentCustomizer,
+}
+
+/// The tools a launch's host gives each of its members, and what it answers
+/// a call of one.
+#[derive(Clone, Debug)]
+pub struct HostTools {
+    /// The door the host gives them through.
+    pub door: HostToolsDoor,
+    /// The tools' specs: `name`, `description` and `input_schema`.
+    pub tools: Vec<Value>,
+    /// The content the host answers a call of one of them with.
+    pub answer: String,
+}
+
 /// What one launch is given.
 pub struct Launch<'a> {
     /// A name for the launch in failure messages.
@@ -351,6 +374,9 @@ pub struct Launch<'a> {
     /// More members of `runtime_options`, laid over the launch's own; `None`
     /// for none.
     pub runtime_options: Option<Value>,
+    /// The tools the launch's host gives its members; `None` for a host that
+    /// gives none and has neither a session builder nor an agent customizer.
+    pub host_tools: Option<HostTools>,
 }
 
 pub struct Gateway {
@@ -361,6 +387,9 @@ pub struct Gateway {
     stderr: Arc<Mutex<Vec<String>>>,
     next_id: u64,
     roster: Vec<Value>,
+    host_tools: Option<HostTools>,
+    host_tool_calls: Vec<Value>,
+    callbacks: Vec<String>,
     http_base_url: String,
     init_result: Value,
 }
@@ -368,7 +397,12 @@ pub struct Gateway {
 impl Gateway {
     /// One gateway process. Its session identities go below `xdg_state`, a
     /// directory of the test, and no provider key reaches it.
-    fn start(label: &str, xdg_state: &Path, roster: Vec<Value>) -> Self {
+    fn start(
+        label: &str,
+        xdg_state: &Path,
+        roster: Vec<Value>,
+        host_tools: Option<HostTools>,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rpc_gateway"));
         command
             .arg("--persistent")
@@ -422,6 +456,9 @@ impl Gateway {
             stderr,
             next_id: 0,
             roster,
+            host_tools,
+            host_tool_calls: Vec::new(),
+            callbacks: Vec::new(),
             http_base_url: String::new(),
             init_result: Value::Null,
         }
@@ -430,7 +467,13 @@ impl Gateway {
     /// Launch the gateway: the mob with its roster, and the Console over
     /// HTTP, Open or under the launch's sign-in configuration.
     pub fn boot(launch: Launch<'_>) -> Self {
-        let mut gateway = Self::start(launch.label, launch.xdg_state, launch.roster);
+        let door = launch.host_tools.as_ref().map(|host_tools| host_tools.door);
+        let mut gateway = Self::start(
+            launch.label,
+            launch.xdg_state,
+            launch.roster,
+            launch.host_tools,
+        );
         let mut runtime_options = json!({
             "meerkat_config_path": launch.host_config,
             "identity_bootstrap_mode": { "mode": "eager_materialize" },
@@ -451,16 +494,18 @@ impl Gateway {
                 runtime_options[key.as_str()] = value;
             }
         }
-        let response = gateway.request(
-            "meta/init",
-            json!({
-                "persistent_state": launch.state,
-                "mob_config": launch.mob_config,
-                "has_roster_provider": true,
-                "runtime_options": runtime_options,
-            }),
-            INIT_TIMEOUT,
-        );
+        let mut params = json!({
+            "persistent_state": launch.state,
+            "mob_config": launch.mob_config,
+            "has_roster_provider": true,
+            "runtime_options": runtime_options,
+        });
+        match door {
+            Some(HostToolsDoor::SessionBuilder) => params["has_session_builder"] = json!(true),
+            Some(HostToolsDoor::AgentCustomizer) => params["has_agent_customizer"] = json!(true),
+            None => {}
+        }
+        let response = gateway.request("meta/init", params, INIT_TIMEOUT);
         assert!(
             response.get("error").is_none(),
             "[{}] init failed: {response}\n{}",
@@ -479,6 +524,18 @@ impl Gateway {
     /// The result of the launch's `meta/init`.
     pub fn init_result(&self) -> &Value {
         &self.init_result
+    }
+
+    /// The parameters of every call of a host tool the gateway sent this
+    /// launch (`callback/call_tool`), in order.
+    pub fn host_tool_calls(&self) -> &[Value] {
+        &self.host_tool_calls
+    }
+
+    /// The method of every callback the gateway asked of this launch's host,
+    /// in order.
+    pub fn callbacks(&self) -> &[String] {
+        &self.callbacks
     }
 
     /// The lines of the gateway's standard error so far that hold `needle`.
@@ -558,7 +615,10 @@ impl Gateway {
         response["result"].clone()
     }
 
-    /// The launch's roster callback is answered with the launch's roster.
+    /// The launch's roster callback is answered with the launch's roster. A
+    /// launch whose host gives tools answers the gateway's other callbacks
+    /// too: its door gives the tools, a call of one is answered and kept,
+    /// and every other callback is answered with nothing.
     fn answer_callback(&mut self, message: &Value) {
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             return;
@@ -566,17 +626,40 @@ impl Gateway {
         let Some(id) = message.get("id").cloned() else {
             return;
         };
-        match method {
-            "callback/roster_provider/roster" => {
-                let roster = self.roster.clone();
-                self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": roster }));
-            }
-            other if other.starts_with("callback/") => panic!(
-                "[{}] unexpected host callback {other}: this harness provides only a roster",
-                self.label
-            ),
-            _ => {}
+        if !method.starts_with("callback/") {
+            return;
         }
+        self.callbacks.push(method.to_string());
+        let result = if method == "callback/roster_provider/roster" {
+            Value::Array(self.roster.clone())
+        } else {
+            let Some(host_tools) = self.host_tools.clone() else {
+                panic!(
+                    "[{}] unexpected host callback {method}: this launch's host provides only a \
+                     roster",
+                    self.label
+                );
+            };
+            match method {
+                "callback/build_agent" => match host_tools.door {
+                    HostToolsDoor::SessionBuilder => json!({ "tools": host_tools.tools }),
+                    HostToolsDoor::AgentCustomizer => json!({}),
+                },
+                "callback/agent_customizer/customize_build" => {
+                    let mut draft = message["params"]["draft"].clone();
+                    if host_tools.door == HostToolsDoor::AgentCustomizer {
+                        draft["external_tools"] = Value::Array(host_tools.tools);
+                    }
+                    draft
+                }
+                "callback/call_tool" => {
+                    self.host_tool_calls.push(message["params"].clone());
+                    json!({ "content": host_tools.answer })
+                }
+                _ => Value::Null,
+            }
+        };
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
     }
 
     fn pump(&mut self) {

@@ -4307,6 +4307,7 @@ fn meerkat_rotation_replay_after_a_revoke_has_one_arm_and_keeps_the_released_ans
 mod placed_recovery_oracle_rows {
     use super::*;
     use meerkat_machine_schema::catalog::dsl::mob_machine as native;
+    use native::MobMachineMutator;
 
     fn endpoint(peer: &str) -> native::MemberPeerEndpoint {
         native::MemberPeerEndpoint::new(
@@ -4702,6 +4703,566 @@ mod placed_recovery_oracle_rows {
         seat(&mut authority, &kernel, &mut state, "first", "peer-a", 51);
         // The second recovery executes both nonempty ownership quantifiers.
         seat(&mut authority, &kernel, &mut state, "second", "peer-b", 52);
+    }
+
+    /// A recovered host and existing member precede the live remote-spawn ladder.
+    /// Both peer-ownership quantifiers are nonempty; no state fields are seeded.
+    #[test]
+    fn mob_remote_membership_commit_matches_production_and_refuses_peer_collisions() {
+        let (mut authority, kernel, mut state) = setup();
+        seat(&mut authority, &kernel, &mut state, "first", "peer-a", 51);
+        let identity = native::AgentIdentity::from("second");
+        let runtime = native::AgentRuntimeId("second:0".into());
+        let identity_value = named_string("AgentIdentity", "second");
+        let runtime_value = named_string("AgentRuntimeId", "second:0");
+        let host_value = named_string("HostId", "placed-host");
+        let session_value = named_string("SessionId", "session-second");
+        let spawn_value = named_string("PlacedSpawnId", "spawn-second");
+        let owner_value = named_string("SessionId", "owner-session");
+        let generation_value = named_u64("Generation", 0);
+        let fence_value = named_u64("FenceToken", 52);
+        let text = |value: &str| KernelValue::String(value.into());
+        let request = |name: &str, values: Vec<(&str, KernelValue)>| KernelInput {
+            variant: input(name),
+            fields: values
+                .into_iter()
+                .map(|(name, value)| (field(name), value))
+                .collect(),
+        };
+
+        authority
+            .apply(native::MobMachineInput::AuthorizeSpawnProfile {
+                agent_identity: identity.clone(),
+                profile_name: "worker".into(),
+                model: "test-model".into(),
+                profile_material_digest: "material-second".into(),
+                tool_config_digest: "tools".into(),
+                skills_digest: "skills".into(),
+                provider_params_digest: None,
+                output_schema_digest: None,
+                external_addressable: false,
+                resolved_spec_digest: Some("spec-second".into()),
+            })
+            .expect("production authorizes the new member's profile");
+        let authorized = kernel
+            .transition(
+                &state,
+                &request(
+                    "AuthorizeSpawnProfile",
+                    vec![
+                        ("agent_identity", identity_value.clone()),
+                        ("profile_name", text("worker")),
+                        ("model", text("test-model")),
+                        ("profile_material_digest", text("material-second")),
+                        ("tool_config_digest", text("tools")),
+                        ("skills_digest", text("skills")),
+                        ("provider_params_digest", KernelValue::None),
+                        ("output_schema_digest", KernelValue::None),
+                        ("external_addressable", KernelValue::Bool(false)),
+                        ("resolved_spec_digest", option_some(text("spec-second"))),
+                    ],
+                ),
+            )
+            .expect("oracle authorizes the same profile");
+        assert_eq!(
+            authorized.transition,
+            transition("AuthorizeSpawnProfileRunning")
+        );
+        state = authorized.next_state;
+
+        authority
+            .apply(native::MobMachineInput::BeginSpawnExec {
+                agent_identity: identity.clone(),
+                agent_runtime_id: runtime.clone(),
+                fence_token: native::FenceToken(52),
+                generation: native::Generation(0),
+                profile_material_digest: "material-second".into(),
+                external_addressable: false,
+                runtime_mode: native::SpawnPolicyRuntimeMode::TurnDriven,
+                bridge_session_id: None,
+                replacing: None,
+                placement: Some(native::HostId("placed-host".into())),
+                workgraph_required: false,
+                rust_bundles_present: false,
+                per_spawn_external_tools_present: false,
+                mob_default_external_tools_present: false,
+                default_llm_client_override_present: false,
+                host_surface_mcp_allowlist_present: false,
+                inherited_tool_filter_present: false,
+                shell_env_present: false,
+                mcp_stdio_env_present: false,
+                mcp_http_headers_present: false,
+                memory_required: false,
+                mcp_required: false,
+                resume_session_id: None,
+                placed_spawn_id: Some(native::PlacedSpawnId("spawn-second".into())),
+                placed_provision_operation_id: Some("operation-second".into()),
+                placed_operation_owner_session_id: Some(native::SessionId("owner-session".into())),
+                effective_profile_override_present: false,
+                effective_model_override_present: false,
+                entry_custody: false,
+                created_custody: false,
+            })
+            .expect("production opens a remote materialization attempt");
+        let mut begin = request(
+            "BeginSpawnExec",
+            vec![
+                ("agent_identity", identity_value.clone()),
+                ("agent_runtime_id", runtime_value.clone()),
+                ("fence_token", fence_value.clone()),
+                ("generation", generation_value.clone()),
+                ("profile_material_digest", text("material-second")),
+                (
+                    "runtime_mode",
+                    named_variant("SpawnPolicyRuntimeMode", "TurnDriven"),
+                ),
+                ("bridge_session_id", KernelValue::None),
+                ("replacing", KernelValue::None),
+                ("placement", option_some(host_value.clone())),
+                ("resume_session_id", KernelValue::None),
+                ("placed_spawn_id", option_some(spawn_value.clone())),
+                (
+                    "placed_provision_operation_id",
+                    option_some(text("operation-second")),
+                ),
+                (
+                    "placed_operation_owner_session_id",
+                    option_some(owner_value.clone()),
+                ),
+            ],
+        );
+        for name in [
+            "external_addressable",
+            "workgraph_required",
+            "rust_bundles_present",
+            "per_spawn_external_tools_present",
+            "mob_default_external_tools_present",
+            "default_llm_client_override_present",
+            "host_surface_mcp_allowlist_present",
+            "inherited_tool_filter_present",
+            "shell_env_present",
+            "mcp_stdio_env_present",
+            "mcp_http_headers_present",
+            "memory_required",
+            "mcp_required",
+            "effective_profile_override_present",
+            "effective_model_override_present",
+            "entry_custody",
+            "created_custody",
+        ] {
+            begin.fields.insert(field(name), KernelValue::Bool(false));
+        }
+        let opened = kernel
+            .transition(&state, &begin)
+            .expect("oracle opens the same remote attempt");
+        assert_eq!(opened.transition, transition("BeginSpawnExecRemote"));
+        state = opened.next_state;
+        assert_eq!(
+            authority.state().spawn_exec_phase.get(&identity),
+            Some(&native::SpawnExecPhase::MaterializePending)
+        );
+        assert_eq!(authority.state().member_peer_endpoints.len(), 1);
+        assert_eq!(authority.state().mob_hosts.len(), 1);
+        let before = authority.state().clone();
+        let before_oracle = state.clone();
+
+        let commit = |peer: &str| native::MobMachineInput::CommitSpawnMembership {
+            agent_identity: identity.clone(),
+            agent_runtime_id: runtime.clone(),
+            fence_token: native::FenceToken(52),
+            generation: native::Generation(0),
+            profile_material_digest: "material-second".into(),
+            external_addressable: false,
+            runtime_mode: native::SpawnPolicyRuntimeMode::TurnDriven,
+            bridge_session_id: Some(native::SessionId("session-second".into())),
+            replacing: None,
+            member_peer_endpoint: Some(endpoint(peer)),
+            spec_digest_echo: Some("spec-second".into()),
+            ack_engine_version: Some("recovery-test".into()),
+            placed_spawn_id: Some(native::PlacedSpawnId("spawn-second".into())),
+            provision_operation_id: Some("operation-second".into()),
+            definition_wiring_exempt: false,
+        };
+        let oracle_commit = |peer: &str| {
+            request(
+                "CommitSpawnMembership",
+                vec![
+                    ("agent_identity", identity_value.clone()),
+                    ("agent_runtime_id", runtime_value.clone()),
+                    ("fence_token", fence_value.clone()),
+                    ("generation", generation_value.clone()),
+                    ("profile_material_digest", text("material-second")),
+                    ("external_addressable", KernelValue::Bool(false)),
+                    (
+                        "runtime_mode",
+                        named_variant("SpawnPolicyRuntimeMode", "TurnDriven"),
+                    ),
+                    ("bridge_session_id", option_some(session_value.clone())),
+                    ("replacing", KernelValue::None),
+                    ("member_peer_endpoint", option_some(endpoint_value(peer))),
+                    ("spec_digest_echo", option_some(text("spec-second"))),
+                    ("ack_engine_version", option_some(text("recovery-test"))),
+                    ("placed_spawn_id", option_some(spawn_value.clone())),
+                    (
+                        "provision_operation_id",
+                        option_some(text("operation-second")),
+                    ),
+                    ("definition_wiring_exempt", KernelValue::Bool(false)),
+                ],
+            )
+        };
+        // These are well-typed acknowledgements against the reached state,
+        // not malformed-record controls. Each must fail its ownership guard.
+        for peer in ["peer-a", "placed-host"] {
+            assert!(matches!(
+                authority.apply(commit(peer)),
+                Err(native::MobMachineTransitionError::GuardRejected { .. })
+            ));
+            assert_eq!(authority.state(), &before);
+            assert!(matches!(
+                kernel.transition(&state, &oracle_commit(peer)),
+                Err(TransitionRefusal::NoMatchingTransition { .. })
+            ));
+            assert_eq!(state, before_oracle);
+        }
+        let actual = authority
+            .apply(commit("peer-b"))
+            .expect("production commits the distinct remote peer");
+        let interpreted = kernel
+            .transition(&state, &oracle_commit("peer-b"))
+            .expect("oracle commits the distinct remote peer");
+        assert_eq!(
+            interpreted.transition,
+            transition("CommitSpawnMembershipRemote")
+        );
+
+        // Specify the delta independently, then compare the entire state. The
+        // already seated member, host, high-water marks and unrelated fields stay.
+        let mut expected = before;
+        expected.live_runtime_ids.insert(runtime.clone());
+        expected
+            .runtime_fence_tokens
+            .insert(runtime.clone(), native::FenceToken(52));
+        expected
+            .identity_to_runtime
+            .insert(identity.clone(), runtime.clone());
+        expected
+            .identity_runtime_generations
+            .insert(identity.clone(), native::Generation(0));
+        expected
+            .identity_runtime_fence_tokens
+            .insert(identity.clone(), native::FenceToken(52));
+        expected
+            .member_profile_names
+            .insert(identity.clone(), "worker".into());
+        expected
+            .member_runtime_modes
+            .insert(identity.clone(), native::SpawnPolicyRuntimeMode::TurnDriven);
+        expected
+            .member_session_bindings
+            .insert(identity.clone(), native::SessionId("session-second".into()));
+        expected
+            .member_peer_ids
+            .insert(identity.clone(), native::PeerId("peer-b".into()));
+        expected
+            .member_peer_endpoints
+            .insert(identity.clone(), endpoint("peer-b"));
+        expected
+            .member_materialization
+            .insert(identity.clone(), native::MemberMaterializationPhase::Live);
+        expected.current_placed_spawn_ids.insert(
+            identity.clone(),
+            native::PlacedSpawnId("spawn-second".into()),
+        );
+        expected
+            .current_placed_spawn_host_binding_generations
+            .insert(identity.clone(), 1);
+        expected
+            .current_placed_spawn_provision_operation_ids
+            .insert(identity.clone(), "operation-second".into());
+        expected
+            .current_placed_spawn_operation_owner_session_ids
+            .insert(identity.clone(), native::SessionId("owner-session".into()));
+        expected.spawn_exec_phase.insert(
+            identity.clone(),
+            native::SpawnExecPhase::MembershipCommitted,
+        );
+        expected.pending_placed_spawn_ids.remove(&identity);
+        expected.pending_placed_spawn_generations.remove(&identity);
+        expected.pending_placed_spawn_fence_tokens.remove(&identity);
+        expected.pending_placed_spawn_hosts.remove(&identity);
+        expected
+            .pending_placed_spawn_host_binding_generations
+            .remove(&identity);
+        expected.pending_placed_spawn_spec_digests.remove(&identity);
+        expected
+            .pending_placed_spawn_provision_operation_ids
+            .remove(&identity);
+        expected
+            .pending_placed_spawn_operation_owner_session_ids
+            .remove(&identity);
+        expected
+            .spawn_profile_authority_profile_names
+            .remove(&identity);
+        expected.spawn_profile_authority_models.remove(&identity);
+        expected
+            .spawn_profile_authority_material_digests
+            .remove(&identity);
+        expected
+            .spawn_profile_authority_tool_config_digests
+            .remove(&identity);
+        expected
+            .spawn_profile_authority_skills_digests
+            .remove(&identity);
+        expected
+            .spawn_profile_authority_provider_params_digests
+            .remove(&identity);
+        expected
+            .spawn_profile_authority_output_schema_digests
+            .remove(&identity);
+        expected
+            .spawn_profile_authority_resolved_spec_digests
+            .remove(&identity);
+        expected
+            .spawn_profile_authority_external_addressable
+            .remove(&identity);
+        expected.topology_epoch += 1;
+        assert_eq!(authority.state(), &expected);
+
+        let mut expected_oracle = before_oracle;
+        let KernelValue::Set(live) = expected_oracle
+            .fields
+            .get_mut(&field("live_runtime_ids"))
+            .expect("live field")
+        else {
+            panic!("live set")
+        };
+        live.insert(runtime_value.clone());
+        for (map, key, value) in [
+            (
+                "runtime_fence_tokens",
+                runtime_value.clone(),
+                fence_value.clone(),
+            ),
+            (
+                "identity_to_runtime",
+                identity_value.clone(),
+                runtime_value.clone(),
+            ),
+            (
+                "identity_runtime_generations",
+                identity_value.clone(),
+                generation_value.clone(),
+            ),
+            (
+                "identity_runtime_fence_tokens",
+                identity_value.clone(),
+                fence_value.clone(),
+            ),
+            (
+                "member_profile_names",
+                identity_value.clone(),
+                text("worker"),
+            ),
+            (
+                "member_runtime_modes",
+                identity_value.clone(),
+                named_variant("SpawnPolicyRuntimeMode", "TurnDriven"),
+            ),
+            (
+                "member_session_bindings",
+                identity_value.clone(),
+                session_value.clone(),
+            ),
+            (
+                "member_peer_ids",
+                identity_value.clone(),
+                named_string("PeerId", "peer-b"),
+            ),
+            (
+                "member_peer_endpoints",
+                identity_value.clone(),
+                endpoint_value("peer-b"),
+            ),
+            (
+                "member_materialization",
+                identity_value.clone(),
+                named_variant("MemberMaterializationPhase", "Live"),
+            ),
+            (
+                "current_placed_spawn_ids",
+                identity_value.clone(),
+                spawn_value.clone(),
+            ),
+            (
+                "current_placed_spawn_host_binding_generations",
+                identity_value.clone(),
+                KernelValue::U64(1),
+            ),
+            (
+                "current_placed_spawn_provision_operation_ids",
+                identity_value.clone(),
+                text("operation-second"),
+            ),
+            (
+                "current_placed_spawn_operation_owner_session_ids",
+                identity_value.clone(),
+                owner_value.clone(),
+            ),
+            (
+                "spawn_exec_phase",
+                identity_value.clone(),
+                named_variant("SpawnExecPhase", "MembershipCommitted"),
+            ),
+        ] {
+            let KernelValue::Map(values) = expected_oracle
+                .fields
+                .get_mut(&field(map))
+                .expect("map field")
+            else {
+                panic!("expected map {map}")
+            };
+            values.insert(key, value);
+        }
+        for map in [
+            "pending_placed_spawn_ids",
+            "pending_placed_spawn_generations",
+            "pending_placed_spawn_fence_tokens",
+            "pending_placed_spawn_hosts",
+            "pending_placed_spawn_host_binding_generations",
+            "pending_placed_spawn_spec_digests",
+            "pending_placed_spawn_provision_operation_ids",
+            "pending_placed_spawn_operation_owner_session_ids",
+            "spawn_profile_authority_profile_names",
+            "spawn_profile_authority_models",
+            "spawn_profile_authority_material_digests",
+            "spawn_profile_authority_tool_config_digests",
+            "spawn_profile_authority_skills_digests",
+            "spawn_profile_authority_provider_params_digests",
+            "spawn_profile_authority_output_schema_digests",
+            "spawn_profile_authority_resolved_spec_digests",
+            "spawn_profile_authority_external_addressable",
+        ] {
+            let KernelValue::Map(values) = expected_oracle
+                .fields
+                .get_mut(&field(map))
+                .expect("map field")
+            else {
+                panic!("expected map {map}")
+            };
+            values.remove(&identity_value);
+        }
+        expected_oracle.fields.insert(
+            field("topology_epoch"),
+            KernelValue::U64(expected.topology_epoch),
+        );
+        assert_eq!(interpreted.next_state, expected_oracle);
+
+        // Exact ordered effects also prove that no local RequestRuntimeBinding
+        // is opened: the member host owns this remote runtime binding.
+        assert_eq!(
+            actual.effects(),
+            &[
+                native::MobMachineEffect::CommitPlacedSpawnCarrier {
+                    spawn_id: native::PlacedSpawnId("spawn-second".into()),
+                    agent_identity: identity.clone(),
+                    generation: native::Generation(0),
+                    fence_token: native::FenceToken(52),
+                    host: native::HostId("placed-host".into()),
+                    host_binding_generation: 1,
+                    spec_digest: "spec-second".into(),
+                    member_session_id: native::SessionId("session-second".into()),
+                    member_peer_endpoint: endpoint("peer-b"),
+                    ack_engine_version: "recovery-test".into(),
+                    provision_operation_id: "operation-second".into(),
+                    operation_owner_session_id: native::SessionId("owner-session".into()),
+                },
+                native::MobMachineEffect::AppendLifecycleJournal {
+                    kind: native::MobLifecycleJournalKind::MemberSpawned,
+                    agent_identity: Some(identity.clone()),
+                    agent_runtime_id: Some(runtime),
+                    fence_token: Some(native::FenceToken(52)),
+                    generation: Some(native::Generation(0)),
+                    session_id: Some(native::SessionId("session-second".into())),
+                },
+                native::MobMachineEffect::MemberSessionBindingChanged {
+                    epoch: expected.topology_epoch,
+                    agent_identity: identity.clone(),
+                    old_session_id: None,
+                    new_session_id: Some(native::SessionId("session-second".into())),
+                },
+                native::MobMachineEffect::MemberPeerRegistered {
+                    agent_identity: identity,
+                    peer_id: native::PeerId("peer-b".into())
+                },
+                native::MobMachineEffect::EmitMemberLifecycleNotice {
+                    kind: native::MemberLifecycleKind::Spawned
+                },
+            ]
+        );
+        let emitted = |name: &str, values: Vec<(&str, KernelValue)>| KernelEffect {
+            variant: effect(name),
+            fields: values
+                .into_iter()
+                .map(|(name, value)| (field(name), value))
+                .collect(),
+        };
+        assert_eq!(
+            interpreted.effects,
+            vec![
+                emitted(
+                    "CommitPlacedSpawnCarrier",
+                    vec![
+                        ("spawn_id", spawn_value),
+                        ("agent_identity", identity_value.clone()),
+                        ("generation", generation_value.clone()),
+                        ("fence_token", fence_value.clone()),
+                        ("host", host_value),
+                        ("host_binding_generation", KernelValue::U64(1)),
+                        ("spec_digest", text("spec-second")),
+                        ("member_session_id", session_value.clone()),
+                        ("member_peer_endpoint", endpoint_value("peer-b")),
+                        ("ack_engine_version", text("recovery-test")),
+                        ("provision_operation_id", text("operation-second")),
+                        ("operation_owner_session_id", owner_value),
+                    ]
+                ),
+                emitted(
+                    "AppendLifecycleJournal",
+                    vec![
+                        (
+                            "kind",
+                            named_variant("MobLifecycleJournalKind", "MemberSpawned")
+                        ),
+                        ("agent_identity", option_some(identity_value.clone())),
+                        ("agent_runtime_id", option_some(runtime_value)),
+                        ("fence_token", option_some(fence_value)),
+                        ("generation", option_some(generation_value)),
+                        ("session_id", option_some(session_value.clone())),
+                    ]
+                ),
+                emitted(
+                    "MemberSessionBindingChanged",
+                    vec![
+                        ("epoch", KernelValue::U64(expected.topology_epoch)),
+                        ("agent_identity", identity_value.clone()),
+                        ("old_session_id", KernelValue::None),
+                        ("new_session_id", option_some(session_value)),
+                    ]
+                ),
+                emitted(
+                    "MemberPeerRegistered",
+                    vec![
+                        ("agent_identity", identity_value),
+                        ("peer_id", named_string("PeerId", "peer-b")),
+                    ]
+                ),
+                emitted(
+                    "EmitMemberLifecycleNotice",
+                    vec![("kind", named_variant("MemberLifecycleKind", "Spawned"))]
+                ),
+            ]
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ use meerkat_core::{
 };
 use meerkat_meta::extension_state::documents::*;
 use meerkat_meta::extension_state::{ToolBundleContext, ToolBundleRequirements};
+use meerkat_meta::mob_composition_manifest::CompositionAuthority;
 use meerkat_meta::{MobBootstrapOptions, MobBootstrapSpec, UnifiedRuntime};
 use meerkat_mob::{AgentIdentity, MobDefinition, SpawnMemberSpec};
 use std::collections::BTreeMap;
@@ -224,6 +225,29 @@ async fn harness_with_client(
     ToolBundleContext,
     Arc<tokio::sync::Mutex<Vec<(meerkat_core::SessionId, Principal)>>>,
 ) {
+    harness_launched_as(
+        path,
+        access,
+        client,
+        cross_mob,
+        CompositionAuthority::Authoritative,
+    )
+    .await
+}
+
+/// [`harness_with_client`] for a launch that says whether it speaks for the
+/// composition of the mob storage: an authoritative launch, or a candidate.
+async fn harness_launched_as(
+    path: &std::path::Path,
+    access: Option<meerkat_meta::access::AccessController>,
+    client: Arc<dyn LlmClient>,
+    cross_mob: Option<Arc<cross_mob::Scenario>>,
+    authority: CompositionAuthority,
+) -> (
+    UnifiedRuntime,
+    ToolBundleContext,
+    Arc<tokio::sync::Mutex<Vec<(meerkat_core::SessionId, Principal)>>>,
+) {
     let (storage, provenance) =
         meerkat_meta::mob_composition_manifest::persistent_mob_storage(path.join("mob.sqlite3"))
             .unwrap();
@@ -248,6 +272,7 @@ async fn harness_with_client(
             .with_child_application_tool_policy(
                 meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
             )
+            .with_composition_authority(authority)
             .with_options(MobBootstrapOptions {
                 allow_ephemeral_sessions: false,
                 notify_orchestrator_on_resume: false,
@@ -1825,18 +1850,13 @@ impl meerkat_mcp::McpCallContextProvider for NoDocumentCalls {
     }
 }
 
-/// A runtime composed as an embedding host that supplies its document
-/// service to child mobs over MCP only: a public stdio descriptor child
-/// profiles carry, its host-only runtime twin, and the document authority
-/// behind both. Returns the binding's document context and the public
-/// descriptor.
-async fn document_mcp_harness(
-    path: &std::path::Path,
-) -> (
-    UnifiedRuntime,
-    ToolBundleContext,
-    meerkat_core::McpServerConfig,
-) {
+/// The document binding of an embedding host that supplies its document
+/// service over MCP: a public stdio descriptor child profiles carry, its
+/// host-only runtime twin, and the document tools behind both. The bundle's
+/// factory leaves the context it was built with in `captured`.
+fn host_document_binding(
+    captured: Arc<Mutex<Option<ToolBundleContext>>>,
+) -> meerkat_meta::extension_state::HostMcpDocumentBinding {
     // No document call reaches this command in these fixtures.
     let public = meerkat_core::McpServerConfig::stdio(
         "host-documents",
@@ -1852,9 +1872,7 @@ async fn document_mcp_harness(
     stdio
         .env
         .insert("HOST_DOCUMENTS_TOKEN".into(), "host-secret".into());
-    let captured = Arc::new(Mutex::new(None));
-    let capture = captured.clone();
-    let binding = meerkat_meta::extension_state::HostMcpDocumentBinding::new(
+    meerkat_meta::extension_state::HostMcpDocumentBinding::new(
         public,
         runtime_config,
         ToolBundleRequirements::durable_documents(
@@ -1867,14 +1885,30 @@ async fn document_mcp_harness(
                 Arc<dyn AgentToolDispatcher>,
                 String,
             > {
-                *capture.lock().unwrap() = Some(context);
+                *captured.lock().unwrap() = Some(context);
                 Ok(Arc::new(HostDocumentTools))
             },
         ),
         Arc::new(NoDocumentCalls),
         meerkat_meta::extension_state::ChildMcpAvailability::ChildAvailable,
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// A runtime composed as an embedding host that supplies its document
+/// service to child mobs over MCP only: a public stdio descriptor child
+/// profiles carry, its host-only runtime twin, and the document authority
+/// behind both. Returns the binding's document context and the public
+/// descriptor.
+async fn document_mcp_harness(
+    path: &std::path::Path,
+) -> (
+    UnifiedRuntime,
+    ToolBundleContext,
+    meerkat_core::McpServerConfig,
+) {
+    let captured = Arc::new(Mutex::new(None));
+    let binding = host_document_binding(captured.clone());
     let public = binding.public_config().clone();
     let (storage, provenance) =
         meerkat_meta::mob_composition_manifest::persistent_mob_storage(path.join("mob.sqlite3"))
@@ -3219,4 +3253,721 @@ async fn extension_an_unreadable_holder_quarantines_without_failing_the_restore(
     );
     drop(state);
     reopened.shutdown().await;
+}
+
+/// [`harness`] for a launch of the given composition authority.
+async fn harness_as(
+    path: &std::path::Path,
+    authority: CompositionAuthority,
+) -> (UnifiedRuntime, ToolBundleContext) {
+    let (runtime, context, _) = harness_launched_as(
+        path,
+        None,
+        Arc::new(ScriptClient {
+            calls: AtomicUsize::new(0),
+            tool: "documents_read",
+        }),
+        None,
+        authority,
+    )
+    .await;
+    (runtime, context)
+}
+
+/// What a stopped installation's state directory holds, for a comparison
+/// before and after a launch. Every file is read under its path from the
+/// directory: a SQLite database as its `user_version`, its schema objects
+/// and the rows of each table, any other file as its bytes, a directory as
+/// itself. A database's `-wal` and `-shm` files are no entries of their
+/// own: what they hold is read through their database. The reading is of a
+/// copy, so it opens nothing in the directory itself.
+fn state_census(state: &std::path::Path) -> BTreeMap<String, String> {
+    let copy = tempfile::tempdir().unwrap();
+    copy_state(state, copy.path());
+    let mut census = BTreeMap::new();
+    census_directory(copy.path(), copy.path(), &mut census);
+    census
+}
+
+fn census_directory(
+    root: &std::path::Path,
+    directory: &std::path::Path,
+    census: &mut BTreeMap<String, String>,
+) {
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let name = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        if entry.file_type().unwrap().is_dir() {
+            census.insert(format!("{name}/"), "a directory".into());
+            census_directory(root, &path, census);
+        } else if !(name.ends_with("-wal") || name.ends_with("-shm")) {
+            let bytes = std::fs::read(&path).unwrap();
+            if bytes.starts_with(b"SQLite format 3\0") {
+                census_database(&name, &path, census);
+            } else {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::hash::DefaultHasher::new();
+                bytes.hash(&mut hasher);
+                census.insert(
+                    name,
+                    format!("{} bytes, hash {:016x}", bytes.len(), hasher.finish()),
+                );
+            }
+        }
+    }
+}
+
+fn census_database(name: &str, path: &std::path::Path, census: &mut BTreeMap<String, String>) {
+    let connection = rusqlite::Connection::open(path).unwrap();
+    let user_version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    census.insert(format!("{name}: user_version"), user_version.to_string());
+    let objects: Vec<(String, String, String)> = connection
+        .prepare("SELECT type, name, COALESCE(sql, '') FROM sqlite_master ORDER BY type, name")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(|object| object.unwrap())
+        .collect();
+    for (kind, object, sql) in objects {
+        census.insert(format!("{name}: {kind} {object}"), sql);
+        if kind != "table" {
+            continue;
+        }
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT * FROM \"{}\"",
+                object.replace('"', "\"\"")
+            ))
+            .unwrap();
+        let columns = statement.column_count();
+        let mut rows: Vec<String> = statement
+            .query_map([], |row| {
+                (0..columns)
+                    .map(|column| {
+                        row.get::<_, rusqlite::types::Value>(column)
+                            .map(|value| format!("{value:?}"))
+                    })
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map(|values| values.join(" | "))
+            })
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        rows.sort();
+        census.insert(format!("{name}: rows of {object}"), rows.join("\n"));
+    }
+}
+
+/// What differs between two readings of a state directory
+/// ([`state_census`]): each entry made, removed or changed, a changed one
+/// with the first lines that only one of its two readings holds.
+fn census_changes(
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+) -> Vec<String> {
+    fn only_in(one: &str, other: &str) -> Vec<String> {
+        let other: std::collections::BTreeSet<&str> = other.lines().collect();
+        one.lines()
+            .filter(|line| !other.contains(line))
+            .take(3)
+            .map(|line| line.chars().take(300).collect())
+            .collect()
+    }
+    let mut changes = Vec::new();
+    for (entry, was) in before {
+        match after.get(entry) {
+            None => changes.push(format!("removed: {entry}")),
+            Some(is) if is != was => changes.push(format!(
+                "changed: {entry}; only before: {:?}; only after: {:?}",
+                only_in(was, is),
+                only_in(is, was)
+            )),
+            Some(_) => {}
+        }
+    }
+    changes.extend(
+        after
+            .keys()
+            .filter(|entry| !before.contains_key(*entry))
+            .map(|entry| format!("made: {entry}")),
+    );
+    changes
+}
+
+/// The holder a store records for a mob the host created with no owner
+/// session (the launch mob), as the store spells it.
+fn host_holder() -> String {
+    serde_json::to_string(&MobIdHolder::Host).unwrap()
+}
+
+/// The document store's line of a runtime's storage census.
+fn extension_slot(runtime: &UnifiedRuntime) -> meerkat_meta::StorageSlotSummary {
+    runtime
+        .resolved_storage()
+        .expect("the runtime records its storage census")
+        .slots
+        .into_iter()
+        .find(|slot| slot.durability.domain() == "extension-state")
+        .expect("the storage census lists the document store")
+}
+
+/// What a candidate launch says of the one mob it bound, and of the
+/// document store: the mob has no extension authority because the launch
+/// did not open the document store for its tool bundles, and the storage
+/// census says the same.
+fn assert_a_candidate_bound_its_mob_without_a_store(
+    quarantines: &[meerkat_meta::extension_state::MobIdQuarantine],
+    slot: &meerkat_meta::StorageSlotSummary,
+    mob_id: &str,
+) {
+    assert_eq!(quarantines.len(), 1, "{quarantines:?}");
+    assert_eq!(quarantines[0].mob_id, mob_id, "{quarantines:?}");
+    assert!(
+        matches!(
+            &quarantines[0].reason,
+            meerkat_meta::extension_state::MobIdQuarantineReason::Unverifiable { error }
+                if error.contains("candidate launch")
+        ),
+        "{quarantines:?}"
+    );
+    assert!(
+        matches!(
+            &slot.durability,
+            meerkat_meta::StorageSlotDurability::Unverified { domain, class }
+                if domain == "extension-state"
+                    && *class == meerkat_core::DurabilityClass::Durable
+        ),
+        "{slot:?}"
+    );
+    assert_eq!(
+        slot.backend, "not opened for tool bundles: candidate launch",
+        "{slot:?}"
+    );
+    assert!(!slot.degraded, "{slot:?}");
+}
+
+/// A candidate launch of a host that registers a tool bundle makes no
+/// document store. Over a directory an authoritative launch left without
+/// one (the host did not register the bundle yet), none is made, and every
+/// store that is there holds what it held. The candidate still starts, with
+/// the bundle built: its launch mob binds without extension authority, and
+/// the runtime and its storage census say why.
+#[tokio::test(flavor = "multi_thread")]
+async fn extension_a_candidate_launch_makes_no_document_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mob_id = definition(dir.path()).id.to_string();
+    let store = dir.path().join("extension_state.sqlite3");
+    let first = harness_without_extension(dir.path()).await;
+    shut_down_for_reopen(&first).await;
+    drop(first);
+    assert!(
+        !store.exists(),
+        "the first launch registers no document bundle, so it leaves no document store"
+    );
+    let before = state_census(dir.path());
+
+    // The harness takes the context its bundle factory was built with, so a
+    // candidate that built no bundle would stop here.
+    let (candidate, context) = harness_as(dir.path(), CompositionAuthority::NonAuthoritative).await;
+    assert!(!candidate.speaks_for_composition());
+    let quarantines = candidate.extension_mob_quarantines();
+    let slot = extension_slot(&candidate);
+    drop(context);
+    shut_down_for_reopen(&candidate).await;
+    drop(candidate);
+
+    let changes = census_changes(&before, &state_census(dir.path()));
+    assert!(
+        changes.is_empty(),
+        "a candidate launch changed the state directory: {changes:#?}"
+    );
+    assert!(!store.exists(), "a candidate launch made a document store");
+    assert_a_candidate_bound_its_mob_without_a_store(&quarantines, &slot, &mob_id);
+}
+
+/// The control of [`extension_a_candidate_launch_makes_no_document_store`]:
+/// over the same directory, a launch that speaks for the composition makes
+/// the document store, records the launch mob's holder in it and binds the
+/// mob with extension authority, and the directory comparison sees the
+/// store.
+#[tokio::test(flavor = "multi_thread")]
+async fn extension_an_authoritative_launch_makes_the_document_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mob_id = definition(dir.path()).id.to_string();
+    let store = dir.path().join("extension_state.sqlite3");
+    let first = harness_without_extension(dir.path()).await;
+    shut_down_for_reopen(&first).await;
+    drop(first);
+    assert!(!store.exists());
+    let before = state_census(dir.path());
+
+    let (authoritative, context) =
+        harness_as(dir.path(), CompositionAuthority::Authoritative).await;
+    assert!(authoritative.speaks_for_composition());
+    let quarantines = authoritative.extension_mob_quarantines();
+    let slot = extension_slot(&authoritative);
+    drop(context);
+    shut_down_for_reopen(&authoritative).await;
+    drop(authoritative);
+
+    assert!(quarantines.is_empty(), "{quarantines:?}");
+    assert_eq!(
+        slot.durability.declaration(),
+        Some(&meerkat_core::DurabilityDeclaration::durable(
+            "extension-state",
+            meerkat_core::DurabilityResolution::Persistent,
+        )),
+        "{slot:?}"
+    );
+    assert!(store.exists());
+    assert_eq!(
+        recorded_holder(dir.path(), &mob_id),
+        Some(host_holder()),
+        "the launch recorded the holder of its mob's id"
+    );
+    let changes = census_changes(&before, &state_census(dir.path()));
+    assert!(
+        changes
+            .iter()
+            .any(|change| change == "made: extension_state.sqlite3: rows of extension_mob_holders"),
+        "the comparison sees the store the launch made: {changes:#?}"
+    );
+}
+
+/// A candidate launch records no holder. Over a document store that holds
+/// no holder for the launch mob's id (a mob created without the extension's
+/// hooks), the mob's activation is decided as on every launch, and the mob
+/// binds without extension authority: the store keeps no holder for the id
+/// and its file holds the bytes it held. The authoritative launch that
+/// follows adopts the id and records the holder, as it would have without
+/// the candidate.
+#[tokio::test(flavor = "multi_thread")]
+async fn extension_a_candidate_launch_records_no_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mob_id = definition(dir.path()).id.to_string();
+    let store = dir.path().join("extension_state.sqlite3");
+    let (first, context) = harness_as(dir.path(), CompositionAuthority::Authoritative).await;
+    drop(context);
+    shut_down_for_reopen(&first).await;
+    drop(first);
+    assert_eq!(
+        recorded_holder(dir.path(), &mob_id),
+        Some(host_holder()),
+        "the first launch recorded the holder of its mob's id"
+    );
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute("DELETE FROM extension_mob_holders", [])
+        .unwrap();
+    let before = state_census(dir.path());
+    let bytes_before = std::fs::read(&store).unwrap();
+
+    let (candidate, context) = harness_as(dir.path(), CompositionAuthority::NonAuthoritative).await;
+    let quarantines = candidate.extension_mob_quarantines();
+    let slot = extension_slot(&candidate);
+    drop(context);
+    shut_down_for_reopen(&candidate).await;
+    drop(candidate);
+
+    // Read before this row's own connection to the store, below.
+    let changes = census_changes(&before, &state_census(dir.path()));
+    let written = std::fs::read(&store).unwrap() != bytes_before;
+    assert_eq!(
+        recorded_holder(dir.path(), &mob_id),
+        None,
+        "a candidate launch recorded a holder for its launch mob's id"
+    );
+    assert!(
+        changes.is_empty(),
+        "a candidate launch changed the state directory: {changes:#?}"
+    );
+    assert!(
+        !written,
+        "a candidate launch wrote to the document store's file"
+    );
+    assert_a_candidate_bound_its_mob_without_a_store(&quarantines, &slot, &mob_id);
+
+    let (authoritative, context) =
+        harness_as(dir.path(), CompositionAuthority::Authoritative).await;
+    assert!(
+        authoritative.extension_mob_quarantines().is_empty(),
+        "{:?}",
+        authoritative.extension_mob_quarantines()
+    );
+    drop(context);
+    shut_down_for_reopen(&authoritative).await;
+    drop(authoritative);
+    assert_eq!(
+        recorded_holder(dir.path(), &mob_id),
+        Some(host_holder()),
+        "the authoritative launch adopted the id and recorded its holder"
+    );
+}
+
+/// A candidate launch steps no document store. Over a store written before
+/// holders were recorded (it has no holders table, which every open of the
+/// store for a launch's tool bundles adds), the mob's activation is decided
+/// as on every launch, and the mob binds without extension authority: the
+/// store gains no table, and its file holds the bytes it held. The
+/// authoritative launch that follows adds the table, adopts the id and
+/// records the holder, as it would have without the candidate.
+#[tokio::test(flavor = "multi_thread")]
+async fn extension_a_candidate_launch_steps_no_document_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mob_id = definition(dir.path()).id.to_string();
+    let store = dir.path().join("extension_state.sqlite3");
+    let (first, context) = harness_as(dir.path(), CompositionAuthority::Authoritative).await;
+    drop(context);
+    shut_down_for_reopen(&first).await;
+    drop(first);
+    assert_eq!(
+        recorded_holder(dir.path(), &mob_id),
+        Some(host_holder()),
+        "the first launch recorded the holder of its mob's id"
+    );
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute("DROP TABLE extension_mob_holders", [])
+        .unwrap();
+    let before = state_census(dir.path());
+    let bytes_before = std::fs::read(&store).unwrap();
+    assert!(
+        !before.contains_key("extension_state.sqlite3: table extension_mob_holders"),
+        "the fixture's store has no holders table: {:?}",
+        before.keys().collect::<Vec<_>>()
+    );
+
+    let (candidate, context) = harness_as(dir.path(), CompositionAuthority::NonAuthoritative).await;
+    let quarantines = candidate.extension_mob_quarantines();
+    let slot = extension_slot(&candidate);
+    drop(context);
+    shut_down_for_reopen(&candidate).await;
+    drop(candidate);
+
+    // Read before this row's own connection to the store, below.
+    let after = state_census(dir.path());
+    let written = std::fs::read(&store).unwrap() != bytes_before;
+    assert!(
+        !after.contains_key("extension_state.sqlite3: table extension_mob_holders"),
+        "a candidate launch added the holders table to the document store (holder recorded \
+         for its launch mob's id: {:?})",
+        recorded_holder(dir.path(), &mob_id)
+    );
+    let changes = census_changes(&before, &after);
+    assert!(
+        changes.is_empty(),
+        "a candidate launch changed the state directory: {changes:#?}"
+    );
+    assert!(
+        !written,
+        "a candidate launch wrote to the document store's file"
+    );
+    assert_a_candidate_bound_its_mob_without_a_store(&quarantines, &slot, &mob_id);
+
+    let (authoritative, context) =
+        harness_as(dir.path(), CompositionAuthority::Authoritative).await;
+    assert!(
+        authoritative.extension_mob_quarantines().is_empty(),
+        "{:?}",
+        authoritative.extension_mob_quarantines()
+    );
+    drop(context);
+    shut_down_for_reopen(&authoritative).await;
+    drop(authoritative);
+    assert_eq!(
+        recorded_holder(dir.path(), &mob_id),
+        Some(host_holder()),
+        "the authoritative launch added the table, adopted the id and recorded its holder"
+    );
+}
+
+/// A candidate launch replaces no holder. Over a document store that
+/// records another holder for the launch mob's id while no document names
+/// the id, a launch that speaks for the composition records its own mob as
+/// the holder. A candidate launch leaves the recorded holder as it is, and
+/// the authoritative launch that follows replaces it, as it would have
+/// without the candidate.
+#[tokio::test(flavor = "multi_thread")]
+async fn extension_a_candidate_launch_replaces_no_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mob_id = definition(dir.path()).id.to_string();
+    let store = dir.path().join("extension_state.sqlite3");
+    let (first, context) = harness_as(dir.path(), CompositionAuthority::Authoritative).await;
+    drop(context);
+    shut_down_for_reopen(&first).await;
+    drop(first);
+    let another = session_holder(&meerkat_core::SessionId::new());
+    assert_eq!(
+        rusqlite::Connection::open(&store)
+            .unwrap()
+            .execute(
+                "UPDATE extension_mob_holders SET holder = ?1 WHERE mob_id = ?2",
+                [another.as_str(), mob_id.as_str()],
+            )
+            .unwrap(),
+        1,
+        "the first launch recorded the holder of its mob's id"
+    );
+    let before = state_census(dir.path());
+    let bytes_before = std::fs::read(&store).unwrap();
+
+    let (candidate, context) = harness_as(dir.path(), CompositionAuthority::NonAuthoritative).await;
+    let quarantines = candidate.extension_mob_quarantines();
+    let slot = extension_slot(&candidate);
+    drop(context);
+    shut_down_for_reopen(&candidate).await;
+    drop(candidate);
+
+    // Read before this row's own connection to the store, below.
+    let changes = census_changes(&before, &state_census(dir.path()));
+    let written = std::fs::read(&store).unwrap() != bytes_before;
+    assert_eq!(
+        recorded_holder(dir.path(), &mob_id),
+        Some(another),
+        "a candidate launch replaced the holder recorded for its launch mob's id"
+    );
+    assert!(
+        changes.is_empty(),
+        "a candidate launch changed the state directory: {changes:#?}"
+    );
+    assert!(
+        !written,
+        "a candidate launch wrote to the document store's file"
+    );
+    assert_a_candidate_bound_its_mob_without_a_store(&quarantines, &slot, &mob_id);
+
+    let (authoritative, context) =
+        harness_as(dir.path(), CompositionAuthority::Authoritative).await;
+    assert!(
+        authoritative.extension_mob_quarantines().is_empty(),
+        "{:?}",
+        authoritative.extension_mob_quarantines()
+    );
+    drop(context);
+    shut_down_for_reopen(&authoritative).await;
+    drop(authoritative);
+    assert_eq!(
+        recorded_holder(dir.path(), &mob_id),
+        Some(host_holder()),
+        "the authoritative launch recorded its own mob as the holder of the id"
+    );
+}
+
+/// A candidate launch makes no mob through the extension's create check. A
+/// create through the agent mob-tool state, which a launch that speaks for
+/// the composition admits once the document store says that no document
+/// names the id, is refused under a candidate: the check has no document
+/// store to ask. No mob store is made, no holder is recorded, and the
+/// directory holds what it held.
+#[tokio::test(flavor = "multi_thread")]
+async fn extension_a_candidate_launch_refuses_a_mob_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, context) = harness_as(dir.path(), CompositionAuthority::Authoritative).await;
+    drop(context);
+    shut_down_for_reopen(&first).await;
+    drop(first);
+    let before = state_census(dir.path());
+
+    let (candidate, context) = harness_as(dir.path(), CompositionAuthority::NonAuthoritative).await;
+    let state = candidate
+        .mob_runtime()
+        .agent_mob_mcp_state()
+        .expect("the runtime composes the agent mob-tool state");
+    let child = meerkat_mob::MobId::from("candidate-child");
+    let created = create_for_session(&state, &child, meerkat_core::SessionId::new()).await;
+    drop(state);
+    drop(context);
+    shut_down_for_reopen(&candidate).await;
+    drop(candidate);
+    let changes = census_changes(&before, &state_census(dir.path()));
+
+    let refused = created.expect_err("a candidate launch made a mob");
+    assert!(
+        meerkat_mob_mcp::MobMcpState::is_create_refusal(&refused),
+        "{refused}"
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("not opened for tool bundles in a candidate launch"),
+        "{refused}"
+    );
+    assert!(
+        changes.is_empty(),
+        "a candidate launch changed the state directory: {changes:#?}"
+    );
+}
+
+/// Over a directory no launch has written, a candidate launch that registers
+/// a tool bundle starts and binds its launch mob without extension
+/// authority, and no file of a document store is in the directory after it:
+/// there was no store whose ledger a launch reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn extension_a_candidate_launch_over_an_empty_directory_makes_no_document_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mob_id = definition(dir.path()).id.to_string();
+
+    let (candidate, context) = harness_as(dir.path(), CompositionAuthority::NonAuthoritative).await;
+    assert!(!candidate.speaks_for_composition());
+    let quarantines = candidate.extension_mob_quarantines();
+    let slot = extension_slot(&candidate);
+    drop(context);
+    shut_down_for_reopen(&candidate).await;
+    drop(candidate);
+
+    let store_files: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("extension_state.sqlite3"))
+        .collect();
+    assert!(
+        store_files.is_empty(),
+        "a candidate launch over an empty directory made a document store: {store_files:?}"
+    );
+    assert_a_candidate_bound_its_mob_without_a_store(&quarantines, &slot, &mob_id);
+}
+
+/// A mob spec over `path` for a launch that supplies its own, of the given
+/// authority, as [`harness_launched_as`] builds one.
+async fn supplied_spec(
+    path: &std::path::Path,
+    authority: CompositionAuthority,
+) -> MobBootstrapSpec {
+    let (storage, provenance) =
+        meerkat_meta::mob_composition_manifest::persistent_mob_storage(path.join("mob.sqlite3"))
+            .unwrap();
+    MobBootstrapSpec::persistent(
+        definition(path),
+        storage,
+        provenance,
+        path.to_path_buf(),
+        16,
+    )
+    .await
+    .unwrap()
+    .with_composition_authority(authority)
+    .with_options(MobBootstrapOptions {
+        allow_ephemeral_sessions: false,
+        notify_orchestrator_on_resume: false,
+        default_llm_client: Some(Arc::new(ScriptClient {
+            calls: AtomicUsize::new(0),
+            tool: "documents_read",
+        })),
+    })
+}
+
+/// The module configuration of a build that declares no module.
+fn no_modules(namespace: &str) -> meerkat_meta::MetaConfig {
+    meerkat_meta::MetaConfig {
+        modules: vec![],
+        discovery: meerkat_meta::DiscoverySpec {
+            namespace: namespace.into(),
+            modules: vec![],
+        },
+        pre_spawn: vec![],
+    }
+}
+
+/// A launch is a candidate only through a supplied mob spec, and the builder
+/// refuses a supplied spec together with an MCP document binding, for either
+/// authority, before it opens a document store. A candidate launch therefore
+/// has tool bundle factories only.
+#[tokio::test(flavor = "multi_thread")]
+async fn extension_a_supplied_spec_with_a_document_binding_is_refused() {
+    for authority in [
+        CompositionAuthority::NonAuthoritative,
+        CompositionAuthority::Authoritative,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let built = Box::pin(
+            UnifiedRuntime::builder()
+                .mob_spec(supplied_spec(path, authority).await)
+                .module_config(no_modules("extension-refused-binding"))
+                .timeout(Duration::from_secs(10))
+                .persistent_state(path)
+                .register_mcp_tool_bundle_factory(host_document_binding(Arc::new(Mutex::new(None))))
+                .build(),
+        )
+        .await;
+        let refused = match built {
+            Ok(runtime) => {
+                runtime.shutdown().await;
+                panic!("{authority:?}: the build must refuse its configuration");
+            }
+            Err(error) => format!("{error:?}"),
+        };
+        assert!(
+            refused.contains("document bindings require builder-owned session services"),
+            "{authority:?}: {refused}"
+        );
+        assert!(
+            !path.join("extension_state.sqlite3").exists(),
+            "{authority:?}: the refused build made a document store"
+        );
+    }
+}
+
+/// The builder refuses a supplied mob spec together with a storage provider
+/// too, for either authority, before the provider opens the document store
+/// of its realm. The one document store a candidate launch could open is
+/// therefore the state directory's own, which the candidate rows above
+/// cover.
+#[tokio::test(flavor = "multi_thread")]
+async fn extension_a_supplied_spec_with_a_storage_provider_is_refused() {
+    for authority in [
+        CompositionAuthority::NonAuthoritative,
+        CompositionAuthority::Authoritative,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let built = Box::pin(
+            UnifiedRuntime::builder()
+                .mob_spec(supplied_spec(path, authority).await)
+                .module_config(no_modules("extension-refused-provider"))
+                .timeout(Duration::from_secs(10))
+                .persistent_state(path)
+                .storage_provider(Arc::new(
+                    meerkat_meta::storage_provider::DiskMetaStorageProvider,
+                ))
+                .register_tool_bundle_factory(
+                    NAME,
+                    ToolBundleRequirements::durable_documents(
+                        NAME,
+                        "documents_read",
+                        "documents_apply",
+                    ),
+                    Arc::new(
+                        |_context: ToolBundleContext| -> std::result::Result<
+                            Arc<dyn AgentToolDispatcher>,
+                            String,
+                        > { Err("a refused configuration builds no bundle".into()) },
+                    ),
+                )
+                .build(),
+        )
+        .await;
+        let refused = match built {
+            Ok(runtime) => {
+                runtime.shutdown().await;
+                panic!("{authority:?}: the build must refuse its configuration");
+            }
+            Err(error) => format!("{error:?}"),
+        };
+        assert!(
+            refused.contains("subsumes cannot also be set") && refused.contains("mob_spec()"),
+            "{authority:?}: {refused}"
+        );
+        assert!(
+            !path.join("extension_state.sqlite3").exists(),
+            "{authority:?}: the refused build made a document store"
+        );
+    }
 }

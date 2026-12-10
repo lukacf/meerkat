@@ -7467,6 +7467,145 @@ mod tests {
         ));
     }
 
+    // Call these helpers directly: transition_signal rejects malformed payloads
+    // before native-helper dispatch, so those public rows cannot cover this seam.
+    #[test]
+    fn mob_member_peer_endpoint_native_helper_rejects_incomplete_record() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let transition = transition_id("member_endpoint_type_probe");
+        let evaluate = |fields: BTreeMap<KernelValue, KernelValue>| {
+            kernel.eval_native_helper(
+                "mob_machine_member_peer_endpoint_peer_id",
+                vec![KernelValue::Named {
+                    type_name: named_type_id("MemberPeerEndpoint"),
+                    value: Box::new(KernelValue::Map(fields)),
+                }],
+                &transition,
+            )
+        };
+        let mut fields = BTreeMap::from([
+            (
+                KernelValue::String("name".into()),
+                named_string("PeerName", "mob/worker/peer-a"),
+            ),
+            (
+                KernelValue::String("peer_id".into()),
+                named_string("PeerId", "peer-a"),
+            ),
+            (
+                KernelValue::String("address".into()),
+                named_string("PeerAddress", "tcp://member.test:4200"),
+            ),
+            (
+                KernelValue::String("signing_key".into()),
+                named_string("PeerSigningKey", "member-key"),
+            ),
+            (
+                KernelValue::String("transport".into()),
+                named_string("PeerTransportKind", "Tcp"),
+            ),
+        ]);
+        assert_eq!(
+            evaluate(fields.clone()).expect("a complete endpoint projects its peer identity"),
+            named_string("PeerId", "peer-a")
+        );
+
+        fields
+            .remove(&KernelValue::String("transport".into()))
+            .expect("the control removes only the transport field");
+        assert_eq!(
+            fields.get(&KernelValue::String("peer_id".into())),
+            Some(&named_string("PeerId", "peer-a"))
+        );
+        let refusal = evaluate(fields)
+            .expect_err("a readable peer_id does not make an incomplete endpoint valid");
+        assert!(matches!(
+            refusal,
+            TransitionRefusal::EvaluationError { reason, .. }
+                if reason == "mob_machine_member_peer_endpoint_peer_id expected MemberPeerEndpoint"
+        ));
+    }
+
+    #[test]
+    fn mob_host_peer_native_helper_rejects_peer_id_in_host_slot() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let transition = transition_id("host_peer_host_type_probe");
+        let evaluate = |host| {
+            kernel.eval_native_helper(
+                "mob_machine_host_id_matches_peer_id",
+                vec![host, named_string("PeerId", "same-id")],
+                &transition,
+            )
+        };
+        assert_eq!(
+            evaluate(named_string("HostId", "same-id"))
+                .expect("correct nominal types compare their equal text"),
+            KernelValue::Bool(true)
+        );
+        assert_eq!(
+            evaluate(named_string("HostId", "different-id"))
+                .expect("correct nominal types also admit unequal text"),
+            KernelValue::Bool(false)
+        );
+        let refusal = evaluate(named_string("PeerId", "same-id"))
+            .expect_err("equal text does not make a PeerId a HostId");
+        // Either declared-type validation or strict leaf extraction can enforce
+        // this contract. The two independent refusal layers are both legitimate.
+        assert!(matches!(
+            refusal,
+            TransitionRefusal::EvaluationError { reason, .. }
+                if reason == "mob_machine_host_id_matches_peer_id expected HostId"
+                    || reason == "mob_machine_host_id_matches_peer_id expected HostId text"
+        ));
+        // A correct outer tag must not hide a different nominal inner value.
+        assert!(matches!(
+            evaluate(KernelValue::Named {
+                type_name: named_type_id("HostId"),
+                value: Box::new(named_string("PeerId", "same-id")),
+            }),
+            Err(TransitionRefusal::EvaluationError { .. })
+        ));
+    }
+
+    #[test]
+    fn mob_host_peer_native_helper_rejects_host_id_in_peer_slot() {
+        let kernel = GeneratedMachineKernel::new(mob_machine());
+        let transition = transition_id("host_peer_peer_type_probe");
+        let evaluate = |peer| {
+            kernel.eval_native_helper(
+                "mob_machine_host_id_matches_peer_id",
+                vec![named_string("HostId", "same-id"), peer],
+                &transition,
+            )
+        };
+        assert_eq!(
+            evaluate(named_string("PeerId", "same-id"))
+                .expect("correct nominal types compare their equal text"),
+            KernelValue::Bool(true)
+        );
+        assert_eq!(
+            evaluate(named_string("PeerId", "different-id"))
+                .expect("correct nominal types also admit unequal text"),
+            KernelValue::Bool(false)
+        );
+        let refusal = evaluate(named_string("HostId", "same-id"))
+            .expect_err("equal text does not make a HostId a PeerId");
+        assert!(matches!(
+            refusal,
+            TransitionRefusal::EvaluationError { reason, .. }
+                if reason == "mob_machine_host_id_matches_peer_id expected PeerId"
+                    || reason == "mob_machine_host_id_matches_peer_id expected PeerId text"
+        ));
+        // A correct outer tag must not hide a different nominal inner value.
+        assert!(matches!(
+            evaluate(KernelValue::Named {
+                type_name: named_type_id("PeerId"),
+                value: Box::new(named_string("HostId", "same-id")),
+            }),
+            Err(TransitionRefusal::EvaluationError { .. })
+        ));
+    }
+
     /// Every helper `KERNEL_NATIVE_HELPERS` lists has a dispatch arm that
     /// takes exactly the listed argument count, the table refuses any other
     /// count before the arm runs, and every helper

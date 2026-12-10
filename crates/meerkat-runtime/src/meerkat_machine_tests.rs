@@ -6073,6 +6073,405 @@ async fn teardown_watcher_waits_for_its_unregister_without_the_machine() {
     reopened.expect("the store reopens with governed custody right after the shutdown");
 }
 
+/// A runtime-loop watcher whose own wait ends while the unregister it joined
+/// is still running reports an unregister in flight, not a detached
+/// registration: the unregister goes on under its coordinator and removes the
+/// session without anybody resuming it, and the watcher, which goes on
+/// waiting for that end, says nothing more of a clean one.
+///
+/// The unregister is held in its executor cleanup and the watcher's caller
+/// grace is zero, so the watcher's wait ends while the unregister runs. Every
+/// wait is bounded, and the unregister is released and joined before anything
+/// observed is judged.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_watcher_whose_wait_ends_under_a_running_unregister_reports_it_in_flight() {
+    let HeldTeardownSession {
+        store: _store,
+        machine,
+        session_id,
+        registration,
+        cleanup_started,
+        release_cleanup,
+    } = held_teardown_session().await;
+    // The watcher stops waiting at once; the unregister is still held.
+    machine.test_set_unregister_caller_wait_grace(Duration::ZERO);
+    let slot = {
+        let sessions = machine.sessions.read().await;
+        let entry = sessions.get(&session_id).expect("attached session entry");
+        Arc::clone(
+            entry
+                .runtime_loop_teardown
+                .as_ref()
+                .expect("the attached loop owns its teardown slot"),
+        )
+    };
+    let mut unfinished = slot.test_witness_watcher_unfinished_teardown();
+
+    // The shutdown owner starts the exact unregister and follows its result.
+    let mut shutdown = match machine
+        .observe_unregister_session_registration_if_current(&registration)
+        .await
+        .expect("exact unregister admission")
+    {
+        RuntimeSessionUnregisterAdmission::Pending(observer) => observer,
+        other => panic!("the held cleanup keeps the unregister pending, got {other:?}"),
+    };
+    let cleanup_reached =
+        tokio::time::timeout(Duration::from_secs(5), cleanup_started.notified()).await;
+    let reported = tokio::time::timeout(Duration::from_secs(5), unfinished.recv()).await;
+    let registered_while_held = machine.contains_session(&session_id).await;
+
+    // Release and join the unregister before judging what was observed.
+    release_cleanup.notify_one();
+    let joined = tokio::time::timeout(Duration::from_secs(5), shutdown.wait_for_result()).await;
+    let registered_after = machine.contains_session(&session_id).await;
+    // The watcher saw the same clean end. Had it more to say, it would say
+    // it now.
+    let said_more = tokio::time::timeout(Duration::from_millis(300), unfinished.recv()).await;
+
+    cleanup_reached.expect("the unregister reaches its held executor cleanup");
+    assert_eq!(
+        reported
+            .expect("the watcher's wait ends while the unregister is held")
+            .expect("the watcher reports what it found unfinished"),
+        crate::runtime_loop::UnfinishedLoopTeardown::UnregisterInFlight
+    );
+    assert!(
+        registered_while_held,
+        "the unregister had not completed when the watcher reported"
+    );
+    joined
+        .expect("the released unregister completes")
+        .expect("the unregister the watcher stopped waiting for succeeds");
+    assert!(
+        !registered_after,
+        "the unregister removed the session without a resume"
+    );
+    assert!(
+        said_more.is_err(),
+        "a clean end is not said again: {said_more:?}"
+    );
+}
+
+/// An unregister that fails AFTER the watcher's own wait ended is still
+/// reported as a detached registration. The watcher says that the teardown
+/// is still in progress when its wait ends, goes on waiting for the
+/// unregister's end, and says the failure when it comes: nobody else would.
+///
+/// The unregister is held in its executor cleanup, which fails once it is
+/// released, and the watcher's caller grace is zero. Every wait is bounded,
+/// and the failed unregister is retried to its end before anything observed
+/// is judged.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn an_unregister_that_fails_after_the_watchers_wait_ended_is_still_reported_detached() {
+    /// Holds its first post-stop cleanup until the row releases it and then
+    /// fails it; a later cleanup succeeds at once.
+    struct HeldThenFailingCleanupExecutor {
+        cleanup_started: Arc<Notify>,
+        release_cleanup: Arc<Notify>,
+        cleanup_failures_remaining: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl CoreExecutor for HeldThenFailingCleanupExecutor {
+        async fn apply(
+            &mut self,
+            _run_id: RunId,
+            _primitive: RunPrimitive,
+        ) -> Result<CoreApplyOutput, CoreExecutorError> {
+            Err(CoreExecutorError::apply_failed_runtime_turn(
+                "held then failing cleanup fixture does not apply turns",
+            ))
+        }
+
+        async fn cancel_after_boundary(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn stop_runtime_executor(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn cleanup_after_runtime_stop_terminalized(
+            &mut self,
+        ) -> Result<(), CoreExecutorError> {
+            if self
+                .cleanup_failures_remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                self.cleanup_started.notify_one();
+                self.release_cleanup.notified().await;
+                return Err(CoreExecutorError::control_failed_runtime(
+                    "the cleanup after the stop failed late",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let machine = Arc::new(
+        MeerkatMachine::persistent(
+            store.clone() as Arc<dyn crate::store::RuntimeStore>,
+            memory_blob_store(),
+        )
+        .expect("persistent machine"),
+    );
+    let session_id = SessionId::new();
+    let cleanup_started = Arc::new(Notify::new());
+    let release_cleanup = Arc::new(Notify::new());
+    machine
+        .register_session_with_executor(
+            session_id.clone(),
+            Box::new(HeldThenFailingCleanupExecutor {
+                cleanup_started: Arc::clone(&cleanup_started),
+                release_cleanup: Arc::clone(&release_cleanup),
+                cleanup_failures_remaining: Arc::new(AtomicUsize::new(1)),
+            }),
+        )
+        .await
+        .expect("runtime executor registration should succeed");
+    let registration = machine
+        .current_session_registration_witness(&session_id)
+        .await
+        .expect("registered session has a registration witness");
+    // The watcher stops waiting at once; the unregister is still held.
+    machine.test_set_unregister_caller_wait_grace(Duration::ZERO);
+    let slot = {
+        let sessions = machine.sessions.read().await;
+        let entry = sessions.get(&session_id).expect("attached session entry");
+        Arc::clone(
+            entry
+                .runtime_loop_teardown
+                .as_ref()
+                .expect("the attached loop owns its teardown slot"),
+        )
+    };
+    let mut unfinished = slot.test_witness_watcher_unfinished_teardown();
+
+    // An explicit unregister, held in its executor cleanup.
+    let mut first = match machine
+        .observe_unregister_session_registration_if_current(&registration)
+        .await
+        .expect("exact unregister admission")
+    {
+        RuntimeSessionUnregisterAdmission::Pending(observer) => observer,
+        other => panic!("the held cleanup keeps the unregister pending, got {other:?}"),
+    };
+    let cleanup_reached =
+        tokio::time::timeout(Duration::from_secs(5), cleanup_started.notified()).await;
+    let said_first = tokio::time::timeout(Duration::from_secs(5), unfinished.recv()).await;
+
+    // The cleanup fails now, after the watcher's wait has ended.
+    release_cleanup.notify_one();
+    let failed = tokio::time::timeout(Duration::from_secs(5), first.wait_for_result()).await;
+    let said_second = tokio::time::timeout(Duration::from_secs(5), unfinished.recv()).await;
+    let registered_after_failure = machine.contains_session(&session_id).await;
+
+    // The explicit retry completes the unregister before anything is judged.
+    let retried = match machine
+        .observe_unregister_session_registration_if_current(&registration)
+        .await
+        .expect("explicit retry is admitted")
+    {
+        RuntimeSessionUnregisterAdmission::Pending(mut observer) => {
+            tokio::time::timeout(Duration::from_secs(5), observer.wait_for_result())
+                .await
+                .expect("the retried unregister settles")
+        }
+        RuntimeSessionUnregisterAdmission::Completed => Ok(()),
+        RuntimeSessionUnregisterAdmission::NotCurrent => {
+            panic!("the stranded registration must still be current")
+        }
+    };
+    let registered_after_retry = machine.contains_session(&session_id).await;
+
+    cleanup_reached.expect("the unregister reaches its held executor cleanup");
+    assert_eq!(
+        said_first
+            .expect("the watcher's wait ends while the unregister is held")
+            .expect("the watcher reports what it found unfinished"),
+        crate::runtime_loop::UnfinishedLoopTeardown::UnregisterInFlight
+    );
+    let failure = failed
+        .expect("the released unregister settles")
+        .expect_err("the failed cleanup fails the unregister");
+    assert!(
+        failure
+            .to_string()
+            .contains("the cleanup after the stop failed late"),
+        "the unregister fails with the cleanup failure: {failure}"
+    );
+    assert_eq!(
+        said_second
+            .expect("the watcher is still there when the unregister fails")
+            .expect("the watcher reports the failed end"),
+        crate::runtime_loop::UnfinishedLoopTeardown::Detached
+    );
+    assert!(
+        registered_after_failure,
+        "the failed unregister leaves the registration"
+    );
+    retried.expect("the retried unregister completes");
+    assert!(!registered_after_retry);
+}
+
+/// A runtime-loop watcher whose joined unregister fails reports a detached
+/// registration: the registration stays with its failure retained, and an
+/// explicit retry completes the unregister.
+#[tokio::test]
+async fn a_watcher_whose_unregister_fails_reports_a_detached_registration() {
+    struct FailingCleanupExecutor {
+        cleanup_failures_remaining: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl CoreExecutor for FailingCleanupExecutor {
+        async fn apply(
+            &mut self,
+            _run_id: RunId,
+            _primitive: RunPrimitive,
+        ) -> Result<CoreApplyOutput, CoreExecutorError> {
+            Err(CoreExecutorError::apply_failed_runtime_turn(
+                "failing cleanup fixture does not apply turns",
+            ))
+        }
+
+        async fn cancel_after_boundary(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn stop_runtime_executor(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn cleanup_after_runtime_stop_terminalized(
+            &mut self,
+        ) -> Result<(), CoreExecutorError> {
+            if self
+                .cleanup_failures_remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(CoreExecutorError::control_failed_runtime(
+                    "the cleanup after the stop failed",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let machine = Arc::new(
+        MeerkatMachine::persistent(
+            store.clone() as Arc<dyn crate::store::RuntimeStore>,
+            memory_blob_store(),
+        )
+        .expect("persistent machine"),
+    );
+    let session_id = SessionId::new();
+    machine
+        .register_session_with_executor(
+            session_id.clone(),
+            Box::new(FailingCleanupExecutor {
+                cleanup_failures_remaining: Arc::new(AtomicUsize::new(1)),
+            }),
+        )
+        .await
+        .expect("runtime executor registration should succeed");
+    let registration = machine
+        .current_session_registration_witness(&session_id)
+        .await
+        .expect("registered session has a registration witness");
+    let slot = {
+        let sessions = machine.sessions.read().await;
+        let entry = sessions.get(&session_id).expect("attached session entry");
+        Arc::clone(
+            entry
+                .runtime_loop_teardown
+                .as_ref()
+                .expect("the attached loop owns its teardown slot"),
+        )
+    };
+    let mut unfinished = slot.test_witness_watcher_unfinished_teardown();
+
+    // An explicit unregister whose executor cleanup fails.
+    let first = match machine
+        .observe_unregister_session_registration_if_current(&registration)
+        .await
+    {
+        Ok(crate::RuntimeSessionUnregisterAdmission::Pending(mut observer)) => {
+            tokio::time::timeout(Duration::from_secs(5), observer.wait_for_result())
+                .await
+                .expect("the first unregister settles")
+        }
+        Ok(crate::RuntimeSessionUnregisterAdmission::Completed) => Ok(()),
+        Ok(crate::RuntimeSessionUnregisterAdmission::NotCurrent) => {
+            panic!("the registration is current")
+        }
+        Err(error) => Err(error),
+    };
+    let reported = tokio::time::timeout(Duration::from_secs(5), unfinished.recv()).await;
+    let registered_after_failure = machine.contains_session(&session_id).await;
+
+    // The explicit retry completes the unregister before anything is judged.
+    let retried = match machine
+        .observe_unregister_session_registration_if_current(&registration)
+        .await
+        .expect("explicit retry is admitted")
+    {
+        crate::RuntimeSessionUnregisterAdmission::Pending(mut observer) => {
+            tokio::time::timeout(Duration::from_secs(5), observer.wait_for_result())
+                .await
+                .expect("the retried unregister settles")
+        }
+        crate::RuntimeSessionUnregisterAdmission::Completed => Ok(()),
+        crate::RuntimeSessionUnregisterAdmission::NotCurrent => {
+            panic!("the stranded registration must still be current")
+        }
+    };
+    let registered_after_retry = machine.contains_session(&session_id).await;
+
+    let failure = first.expect_err("the failed cleanup fails the first unregister");
+    assert!(
+        failure
+            .to_string()
+            .contains("the cleanup after the stop failed"),
+        "the first unregister fails with the cleanup failure: {failure}"
+    );
+    assert_eq!(
+        reported
+            .expect("the watcher observes the failed unregister in time")
+            .expect("the watcher reports what it found unfinished"),
+        crate::runtime_loop::UnfinishedLoopTeardown::Detached
+    );
+    assert!(
+        registered_after_failure,
+        "the failed unregister leaves the registration"
+    );
+    retried.expect("the retried unregister completes");
+    assert!(!registered_after_retry);
+}
+
 /// An unregister publishes its result only after a runtime-loop watcher
 /// kickoff already in flight on its slot has dropped the machine it holds, so
 /// a shutdown owner woken by that result can drop its own handle and reopen
@@ -27805,24 +28204,34 @@ mod stop_under_gate_deadlock_class {
 
         // The recheck hands the joined unregister back as a wait, which the
         // watcher finishes holding the machine only weakly.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            machine
+        let finished = tokio::time::timeout(Duration::from_secs(5), async {
+            let wait = machine
                 .join_unregister_if_observed_runtime_loop_became_draining(
                     &session_id,
                     &observed_epoch,
                     &observed_teardown_slot,
                 )
-                .await?
-                .finish(
+                .await?;
+            Ok::<_, crate::RuntimeDriverError>(
+                wait.finish(
                     &Arc::downgrade(&machine),
                     &session_id,
                     &observed_teardown_slot,
                 )
-                .await
+                .await,
+            )
         })
         .await
         .expect("post-stop recheck must converge")
         .expect("post-stop recheck must join canonical unregister");
+        match finished {
+            crate::meerkat_machine::RuntimeLoopTeardownFinish::Ended(result) => {
+                result.expect("the joined canonical unregister must complete");
+            }
+            crate::meerkat_machine::RuntimeLoopTeardownFinish::StillInProgress {
+                error, ..
+            } => panic!("the joined unregister must end within the watcher's wait: {error}"),
+        }
         assert_eq!(
             cleanup_ran.load(Ordering::SeqCst),
             1,

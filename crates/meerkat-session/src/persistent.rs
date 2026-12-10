@@ -42426,6 +42426,248 @@ mod tests {
         read_without_a_live_actor_serves_the_committed_snapshot_under_a_round_commit(false).await;
     }
 
+    /// A host store that keeps a save's batch for as long as `hold` is set: a
+    /// commit that arrives meanwhile is counted in `held` and answers once
+    /// `release` is notified, as a slow store answers late. It keeps
+    /// nothing, so a row that uses it never reopens its realm.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Debug, Default)]
+    struct HoldingHost {
+        hold: std::sync::atomic::AtomicBool,
+        held: AtomicUsize,
+        release: tokio::sync::Notify,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_trait::async_trait]
+    impl meerkat_core::host_store::HostStore for HoldingHost {
+        async fn acquire_fence(
+            &self,
+            _mode: meerkat_core::host_store::AcquireMode,
+        ) -> Result<meerkat_core::host_store::FenceGrant, meerkat_core::host_store::HostStoreError>
+        {
+            Ok(meerkat_core::host_store::FenceGrant {
+                token: meerkat_core::host_store::FenceToken::new(1),
+                superseded_lease: std::time::Duration::ZERO,
+            })
+        }
+
+        async fn renew_fence(
+            &self,
+            _token: meerkat_core::host_store::FenceToken,
+        ) -> Result<(), meerkat_core::host_store::HostStoreError> {
+            Ok(())
+        }
+
+        fn fence_timing(&self) -> meerkat_core::host_store::FenceTiming {
+            meerkat_core::host_store::FenceTiming::default()
+        }
+
+        async fn load_head(
+            &self,
+            _scope: &meerkat_core::host_store::ScopeRef,
+        ) -> Result<
+            Option<meerkat_core::host_store::VersionedHead>,
+            meerkat_core::host_store::HostStoreError,
+        > {
+            Ok(None)
+        }
+
+        async fn list_heads(
+            &self,
+            _kind: meerkat_core::host_store::ScopeKind,
+            _after: Option<&meerkat_core::host_store::ScopeName>,
+            _limit: usize,
+        ) -> Result<meerkat_core::host_store::HeadPage, meerkat_core::host_store::HostStoreError>
+        {
+            Ok(meerkat_core::host_store::HeadPage::new(Vec::new(), None))
+        }
+
+        async fn read_rows(
+            &self,
+            _scope: &meerkat_core::host_store::ScopeRef,
+            _from: meerkat_core::host_store::RowIndex,
+            _limit: usize,
+        ) -> Result<Vec<meerkat_core::host_store::Row>, meerkat_core::host_store::HostStoreError>
+        {
+            Ok(Vec::new())
+        }
+
+        async fn commit(
+            &self,
+            _batch: &meerkat_core::host_store::CommitBatch,
+        ) -> Result<(), meerkat_core::host_store::HostStoreError> {
+            if self.hold.load(Ordering::SeqCst) {
+                self.held.fetch_add(1, Ordering::SeqCst);
+                self.release.notified().await;
+            }
+            Ok(())
+        }
+    }
+
+    /// A session read while the session's own save is with the host. A
+    /// running turn's round commit is handed to a host store that keeps its
+    /// batch. `read`, the history, the current transcript revision and the
+    /// activation records of that session answer at once, and answer the
+    /// committed snapshot: none waits for the batch, and none shows the
+    /// round the save carries. They answer the same once the batch landed,
+    /// since a round commit leaves the committed document as it is.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_session_read_answers_the_committed_status_while_the_sessions_save_is_with_the_host()
+    {
+        use meerkat_runtime::store::spi::{SpiRealm, SpiRealmConfig, SpiRuntimeStore};
+
+        /// How long a read may take before the row calls it a wait. The
+        /// clock is paused, so a read that answers takes none of it.
+        const AT_ONCE: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let host = Arc::new(HoldingHost::default());
+        let realm = SpiRealm::open(
+            Arc::clone(&host) as Arc<dyn meerkat_core::host_store::HostStore>,
+            SpiRealmConfig::default(),
+        )
+        .await
+        .expect("the realm opens");
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(
+            SpiRuntimeStore::open(realm)
+                .await
+                .expect("the runtime store opens"),
+        );
+        let service = PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            memory_blob_store(),
+        );
+        let mut source = recoverable_store_row();
+        source.push(user_message("the previous turn's question"));
+        source.push(Message::BlockAssistant(
+            meerkat_core::BlockAssistantMessage::new(
+                vec![meerkat_core::AssistantBlock::Text {
+                    text: "the previous turn's answer".to_string(),
+                    meta: None,
+                }],
+                StopReason::EndTurn,
+            ),
+        ));
+        let committed = service
+            .save_normalized_session(source)
+            .await
+            .expect("commit the snapshot");
+        let id = committed.id().clone();
+        let authority = runtime_store
+            .load_whole_blob_store_authority(&LogicalRuntimeId::for_session(&id))
+            .await
+            .expect("load the committed authority")
+            .expect("the committed authority exists");
+        let checkpointer = StoreCheckpointer {
+            runtime_store,
+            incremental: None,
+            blob_store: memory_blob_store(),
+            gate: Arc::new(CheckpointerGate {
+                cancelled: Mutex::new(false),
+            }),
+            whole_blob_base_authority: std::sync::Mutex::new(Some(authority)),
+            latest_run_checkpoint_receipt: Mutex::new(None),
+            latest_run_transcript_retirement: std::sync::Mutex::new(None),
+            live_deferred_turn_state: std::sync::OnceLock::new(),
+            unattached_deferred_checkpoint_warned: std::sync::atomic::AtomicBool::new(false),
+            rebased_run: std::sync::Mutex::new(None),
+            latest_run_checkpoint_cursor: std::sync::Mutex::new(None),
+            rebase_outcome_unknown: std::sync::Mutex::new(None),
+            runtime_run: std::sync::Mutex::new(None),
+            service_turn: std::sync::Mutex::new(ServiceTurnSlot::Closed),
+            run_suspension: std::sync::OnceLock::new(),
+            rewrite_audit: None,
+        };
+
+        // The save: the running turn's round commit, kept by the host.
+        host.hold.store(true, Ordering::SeqCst);
+        let save = {
+            let mut running = committed.clone();
+            tokio::spawn(async move {
+                commit_running_turn_round(&checkpointer, &mut running, &RunId::new()).await;
+            })
+        };
+        while host.held.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let committed_messages = messages_digest(committed.messages());
+        let head_revision = committed.transcript_revision().unwrap();
+        for instant in [
+            "while the host keeps the save's batch",
+            "once the batch landed",
+        ] {
+            let view = tokio::time::timeout(AT_ONCE, service.read(&id))
+                .await
+                .unwrap_or_else(|_| panic!("the session read waited for the save {instant}"))
+                .expect("the read serves the committed snapshot's view");
+            assert_eq!(
+                view.state.message_count,
+                committed.messages().len(),
+                "{instant}"
+            );
+            assert_eq!(
+                view.state.last_assistant_text.as_deref(),
+                Some("the previous turn's answer"),
+                "{instant}"
+            );
+
+            let history = tokio::time::timeout(
+                AT_ONCE,
+                service.read_history(&id, SessionHistoryQuery::default()),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the history read waited for the save {instant}"))
+            .expect("the history reads the committed snapshot");
+            assert_eq!(
+                messages_digest(&history.messages),
+                committed_messages,
+                "{instant}"
+            );
+
+            let revision = tokio::time::timeout(
+                AT_ONCE,
+                service.read_transcript_revision(
+                    &id,
+                    SessionTranscriptRevisionQuery {
+                        revision: "current".to_string(),
+                        offset: 0,
+                        limit: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the revision read waited for the save {instant}"))
+            .expect("the current revision reads the committed snapshot");
+            assert_eq!(revision.head_revision, head_revision, "{instant}");
+
+            let activations = tokio::time::timeout(
+                AT_ONCE,
+                service.read_instruction_activation_records(
+                    &id,
+                    meerkat_core::InstructionActivationReadQuery::default(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the activation read waited for the save {instant}"))
+            .expect("the activation records read the committed snapshot");
+            assert!(activations.records.is_empty(), "{instant}");
+
+            if host.hold.swap(false, Ordering::SeqCst) {
+                assert!(!save.is_finished(), "the host still kept the save's batch");
+                host.release.notify_waiters();
+                while !save.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        save.await.expect("the round commit landed");
+    }
+
     /// The durable body a planned fork verifies is the committed snapshot of
     /// a session whose own run holds a round commit, on both profiles.
     async fn durable_session_body_serves_the_committed_snapshot_under_a_round_commit(

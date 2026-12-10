@@ -889,7 +889,9 @@ an end where no host does.
 A wake's recipient is the wait's waiter, or the owner that held the item
 when the deadline passed. A host wakes three kinds of recipient:
 
-- **A session**: a session target, or an owner key of kind `session`.
+- **A session**: a session target, or an owner key of kind `session`. A
+  holder such a key names is woken as a mob member where the session is a
+  member's, as said below.
 - **A mob member named by its member owner key**: kind `agent`, id
   `mob/<mob_id>/agent/<agent_identity>`, where `<agent_identity>` is the
   member's id as its mob's roster holds it. The waiter of a member's own
@@ -916,7 +918,22 @@ In a mob's realm a holder is woken only when its key names a member of that
 mob: by its member owner key, or by a name alone that is the member's roster
 id or its name. A holder named by a member owner key is not woken in any
 other realm: the wait is told, and the wake ends as undeliverable seven days
-after the deadline. A holder that is a session is woken in every realm.
+after the deadline.
+
+A holder named by an owner key of kind `session` is a mob member where the
+host's own stored record of that session says the session is a member's. The
+record decides: the key, and who wrote it, do not. Such a holder is woken as
+that member and not as a session, by the rule of a member owner key: only in
+the realm of the member's own mob, by that mob's host, in the session the
+member is in when the wake arrives, which need not be the session the claim
+names. In any other realm, and where the mob's host wakes no member as a
+holder under that member's id, nobody is woken: the wait is told, and the
+wake ends as undeliverable seven days after the deadline. While the record
+cannot be read no member is woken and the session is not woken in a member's
+place: the wake stays owed and is asked for again, unless the session has
+ended, which ends the wake. A holder that is a session whose record names no
+member is woken as a session, in every realm, and so is every waiter that is
+a session.
 
 A holder named by a name alone is woken only if the host can name it within
 seven days after the deadline; a member named by its member owner key has no

@@ -472,6 +472,14 @@ pub enum OpsLifecycleError {
     WaitNotActive(WaitRequestId),
     #[error("wait_all contains duplicate operation id: {0}")]
     DuplicateWaitOperation(OperationId),
+    /// The registry no longer takes the change, because the registration
+    /// that owned it is no longer the session's. That is the answer of a
+    /// registry whose owner was unregistered, and equally of one that was
+    /// sealed when its registration was discarded or removed without an
+    /// unregister; [`OpsLifecycleRegistry::owner_admission`] says which of
+    /// the two it is ([`OpsOwnerAdmission::Retired`] or
+    /// [`OpsOwnerAdmission::Sealed`]). Either way nothing was changed and
+    /// nothing was stored.
     #[error("operation owner is retired")]
     OwnerRetired,
     #[error("internal lifecycle registry error: {0}")]
@@ -716,18 +724,28 @@ pub async fn take_carried_completions(
 ///
 /// A registry stops being live authority in two typed ways. Canonical owner
 /// teardown (unregister) terminalizes every operation and closes admission.
-/// A ReloadRequired discard seals persistence without terminal transitions:
-/// its non-terminal operations remain readable, but a recovered successor
-/// registry owns their canonical terminalization, so callers must neither
-/// continue them nor mutate them through the sealed registry.
+/// A seal closes it without terminal transitions, when the registration
+/// leaves the session with no unregister: a ReloadRequired discard, a
+/// predecessor settlement that removes the registration it published, an
+/// archive that removes the one it recovered. A sealed registry's
+/// non-terminal operations remain readable as that registration left them,
+/// but the stored row is the authority and whichever registration the
+/// session has next owns them, so callers must neither continue them nor
+/// mutate them through the sealed registry: it refuses every change of an
+/// operation with [`OpsLifecycleError::OwnerRetired`], as a retired one
+/// does, and writes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OpsOwnerAdmission {
     /// The owner registration is live: operations may be continued and
     /// transitioned through this registry.
     Open,
-    /// Persistence was sealed after the owner lost durable authority
-    /// (ReloadRequired discard). A recovered successor owns canonical
-    /// terminalization of the operations left in this registry.
+    /// The owner registration left its session without an unregister, and
+    /// the registry was sealed: after the owner lost durable authority
+    /// (ReloadRequired discard), or when a predecessor settlement or an
+    /// archive removed the registration it had published. The registry
+    /// keeps what it held, readable, and takes no change. The registration
+    /// the session has next owns canonical terminalization of the
+    /// operations left in it.
     Sealed,
     /// The owner registration was retired and every operation terminalized.
     Retired,
@@ -784,6 +802,10 @@ pub trait OpsLifecycleRegistry: Send + Sync {
     ) -> Result<(), OpsLifecycleError>;
     /// Report whether this registry is still the live lifecycle authority of
     /// its owner session.
+    ///
+    /// A change of an operation that is refused with
+    /// [`OpsLifecycleError::OwnerRetired`] was refused for one of the two
+    /// answers other than [`OpsOwnerAdmission::Open`], and this says which.
     ///
     /// The default refuses explicitly: a registry that cannot observe its
     /// owner's admission state must not be reported as live.

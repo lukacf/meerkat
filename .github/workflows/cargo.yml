@@ -892,8 +892,9 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.machine_authority_changed == 'true' }}
     runs-on: ubuntu-24.04
-    # nightly.yml's limit for the same step (its machine-verify job).
-    timeout-minutes: 90
+    # nightly.yml's limit for the same step (its machine-verify job, whose
+    # comment gives the readings behind the 150 minutes).
+    timeout-minutes: 150
     env:
       RUSTC_WRAPPER: sccache
       # A dedicated runner has no Cargo lock contention, so keep xtask under
@@ -904,9 +905,10 @@ jobs:
       JAVA_TOOL_OPTIONS: -Xmx8g
       # nightly.yml's per-run TLC cap for the same sweep, for the reason it
       # gives there: the checker's default of 900 s ended the sweep's
-      # longest run early on the slower kind of hosted runner. A run that
-      # reaches the cap still fails as TLC INCOMPLETE, never as a pass.
-      TLC_RUN_CAP_SECS: "1800"
+      # longest run early on the slower kind of hosted runner, and that run
+      # then came within a tenth of 1800 s. A run that reaches the cap still
+      # fails as TLC INCOMPLETE, never as a pass.
+      TLC_RUN_CAP_SECS: "2400"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

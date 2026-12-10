@@ -5470,12 +5470,12 @@ fn field_presence_set_samples(
 fn operation_source_samples(sample_cardinality: usize) -> Vec<String> {
     let mut samples = vec![
         format!(
-            "[kind |-> {}, session_id |-> Some({}), peer_id |-> None, address |-> None]",
+            "[kind |-> {}, session_id |-> Some({}), peer_id |-> None, address |-> None, realm_id |-> None, job_id |-> None]",
             tla_string("SessionChild"),
             tla_string("sessionid_1")
         ),
         format!(
-            "[kind |-> {}, session_id |-> None, peer_id |-> Some({}), address |-> Some({})]",
+            "[kind |-> {}, session_id |-> None, peer_id |-> Some({}), address |-> Some({}), realm_id |-> None, job_id |-> None]",
             tla_string("BackendPeer"),
             tla_string("peerid_1"),
             tla_string("peeraddress_1")
@@ -5483,7 +5483,7 @@ fn operation_source_samples(sample_cardinality: usize) -> Vec<String> {
     ];
     if sample_cardinality > 2 {
         samples.push(format!(
-            "[kind |-> {}, session_id |-> Some({}), peer_id |-> None, address |-> None]",
+            "[kind |-> {}, session_id |-> Some({}), peer_id |-> None, address |-> None, realm_id |-> None, job_id |-> None]",
             tla_string("SessionChild"),
             tla_string("sessionid_2")
         ));

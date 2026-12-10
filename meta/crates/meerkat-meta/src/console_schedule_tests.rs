@@ -2036,7 +2036,7 @@ async fn a_lane_sends_no_fire_its_read_does_not_let_through(fixture: Fixture) ->
         crate::auth::session_fence::ConsoleSessionFences::detached(),
         ungoverned(),
     );
-    let (_owed, cannot_say) = a_read_that_cannot_say(&fixture);
+    let (owed, cannot_say) = a_read_that_cannot_say(&fixture);
     let key = format!("schedule:{schedule_id}:occurrence:1");
     let refused = fire_read_by(&fixture, &open, &schedule_id, &key, Some(cannot_say)).await;
     refused_because(refused, "has not read the mob's journal yet");
@@ -2053,6 +2053,7 @@ async fn a_lane_sends_no_fire_its_read_does_not_let_through(fixture: Fixture) ->
         1,
         "the same fire with no read is sent"
     );
+    drop((owed, open));
     fixture.stop().await;
     Ok(())
 }
@@ -2083,6 +2084,7 @@ async fn the_identity_first_lane_sends_no_fire_its_read_does_not_let_through() -
         "Core holds a member for the identity, so the lane has one to read the fire against: \
          {status:?}"
     );
+    drop(identity_runtime);
     a_lane_sends_no_fire_its_read_does_not_let_through(fixture).await
 }
 

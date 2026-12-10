@@ -256,6 +256,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carries. It reads the same in the activity rail, the logs, the Today story
   and the transcript. A reason the Console does not know still shows the row
   and the skill.
+- Forge: installing a package's gateway and maintenance tool no longer
+  holds them in memory. The package's installer kept each downloaded
+  archive whole, asked the decompressor for its whole size limit at once (1
+  GiB and more for a Meta package, whatever the size of the binary) and
+  held both unpacked binaries until both were verified. Measured with two
+  binaries of 24 MiB each, an install held 1,120 MiB at its peak for a Meta
+  package and 608 MiB for a 0.8 package; it now holds 4.6 MiB, the same for
+  binaries of 200 MiB. Each archive goes to a file as it is received, with
+  its SHA-256 and its size limit kept as it goes; each binary goes from
+  there to a second file the same way; and the files are renamed into place
+  once every binary is verified. They are staged in a folder of the
+  install's own in the package's private `.bin`, so `.bin` needs room for
+  both binaries and one archive at once, beside what is installed. An
+  install that fails, or is asked to end (SIGTERM, SIGHUP), removes its
+  folder. The folder of an install that was killed is removed by the next
+  install in that package before it stages anything; an install that still
+  runs is never touched, so two at once both succeed. A request to end that
+  the caller had ignored, as under `nohup`, stays ignored. Once an install
+  is done, `.bin` holds what it installed and nothing else. Every check is
+  as it was, and the receipts are unchanged.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Changed). The gateway reads
   whose member's session it is from its stored record of the session, and

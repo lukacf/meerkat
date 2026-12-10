@@ -258,11 +258,61 @@ the internal `dispatch_context` field.
 
 ## Deferred tool catalog control plane
 
+In 0.9.22, the deferred catalog notice and its typed delta name
+only session tools eligible for deferred loading whose audience includes the
+model and whose definitions are not already visible in the request. In
+0.9.21, the notice could name a tool excluded from the model's audience;
+that did not make the tool searchable or loadable by the model.
+
 An exact dispatcher can keep eligible session tools out of the LLM's inline
 schema set and expose two always-inline control tools instead. The adaptive
 selector enters deferred mode when a source is still pending, at least two
 eligible tools exist, or their combined name, description, and schema volume
 reaches 160 bytes. These tools are not part of the general builtins gate.
+A session has a deferred catalog only while every tool source composed into
+it reports an exact catalog. A mob member whose profile sets `mob = true`
+has no deferred catalog unless its `[profiles.<name>.tools.discovery]`
+section sets `mode = "deferred"`. Marking an SDK callback tool deferred does
+not opt the member in: without the profile setting its tool definitions,
+requests and absence of catalog controls stay unchanged.
+
+With the profile setting, eligible MCP tools and callbacks can wait under
+the thresholds above. This applies to locally hosted mob members; Meta
+announcement and remote/upcall tool compositions remain unsupported for
+deferred discovery. Custom host session hooks that rewrite the discovery
+choice after member composition are also outside this support: local operator
+tools retain the role profile's choice, while the factory honors a final
+`inline` choice. Permitted mob and comms tools stay inline; search
+finds only deferred-eligible tools the member may use. See the Meta SDK
+guides for [Python](/meta/sdks/python) and [TypeScript](/meta/sdks/typescript).
+
+In 0.9.22, a fork child starts without the deferred tools its source loaded.
+The child can search and load tools from its own permitted catalog.
+
+For supported local members, the deferred opt-in makes the stock member
+sources exact. When every composed source reports an exact catalog, live
+bridge admission checks the execution contract of every usable tool. It
+refuses the bridge if any tool is not Fast-only, including a shell tool
+that supports both Fast and Detached execution. Keeping a tool inline or
+pinning it does not make its execution contract Fast-only.
+
+A 0.9.22 recovery limit also applies after removing the deferred opt-in:
+a member with mob tools that loaded a deferred tool cannot be rebuilt on
+a kept runtime registration after `mode = "deferred"` is removed. As with
+a rebuild under `mode = "inline"` or a pin of the loaded tool, that build
+is refused by the catalog until the process restarts; a cold start builds
+it. These kept registrations arise on recovery paths after the session's
+task has ended, such as a fault or a failed hot-swap rollback.
+
+A mob profile states how its members' tools are offered in its
+`tools.discovery` sub-table. `mode = "inline"` sends every tool a member
+may use with every request and mounts no control tool, whatever its tool
+sources report. `inline = [...]` names tools that are sent with every
+request: a pinned tool counts as a tool that never waits, so the selector
+above judges only what is left. `mode = "deferred"` opts supported locally
+hosted mob members into the deferred catalog described above. None of these
+choices changes who may use a tool. See
+[Tool discovery per profile](/guides/mobs#tool-discovery-per-profile).
 
 A Rust host can read this projection for a live session without a model
 request: `EphemeralSessionService::tool_catalog_view` and
@@ -276,23 +326,50 @@ the other tool-scope snapshot queries, it is not exposed over JSON-RPC or
 REST.
 
 <Accordion title="tool_catalog_search">
-Search deferred-eligible session tools without loading them.
+Search the deferred-eligible session tools the session's tool filters allow,
+without loading them.
 
 <ParamField body="query" type="String">
-  Optional case-insensitive substring search over canonical name and
-  description.
+  Optional words to look for in canonical names and descriptions, separated
+  by whitespace and read without regard to case. A tool that holds at least
+  one of the words is found. A tool that holds the whole query as one phrase
+  is listed first, then the tools that hold more of its words; tools that
+  match alike keep catalog order. A query of one word answers its substring
+  matches in catalog order. Without a word (omitted, empty or whitespace
+  only) every such tool is listed.
 </ParamField>
 
 <ParamField body="limit" type="usize" default="10">
-  Result limit, clamped to `1-50`.
+  Result limit, clamped to `1-50`, applied after the order.
 </ParamField>
 
 The response contains `catalog_exact`, `total_matches`, `results`, optional
 `pending_sources`, and optional `empty_result_status`. Each result reports
 `name`, `description`, `currently_callable`, and `visibility_status`:
-`loaded`, `deferred`, `blocked_by_filter`, or `temporarily_unavailable`.
-`pending_source` is used only as the empty-result status while a catalog source
-is pending.
+`loaded`, `deferred`, or `temporarily_unavailable`. `total_matches` counts
+every match, also the ones past the limit.
+
+A tool the session's tool filters do not allow, or that a closed tool grant
+gate holds back, is not returned and not counted: the answer holds neither
+its name nor its description, and a load of it is refused. Such a tool used
+to be returned with the status `blocked_by_filter`, which is no longer
+produced. The filters are the session's standing ones: the tools its model
+can use, an inherited ceiling, the launch tool policy and a staged filter.
+The deferred-catalog notice follows the same rule: it does not offer a tool
+the filters do not allow, and a tool that was offered, is still deferred, and
+is later disallowed is reported once as no longer available.
+
+A single turn's overlay is not one of those filters, and neither the search,
+the notice nor the load consults it. In a turn whose overlay blocks a
+deferred tool, a search still finds the tool, the notice still offers it and
+a load made in that turn is accepted, while no request of that turn carries
+the tool's definition and a call of it in that turn answers `access_denied`.
+
+`pending_source` is used only as the empty-result status while a catalog
+source is pending, and `temporarily_unavailable` is the empty-result status
+of a search whose tool scope cannot be read. Such a search returns no result
+and answers the same for every query, whether or not the query would have
+matched a tool.
 
 **Source:** `crates/meerkat-tools/src/control_plane.rs`
 </Accordion>
@@ -308,9 +385,26 @@ authoritative visibility state.
 
 The response contains `catalog_exact`, `accepted_names`, `noop_names`, and one
 resolution per requested name. Rejection reasons are `unknown_key`,
-`not_deferred_eligible`, `not_filterable`, or `temporarily_unavailable`.
-Already staged or visible names are successful no-ops. Accepted loads take
-effect at the next boundary, not during the current tool call.
+`not_deferred_eligible`, `not_filterable`, `temporarily_unavailable`, or
+`held_by_another_source`. Already staged or visible names are successful
+no-ops. Accepted loads take effect at the next boundary, not during the
+current tool call.
+
+`held_by_another_source` answers a name the session already holds a load of
+from another source than the one that carries the name now. A name a session
+loaded stays bound to the source it was loaded from for the session's life,
+so the name cannot be loaded in this session: do not retry it. The other
+names of the same load are judged as usual, and the run goes on. On 0.9.22
+such a load was accepted and then failed the run.
+
+A Rust host's own tool source that lists a tool as deferrable
+(`ToolCatalogEntry::session_deferred`) must put the same provenance on the
+tool's definition as on its catalog entry. Where the definition carries none,
+or another, every load of the tool is refused as `temporarily_unavailable`,
+while the notice and `tool_catalog_search` still list it as a tool that
+waits. The tool sources Meerkat ships (MCP servers, callback tools,
+WorkGraph, Meta's identity tools) put one provenance on both and cannot
+meet this.
 
 **Source:** `crates/meerkat-tools/src/control_plane.rs`,
 `crates/meerkat-core/src/tool_catalog.rs`
@@ -486,7 +580,27 @@ bounded result, and retires the helper. The tool owns its wait:
   exact member the call seated: the caller's other work, the helper of another
   call, and a later member under the same member id are not touched. A helper
   whose turn completed before the cancel reached it is answered as a completed
-  call.
+  call, whenever the call learns of it while it still waits: the call goes on
+  waiting for the turn's end beside the cleanup, and once the helper is gone
+  for as long as it waits for a helper's end. A call whose own wait ends
+  first answers the typed error with what became of the helper.
+- **A slow retirement does not cost a completed turn.** Once the helper's
+  turn has completed, the call returns its result, whatever the helper's
+  retirement then does. The call waits for that retirement as long as it
+  waits for any helper's end (its wait, plus three quarters of its margin): a
+  retirement that returns in that time is part of the result, so the helper
+  is gone when the call answers, or `retirement_error` says why it is not. A
+  retirement that has not returned by then does not cost the result: the
+  result carries `helper: "end_pending"`, its `system_notice` says how to
+  look at the helper (`mob_check_member` with the result's `mob_id` and the
+  helper's member id answers `member_retired` once it is gone, and
+  `mob_retire_member` retires it if it stays), and the retirement goes on
+  without the call. No other result carries a `helper` field. The caller
+  gets no later notice of the helper's end, after such a result or after an
+  `end_pending` error: the helper only stops being named in its peers
+  listing. A helper whose turn failed is still answered once its retirement
+  has returned, so a retirement that outlasts the wait answers such a call
+  `max_run_elapsed` with `end_pending`.
 - **Nesting.** A `delegate` that a helper makes inherits what the delegate
   above it has left: the bound on the helper's tool calls is the deadline its
   own `delegate` call reads, so each level waits less than the one above it
@@ -1165,10 +1279,16 @@ queue, reads no session and wakes no member.
 Each fact is `{"state": "observed", "value": ...}` or `{"state":
 "not_observed", "cause": "never_observed"}`. An observed `0` is a zero; a
 fact that was not read is never written as one. The mob records a running
-member's work in flight and health class when the member's status is read
-(`mob_check_member`), so both are as fresh as that last read, and read
-`not_observed` for a member whose status was never read. A member that is
-seated and not running needs no such read.
+member's work in flight and health class when a status read
+(`mob_check_member`) observes the member, that is when the member's session
+answers the read within the short time the read waits for it. A member in a
+turn answers only when the turn ends: a status read that meets it in a turn
+longer than that wait is still answered, with `progress.run_state` as the
+runtime reports it and `progress.health` `unknown`, and records nothing.
+Both facts are therefore those of the last status read that observed the
+member, and read `not_observed` for a member no status read has observed,
+however often its status was read. A member that is seated and not running
+needs no such read.
 
 The answer holds this one member's facts and the build's limit, and no
 figure of any other member. The call is refused as `mob_member_inbox`
@@ -1321,7 +1441,20 @@ server. `workgraph_snapshot` answers whole items as before. See
 reaches a condition, and until when it is willing to wait. It answers at
 once and never blocks the turn. When the condition is met first, the waiter
 is woken once. When `deadline_at` passes first, the waiter is woken once
-and, if an owner holds the item then, that owner is woken once too.
+and, if an owner holds the item then, the wait owes that owner one wake too.
+The host wakes an owner that is a session, or a mob member when the wait is
+in the realm of the member's mob: a member named by its member owner key
+(`mob/<mob_id>/agent/<agent_identity>`), or by an agent key that holds its
+name alone, as a member that claims an item as itself writes it, if the host
+can name the member within seven days after the deadline. The member the
+claim names is woken, not the member that made the call. Any other owner is
+not woken. Where it is named as a member (a name no member of that mob has,
+a member of another mob) its wake ends as `undeliverable` once the deadline
+plus seven days has passed; the wake of an owner of another kind (a
+principal, a label, a mob) stays `owed`.
+[`workgraph_wait_status`](#workgraph_wait_status-how-waits-and-their-wakes-stand)
+shows either. [Who a host wakes](/reference/workgraph-reference#who-a-host-wakes)
+has the rule.
 
 The condition is the item's close (`until: "closed"`) or the first evidence
 record added after the wait was opened (`until: "evidence"`). With
@@ -1414,10 +1547,17 @@ schedule doors neither list it nor read it, and its id answers there as an
 id that names nothing. The host deletes it when the wait's last wake has
 ended.
 `waiter_wake` is `delivered` when the arming host delivers a wake to this
-kind of waiter and `owed_only` when it does not (the wake is then recorded
-and stays owed until a host that can reach the waiter serves the store).
+kind of waiter and `owed_only` when it does not: the wake is then recorded
+and stays owed until a host that can reach the waiter serves the store. The
+receipt reads the form of the waiter's key alone, so it says `owed_only`
+also for an agent key that holds a name alone: such a waiter is woken where
+a host can say which member the name names, and its wake otherwise ends as
+undeliverable once the deadline plus seven days has passed.
 `delivered_recipient_kinds` lists the kinds of recipient the arming host
-wakes: `session`, `mob_agent_owner`, `other_owner`.
+wakes by the form of their key. The kinds are `session`, `mob_agent_owner`
+and `other_owner`, and the stock hosts list the first two: among the owner
+keys of any other form they wake only an agent key that holds the name of a
+member of the mob whose realm the wait is in.
 
 | Error code | When |
 |------------|------|
@@ -1497,9 +1637,10 @@ close of the item itself. `state` is `waiting`, `satisfied`, `timed_out` or
 is absent while the wait is waiting. An ended wait for evidence or on a
 checklist also says what ended it: `ended_by` is `condition_met`,
 `item_closed_first` or `deadline_passed`. `waiter_wake` and `owner_wake` are each
-`not_owed`, `owed`, `delivered`, `undeliverable` (the recipient is durably
-gone, so the wake ended) or `owner_not_found` (no host found the owner for
-the whole age a wake is kept). `truncated` is `true` when there are more
+`not_owed`, `owed`, `delivered`, `undeliverable` (the wake ended with nobody
+woken: its recipient is durably gone, or no host delivers a wake to it and
+the deadline plus seven days has passed) or `owner_not_found` (no host found
+the owner for the whole age a wake is kept). `truncated` is `true` when there are more
 waits than `limit`, or more waits in the scope than one read looks at (2000
 in each of its two lists).
 
@@ -3434,9 +3575,14 @@ started) answers exactly `{"state": "not_recorded"}`. See the
 The five skill tools are registered only when a `SkillRuntime` is present.
 Each has `default_enabled: false`, so an embedding that constructs the builtin
 dispatcher must explicitly enable the desired names in `BuiltinToolConfig`.
-Current factory-built CLI, REST, and JSON-RPC sessions register the set but do
-not add that policy enable; preload and typed `skill_refs` still work, but the
-interactive skill tools are not advertised there.
+Factory-built CLI, REST, JSON-RPC and MCP server sessions register the set and
+add that policy enable for two of them only, `skill_list_resources` and
+`skill_read_resource`, and only when the session is built with the builtin
+tools on and its realm's configuration declares a skill resource
+(`[skills.resources]`, see
+[Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration)).
+Preload and typed `skill_refs` work without them; the other three skill tools
+are not advertised there.
 
 Every skill identity is a typed pair of `source_uuid` and `skill_name`. The
 runtime canonicalizes source-lineage remaps before reading or invoking it.
@@ -3460,6 +3606,17 @@ a skill the skill listing shows, the call fails with an error that says the
 skill is listed and that no source returned a resource listing for it, not
 with `skill not found` and not with an empty list. `skill_read_resource` adds
 a required `path` and returns that artifact's content.
+
+For a filesystem skill the listing holds what is declared for the source, in
+the realm's configuration (`[skills.resources]`) or by the Rust code that
+builds it: the skill's own `references/<name>.md` files, then each
+shared document of its plugin declared for the skill, as
+`shared/<path inside the plugin root>`. A read takes exactly a listed path.
+A declared shared document that is not served (missing, not a regular file,
+behind a link, the skill outside the plugin root) is left out of the
+listing, and a read of its path fails with an error that names the cause.
+See
+[Filesystem skill resources](/guides/skills#filesystem-skill-resources).
 
 `skill_invoke_function` takes `source_uuid`, `skill_name`, `function_name`, and
 optional JSON-object `arguments`. Its success response echoes the canonical

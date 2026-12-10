@@ -294,6 +294,7 @@ describe("QuestionSetCard", () => {
   it.each([
     ["not_accepted", true],
     ["not_taken", true],
+    ["field_invalid", true],
     ["subject_changed", false],
     ["not_eligible", false],
     ["approver_unauthenticated", false],
@@ -357,6 +358,164 @@ describe("QuestionSetCard", () => {
     expect(send(view).disabled).toBe(true);
     expect(dismiss(view).disabled).toBe(true);
     expect((view.getAllByRole("radio") as HTMLInputElement[]).every((input) => input.disabled)).toBe(true);
+  });
+
+  /** The gateway's refusal of a reply at fault in one field, as the
+   * resource reads it. */
+  const fieldRefusal = (field: Record<string, unknown>, reason: string, message = "the gateway's own sentence") => questionSetRefusal(
+    Object.assign(new Error(message), { rpcError: { code: -32602, message, data: { kind: "decision_field_invalid", field, reason } } }),
+  )!;
+  /** The card of a reply as the resource holds it: sending, then refused. */
+  function refuse(shown: ReturnType<typeof show>, set: QuestionSet, refusal: ReturnType<typeof fieldRefusal>) {
+    const answers = shown.onAnswer.mock.calls[shown.onAnswer.mock.calls.length - 1][1];
+    for (const decision of [
+      { phase: "submitting", action: "answer", answers },
+      { phase: "refused", action: "answer", answers, refusal, error: refusal.words },
+    ] satisfies QuestionSetDecisionState[]) {
+      shown.view.rerender(
+        <AgentDirectoryProvider directory={directory}>
+          <QuestionSetCard set={set} resourceStatus="ready" decision={decision} onAnswer={shown.onAnswer} onDismiss={shown.onDismiss} />
+        </AgentDirectoryProvider>,
+      );
+    }
+  }
+
+  it("marks the question whose written reply the gateway named, keeps the draft, and sends the corrected reply from the same card", () => {
+    const set = questions();
+    const shown = show({ set });
+    const { view, card, onAnswer } = shown;
+    fireEvent.click(radio(view, /^Europe/));
+    fireEvent.click(radio(view, "Write my own reply"));
+    fireEvent.change(view.getByRole("textbox"), { target: { value: "After the freeze" } });
+    fireEvent.click(send(view));
+    refuse(shown, set, fieldRefusal({ name: "answer", question_id: "q-start" }, "free_text_too_long"));
+    expect(card.dataset.state).toBe("refused");
+    expect(view.getByRole("status").textContent).toBe("Not accepted");
+    expect(view.getByTestId(`question-set-sentence:${PENDING_ID}`).textContent)
+      .toBe("Part of this reply was not accepted, so nothing was sent. Correct it, then send again.");
+    // Only the named question is marked: what to correct stands under its
+    // prompt and describes the group and the written reply.
+    const [region, start] = groups(view);
+    expect(region.dataset.refused).toBeUndefined();
+    expect(region.hasAttribute("aria-describedby")).toBe(false);
+    expect(start.dataset.refused).toBe("true");
+    const words = view.getByTestId(`question-refused:${PENDING_ID}:q-start`);
+    expect(words.textContent).toBe("The written reply is too long: it may hold at most 280 bytes. Shorten it, then send again.");
+    expect(start.contains(words)).toBe(true);
+    expect(start.getAttribute("aria-describedby")).toBe(words.id);
+    const field = view.getByRole("textbox") as HTMLTextAreaElement;
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    expect(field.getAttribute("aria-describedby")).toBe(words.id);
+    // What the person picked and wrote is kept, and the focus is on the
+    // reply to correct.
+    expect(field.value).toBe("After the freeze");
+    expect(radio(view, /^Europe/).checked).toBe(true);
+    expect(document.activeElement === field).toBe(true);
+    // Changing the answer is the correction: the mark goes.
+    fireEvent.change(field, { target: { value: "At 16:00" } });
+    expect(view.queryByTestId(`question-refused:${PENDING_ID}:q-start`)).toBeNull();
+    expect(start.dataset.refused).toBeUndefined();
+    expect(field.hasAttribute("aria-invalid")).toBe(false);
+    // The answer that was refused, typed again, is still that answer.
+    fireEvent.change(field, { target: { value: " After the freeze " } });
+    expect(view.getByTestId(`question-refused:${PENDING_ID}:q-start`).textContent).toContain("too long");
+    fireEvent.change(field, { target: { value: "At 16:00" } });
+    // The same card sends the corrected reply, with the answer that stood.
+    expect(send(view).disabled).toBe(false);
+    fireEvent.click(send(view));
+    expect(onAnswer).toHaveBeenCalledTimes(2);
+    expect(onAnswer.mock.calls[1]).toEqual([PENDING_ID, {
+      "q-region": { kind: "choice", choiceId: "c-eu" },
+      "q-start": { kind: "free_text", text: "At 16:00" },
+    }]);
+    expect(questionSetAnswerParams(set, onAnswer.mock.calls[1][1])).toMatchObject({ pending_id: PENDING_ID, presented_digest: DIGEST });
+  });
+
+  it("puts the focus on the choice a refused reply picked, and a card that did not send that reply marks and moves nothing", () => {
+    const set = questions();
+    const shown = show({ set });
+    fireEvent.click(radio(shown.view, /^Europe/));
+    fireEvent.click(send(shown.view));
+    const refusal = fieldRefusal({ name: "answer", question_id: "q-region" }, "unknown_choice");
+    refuse(shown, set, refusal);
+    const [region] = groups(shown.view);
+    expect(region.dataset.refused).toBe("true");
+    expect(shown.view.getByTestId(`question-refused:${PENDING_ID}:q-region`).textContent)
+      .toBe("This choice is not one of the question's choices. Pick one of them, then send again.");
+    expect(document.activeElement === radio(shown.view, /^Europe/)).toBe(true);
+    // Picking another choice is the correction.
+    fireEvent.click(radio(shown.view, "United States"));
+    expect(shown.view.queryByTestId(`question-refused:${PENDING_ID}:q-region`)).toBeNull();
+    cleanup();
+    // The same refused reply on a card of another pane, which holds no
+    // draft of it: nothing is marked there and the focus stays where it was.
+    const sent = { "q-region": { kind: "choice", choiceId: "c-eu" } } as const;
+    const other = show({ set, decision: { phase: "refused", action: "answer", answers: sent, refusal, error: refusal.words } });
+    expect(other.card.dataset.state).toBe("refused");
+    expect(other.view.getByTestId(`question-set-sentence:${PENDING_ID}`).textContent).toBe(refusal.words);
+    expect(groups(other.view).every((group) => group.dataset.refused === undefined)).toBe(true);
+    expect(other.card.contains(document.activeElement)).toBe(false);
+    // Once that card holds the refused answer too, it is marked, and the
+    // focus is still the person's own.
+    fireEvent.click(radio(other.view, /^Europe/));
+    expect(groups(other.view)[0].dataset.refused).toBe("true");
+    expect(other.card.contains(document.activeElement)).toBe(false);
+  });
+
+  it("marks no question for a field that is no answer it shows", () => {
+    const set = questions();
+    for (const refusal of [
+      fieldRefusal({ name: "answers" }, "no_answers"),
+      fieldRefusal({ name: "presented_digest" }, "malformed"),
+      fieldRefusal({ name: "answer", question_id: "q-gone" }, "unknown_question"),
+    ]) {
+      const shown = show({ set });
+      fireEvent.click(radio(shown.view, /^Europe/));
+      fireEvent.click(send(shown.view));
+      refuse(shown, set, refusal);
+      expect(shown.card.dataset.state).toBe("refused");
+      expect(shown.view.getByTestId(`question-set-sentence:${PENDING_ID}`).textContent)
+        .toBe("Part of this reply was not accepted, so nothing was sent. Correct it, then send again.");
+      expect(groups(shown.view).every((group) => group.dataset.refused === undefined)).toBe(true);
+      expect(shown.card.querySelector(".cc-question__refused")).toBeNull();
+      // The gateway's own sentence is under Details; the person may send again.
+      expect(shown.view.getByTestId(`question-set-refusal:${PENDING_ID}`).textContent).toContain("the gateway's own sentence");
+      expect(send(shown.view).disabled).toBe(false);
+      cleanup();
+    }
+    // An answer refused by a rule that has no words of its own: the question is marked, in plain words.
+    const shown = show({ set });
+    fireEvent.click(radio(shown.view, /^Europe/));
+    fireEvent.click(send(shown.view));
+    refuse(shown, set, fieldRefusal({ name: "answer", question_id: "q-region" }, "malformed"));
+    expect(shown.view.getByTestId(`question-refused:${PENDING_ID}:q-region`).textContent)
+      .toBe("This answer was not accepted. Change it, then send again.");
+  });
+
+  it("shows a refusal a later gateway writes with a rule or a field it does not know as the plain one: no question is marked or given the focus", () => {
+    const set = questions();
+    for (const refusal of [
+      fieldRefusal({ name: "answer", question_id: "q-region" }, "too_many_words"),
+      fieldRefusal({ name: "attachment" }, "unknown_choice"),
+    ]) {
+      expect(refusal.kind).toBe("not_accepted");
+      const shown = show({ set });
+      fireEvent.click(radio(shown.view, /^Europe/));
+      fireEvent.click(send(shown.view));
+      refuse(shown, set, refusal);
+      expect(shown.card.dataset.state).toBe("refused");
+      expect(shown.view.getByRole("status").textContent).toBe("Not accepted");
+      expect(shown.view.getByTestId(`question-set-sentence:${PENDING_ID}`).textContent)
+        .toBe("The gateway did not accept this reply, so nothing was sent. Check it, then send again.");
+      expect(groups(shown.view).every((group) => group.dataset.refused === undefined)).toBe(true);
+      expect(shown.card.querySelector(".cc-question__refused")).toBeNull();
+      expect(groups(shown.view).some((group) => group.contains(document.activeElement))).toBe(false);
+      // What the gateway said is under Details, the draft is kept, and the person may send again.
+      expect(shown.view.getByTestId(`question-set-refusal:${PENDING_ID}`).textContent).toContain("the gateway's own sentence");
+      expect(radio(shown.view, /^Europe/).checked).toBe(true);
+      expect(send(shown.view).disabled).toBe(false);
+      cleanup();
+    }
   });
 
   it("sends what it shows as chosen for any question id the gateway admits, also the names every object has", () => {
@@ -442,6 +601,31 @@ describe("QuestionSetCard", () => {
       .toBe("The Console could not confirm that your answer arrived. This set of questions is larger than the Console shows, so it cannot be answered here. Reply to Release Planner in its chat instead.");
     expect(sentence(cut.view)).not.toContain("send your answer again");
     expect(send(cut.view).disabled).toBe(true);
+  });
+
+  it("offers no button in Not confirmed while the list is out of date: nothing is sent on such a list", () => {
+    const decision = { phase: "failed", action: "answer", error: "network" } as const;
+    // The list was read: the card takes a changed answer and offers both buttons.
+    const ready = show({ decision });
+    expect(ready.card.dataset.state).toBe("failed");
+    fireEvent.click(radio(ready.view, /^Europe/));
+    expect(send(ready.view).disabled).toBe(false);
+    expect(dismiss(ready.view).disabled).toBe(false);
+    cleanup();
+    // The read after the lost answer failed too, or no list was read for a
+    // while: the card still says that the reply is not confirmed, and it
+    // offers nothing whose press would do nothing.
+    for (const readFailed of [true, false]) {
+      const stale = show({ decision, resourceStatus: "stale", readFailed });
+      expect(stale.card.dataset.state).toBe("failed");
+      expect(stale.view.getByRole("status").textContent).toBe("Not confirmed");
+      expect(stale.view.getByTestId(`question-set-sentence:${PENDING_ID}`).textContent)
+        .toBe("The Console could not confirm that your answer arrived. If this question is still listed after the next refresh, send your answer again.");
+      expect(send(stale.view).disabled).toBe(true);
+      expect(dismiss(stale.view).disabled).toBe(true);
+      expect((stale.view.getAllByRole("radio") as HTMLInputElement[]).every((input) => input.disabled)).toBe(true);
+      cleanup();
+    }
   });
 
   it("says why the list may be out of date: a read that failed, or a list not read for a while, and what a person who can answer may do", () => {

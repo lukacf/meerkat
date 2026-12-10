@@ -480,7 +480,13 @@ Intel macOS and Windows lanes keep running in the same run. The command then
 dispatches Meta's two candidate tiers of the same commit
 (`make -C meta release-candidate`, core then trailing; a dry run prints
 them): they build before Core's tag exists, and Meta's promotion refuses a
-candidate whose `crates/` tree differs from the tree of that tag.
+candidate whose `crates/` tree differs from the tree of that tag. A promotion
+may be dispatched while Core still publishes: its published-floor check waits,
+for at most 60 minutes, until the Core crates Meta's own crates depend on are
+in the crates.io index (the crates cargo's dependency tree of the release
+commit names, `scripts/published_crates_standalone.py floor-needs --product
+meta`; every crate Core publishes when that tree cannot be read), and after
+its build it says whether those were the crates the build resolved.
 
 Connect is tagged on the commit the Core and Meta tags name, or on a later
 commit of the default branch whose Core and Meta sources are identical to
@@ -763,7 +769,9 @@ release jobs run no
 rust-cache step, `build-windows-cross` restores the Windows SDK cache only
 for a caller that saves it (release.yml does not), the BuildBuddy release
 jobs pass `repository-cache: "false"` and the full-graph validation
-passes `buildbuddy.yml` `repository_cache: "false"`.
+passes `buildbuddy.yml` `repository_cache: ${{ 'false' }}` (an expression,
+so that the input, whose type is string, gets a string under every reading
+of the value).
 No workflow saves that cache on a dispatch-like run either
 (`release-binaries-check.yml` and `release-turbo-s.yml` only restore it).
 The doctor reads release.yml, the local actions it calls and, with the

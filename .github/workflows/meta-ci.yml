@@ -390,9 +390,10 @@ jobs:
           OPENAI_API_KEY: meta-ci-bootstrap-only-not-a-secret
       # The SDK productization row: one ignored test of the integration
       # target sdk_productization. After TypeScript validate, it runs the
-      # named keyless SQLite memory and work-order cases and both SDKs'
-      # parity and productization scripts against the rpc_gateway the test
-      # build links (the Python SDK installed into a
+      # named keyless cases (SQLite memory, work orders, decision
+      # presentations, a question asked while the host is connected) and
+      # both SDKs' parity and productization scripts against the
+      # rpc_gateway the test build links (the Python SDK installed into a
       # fresh venv), and asserts each script's summary: nothing failed and
       # exactly the listed check names. No other lane runs it, since it is
       # ignored, so it runs here when this job runs on a push or on a
@@ -400,7 +401,7 @@ jobs:
       # nothing is a failure.
       # The step then reads its own output and fails unless it holds the
       # row's PASS line once, the summary line of one test run and passed,
-      # the six named TypeScript gateway passes, and the four parity and
+      # the eleven named TypeScript gateway passes, and the four parity and
       # productization summaries (with counts and names). The target
       # holds this one test: a second test in it changes the summary line
       # and fails the step until the step names it. The step sets no
@@ -442,7 +443,7 @@ jobs:
           }
           need 1 "^ +PASS \\[[^]]*\\] +(\\([0-9]+/[0-9]+\\) +)?meerkat-meta::sdk_productization ${row}\$"
           need 1 '^ +Summary \[[^]]*\] 1 test run: 1 passed( \(1 slow\))?, 0 skipped$'
-          need 1 '^ *TypeScript gateway acceptance: 6 named cases passed$'
+          need 1 '^ *TypeScript gateway acceptance: 11 named cases passed$'
           need 1 '^ *SDK SUMMARY typescript parity: 8 passed, 0 failed: .+'
           need 1 '^ *SDK SUMMARY typescript productization: 12 passed, 0 failed: .+'
           need 1 '^ *SDK SUMMARY python parity: 8 passed, 0 failed: .+'
@@ -1006,9 +1007,12 @@ jobs:
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A cold pull request round compiled Core's crates twice here, once for
     # the examples (dev) and once for the bins' tests (the test profile): PR
-    # #2011's run was cut at 60 minutes in the second build. The limit stays
-    # as it was: no cold round with one profile has been measured.
-    timeout-minutes: 90
+    # #2011's run was cut at 60 minutes in the second build. No cold pull
+    # request round with one profile has been measured.
+    # 150 minutes, for the reason given at rust-voice: this job's time on a
+    # push that moved Core is the build of Meta's library (84.0 and 78.1
+    # minutes on the two pushes measured there, of the 90 it had).
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -1285,7 +1289,10 @@ jobs:
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
-    timeout-minutes: 90
+    # 150 minutes, for the reason given at rust-voice: this job's time on a
+    # push that moved Core is the build of Meta's library (78.8 and 80.7
+    # minutes on the two pushes measured there, of the 90 it had).
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -1693,7 +1700,18 @@ jobs:
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
-    timeout-minutes: 90
+    # Since then the build of Meta's library, most of it one compiler thread,
+    # grew to within minutes of the 90 this job and five others had. On two
+    # consecutive pushes that moved Core (runs 48358054162 and 48390316808)
+    # rust-examples took 84.0 and 78.1 minutes, rust-extension-state 78.8 and
+    # 80.7, console-backends 88.5 and 79.9, console-fixtures 76.6 and 77.0,
+    # flow-editor 76.7 and 76.0, and this job 84.9 minutes and then a cut at
+    # 90, in its build step after 89 min 37 s: no test had started, and the
+    # gate failed the run on the cut. Which of the six is slowest depends on
+    # the runner (the five others moved by -10 to +2 per cent between the two
+    # runs, while this job's build took 84 min 2 s in the first), so all six
+    # get 150 minutes.
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -2120,7 +2138,10 @@ jobs:
     if: needs.changes.outputs.console == 'true'
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A build with compiler-cache misses took 52 to 59 minutes; packing and retaining the archive come after it.
-    timeout-minutes: 90
+    # 150 minutes, for the reason given at rust-voice: this job's time on a
+    # push that moved Core is the build of Meta's library (88.5 and 79.9
+    # minutes on the two pushes measured there, of the 90 it had).
+    timeout-minutes: 150
     permissions:
       contents: read
       id-token: write
@@ -2607,13 +2628,16 @@ jobs:
   # npm script's cargo test then finds both fresh).
   # Cold after a release version bump the job was cancelled at the old 60
   # minutes (push run 47526839788; its second attempt, warm, took 4 minutes),
-  # so it gets the 90 minutes of the Rust lanes.
+  # so it got the 90 minutes of the Rust lanes. It now has 150, for the
+  # reason given at rust-voice: its time on a push that moved Core is the
+  # build of Meta's library (76.6 and 77.0 minutes on the two pushes measured
+  # there).
   console-fixtures:
     name: console-fixtures
     needs: changes
     if: needs.changes.outputs.console == 'true'
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions:
       contents: read
       id-token: write
@@ -2798,7 +2822,7 @@ jobs:
   # host (flow-editor/test/flow-editor-binary.cjs finds it under
   # CARGO_TARGET_DIR).
   #
-  # Its limit is 90 minutes, as Meta's other compile lanes have, from this
+  # Its limit was 90 minutes, as Meta's other compile lanes had, from this
   # job's 41 runs on 100 consecutive pushes to main. The build step took
   # 1 min 42 s to 2 min 36 s in 23 of them, 25 min 9 s to 40 min 56 s in 16,
   # and 52 min 58 s and 58 min 33 s in two. The last was a push that moved
@@ -2808,7 +2832,11 @@ jobs:
   # before the build take about 1 min 15 s and the two browser checks about
   # 15 s together. How much of those builds the compiler cache served is
   # not known: the job printed the cache's counters only before the build.
-  # The build step's own limit sits under the job's, because a
+  # It now has 150 minutes, for the reason given at rust-voice: on the two
+  # pushes measured there the job took 76.7 and 76.0 minutes, the build step
+  # 74 min 28 s of the second.
+  # The build step's own limit sits under the job's (145 minutes under 150,
+  # the five minutes it had under 90), because a
   # step cut at the job's limit ends the job with no later step run, and the
   # counters after the build would not print. A build cut at its own limit
   # ends the job as failed, where a cut at the job's limit ended it as
@@ -2818,7 +2846,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.flow_editor == 'true'
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions:
       contents: read
       id-token: write
@@ -2855,7 +2883,7 @@ jobs:
       - run: npm --prefix flow-editor exec -- playwright install --with-deps chromium
       - name: Build the flow editor host
         working-directory: .
-        timeout-minutes: 85
+        timeout-minutes: 145
         run: ./scripts/repo-cargo build -p meerkat-meta --bin meta_flow_editor
       # The compiler cache's counters after the build, as in the warm-cache
       # job and with its text: whether the cache served a slow or cut build.

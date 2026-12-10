@@ -313,6 +313,13 @@ describe("WorkGraphPanel Ready figure", () => {
       if ((entry(id).getAttribute("aria-checked") === "true") !== wanted) fireEvent.click(entry(id));
       expect(entry(id).getAttribute("aria-checked")).toBe(String(wanted));
     };
+    // Finished items (the cancelled one here) are shown or hidden from the
+    // filter row, not from the menu.
+    const showFinished = (wanted: boolean) => {
+      const button = () => view.getByTestId("workgraph-show-finished");
+      if ((button().getAttribute("aria-pressed") === "true") !== wanted) fireEvent.click(button());
+      expect(button().getAttribute("aria-pressed")).toBe(String(wanted));
+    };
     const blocksEdges = () => Array.from(view.container.querySelectorAll('[data-testid="workgraph-graph-edge"]'))
       .filter((edge) => edge.getAttribute("data-relation") === "blocks").length;
 
@@ -320,30 +327,28 @@ describe("WorkGraphPanel Ready figure", () => {
     expect(ready()).toBe("1");
     // The Graph, every filter at rest (an earlier row may have left one set).
     fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
-    set("workgraph-menu:show-cancelled", false);
-    set("workgraph-menu:show-done", false);
+    showFinished(false);
     set("workgraph-menu:links-blocks", true);
     expect(nodeIds(view.container).includes("child-dropped")).toBe(false);
+    expect(nodeIds(view.container).includes("child-done")).toBe(false);
     expect(blocksEdges() > 0).toBe(true);
     expect(ready()).toBe("1");
 
     // Each filter changes what is drawn and leaves the figure alone.
-    set("workgraph-menu:show-cancelled", true);
+    showFinished(true);
     expect(nodeIds(view.container).includes("child-dropped")).toBe(true);
+    expect(nodeIds(view.container).includes("child-done")).toBe(true);
     expect(ready()).toBe("1");
     set("workgraph-menu:links-blocks", false);
     expect(blocksEdges()).toBe(0);
     expect(ready()).toBe("1");
-    set("workgraph-menu:show-done", true);
-    expect(ready()).toBe("1");
-    // Back in the outline with all three set.
+    // Back in the outline with both set.
     fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
     expect(ready()).toBe("1");
 
     // The panel remembers its filters between mounts: leave them at rest.
     fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
-    set("workgraph-menu:show-cancelled", false);
-    set("workgraph-menu:show-done", false);
+    showFinished(false);
     set("workgraph-menu:links-blocks", true);
     expect(ready()).toBe("1");
   });

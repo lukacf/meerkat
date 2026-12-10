@@ -1258,9 +1258,12 @@ impl IdentityDecisions {
 
     /// Withdraw the change `request` names, whose decision is still held:
     /// by its requester, or by the host. Refused `decision_not_found` when
-    /// no decision holds the operation (or the requester is not the
-    /// decision's), and `decision_closed` with the decision's state once it
-    /// is no longer open.
+    /// no decision holds the operation, or when the decision is open and
+    /// the requester is not the decision's, and `decision_closed` with the
+    /// decision's state once it is no longer open, whoever asks: a decision
+    /// asks who withdraws only while it is open. The family therefore asks
+    /// whose the operation is before it calls this, and hands it another
+    /// requester's operation for the host's operator alone.
     pub fn withdraw(
         &self,
         mob: &MobHandle,

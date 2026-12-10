@@ -309,7 +309,7 @@ jobs:
       # (scripts/ci-product-evidence.mjs, the parent's copy written above;
       # for example a Connect-only red row). So does a run that concluded
       # cancelled, when it has that attestation: a run in which a row reached
-      # its time cap has it, a run cancelled before its gate has not.
+      # its time cap has it, an attempt cancelled before its gate has not.
       - name: Require successful exact-main CI
         id: ci_run
         if: ${{ !(github.event_name == 'workflow_dispatch' && github.event.inputs.prebuild_release_artifacts == 'true') }}
@@ -473,9 +473,9 @@ jobs:
               // that reaches its time cap is cancelled, and GitHub then
               // concludes the run cancelled although the run itself was not:
               // its gate ran and attested every job, the capped row as
-              // cancelled. A run cancelled before its gate (superseded by a
-              // newer main commit, or cancelled by hand) left no attestation,
-              // so nothing accepts it.
+              // cancelled. An attempt cancelled before its gate (superseded
+              // by a newer main commit, or cancelled by hand) left no
+              // attestation, so nothing accepts it.
               for (const run of runs.filter(
                 (candidate) => candidate.status === "completed" && ["failure", "cancelled"].includes(candidate.conclusion)
               )) {
@@ -905,7 +905,7 @@ jobs:
       mode: full-fresh
       # This job mints OIDC tokens: no lane restores a Bazel repository
       # cache entry another run saved.
-      repository_cache: "false"
+      repository_cache: ${{ 'false' }}
     # Only the self-hosted control plane's key: GCP access is the job's OIDC
     # token (workload identity), and no registry or publish secret reaches
     # the called workflow.

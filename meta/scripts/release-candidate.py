@@ -920,8 +920,8 @@ def verify_run(run_id, attempt, sha, *, ci=False, collecting=False, legacy_tag=N
         # gate: the same reader and rule, re-checked wherever the bound run is.
         # So does a run that concluded cancelled: a row that reaches its time
         # cap is cancelled, and GitHub then concludes the run cancelled
-        # although its gate ran and attested every job. A run cancelled before
-        # its gate has no attestation and is refused for that.
+        # although its gate ran and attested every job. An attempt cancelled
+        # before its gate has no attestation and is refused for that.
         require_meta_scoped(value, sha)
     else:
         require(value["status"] == "completed" and value["conclusion"] == "success",

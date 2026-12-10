@@ -1789,7 +1789,7 @@ def _lookup_scenarios() -> list[_LookupScenario]:
     )
     # A row that reaches its time cap is cancelled, and GitHub concludes the
     # run cancelled although the run was not: its gate ran and attested every
-    # job, the capped row as cancelled. A run cancelled before its gate
+    # job, the capped row as cancelled. An attempt cancelled before its gate
     # (superseded by a newer push, or cancelled by hand) left no attestation.
     scenarios += [
         _LookupScenario(
@@ -1816,7 +1816,7 @@ def _lookup_scenarios() -> list[_LookupScenario]:
             ),
         ),
         _LookupScenario(
-            "a push run on main that was cancelled before its gate and left no attestation",
+            "a push run on main whose attempt was cancelled before its gate and left no attestation",
             ((_ci_run(46, "main", conclusion="cancelled"),),),
             None,
         ),
@@ -1998,7 +1998,7 @@ def _check_ci_run_lookup(ci_block: list[str]) -> list[str]:
     decides the evidence or whose changes are unknown). A run that concluded
     cancelled is judged the same way: a row that reaches its time cap is
     cancelled and GitHub then concludes the run cancelled, although its gate
-    ran and attested every job; a run cancelled before its gate left no
+    ran and attested every job; an attempt cancelled before its gate left no
     attestation and never counts. Every scenario of a failed run is repeated
     with that run concluded cancelled: the lookup must answer both alike and
     give the reader's verdict on each attempt in the same words, and the

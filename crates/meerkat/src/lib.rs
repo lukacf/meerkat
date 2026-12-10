@@ -197,6 +197,9 @@ pub use meerkat_core::{
     // Tool category override (tri-state for resume upgrade semantics)
     ToolCategoryOverride,
     ToolDef,
+    // What the host of a build says about tool discovery
+    ToolDiscovery,
+    ToolDiscoveryMode,
     ToolGateway,
     ToolGatewayBuilder,
     // Canonical typed tool identity (K8a fold)
@@ -513,9 +516,12 @@ pub use meerkat_workgraph::{
     AttentionReconciliationScope, AttentionRecordAwaitingReconciliation,
 };
 // The WorkGraph event feed: an event as its store recorded it, the feed's
-// page and filters, and the store face that records who wrote an event.
+// page and filters, the store face that records who wrote an event, and
+// what that face's bounded read answers, so that a store written against
+// this crate can name it and override the read.
 pub use meerkat_workgraph::{
-    WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
+    WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphEventRecordsRead, WorkGraphFeedFilter,
+    WorkGraphFeedPage,
 };
 
 // Work orders. The order service is on `WorkGraphService`: a host binds the
@@ -658,6 +664,7 @@ pub mod controller_route;
 mod factory;
 #[cfg(not(target_arch = "wasm32"))]
 mod host_auth;
+mod inline_by_choice;
 mod kept_native_tools;
 #[cfg(not(target_arch = "wasm32"))]
 mod mcp_service_secrets;
@@ -1025,6 +1032,174 @@ pub use meerkat_core::skills::{
     SkillCollection, SkillDescriptor, SkillDocument, SkillFilter, SkillIntrospectionEntry,
     SkillRuntime, SkillScope,
 };
+
+/// A configuration write refused for a declaration of `[skills.resources]`:
+/// the configuration key of the declaration, the reason as a stable code,
+/// and the reason in words.
+///
+/// Its `Display` is `<key>: <words> (<code>)`. A surface that refuses the
+/// write with it attaches [`SkillResourceDeclarationRefused::wire`] as the
+/// refusal's typed data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillResourceDeclarationRefused {
+    key: String,
+    reason: meerkat_core::skills_config::SkillResourceRefusalReason,
+    cause: String,
+}
+
+impl SkillResourceDeclarationRefused {
+    /// The configuration key of the refused declaration, for example
+    /// `skills.resources.shared_documents[1]` (the second shared document,
+    /// counted from zero).
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Why the declaration is refused, as a stable code.
+    pub fn reason(&self) -> meerkat_core::skills_config::SkillResourceRefusalReason {
+        self.reason
+    }
+
+    /// The refusal as the typed data of a surface's answer: the key and the
+    /// reason code, never the words.
+    pub fn wire(&self) -> meerkat_contracts::wire::WireConfigDeclarationRefusal {
+        meerkat_contracts::wire::WireConfigDeclarationRefusal::SkillResourceDeclarationRefused {
+            key: self.key.clone(),
+            reason: self.reason,
+        }
+    }
+}
+
+impl std::fmt::Display for SkillResourceDeclarationRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {} ({})", self.key, self.cause, self.reason)
+    }
+}
+
+impl std::error::Error for SkillResourceDeclarationRefused {}
+
+impl From<SkillResourceDeclarationRefused> for meerkat_core::ConfigError {
+    fn from(refused: SkillResourceDeclarationRefused) -> Self {
+        Self::Validation(refused.to_string())
+    }
+}
+
+/// Check the skill resource declarations (`[skills.resources]`) of a
+/// configuration that a write is about to store.
+///
+/// Every stock surface asks this before a configuration write: `rkat
+/// config`, JSON-RPC `config/set` and `config/patch`, REST `PUT /config`
+/// and `PATCH /config`, the MCP server's config tool, and the Rust
+/// `SdkConfigStore`. A declaration that is wrong without a look at the
+/// file system is refused with the configuration key of the first such
+/// declaration and its reason: a shared document that names no skill, a
+/// plugin root that is not absolute, a document path the filesystem skill
+/// source refuses, one listed name for two files of a skill, more shared
+/// documents than one skill is served. The declarations are judged by the
+/// source's own constructors (`meerkat_skills::validate_skill_resources`),
+/// which repository resolution applies again when it builds a source, and
+/// the reason code is read from their typed cause.
+///
+/// Whether a plugin root, a document or a skill exists is not judged
+/// here: nothing is read from a file system. A write that goes around this
+/// check (a host's own `ConfigStore` or `ConfigRuntime` call, a document
+/// edited by hand) is met when a build resolves its skill sources: the
+/// declaration is logged by its key and serves nothing. A build without
+/// the `skills` feature, and wasm32, serve no skill resource and judge
+/// nothing.
+pub fn validate_skill_resource_declarations(
+    config: &meerkat_core::Config,
+) -> Result<(), SkillResourceDeclarationRefused> {
+    #[cfg(all(feature = "skills", not(target_arch = "wasm32")))]
+    {
+        meerkat_skills::validate_skill_resources(&config.skills.resources).map_err(|refused| {
+            SkillResourceDeclarationRefused {
+                key: refused.key().to_string(),
+                reason: refused.reason(),
+                cause: refused.refusal().to_string(),
+            }
+        })
+    }
+    #[cfg(not(all(feature = "skills", not(target_arch = "wasm32"))))]
+    {
+        let _ = config;
+        Ok(())
+    }
+}
+
+/// Whether the skill resource declarations `candidate` grant something
+/// that `committed` do not: a skill named for its own resources, or a
+/// shared document a skill is served. A section that is kept, written in
+/// another order or narrowed does not widen.
+///
+/// A host that lets a writer narrow `[skills.resources]` and not add to it
+/// asks this for the section before and after the write (the MCP server's
+/// config tool does, for a realm's own document and for what the realm
+/// composes). The two sections are compared by what the filesystem skill
+/// source's own constructors take from them
+/// (`meerkat_skills::SkillResourceGrants`), not declaration by
+/// declaration: of two shared documents that give one skill one listed
+/// name for two files only the earlier one is served, so taking the
+/// earlier one away serves the skill another file, and that widens.
+///
+/// A build without the `skills` feature, and wasm32, serve no skill
+/// resource and cannot make the comparison: there every difference between
+/// the two sections counts as a widening.
+pub fn skill_resource_declarations_widen(
+    committed: &meerkat_core::skills_config::SkillResourcesConfig,
+    candidate: &meerkat_core::skills_config::SkillResourcesConfig,
+) -> bool {
+    #[cfg(all(feature = "skills", not(target_arch = "wasm32")))]
+    {
+        !meerkat_skills::SkillResourceGrants::of(candidate)
+            .is_within(&meerkat_skills::SkillResourceGrants::of(committed))
+    }
+    #[cfg(not(all(feature = "skills", not(target_arch = "wasm32"))))]
+    {
+        candidate != committed
+    }
+}
+
+/// The source ids whose skills the skill resource declarations `resources`
+/// grant something, as the filesystem skill source's own constructors take
+/// the declarations (`meerkat_skills::SkillResourceGrants::sources`).
+///
+/// A declaration follows its source id, not a directory: the filesystem
+/// repository configured under one of these ids decides where the declared
+/// skills, and their own resources, are read from. A host that lets a
+/// writer change skill repositories and not skill resources asks this to
+/// know which repositories are the host's alone (the MCP server's config
+/// tool does).
+///
+/// A build without the `skills` feature, and wasm32, serve no skill
+/// resource and cannot ask the source: there every source id a key of the
+/// section names is answered.
+pub fn skill_resource_declared_sources(
+    resources: &meerkat_core::skills_config::SkillResourcesConfig,
+) -> std::collections::BTreeSet<meerkat_core::skills::SourceUuid> {
+    #[cfg(all(feature = "skills", not(target_arch = "wasm32")))]
+    {
+        meerkat_skills::SkillResourceGrants::of(resources)
+            .sources()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+    #[cfg(not(all(feature = "skills", not(target_arch = "wasm32"))))]
+    {
+        resources
+            .skills
+            .iter()
+            .chain(
+                resources
+                    .shared_documents
+                    .iter()
+                    .flat_map(|document| &document.skills),
+            )
+            .map(|key| key.source_uuid.clone())
+            .collect()
+    }
+}
 
 // Contracts re-exports
 pub use meerkat_contracts::{

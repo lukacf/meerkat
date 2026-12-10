@@ -260,6 +260,19 @@ which is the form Meerkat writes when it saves a config, a `config patch` that
 sets a string included. Releases before 0.9.10 read only that table form: on
 them, a per-tool timeout string written by hand fails the config load.
 
+A tool call's deadline is the narrowest of `default_timeout`, the tool's
+entry in `[tools.tool_timeouts]`, and a shorter deadline of the tool itself
+or of the caller the session runs for. It counts from one start for all the
+tool calls of one answer of the model: the moment the agent loop dispatches
+them. `max_concurrent` is how many of them run at once; a call beyond that
+waits for a dispatch slot, and the wait counts against its deadline. A call
+whose deadline passes while it waits is answered with the tool `timeout` and
+is not started. So is a call that gets its slot with less than one second of
+its deadline left, or less than a tenth of a deadline shorter than ten
+seconds: what it would start would be cut a moment later. For an agent that
+calls more slow tools in one answer than `max_concurrent` allows, raise
+`max_concurrent`, or give the tool a deadline that covers the wait.
+
 `tools.mcp_servers` is also accepted in runtime config, although the CLI's
 user/project MCP convention files are managed separately as described below.
 

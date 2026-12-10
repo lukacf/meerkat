@@ -2725,6 +2725,86 @@ fn the_rendering_names_an_mcp_server_and_never_shows_its_configuration() {
     }
 }
 
+/// The rendering shows a profile's tool discovery choice (`tools.discovery`)
+/// only when the profile states one: its mode after the denied tools, then
+/// the tools it pins inline, sorted. A profile that states none renders as
+/// it did. The digest covers the choice.
+#[test]
+fn the_rendering_shows_a_profiles_tool_discovery_choice_only_when_it_states_one() {
+    let definition = declaring_definition();
+    let request =
+        normalized_create(&approval_policy(1000), &host_facts(), &[spec("scout")]).request;
+    // The choice is written as a stored profile holds it: a sub-table of its
+    // tools.
+    let declared = |discovery: Option<serde_json::Value>| {
+        let mut stored = serde_json::to_value(declared_profile("tok-A-VALUE")).expect("stored");
+        if let Some(discovery) = discovery {
+            stored["tools"]["discovery"] = discovery;
+        }
+        let profile: meerkat_mob::Profile =
+            serde_json::from_value(stored).expect("a stored profile");
+        ProfileTools::of_profile("worker", &profile, &definition, None).expect("declared")
+    };
+    let rendered = |declared: &ProfileTools| {
+        let configurations = ToolConfigurations::of_request(
+            &request,
+            vec![AgentTools::new("scout", "worker")],
+            BTreeMap::from([("worker".to_owned(), declared.clone())]),
+        )
+        .expect("the profiles of the request");
+        render_held_v1(&request, None, &configurations)
+            .expect("renders")
+            .as_str()
+            .to_owned()
+    };
+
+    let unstated = declared(None);
+    let unstated_text = rendered(&unstated);
+    assert!(
+        !unstated_text.contains("Tool discovery") && !unstated_text.contains("Inline tools"),
+        "a profile that states no discovery choice shows none:\n{unstated_text}"
+    );
+
+    let stated = declared(Some(json!({
+        "mode": "deferred",
+        "inline": ["orders_refund", "orders_lookup"],
+    })));
+    let stated_text = rendered(&stated);
+    let shown = "Denied tools (1):\n- \"mob\\_wire\"\nTool discovery: deferred\nInline tools (2):\n- \"orders\\_lookup\"\n- \"orders\\_refund\"\n";
+    assert!(
+        stated_text.contains(shown),
+        "the mode and the pinned tools follow the denied tools, the tools sorted, as \
+         {shown:?}:\n{stated_text}"
+    );
+    assert_ne!(
+        unstated.digest(),
+        stated.digest(),
+        "the digest covers the choice"
+    );
+
+    // A mode alone shows no list, and pinned tools alone show no mode.
+    let mode_only = rendered(&declared(Some(json!({ "mode": "inline" }))));
+    assert!(
+        mode_only.contains("Tool discovery: inline\n") && !mode_only.contains("Inline tools"),
+        "a mode without pinned tools:\n{mode_only}"
+    );
+    let pins_only = rendered(&declared(Some(json!({ "inline": ["orders_lookup"] }))));
+    assert!(
+        pins_only.contains("Inline tools (1):\n- \"orders\\_lookup\"\n")
+            && !pins_only.contains("Tool discovery"),
+        "pinned tools without a mode:\n{pins_only}"
+    );
+
+    // Requests that differ only in the choice do not render alike: a person
+    // who is shown two of them can tell them apart, as the digests do.
+    let texts = [&unstated_text, &stated_text, &mode_only, &pins_only];
+    for (index, left) in texts.iter().enumerate() {
+        for right in &texts[index + 1..] {
+            assert_ne!(left, right, "two different choices render alike");
+        }
+    }
+}
+
 /// The rendering shows a profile's web search choice only when the profile
 /// states one (`enabled` or `disabled`): a profile that leaves web search to
 /// the build renders as it did. The digest covers the choice.

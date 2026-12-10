@@ -1,0 +1,71 @@
+{
+  "description": "Exact runtime_states.runtime_state_json bytes produced through production rotation APIs by source builds of released0.9.17/0.9.21 with private cfg(test) writers; not a published gateway capture. Original SQLite stores were copied before extraction. No row rewriting or formatting.",
+  "extraction_query": "SELECT runtime_state_json FROM runtime_states WHERE runtime_id = ?",
+  "rows": [
+    {
+      "file": "released017_previous.json",
+      "release": "0.9.17",
+      "runtime_id": "rt:session:01a25ba7-0c63-71ab-bed4-7cf3164a1be2",
+      "record_version": 5,
+      "bytes": 1512,
+      "sha256": "b895960c844c6ad97d0b8f8fc1b95c01013fcd158de8d2c17d1163eb3ca2feda",
+      "source_head": "eaf6e375f11c0969417c41e0177f87bd436b44ee",
+      "source_tree": "ef53f56508400f84ab3ee8835519f0db29dd28e7",
+      "source_database_sha256": "93b16c5ae3058b2b147df2e87969ae2afb6b20b1965ba42f82e52e39bd7d1448",
+      "producer_private_test_diff_sha256": "d1ae67e672c7a4928f42cfe8b4c80e903ae312e58b22b02e1917ad88e5da1090",
+      "producer_seal_sha256": "8ffde034768021085e1e4b88e5ab4f35f72d31b1a54fec610aaf0c4ccaf5550f",
+      "phase": "previous_revoke_pending",
+      "file_bytes": 1513,
+      "file_sha256": "93d57ad09fc48d51a3f1cb385a2062091750758468ba69b1ba5f42258a110174"
+    },
+    {
+      "file": "released017_next.json",
+      "release": "0.9.17",
+      "runtime_id": "rt:session:01a25ba7-0ca6-76f6-9bae-22daa22f816c",
+      "record_version": 5,
+      "bytes": 1509,
+      "sha256": "d26a41503092d13929a361f4f63a1ef1b73e6472371d1707b75df47587916bc9",
+      "source_head": "eaf6e375f11c0969417c41e0177f87bd436b44ee",
+      "source_tree": "ef53f56508400f84ab3ee8835519f0db29dd28e7",
+      "source_database_sha256": "93b16c5ae3058b2b147df2e87969ae2afb6b20b1965ba42f82e52e39bd7d1448",
+      "producer_private_test_diff_sha256": "d1ae67e672c7a4928f42cfe8b4c80e903ae312e58b22b02e1917ad88e5da1090",
+      "producer_seal_sha256": "8ffde034768021085e1e4b88e5ab4f35f72d31b1a54fec610aaf0c4ccaf5550f",
+      "phase": "next_publish_pending",
+      "file_bytes": 1510,
+      "file_sha256": "e107d6c252d86903c6f906144c8728fb2df616477f87ca45104e52d55cf002dc"
+    },
+    {
+      "file": "released021_previous.json",
+      "release": "0.9.21",
+      "runtime_id": "rt:session:01a25bb2-5a5f-772e-b41d-294c3bbece18",
+      "record_version": 5,
+      "bytes": 1512,
+      "sha256": "6e74a566aae54575964e4c4e40694baeb7faaa12c1cc5a75a69fe65c043740df",
+      "source_head": "2e50403ccad6a23cc74bc564b6cd5761fc77eecd",
+      "source_tree": "e9e8a189048f2714e04fd498cf8c89b136613df2",
+      "source_database_sha256": "49aa6c9f1ae9b9997c513d9b805d5bc861515df097a5463317216d3a5e69e05a",
+      "producer_private_test_diff_sha256": "b8eaea563a63e3af349d607efad315d9d533f37fac492d495084422d1c865928",
+      "producer_seal_sha256": "9014a45ee4beb63dbb2c3a114eb2d9b34602a734021d1fa80be9f16dd0ee8b7a",
+      "phase": "previous_revoke_pending",
+      "file_bytes": 1513,
+      "file_sha256": "d58df0fbc7b2647f5f1a460d41c79f53bb9b992181943336abee325014ecbc00"
+    },
+    {
+      "file": "released021_next.json",
+      "release": "0.9.21",
+      "runtime_id": "rt:session:01a25bb2-5aaf-72b1-8c17-fb10c1ab6ba3",
+      "record_version": 5,
+      "bytes": 1509,
+      "sha256": "32649e4b6ff1a159f89dd9a4c9e54f6d5ac684b86651cef2d5af62cb9fc03485",
+      "source_head": "2e50403ccad6a23cc74bc564b6cd5761fc77eecd",
+      "source_tree": "e9e8a189048f2714e04fd498cf8c89b136613df2",
+      "source_database_sha256": "49aa6c9f1ae9b9997c513d9b805d5bc861515df097a5463317216d3a5e69e05a",
+      "producer_private_test_diff_sha256": "b8eaea563a63e3af349d607efad315d9d533f37fac492d495084422d1c865928",
+      "producer_seal_sha256": "9014a45ee4beb63dbb2c3a114eb2d9b34602a734021d1fa80be9f16dd0ee8b7a",
+      "phase": "next_publish_pending",
+      "file_bytes": 1510,
+      "file_sha256": "a68399394a610d4b2b3c2a1363dcd89ca4fb7474aa84922f72bbced47649adde"
+    }
+  ],
+  "carrier_framing": "Each .json carrier has one added final LF for normal text-file hooks. The test removes exactly that one byte and verifies the original row SHA-256 before inserting it into SQLite; this is framing, not durable-data normalization."
+}

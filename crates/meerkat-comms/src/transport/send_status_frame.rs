@@ -20,15 +20,16 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use ciborium::value::Value;
 use serde::{Deserialize, Serialize};
-use tokio_util::codec::{Decoder, Encoder};
+#[cfg(test)]
+use tokio_util::codec::Decoder;
+use tokio_util::codec::Encoder;
 use uuid::Uuid;
 
-use super::MAX_PAYLOAD_SIZE;
 use super::codec::{
-    EnvelopeFrame, TransportCodec, put_cbor_frame, split_raw_frame, verify_received_members,
+    EnvelopeFrame, FrameHeader, RawFrameCodec, ReceivedFrame, decode_envelope_frame, put_cbor_frame,
 };
 use crate::identity::{Keypair, PubKey, Signature};
-use crate::types::{Envelope, SendStatusAnswer, canonical_cbor_bytes};
+use crate::types::{SendStatusAnswer, canonical_cbor_bytes};
 
 /// The first element of the array a status frame's signature covers.
 const SIGNING_DOMAIN: &str = "meerkat.send_status.v1";
@@ -107,107 +108,232 @@ impl SendStatusFrame {
     }
 }
 
-/// A status frame as it was received, with the bytes it was decoded from.
+/// One frame decoded at once, by a connection that makes no check before it
+/// decodes: an envelope, or a frame of a send status read.
+#[derive(Debug, Clone)]
+pub(crate) enum UncheckedFrame {
+    Envelope(EnvelopeFrame),
+    SendStatus(SendStatusFrame),
+}
+
+/// Decode one frame's payload as either frame, for a connection that makes
+/// no check before it decodes.
+///
+/// The payload is read as an envelope first, so every envelope decodes
+/// exactly as the envelope codec decodes it; only a payload that is no
+/// envelope is tried as a status frame. One that is neither fails with the
+/// envelope codec's own error.
+pub(crate) fn decode_unchecked_frame(raw: Arc<Bytes>) -> io::Result<UncheckedFrame> {
+    let not_an_envelope = match decode_envelope_frame(Arc::clone(&raw)) {
+        Ok(frame) => return Ok(UncheckedFrame::Envelope(frame)),
+        Err(error) => error,
+    };
+    match decode_send_status_frame(raw.as_ref().as_ref()) {
+        Ok(frame) => Ok(UncheckedFrame::SendStatus(frame)),
+        Err(_) => Err(not_an_envelope),
+    }
+}
+
+/// Decode one frame's payload into its typed status frame.
+fn decode_send_status_frame(raw: &[u8]) -> io::Result<SendStatusFrame> {
+    #[cfg(test)]
+    super::codec::typed_decode_probe::record(raw);
+    ciborium::from_reader::<SendStatusFrame, _>(raw).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("CBOR decode error: {error}"),
+        )
+    })
+}
+
+impl Encoder<SendStatusFrame> for RawFrameCodec {
+    type Error = io::Error;
+
+    fn encode(&mut self, item: SendStatusFrame, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        put_cbor_frame(&item, dst, self.max_payload_size())
+    }
+}
+
+impl ReceivedFrame {
+    /// The header of a status frame, when the frame has a status frame's
+    /// members and no `kind`: a map that carries a `kind` is an envelope,
+    /// whatever else it carries.
+    pub(crate) fn send_status_header(&self) -> Option<FrameHeader> {
+        if self.member("kind").is_some() {
+            return None;
+        }
+        self.member("send_status")?;
+        self.header(None, None)
+    }
+
+    /// Check a status frame's signature over the frame as received, before
+    /// the frame is decoded, by the rule the envelope's own check applies:
+    /// every entry of `send_status` is covered, including one this build
+    /// does not know, and a map keyed by anything but a text string, or
+    /// holding the same key twice, is refused.
+    pub(crate) fn verify_send_status(self, header: FrameHeader) -> Option<VerifiedSendStatus> {
+        let raw = self.into_verified_payload(
+            &header,
+            Some(SIGNING_DOMAIN),
+            ["id", "from", "to", "send_status"],
+        )?;
+        Some(VerifiedSendStatus { raw, header })
+    }
+}
+
+/// A received status frame whose signature held, not yet decoded.
+#[derive(Debug)]
+pub(crate) struct VerifiedSendStatus {
+    raw: Arc<Bytes>,
+    header: FrameHeader,
+}
+
+impl VerifiedSendStatus {
+    pub(crate) fn header(&self) -> &FrameHeader {
+        &self.header
+    }
+
+    /// Decode the status frame into its typed form. The decoded frame
+    /// carries the id, keys and signature the check was made on, or it is
+    /// refused.
+    pub(crate) fn decode(self) -> io::Result<SendStatusFrame> {
+        let frame = decode_send_status_frame(self.raw.as_ref().as_ref())?;
+        if !self.header.names(frame.id, frame.from, frame.to, frame.sig) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CBOR decode error: the decoded status frame is not the one that was verified",
+            ));
+        }
+        Ok(frame)
+    }
+}
+
+/// Test support: a status frame as a test's peer received it, with the
+/// bytes it was decoded from.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct ReceivedSendStatusFrame {
     pub(crate) frame: SendStatusFrame,
     raw: Arc<Bytes>,
 }
 
+#[cfg(test)]
 impl ReceivedSendStatusFrame {
-    /// Verify the frame's signature over the bytes as received, by the rule
-    /// the envelope's own check applies
-    /// ([`verify_received_members`]): every entry of `send_status` is
-    /// covered, including one this build does not know, and a map keyed by
-    /// anything but a text string, or holding the same key twice, is
-    /// refused.
+    /// Whether the frame's signature holds over the bytes as received, by
+    /// the check a connection makes before it decodes a status frame
+    /// ([`ReceivedFrame::verify_send_status`]).
     pub(crate) fn verify_signature(&self) -> bool {
-        verify_received_members(
-            self.raw.as_ref().as_ref(),
-            Some(SIGNING_DOMAIN),
-            ["id", "from", "to", "send_status"],
-            &self.frame.from,
-            &self.frame.sig,
-        )
+        let Ok(received) = ReceivedFrame::read(Arc::clone(&self.raw)) else {
+            return false;
+        };
+        let Some(header) = received.send_status_header() else {
+            return false;
+        };
+        received.verify_send_status(header).is_some()
     }
 }
 
-/// One frame read off a peer connection: an envelope, or a frame of a send
-/// status read.
+/// Test support: the payload of a status frame whose body no build reads,
+/// written by `keypair` to `to` and signed by it over the frame as it is
+/// sent. With the frame's id.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+pub(crate) fn unread_body_payload(keypair: &Keypair, to: &PubKey) -> (Uuid, Vec<u8>) {
+    let text = |text: &str| Value::Text(text.to_string());
+    let id = Uuid::new_v4();
+    let id_value = Value::serialized(&id).expect("id encodes");
+    let from = Value::serialized(&keypair.public_key()).expect("sender key encodes");
+    let to = Value::serialized(to).expect("recipient key encodes");
+    let body = Value::Map(vec![(text("type"), text("a_body_no_build_reads"))]);
+    let signable = canonical_cbor_bytes(Value::Array(vec![
+        text(SIGNING_DOMAIN),
+        id_value.clone(),
+        from.clone(),
+        to.clone(),
+        body.clone(),
+    ]));
+    let sig = Value::serialized(&keypair.sign(&signable)).expect("signature encodes");
+    let frame = Value::Map(vec![
+        (text("id"), id_value),
+        (text("from"), from),
+        (text("to"), to),
+        (text("send_status"), body),
+        (text("sig"), sig),
+    ]);
+    let mut payload = Vec::new();
+    ciborium::into_writer(&frame, &mut payload).expect("the frame encodes");
+    (id, payload)
+}
+
+/// Test support: one frame as a test's peer read it off a connection.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) enum PeerFrame {
     Envelope(EnvelopeFrame),
     SendStatus(ReceivedSendStatusFrame),
 }
 
-/// The codec of a connection that carries envelopes and status frames.
-///
-/// A frame is read as an envelope first, so every envelope decodes exactly
-/// as the envelope codec decodes it; only a frame that is no envelope is
-/// tried as a status frame. A frame that is neither fails with the
-/// envelope codec's own error.
+/// Test support: the codec of a connection that makes no check and decodes
+/// each frame at once, as [`decode_unchecked_frame`] does.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PeerFrameCodec {
-    envelopes: TransportCodec,
-    max_payload_size: u32,
+    frames: RawFrameCodec,
 }
 
+#[cfg(test)]
 impl PeerFrameCodec {
     pub(crate) fn new(max_payload_size: u32) -> Self {
         Self {
-            envelopes: TransportCodec::new(max_payload_size),
-            max_payload_size: max_payload_size.min(MAX_PAYLOAD_SIZE),
+            frames: RawFrameCodec::new(max_payload_size),
         }
     }
 }
 
+#[cfg(test)]
 impl Decoder for PeerFrameCodec {
     type Item = PeerFrame;
     type Error = io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        let Some(raw) = split_raw_frame(src, self.max_payload_size)? else {
+        let Some(raw) = self.frames.decode(src)? else {
             return Ok(None);
         };
-        let not_an_envelope = match ciborium::from_reader::<Envelope, _>(raw.as_ref().as_ref()) {
-            Ok(envelope) => return Ok(Some(PeerFrame::Envelope(EnvelopeFrame { envelope, raw }))),
-            Err(error) => error,
-        };
-        match ciborium::from_reader::<SendStatusFrame, _>(raw.as_ref().as_ref()) {
-            Ok(frame) => Ok(Some(PeerFrame::SendStatus(ReceivedSendStatusFrame {
-                frame,
-                raw,
-            }))),
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("CBOR decode error: {not_an_envelope}"),
-            )),
-        }
+        Ok(Some(match decode_unchecked_frame(Arc::clone(&raw))? {
+            UncheckedFrame::Envelope(frame) => PeerFrame::Envelope(frame),
+            UncheckedFrame::SendStatus(frame) => {
+                PeerFrame::SendStatus(ReceivedSendStatusFrame { frame, raw })
+            }
+        }))
     }
 }
 
+#[cfg(test)]
 impl Encoder<EnvelopeFrame> for PeerFrameCodec {
     type Error = io::Error;
 
     fn encode(&mut self, item: EnvelopeFrame, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        self.envelopes.encode(item, dst)
+        self.frames.encode(item, dst)
     }
 }
 
+#[cfg(test)]
 impl Encoder<SendStatusFrame> for PeerFrameCodec {
     type Error = io::Error;
 
     fn encode(&mut self, item: SendStatusFrame, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        put_cbor_frame(&item, dst, self.max_payload_size)
+        self.frames.encode(item, dst)
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
+    use super::super::MAX_PAYLOAD_SIZE;
+    use super::super::codec::TransportCodec;
     use super::super::codec::test_frames::{frame_bytes, text};
     use super::*;
-    use crate::types::MessageKind;
+    use crate::types::{Envelope, MessageKind};
 
     fn question(from: &Keypair, to: PubKey) -> SendStatusFrame {
         SendStatusFrame::signed(
@@ -483,6 +609,46 @@ mod tests {
             }
             other => panic!("not an envelope: {other:?}"),
         }
+    }
+
+    /// What a connection that checks before it decodes reads of a frame: a
+    /// status frame has a status header and no envelope header, its
+    /// signature is checked over the frame as received, and what is decoded
+    /// afterwards is the frame that was sent. A map with a `kind` has an
+    /// envelope's header and no status header, whatever else it carries.
+    #[test]
+    fn a_status_frame_is_checked_from_its_header_before_it_is_decoded() {
+        let asker = Keypair::generate();
+        let peer = Keypair::generate().public_key();
+        let asked = question(&asker, peer);
+        let payload = |frame: SendStatusFrame| {
+            RawFrameCodec::new(MAX_PAYLOAD_SIZE)
+                .decode(&mut encoded(frame))
+                .expect("the frame splits")
+                .expect("one whole frame")
+        };
+
+        let received = ReceivedFrame::read(payload(asked.clone())).expect("the tree reads");
+        assert!(received.envelope_header().is_none());
+        let header = received.send_status_header().expect("a status header");
+        assert!(header.names(asked.id, asked.from, asked.to, asked.sig));
+        let verified = received
+            .verify_send_status(header)
+            .expect("the signature holds over the frame as received");
+        assert_eq!(verified.decode().expect("the frame decodes"), asked);
+
+        let unsigned = SendStatusFrame::unsigned(asker.public_key(), peer, asked.send_status);
+        let received = ReceivedFrame::read(payload(unsigned)).expect("the tree reads");
+        let header = received.send_status_header().expect("a status header");
+        assert!(received.verify_send_status(header).is_none());
+
+        let mut entries = signed_status_map(&asker, &peer, query_body(vec![]), query_body(vec![]));
+        entries.push((text("kind"), Value::Map(vec![(text("type"), text("ack"))])));
+        let bytes = frame_bytes(entries);
+        let received = ReceivedFrame::read(Arc::new(Bytes::copy_from_slice(&bytes[4..])))
+            .expect("the tree reads");
+        assert!(received.send_status_header().is_none());
+        assert!(received.envelope_header().is_some());
     }
 
     /// A frame that is neither an envelope nor a status frame fails with the

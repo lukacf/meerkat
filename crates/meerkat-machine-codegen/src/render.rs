@@ -1141,6 +1141,10 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "ResolveLiveContextAppendAmbiguousRevokedIdle",
     "ResolveLiveContextAppendAmbiguousRevokedAttached",
     "ResolveLiveContextAppendAmbiguousRevokedRunning",
+    // The destroy of a registration that holds no whole runtime binding: a
+    // new arm of the published Destroy input, after every variant listed
+    // above.
+    "DestroyUnbound",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.
@@ -1961,6 +1965,12 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             "BeginPlacedMemberRetirementQuiesceStopped",
             "ResolvePlacedMemberRetirementQuiesceRunning",
             "ResolvePlacedMemberRetirementQuiesceStopped",
+            // The revoke of a host in a mob that is not running: the arms
+            // for a stopped and for a completed mob, after every variant
+            // before them. The arm for a running mob keeps its published
+            // name and place.
+            "RevokeHostNotRunningStopped",
+            "RevokeHostNotRunningCompleted",
         ],
     ),
     // The end of a grant with its subject (0.9.11), after every arm 0.9.10

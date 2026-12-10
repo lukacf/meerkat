@@ -117,6 +117,22 @@ steer of the running turn's own requester waits behind it too rather than
 join the running turn.
 </Warning>
 
+### Changing instructions on an existing conversation
+
+A resumed Meta build keeps the session's persisted prompt state. Returning new `additional_instructions` (`additionalInstructions` in TypeScript) from the builder does not change it. Choose the host operation by what you need to change:
+
+| Goal | Operation | Effect on the existing session |
+| --- | --- | --- |
+| Maintain a standing rule | `session/set_instruction`, `session/revoke_instruction`, `session/instruction_status` for a standalone persistent session; the corresponding `mob/` or `meta/` methods for a member | Set or revoke the same namespace and key at a higher revision. The receipt records the desired state without waking the member. On a supported route it takes effect at the next **fresh** run start, not during a turn or on resumption of an interrupted run. Compaction folds applied entries into a snapshot. |
+| Replace one keyed prompt | `session/update_system_prompt` | A new version supersedes the old version **of that key** in the model's view. It does not replace arbitrary earlier System messages. Compaction retains the current version. |
+| Append context to one member | `mob/append_system_context` | Appends an ordinary ordered System row at an admitted boundary on the addressed member's session. Nothing is superseded: both the old text and the new text survive compaction. |
+| Maintain a legacy activation | `session/activate_instruction` (Meta: `meta/member_activate_instruction`) | Appends an immutable revision to one session at an idle boundary. Compaction can retire superseded bodies but keeps the latest body per key. Prefer standing rules for new integrations. |
+| Remove obsolete ordinary System rows | `meta/prune_member_system_rows` | Read the member's history, then name the rows by index and content digest. The host-only audited rewrite refuses a busy session or a stale row; it does not delete keyed versions, activation rows or operator-instruction entries. |
+
+**Check the owner and the target.** A session write to a mob-owned member returns `owned_by_mob`. Target the owning mob, a profile or a member instead. Mob and profile rules can select members added later; they do not apply to arbitrary sessions outside that mob. A runtime-created Meta identity need not be in the configured roster: to change its own instruction spec use `meta/identity/update`; for a configured identity, change its roster source. Do not assume that a helper or fork inherits an individually targeted rule. See [mob targeting and fork coverage](/guides/mobs#operator-instructions).
+
+**Check what took effect.** Read the slot's status for the intended member. `pending` is not `effective`; a model that cannot take another System row can report `lowering_unavailable`, and an open voice channel keeps the instructions it opened with. An agent-spec edit and an effective change to its current conversation are different outcomes. See [operator instruction receipts](/api/rpc#operator-instructions) and the [Meta roster guide](https://docs.rkat.ai/meta/concepts/roster).
+
 ### Ordered System messages
 
 `system_prompt` on `StartTurnRequest` appends one ordinary, unkeyed `System`
@@ -340,6 +356,34 @@ makes replay and later resume fail closed. It does not roll back or fail the
 already-committed turn. Clients that see live
 `stream_truncated` reconcile from `events/list_since`, a current snapshot, or
 ATIF export.
+
+The built-in file event store declines a row that none of its readers reads
+back because it holds an object key the JSON layer reserves (a key that begins
+with `$serde_json::private::`), and the session goes on. The projector leaves
+that one event out of the durable audit log and appends the events that
+follow: no fault is latched and no halt marker is recorded. Each event left
+out logs one warning with the session, the event type and its stream
+sequence, is counted by
+`PersistentSessionService::event_projection_skipped_events`, and, once the
+same process stores a later event of that session, shows as a gap in the
+`stream_seq` of the stored rows. An event whose row cannot be written at all
+is no declined row: its append fails and ends the projection as before.
+
+The event left out can be the last of its run. A failed run whose error detail
+holds such a key leaves no `run_failed` row in the durable log: live
+subscribers still receive the event, and a later reader of the log sees the
+run's start and no end. A process started before the session's next event
+numbers that event from the stored tail, so no gap shows. The warning and the
+count are the only record that the event was left out.
+
+An interaction terminal is the exception. The store's exact append, which the
+terminal's publisher calls, declines no row: such a terminal is refused where
+its value enters, not at the store. The projector's own copy of a terminal is
+declined like any other row, but it is not left out: a terminal that was
+published is then a stored row no reader reads back, so the projector halts
+as it does for any failed append, and its fault and halt marker carry the
+store's reason and nothing of the row. The error text of a read of a log that
+already holds such a row is as before.
 
 Every committed close of one of the session's live channels publishes
 `live_channel_closed` on the session event stream, after the close commits:

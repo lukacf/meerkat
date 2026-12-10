@@ -1982,8 +1982,12 @@ mod event_log_intake_tests {
 }
 
 /// `app`, recording on every request it serves the hosts `listener`
-/// serves ([`ServedHosts`](crate::gateway_composition::ServedHosts)).
+/// serves ([`ServedHosts`](crate::gateway_composition::ServedHosts)), and
+/// refusing a request whose JSON body uses a key the JSON layer reserves
+/// for itself before any route runs, as a gateway's listener does
+/// ([`crate::reserved_json_keys`]).
 fn served_by(listener: &tokio::net::TcpListener, app: axum::Router) -> axum::Router {
+    let app = crate::reserved_json_keys::refusing_reserved_json_keys(app);
     match listener.local_addr() {
         Ok(addr) => app.layer(axum::Extension(
             crate::gateway_composition::ServedHosts::new(addr, None),

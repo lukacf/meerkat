@@ -801,15 +801,16 @@ test("the Ready figure leaves out an item the runtime reports ready when the sna
   assert.equal(shown([free, waiting, blocker, stale], []), 3);
   // An unresolved link in the snapshot leaves its item out.
   assert.equal(shown([free, waiting, blocker, stale], [link]), 2);
-  // A stored blocker count above zero leaves its item out.
-  assert.equal(shown([free, waiting, blocker, staleCounted], []), 2);
-  // Both at once: one item is left.
+  // A blocker count the item stores does not: the runtime counted it when
+  // it last checked that item, and its ready ids are its word at this read.
+  assert.equal(shown([free, waiting, blocker, staleCounted], []), 3);
+  // Both at once: the link alone leaves its item out.
   const both = renderPanel(panelData({ items: [free, waiting, blocker, staleCounted], edges: [link], readyItemIds }));
-  assert.equal(readyFigure(both), 1);
+  assert.equal(readyFigure(both), 2);
   assert.match(figureText(both, "ready"), /can start now/);
   // The summary says the same number in words.
   const summary = both.slice(both.indexOf('data-testid="workgraph-summary"')).replace(/<[^>]+>/g, " ");
-  assert.match(summary, /\b1 ready\b/);
+  assert.match(summary, /\b2 ready\b/);
 });
 
 test("the Ready figure's hover says what is counted, and only when the runtime sent its ready set", () => {
@@ -890,7 +891,7 @@ test("owner keys lowered under a mob read as the member's name", () => {
   assert.doesNotMatch(workGraphItemOwner({ owner: { key: lowered } })?.name ?? "", /mob|customer/i);
 });
 
-test("the outline survives a parent cycle and folds a goal whose every item is finished", () => {
+test("the outline survives a parent cycle and leaves out a goal whose every item is finished", () => {
   const rows = buildWorkGraphPanelTree(
     [item("a", "2026-07-08T08:00:00Z"), item("b", "2026-07-08T08:05:00Z")],
     [{ kind: "parent", from_id: "a", to_id: "b" }, { kind: "parent", from_id: "b", to_id: "a" }],
@@ -902,10 +903,15 @@ test("the outline survives a parent cycle and folds a goal whose every item is f
       item("done-goal", "2026-07-08T08:00:00Z", { status: "completed", title: "Q3 follow-ups" }),
       item("done-1", "2026-07-08T08:01:00Z", { status: "completed" }),
       item("done-2", "2026-07-08T08:02:00Z", { status: "completed" }),
+      item("open-1", "2026-07-08T08:03:00Z", { title: "Rotate the keys" }),
     ],
     edges: [{ kind: "parent", from_id: "done-1", to_id: "done-goal" }, { kind: "parent", from_id: "done-2", to_id: "done-goal" }],
   }));
-  assert.ok(html.includes('data-testid="workgraph-panel-item:done-goal"'));
-  assert.ok(!html.includes('data-testid="workgraph-panel-item:done-1"'), "a finished goal shows its header only");
-  assert.ok(html.includes("Show 2 finished items"));
+  // Finished work is hidden until asked for, and counted.
+  assert.ok(html.includes('data-testid="workgraph-panel-item:open-1"'));
+  assert.ok(!html.includes('data-testid="workgraph-panel-item:done-goal"'), "a finished goal is not listed by default");
+  assert.ok(!html.includes('data-testid="workgraph-panel-item:done-1"'));
+  assert.ok(html.includes("1 open item"));
+  assert.ok(html.includes("3 finished items hidden (3 completed)"));
+  assert.ok(html.includes("Show finished"));
 });

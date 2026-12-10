@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use meerkat_core::host_store::{
     CommitBatch, FenceGrant, HeadPage, HostStoreError, Row, RowIndex, ScopeConflict, ScopeKind,
-    ScopeName, ScopeRef, ScopeVersion, VersionedHead,
+    ScopeName, ScopeRef, ScopeVersion, SessionDocumentLayout, VersionedHead,
 };
 use meerkat_core::types::{ContentInput, SessionId};
 use meerkat_runtime::LogicalRuntimeId;
@@ -135,6 +135,8 @@ struct TestHost {
     /// at load): their loads answer `Conflict` at that version, and a
     /// listing reports them per scope.
     conflicted: StdMutex<Vec<String>>,
+    /// Whether this process's store declares segmented session documents.
+    segmented_documents: AtomicBool,
 }
 
 /// Whether `rows` carry `text`.
@@ -177,7 +179,14 @@ impl TestHost {
             slow_session_creation: StdMutex::new(Duration::ZERO),
             slow_writer: tokio::sync::Mutex::new(()),
             conflicted: StdMutex::new(Vec::new()),
+            segmented_documents: AtomicBool::new(false),
         }
+    }
+
+    /// From this process's open on, its store declares the layout a test
+    /// names for session documents: segmented, or whole again.
+    fn declare_segmented_documents(&self, segmented: bool) {
+        self.segmented_documents.store(segmented, Ordering::SeqCst);
     }
 
     /// The scopes whose names start with `prefix` are reported conflicted
@@ -281,6 +290,14 @@ impl HostStore for TestHost {
 
     fn fence_timing(&self) -> FenceTiming {
         self.store.fence_timing()
+    }
+
+    fn session_document_layout(&self) -> SessionDocumentLayout {
+        if self.segmented_documents.load(Ordering::SeqCst) {
+            SessionDocumentLayout::Segmented
+        } else {
+            SessionDocumentLayout::Whole
+        }
     }
 
     async fn load_head(&self, scope: &ScopeRef) -> Result<Option<VersionedHead>, HostStoreError> {
@@ -5045,6 +5062,95 @@ async fn an_import_outboxes_the_pending_compaction_intents_of_a_document() {
     assert_eq!(pending, vec![intent]);
 }
 
+/// A host that declared segmented session documents and withdraws the
+/// declaration saves them whole through the provider and the realm handle,
+/// and learns from them which sessions still hold segments. While the store
+/// declares the layout the listing answers and the save is refused. After
+/// the withdrawal and a restart the save names the session it saved, the
+/// listing is clear, and the session's committed document reads back.
+#[tokio::test]
+async fn a_host_saves_segmented_session_documents_whole_through_the_realm_handle() {
+    use std::fmt::Write as _;
+
+    let mut session = meerkat_core::Session::new();
+    for index in 0..4_u64 {
+        // Text no part of which repeats, so the document is several
+        // segments.
+        let mut state = (index + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut text = String::with_capacity(32 * 1024 + 16);
+        while text.len() < 32 * 1024 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            write!(text, "{state:016x}").expect("a string takes the text");
+        }
+        session.push(meerkat_core::types::Message::User(
+            meerkat_core::types::UserMessage::text(text),
+        ));
+    }
+    let document = Arc::new(session.to_persisted_bytes().expect("encode the session"));
+    let runtime_id = LogicalRuntimeId::for_session(session.id());
+
+    let fixture = Fixture::new();
+    let host = fixture.process();
+    host.declare_segmented_documents(true);
+    let provider = fixture.open(&host).await.expect("open");
+    provider
+        .realm
+        .runtime_store()
+        .commit_session_snapshot(
+            &runtime_id,
+            meerkat_runtime::store::SerializedSessionSnapshot {
+                session_snapshot: Arc::clone(&document),
+            },
+        )
+        .await
+        .expect("the document commits");
+    let listing = provider
+        .sessions_holding_segments()
+        .await
+        .expect("the listing answers");
+    assert_eq!(listing.segmented, vec![runtime_id.clone()]);
+    assert!(!listing.is_clear());
+    let refused = provider.save_session_documents_whole().await;
+    assert!(
+        refused.is_err(),
+        "the save is refused while the store declares segments: {refused:?}"
+    );
+    drop(provider);
+    fixture.lapse();
+
+    // The host withdraws the declaration and restarts.
+    let provider = fixture.open(&fixture.process()).await.expect("open again");
+    let report = provider
+        .realm
+        .save_session_documents_whole()
+        .await
+        .expect("the save answers");
+    assert_eq!(report.saved, vec![runtime_id.clone()]);
+    assert!(report.is_clear(), "{report:?}");
+    assert!(
+        provider
+            .realm
+            .sessions_holding_segments()
+            .await
+            .expect("the listing answers")
+            .is_clear(),
+        "no session holds segments"
+    );
+    let committed = provider
+        .realm
+        .runtime_store()
+        .load_committed_whole_blob_snapshot(&runtime_id)
+        .await
+        .expect("the document reads")
+        .expect("a committed document");
+    assert!(
+        committed.bytes() == document.as_slice(),
+        "the committed document reads back"
+    );
+}
+
 /// A provider's topology of a few hundred edges is reconciled at the first
 /// start after an import, and again at a restart onto an empty cache: every
 /// edge is wired once, none is missing, and the restart wires nothing again.
@@ -5642,4 +5748,187 @@ async fn readiness_stays_ready_and_names_the_poisoned_scope() {
         catalog.is_ok(),
         "the session catalog listing answers while a document scope is poisoned: {catalog:?}"
     );
+}
+
+// A scope is handed, when it is let go, to the call that queued for it, and
+// that call's task is woken where the scope was let go. Let go by a task on
+// a worker of a multi-thread runtime, the task is woken on that worker and
+// no other worker takes it. A write of a document lets its scope go through
+// the realm's hand-over record, which lets a scope with a call queued go on
+// a thread of the store's own. The rows ask the same of a read: a read of a
+// document that ends in a task which then holds its worker leaves the
+// document's scope to the read queued behind it, and a read made on another
+// thread is served. The control's task gives its worker up instead.
+mod a_document_read_lets_its_scope_go_as_a_write_does {
+    use meerkat_runtime::store::spi::ScopeId;
+
+    use super::*;
+    use crate::host_store_documents::META_DOCUMENT_FAMILY;
+
+    /// How long the read made on the thread outside may take.
+    const BOUND: Duration = Duration::from_secs(5);
+
+    /// The document the rows read.
+    const DOCUMENT: &str = "row/document";
+
+    /// How the row's task waits for the thread outside once its read ended.
+    #[derive(Clone, Copy)]
+    enum Wait {
+        /// In place, holding its worker: what a synchronous wait does.
+        InPlace,
+        /// Giving its worker up between looks: the control.
+        Yielding,
+    }
+
+    /// What the thread outside the row's runtime saw.
+    struct Outside {
+        /// Whether its read answered within [`BOUND`].
+        served: bool,
+        /// Whether a task it spawned on the row's runtime, right before its
+        /// read, ran within [`BOUND`]: the runtime had a worker to spare.
+        spare_worker_ran: bool,
+    }
+
+    fn read_row(wait: Wait) -> Outside {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("the row's runtime");
+        // The realm and its document, made on this thread: the row's task
+        // holds only the realm handle and the documents.
+        let fixture = Fixture::new();
+        let provider = runtime
+            .block_on(fixture.open(&fixture.process()))
+            .expect("open");
+        let realm = Arc::clone(provider.realm.realm());
+        let documents = provider.realm.documents().clone();
+        runtime
+            .block_on(documents.write(DOCUMENT, Some(b"document".to_vec())))
+            .expect("the document is written");
+        let row_runtime = runtime.handle().clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Outside>();
+        runtime.spawn(async move {
+            // A thread of no runtime of the row's. On the signal it spawns
+            // a task on the row's runtime, to see whether a worker is free,
+            // reads the document on a runtime of its own, and reports.
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let (report_tx, report_rx) = std::sync::mpsc::channel::<Outside>();
+            std::thread::spawn({
+                let documents = documents.clone();
+                move || {
+                    let own = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("the outside thread's runtime");
+                    if go_rx.recv().is_err() {
+                        return;
+                    }
+                    let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+                    row_runtime.spawn(async move {
+                        let _ = ran_tx.send(());
+                    });
+                    let served = own.block_on(async {
+                        matches!(
+                            tokio::time::timeout(BOUND, documents.read(DOCUMENT)).await,
+                            Ok(Ok(Some(_)))
+                        )
+                    });
+                    let spare_worker_ran = ran_rx.recv_timeout(BOUND).is_ok();
+                    let _ = report_tx.send(Outside {
+                        served,
+                        spare_worker_ran,
+                    });
+                }
+            });
+
+            // From a poll of its own, whatever the setup above did: a worker
+            // stops using its LIFO slot after a few tasks in a row from it,
+            // and a task that yields is polled next from the run queue.
+            tokio::task::yield_now().await;
+
+            // A call of the realm has the document's scope. This task's own
+            // read of the document queues for it.
+            let scope = ScopeId::new(META_DOCUMENT_FAMILY, DOCUMENT);
+            let held = realm.lock_scopes(std::slice::from_ref(&scope)).await;
+            let mut own_read = Box::pin(documents.read(DOCUMENT));
+            let queued = tokio::select! {
+                biased;
+                _ = &mut own_read => false,
+                () = std::future::ready(()) => true,
+            };
+            assert!(queued, "the own read answered while the scope was held");
+
+            // A read from another task of this runtime. It says that it
+            // started and, in the same poll, queues for the scope behind
+            // the own read: when this task runs again, it is queued.
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let _queued_behind = tokio::spawn({
+                let documents = documents.clone();
+                async move {
+                    let _ = started_tx.send(());
+                    documents.read(DOCUMENT).await.map(|_| ())
+                }
+            });
+            started_rx.await.expect("the queued read starts");
+
+            // The scope is let go where it is held, the own read has it and
+            // ends, and this task goes on to its wait without yielding in
+            // between.
+            drop(held);
+            let ended = tokio::select! {
+                biased;
+                read = &mut own_read => Some(read),
+                () = std::future::ready(()) => None,
+            };
+            let read = ended
+                .expect("the own read ends at once when the scope is free")
+                .expect("the own read answers");
+            assert!(read.is_some(), "the own read finds the document");
+            let _ = go_tx.send(());
+            let outside = match wait {
+                Wait::InPlace => report_rx
+                    .recv_timeout(BOUND * 3)
+                    .expect("the thread outside reports"),
+                Wait::Yielding => loop {
+                    match report_rx.try_recv() {
+                        Ok(outside) => break outside,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            panic!("the thread outside ended without a report")
+                        }
+                    }
+                },
+            };
+            let _ = done_tx.send(outside);
+        });
+        let outside = done_rx.recv_timeout(BOUND * 4);
+        runtime.shutdown_background();
+        drop(provider);
+        outside.expect("the row's task reports")
+    }
+
+    fn assert_served(outside: &Outside) {
+        assert!(
+            outside.spare_worker_ran,
+            "the row's runtime had no worker to spare: the row shows nothing"
+        );
+        assert!(
+            outside.served,
+            "a read of the document made on another thread was not served within {BOUND:?} while \
+             the worker whose task ended a read of it waited; the runtime's other worker was idle"
+        );
+    }
+
+    #[test]
+    fn a_read_ended_by_a_task_that_then_waits_leaves_the_scope_to_a_read_on_another_thread() {
+        assert_served(&read_row(Wait::InPlace));
+    }
+
+    #[test]
+    fn a_read_ended_by_a_task_that_then_yields_leaves_the_scope_to_a_read_on_another_thread() {
+        assert_served(&read_row(Wait::Yielding));
+    }
 }

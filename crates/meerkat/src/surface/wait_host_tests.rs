@@ -47,6 +47,8 @@ mod mob_holding_rows;
 mod never_delivered_rows;
 #[path = "wait_host_tests/observed_again_rows.rs"]
 mod observed_again_rows;
+#[path = "wait_host_tests/plain_named_holder_rows.rs"]
+mod plain_named_holder_rows;
 #[path = "wait_host_tests/reserved_runnable_rows.rs"]
 mod reserved_runnable_rows;
 #[path = "wait_host_tests/timer_removal_rows.rs"]
@@ -336,14 +338,33 @@ struct RecordingMobHost {
     /// is answered deferred, as a lane that keeps such a delivery for later
     /// answers it; otherwise it is answered as not this host's identity.
     unheld_lane_defers: AtomicBool,
+    /// While set, this host cannot read the membership of a mob it holds:
+    /// asked which member a name names, it answers that it cannot say now.
+    membership_unread: AtomicBool,
+    /// While set, this host answers which member the id of a holder's
+    /// member owner key names ([`ASKED_KEYING`]). Otherwise it keeps the
+    /// trait's answer, as a host that does not answer the question does,
+    /// and records nothing of it.
+    answers_for_keys: AtomicBool,
+    /// The members this host holds and wakes no holder under, each by its
+    /// mob and its id.
+    no_holders: Mutex<Vec<(String, String)>>,
+    /// While set, the member id this host names for every key it answers a
+    /// member for, whatever id the key holds.
+    keyed_as: Mutex<Option<String>>,
     /// What this host was asked about members' identities, in order:
-    /// whether it holds the mob ([`ASKED_HOLDING`]) and to deliver
-    /// ([`ASKED_DELIVERY`]).
+    /// whether it holds the mob ([`ASKED_HOLDING`]), which member a name
+    /// names ([`ASKED_NAMING`]) and to deliver ([`ASKED_DELIVERY`]).
     asked: Mutex<Vec<&'static str>>,
 }
 
 /// A mob host was asked whether it holds a member's mob.
 const ASKED_HOLDING: &str = "holding";
+/// A mob host was asked which member of a mob a name names.
+const ASKED_NAMING: &str = "naming";
+/// A mob host that answers the question was asked which member of a mob
+/// the id of a holder's member owner key names.
+const ASKED_KEYING: &str = "keying";
 /// A mob host was asked to deliver to a member's identity.
 const ASKED_DELIVERY: &str = "delivery";
 
@@ -383,6 +404,15 @@ impl RecordingMobHost {
         let key = (mob_id.to_string(), member.to_string());
         self.members.lock().expect("members").remove(&key);
         self.retired.lock().expect("retired members").push(key);
+    }
+
+    /// From now on this host wakes no holder under the id `member` of the
+    /// mob `mob_id`, whether or not it holds a member under it.
+    fn wake_no_holder_under(&self, mob_id: &str, member: &str) {
+        self.no_holders
+            .lock()
+            .expect("the members no holder is woken under")
+            .push((mob_id.to_string(), member.to_string()));
     }
 
     /// The current session of the member `binding` names; `None` for a
@@ -482,7 +512,13 @@ impl SurfaceScheduleMobHost for RecordingMobHost {
         };
         let refusal = *self.refuse_with.lock().expect("refusal");
         if let Some(reason) = refusal {
-            return failed("the lane refuses the delivery".to_string(), reason);
+            return failed(
+                format!(
+                    "the lane refuses the delivery to {}/{}",
+                    member.mob_id, member.member
+                ),
+                reason,
+            );
         }
         let key = (member.mob_id, member.member);
         if self.retired.lock().expect("retired members").contains(&key) {
@@ -544,6 +580,78 @@ impl SurfaceScheduleMobHost for RecordingMobHost {
             MobIdentityHolding::HeldHere
         } else {
             MobIdentityHolding::NotHeldHere
+        }
+    }
+
+    /// Which member of a mob this host holds a name names: the member
+    /// enrolled under exactly that name. The stand-in reads a name in one
+    /// way; how a real mob reads one is the mob host's own crate's to test.
+    /// A mob it does not hold is not its to speak of, and while its
+    /// membership cannot be read it says so.
+    async fn member_named(&self, mob_id: &str, name: &str) -> MobMemberNamed {
+        self.asked.lock().expect("asked").push(ASKED_NAMING);
+        if !self
+            .mobs
+            .lock()
+            .expect("mobs")
+            .iter()
+            .any(|mob| mob == mob_id)
+        {
+            return MobMemberNamed::CannotSay;
+        }
+        if self.membership_unread.load(Ordering::SeqCst) {
+            return MobMemberNamed::NotNow;
+        }
+        let key = (mob_id.to_string(), name.to_string());
+        if self.members.lock().expect("members").contains_key(&key) {
+            MobMemberNamed::Member {
+                member_id: name.to_string(),
+            }
+        } else {
+            MobMemberNamed::NoMember
+        }
+    }
+
+    /// Which member of a mob this host holds the id of a holder's member
+    /// owner key names, among the members it wakes as holders, once a row
+    /// has it answer the question: the member enrolled under exactly that
+    /// id, unless the row has it wake no holder under it. Until then it
+    /// keeps the trait's answer and records nothing. A mob it does not hold
+    /// is not its to speak of, and while its membership cannot be read it
+    /// says so.
+    async fn member_keyed(&self, mob_id: &str, member_id: &str) -> MobMemberNamed {
+        if !self.answers_for_keys.load(Ordering::SeqCst) {
+            return MobMemberNamed::CannotSay;
+        }
+        self.asked.lock().expect("asked").push(ASKED_KEYING);
+        if !self
+            .mobs
+            .lock()
+            .expect("mobs")
+            .iter()
+            .any(|mob| mob == mob_id)
+        {
+            return MobMemberNamed::CannotSay;
+        }
+        if self.membership_unread.load(Ordering::SeqCst) {
+            return MobMemberNamed::NotNow;
+        }
+        let key = (mob_id.to_string(), member_id.to_string());
+        let wakes_no_holder = self
+            .no_holders
+            .lock()
+            .expect("the members no holder is woken under")
+            .contains(&key);
+        if wakes_no_holder || !self.members.lock().expect("members").contains_key(&key) {
+            return MobMemberNamed::NoMember;
+        }
+        let named = self
+            .keyed_as
+            .lock()
+            .expect("the id named for every key")
+            .clone();
+        MobMemberNamed::Member {
+            member_id: named.unwrap_or_else(|| member_id.to_string()),
         }
     }
 }

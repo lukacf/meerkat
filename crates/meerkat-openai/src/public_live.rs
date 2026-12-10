@@ -2745,8 +2745,9 @@ struct SessionState {
     /// delegation arrives without any new user transcript in its window.
     last_request: Option<String>,
     /// Provider id of the client delegation created while a user turn was
-    /// open (mid-utterance): the next user turn to finish before another
-    /// client delegation continues that utterance.
+    /// open (mid-utterance): the next user turn with words to finish before
+    /// another client delegation continues that utterance. A user turn
+    /// without words in between is no part of it and leaves the mark.
     continuation_of: Option<String>,
     window: DelegationWindow,
     seen_delegation_ids: HashSet<String>,
@@ -4211,9 +4212,11 @@ impl SessionState {
         let transcript = join_segments(&open.segments);
         self.window.push(open.role, open.window_transcript());
         if open.role == GptLiveTurnRole::User {
-            if let Some(delegation) = self.continuation_of.take()
-                && !transcript.trim().is_empty()
-            {
+            let wordless = transcript.trim().is_empty();
+            // A user turn without words is no part of an utterance: it
+            // continues no delegation and leaves the mark for the next user
+            // turn that carries words.
+            if !wordless && let Some(delegation) = self.continuation_of.take() {
                 self.queued_observations.push_back(
                     GptLiveBrokerObservation::UserTurnContinuesDelegation {
                         turn: GptLiveTurnRef(open.provider_ref.clone()),
@@ -4222,12 +4225,17 @@ impl SessionState {
                     },
                 );
             }
-            let row = GptLiveRepresentedUserTurn {
-                turn: GptLiveTurnRef(open.provider_ref.clone()),
-                transcript: transcript.clone(),
-            };
-            self.window_finished_user_turns.push(row.clone());
-            self.last_user_turn = Some(FinishedUserTurn { rows: vec![row] });
+            // A user turn without words (a transcript delta that carried
+            // none opened it) is no request: a later delegation never
+            // re-presents it, so the last utterance with words stands.
+            if !wordless {
+                let row = GptLiveRepresentedUserTurn {
+                    turn: GptLiveTurnRef(open.provider_ref.clone()),
+                    transcript: transcript.clone(),
+                };
+                self.window_finished_user_turns.push(row.clone());
+                self.last_user_turn = Some(FinishedUserTurn { rows: vec![row] });
+            }
         }
         tracing::info!(
             turn = %open.provider_ref,
@@ -4316,18 +4324,27 @@ impl SessionState {
         // user turn finished since the previous delegation (or, with none,
         // the rows behind the last user utterance), so the canonical commit
         // verifies those rows and appends none.
+        //
+        // An open user turn without words is no row either: a transcript
+        // delta that carried none opened it (the transcriber's lone space
+        // after the model began answering). The delegation still ends it, as
+        // it ends any open user turn, and re-presents the committed user
+        // turns the way a detached delegation does. No fresh turn is
+        // announced, since this one is the channel's open user turn.
         let finished_in_window = std::mem::take(&mut self.window_finished_user_turns);
         // A new client delegation ends any earlier continuation; one taking
         // an open user turn starts its own (the user may still be speaking).
         self.continuation_of = None;
         let (turn_ref, transcript, represented_turns) = match self.open_turn.take() {
-            Some(open) if open.role == GptLiveTurnRole::User => {
+            Some(open)
+                if open.role == GptLiveTurnRole::User
+                    && !join_segments(&open.segments).trim().is_empty() =>
+            {
                 self.continuation_of = Some(reference.0.clone());
                 let transcript = join_segments(&open.segments);
                 (open.provider_ref, transcript, Vec::new())
             }
-            other => {
-                self.open_turn = other;
+            open => {
                 let represented = if finished_in_window.is_empty() {
                     self.last_user_turn
                         .as_ref()
@@ -4341,11 +4358,17 @@ impl SessionState {
                 } else {
                     join_window_chunks(represented.iter().map(|row| row.transcript.as_str()))
                 };
-                (
-                    self.mint_turn(GptLiveTurnRole::User).0,
-                    transcript,
-                    represented,
-                )
+                let turn_ref = match open {
+                    Some(wordless) if wordless.role == GptLiveTurnRole::User => {
+                        self.continuation_of = Some(reference.0.clone());
+                        wordless.provider_ref
+                    }
+                    other => {
+                        self.open_turn = other;
+                        self.mint_turn(GptLiveTurnRole::User).0
+                    }
+                };
+                (turn_ref, transcript, represented)
             }
         };
         tracing::debug!(
@@ -6538,6 +6561,179 @@ mod tests {
                 && &represented_turns[0].turn == tail_turn
                 && represented_turns[0].transcript == " named it"
         ));
+    }
+
+    /// The transcriber can deliver a delta without words (a lone space)
+    /// after the model began answering; it opens a user turn of its own. A
+    /// client delegation created while that turn is open finds no words in
+    /// it: the request is the user turn the model's answer finished, which
+    /// is already a committed row. The delegation re-presents that row under
+    /// the wordless turn, as a delegation that finds no user turn open does
+    /// under a detached one. Joined to the wordless turn's own transcript it
+    /// carried no request, and nothing could be admitted for it.
+    #[test]
+    fn delegation_on_a_wordless_open_user_turn_re_presents_the_finished_user_turn() {
+        let mut state = SessionState::default();
+        state
+            .apply_frame(frame(input_delta("make it Thursday instead")))
+            .unwrap();
+        let started = drain(&mut state);
+        let GptLiveBrokerObservation::TurnStarted {
+            turn: spoken_turn, ..
+        } = &started[0]
+        else {
+            panic!("user turn start");
+        };
+        let spoken_turn = spoken_turn.clone();
+        // The model begins its own answer, which finishes the user's turn.
+        state.apply_frame(frame(output_delta("Sure,"))).unwrap();
+        drain(&mut state);
+        // A delta without words arrives and opens a user turn.
+        state.apply_frame(frame(input_delta(" "))).unwrap();
+        let opened = drain(&mut state);
+        let Some(wordless_turn) = opened.iter().find_map(|observation| match observation {
+            GptLiveBrokerObservation::TurnStarted {
+                turn,
+                role: GptLiveTurnRole::User,
+            } => Some(turn.clone()),
+            _ => None,
+        }) else {
+            panic!("the wordless delta opens a user turn: {opened:?}");
+        };
+        state
+            .apply_frame(frame(delegation_created("dlg_wordless", "client")))
+            .unwrap();
+        let joined = drain(&mut state);
+        assert_eq!(
+            joined.len(),
+            1,
+            "the open turn is the delegation's turn, so no detached turn is announced: {joined:?}"
+        );
+        let GptLiveBrokerObservation::ClientDelegationFinal {
+            turn,
+            transcript,
+            request_transcript,
+            represented_turns,
+            ..
+        } = &joined[0]
+        else {
+            panic!("delegation final: {joined:?}");
+        };
+        assert_eq!(
+            turn, &wordless_turn,
+            "the delegation ends the open user turn"
+        );
+        assert_eq!(
+            transcript, "make it Thursday instead",
+            "the delegation carries the words of the request, never a blank transcript"
+        );
+        assert_eq!(request_transcript, "make it Thursday instead");
+        assert_eq!(
+            represented_turns
+                .iter()
+                .map(|row| (row.turn.clone(), row.transcript.clone()))
+                .collect::<Vec<_>>(),
+            vec![(spoken_turn, "make it Thursday instead".to_owned())],
+            "the finished user turn is re-presented; the wordless turn is no row"
+        );
+        // The delegation was created while a user turn was open, so the next
+        // user turn to finish continues its utterance, as for any open turn.
+        state.apply_frame(frame(output_delta(" on it."))).unwrap();
+        state
+            .apply_frame(frame(input_delta("and invite the whole team")))
+            .unwrap();
+        state.apply_frame(frame(output_delta("Okay."))).unwrap();
+        let later = drain(&mut state);
+        assert!(
+            later.iter().any(|observation| matches!(
+                observation,
+                GptLiveBrokerObservation::UserTurnContinuesDelegation { delegation, transcript, .. }
+                    if delegation.0 == "dlg_wordless" && transcript == "and invite the whole team"
+            )),
+            "{later:?}"
+        );
+    }
+
+    /// A user turn that finished without words is never a delegation's
+    /// request. A detached delegation re-presents the user turns that carry
+    /// words, in its window or behind the last utterance, and leaves the
+    /// wordless one out: re-presented alone it gave the delegation a blank
+    /// transcript, and nothing could be admitted for it.
+    #[test]
+    fn detached_delegation_never_re_presents_a_wordless_user_turn() {
+        let mut state = SessionState::default();
+        state
+            .apply_frame(frame(input_delta("make it Thursday instead")))
+            .unwrap();
+        let started = drain(&mut state);
+        let GptLiveBrokerObservation::TurnStarted {
+            turn: spoken_turn, ..
+        } = &started[0]
+        else {
+            panic!("user turn start");
+        };
+        let spoken_turn = spoken_turn.clone();
+        state.apply_frame(frame(output_delta("Sure,"))).unwrap();
+        // A wordless user turn opens and the model's next words finish it.
+        state.apply_frame(frame(input_delta(" "))).unwrap();
+        state
+            .apply_frame(frame(output_delta(" one moment.")))
+            .unwrap();
+        drain(&mut state);
+        state
+            .apply_frame(frame(delegation_created("dlg_first", "client")))
+            .unwrap();
+        let first = drain(&mut state);
+        let Some(GptLiveBrokerObservation::ClientDelegationFinal {
+            transcript,
+            represented_turns,
+            ..
+        }) = first.last()
+        else {
+            panic!("delegation final: {first:?}");
+        };
+        assert_eq!(transcript, "make it Thursday instead");
+        assert_eq!(
+            represented_turns
+                .iter()
+                .map(|row| (row.turn.clone(), row.transcript.clone()))
+                .collect::<Vec<_>>(),
+            vec![(spoken_turn.clone(), "make it Thursday instead".to_owned())],
+            "only the user turn that carries words is re-presented"
+        );
+
+        // Only a wordless user turn finishes before the next delegation: it
+        // re-presents the previous request, not the wordless turn.
+        state.apply_frame(frame(input_delta(" "))).unwrap();
+        state
+            .apply_frame(frame(output_delta(" Still on it.")))
+            .unwrap();
+        drain(&mut state);
+        state
+            .apply_frame(frame(delegation_created("dlg_second", "client")))
+            .unwrap();
+        let second = drain(&mut state);
+        let Some(GptLiveBrokerObservation::ClientDelegationFinal {
+            transcript,
+            request_transcript,
+            represented_turns,
+            ..
+        }) = second.last()
+        else {
+            panic!("delegation final: {second:?}");
+        };
+        assert_eq!(
+            transcript, "make it Thursday instead",
+            "a delegation never carries a blank transcript"
+        );
+        assert_eq!(request_transcript, "make it Thursday instead");
+        assert_eq!(
+            represented_turns
+                .iter()
+                .map(|row| (row.turn.clone(), row.transcript.clone()))
+                .collect::<Vec<_>>(),
+            vec![(spoken_turn, "make it Thursday instead".to_owned())]
+        );
     }
 
     #[test]
@@ -9857,6 +10053,69 @@ mod tests {
                 if turn.0 == markers[0].0 && transcript == " into notes dot md"
         ));
         // A later user turn is ordinary speech.
+        state.apply_frame(frame(input_delta("and thanks"))).unwrap();
+        state.apply_frame(frame(output_delta(" Sure."))).unwrap();
+        assert!(continuation_markers(&drain(&mut state)).is_empty());
+    }
+
+    /// A user turn without words is no part of an utterance (the
+    /// transcriber's lone space after the model began answering opens one),
+    /// so it is not the rest of a sentence either: the mark a delegation
+    /// created mid-sentence left stays for the next user turn that carries
+    /// words. Taken by the turn without words, the mark was gone, and the
+    /// rest of the sentence finished as an ordinary turn that nothing passed
+    /// on to the delegation's worker.
+    #[test]
+    fn a_user_turn_without_words_leaves_a_delegations_continuation_in_place() {
+        let mut state = SessionState::default();
+        state
+            .apply_frame(frame(input_delta("write a note of two hundred words")))
+            .unwrap();
+        state
+            .apply_frame(frame(delegation_created("dlg_split", "client")))
+            .unwrap();
+        drain(&mut state);
+        // The model begins answering, a delta without words opens a user
+        // turn, and the model's next words finish it.
+        state.apply_frame(frame(output_delta("On it,"))).unwrap();
+        state.apply_frame(frame(input_delta(" "))).unwrap();
+        state
+            .apply_frame(frame(output_delta(" one moment.")))
+            .unwrap();
+        let without_words = drain(&mut state);
+        assert!(
+            continuation_markers(&without_words).is_empty(),
+            "a turn without words continues nothing: {without_words:?}"
+        );
+        // The rest of the sentence arrives, and the model's next words finish
+        // it.
+        state
+            .apply_frame(frame(input_delta(" into notes dot md")))
+            .unwrap();
+        state.apply_frame(frame(output_delta(" Noted."))).unwrap();
+        let observations = drain(&mut state);
+        let markers = continuation_markers(&observations);
+        assert_eq!(
+            markers.len(),
+            1,
+            "the words after the turn without words continue the delegation: {observations:?}"
+        );
+        assert_eq!(markers[0].1, "dlg_split");
+        let marker_at = observations
+            .iter()
+            .position(|o| {
+                matches!(
+                    o,
+                    GptLiveBrokerObservation::UserTurnContinuesDelegation { .. }
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            &observations[marker_at + 1],
+            GptLiveBrokerObservation::TurnFinished { turn, role: GptLiveTurnRole::User, transcript }
+                if turn.0 == markers[0].0 && transcript == " into notes dot md"
+        ));
+        // The continuation is used once: a later user turn is ordinary speech.
         state.apply_frame(frame(input_delta("and thanks"))).unwrap();
         state.apply_frame(frame(output_delta(" Sure."))).unwrap();
         assert!(continuation_markers(&drain(&mut state)).is_empty());

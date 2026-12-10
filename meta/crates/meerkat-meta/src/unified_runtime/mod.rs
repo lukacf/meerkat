@@ -69,6 +69,9 @@ pub type HeldIdentityCompletion = Box<
 >;
 
 pub(crate) mod console_events;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod console_log_retention_tests;
 pub mod cross_mob;
 mod cross_mob_routes;
 pub mod edge_reconcile;
@@ -468,6 +471,10 @@ pub struct UnifiedRuntimeCore {
     bootstrap_phase_observer: std::sync::OnceLock<UnifiedRuntimeBootstrapPhaseObserver>,
     event_log: Option<event_log::EventLogHandle>,
     console_log_store: Arc<dyn ConsoleLogStore>,
+    /// How long the console log keeps the frames retention removes, when
+    /// the host declared it ([`UnifiedRuntime::set_console_log_retention`]).
+    /// None: the log keeps every frame.
+    console_log_retention: Option<crate::console_aggregator::ConsoleLogRetention>,
     console_projection: std::sync::OnceLock<crate::console_aggregator::MetaConsoleAggregator>,
     /// What the builder asked the live doors to be (console voice and/or
     /// the external `meta/live/*` channel) plus the typed inputs retained
@@ -527,6 +534,12 @@ pub struct UnifiedRuntimeCore {
     /// Sole reconnect task. Probes are observations only and are aborted and
     /// joined before the control listener and mob authority shut down.
     remote_host_reconnect_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    /// What the gateway's start found of the trust it is missing, set once
+    /// by the gateway when it became ready and read by `meta/status` and by
+    /// the `/healthz` summary, which counts its entries. A report only:
+    /// nothing reads it to refuse, repair or send anything. Shared, because
+    /// the health route is built before the start reports.
+    start_missing_trust: Arc<std::sync::OnceLock<cross_mob::StartMissingTrust>>,
 
     // Optional ABAC enforcement shared by the console/SSE surfaces.
     access_controller: Option<crate::access::AccessController>,
@@ -609,13 +622,26 @@ pub struct UnifiedRuntimeCore {
     /// The gating owner's state kept in `persistent_metadata`, once the
     /// composition keeps it (`keep_gating_state_in_realm`).
     gating_persistence: tokio::sync::Mutex<Option<GatingPersistence>>,
+    /// The writer of that state, from when the composition keeps it; empty
+    /// in a runtime that keeps its gating state in memory only, and in a
+    /// launch that does not speak for its composition. The gating owner
+    /// hands the ends of its gates over to be told once this writer has
+    /// stored them ([`crate::gating_persistence::EndsToldOnceStored`]).
+    gating_state_writer: crate::gating_persistence::GatingStateWriter,
 }
 
-/// The gating owner's state kept in the realm's metadata store, and the task
-/// that writes it after every gating change.
-struct GatingPersistence {
-    persistence: Arc<crate::gating_persistence::GatingStatePersistence>,
-    task: Option<JoinHandle<()>>,
+/// What the composition does with the gating owner's state, once it was asked
+/// to keep it (`keep_gating_state_in_realm`).
+enum GatingPersistence {
+    /// Kept in the realm's metadata store: the state's writer, and the task
+    /// that writes it after every gating change.
+    Kept {
+        persistence: Arc<crate::gating_persistence::GatingStatePersistence>,
+        task: Option<JoinHandle<()>>,
+    },
+    /// Read from the realm's metadata store and never written: the launch
+    /// does not speak for its composition.
+    ReadOnly,
 }
 
 enum MobEventIngress {
@@ -1107,10 +1133,20 @@ impl UnifiedRuntime {
             )
             .map(|policy| Arc::new(policy) as Arc<dyn EdgeDiscovery>);
         let state_dir_claims = mob_runtime.state_dir_claim_refs();
+        // A candidate launch appends its own audit rows and prunes no page:
+        // the pages are the authoritative launch's.
+        let prunes_the_console_audit = mob_runtime.speaks_for_composition();
         let console_audit = crate::console_audit::ConsoleAuditLog::over(
             Arc::clone(&persistent_metadata),
             crate::console_audit::ConsoleAuditLimits::default(),
         )
+        .map(|log| {
+            if prunes_the_console_audit {
+                log
+            } else {
+                log.pruning_nothing()
+            }
+        })
         .map(Arc::new);
         let console_attention =
             crate::console_replies::ConsoleAttention::over(Arc::clone(&persistent_metadata))
@@ -1120,6 +1156,14 @@ impl UnifiedRuntime {
         // the host's module runtime too: what that keeps under a mob's id is
         // released when a mob is created under the id.
         let console_log_store: Arc<dyn ConsoleLogStore> = Arc::new(InMemoryConsoleLogStore::new());
+        // A launch that does not speak for its composition gives and
+        // records no gating answer: its gating owner is frozen before
+        // anything can reach it. It shows the gating state it is restored
+        // from, where the composition keeps one, and changes none of it.
+        let mut module_runtime = module_runtime;
+        if !mob_runtime.speaks_for_composition() {
+            module_runtime.freeze_gating();
+        }
         let module_runtime = Arc::new(tokio::sync::Mutex::new(module_runtime));
         // The host's record of the register's host facts: a candidate
         // launch declares nothing and writes nothing. The record keeps the
@@ -1166,6 +1210,20 @@ impl UnifiedRuntime {
         // the rows of a mob incarnation that has ended since is asked here,
         // before this load is brought to the image of that read.
         work_register.bring_load(&mob_runtime.handle()).await;
+        // The gating owner hands the ends of its gates over to be told once
+        // the state that records them is written, from when this runtime
+        // keeps that state (`keep_gating_state_in_realm` fills the writer).
+        let gating_state_writer: crate::gating_persistence::GatingStateWriter =
+            Arc::new(std::sync::OnceLock::new());
+        module_runtime
+            .lock()
+            .await
+            .tell_gating_ends_once_stored(Arc::new(
+                crate::gating_persistence::EndsToldOnceStored::new(
+                    Arc::downgrade(&module_runtime),
+                    Arc::clone(&gating_state_writer),
+                ),
+            ));
         Self::assemble(
             UnifiedRuntimeCore {
                 other_mobs,
@@ -1235,6 +1293,7 @@ impl UnifiedRuntime {
                 bootstrap_phase_observer: std::sync::OnceLock::new(),
                 event_log: None,
                 console_log_store,
+                console_log_retention: None,
                 console_projection: std::sync::OnceLock::new(),
                 live_plan: None,
                 live_composition: tokio::sync::OnceCell::new(),
@@ -1252,6 +1311,7 @@ impl UnifiedRuntime {
                 remote_host_lifecycle: std::sync::RwLock::new(None),
                 remote_host_lifecycle_error: std::sync::RwLock::new(None),
                 remote_host_reconnect_task: tokio::sync::Mutex::new(None),
+                start_missing_trust: Arc::new(std::sync::OnceLock::new()),
                 access_controller: None,
                 durable_decisions: crate::durable_decisions::RuntimeDecisions::unavailable(),
                 console_session_fences: crate::auth::session_fence::ConsoleSessionFences::detached(
@@ -1272,6 +1332,7 @@ impl UnifiedRuntime {
                 console_attention,
                 work_register,
                 gating_persistence: tokio::sync::Mutex::new(None),
+                gating_state_writer,
             },
             public_owner,
         )
@@ -1831,14 +1892,47 @@ impl UnifiedRuntime {
     /// Register an observer for gating pending-entry resolutions
     /// (decisions and timeout fallbacks) — the seam the memory steward's
     /// gated promotions commit through (§10.2).
+    ///
+    /// Where this runtime keeps its gating state across restarts, the
+    /// observer is told of the end of a gate once that state, which holds
+    /// the record of the end, is written: from a task of the runtime, after
+    /// the call that ended the gate. One task tells the ends to every
+    /// observer of this runtime, in the order they were decided. While the
+    /// write fails nobody is told; the write is tried again, and the ends
+    /// are told once each, in their order, after the write that succeeds.
+    /// So no observer acts on an end, an approval included, whose record a
+    /// restart would not find, or before an end that was decided before
+    /// it. A runtime that keeps its gating state in memory only tells
+    /// the observer inside the call that ends the gate. So does a launch
+    /// that does not speak for its composition (a candidate): the stored
+    /// state is another launch's, no write of it is made for an observer
+    /// there, and the launch says so in a warning of its census when one is
+    /// registered.
+    ///
+    /// The first observer is also told of the timeouts the launch applied
+    /// when it restored its gating state: that restore runs before any
+    /// observer exists, and its notices are held for this one. They are
+    /// told as every end is: once the state that records them is written
+    /// where the runtime keeps it, and inside this call where it does not.
     pub async fn register_gating_resolution_observer(
         &self,
         observer: Arc<dyn crate::runtime::GatingResolutionObserver>,
     ) {
-        self.module_runtime
-            .lock()
-            .await
-            .register_gating_resolution_observer(observer);
+        if !self.speaks_for_composition() {
+            tracing::warn!(
+                "candidate launch census: an observer of the ends of gating requests is \
+                 registered; no write of the gating state is made for it in this launch, \
+                 before it is told or afterwards"
+            );
+        }
+        let due = {
+            let mut owner = self.module_runtime.lock().await;
+            owner.register_gating_resolution_observer(observer);
+            owner.gating_notices_due()
+        };
+        // Delivered after the owner's lock is released: an observer may
+        // take other owners.
+        due.deliver();
     }
 
     /// Test builds only: how many gating-resolution observers are
@@ -2992,6 +3086,57 @@ impl UnifiedRuntime {
         // The console schedules' send path holds the replaced projection;
         // the next console router build installs one over the new store.
         self.console_schedule_doors.clear();
+    }
+
+    /// The retention this runtime declares for its console log, if any.
+    pub fn console_log_retention(&self) -> Option<crate::console_aggregator::ConsoleLogRetention> {
+        self.console_log_retention
+    }
+
+    /// Declare how long this runtime's console log keeps the frames
+    /// retention removes (see
+    /// [`ConsoleLogRetention`](crate::console_aggregator::ConsoleLogRetention)):
+    /// the console projection removes older removable frames from the old
+    /// end of the log, at its start and then every hour. A runtime that
+    /// declares none keeps every frame. A candidate launch removes nothing:
+    /// it reads the old end of the log once and logs how many frames the
+    /// first step of the authoritative launch's run will remove.
+    ///
+    /// Refused when the console log store the runtime holds cannot remove
+    /// frames by age
+    /// ([`ConsoleLogStore::supports_removal_by_age`]), and when the console
+    /// projection is built and declares another retention. A host that sets
+    /// its own console log store ([`Self::set_console_log_store`]) sets it
+    /// first: a store set afterwards that cannot remove frames by age leaves
+    /// the declaration without effect, which the runtime logs as an error
+    /// when it builds the console projection.
+    pub fn set_console_log_retention(
+        &mut self,
+        retention: crate::console_aggregator::ConsoleLogRetention,
+    ) -> crate::console_aggregator::ConsoleLogResult<()> {
+        if !self.console_log_store.supports_removal_by_age() {
+            return Err(std::io::Error::other(
+                "the console log store does not remove frames by age: a retention cannot be \
+                 declared over it",
+            )
+            .into());
+        }
+        if let Some(projection) = self.console_projection.get() {
+            projection.declare_log_retention(retention, self.console_log_retention_mode())?;
+            projection.spawn_log_retention_runs();
+        }
+        self.console_log_retention = Some(retention);
+        Ok(())
+    }
+
+    /// Whether this launch's retention runs remove: a candidate launch
+    /// counts and removes nothing.
+    fn console_log_retention_mode(&self) -> crate::console_aggregator::ConsoleLogRetentionMode {
+        if self.speaks_for_composition() {
+            crate::console_aggregator::ConsoleLogRetentionMode::Remove
+        } else {
+            crate::console_aggregator::ConsoleLogRetentionMode::CensusOnly
+        }
     }
 
     /// Query structural mob events from the meerkat ledger.
@@ -5901,17 +6046,20 @@ async fn run_mob_events_subscription_since(
         },
     };
 
-    // A launch that does not speak for its composition installs no follower
-    // of the ends of private members: once it has only held one, it writes
-    // the cursor no further, so the launch that does speak is shown that
-    // event again at its next start.
-    let mut cursor_kept_for_a_held_end = false;
+    // A launch that does not speak for its composition (a candidate) is
+    // shown the mob's events and moves nothing with them in the metadata
+    // store, which is the store of the launch that does. It writes its
+    // event cursor for none of them, so that launch is shown each of them
+    // at its next start: the end of a member private to a person, which a
+    // candidate only holds, among them. And it releases no idle-retire
+    // opt-in: that launch's own pump releases it when it is shown the event.
+    let mut cursor_left_logged = false;
     while let Some(event) = subscription.event_rx.recv().await {
         let envelope = store.project_mob_event(&event).await;
         // Idle-retire opt-ins follow the members they were set for: a
         // retirement from ANY surface (hand retire, operator retire, reset,
         // destroy) releases the opt-in bound to exactly the retired session.
-        if let Some(overrides) = idle_retire_overrides.as_ref() {
+        if speaks_for_composition && let Some(overrides) = idle_retire_overrides.as_ref() {
             overrides.observe_mob_event(&mob_id, &event).await;
         }
         // The end of a member's seat asks the carrier of work orders
@@ -5922,20 +6070,20 @@ async fn run_mob_events_subscription_since(
         // held for the composition's follower, before the cursor moves past
         // the event: a durable cursor shows the event again after a stop in
         // between.
-        let held = private_owners
+        let _held = private_owners
             .observe_mob_event_since(&handle, &event, &admitted_at_start)
             .await;
-        if held && !speaks_for_composition && !cursor_kept_for_a_held_end {
-            cursor_kept_for_a_held_end = true;
-            tracing::info!(
-                mob_id = %mob_id,
-                cursor = envelope.cursor,
-                "mob_events subscription: this launch does not speak for its composition and \
-                 follows no end of a member private to a person; its cursor stays before the \
-                 first such end"
-            );
-        }
-        if cursor_kept_for_a_held_end {
+        if !speaks_for_composition {
+            if !cursor_left_logged {
+                cursor_left_logged = true;
+                tracing::warn!(
+                    mob_id = %mob_id,
+                    cursor = envelope.cursor,
+                    "candidate launch census: the mob event cursor is not written; the events \
+                     this launch is shown, from this one on, are shown again to the \
+                     authoritative launch at its next start"
+                );
+            }
             continue;
         }
         if let Err(err) = persistent_metadata

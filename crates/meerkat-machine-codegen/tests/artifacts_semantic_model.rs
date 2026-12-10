@@ -642,17 +642,17 @@ fn tool_filter_domain(operator: &str, name_sets: &[&str]) -> String {
         .flat_map(|variant| {
             name_sets
                 .iter()
-                .map(move |names| format!("[tag |-> \"{variant}\", names |-> {names}]"))
+                .map(move |names| { let marker = if variant == "Allow" { "416c6c6f77" } else { "44656e79" }; format!("[__meerkat_enum_variant_{marker} |-> TRUE, tag |-> \"{variant}\", names |-> {names}]") })
         })
         .collect::<Vec<_>>();
     format!(
-        "{operator} == {{[tag |-> \"All\"], {}}}",
+        "{operator} == {{[__meerkat_enum_variant_416c6c |-> TRUE, tag |-> \"All\"], {}}}",
         structural_samples.join(", ")
     )
 }
 
 fn tool_filter_unit_domain(operator: &str) -> String {
-    format!("{operator} == {{[tag |-> \"All\"]}}")
+    format!("{operator} == {{[__meerkat_enum_variant_416c6c |-> TRUE, tag |-> \"All\"]}}")
 }
 
 #[test]

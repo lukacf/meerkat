@@ -1,11 +1,15 @@
 //! IO task for handling incoming connections.
 //!
 //! Each incoming connection spawns an IO task that:
-//! 1. Reads envelope (with length-prefix framing)
-//! 2. Verifies signature (optional)
-//! 3. Runs ingress admission through the inbox seam
-//! 4. If admitted: sends Ack (unless it's an Ack or Response)
-//! 5. Closes connection (or keeps alive)
+//! 1. Reads one frame (with length-prefix framing)
+//! 2. Where peers are authenticated: checks the frame's signature, then asks
+//!    the inbox seam whether the sender's envelope is taken at all, both
+//!    from the frame's header, before anything in the frame is decoded into
+//!    a typed form
+//! 3. Decodes the envelope
+//! 4. Runs ingress admission through the inbox seam
+//! 5. If admitted: sends Ack (unless it's an Ack or Response)
+//! 6. Closes connection (or keeps alive)
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,9 +24,9 @@ use crate::identity::{Keypair, PubKey, Signature};
 use crate::inbox::{DropReason, InboxSender};
 use crate::signed_extras::SignedKindExtras;
 use crate::transport::TransportError;
-use crate::transport::codec::EnvelopeFrame;
+use crate::transport::codec::{EnvelopeFrame, RawFrameCodec, ReceivedFrame, VerifiedEnvelope};
 use crate::transport::send_status_frame::{
-    PeerFrame, PeerFrameCodec, ReceivedSendStatusFrame, SendStatusBody, SendStatusFrame,
+    SendStatusBody, SendStatusFrame, UncheckedFrame, decode_unchecked_frame,
 };
 use crate::types::{Envelope, MessageKind};
 
@@ -139,6 +143,108 @@ fn refusal_for_drop(reason: DropReason) -> IoTaskError {
     }
 }
 
+/// The refusal of a frame that this listener cannot decode, said without a
+/// decode attempt.
+fn undecodable(what: &'static str) -> IoTaskError {
+    IoTaskError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("CBOR decode error: {what}"),
+    ))
+}
+
+/// A decoded envelope with what its connection read beside it.
+struct DecodedEnvelope {
+    envelope: Envelope,
+    /// The delivery marks of a peer message; every admission of the envelope
+    /// carries the same marks.
+    message_marks: PeerMessageMarks,
+    /// What an acknowledgement names as taken: the marks this receiver read
+    /// from the verified frame. A mark that did not read is not among them.
+    took: Option<Vec<PeerMessageMember>>,
+}
+
+impl DecodedEnvelope {
+    /// The envelope of a frame whose signature was checked. The delivery
+    /// marks of a peer message ride as signed entries of the kind's map
+    /// beside its typed members, and are read only from such a frame.
+    fn verified(frame: EnvelopeFrame) -> Self {
+        let message_marks = SignedKindExtras::of_received(&frame).marks;
+        Self::with_marks(frame.envelope, message_marks)
+    }
+
+    /// The envelope of a listener that does not authenticate its peers: it
+    /// reads no marks.
+    fn unverified(frame: EnvelopeFrame) -> Self {
+        Self::with_marks(frame.envelope, PeerMessageMarks::default())
+    }
+
+    fn with_marks(envelope: Envelope, message_marks: PeerMessageMarks) -> Self {
+        let took = PeerMessageMember::taken(&message_marks);
+        Self {
+            envelope,
+            message_marks,
+            took,
+        }
+    }
+}
+
+/// An envelope as its connection holds it before its first admission.
+enum ArrivedEnvelope {
+    /// Its signature held and nothing of it is decoded yet: a listener that
+    /// authenticates its peers.
+    Verified(VerifiedEnvelope),
+    /// Decoded at once: a listener that makes no check.
+    Decoded(DecodedEnvelope),
+}
+
+impl ArrivedEnvelope {
+    /// The key the envelope names as its sender and the key it is addressed
+    /// to.
+    fn sender_and_addressee(&self) -> (PubKey, PubKey) {
+        match self {
+            Self::Verified(verified) => (verified.header().from, verified.header().to),
+            Self::Decoded(decoded) => (decoded.envelope.from, decoded.envelope.to),
+        }
+    }
+
+    /// The refusal of an envelope that is not decoded yet, judged from its
+    /// verified header: no identity has the addressed key, or the addressed
+    /// identity's inbox refuses the sender's envelope before it is decoded
+    /// ([`InboxSender::refusal_before_decode`]). `None`: the envelope is to
+    /// be decoded and admitted, or it is decoded already.
+    fn refusal_before_decode<R>(&self, resolve: &R) -> Option<IoTaskError>
+    where
+        R: Fn(&PubKey) -> Option<ResolvedInboundIdentity>,
+    {
+        let Self::Verified(verified) = self else {
+            return None;
+        };
+        let header = verified.header();
+        let Some(kind) = header.kind_type() else {
+            return Some(undecodable("the envelope's kind is none this build reads"));
+        };
+        let Some((_, inbox_sender)) = resolve(&header.to) else {
+            return Some(IoTaskError::Misaddressed {
+                envelope_id: header.id,
+            });
+        };
+        inbox_sender
+            .refusal_before_decode(&header.from, kind, header.request_intent())
+            .map(refusal_for_drop)
+    }
+
+    /// The envelope in its typed form, decoded now if it was not yet.
+    fn decoded(self) -> Result<DecodedEnvelope, IoTaskError> {
+        match self {
+            Self::Verified(verified) => verified
+                .decode()
+                .map(DecodedEnvelope::verified)
+                .map_err(IoTaskError::Io),
+            Self::Decoded(decoded) => Ok(decoded),
+        }
+    }
+}
+
 /// One admission of one verified envelope: the recipient gate, then the
 /// inbox seam. Returns what the sender is still owed, or the typed refusal.
 ///
@@ -220,8 +326,12 @@ async fn admit_once(
 ///
 /// A member host answers at a placed member's key before the controller has
 /// installed the trust rows of that member's wired peers. The envelope is
-/// first admitted as on any listener, so whatever is taken today is taken at
-/// once. When it is refused and the addressed identity does not hold the
+/// first judged as on any listener, so whatever is taken today is taken at
+/// once. The first judgement of an envelope its addressed identity's inbox
+/// refuses before it is decoded (no identity has the key, or the inbox does
+/// not take that sender's envelope) is made from the verified header, and
+/// the envelope stays undecoded; any other envelope is decoded and admitted.
+/// When the envelope is refused and the addressed identity does not hold the
 /// sender's trust row (or no identity has the key), the refusal is not
 /// written while the registry's span is open: the connection waits. When the
 /// span ends first, the first refusal stands, exactly as it would have been
@@ -231,10 +341,10 @@ async fn admit_once(
 /// When the sender's row is in, what follows depends on what the first
 /// refusal judged. A refusal that judged only the address or the sender's
 /// trust row (no identity had the key, or the identity did not trust the
-/// sender) is followed by one more admission, and the envelope is answered.
-/// Any other refusal (a full or closed inbox, a classification or durable
-/// rejection) stands as first judged and is written at once: such an
-/// envelope is never admitted twice.
+/// sender) is followed by one admission, of the envelope decoded then if it
+/// was not yet, and the envelope is answered. Any other refusal (a full or
+/// closed inbox, a classification or durable rejection) stands as first
+/// judged and is written at once: such an envelope is never admitted twice.
 ///
 /// `sender_gone` resolves when the sender closes its side or writes again.
 /// A sender that left has read that its envelope was not acknowledged. Once
@@ -252,20 +362,19 @@ async fn admit_once(
 /// never kept: its refusal is written at once. Outside a span nothing waits.
 async fn admit_while_rows_are_owed<R, G>(
     registry: &crate::host_acceptor::HostAcceptorIdentityRegistry,
-    envelope: &Envelope,
+    mut arrived: ArrivedEnvelope,
     require_peer_auth: bool,
     observed_tcp_source: Option<SocketAddr>,
-    message_marks: &PeerMessageMarks,
     resolve: &R,
     sender_gone: G,
-) -> Result<AckOwed, IoTaskError>
+) -> Result<(DecodedEnvelope, AckOwed), IoTaskError>
 where
     R: Fn(&PubKey) -> Option<ResolvedInboundIdentity>,
     G: Future,
 {
-    let trusting_recipient = || {
-        resolve(&envelope.to).filter(|(_, inbox_sender)| inbox_sender.trusts_sender(&envelope.from))
-    };
+    let (from, to) = arrived.sender_and_addressee();
+    let trusting_recipient =
+        || resolve(&to).filter(|(_, inbox_sender)| inbox_sender.trusts_sender(&from));
 
     // Armed before the first read of the trust store, so a row that lands
     // between a read and the wait still wakes this connection.
@@ -274,17 +383,26 @@ where
     wake.as_mut().enable();
     tokio::pin!(sender_gone);
 
-    let refusal = match admit_once(
-        envelope,
-        require_peer_auth,
-        observed_tcp_source,
-        message_marks,
-        resolve(&envelope.to),
-    )
-    .await
-    {
-        Ok(owed) => return Ok(owed),
-        Err(refusal) => refusal,
+    let refusal = match arrived.refusal_before_decode(resolve) {
+        Some(refusal) => refusal,
+        None => {
+            let decoded = arrived.decoded()?;
+            match admit_once(
+                &decoded.envelope,
+                require_peer_auth,
+                observed_tcp_source,
+                &decoded.message_marks,
+                resolve(&to),
+            )
+            .await
+            {
+                Ok(owed) => return Ok((decoded, owed)),
+                Err(refusal) => {
+                    arrived = ArrivedEnvelope::Decoded(decoded);
+                    refusal
+                }
+            }
+        }
     };
     let judged_only_address_or_trust = matches!(
         refusal,
@@ -303,14 +421,16 @@ where
             if sender_gone.as_mut().now_or_never().is_some() {
                 return Err(refusal);
             }
-            return admit_once(
-                envelope,
+            let decoded = arrived.decoded()?;
+            let owed = admit_once(
+                &decoded.envelope,
                 require_peer_auth,
                 observed_tcp_source,
-                message_marks,
+                &decoded.message_marks,
                 Some(recipient),
             )
-            .await;
+            .await?;
+            return Ok((decoded, owed));
         }
         let Some(span_end) = registry.rows_owed_until() else {
             return Err(refusal);
@@ -330,8 +450,16 @@ where
 }
 
 /// Shared per-connection body, parameterized by recipient-identity
-/// resolution. Order is identical to the pre-demux single-identity handler:
-/// frame read, signature verify, identity gate, inbox admission, ack.
+/// resolution.
+///
+/// A listener that authenticates its peers checks a frame before it decodes
+/// it. The frame's header is read from its CBOR tree; the signature is
+/// checked over that tree; the addressed identity's inbox is asked whether
+/// it takes that sender's envelope at all; and only then is the envelope
+/// decoded into its typed form and admitted. A frame that fails a check is
+/// refused undecoded. A listener that does not authenticate its peers has
+/// nothing to check and decodes the frame at once: frame read, identity
+/// gate, inbox admission, ack.
 ///
 /// `rows_owed` is the host acceptor's registry on the demux path and `None`
 /// on a single-identity listener, where nothing ever waits.
@@ -348,17 +476,10 @@ where
 {
     let mut framed = Framed::new(
         stream,
-        PeerFrameCodec::new(crate::transport::MAX_PAYLOAD_SIZE),
+        RawFrameCodec::new(crate::transport::MAX_PAYLOAD_SIZE),
     );
-    let frame = match framed.next().await {
-        Some(Ok(PeerFrame::Envelope(frame))) => frame,
-        // A send status read is not an envelope. It is answered here, on
-        // its own connection, and never reaches the inbox seam.
-        Some(Ok(PeerFrame::SendStatus(received))) => {
-            let reply = answer_send_status_frame(received, require_peer_auth, resolve).await?;
-            framed.send(reply).await?;
-            return Ok(());
-        }
+    let raw = match framed.next().await {
+        Some(Ok(raw)) => raw,
         Some(Err(err)) => return Err(IoTaskError::Io(err)),
         None => {
             return Err(IoTaskError::Io(std::io::Error::new(
@@ -368,33 +489,49 @@ where
         }
     };
 
-    // Verify signature (when peer auth is enabled), over the frame as
-    // received: a signed field this build does not know is still covered.
-    //
-    // A rejected envelope is a *failed* admission, not successful handling.
-    // Return a typed auth/address fault (mirroring the `IngressDropped` arm
-    // below) so the listener's `Err -> warn` arm records the rejection fact
-    // rather than treating the silent `Ok(())` as a clean connection.
-    if require_peer_auth && !frame.verify_signature() {
-        return Err(IoTaskError::InvalidSignature {
-            envelope_id: frame.envelope.id,
-        });
-    }
-    // The delivery marks of a peer message ride as signed entries of the
-    // kind's map beside its typed members. They are read only from a frame
-    // whose signature was just checked, so a listener that does not
-    // authenticate its peers reads none.
-    let message_marks = if require_peer_auth {
-        SignedKindExtras::of_received(&frame).marks
+    let arrived = if require_peer_auth {
+        let received = ReceivedFrame::read(raw).map_err(IoTaskError::Io)?;
+        let Some(header) = received.envelope_header() else {
+            // A send status read is not an envelope. It is answered here, on
+            // its own connection, and never reaches the inbox seam.
+            let reply = answer_verified_send_status(received, &resolve).await?;
+            framed.send(reply).await?;
+            return Ok(());
+        };
+        // Verify signature, over the frame as received: a signed field this
+        // build does not know is still covered.
+        //
+        // A rejected envelope is a *failed* admission, not successful
+        // handling. Return a typed auth/address fault (mirroring the
+        // `IngressDropped` arm below) so the listener's `Err -> warn` arm
+        // records the rejection fact rather than treating the silent
+        // `Ok(())` as a clean connection.
+        let envelope_id = header.id;
+        let Some(verified) = received.verify_envelope(header) else {
+            return Err(IoTaskError::InvalidSignature { envelope_id });
+        };
+        if verified.header().kind_type().is_none() {
+            return Err(undecodable("the envelope's kind is none this build reads"));
+        }
+        ArrivedEnvelope::Verified(verified)
     } else {
-        PeerMessageMarks::default()
+        match decode_unchecked_frame(raw).map_err(IoTaskError::Io)? {
+            UncheckedFrame::Envelope(frame) => {
+                ArrivedEnvelope::Decoded(DecodedEnvelope::unverified(frame))
+            }
+            UncheckedFrame::SendStatus(question) => {
+                // A send status read is not an envelope. It is answered
+                // here, on its own connection, and never reaches the inbox
+                // seam.
+                let resolved = resolve(&question.to);
+                let reply = answer_send_status_frame(question, require_peer_auth, resolved).await?;
+                framed.send(reply).await?;
+                return Ok(());
+            }
+        }
     };
-    // What an acknowledgement names as taken: the marks this receiver read
-    // from the verified frame. A mark that did not read is not among them.
-    let took = PeerMessageMember::taken(&message_marks);
-    let envelope = frame.envelope;
 
-    let owed = match rows_owed {
+    let (decoded, owed) = match rows_owed {
         Some(registry) => {
             // One envelope per connection: anything the sender does on it
             // from here on (it closes, or writes again) means it no longer
@@ -402,28 +539,34 @@ where
             let sender_gone = framed.next();
             admit_while_rows_are_owed(
                 registry,
-                &envelope,
+                arrived,
                 require_peer_auth,
                 observed_tcp_source,
-                &message_marks,
                 &resolve,
                 sender_gone,
             )
-            .await
+            .await?
         }
         None => {
-            admit_once(
-                &envelope,
+            if let Some(refusal) = arrived.refusal_before_decode(&resolve) {
+                return Err(refusal);
+            }
+            let decoded = arrived.decoded()?;
+            let owed = admit_once(
+                &decoded.envelope,
                 require_peer_auth,
                 observed_tcp_source,
-                &message_marks,
-                resolve(&envelope.to),
+                &decoded.message_marks,
+                resolve(&decoded.envelope.to),
             )
-            .await
+            .await?;
+            (decoded, owed)
         }
-    }?;
+    };
     if let Some(keypair) = owed {
-        framed.send(create_ack(&envelope, &keypair, took)).await?;
+        framed
+            .send(create_ack(&decoded.envelope, &keypair, decoded.took))
+            .await?;
     }
     Ok(())
 }
@@ -481,32 +624,61 @@ fn create_ack(
     }
 }
 
-/// Answer one frame of a send status read, from the runtime's input rows.
+/// Answer one frame of a send status read on a listener that authenticates
+/// its peers.
 ///
-/// The frame gets the checks an envelope gets, in the same order: its
-/// signature (under peer auth), then the identity it is addressed to. A
-/// question is answered with one signed frame for the same connection.
+/// The frame gets the checks an envelope gets, in the same order, each
+/// before the frame is decoded: its signature, the identity it is addressed
+/// to, then whether that identity answers the asker at all. Only a frame
+/// that passed all three is decoded and answered
+/// ([`answer_send_status_frame`]).
+async fn answer_verified_send_status<R>(
+    received: ReceivedFrame,
+    resolve: &R,
+) -> Result<SendStatusFrame, IoTaskError>
+where
+    R: Fn(&PubKey) -> Option<ResolvedInboundIdentity>,
+{
+    let Some(header) = received.send_status_header() else {
+        return Err(undecodable(
+            "neither an envelope nor a frame of a send status read",
+        ));
+    };
+    let frame_id = header.id;
+    let Some(verified) = received.verify_send_status(header) else {
+        return Err(IoTaskError::InvalidSignature {
+            envelope_id: frame_id,
+        });
+    };
+    let header = verified.header();
+    let Some(resolved) = resolve(&header.to) else {
+        return Err(IoTaskError::Misaddressed {
+            envelope_id: frame_id,
+        });
+    };
+    if !resolved.1.answers_send_status_of(&header.from, true) {
+        return Err(IoTaskError::IngressDropped(DropReason::UntrustedSender));
+    }
+    let question = verified.decode().map_err(IoTaskError::Io)?;
+    answer_send_status_frame(question, true, Some(resolved)).await
+}
+
+/// Answer one decoded frame of a send status read, from the runtime's input
+/// rows. `resolved` is the identity the frame is addressed to.
+///
+/// A question is answered with one signed frame for the same connection.
 /// Nothing reaches the inbox seam: nothing is admitted, queued or
 /// acknowledged. An asker this identity does not answer (untrusted under
 /// peer auth, or the inbox has left) gets no frame, as for any refused
 /// ingress. An answer is only ever read by the asker on the connection that
 /// carried its question; one that arrives as a frame of its own answers
 /// nothing.
-async fn answer_send_status_frame<R>(
-    received: ReceivedSendStatusFrame,
+async fn answer_send_status_frame(
+    question: SendStatusFrame,
     require_peer_auth: bool,
-    resolve: R,
-) -> Result<SendStatusFrame, IoTaskError>
-where
-    R: FnOnce(&PubKey) -> Option<ResolvedInboundIdentity>,
-{
-    if require_peer_auth && !received.verify_signature() {
-        return Err(IoTaskError::InvalidSignature {
-            envelope_id: received.frame.id,
-        });
-    }
-    let question = received.frame;
-    let Some((keypair, inbox_sender)) = resolve(&question.to) else {
+    resolved: Option<ResolvedInboundIdentity>,
+) -> Result<SendStatusFrame, IoTaskError> {
+    let Some((keypair, inbox_sender)) = resolved else {
         return Err(IoTaskError::Misaddressed {
             envelope_id: question.id,
         });
@@ -577,7 +749,11 @@ impl IoTaskError {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     #[cfg(feature = "workspace-tests")]
+    mod kept_close_rows;
+    #[cfg(feature = "workspace-tests")]
     mod marks_rows;
+    #[cfg(feature = "workspace-tests")]
+    mod order_rows;
 
     use super::*;
     use crate::classify::test_support;

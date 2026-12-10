@@ -1,0 +1,11 @@
+# Workflow lint fixture: a job passes a reusable workflow an input the
+# called workflow does not declare (`mod` for `mode`).
+# Expected finding: input "mod" is not defined in the reusable workflow.
+name: Unknown input to a reusable workflow
+on:
+  workflow_dispatch: {}
+jobs:
+  call:
+    uses: ./scripts/tests/fixtures/workflow-lint/support/reusable-workflow.yml
+    with:
+      mod: cold

@@ -663,6 +663,7 @@ mod tests {
         async fn append_creation(
             &self,
             event: NewMobEvent,
+            owner_binding: Option<NewMobEvent>,
             incarnation: meerkat_core::service::MobIncarnationId,
             provenance: &crate::MobProvenance,
         ) -> Result<MobEvent, MobStoreError> {
@@ -672,9 +673,12 @@ mod tests {
                 &mut events,
                 &mut creation,
                 event,
+                owner_binding,
+                0,
                 incarnation,
                 provenance,
             )
+            .map(|(stored, _owner_binding)| stored)
         }
 
         async fn assign_legacy_incarnation(

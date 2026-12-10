@@ -1413,6 +1413,14 @@
         "sources": [
           "tests/integration/tests/e2e_fast_lane.rs"
         ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "tests/integration/tests/host_council_ceiling.rs"
+        ]
       }
     ],
     "crates/meerkat-mob/src/": [
@@ -1454,6 +1462,16 @@
         ]
       }
     ],
+    "crates/meerkat-mob/tests/forked_participant_host_ceiling.rs": [
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "tests/integration/tests/host_council_ceiling.rs"
+        ]
+      }
+    ],
     "crates/meerkat-mob/tests/support/live_plane.rs": [
       {
         "package": "meerkat-integration-tests",
@@ -1471,6 +1489,14 @@
         "scope": "target",
         "sources": [
           "tests/integration/tests/e2e_fast_lane.rs"
+        ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "crates/meerkat-mob/tests/forked_participant_host_ceiling.rs"
         ]
       }
     ],
@@ -1493,6 +1519,14 @@
       {
         "package": "meerkat-integration-tests",
         "target": "test:e2e_fast_lane",
+        "scope": "target",
+        "sources": [
+          "crates/meerkat-mob/tests/support/shared.rs"
+        ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
         "scope": "target",
         "sources": [
           "crates/meerkat-mob/tests/support/shared.rs"
@@ -2822,8 +2856,13 @@
         "scope": "target",
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
           "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_playback_overlap",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
           "live_context_deferral_tlc_requires_every_phase",
+          "live_context_deferral_tlc_requires_playback_replay",
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
@@ -2867,8 +2906,13 @@
         "scope": "target",
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
           "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_playback_overlap",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
           "live_context_deferral_tlc_requires_every_phase",
+          "live_context_deferral_tlc_requires_playback_replay",
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
@@ -2899,8 +2943,13 @@
         "scope": "target",
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
           "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_playback_overlap",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
           "live_context_deferral_tlc_requires_every_phase",
+          "live_context_deferral_tlc_requires_playback_replay",
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
           "recovery_cancellation_profile_preserves_model_and_requires_scenario_successors",
@@ -2942,8 +2991,13 @@
         "scope": "target",
         "tests": [
           "live_context_deferral_profile_preserves_model_and_invariants",
+          "live_context_deferral_tlc_detects_close_replay_overlap",
           "live_context_deferral_tlc_detects_missing_conversation_start",
+          "live_context_deferral_tlc_detects_playback_overlap",
+          "live_context_deferral_tlc_detects_unscoped_binding",
+          "live_context_deferral_tlc_requires_delivered_replay",
           "live_context_deferral_tlc_requires_every_phase",
+          "live_context_deferral_tlc_requires_playback_replay",
           "output_paths_land_under_canonical_specs_dirs",
           "image_terminal_profile_preserves_model_and_requires_all_classifications",
           "image_terminal_tlc_controls",
@@ -2975,14 +3029,44 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_completion_custody_tlc_covers_every_required_action",
+          "mob_placed_completion_custody_tlc_detects_pending_replay_overlap",
+          "mob_placed_completion_custody_tlc_requires_cancel_replay",
+          "mob_placed_completion_custody_tlc_requires_partition_preservation",
+          "mob_placed_completion_custody_tlc_requires_sequence_preservation",
+          "mob_placed_completion_custody_tlc_requires_terminal_recovery",
+          "mob_placed_kickoff_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_kickoff_custody_tlc_covers_every_required_action",
+          "mob_placed_kickoff_custody_tlc_detects_cancelled_starting_overlap",
+          "mob_placed_kickoff_custody_tlc_detects_weakened_cancellation_guard",
+          "mob_placed_kickoff_custody_tlc_replays_host_outcomes_after_cancellation",
+          "mob_placed_kickoff_custody_tlc_requires_after_cancellation_replay",
+          "mob_placed_kickoff_custody_tlc_requires_partition_preservation",
+          "mob_placed_kickoff_custody_tlc_requires_retained_input_binding",
+          "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
+          "mob_remote_turn_custody_tlc_covers_every_required_action",
+          "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
+          "mob_remote_turn_custody_tlc_replays_both_committed_and_resolved",
+          "mob_remote_turn_custody_tlc_requires_partition_preservation",
+          "mob_remote_turn_custody_tlc_requires_resolve_replay",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/mob_remote_turn_custody.rs",
+          "crates/xtask/src/machines/submit_rejection.rs",
+          "crates/xtask/src/machines/mob_placed_completion_custody.rs",
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -2992,14 +3076,44 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_completion_custody_tlc_covers_every_required_action",
+          "mob_placed_completion_custody_tlc_detects_pending_replay_overlap",
+          "mob_placed_completion_custody_tlc_requires_cancel_replay",
+          "mob_placed_completion_custody_tlc_requires_partition_preservation",
+          "mob_placed_completion_custody_tlc_requires_sequence_preservation",
+          "mob_placed_completion_custody_tlc_requires_terminal_recovery",
+          "mob_placed_kickoff_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_kickoff_custody_tlc_covers_every_required_action",
+          "mob_placed_kickoff_custody_tlc_detects_cancelled_starting_overlap",
+          "mob_placed_kickoff_custody_tlc_detects_weakened_cancellation_guard",
+          "mob_placed_kickoff_custody_tlc_replays_host_outcomes_after_cancellation",
+          "mob_placed_kickoff_custody_tlc_requires_after_cancellation_replay",
+          "mob_placed_kickoff_custody_tlc_requires_partition_preservation",
+          "mob_placed_kickoff_custody_tlc_requires_retained_input_binding",
+          "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
+          "mob_remote_turn_custody_tlc_covers_every_required_action",
+          "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
+          "mob_remote_turn_custody_tlc_replays_both_committed_and_resolved",
+          "mob_remote_turn_custody_tlc_requires_partition_preservation",
+          "mob_remote_turn_custody_tlc_requires_resolve_replay",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/mob_remote_turn_custody.rs",
+          "crates/xtask/src/machines/submit_rejection.rs",
+          "crates/xtask/src/machines/mob_placed_completion_custody.rs",
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -3009,14 +3123,44 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_completion_custody_tlc_covers_every_required_action",
+          "mob_placed_completion_custody_tlc_detects_pending_replay_overlap",
+          "mob_placed_completion_custody_tlc_requires_cancel_replay",
+          "mob_placed_completion_custody_tlc_requires_partition_preservation",
+          "mob_placed_completion_custody_tlc_requires_sequence_preservation",
+          "mob_placed_completion_custody_tlc_requires_terminal_recovery",
+          "mob_placed_kickoff_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_kickoff_custody_tlc_covers_every_required_action",
+          "mob_placed_kickoff_custody_tlc_detects_cancelled_starting_overlap",
+          "mob_placed_kickoff_custody_tlc_detects_weakened_cancellation_guard",
+          "mob_placed_kickoff_custody_tlc_replays_host_outcomes_after_cancellation",
+          "mob_placed_kickoff_custody_tlc_requires_after_cancellation_replay",
+          "mob_placed_kickoff_custody_tlc_requires_partition_preservation",
+          "mob_placed_kickoff_custody_tlc_requires_retained_input_binding",
+          "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
+          "mob_remote_turn_custody_tlc_covers_every_required_action",
+          "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
+          "mob_remote_turn_custody_tlc_replays_both_committed_and_resolved",
+          "mob_remote_turn_custody_tlc_requires_partition_preservation",
+          "mob_remote_turn_custody_tlc_requires_resolve_replay",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/mob_remote_turn_custody.rs",
+          "crates/xtask/src/machines/submit_rejection.rs",
+          "crates/xtask/src/machines/mob_placed_completion_custody.rs",
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -3037,14 +3181,44 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
-          "mob_member_removal_tlc_controls"
+          "mob_member_removal_tlc_controls",
+          "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_completion_custody_tlc_covers_every_required_action",
+          "mob_placed_completion_custody_tlc_detects_pending_replay_overlap",
+          "mob_placed_completion_custody_tlc_requires_cancel_replay",
+          "mob_placed_completion_custody_tlc_requires_partition_preservation",
+          "mob_placed_completion_custody_tlc_requires_sequence_preservation",
+          "mob_placed_completion_custody_tlc_requires_terminal_recovery",
+          "mob_placed_kickoff_custody_profile_preserves_authority_and_requires_successors",
+          "mob_placed_kickoff_custody_tlc_covers_every_required_action",
+          "mob_placed_kickoff_custody_tlc_detects_cancelled_starting_overlap",
+          "mob_placed_kickoff_custody_tlc_detects_weakened_cancellation_guard",
+          "mob_placed_kickoff_custody_tlc_replays_host_outcomes_after_cancellation",
+          "mob_placed_kickoff_custody_tlc_requires_after_cancellation_replay",
+          "mob_placed_kickoff_custody_tlc_requires_partition_preservation",
+          "mob_placed_kickoff_custody_tlc_requires_retained_input_binding",
+          "mob_remote_turn_custody_profile_preserves_authority_and_requires_successors",
+          "mob_remote_turn_custody_tlc_covers_every_required_action",
+          "mob_remote_turn_custody_tlc_detects_pending_replay_overlap",
+          "mob_remote_turn_custody_tlc_replays_both_committed_and_resolved",
+          "mob_remote_turn_custody_tlc_requires_partition_preservation",
+          "mob_remote_turn_custody_tlc_requires_resolve_replay",
+          "submit_rejection_profile_preserves_model_and_requires_all_classifications",
+          "submit_rejection_tlc_controls"
         ],
         "features": [
           "machine-authority"
         ],
         "sources": [
-          "crates/xtask/src/machines/mob_member_removal.rs"
+          "crates/xtask/src/machines/mob_member_removal.rs",
+          "crates/xtask/src/machines/mob_remote_turn_custody.rs",
+          "crates/xtask/src/machines/submit_rejection.rs",
+          "crates/xtask/src/machines/mob_placed_completion_custody.rs",
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -3326,6 +3500,21 @@
       "why": "The schema emitter (make regen-schemas) writes artifacts/schemas; no test reads it through this binary."
     },
     {
+      "source": "crates/meerkat-mcp-server/src/tests/skill_resources_config_tests.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that Plugin::new builds below a tempdir; the skill resource rows write and read only that fixture, not the repository's docs."
+    },
+    {
+      "source": "crates/meerkat-rest/src/tests/skill_resources_config_tests.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that Plugin::new builds below a tempdir; the skill resource rows write and read only that fixture, not the repository's docs."
+    },
+    {
+      "source": "crates/meerkat-rpc/src/router.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that SkillResourcePlugin::new builds below a tempdir in the router's skill resource rows; they write and read only that fixture, not the repository's docs."
+    },
+    {
       "source": "crates/meerkat-workgraph/src/store/attention_weighing/witness.rs",
       "literal": "../x/..",
       "why": "A store label handed to the witness location, chosen because it is no file name: the row asserts that it still names one file inside the witness directory. Nothing is read through it."
@@ -3339,6 +3528,11 @@
       "source": "crates/xtask/src/machines_tests.rs",
       "literal": "specs/machines/grant_authority",
       "why": "Constructs a disposable fixture below a tempdir in companion_profiles_are_known_but_unknown_configs_still_fail; creates and scans only that fixture, not repository files."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/install-actionlint.sh",
+      "why": "Compared with the `run:` value of a ci.yml step; the test reads ci.yml, not the installer."
     },
     {
       "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",

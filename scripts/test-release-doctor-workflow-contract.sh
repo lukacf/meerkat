@@ -1450,6 +1450,47 @@ elif name == "archive-shape-publisher-on-a-moving-image":
         "      needs.build_binaries_critical_gate.result == 'success'\n"
         "    runs-on: ubuntu-latest\n",
     )
+elif name == "archive-shape-upload-step-env":
+    # The release action runs in node, and node takes options from its
+    # environment: an `env` on the step is in the action's own process.
+    replace_once(
+        "      - name: Publish Linux and macOS arm64 release assets\n"
+        "        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2\n",
+        "      - name: Publish Linux and macOS arm64 release assets\n"
+        "        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2\n"
+        "        env:\n"
+        "          NODE_OPTIONS: --require=./prebuild-source/preload.cjs\n",
+    )
+elif name == "archive-shape-publisher-checkout-env":
+    # The same on the checkout the read's script comes from.
+    replace_once(
+        "      - name: Checkout\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n"
+        "\n"
+        "      - name: Download this run's release archives\n",
+        "      - name: Checkout\n"
+        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n"
+        "        env:\n"
+        "          NODE_OPTIONS: --require=/tmp/preload.cjs\n"
+        "        with:\n"
+        "          fetch-depth: 0\n"
+        "          persist-credentials: false\n"
+        "\n"
+        "      - name: Download this run's release archives\n",
+    )
+elif name == "archive-shape-upload-step-key-outside-the-list":
+    # The list is of what is there, not of what to refuse: a key that does
+    # no harm is added to it in the change that adds the key.
+    replace_once(
+        "      - name: Publish Linux and macOS arm64 release assets\n"
+        "        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2\n",
+        "      - name: Publish Linux and macOS arm64 release assets\n"
+        "        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2\n"
+        "        timeout-minutes: 30\n",
+    )
 elif name == "archive-shape-read-or-true-hosted":
     # The matrix build job reads the archive and goes on whatever the read
     # said.
@@ -3210,6 +3251,19 @@ expect_pass archive-shape-publisher-runner-quoted "${TEST_ROOT}/archive-shape-pu
 mutate archive-shape-publisher-on-a-moving-image "${TEST_ROOT}/archive-shape-publisher-on-a-moving-image.yml"
 expect_fail_named archive-shape-publisher-on-a-moving-image "${TEST_ROOT}/archive-shape-publisher-on-a-moving-image.yml" \
   "job \`publish_critical_release_assets\` runs on \`ubuntu-latest\`; a publisher's read of the archives runs on an Ubuntu image GitHub hosts, under the one label the check holds (\`runs-on: ubuntu-24.04\`)" archive-shape
+# The keys of a publisher's step that uses an action are the ones the check
+# names. An `env` there is in the action's own process: on the checkout the
+# read's script comes from, and on the upload.
+ACTION_STEP_KEYS="a publisher's step that uses an action has the keys \`name\`, \`if\`, \`uses\`, \`with\`"
+mutate archive-shape-upload-step-env "${TEST_ROOT}/archive-shape-upload-step-env.yml"
+expect_fail_named archive-shape-upload-step-env "${TEST_ROOT}/archive-shape-upload-step-env.yml" \
+  "job \`publish_critical_release_assets\` step \`Publish Linux and macOS arm64 release assets\` sets \`env\`; ${ACTION_STEP_KEYS}" archive-shape
+mutate archive-shape-publisher-checkout-env "${TEST_ROOT}/archive-shape-publisher-checkout-env.yml"
+expect_fail_named archive-shape-publisher-checkout-env "${TEST_ROOT}/archive-shape-publisher-checkout-env.yml" \
+  "job \`publish_critical_release_assets\` step \`Checkout\` sets \`env\`; ${ACTION_STEP_KEYS}" archive-shape
+mutate archive-shape-upload-step-key-outside-the-list "${TEST_ROOT}/archive-shape-upload-step-key-outside-the-list.yml"
+expect_fail_named archive-shape-upload-step-key-outside-the-list "${TEST_ROOT}/archive-shape-upload-step-key-outside-the-list.yml" \
+  "job \`publish_critical_release_assets\` step \`Publish Linux and macOS arm64 release assets\` sets \`timeout-minutes\`; ${ACTION_STEP_KEYS}" archive-shape
 mutate_tree archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted"
 expect_tree_fail_named archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted" \
   "\`.github/actions/build-windows-cross/action.yml\` has no \`steps:\` list at column 2 for the contract checks to read" archive-shape

@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# Memory readings for a build step on a macOS runner, where
+# scripts/sample-build-memory has nothing to read: it is made of /proc and
+# /sys, and macOS has neither. The readings are lines of a log and a table in
+# the step summary, in the same three modes as the Linux sampler's.
+#
+#   sample-build-memory-macos run LABEL SAMPLES_FILE [INTERVAL_SECONDS]
+#       Until it is killed: every INTERVAL seconds (60 when not given) prints
+#       one line to standard output and appends the same reading to
+#       SAMPLES_FILE. The line states the memory that can be had without
+#       paging (free, inactive, speculative and purgeable pages), what the
+#       compressor occupies, the swap in use, the pages swapped out since the
+#       sampler started, the kernel's memory pressure level (1 normal,
+#       2 warning, 4 critical), the disk space free under the working
+#       directory, and the three processes with the most resident memory (a
+#       rustc process with its crate).
+#       It handles no signal, like the Linux sampler, so whoever stops it can
+#       count on it ending at once, wherever it is.
+#   sample-build-memory-macos once LABEL SAMPLES_FILE
+#       One more reading in the same form, printed and appended to
+#       SAMPLES_FILE, for the caller that has stopped `run` because the build
+#       ended. It counts swapped-out pages from where `run` began.
+#   sample-build-memory-macos summary LABEL SAMPLES_FILE
+#       Prints, as Markdown, the samples with the least memory available, the
+#       most occupied by the compressor, the most swap in use and the highest
+#       pressure level, the pages swapped out and the least disk space free.
+#
+# It calls vm_stat, sysctl, ps and df. It changes nothing and cannot fail its
+# caller: a reading it cannot take prints as 0 or "?". It is written for the
+# bash 3.2 and the awk that macOS ships.
+set -u
+
+bytes_as_gib() {
+  awk -v bytes="${1:-0}" 'BEGIN { printf "%.1f", bytes / 1073741824 }'
+}
+
+kib_as_gib() {
+  awk -v kib="${1:-0}" 'BEGIN { printf "%.1f", kib / 1048576 }'
+}
+
+mib_as_gib() {
+  awk -v mib="${1:-0}" 'BEGIN { printf "%.1f", mib / 1024 }'
+}
+
+# "AVAILABLE_BYTES COMPRESSOR_BYTES SWAPOUTS" from vm_stat: the pages that
+# can be had without paging, the pages the compressor occupies, both as
+# bytes of this machine's page size, and the count of pages swapped out
+# since boot.
+vm_reading() {
+  vm_stat 2>/dev/null | awk '
+    /page size of/ { for (i = 1; i < NF; i++) if ($i == "of") size = $(i + 1) }
+    {
+      key = $0
+      sub(/:.*/, "", key)
+      value = $NF
+      sub(/\.$/, "", value)
+    }
+    key == "Pages free" { free = value }
+    key == "Pages inactive" { inactive = value }
+    key == "Pages speculative" { speculative = value }
+    key == "Pages purgeable" { purgeable = value }
+    key == "Pages occupied by compressor" { compressor = value }
+    key == "Swapouts" { swapouts = value }
+    END {
+      printf "%.0f %.0f %.0f\n", (free + inactive + speculative + purgeable) * size, compressor * size, swapouts
+    }
+  '
+}
+
+# "TOTAL_MIB USED_MIB" of the swap, from `sysctl -n vm.swapusage`
+# ("total = 3072.00M  used = 1203.25M  free = 1868.75M  (encrypted)").
+swap_reading() {
+  sysctl -n vm.swapusage 2>/dev/null | awk '
+    function mib(text) {
+      unit = substr(text, length(text))
+      number = substr(text, 1, length(text) - 1) + 0
+      if (unit == "G") return number * 1024
+      if (unit == "K") return number / 1024
+      return number
+    }
+    {
+      for (i = 1; i + 2 <= NF; i++) {
+        if ($i == "total") total = mib($(i + 2))
+        if ($i == "used") used = mib($(i + 2))
+      }
+    }
+    END { printf "%.0f %.0f\n", total, used }
+  '
+}
+
+# The three processes with the most resident memory. Each column is asked
+# for with an -o of its own: after a keyword's `=`, the ps of macOS takes the
+# rest of the argument as that column's heading.
+largest_processes() {
+  local out="" rss pid command name crate
+  while read -r rss pid command; do
+    [[ -n "${pid}" ]] || continue
+    name="${command##*/}"
+    if [[ "${name}" == "rustc" ]]; then
+      crate="$(ps -o args= -p "${pid}" 2>/dev/null |
+        awk '{ for (i = 1; i < NF; i++) if ($i == "--crate-name") { print $(i + 1); exit } }')"
+      name="rustc ${crate:-?}"
+    fi
+    out="${out}${out:+ | }${name} $(kib_as_gib "${rss}") GiB"
+  done < <(ps -ax -o rss= -o pid= -o comm= 2>/dev/null | sort -rn | head -n 3)
+  printf '%s' "${out:-none read}"
+}
+
+run_sampler() {
+  local label="$1" samples="$2" interval="${3:-60}" once="${4:-0}"
+  local swapouts_start="" total
+  total="$(sysctl -n hw.memsize 2>/dev/null)"
+  [[ "${total}" =~ ^[0-9]+$ ]] || total=0
+  if ((once == 1)); then
+    # The count `run` began with: its first sample holds the kernel's count
+    # then and the pages counted until then.
+    swapouts_start="$(awk -F '\t' 'NR == 1 && $12 ~ /^[0-9]+$/ { print $12 - $8 }' "${samples}" 2>/dev/null)"
+  else
+    # 2>/dev/null stands first, as in the Linux sampler: a redirection that
+    # followed the file's would leave the message of a file that cannot be
+    # written in the log.
+    : 2>/dev/null >"${samples}" || true
+  fi
+  while true; do
+    local now clock available compressor swapouts swap_total swap_used level disk largest line
+    now="$(date -u +%s)"
+    clock="$(date -u +%H:%M:%SZ)"
+    read -r available compressor swapouts < <(vm_reading)
+    available="${available:-0}"
+    compressor="${compressor:-0}"
+    swapouts="${swapouts:-0}"
+    [[ -n "${swapouts_start}" ]] || swapouts_start="${swapouts}"
+    read -r swap_total swap_used < <(swap_reading)
+    swap_total="${swap_total:-0}"
+    swap_used="${swap_used:-0}"
+    level="$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null)"
+    [[ "${level}" =~ ^[0-9]+$ ]] || level="?"
+    disk="$(df -k . 2>/dev/null | tail -n 1 | awk '{ print $4 }')"
+    [[ "${disk}" =~ ^[0-9]+$ ]] || disk=0
+    largest="$(largest_processes)"
+    line="memory ${clock}: $(bytes_as_gib "${available}") of $(bytes_as_gib "${total}") GiB available,"
+    line="${line} the compressor occupies $(bytes_as_gib "${compressor}") GiB,"
+    line="${line} $(mib_as_gib "${swap_used}") of $(mib_as_gib "${swap_total}") GiB of swap in use,"
+    line="${line} $((swapouts - swapouts_start)) pages swapped out, pressure level ${level},"
+    line="${line} $(kib_as_gib "${disk}") GiB of disk free; largest: ${largest}"
+    echo "${line}"
+    # The twelfth field, the kernel's own count of swapped-out pages, is
+    # what `once` counts from.
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "${now}" "${clock}" "${total}" "${available}" "${compressor}" "${swap_total}" "${swap_used}" \
+      "$((swapouts - swapouts_start))" "${level}" "${disk}" "${largest}" "${swapouts}" 2>/dev/null >>"${samples}" || true
+    if ((once == 1)); then
+      return 0
+    fi
+    # Killed in this wait, the sampler leaves a sleep behind that holds
+    # neither of its output streams and ends within the interval.
+    sleep "${interval}" >/dev/null 2>&1
+  done
+}
+
+print_summary() {
+  local label="$1" samples="$2"
+  echo "### ${label}: memory during the build step"
+  echo
+  if [[ ! -s "${samples}" ]]; then
+    echo "No sample was taken."
+    return 0
+  fi
+  awk -F '\t' '
+    function gib(bytes) { return sprintf("%.1f", bytes / 1073741824) }
+    {
+      count += 1
+      if (count == 1) { first = $2; total = $3 }
+      last = $2
+      if (count == 1 || $4 + 0 < least) { least = $4 + 0; least_at = $2; least_with = $11 }
+      if (count == 1 || $5 + 0 > compressor) { compressor = $5 + 0; compressor_at = $2; compressor_with = $11 }
+      if (count == 1 || $7 + 0 > swap) { swap = $7 + 0; swap_total = $6 + 0; swap_at = $2; swap_with = $11 }
+      if ($8 + 0 > swapouts) swapouts = $8 + 0
+      if ($9 + 0 > level) { level = $9 + 0; level_at = $2 }
+      if (count == 1 || $10 + 0 < disk) disk = $10 + 0
+    }
+    END {
+      printf "%d samples from %s to %s on a machine of %s GiB of memory.\n\n", count, first, last, gib(total)
+      printf "- Least memory available: %s GiB at %s. Largest then: %s\n", gib(least), least_at, least_with
+      printf "- Most occupied by the compressor: %s GiB at %s. Largest then: %s\n", gib(compressor), compressor_at, compressor_with
+      printf "- Most swap in use: %.1f of %.1f GiB at %s. Largest then: %s\n", swap / 1024, swap_total / 1024, swap_at, swap_with
+      printf "- Pages swapped out: %d\n", swapouts
+      if (level > 0) printf "- Highest memory pressure level: %d at %s (1 normal, 2 warning, 4 critical)\n", level, level_at
+      printf "- Least disk space free: %.1f GiB\n", disk / 1048576
+    }
+  ' "${samples}"
+}
+
+usage() {
+  echo "usage: sample-build-memory-macos run LABEL SAMPLES_FILE [INTERVAL_SECONDS] | once LABEL SAMPLES_FILE | summary LABEL SAMPLES_FILE" >&2
+  exit 2
+}
+
+case "${1:-}" in
+  run)
+    [[ -n "${2:-}" && -n "${3:-}" ]] || usage
+    run_sampler "$2" "$3" "${4:-60}" 0
+    ;;
+  once)
+    [[ -n "${2:-}" && -n "${3:-}" ]] || usage
+    run_sampler "$2" "$3" 60 1
+    ;;
+  summary)
+    [[ -n "${2:-}" && -n "${3:-}" ]] || usage
+    print_summary "$2" "$3"
+    ;;
+  *)
+    usage
+    ;;
+esac

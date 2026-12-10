@@ -15750,8 +15750,9 @@ impl IdentityRuntime {
     /// The step that ends the incarnation for its successor and the
     /// embodiment door share one lifecycle lock. The rebuild wires the
     /// identity's managed edges again once the wake answers. A rebuild that
-    /// names a floor and whose wake fails does not leave the floor on the
-    /// seat Core made for it ([`Self::settle_failed_floor_wake_locked`]).
+    /// names a floor and whose wake fails takes the floor off the seat Core
+    /// made for it again, or answers that it could not
+    /// ([`Self::settle_failed_floor_wake_locked`]).
     pub(crate) async fn rebuild_compaction_owner(
         &self,
         identity: &AgentIdentity,
@@ -15875,7 +15876,10 @@ impl IdentityRuntime {
     /// same session, as the restoring rebuild's step does. Nothing is woken;
     /// the member's next delivery wakes it. For an identity the host's
     /// roster declares, the host composes that seat's build as it composes
-    /// every successor's, and a build it refuses refuses the step.
+    /// every successor's, and a build it refuses refuses the step. A member
+    /// the step does not serve this time is retired, as that step retires
+    /// such a member at any rebuild: it holds no seat then, and its next
+    /// wake's declaration seats it without the floor.
     ///
     /// Answers the rebuild's failure: `error`, and, when that step was
     /// refused, why the floor is still on the seat. The call's registry
@@ -15901,17 +15905,17 @@ impl IdentityRuntime {
             {
                 Ok(ended) => {
                     // A member Core's step did not serve this time was
-                    // retired instead. The build composed for it seats
-                    // nothing here, so its note goes: the identity's next
-                    // wake composes the build it seats.
+                    // retired instead, and holds no seat. The build composed
+                    // for it seats nothing here, so its note goes: the
+                    // identity's next wake composes the build it seats.
                     if ended.composed_seat.is_some() {
                         self.forget_lifecycle_build(identity);
                     }
                     tracing::info!(
                         %identity,
                         wake_error = %error,
-                        "the maintenance rebuild's wake failed; the member is seated without \
-                         the compaction floor again"
+                        "the maintenance rebuild's wake failed; the compaction floor is off the \
+                         member's seat again"
                     );
                 }
                 Err(removal) => {

@@ -3298,6 +3298,251 @@ comms = true
         harness.teardown().await;
     }
 
+    /// Take every place the mob's session service has for sessions with live
+    /// work, and answer them: while they are held, the build of a session is
+    /// refused for the session limit, as it is when other sessions' work
+    /// holds them. The identity's own member holds none between its turns,
+    /// so its runtime is settled first. Dropping the answer gives the places
+    /// back.
+    async fn take_every_session_place(
+        harness: &OperatorVerbHarness,
+    ) -> Vec<meerkat_session::RuntimeContextAdmissionGuard> {
+        harness
+            .wait_for_runtime_settled("the member's turns before the session limit is filled")
+            .await;
+        let mut places = Vec::new();
+        while let Ok(place) = harness.concrete.reserve_create_session_admission().await {
+            assert!(
+                places.len() < 1024,
+                "the mob's session service has a limit on sessions with live work"
+            );
+            places.push(place);
+        }
+        places
+    }
+
+    /// The runtime id of the member Core holds for the harness's identity:
+    /// another one once Core has seated the member's successor.
+    async fn seated_runtime_id(harness: &OperatorVerbHarness) -> meerkat_mob::ids::AgentRuntimeId {
+        let member =
+            crate::member_comms_id::roster_member_id_for_identity(harness.identity.as_str());
+        harness
+            .runtime
+            .mob_handle()
+            .get_member(&member)
+            .await
+            .expect("Core's roster reads")
+            .expect("Core holds the member")
+            .agent_runtime_id
+    }
+
+    /// A long conversation: enough turns for a compaction to have an older
+    /// region to fold, on the profile's own threshold, so none has run.
+    async fn seed_a_long_conversation(harness: &OperatorVerbHarness) {
+        let fat = "seeded transcript ballast ".repeat(160);
+        for turn in 0..8 {
+            harness.run_turn(format!("turn {turn}: {fat}")).await;
+        }
+        assert_eq!(
+            (
+                harness.seat_threshold().await,
+                harness.summary_requests.load(Ordering::SeqCst),
+            ),
+            (None, 0),
+            "before the call the member follows its role's threshold and has not compacted"
+        );
+    }
+
+    /// `meta/compact_member` with the floor an operator names to force a
+    /// compaction of a long conversation.
+    async fn compact_with_a_low_floor(harness: &OperatorVerbHarness) -> Value {
+        rpc(
+            harness,
+            "meta/compact_member",
+            serde_json::json!({
+                "identity": harness.member_alias,
+                "floor_tokens": 256,
+                "timeout_ms": 30_000,
+            }),
+        )
+        .await
+    }
+
+    /// `meta/compact_member` whose first rebuild seats Core's successor with
+    /// the temporary threshold and then cannot wake it: the mob's session
+    /// service has no place for the wake's build, because every place is
+    /// taken, so Core refuses the wake and the member stays seated. The call
+    /// answers the wake's failure at stage `floor_install`, and the
+    /// threshold it installed does not outlive it: the call's registry entry
+    /// is gone and the member's seat (what a later build and a restart read)
+    /// carries no threshold. Once there is a place for it, the member's next
+    /// ordinary turn runs on the session it had and does not compact.
+    ///
+    /// RED when the failed rebuild returns with the threshold on the seat:
+    /// the seat reads 256 after a call that answered it had failed, and the
+    /// member builds with it at its next wake.
+    async fn assert_a_first_rebuild_whose_wake_fails_leaves_no_threshold(
+        harness: &OperatorVerbHarness,
+    ) {
+        seed_a_long_conversation(harness).await;
+        let session_before = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("the identity's status")
+            .session_id;
+        let seated_before = seated_runtime_id(harness).await;
+        let places = take_every_session_place(harness).await;
+
+        let response = compact_with_a_low_floor(harness).await;
+
+        let data = &response["error"]["data"];
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                seated_runtime_id(harness).await != seated_before,
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                Some("floor_install"),
+                true,
+                None,
+                None,
+            ),
+            "(kind, stage, whether Core seated the member's successor before its wake failed, the \
+             registry's floor, the seat's threshold after the call), with {} places taken: \
+             {response:#}",
+            places.len()
+        );
+
+        drop(places);
+        harness
+            .run_turn("a turn after the failed call".to_string())
+            .await;
+        assert_eq!(
+            (
+                harness
+                    .identity_runtime
+                    .status(&harness.identity)
+                    .await
+                    .expect("the identity's status")
+                    .session_id,
+                harness.seat_threshold().await,
+                harness.summary_requests.load(Ordering::SeqCst),
+            ),
+            (session_before, None, 0),
+            "(the member's session, its seat's threshold, its compactions) after its next turn"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_whose_first_wake_fails_leaves_no_threshold_on_the_seat() {
+        let harness = operator_verb_harness("worker:main", "operator-compact-wake-refused").await;
+        assert_a_first_rebuild_whose_wake_fails_leaves_no_threshold(&harness).await;
+        harness.teardown().await;
+    }
+
+    /// The same for an identity whose record is its row in the mob's
+    /// identity store: no host step composes such an identity's seat, and
+    /// Core is asked to remove the threshold its successor was seated with.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_whose_first_wake_fails_leaves_no_threshold_on_a_rows_seat() {
+        let harness =
+            operator_verb_harness_of_a_row("keeper", "operator-compact-wake-refused-row").await;
+        assert_a_first_rebuild_whose_wake_fails_leaves_no_threshold(&harness).await;
+        harness.teardown().await;
+    }
+
+    /// A host customizer that composes one build and refuses every later
+    /// one.
+    struct ComposesOneBuild {
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::identity_first::contracts::AgentCustomizer for ComposesOneBuild {
+        async fn customize_build(
+            &self,
+            _context: &crate::identity_first::AgentBuildContext,
+            _spec: &DurableAgentSpec,
+            _draft: &mut crate::identity_first::AgentBuildDraft,
+        ) -> Result<(), crate::identity_first::CustomizerError> {
+            if self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(())
+            } else {
+                Err(crate::identity_first::CustomizerError::BuildFailed(
+                    "the host refuses the build".to_string(),
+                ))
+            }
+        }
+    }
+
+    /// `meta/compact_member` on a configured identity whose first rebuild
+    /// seats Core's successor with the temporary threshold, cannot wake it
+    /// (no place, as above), and then cannot take the threshold off the
+    /// seat again: the host composed the seat of the first rebuild and
+    /// refuses every build after it, so the step that seats the member
+    /// without the threshold is refused before Core is asked. The call
+    /// answers the wake's failure at stage `floor_install` and says the
+    /// threshold may still be on the member; its registry entry stays, so a
+    /// later call answers busy instead of installing a threshold over the
+    /// one that was left.
+    ///
+    /// RED when the failed rebuild does not try to take the threshold off:
+    /// the answer does not say it may still be on the member, and the
+    /// registry entry is gone while the seat reads 256.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_that_cannot_take_its_threshold_off_again_says_so_and_stays_busy() {
+        let harness =
+            operator_verb_harness("worker:main", "operator-compact-removal-refused").await;
+        seed_a_long_conversation(&harness).await;
+        let places = take_every_session_place(&harness).await;
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(Arc::new(ComposesOneBuild {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+                as Arc<dyn crate::identity_first::contracts::AgentCustomizer>))
+            .await;
+
+        let response = compact_with_a_low_floor(&harness).await;
+
+        let registry = harness.floors.get(&harness.identity).map(NonZeroU64::get);
+        let seat = harness.seat_threshold().await;
+        let later = compact_with_a_low_floor(&harness).await;
+        let data = &response["error"]["data"];
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                response["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message
+                        .contains("the temporary threshold may still be on the member")),
+                registry,
+                seat,
+                later["error"]["data"]["kind"].as_str(),
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                Some("floor_install"),
+                true,
+                Some(256),
+                Some(256),
+                Some("compact_member_busy"),
+            ),
+            "(kind, stage, whether the answer says the threshold may still be on the member, the \
+             registry's floor, the seat's threshold, the kind a later call answers): \
+             {response:#} then {later:#}"
+        );
+        harness.identity_runtime.set_agent_customizer(None).await;
+        drop(places);
+        harness.teardown().await;
+    }
+
     /// `meta/compact_member` with a compaction floor serves an identity whose
     /// record is its row in the mob's identity store as it serves a
     /// configured one, over the production bridge and its own floor

@@ -22,11 +22,17 @@ import uuid
 
 from .projects import DraftConflict
 from .deployment_deadlines import (UNREPORTED_GATEWAY_SHUTDOWN_HORIZON_MS, USER_SERVICE_STOP_TIMEOUT, SERVICE_STOP_COMMAND_MARGIN,
-                                   LEGACY_USER_SERVICE_STOP_TIMEOUT, reported_gateway_horizon,
+                                   LEGACY_USER_SERVICE_STOP_TIMEOUT, followed_startup_steps, reported_gateway_horizon,
                                    service_stop_budgets, shutdown_budget)
 
 SERVICE_TIMEOUT = 60
 SERVICE_UPDATE_TIMEOUT = 1200
+# The size of an allowance for what suspends an update's budgets: a service
+# that reports pending admission, and a service whose worker follows the
+# startup steps of its application, each for as long as its own fresh report
+# says. One allowance is shared by pending admission and the steps of the
+# update's first start; the steps of the start an update falls back to have
+# a second one.
 SERVICE_PENDING_MAX_WAIT = 1200
 SERVICE_START_TIMEOUT = 270
 UPDATE_STARTUP_PROTOCOL = 1
@@ -1256,15 +1262,26 @@ async def update_background(directory, manager, mode, *, update_id, update_selec
             self.failed_start = None
             self.pending_update_remaining = None
             self.pending_started_at = None
-            self.pending_suspended = 0.0
+            # What has suspended this update's budgets so far, by allowance.
+            # Pending admission, and the startup steps of the first start,
+            # share one. The steps of the start this update falls back to,
+            # once its first start has failed, have one of their own, of the
+            # same size: a first start that used the shared one up must not
+            # leave a fallback that starts slowly, and reports it, with the
+            # start limit alone.
+            self.pending_suspended = {"shared": 0.0, "fallback": 0.0}
+            self.pending_account = "shared"
             self.pending_limit = min(SERVICE_PENDING_MAX_WAIT, SERVICE_UPDATE_TIMEOUT)
+            # Set when the first start is cleaned up: a start after that is
+            # the fallback's.
+            self.falling_back = False
 
         def resume_update_budget(self):
             if self.pending_update_remaining is not None:
                 observed_at = asyncio.get_running_loop().time()
                 elapsed = observed_at - self.pending_started_at
-                paused = min(elapsed, max(0.0, self.pending_limit - self.pending_suspended))
-                self.pending_suspended += paused
+                paused = min(elapsed, max(0.0, self.pending_limit - self.pending_suspended[self.pending_account]))
+                self.pending_suspended[self.pending_account] += paused
                 remaining = self.pending_update_remaining - (elapsed - paused)
                 if not update_deadline.expired():
                     update_deadline.reschedule(observed_at + max(0.0, remaining))
@@ -1287,6 +1304,7 @@ async def update_background(directory, manager, mode, *, update_id, update_selec
                 require_candidate_update_protocol(service, selected_update)
 
         async def before_source_restore(self):
+            self.falling_back = True
             receipt = read_receipt(self.directory)
             self.previous_instance = receipt.get("service_instance_id")
             self.previous_attempt = receipt.get("startup_attempt_id")
@@ -1384,28 +1402,47 @@ async def update_background(directory, manager, mode, *, update_id, update_selec
                 instance, attempt = current.get("service_instance_id"), current.get("startup_attempt_id")
                 health = current.get("startup_console_health") or {}
                 manager_observation = observed.get("service_observation") or {}
-                pending = (observed.get("status") == "starting" and observed.get("health") == "pending"
-                    and observed.get("process_live") is True
+                fresh_service = (observed.get("status") == "starting"
                     and manager_observation.get("owned") is True
                     and manager_observation.get("state") in {"running", "active"}
                     and manager_observation.get("pid") == current.get("service_supervisor_pid")
                     and instance and instance != previous_instance and attempt and attempt != previous_attempt
                     and current.get("service_cleanup_confirmed") is False
-                    and _service_health_current(current, observed)
+                    and _service_health_current(current, observed))
+                pending = (fresh_service and observed.get("health") == "pending"
+                    and observed.get("process_live") is True
                     and fresh_pending_admission(current) is not None)
+                # The fresh service's worker follows the startup steps of its
+                # application, and its own wait for the next one still runs.
+                # That worker ends a start that is silent or too long; this
+                # wait is suspended meanwhile, as for pending admission.
+                following = fresh_service and followed_startup_steps(current) is not None
+                # The allowance a suspension now is charged to: the shared
+                # one, or the one that the steps of the fallback's start
+                # have. Pending admission is always charged to the shared
+                # one.
+                account = "fallback" if following and not pending and self.falling_back else "shared"
                 checked_at = asyncio.get_running_loop().time()
-                suspended = self.pending_suspended + (checked_at - pending_since if pending_since is not None else 0.0)
-                pause = pending and suspended < self.pending_limit
+                if pending_since is not None and account != self.pending_account:
+                    # What suspends this wait changed its kind: the allowance
+                    # it drew on is settled before the other one is drawn on.
+                    deadline, pending_since = deadline + self.resume_update_budget(), None
+                used = self.pending_suspended[account]
+                suspended = used + (checked_at - pending_since if pending_since is not None else 0.0)
+                pause = (pending or following) and suspended < self.pending_limit
                 if pause and pending_since is None:
                     remaining = update_deadline.when() - checked_at
                     if remaining <= 0 or checked_at >= deadline:
-                        raise TimeoutError("The update startup deadline expired before admission recovery was observed.")
-                    # Fresh pending frames may suspend the normal budgets,
-                    # within one cumulative cap across this transaction.
-                    # Even a parked manager query remains bounded overall.
+                        raise TimeoutError("The update startup deadline expired before admission recovery was observed." if pending
+                            else "The update startup deadline expired before the application's startup steps were observed.")
+                    # Fresh pending frames, and fresh steps, may suspend the
+                    # normal budgets, within the cumulative cap of their
+                    # allowance across this transaction. Even a parked
+                    # manager query remains bounded overall.
                     self.pending_update_remaining = remaining
                     self.pending_started_at = checked_at
-                    update_deadline.reschedule(checked_at + remaining + self.pending_limit - self.pending_suspended)
+                    self.pending_account = account
+                    update_deadline.reschedule(checked_at + remaining + self.pending_limit - used)
                     pending_since = checked_at
                 elif not pause and pending_since is not None:
                     deadline += self.resume_update_budget()

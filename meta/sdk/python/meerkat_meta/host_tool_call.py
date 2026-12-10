@@ -1,5 +1,6 @@
-"""The time limit of a host tool call, and what a handler is told when the
-gateway cuts the call.
+"""One call of a host tool, as its handler sees it: the call's time limit,
+what the handler is told when the gateway cuts the call, and the call's
+dedupe key.
 
 A host tool is a tool the host application serves to its agents. When an
 agent calls one, the gateway sends ``callback/call_tool`` and waits for the
@@ -30,6 +31,20 @@ then sets :attr:`HostToolCall.cut`, cancels the handler's task and sends no
 answer: the agent has already been told that the call timed out. A handler
 that does not declare ``call`` is cancelled the same way. A work that must
 outlast the limit is a detached tool (``DetachedJobExecution``).
+
+A call an agent's run makes in a tool round carries its dedupe key
+(:attr:`HostToolCall.dedupe_key`). Delivery is at least once: a run that is
+resumed after a restart sends the calls of a round whose results were not
+committed again, as new requests under the same key. A tool whose effect must
+not happen twice deduplicates on the key::
+
+    async def charge(args, call=None):
+        key = call.dedupe_key if call is not None else None
+        if key is not None:
+            receipt = await receipts.find(key)  # the host's own record
+            if receipt is not None:
+                return receipt  # this call, sent again
+        return await charge_and_record(args, key)
 """
 from __future__ import annotations
 
@@ -41,7 +56,58 @@ from typing import Any, Callable, ClassVar
 __all__ = [
     "HostToolCall",
     "HostToolCallCut",
+    "ToolCallDedupeKey",
 ]
+
+
+@dataclass(frozen=True)
+class ToolCallDedupeKey:
+    """The dedupe key of one host tool call.
+
+    The gateway sends it with a call that an agent's run made in a tool
+    round: ``run_id`` is the run, ``round`` the zero-based index of the round
+    in the run, ``call_id`` the call's id as the model gave it, and
+    ``call_digest`` a digest of the tool's name and the call's arguments (64
+    lowercase hex characters). A run that is resumed after a restart sends
+    the call again under the same key, so a tool whose effect must not happen
+    twice deduplicates on all four fields. Two keys of the same call are
+    equal and hash alike.
+    """
+
+    run_id: str
+    round: int
+    call_id: str
+    call_digest: str
+
+    @classmethod
+    def from_wire(cls, value: Any) -> ToolCallDedupeKey | None:
+        """Parse the ``dedupe_key`` of a ``callback/call_tool`` request.
+
+        Unknown fields are ignored. An absent value, or one that is not a
+        complete key, is ``None``: the key is advisory and never fails the
+        call.
+        """
+        if not isinstance(value, dict):
+            return None
+        run_id = value.get("run_id")
+        round_index = value.get("round")
+        call_id = value.get("call_id")
+        call_digest = value.get("call_digest")
+        if (
+            not isinstance(run_id, str)
+            or isinstance(round_index, bool)
+            or not isinstance(round_index, int)
+            or round_index < 0
+            or not isinstance(call_id, str)
+            or not isinstance(call_digest, str)
+        ):
+            return None
+        return cls(
+            run_id=run_id,
+            round=round_index,
+            call_id=call_id,
+            call_digest=call_digest,
+        )
 
 
 @dataclass(frozen=True)
@@ -93,16 +159,27 @@ class HostToolCall:
     for that long. It is ``None`` when the gateway did not say (an older
     gateway, or a handler called without one).
 
+    ``dedupe_key`` is the call's :class:`ToolCallDedupeKey`: the same for a
+    call that a resumed run sends again. It is ``None`` for a call made
+    outside a run's tool round and when the gateway sent none (an older
+    gateway).
+
     :attr:`cut` is ``None`` while the call stands, and the
     :class:`HostToolCallCut` once the gateway (or this SDK's own backstop)
     stopped waiting; it is set before the handler's task is cancelled.
     """
 
-    __slots__ = ("tool", "time_limit_ms", "_cut")
+    __slots__ = ("tool", "time_limit_ms", "dedupe_key", "_cut")
 
-    def __init__(self, tool: str, time_limit_ms: int | None = None) -> None:
+    def __init__(
+        self,
+        tool: str,
+        time_limit_ms: int | None = None,
+        dedupe_key: ToolCallDedupeKey | None = None,
+    ) -> None:
         self.tool = tool
         self.time_limit_ms = time_limit_ms
+        self.dedupe_key = dedupe_key
         self._cut: HostToolCallCut | None = None
 
     @property
@@ -124,12 +201,13 @@ class HostToolCall:
         return cls(
             tool if isinstance(tool, str) else "",
             _milliseconds(params.get("time_limit_ms")),
+            ToolCallDedupeKey.from_wire(params.get("dedupe_key")),
         )
 
     def __repr__(self) -> str:
         return (
             f"HostToolCall(tool={self.tool!r}, time_limit_ms={self.time_limit_ms!r}, "
-            f"cut={self._cut!r})"
+            f"dedupe_key={self.dedupe_key!r}, cut={self._cut!r})"
         )
 
 

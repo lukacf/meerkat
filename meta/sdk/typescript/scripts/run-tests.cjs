@@ -12,7 +12,10 @@
 // file that starts one without homes of its own fails here.
 //
 // usage: node scripts/run-tests.cjs [flags of node --test] [test files]
-// With no test file named, every tests/*.test.ts is run.
+// With no test file named, every tests/*.test.ts is run. The files found
+// that way go after the caller's flags: node reads a flag only before the
+// first file, and one that follows a file changes nothing and is not
+// reported.
 
 const { spawnSync } = require("node:child_process");
 const { mkdtempSync, readdirSync, realpathSync, rmdirSync } = require("node:fs");
@@ -46,7 +49,7 @@ if (env.RUSTUP_HOME === undefined) env.RUSTUP_HOME = join(homedir(), ".rustup");
 for (const name of XDG_HOMES) delete env[name];
 for (const name of STAND_FOR_HOME) env[name] = home;
 
-const output = spawnSync(process.execPath, [require.resolve("tsx/cli"), "--test", ...files, ...given], {
+const output = spawnSync(process.execPath, [require.resolve("tsx/cli"), "--test", ...given, ...files], {
   cwd: sdk, env, stdio: "inherit",
 });
 

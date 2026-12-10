@@ -82,6 +82,10 @@ _GATEWAY_CASES = {
         "test_a_typed_presentation_that_shows_nothing_is_refused_incomplete_by_the_gateway",
         "test_the_typed_value_rules_are_the_gateways_own_and_no_stricter",
     ),
+    "test_event_log_retention.py": (
+        "test_a_reader_of_a_bounded_event_log_on_a_built_gateway",
+        "test_usage_is_summed_from_the_turn_rows_on_a_built_gateway",
+    ),
     "test_host_tool_call_cut_real_gateway.py": (
         "test_a_host_tool_cut_at_the_operators_tool_timeout_ends_its_handler_with_a_typed_cut[session_builder]",
         "test_a_host_tool_cut_at_the_operators_tool_timeout_ends_its_handler_with_a_typed_cut[agent_customizer]",

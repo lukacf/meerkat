@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Check that a release archive is one the SDKs install from.
+
+    scripts/check-release-archive-shape ARCHIVE...
+
+Each ARCHIVE is named as a release asset, `<binary>-<version>-<target>.tar.gz`
+(`.zip` for the Windows target), and must hold exactly that one binary at its
+root and nothing else, in the one shape the Python and TypeScript SDKs read
+(sdks/python/meerkat/_release_archive.py, sdks/typescript/src/release-archive.ts):
+one gzip member holding one plain ustar regular file, then only zero bytes; or
+a zip with one stored or deflated entry at offset 0 whose local header and
+directory entry agree. A second, nested or linked member, a pax or GNU
+long-name header, an AppleDouble member, bytes the archive does not account
+for, or a binary over the SDKs' cap is refused. So is an `rkat-rpc` archive
+larger than the SDKs download at most: its shape could be right, and no SDK
+could fetch it.
+
+A published release archive is never replaced, and an SDK package of that
+version pins the archive's digest. An archive the SDKs refuse could therefore
+never be installed by an SDK of its version. So the archive is read at four
+places, by one reader:
+
+- here, in every release build job, right after the archive is packed and
+  before it is stamped, attested or uploaded;
+- here, in each publisher, in the step right before the archives are
+  uploaded to the release: a prebuild's archives, and an earlier run's in an
+  asset recovery, passed no build job of the run that publishes them;
+- by the digest stamp (scripts/release-stamp-sdk-binary-digests), which calls
+  `archived_binary_sha256` below before it pins an archive;
+- by the Python SDK itself, when it installs.
+
+The reader is the Python SDK's own module, loaded by path from this tree: it
+imports nothing but the standard library, and the SDK package is not installed
+where release tooling runs. The TypeScript SDK's reader takes the same
+archives; the two SDK suites and the stamp's self-test run all of them over
+sdks/test-fixtures/release-archives.
+
+Exit status: 0 every archive is one the SDKs install from; 1 an archive is
+refused (each on a line of its own, with the reason); 2 nothing was checked
+(no archive named, or a name that is no release asset).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+SCRIPTS = Path(__file__).resolve().parent
+# The binaries a release publishes, and the archive kind of each target
+# (scripts/verify-release-assets.py holds the same two lists for the manifest).
+RELEASE_BINARIES = ("rkat", "rkat-mcp", "rkat-rest", "rkat-rpc")
+TARGET_ARCHIVES = (
+    ("x86_64-unknown-linux-gnu", "tar.gz"),
+    ("aarch64-unknown-linux-gnu", "tar.gz"),
+    ("aarch64-apple-darwin", "tar.gz"),
+    ("x86_64-apple-darwin", "tar.gz"),
+    ("x86_64-pc-windows-msvc", "zip"),
+)
+# The SDKs stop reading a larger binary (_RKAT_RPC_BINARY_MAX_BYTES in the
+# Python client, RELEASE_BINARY_MAX_BYTES in the TypeScript client).
+BINARY_MAX_BYTES = 1024 * 1024 * 1024
+# The SDKs refuse to download a larger archive (_RKAT_RPC_ARCHIVE_MAX_BYTES in
+# the Python client, RELEASE_ARCHIVE_MAX_BYTES in the TypeScript client), and
+# the archive they download is `rkat-rpc`'s. A larger one would pass every
+# read of its shape and could be installed by no SDK of its version.
+SDK_DOWNLOAD_MAX_BYTES = 256 * 1024 * 1024
+SDK_DOWNLOADED_BINARIES = ("rkat-rpc", "rkat-rpc.exe")
+SDK_ARCHIVE_READER = Path("sdks/python/meerkat/_release_archive.py")
+
+
+class ArchiveShapeError(Exception):
+    """The archive is not one the SDKs install from, or is no release archive."""
+
+
+def sdk_archive_reader():
+    """The Python SDK's release-archive reader module, loaded from this tree."""
+    path = SCRIPTS.parent / SDK_ARCHIVE_READER
+    spec = importlib.util.spec_from_file_location("sdk_release_archive", path)
+    if spec is None or spec.loader is None or not path.is_file():
+        raise ArchiveShapeError(f"cannot load the SDKs' archive reader {SDK_ARCHIVE_READER}")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as error:  # noqa: BLE001 - whatever stops the reader stops the check
+        raise ArchiveShapeError(
+            f"cannot load the SDKs' archive reader {SDK_ARCHIVE_READER}: {error}"
+        ) from error
+    return module
+
+
+def release_asset(name: str) -> tuple[str, str, str]:
+    """`(binary file name, target, archive kind)` of a release asset's name.
+
+    The name is `<binary>-<version>-<target>.<kind>` for a binary and a target
+    the release publishes; the version starts with a digit.
+    """
+    for target, kind in TARGET_ARCHIVES:
+        suffix = f"-{target}.{kind}"
+        if not name.endswith(suffix):
+            continue
+        stem = name[: -len(suffix)]
+        for binary in sorted(RELEASE_BINARIES, key=len, reverse=True):
+            version = stem[len(binary) + 1 :]
+            if stem.startswith(f"{binary}-") and version[:1].isdigit():
+                windows = target.endswith("-pc-windows-msvc")
+                return (f"{binary}.exe" if windows else binary), target, kind
+    raise ArchiveShapeError(
+        f"{name} is not named as a release archive (<binary>-<version>-<target>.tar.gz or .zip, "
+        f"for one of {', '.join(RELEASE_BINARIES)})"
+    )
+
+
+def archived_binary_sha256(archive: Path, binary: str, kind: str) -> str:
+    """The sha256 of the one `binary` in an archive the SDKs install from.
+
+    The SDKs' own reader reads the archive, under the SDKs' binary cap, so
+    this refuses exactly what an SDK would refuse after downloading it. The
+    binary is hashed on its way to the null device. An archive of the binary
+    the SDKs download is first held to the size they download at most: a
+    larger one is refused before it is opened.
+    """
+    if binary in SDK_DOWNLOADED_BINARIES:
+        try:
+            size = archive.stat().st_size
+        except OSError as error:
+            raise ArchiveShapeError(f"{archive.name} cannot be read: {error}") from error
+        if size > SDK_DOWNLOAD_MAX_BYTES:
+            raise ArchiveShapeError(
+                f"{archive.name} is {size} bytes, over the {SDK_DOWNLOAD_MAX_BYTES // (1024 * 1024)} MiB "
+                "the SDKs download at most: no SDK of its version could install it"
+            )
+    reader = sdk_archive_reader()
+    try:
+        return reader.extract_release_binary(
+            archive, kind, binary, Path(os.devnull), BINARY_MAX_BYTES
+        )
+    except reader.ReleaseArchiveError as error:
+        raise ArchiveShapeError(
+            f"{archive.name} must hold exactly one regular file {binary!r} at its root "
+            f"and nothing else, as the SDKs read it: {error}"
+        ) from error
+    except reader.ReleaseBinaryWriteError as error:
+        raise ArchiveShapeError(
+            f"{archive.name} could not be read through: the null device took no bytes ({error})"
+        ) from error
+
+
+def main(argv: list[str]) -> int:
+    if not argv or any(argument.startswith("-") for argument in argv):
+        print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
+        print("check-release-archive-shape: name at least one archive; nothing was checked", file=sys.stderr)
+        return 2
+    archives = [Path(argument) for argument in argv]
+    try:
+        assets = [release_asset(archive.name) for archive in archives]
+    except ArchiveShapeError as error:
+        print(f"check-release-archive-shape: {error}; nothing was checked", file=sys.stderr)
+        return 2
+    refused = 0
+    for archive, (binary, _target, kind) in zip(archives, assets):
+        try:
+            digest = archived_binary_sha256(archive, binary, kind)
+        except ArchiveShapeError as error:
+            refused += 1
+            print(f"REFUSED {error}", file=sys.stderr)
+            continue
+        print(f"ok {archive.name}: the one {binary}, sha256 {digest}")
+    if refused:
+        print(
+            f"check-release-archive-shape: {refused} of {len(archives)} archive(s) are not ones "
+            "the SDKs install from; pack the binary alone, as a plain ustar member "
+            "(scripts/release-pack-archive) or a one-entry zip",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

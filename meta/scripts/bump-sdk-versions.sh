@@ -124,7 +124,8 @@ done
 # Meta's packages move with this bump (scripts/check_inrepo_version_pins.py
 # --write): Connect's TypeScript SDK accepts @rkat/meta-sdk, and its Python
 # native-host extra requires meerkat-meta, from this version. A pin it cannot
-# move stays listed for CI's version parity check; only an error stops the bump.
+# move stays listed for CI's version parity check, and for the release hook,
+# which runs the check again and stops on it; only an error stops the bump.
 TOPLEVEL="$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null || true)"
 if [ -n "$TOPLEVEL" ] && [ -f "$TOPLEVEL/scripts/check_inrepo_version_pins.py" ]; then
     set +e

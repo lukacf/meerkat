@@ -53,42 +53,79 @@ const oneOf = (value: unknown, values: readonly string[]) => string(value) && va
 const uuid = (value: unknown) => string(value)
   && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 const optionalStrings = (value: RecordValue, keys: string[]) => keys.every(key => optional(value[key], string));
-const operation = (value: unknown) => oneOf(value, ["add", "remove", "reload"]);
-const phase = (value: unknown) => oneOf(value, ["pending", "applied", "draining", "forced", "failed"]);
+
+/** The wire vocabularies this projection accepts, each equal to the Core wire
+ * schema's (artifacts/schemas/wire-types.json); runtime-append-projection.vitest.test.ts
+ * fails when the schema gains a value one of them lacks. A notice of a kind
+ * outside SYSTEM_NOTICE_KINDS makes its whole notice snapshot unusable. */
+export const SYSTEM_NOTICE_KINDS = [
+  "generic", "comms", "external_event", "mcp_pending", "mcp", "background_job",
+  "tool_scope", "tool_scope_warning", "auth_reauth_required", "tool_process_recovery",
+] as const;
+export const SYSTEM_NOTICE_DIRECTIONS = ["incoming", "outgoing", "internal"] as const;
+export const SENDER_CONTENT_TAINTS = ["clean", "tainted"] as const;
+export const BACKGROUND_JOB_TERMINAL_STATUSES = [
+  "completed", "failed", "aborted", "cancelled", "retired", "terminated",
+] as const;
+export const TOOL_CONFIG_CHANGE_OPERATIONS = ["add", "remove", "reload"] as const;
+export const EXTERNAL_TOOL_DELTA_PHASES = ["pending", "applied", "draining", "forced", "failed"] as const;
+export const TOOL_CONFIG_CHANGE_DOMAINS = ["tool_scope", "deferred_catalog"] as const;
+
+const operation = (value: unknown) => oneOf(value, TOOL_CONFIG_CHANGE_OPERATIONS);
+const phase = (value: unknown) => oneOf(value, EXTERNAL_TOOL_DELTA_PHASES);
 
 // Validate the Core wire shape before a complete image can invalidate existing
 // rows. Core's SystemNoticeBlock decoder preserves unknown block tags, while
 // known tags and SystemNoticeKind use their typed contracts.
+// Each closed tagged union below is one table of validators keyed by its tag,
+// so its exported list of tags is exactly the set it accepts.
+const IMAGE_SOURCE_VALIDATORS: Record<string, (block: RecordValue) => boolean> = {
+  inline: block => string(block.data),
+  blob: block => string(block.blob_id),
+};
+const VIDEO_SOURCE_VALIDATORS: Record<string, (block: RecordValue) => boolean> = {
+  inline: block => string(block.data),
+  uri: block => string(block.uri),
+};
+export const IMAGE_SOURCES = Object.keys(IMAGE_SOURCE_VALIDATORS);
+export const VIDEO_SOURCES = Object.keys(VIDEO_SOURCE_VALIDATORS);
+const tagged = (table: Record<string, (block: RecordValue) => boolean>, tag: unknown, block: RecordValue) =>
+  string(tag) && Object.hasOwn(table, tag) && table[tag](block);
+
+const CONTENT_BLOCK_VALIDATORS: Record<string, (block: RecordValue) => boolean> = {
+  text: block => string(block.text),
+  image: block => string(block.media_type) && tagged(IMAGE_SOURCE_VALIDATORS, block.source, block),
+  video: block => string(block.media_type) && ordinal(block.duration_ms)
+    && tagged(VIDEO_SOURCE_VALIDATORS, block.source, block),
+  structured: block => Object.hasOwn(block, "data"),
+  skill_context: block => {
+    const key = record(block.skill_key);
+    return string(block.text) && !!key && uuid(key.source_uuid) && string(key.skill_name)
+      && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(key.skill_name);
+  },
+};
+/** The content block types a notice's content may hold (schema ContentBlock). */
+export const CONTENT_BLOCK_TYPES = Object.keys(CONTENT_BLOCK_VALIDATORS);
+
 function contentBlock(value: unknown): boolean {
   const block = record(value);
-  if (!block) return false;
-  switch (block.type) {
-    case "text": return string(block.text);
-    case "image": return string(block.media_type) && (block.source === "inline" ? string(block.data)
-      : block.source === "blob" && string(block.blob_id));
-    case "video": return string(block.media_type) && ordinal(block.duration_ms)
-      && (block.source === "inline" ? string(block.data) : block.source === "uri" && string(block.uri));
-    case "structured": return Object.hasOwn(block, "data");
-    case "skill_context": {
-      const key = record(block.skill_key);
-      return string(block.text) && !!key && uuid(key.source_uuid) && string(key.skill_name)
-        && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(key.skill_name);
-    }
-    default: return false;
-  }
+  return !!block && tagged(CONTENT_BLOCK_VALIDATORS, block.type, block);
 }
+
+const TOOL_CONFIG_STATUS_VALIDATORS: Record<string, (status: RecordValue) => boolean> = {
+  boundary_applied: status => boolean(status.base_changed) && boolean(status.visible_changed)
+    && ordinal(status.revision),
+  deferred_catalog_delta: status => ordinal(status.added_hidden_count)
+    && ordinal(status.removed_hidden_count) && ordinal(status.pending_source_count),
+  warning_failed_closed: status => string(status.error),
+  external_tool_delta: status => phase(status.phase) && optional(status.detail, string),
+};
+/** The tool-config status kinds (schema ToolConfigChangeStatus). */
+export const TOOL_CONFIG_STATUS_KINDS = Object.keys(TOOL_CONFIG_STATUS_VALIDATORS);
 
 function toolConfigStatus(value: unknown): boolean {
   const status = record(value);
-  if (!status) return false;
-  switch (status.kind) {
-    case "boundary_applied": return boolean(status.base_changed) && boolean(status.visible_changed) && ordinal(status.revision);
-    case "deferred_catalog_delta": return ordinal(status.added_hidden_count)
-      && ordinal(status.removed_hidden_count) && ordinal(status.pending_source_count);
-    case "warning_failed_closed": return string(status.error);
-    case "external_tool_delta": return phase(status.phase) && optional(status.detail, string);
-    default: return false;
-  }
+  return !!status && tagged(TOOL_CONFIG_STATUS_VALIDATORS, status.kind, status);
 }
 
 // Core 0.9.4 writes the tool-config lifecycle bit as `settled`; rows that 0.9.3
@@ -100,7 +137,7 @@ function toolConfig(value: unknown): boolean {
   return !!payload && operation(payload.operation) && string(payload.target) && boolean(lifecycleBit(payload))
     && toolConfigStatus(payload.status_info)
     && optional(payload.applied_at_turn, value => ordinal(value) && value <= 0xffff_ffff)
-    && optional(payload.domain, value => oneOf(value, ["tool_scope", "deferred_catalog"]))
+    && optional(payload.domain, value => oneOf(value, TOOL_CONFIG_CHANGE_DOMAINS))
     && optional(payload.deferred_catalog_delta, value => {
       const delta = record(value);
       return !!delta && ["added_hidden_names", "removed_hidden_names", "pending_sources"]
@@ -113,12 +150,12 @@ function noticeBlock(value: unknown): boolean {
   if (!block || !string(block.type)) return false;
   const content = (value: unknown) => Array.isArray(value) && value.every(contentBlock);
   switch (block.type) {
-    case "comms": return string(block.kind) && oneOf(block.direction, ["incoming", "outgoing", "internal"])
+    case "comms": return string(block.kind) && oneOf(block.direction, SYSTEM_NOTICE_DIRECTIONS)
       && optional(block.peer, value => {
         const peer = record(value);
         return !!peer && uuid(peer.id) && optional(peer.display_name, string);
       })
-      && optional(block.sender_taint, value => oneOf(value, ["clean", "tainted"]))
+      && optional(block.sender_taint, value => oneOf(value, SENDER_CONTENT_TAINTS))
       && optionalStrings(block, ["request_id", "intent", "status", "summary"])
       && defaulted(block.content, content);
     case "external_event": return string(block.source) && string(block.event_type)
@@ -129,7 +166,7 @@ function noticeBlock(value: unknown): boolean {
       && defaulted(block.settled, boolean) && defaulted(block.persisted, boolean)
       && defaulted(block.pending_sources, strings);
     case "background_job": return string(block.job_id)
-      && oneOf(block.status, ["completed", "failed", "aborted", "cancelled", "retired", "terminated"])
+      && oneOf(block.status, BACKGROUND_JOB_TERMINAL_STATUSES)
       && optionalStrings(block, ["display_name", "detail"]) && defaulted(block.persisted, boolean);
     case "auth": return string(block.state) && optionalStrings(block, ["binding", "detail"]);
     case "runtime_notice": return string(block.category) && optional(block.detail, string);
@@ -140,8 +177,7 @@ function noticeBlock(value: unknown): boolean {
 
 function canonicalNotice(message: RecordValue): boolean {
   return message.role === "system_notice"
-    && oneOf(message.kind, ["generic", "comms", "external_event", "mcp_pending", "mcp", "background_job",
-      "tool_scope", "tool_scope_warning", "auth_reauth_required"])
+    && oneOf(message.kind, SYSTEM_NOTICE_KINDS)
     && optional(message.body, string)
     && defaulted(message.blocks, value => Array.isArray(value) && value.every(noticeBlock))
     && string(message.created_at) && Number.isFinite(Date.parse(message.created_at));

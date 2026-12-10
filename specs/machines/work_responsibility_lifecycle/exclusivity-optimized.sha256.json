@@ -8,7 +8,7 @@
     "model_sha256": "82e0360bca52bbf2d0fdb43e3a0cab639449d1a423c4a26eda3f5fec7dec1fdc",
     "config_sha256": "bb6d5a5dfdabb650021590794dfa2d5edd7137ec21ee5d6846519452e2817f95",
     "incoming_companion_sha256": "93b1a0d33b2bb74d794be9d52b49b243c11e8308c2f6e72f87562eeafb03f06e",
-    "output_companion_sha256": "b645f1cf9cd020b3a5c8a0e9eed7c6f28269e70ddf768f163798de3f43428e5f",
+    "output_companion_sha256": "4c476898d53c2179a0693371fa8f9a01bc2ec8c65c86bd592ebce9e07ceda0f9",
     "admitted_transitions": {
       "BindDecider": [
         "WorkResponsibilityActorRelationValues",
@@ -1292,6 +1292,98 @@
         "expected_version",
         "succession_use",
         "generation_taken"
+      ]
+    },
+    "dead_bindings": {
+      "BindDeciderNoPartAbsent": [
+        "expected_version",
+        "grant",
+        "host_answers_installed",
+        "party_kind",
+        "seat"
+      ],
+      "BindDeciderNoResponsibility": [
+        "expected_version",
+        "grant",
+        "host_answers_installed",
+        "party_kind",
+        "seat"
+      ],
+      "BindDeciderUnboundAbsent": [
+        "expected_version",
+        "grant",
+        "host_answers_installed",
+        "party_kind",
+        "seat"
+      ],
+      "DelegateNoPartAbsent": [
+        "child_free",
+        "delegate_holds",
+        "expected_version",
+        "host_answers_installed",
+        "is_child",
+        "party_kind",
+        "seat"
+      ],
+      "DelegateNoResponsibility": [
+        "child_free",
+        "delegate_holds",
+        "expected_version",
+        "host_answers_installed",
+        "is_child",
+        "party_kind",
+        "seat"
+      ],
+      "DelegateUnboundAbsent": [
+        "child_free",
+        "delegate_holds",
+        "expected_version",
+        "host_answers_installed",
+        "is_child",
+        "party_kind",
+        "seat"
+      ],
+      "NameNoPartAbsent": [
+        "already_named",
+        "expected_version",
+        "host_answers_installed",
+        "party_kind",
+        "seat"
+      ],
+      "NameNoResponsibility": [
+        "already_named",
+        "expected_version",
+        "host_answers_installed",
+        "party_kind",
+        "seat"
+      ],
+      "NameUnboundAbsent": [
+        "already_named",
+        "expected_version",
+        "host_answers_installed",
+        "party_kind",
+        "seat"
+      ],
+      "TakeOverByAnotherGraphAbsent": [
+        "expected_version",
+        "generation_taken",
+        "host_answers_installed",
+        "succession",
+        "succession_use"
+      ],
+      "TakeOverOfNothing": [
+        "expected_version",
+        "generation_taken",
+        "host_answers_installed",
+        "succession",
+        "succession_use"
+      ],
+      "TakeOverUnboundAbsent": [
+        "expected_version",
+        "generation_taken",
+        "host_answers_installed",
+        "succession",
+        "succession_use"
       ]
     }
   },
@@ -1302,7 +1394,7 @@
     "model_sha256": "82e0360bca52bbf2d0fdb43e3a0cab639449d1a423c4a26eda3f5fec7dec1fdc",
     "config_sha256": "58d6db136f1ff92974c714e9f824656ff09a0eb5ef3b7e20f014161df72ea826",
     "incoming_companion_sha256": "93b1a0d33b2bb74d794be9d52b49b243c11e8308c2f6e72f87562eeafb03f06e",
-    "output_companion_sha256": "b645f1cf9cd020b3a5c8a0e9eed7c6f28269e70ddf768f163798de3f43428e5f",
+    "output_companion_sha256": "4c476898d53c2179a0693371fa8f9a01bc2ec8c65c86bd592ebce9e07ceda0f9",
     "admitted_transitions": {
       "BindDecider": [
         "WorkResponsibilityActorRelationValues",
@@ -2586,6 +2678,98 @@
         "expected_version",
         "succession_use",
         "generation_taken"
+      ]
+    },
+    "dead_bindings": {
+      "BindDeciderNoPartAbsent": [
+        "expected_version",
+        "grant",
+        "host_answers_installed",
+        "party_kind",
+        "seat"
+      ],
+      "BindDeciderNoResponsibility": [
+        "expected_version",
+        "grant",
+        "host_answers_installed",
+        "party_kind",
+        "seat"
+      ],
+      "BindDeciderUnboundAbsent": [
+        "expected_version",
+        "grant",
+        "host_answers_installed",
+        "party_kind",
+        "seat"
+      ],
+      "DelegateNoPartAbsent": [
+        "child_free",
+        "delegate_holds",
+        "expected_version",
+        "host_answers_installed",
+        "is_child",
+        "party_kind",
+        "seat"
+      ],
+      "DelegateNoResponsibility": [
+        "child_free",
+        "delegate_holds",
+        "expected_version",
+        "host_answers_installed",
+        "is_child",
+        "party_kind",
+        "seat"
+      ],
+      "DelegateUnboundAbsent": [
+        "child_free",
+        "delegate_holds",
+        "expected_version",
+        "host_answers_installed",
+        "is_child",
+        "party_kind",
+        "seat"
+      ],
+      "NameNoPartAbsent": [
+        "already_named",
+        "expected_version",
+        "host_answers_installed",
+        "party_kind",
+        "seat"
+      ],
+      "NameNoResponsibility": [
+        "already_named",
+        "expected_version",
+        "host_answers_installed",
+        "party_kind",
+        "seat"
+      ],
+      "NameUnboundAbsent": [
+        "already_named",
+        "expected_version",
+        "host_answers_installed",
+        "party_kind",
+        "seat"
+      ],
+      "TakeOverByAnotherGraphAbsent": [
+        "expected_version",
+        "generation_taken",
+        "host_answers_installed",
+        "succession",
+        "succession_use"
+      ],
+      "TakeOverOfNothing": [
+        "expected_version",
+        "generation_taken",
+        "host_answers_installed",
+        "succession",
+        "succession_use"
+      ],
+      "TakeOverUnboundAbsent": [
+        "expected_version",
+        "generation_taken",
+        "host_answers_installed",
+        "succession",
+        "succession_use"
       ]
     }
   }

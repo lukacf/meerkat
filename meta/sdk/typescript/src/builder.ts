@@ -179,6 +179,8 @@ export interface MetaBuilderConfig {
   meerkatConfigPath: string | null;
   /** `runtime_options.provider_credentials_root`; absent or `null` sends nothing. */
   providerCredentialsRoot?: string | null;
+  /** `runtime_options.session_identity_config_root`; absent or `null` sends nothing. */
+  sessionIdentityConfigRoot?: string | null;
   /** `runtime_options.native_realm`; absent or `null` sends nothing. */
   nativeRealm?: NativeRealm | null;
   /** `runtime_options.member_auth_binding`; absent or `null` sends nothing. */
@@ -261,6 +263,7 @@ function defaultConfig(): MetaBuilderConfig {
     accessConfigPath: null,
     meerkatConfigPath: null,
     providerCredentialsRoot: null,
+    sessionIdentityConfigRoot: null,
     nativeRealm: null,
     memberAuthBinding: null,
     httpListen: null,
@@ -520,6 +523,48 @@ export class MetaBuilder {
       throw new Error("providerCredentialsRoot path must not be empty");
     }
     this._config.providerCredentialsRoot = rootPath;
+    return this;
+  }
+
+  /**
+   * Keep the members' comms key pairs under `rootPath`.
+   *
+   * Emitted as `runtime_options.session_identity_config_root`. A member on
+   * in-process comms has a key pair of its own, one directory per session.
+   * With this root the gateway keeps them under
+   * `<rootPath>/.rkat/session_comms_identity` and looks nowhere else. Without
+   * it they are under the per-user default of the account that runs the
+   * gateway: `$XDG_STATE_HOME/meerkat/session_comms_identity` (else
+   * `~/.local/state/meerkat/session_comms_identity`) on Linux,
+   * `~/Library/Application Support/meerkat/session_comms_identity` on macOS.
+   *
+   * A restored member's comms endpoint must match the one its state recorded,
+   * so a start that does not find the key pairs brings every restored member
+   * up broken. Keep the root on storage that survives a restart and moves
+   * with the state directory, and pass the same root on every reopen: a start
+   * on another host with that state and that root then recovers as a restart
+   * on the same host does. Turning the root on, or changing it, for members
+   * whose key pairs are elsewhere marks each of them broken at the next
+   * start: copy their per-session directories into
+   * `<rootPath>/.rkat/session_comms_identity` first.
+   *
+   * The same root is the user-global convention root of the agents the
+   * gateway builds, which Meerkat consults when it resolves skill
+   * repositories. Pass an absolute path: the gateway takes the path as it is
+   * given and does not check that the directory exists. A relative path is
+   * not refused: it resolves against the working directory of the gateway
+   * process, which is this host's own when the SDK starts the gateway, so a
+   * host started from another directory looks for the key pairs in another
+   * place. Opt-in: without this call the gateway keeps the per-user default
+   * as before. Mirrors the Python builder's
+   * `session_identity_config_root(path)` and the Rust builder's
+   * `session_identity_config_root`.
+   */
+  sessionIdentityConfigRoot(rootPath: string): this {
+    if (!rootPath.trim()) {
+      throw new Error("sessionIdentityConfigRoot path must not be empty");
+    }
+    this._config.sessionIdentityConfigRoot = rootPath;
     return this;
   }
 

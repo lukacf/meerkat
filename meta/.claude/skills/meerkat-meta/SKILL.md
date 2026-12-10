@@ -9,6 +9,8 @@ Meta is the companion composition and product layer around the Meerkat multi-age
 
 Apps own desired roster and product policy. Meerkat machines admit member and session transitions. Meta translates app intent into those authorities, supervises its own operational modules, and owns product-facing projection, streaming, inspection, and console composition.
 
+For team creation or roster updates, use the [team provisioning skill](https://github.com/lukacf/meerkat/blob/main/.claude/skills/meerkat-team-provisioning/SKILL.md): preview the changes, apply with the current spec digest, then check effective state and Console placement.
+
 ## Current Baseline
 
 Source: `meta/` in the `lukacf/meerkat` repository, beside Core and Connect in

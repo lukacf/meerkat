@@ -130,6 +130,9 @@ _GATEWAY_CASES = {
     "test_question_opens_while_host_is_connected_real_gateway.py": (
         "test_a_question_an_agent_asks_while_the_host_is_connected_is_noticed_read_and_answered",
     ),
+    "test_schedule_fire_bootstrap_real_gateway.py": (
+        "test_stored_schedule_completes_before_public_build_returns",
+    ),
     "test_work_orders_real_gateway.py": (
         "test_the_host_declares_reads_offers_is_refused_by_code_and_accepts",
         "test_an_apply_and_the_read_say_that_this_run_declared_the_table",

@@ -97,6 +97,43 @@ them.
   is written. `CompactionConfig`, the compactor's own configuration, and the
   `Compactor` trait are unchanged.
 
+- **Rust hosts that write `BridgeCapabilities` in full, or match it field by
+  field:** `meerkat_contracts::wire::BridgeCapabilities` gains the public
+  field `member_work_orders`, a `bool`, after every field already published
+  (see Added). A struct literal that names every field no longer compiles
+  until it names the new one or ends in `..BridgeCapabilities::default()`,
+  and a pattern that names every field needs the new one or `..`. On the
+  wire the member is left out for a host that declares nothing and reads as
+  `false` when it is absent, so such a host's bind, rebind and status
+  answers are what 0.9.22 sent. A 0.9.22 reader refuses an answer that
+  names the member, as it refuses any member it does not know: a 0.9.22
+  controller cannot bind or poll a member host that declares member work
+  orders, and a member host taken back to 0.9.22 cannot read the binding
+  record it stored while it declared them. Turn the option on only where
+  the controller runs this release (see Upgrade notes).
+
+- **Rust hosts that write `WireHostCapabilityFlags` in full, or match it
+  field by field:** `meerkat_contracts::wire::WireHostCapabilityFlags`, the
+  capability record of `mob/bind_host` and `mob/hosts`, gains the public
+  field `member_work_orders`, a `bool`, after every field already
+  published. A struct literal that names every field needs the new one; the
+  type has no default. In JSON the member is left out for a host that
+  declares nothing and reads as `false` when absent. A 0.9.22 Rust reader
+  of these results refuses a record that names the member; the 0.9.22
+  Python and TypeScript SDKs read the members they know by name.
+
+- **Rust hosts that write `MobHostCapabilityRecord` in full, or match it
+  field by field:** `meerkat_mob::store::MobHostCapabilityRecord`, the
+  stored capability record of a bound member host, gains the public field
+  `member_work_orders`, a `bool`, after every field already published. A
+  stored record without the member reads as `false`, and `false` is left
+  out when the record is written, so the record of a host that declares
+  nothing keeps its bytes. A 0.9.22 controller reads a record that names
+  the member and passes over it, but its SQLite store replaces and removes
+  a host's record by comparing the stored bytes with its own copy, which
+  lacks the member: it can neither refresh nor revoke such a host until the
+  record is written without the member (see Upgrade notes).
+
 - Behaviour-only (not measured by the gate), Rust API of `meerkat-runtime`:
   `EphemeralRuntimeDriver::drain_events` and
   `PersistentRuntimeDriver::drain_events` keep their signatures and return
@@ -204,6 +241,35 @@ them.
 
   See "Compaction settings" in `docs/concepts/configuration.mdx` and "The
   notice that a compaction is near" in `docs/guides/memory.mdx`. (#3507)
+
+- **A member host can declare that members placed on it may be given member
+  work orders.** The declaration is a host capability, `member_work_orders`,
+  off unless the host's operator turns it on with
+  `rkat mob host --member-work-orders` (Rust hosts:
+  `MobHostActorOptions::with_member_work_orders(true)` through
+  `spawn_mob_host_actor_with_options`; `spawn_mob_host_actor` declares
+  nothing). The controller grants nothing at bind: it records what each
+  host declared in the mob's machine and in the stored host record, and
+  shows it in the bind result, in `mob/hosts` and in the host types of the
+  Python and TypeScript SDKs of Core and Meta (`member_work_orders`,
+  `memberWorkOrders`). The Python SDKs read `False` for a host that
+  declared nothing; in the TypeScript SDKs the member is optional and
+  absent for such a host, so test it for truth and not against `false`.
+  A placed spawn that requires member work orders is
+  refused on a host that did not declare them
+  (`MobError::MemberWorkOrdersNotDeclared`). While a member admitted under
+  the declaration is placed on a host, an answer of that host without the
+  declaration is a capability contract violation: a bind and a rebind are
+  refused as they are for the tracked input cancel contract, and a status
+  poll records the violation as the host's failure while the mob runs on
+  and its members can be retired. `mob/hosts` then shows the host with the
+  `freshness_reason` `host_capability_contract_violation`, a new reason
+  that says the host answered and its answer was refused; its
+  `control_reachability` is `unreachable`, as for every status answer that
+  is not accepted. No other reason changed. WorkGraph item tools stay
+  refused on a
+  placement, and `workgraph_required` with its denial is unchanged. A host
+  that is not given the option behaves as in 0.9.22.
 
 - `PersistentSessionService::session_summary(id)` answers what `list`
   answers for one session, read from that session's own entry of the
@@ -828,6 +894,33 @@ them.
   to this release, read the realm's configuration and state the key again
   if it is gone. Nothing a session stores depends on the key, so sessions
   resume either way.
+
+- Member work orders on a member host are off unless the host's operator
+  turns them on (`rkat mob host --member-work-orders`). A host that is not
+  given the option declares nothing, and its answers and its stored records
+  are what 0.9.22 wrote. Give a member host the option only when its
+  controlling host runs this release or a later one: a 0.9.22 controller
+  refuses the bind and status answers of a host that declares member work
+  orders. Before a controller or a member host that used the
+  option goes back to 0.9.22: retire the members that were admitted with
+  member work orders, start the member host without the option, and bind
+  the host again from the controller (a bind of a bound host takes its
+  capabilities anew and writes the stored record without the member; the
+  status poll of a running mob does the same). For the member host's own
+  binding record, bind the host anew (revoke, then bind) or rotate the
+  supervisor. A member host that is started without the option, or taken
+  back to 0.9.22, while such a member is still placed on it keeps its
+  recorded declaration on the controlling host, which then records the
+  capability violation for the host at every status poll. A revival of
+  that member is refused by the host (a 0.9.22 host cannot decode the
+  command and answers it as unsupported), and the refusal breaks that
+  member alone: it is recorded Broken with the refusal as its reason,
+  delivery to it is refused, and the mob runs on. The Broken member is not
+  tried again by itself and is still placed, so the host's status poll
+  keeps recording the violation until the member is retired or the host
+  declares again. With the option back on the host, retire the member and
+  spawn it again, or restart the controlling host, whose first wake tries
+  the revival once more.
 
 - Rolling back with `xhigh` on Gemini 4 Hydrogen. A session, a mob profile
   or a member spec that holds `gemini-4-hydrogen` with `reasoning_effort`

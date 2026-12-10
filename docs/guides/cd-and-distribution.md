@@ -388,10 +388,10 @@ there, and a step, a key or a name added to the workflow is added to the
 check's list in the change that adds it:
 
 - an upload's condition and patterns are read as the runner and the release
-  action read them (a status function's name in any case, `files` split on
-  commas as well as on line ends), and the condition names none of the four
-  status functions: `success()` too, negated or compared, runs the upload
-  after a failed read;
+  action read them (a status function's name and an input's name in any
+  case, `files` split on commas as well as on line ends), and the condition
+  names none of the four status functions: `success()` too, negated or
+  compared, runs the upload after a failed read;
 - as far as a command's own words show it, a file reaches a release through
   the release action, or through the semver baseline's `gh release upload`;
   the workflow runs no other `gh release` subcommand but `download`, `view`

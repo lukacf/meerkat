@@ -378,12 +378,14 @@ them.
   such as `"if": false`, a space before a key's colon, a flow mapping, an
   alias), where it used to step over the line and pass; reads an upload's
   condition and patterns as the runner and the release action do (a status
-  function's name in any case, `success()` refused with the other three,
-  `files` split on commas); and holds that a
+  function's name and an input's name in any case, `success()` refused
+  with the other three, `files` split on commas); and holds that, as far
+  as a command's own words show it, a
   file reaches a release through the release action or the semver
   baseline's upload alone, that a publisher's read runs this repository's
   check from the job's one checkout under no `BASH_ENV` or `PYTHON*`
-  variable and on the runner's own search path, that a publisher's steps
+  variable, on an Ubuntu image GitHub hosts (in no container) and on that
+  runner's own search path, that a publisher's steps
   before its read are the ones the check holds by name, and that no
   archive is written again after its read by `tar` in any spelling or by
   `zip`. Where a list of what to refuse kept growing, the check holds a

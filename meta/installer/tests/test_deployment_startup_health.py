@@ -1217,3 +1217,308 @@ async def test_each_child_is_stopped_as_unreported_until_it_reports_a_horizon(fi
     application = gateway_horizon_ms() // 1000 + TRANSPORT_AND_ADAPTER_MARGIN
     assert observed == [(None, None, application + 10 + 5)]
     assert windows and set(windows) == {application}
+
+
+# Startup steps: an application reports what it has reached before readiness,
+# one line {"progress": {"step": ...}} each. The worker journals a sentence of
+# its own for each and starts its wait again.
+
+STARTING = "Starting your application and bootstrapping its native agents."
+NOTHING_REPORTED = ("The application did not finish native startup verification in time. "
+                    "Rebuild a package with the current host if it lacks Forge readiness reporting.")
+STEP_BOOTSTRAP = {"complete": True, "ready": True, "counts": {"broken": 0}, "identities": {"lead:main": {}}}
+STEP_DEFINITION = {"agents": [{"identity": "lead:main"}, {"identity": "review:main"}],
+                   "mcpConnections": [{"id": "tracker", "name": "Issue tracker"}, {"id": "notes", "name": ""}]}
+
+
+def step_child(supervisor, definition, body):
+    """Replace the fixture's application by one whose `body` writes to the readiness pipe."""
+    (supervisor.destination / "app.py").write_text(
+        "import json,os,time\n"
+        "fd=int(os.environ['MOBKIT_LAUNCH_READY_FD'])\n"
+        f"ready={{'pid':os.getpid(),'bootstrap':{STEP_BOOTSTRAP!r},"
+        f"'console_url':'http://127.0.0.1:{definition['port']}/console'}}\n"
+        "def line(value):\n os.write(fd,(json.dumps(value)+'\\n').encode())\n"
+        "def step(name,**detail):\n line({'progress':{'step':name,**detail}})\n"
+        + body + "time.sleep(60)\n")
+
+
+def journalled(supervisor):
+    """This start's journal sentences, from the worker's own first one on."""
+    messages = [item["message"] for item in read_receipt(supervisor.directory)["progress"]]
+    return messages[len(messages) - 1 - messages[::-1].index(STARTING):] if STARTING in messages else []
+
+
+async def reported_step(supervisor, task, sentence):
+    """Wait, as long as a slow host needs, until the worker journalled this step."""
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if task.done():
+            await task
+        if sentence in journalled(supervisor):
+            return
+        await asyncio.sleep(.01)
+    pytest.fail(f"The worker never journalled the step: {sentence}")
+
+
+async def ended_start(supervisor, task, error):
+    """The error that ended a start by the worker's own deadline, not by this row's wait."""
+    with pytest.raises(error) as raised:
+        await asyncio.wait_for(asyncio.shield(task), 30)
+    assert task.done(), "The worker must end the start itself"
+    assert supervisor.child is None
+    return str(raised.value)
+
+
+async def test_reported_steps_renew_the_wait_and_are_journalled_in_order(fixture, monkeypatch):
+    import launchkit.deployment_worker as worker
+    supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})])
+    release = supervisor.destination / "release-steps"
+    step_child(supervisor, definition,
+        "step('child',phase='entered')\nstep('application_loaded')\nstep('runtime_starting')\n"
+        f"while not os.path.exists({str(release)!r}):\n step('agent',identity='lead:main')\n time.sleep(.25)\n"
+        "step('runtime_ready')\nstep('application_started')\nline(ready)\nos.close(fd)\n")
+    # The child has seconds to start and seconds between its steps, so a slow
+    # host cannot use either window up. The steps below outlast both.
+    monkeypatch.setattr(worker, "START_TIMEOUT", 3)
+    monkeypatch.setattr(worker, "STARTUP_STEP_SILENCE", 3)
+    published = []
+    def on_ready():
+        published.append(True)
+        supervisor.stop.set()
+    task = asyncio.create_task(supervisor.start(definition, on_ready=on_ready))
+    try:
+        await reported_step(supervisor, task, "Agent 1 of 1 is being built: lead:main.")
+        # Longer than a start without steps may take, and than one silence.
+        await asyncio.sleep(3.25)
+        assert not task.done() and console.requests == [] and published == []
+        release.touch()
+        await asyncio.wait_for(task, 30)
+        assert published == [True] and read_receipt(supervisor.directory)["health"] == "ready"
+        messages = journalled(supervisor)
+        assert [message for index, message in enumerate(messages) if index == 0 or message != messages[index - 1]] == [
+            STARTING,
+            "The application process started.",
+            "Your application definition is loaded.",
+            "Starting the agent runtime.",
+            "Agent 1 of 1 is being built: lead:main.",
+            "The agent runtime is ready.",
+            "Your application started.",
+            "Native agents finished bootstrap. Checking the actual Console before publishing readiness.",
+            "Your application passed native bootstrap and actual Console health.",
+        ]
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_an_application_that_reports_nothing_ends_as_before(fixture, monkeypatch):
+    import launchkit.deployment_worker as worker
+    supervisor, definition, console = await fixture([])
+    (supervisor.destination / "app.py").write_text("import time\ntime.sleep(60)\n")
+    monkeypatch.setattr(worker, "START_TIMEOUT", .15)
+    task = asyncio.create_task(supervisor.start(definition))
+    try:
+        assert await ended_start(supervisor, task, TimeoutError) == NOTHING_REPORTED
+        assert journalled(supervisor) == [STARTING] and console.requests == []
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_silence_after_a_step_ends_the_start_and_names_the_step(fixture, monkeypatch):
+    import launchkit.deployment_worker as worker
+    supervisor, definition, console = await fixture([])
+    step_child(supervisor, definition, "step('runtime_starting')\n")
+    # The child has the whole unchanged first window to start in; the worker's
+    # own deadline ends the start 0.15 seconds after the one step.
+    monkeypatch.setattr(worker, "STARTUP_STEP_SILENCE", .15)
+    task = asyncio.create_task(supervisor.start(definition))
+    try:
+        assert await ended_start(supervisor, task, TimeoutError) == (
+            "The application reported nothing for 0.15 seconds after this step: Starting the agent runtime.")
+        assert journalled(supervisor) == [STARTING, "Starting the agent runtime."] and console.requests == []
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_steps_without_end_stop_at_the_limit_of_the_whole_start(fixture, monkeypatch):
+    import launchkit.deployment_worker as worker
+    supervisor, definition, console = await fixture([])
+    step_child(supervisor, definition, "while True:\n step('agent',identity='lead:main')\n time.sleep(.05)\n")
+    # Every step asks for a silence far longer than the whole start may take.
+    monkeypatch.setattr(worker, "STARTUP_STEPS_TIMEOUT", 1)
+    task = asyncio.create_task(supervisor.start(definition))
+    try:
+        assert await ended_start(supervisor, task, TimeoutError) == (
+            "The application did not finish starting within 1 seconds. "
+            "Its last reported step: Agent 1 of 1 is being built: lead:main.")
+        assert console.requests == []
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_line_that_is_no_step_renews_no_wait_and_is_not_journalled(fixture, monkeypatch):
+    import launchkit.deployment_worker as worker
+    supervisor, definition, console = await fixture([])
+    step_child(supervisor, definition,
+        "step('runtime_starting')\n"
+        "while True:\n"
+        " step('agent_restored')\n"
+        " step('runtime_ready',note='text of the application')\n"
+        " step('child',phase='text of the application')\n"
+        " step('gateway_phase',phase='rebuild')\n"
+        " step('tool_connection',index=2,total=1,id='tracker')\n"
+        " step('agent',identity=7)\n"
+        " line({'progress':'runtime_ready'})\n"
+        # A step in every other respect, and longer than a step line may be.
+        " step('tool_connection',index=1,total=1,id='x'*2000)\n"
+        " time.sleep(.05)\n")
+    monkeypatch.setattr(worker, "STARTUP_STEP_SILENCE", .5)
+    task = asyncio.create_task(supervisor.start(definition))
+    try:
+        assert await ended_start(supervisor, task, TimeoutError) == (
+            "The application reported nothing for 0.5 seconds after this step: Starting the agent runtime.")
+        assert journalled(supervisor) == [STARTING, "Starting the agent runtime."] and console.requests == []
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_steps_past_their_count_renew_no_wait(fixture, monkeypatch):
+    import launchkit.deployment_worker as worker
+    supervisor, definition, console = await fixture([])
+    step_child(supervisor, definition, "while True:\n step('agent',identity='lead:main')\n time.sleep(.05)\n")
+    monkeypatch.setattr(worker, "MAX_STARTUP_STEPS", 3)
+    monkeypatch.setattr(worker, "STARTUP_STEP_SILENCE", .5)
+    task = asyncio.create_task(supervisor.start(definition))
+    try:
+        assert await ended_start(supervisor, task, TimeoutError) == (
+            "The application reported nothing for 0.5 seconds after this step: "
+            "Agent 1 of 1 is being built: lead:main.")
+        assert journalled(supervisor) == [STARTING] + ["Agent 1 of 1 is being built: lead:main."] * 3
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_step_line_that_carries_anything_else_is_invalid_startup_evidence(fixture):
+    supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})])
+    # Everything readiness needs, and a step: a step can make nothing ready.
+    step_child(supervisor, definition, "line({**ready,'progress':{'step':'runtime_ready'}})\n")
+    task = asyncio.create_task(supervisor.start(definition, on_ready=lambda: pytest.fail("A step is not readiness")))
+    try:
+        assert await ended_start(supervisor, task, ValueError) == (
+            "The application returned invalid startup evidence. Inspect the runtime logs and rebuild the "
+            "checked package.")
+        assert journalled(supervisor) == [STARTING] and console.requests == []
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_steps_after_a_pending_admission_report_renew_nothing(fixture, monkeypatch):
+    from test_admission_health import pending_payload
+    import launchkit.deployment_worker as worker
+    supervisor, definition, console = await fixture([])
+    pending = pending_payload()
+    pending["console_url"] = f"http://127.0.0.1:{definition['port']}/console"
+    step_child(supervisor, definition,
+        f"pending={pending!r}\npending['pid']=os.getpid()\nline(pending)\n"
+        "while True:\n step('agent',identity='lead:main')\n time.sleep(.05)\n")
+    monkeypatch.setattr(worker, "PENDING_HEALTH_WINDOW", .5, raising=False)
+    task = asyncio.create_task(supervisor.start(definition))
+    try:
+        assert await ended_start(supervisor, task, TimeoutError) == NOTHING_REPORTED
+        assert journalled(supervisor) == [STARTING,
+            "Waiting for agent admission to finish. Your application is not ready yet."]
+    finally:
+        supervisor.stop.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_the_application_is_told_that_its_steps_are_followed(fixture):
+    supervisor, definition, console = await fixture([(200, {"identities": [{"identity": "lead:main"}]})])
+    told = supervisor.destination / "told"
+    step_child(supervisor, definition,
+        f"open({str(told)!r},'w').write(repr(os.environ.get('MOBKIT_LAUNCH_READY_STEPS')))\n"
+        "line(ready)\nos.close(fd)\n")
+    def on_ready():
+        supervisor.stop.set()
+    await asyncio.wait_for(supervisor.start(definition, on_ready=on_ready), 30)
+    assert told.read_text() == repr("1")
+
+
+def test_a_step_sentence_comes_from_the_closed_set_and_the_checked_definition():
+    from launchkit.deployment_worker import startup_step
+    agents = []
+    def sentence(**record):
+        return startup_step(record, STEP_DEFINITION, agents)
+    assert [sentence(step="child", phase=phase) for phase in
+            ("entered", "custody-observed", "sdk-imported", "app-imported", "app-main")] == [
+        "The application process started.",
+        "The application confirmed its installed source.",
+        "The agent runtime library is loaded.",
+        "Your application code is loaded.",
+        "Your application is starting.",
+    ]
+    assert sentence(step="application_loaded") == "Your application definition is loaded."
+    assert sentence(step="runtime_starting") == "Starting the agent runtime."
+    assert sentence(step="runtime_ready") == "The agent runtime is ready."
+    assert sentence(step="application_started") == "Your application started."
+    assert [sentence(step="gateway_phase", phase=phase) for phase in ("storage", "restore", "cleanup")] == [
+        "The agent runtime is in its storage phase.",
+        "The agent runtime is in its restore phase.",
+        "The agent runtime is in its cleanup phase.",
+    ]
+    # A connection's name is the definition's; an id it does not name, or one
+    # it names without a name, is counted and not shown.
+    assert sentence(step="tool_connection", index=2, total=3, id="tracker") == (
+        "Tool connection 2 of 3 is ready: Issue tracker.")
+    assert sentence(step="tool_connection", index=1, total=3, id="text of the application") == (
+        "Tool connection 1 of 3 is ready.")
+    assert sentence(step="tool_connection", index=3, total=3, id="notes") == "Tool connection 3 of 3 is ready."
+    # Agents are numbered in the order they are first reported.
+    assert sentence(step="agent", identity="review:main") == "Agent 1 of 2 is being built: review:main."
+    assert sentence(step="agent", identity="lead:main") == "Agent 2 of 2 is being built: lead:main."
+    assert sentence(step="agent", identity="review:main") == "Agent 1 of 2 is being built: review:main."
+    assert sentence(step="agent", identity="text of the application") == "An agent is being built."
+    assert sentence(step="agent") == "An agent is being built."
+    assert agents == ["review:main", "lead:main"]
+
+
+@pytest.mark.parametrize("record", [
+    None, "runtime_ready", ["runtime_ready"], {}, {"step": 7}, {"step": "agent_restored"},
+    {"step": "runtime_ready", "note": "text"}, {"step": "application_loaded", "phase": "entered"},
+    {"step": "child"}, {"step": "child", "phase": "text"}, {"step": "child", "phase": 7},
+    {"step": "child", "phase": "entered", "note": "text"},
+    {"step": "gateway_phase"}, {"step": "gateway_phase", "phase": "rebuild"}, {"step": "gateway_phase", "phase": 7},
+    {"step": "gateway_phase", "phase": ["restore"]},
+    {"step": "tool_connection", "index": 1, "total": 1}, {"step": "tool_connection", "index": 0, "total": 1, "id": "tracker"},
+    {"step": "tool_connection", "index": 2, "total": 1, "id": "tracker"},
+    {"step": "tool_connection", "index": True, "total": 1, "id": "tracker"},
+    {"step": "tool_connection", "index": 1, "total": 1.0, "id": "tracker"},
+    {"step": "tool_connection", "index": 1, "total": 1, "id": 7},
+    {"step": "tool_connection", "index": 1, "total": 1, "id": "tracker", "name": "text"},
+    {"step": "agent", "identity": 7}, {"step": "agent", "identity": None},
+    {"step": "agent", "identity": "lead:main", "name": "text"},
+], ids=repr)
+def test_a_record_outside_the_closed_set_is_no_step(record):
+    from launchkit.deployment_worker import startup_step
+    agents = []
+    assert startup_step(record, STEP_DEFINITION, agents) is None
+    assert agents == []
+
+
+def test_the_gateways_own_deadline_is_the_whole_start_limit_under_a_launcher_that_follows_steps():
+    import launchkit.deployment_worker as worker
+    from launchkit.deployment_deadlines import selected_startup_timeout
+    # Another launcher keeps the deadline every selected start had.
+    assert selected_startup_timeout({}) == 240
+    assert selected_startup_timeout({"MOBKIT_LAUNCH_READY_STEPS": "0"}) == 240
+    assert selected_startup_timeout({"MOBKIT_LAUNCH_READY_STEPS": "true"}) == 240
+    assert selected_startup_timeout({worker.STARTUP_STEPS_VARIABLE: "1"}) == worker.STARTUP_STEPS_TIMEOUT == 1200
+    assert worker.STARTUP_STEPS_VARIABLE == "MOBKIT_LAUNCH_READY_STEPS"
+    assert worker.STARTUP_STEP_SILENCE == worker.START_TIMEOUT == 240

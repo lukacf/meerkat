@@ -173,6 +173,46 @@ async def test_launcher_startup_stop_closes_claimed_pipe_without_status_request(
                 pass
 
 
+def test_a_startup_step_is_written_only_for_a_launcher_that_follows_steps(tmp_path, monkeypatch):
+    module = load_host(monkeypatch, tmp_path)
+    reader, writer = os.pipe()
+    os.set_blocking(reader, False)
+    try:
+        # No launcher: nothing to write to, and no error.
+        monkeypatch.delenv("MOBKIT_LAUNCH_READY_FD", raising=False)
+        monkeypatch.setenv("MOBKIT_LAUNCH_READY_STEPS", "1")
+        module.report_startup_step("runtime_starting")
+        # A launcher that follows no steps gets its one readiness line only.
+        monkeypatch.setenv("MOBKIT_LAUNCH_READY_FD", str(writer))
+        monkeypatch.delenv("MOBKIT_LAUNCH_READY_STEPS")
+        module.report_startup_step("runtime_starting")
+        with pytest.raises(BlockingIOError):
+            os.read(reader, 1)
+        monkeypatch.setenv("MOBKIT_LAUNCH_READY_STEPS", "1")
+        module.report_startup_step("runtime_starting")
+        module.report_startup_step("tool_connection", index=1, total=2, id="tracker")
+        # Longer than a step line may be: not written, and nothing raised.
+        module.report_startup_step("agent", identity="x" * 2000)
+        module.report_startup_step("agent", identity="lead:main")
+        assert [json.loads(line) for line in os.read(reader, 8192).decode().splitlines()] == [
+            {"progress": {"step": "runtime_starting"}},
+            {"progress": {"step": "tool_connection", "index": 1, "total": 2, "id": "tracker"}},
+            {"progress": {"step": "agent", "identity": "lead:main"}},
+        ]
+        # The pipe stays claimed by nobody: readiness still has it.
+        assert os.environ["MOBKIT_LAUNCH_READY_FD"] == str(writer)
+        os.fstat(writer)
+        # A pipe the launcher closed takes nothing and fails nothing.
+        os.close(reader)
+        module.report_startup_step("runtime_ready")
+    finally:
+        for descriptor in (reader, writer):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+
 @pytest.mark.parametrize("stop_stage,startup_fails,front_terminal", [
     (stage, fails, False)
     for stage in ("load", "selection", "connect", "bootstrap", "application", "front", "readiness")
@@ -902,6 +942,155 @@ async def test_application_lifecycle_uses_native_builder_and_cleans_up_failed_st
                           "application_stop", "native_shutdown", "mcp_close", "local_close"]
     if select_host_tools:
         assert selection_calls == [(agent["identity"], ("notes_search",)) for agent in spec["agents"]]
+
+
+@pytest.mark.parametrize("follows_steps,sdk_names_phases", [(True, True), (True, False), (False, True)],
+                         ids=["steps-and-phases", "steps-sdk-without-phases", "launcher-follows-no-steps"])
+async def test_a_start_reports_each_step_it_reaches_and_then_readiness(tmp_path, monkeypatch, follows_steps,
+        sdk_names_phases):
+    import meerkat_mobkit.builder as sdk_builder
+
+    module = load_host(monkeypatch, tmp_path)
+    files = generate_files(starter_blueprint())
+    spec = json.loads(files["deployment.json"])
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/mob.toml").write_text(files["config/mob.toml"])
+    # This application keeps running after its start, as a service does.
+    write_application(tmp_path, APPLICATION.replace("        self.context.stop_event.set()\n", ""))
+    binary = tmp_path / "gateway"
+    binary.touch()
+    monkeypatch.setattr(module, "gateway_path", lambda: binary)
+    monkeypatch.setenv("OPENAI_API_KEY", "isolated-test-value")
+    contexts = []
+    context_type = module.ApplicationContext
+
+    def context(root, deployment, stop_event):
+        value = context_type(root, deployment, stop_event)
+        value.events, value.fail_start = [], False
+        contexts.append(value)
+        return value
+
+    monkeypatch.setattr(module, "ApplicationContext", context)
+
+    class LocalTools:
+        def __init__(self, *args):
+            pass
+        def for_agent(self, agent):
+            return []
+        async def close(self):
+            pass
+
+    class Pool:
+        def __init__(self, spec):
+            self.connected = None
+        def for_class(self, item):
+            return []
+        async def start(self):
+            # The real pool names each connection once it is ready.
+            self.connected(1, 2, "tracker")
+            self.connected(2, 2, "notes")
+        async def close(self):
+            pass
+
+    observed = {"complete": True, "ready": True, "counts": {"broken": 0}, "identities": {}}
+
+    class Runtime:
+        rust_http_base_url = "http://127.0.0.1:61337"
+        def __init__(self, config):
+            self.config = config
+        def on_schedule_fire(self, name, handler):
+            pass
+        async def connect(self):
+            # What a gateway does while it starts: it names its phases to an
+            # SDK that passes them on, and builds each agent through the host.
+            named = getattr(self.config, "init_progress_handler", None)
+            for phase in ("storage", "restore"):
+                if named is not None:
+                    named(SimpleNamespace(init_id="init-1", phase=phase))
+            for agent in spec["agents"]:
+                draft = SimpleNamespace(profile_name=agent["profile"], resume_session_id=None,
+                                        additional_instructions=[], register_tool=lambda *args, **kwargs: None)
+                await self.config.session_builder.build_agent(draft)
+            if named is not None:
+                named(SimpleNamespace(init_id="init-1", phase="serve"))
+        async def identity_bootstrap_status(self):
+            return SimpleNamespace(complete=True, ready=True, counts=SimpleNamespace(broken=0),
+                                   to_dict=lambda: observed)
+        async def shutdown(self):
+            pass
+    Runtime._rpc = supported_host_carriers
+
+    async def prepare_storage(root, factory):
+        pass
+
+    if sdk_names_phases:
+        class ConfigWithPhases(sdk_builder.MobKitBuilderConfig):
+            init_progress_handler = None
+        monkeypatch.setattr(sdk_builder, "MobKitBuilderConfig", ConfigWithPhases)
+    else:
+        assert not hasattr(sdk_builder.MobKitBuilderConfig, "init_progress_handler")
+    monkeypatch.setattr(module, "ConnectorTools", LocalTools)
+    monkeypatch.setattr(module, "MCPPool", Pool)
+    monkeypatch.setitem(sys.modules, "meerkat_mobkit", SimpleNamespace(MobKitRuntime=Runtime))
+    monkeypatch.setitem(sys.modules, "meerkat_mobkit.identity_first_models",
+                        SimpleNamespace(DurableAgentSpec=SimpleNamespace, ManagedPeerEdge=SimpleNamespace))
+    monkeypatch.setitem(sys.modules, "storage_setup", SimpleNamespace(prepare_storage=prepare_storage))
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", lambda *args: None)
+    reader, writer = os.pipe()
+    os.set_blocking(reader, False)
+    monkeypatch.setenv("MOBKIT_LAUNCH_READY_FD", str(writer))
+    if follows_steps:
+        monkeypatch.setenv("MOBKIT_LAUNCH_READY_STEPS", "1")
+    else:
+        monkeypatch.delenv("MOBKIT_LAUNCH_READY_STEPS", raising=False)
+    args = SimpleNamespace(connections_check=False, activate_revision=None, definition_revision=False,
+                           list_flows=False, run_flow=None, smoke=False)
+    running = asyncio.create_task(module.run(spec, args))
+    try:
+        # Readiness closes the application's end of the pipe: read to its end.
+        received = b""
+        for _ in range(3000):
+            try:
+                chunk = os.read(reader, 65536)
+            except BlockingIOError:
+                if running.done():
+                    await running
+                await asyncio.sleep(.01)
+                continue
+            if not chunk:
+                break
+            received += chunk
+        else:
+            pytest.fail("The application never closed its readiness pipe")
+        lines = [json.loads(line) for line in received.decode().splitlines()]
+        steps = [line["progress"] for line in lines[:-1]]
+        phases = lambda *names: [{"step": "gateway_phase", "phase": name} for name in names] if sdk_names_phases else []
+        assert steps == ([] if not follows_steps else [
+            {"step": "application_loaded"},
+            {"step": "tool_connection", "index": 1, "total": 2, "id": "tracker"},
+            {"step": "tool_connection", "index": 2, "total": 2, "id": "notes"},
+            {"step": "runtime_starting"},
+            *phases("storage", "restore"),
+            *({"step": "agent", "identity": agent["identity"]} for agent in spec["agents"]),
+            *phases("serve"),
+            {"step": "runtime_ready"},
+            {"step": "application_started"},
+        ])
+        # Readiness is the last line, and it is what it was.
+        assert lines[-1] == {"pid": os.getpid(), "bootstrap": observed,
+                             "console_url": "http://127.0.0.1:61337/console"}
+        assert "MOBKIT_LAUNCH_READY_FD" not in os.environ
+        # After readiness a build reports to nobody: a later agent is no step.
+        module.report_startup_step("agent", identity=spec["agents"][0]["identity"])
+    finally:
+        if contexts:
+            contexts[0].stop_event.set()
+        await asyncio.gather(running, return_exceptions=True)
+        for descriptor in (reader, writer):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
 
 
 async def test_public_runtime_config_preserves_authenticated_revision_and_policy_files(tmp_path, monkeypatch):

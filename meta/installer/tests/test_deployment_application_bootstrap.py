@@ -141,8 +141,17 @@ async def inputs(tmp_path, monkeypatch):
     return Inputs(directory, receipt, destination, monkeypatch)
 
 
-@pytest.mark.parametrize("hosted_base", [None, "https://console.example.test/native-auth"])
-async def test_fresh_retains_real_source_and_original_startup_with_durable_entry(inputs, hosted_base):
+@pytest.mark.parametrize("hosted_base,launcher_follows_steps,gateway_deadline", [
+    (None, False, 240), ("https://console.example.test/native-auth", False, 240),
+    # A launcher that follows the startup steps ends a silent start itself:
+    # the gateway's own deadline is then the limit of the whole start.
+    (None, True, 1200)])
+async def test_fresh_retains_real_source_and_original_startup_with_durable_entry(inputs, monkeypatch, hosted_base,
+        launcher_follows_steps, gateway_deadline):
+    if launcher_follows_steps:
+        monkeypatch.setenv("MOBKIT_LAUNCH_READY_STEPS", "1")
+    else:
+        monkeypatch.delenv("MOBKIT_LAUNCH_READY_STEPS", raising=False)
     pin, observation = inputs.admit()
     observation.require_current()
     factory = module.BootstrapFactory(inputs.directory, pin, hosted_mcp_redirect_base=hosted_base)
@@ -153,7 +162,7 @@ async def test_fresh_retains_real_source_and_original_startup_with_durable_entry
             assert startup.console_public_origin == (None if hosted_base is None else "https://console.example.test")
             assert startup.lease is lease and factory.source.receipt == inputs.receipt
             assert startup.caller.provision_attempt_path == Path(inputs.fresh["provision_attempt_path"])
-            assert startup._startup_timeout == 240
+            assert startup._startup_timeout == gateway_deadline
             app = inputs.app()
             await startup.prepare(app)
             assert startup.application is app and app._application_callbacks is startup.callbacks

@@ -23,8 +23,9 @@ from .deployment import (MAX_PACKAGE_BYTES, await_validation, journal, materiali
 from .projects import DraftConflict
 from .admission_health import NativeAdmissionPending, PENDING_HEALTH_WINDOW, pending_admission
 from .templates.storage_setup import project_lock
-from .deployment_deadlines import (APPLICATION_STOP_TIMEOUT, LEGACY_USER_SERVICE_STOP_TIMEOUT,
-                                   PROCESS_FORCE_REAP_TIMEOUT, USER_SERVICE_STOP_MARGIN, WORKER_STOP_MARGIN,
+from .deployment_deadlines import (APPLICATION_STOP_TIMEOUT, FOLLOWED_STARTUP_TIMEOUT,
+                                   LEGACY_USER_SERVICE_STOP_TIMEOUT, PROCESS_FORCE_REAP_TIMEOUT,
+                                   STARTUP_STEPS_VARIABLE, USER_SERVICE_STOP_MARGIN, WORKER_STOP_MARGIN,
                                    reported_gateway_horizon, shutdown_budget)
 from .deployment_ports import require_available_console_port, LocalConsolePortUnavailable
 from .native_definition_continuity import valid_continuity_projection
@@ -33,6 +34,16 @@ from .owned_worker import end_after_owner_loss, serve_as_owned_worker, spawn_own
 INSTALL_TIMEOUT = 1200
 CHECK_TIMEOUT = 180
 START_TIMEOUT = 240
+# An application that reports its startup steps on the readiness pipe (it
+# does when STARTUP_STEPS_VARIABLE is set for it) may stay silent this long
+# after a step, and take this long in all before it reports readiness. An
+# application that reports no step is held to START_TIMEOUT, as before.
+STARTUP_STEP_SILENCE = START_TIMEOUT
+STARTUP_STEPS_TIMEOUT = FOLLOWED_STARTUP_TIMEOUT
+# A step line is short and a start has a bounded number of them. A longer
+# line, or a step past this count, is read and renews nothing.
+MAX_STARTUP_STEP_BYTES = 1024
+MAX_STARTUP_STEPS = 4096
 CONSOLE_START_TIMEOUT = 30
 CONSOLE_START_RETRY_INTERVAL = 1
 STOP_TIMEOUT = APPLICATION_STOP_TIMEOUT
@@ -152,6 +163,75 @@ def readiness(payload, definition, expected_pid, port):
             or not expected.issubset(bootstrap.get("identities", {}))):
         raise ValueError("The native agents did not finish bootstrap.")
     return bootstrap, url
+
+
+# The startup steps an application may report before readiness, as one line
+# {"progress": {"step": ...}} each. The set is closed: a step outside it, or
+# with members other than the ones named here, is no step.
+STARTUP_CHILD_PHASES = {
+    "entered": "The application process started.",
+    "custody-observed": "The application confirmed its installed source.",
+    "sdk-imported": "The agent runtime library is loaded.",
+    "app-imported": "Your application code is loaded.",
+    "app-main": "Your application is starting.",
+}
+STARTUP_PLAIN_STEPS = {
+    "application_loaded": "Your application definition is loaded.",
+    "runtime_starting": "Starting the agent runtime.",
+    "runtime_ready": "The agent runtime is ready.",
+    "application_started": "Your application started.",
+}
+STARTUP_GATEWAY_PHASES = ("storage", "owner_publication", "prepare", "roster", "register_owners", "activate",
+                          "restore", "schedules", "serve", "cleanup")
+
+
+def startup_step(record, definition, agents):
+    """The journal sentence for one startup step an application reported, or None.
+
+    ``record`` is the value of ``progress`` in a line of the readiness pipe.
+    The sentence is composed here, from the closed set of steps and from names
+    in the checked ``definition``: no text an application wrote is shown.
+    ``agents`` is this start's list of the configured identities reported so
+    far, in order; a newly reported one is added to it. None means the record
+    is no step: it is not journalled and renews no wait.
+    """
+    if not isinstance(record, dict) or type(record.get("step")) is not str:
+        return None
+    step = record["step"]
+    detail = {key: value for key, value in record.items() if key != "step"}
+    if step in STARTUP_PLAIN_STEPS:
+        return None if detail else STARTUP_PLAIN_STEPS[step]
+    if step == "child":
+        phase = detail.get("phase")
+        return STARTUP_CHILD_PHASES.get(phase) if set(detail) == {"phase"} and type(phase) is str else None
+    if step == "gateway_phase":
+        phase = detail.get("phase")
+        if set(detail) != {"phase"} or type(phase) is not str or phase not in STARTUP_GATEWAY_PHASES:
+            return None
+        return f"The agent runtime is in its {phase} phase."
+    if step == "tool_connection":
+        index, total, identifier = (detail.get(key) for key in ("index", "total", "id"))
+        if (set(detail) != {"index", "total", "id"} or type(index) is not int or type(total) is not int
+                or not 1 <= index <= total <= MAX_STARTUP_STEPS or type(identifier) is not str):
+            return None
+        connections = definition.get("mcpConnections")
+        names = [item.get("name") for item in connections if isinstance(item, dict)
+                 and item.get("id") == identifier] if isinstance(connections, list) else []
+        name = names[0] if len(names) == 1 and type(names[0]) is str and names[0] else None
+        return (f"Tool connection {index} of {total} is ready." if name is None else
+                f"Tool connection {index} of {total} is ready: {name}.")
+    if step == "agent":
+        if not set(detail) <= {"identity"}:
+            return None
+        identity = detail.get("identity")
+        configured = [item["identity"] for item in definition["agents"]]
+        if type(identity) is not str or identity not in configured:
+            # A helper or an agent this definition does not name: counted by no one.
+            return None if "identity" in detail and type(identity) is not str else "An agent is being built."
+        if identity not in agents:
+            agents.append(identity)
+        return f"Agent {agents.index(identity) + 1} of {len(configured)} is being built: {identity}."
+    return None
 
 
 def knowledge_container_owned(labels, destination):
@@ -1452,7 +1532,9 @@ class Supervisor:
             require_bootstrap_original()
             self.require_child_slot()
         read_fd, write_fd = os.pipe()
-        environment = {**self.environment, "MOBKIT_LAUNCH_READY_FD": str(write_fd)}
+        # The second variable tells the application that this worker follows
+        # the startup steps it reports on the pipe; without it, it reports none.
+        environment = {**self.environment, "MOBKIT_LAUNCH_READY_FD": str(write_fd), STARTUP_STEPS_VARIABLE: "1"}
         process = None
         reader = asyncio.StreamReader(limit=MAX_READY_BYTES)
         protocol = asyncio.StreamReaderProtocol(reader)
@@ -1489,10 +1571,19 @@ class Supervisor:
         try:
             if cancelled or self.stop.is_set():
                 raise asyncio.CancelledError
-            startup_timeout = START_TIMEOUT
+            clock = asyncio.get_running_loop().time
+            # One wait ends at `deadline`. A child that reports nothing has
+            # START_TIMEOUT. Each step it reports starts the wait again, for
+            # STARTUP_STEP_SILENCE and never past `limit`, the end of the
+            # whole start. A step can only renew the wait: readiness comes
+            # from the readiness line alone.
+            deadline = clock() + START_TIMEOUT
+            limit = clock() + STARTUP_STEPS_TIMEOUT
+            reported_steps, last_step, agents_reported, admission_pending = 0, None, [], False
             pending_budget_attempted = False
             while True:
-                done, _ = await asyncio.wait({started, exited, stopped}, timeout=startup_timeout, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait({started, exited, stopped}, timeout=max(0, deadline - clock()),
+                                             return_when=asyncio.FIRST_COMPLETED)
                 if stopped in done:
                     raise asyncio.CancelledError
                 if exited in done:
@@ -1500,7 +1591,11 @@ class Supervisor:
                     refusal = await self._startup_refusal(started)
                     raise RuntimeError(refusal or f"The application stopped before startup verification (exit {process.returncode}).")
                 if started not in done:
-                    raise TimeoutError("The application did not finish native startup verification in time. Rebuild a package with the current host if it lacks Forge readiness reporting.")
+                    if last_step is None or admission_pending:
+                        raise TimeoutError("The application did not finish native startup verification in time. Rebuild a package with the current host if it lacks Forge readiness reporting.")
+                    if deadline >= limit:
+                        raise TimeoutError(f"The application did not finish starting within {STARTUP_STEPS_TIMEOUT} seconds. Its last reported step: {last_step}")
+                    raise TimeoutError(f"The application reported nothing for {STARTUP_STEP_SILENCE} seconds after this step: {last_step}")
                 startup = started.result()
                 if not startup:
                     raise RuntimeError("The application closed its startup verification channel before reporting readiness. Inspect the runtime logs for the native startup failure.")
@@ -1511,6 +1606,21 @@ class Supervisor:
                     payload = json.loads(startup)
                 except (ValueError, UnicodeError):
                     raise ValueError("The application returned invalid startup evidence. Inspect the runtime logs and rebuild the checked package.") from None
+                if isinstance(payload, dict) and "progress" in payload:
+                    if len(payload) != 1:
+                        # A step carries nothing else, least of all readiness.
+                        raise ValueError("The application returned invalid startup evidence. Inspect the runtime logs and rebuild the checked package.")
+                    sentence = (None if admission_pending or len(startup) > MAX_STARTUP_STEP_BYTES
+                                or reported_steps >= MAX_STARTUP_STEPS
+                                else startup_step(payload["progress"], definition, agents_reported))
+                    started = asyncio.create_task(reader.readline())
+                    if sentence is None:
+                        continue
+                    reported_steps, last_step = reported_steps + 1, sentence
+                    journal(self.directory, sentence, status="starting", phase="start",
+                            runtime_pid=process.pid, process_live=True)
+                    deadline = min(clock() + STARTUP_STEP_SILENCE, limit)
+                    continue
                 try:
                     bootstrap, url = readiness(payload, definition, process.pid, self.port)
                 except NativeAdmissionPending as pending:
@@ -1530,7 +1640,7 @@ class Supervisor:
                     # silent child must fail instead of holding startup open.
                     # This performs no admission or retry.
                     started = asyncio.create_task(reader.readline())
-                    startup_timeout = PENDING_HEALTH_WINDOW
+                    deadline, admission_pending = clock() + PENDING_HEALTH_WINDOW, True
                     continue
                 break
             horizon_ms = reported_gateway_horizon(payload)

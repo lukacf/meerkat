@@ -141,23 +141,12 @@ impl SurfaceScheduleSessionHost for RpcScheduleTargetAdapter {
         };
         // The owner identity is committed metadata, which a running durable
         // run's provisional tail does not change: it reads the committed
-        // snapshot, and an archived session has none.
+        // snapshot.
         let session = runtime
             .service
             .load_committed_session_tolerating_tail(session_id)
             .await
             .map_err(|error| rpc_to_schedule(super::session_error_to_rpc(error)))?;
-        let session = match session {
-            Some(session) => {
-                let archived = runtime
-                    .service
-                    .session_archived_by_authority(session_id, &session)
-                    .await
-                    .map_err(|error| rpc_to_schedule(super::session_error_to_rpc(error)))?;
-                (!archived).then_some(session)
-            }
-            None => None,
-        };
         Ok(recover_mob_member_identity_from_session_target(
             binding,
             session.as_ref(),
@@ -1947,6 +1936,170 @@ mod tests {
         );
         let (result, _held) = held.release_and_finish().await;
         assert_eq!(result.expect("the held run completes").text, "held answer");
+    }
+
+    /// A model that ends every turn at once.
+    struct EndsEveryTurn;
+
+    #[async_trait::async_trait]
+    impl meerkat_client::LlmClient for EndsEveryTurn {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a meerkat_client::LlmRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn futures::Stream<
+                        Item = Result<meerkat_client::LlmEvent, meerkat_client::LlmError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(futures::stream::iter(vec![
+                Ok(meerkat_client::LlmEvent::TextDelta {
+                    delta: "noted".into(),
+                    meta: None,
+                }),
+                Ok(meerkat_client::LlmEvent::UsageUpdate {
+                    usage: meerkat_core::TurnUsage::host_declared(
+                        meerkat_core::Provider::Anthropic,
+                        &request.model,
+                        meerkat_core::Usage::default(),
+                    ),
+                }),
+                Ok(meerkat_client::LlmEvent::Done {
+                    outcome: meerkat_client::LlmDoneOutcome::success(
+                        meerkat_core::StopReason::EndTurn,
+                    ),
+                }),
+            ]))
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::Other
+        }
+
+        async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+            Ok(())
+        }
+    }
+
+    /// A member's session that was archived. As a schedule's session target
+    /// it is gone: the RPC host's probe answers that it is missing. Its
+    /// stored record still says whose member's session it was: asked with a
+    /// resumable session target, the RPC host answers the member, as it did
+    /// before the archive.
+    #[tokio::test]
+    async fn the_rpc_host_says_whose_members_session_an_archived_session_was() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_, bundle) = meerkat::open_realm_persistence_in(
+            temp.path(),
+            "schedule-archived-member-session",
+            Some(meerkat_store::RealmBackend::Sqlite),
+            None,
+        )
+        .await
+        .expect("realm persistence");
+        let runtime = Arc::new(
+            SessionRuntime::new(
+                meerkat::AgentFactory::new(temp.path().join("sessions")),
+                meerkat_core::Config::default(),
+                1,
+                bundle,
+                crate::router::NotificationSink::noop(),
+            )
+            .expect("compose the RPC session runtime"),
+        );
+        let mut build = meerkat::AgentBuildConfig::new("claude-sonnet-4-5");
+        build.llm_client_override = Some(Arc::new(EndsEveryTurn));
+        build.mob_member_binding = Some(meerkat_core::MobMemberBinding {
+            mob_id: "crew".to_string(),
+            role: "worker".to_string(),
+            member: "scout".to_string(),
+        });
+        let members = runtime
+            .create_session(build, None, None, Vec::new())
+            .await
+            .expect("the member's session is created");
+        // One turn commits the session with its record.
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(100);
+        runtime
+            .start_turn_via_runtime(
+                &members,
+                "Hello.".to_string().into(),
+                Vec::new(),
+                event_tx,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("the session's turn ends");
+
+        let host = RpcScheduleTargetAdapter::new(&runtime);
+        let resumable = SessionTargetBinding::ResumableSession {
+            session_id: members.clone(),
+            action: meerkat::ScheduledSessionAction::Prompt {
+                prompt: meerkat_core::ContentInput::Text("a wake".to_string()),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        };
+        let whose = |recovered: Option<IdentityTargetBinding>| {
+            recovered
+                .as_ref()
+                .and_then(|identity| {
+                    meerkat::surface::parse_mob_member_schedule_identity(identity.identity())
+                })
+                .map(|member| (member.mob_id, member.member))
+        };
+        let the_member = Some(("crew".to_string(), "scout".to_string()));
+
+        let probe = host.probe_session_target(&resumable).await;
+        assert!(
+            matches!(probe, Ok(TargetProbeOutcome::Ready)),
+            "before its archive the session is there: {probe:?}"
+        );
+        assert_eq!(
+            whose(
+                host.recover_session_target_identity(&resumable)
+                    .await
+                    .expect("the record of the member's session is read")
+            ),
+            the_member,
+            "before its archive the record names the member"
+        );
+
+        runtime
+            .archive_session(&members)
+            .await
+            .expect("the member's session is archived");
+
+        let probe = host.probe_session_target(&resumable).await;
+        assert!(
+            matches!(probe, Ok(TargetProbeOutcome::Missing { .. })),
+            "an archived session is missing as a session target: {probe:?}"
+        );
+        assert_eq!(
+            whose(
+                host.recover_session_target_identity(&resumable)
+                    .await
+                    .expect("the record of an archived session is read")
+            ),
+            the_member,
+            "the record of an archived session still names the member"
+        );
+
+        runtime.try_shutdown().await.expect("shutdown");
     }
 
     /// On the RPC host, the schedule tools a mob member holds judge its

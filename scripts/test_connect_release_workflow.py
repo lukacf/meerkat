@@ -655,10 +655,11 @@ ATTACH_SITES = {
     "connect/scripts/test_connect_candidate_publication.py": {"the upload host", "the candidate tool's upload function"},
     "connect/scripts/test_release_upload_attach.py": {"the upload host"},
     "scripts/test_connect_release_workflow.py": set(ATTACH_FORMS),
-    # Core's release workflow, bound to its own tag, and the checker of that workflow with its fixtures.
+    # Core's release workflow, bound to its own tag, and the checker of that workflow with its fixtures
+    # (one fixture puts `gh release create` into a copy of the workflow, which the checker must refuse).
     ".github/workflows/release.yml": {"gh release upload", "an upload action"},
     "scripts/check_release_workflow_contract.py": {"gh release upload", "an upload action"},
-    "scripts/test-release-doctor-workflow-contract.sh": {"gh release upload", "an upload action"},
+    "scripts/test-release-doctor-workflow-contract.sh": {"gh release upload", "gh release create", "an upload action"},
     # Rows that find that workflow's uploads of archives by the action's name, to run the step
     # before each one; they upload nothing.
     "scripts/test_release_stamp_sdk_binary_digests.py": {"an upload action"},

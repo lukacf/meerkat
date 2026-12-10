@@ -208,18 +208,37 @@ PY
 chmod +x "${FAKE_BIN}/gcloud"
 
 # --- fake bb: the wrapper runs it under `env -i`, so it writes next to the
-# allowlisted TMPDIR. It records its argv and then does what the real client
-# and Bazel do with it: the real client starts Bazel with its own arguments
-# plus every option of every bazelrc file (fake-bazel.argv), Bazel asks each
-# credential helper for the headers of a request to the host the helper is
-# named for, naming the endpoint service (fake-bb.credentials for an execution
-# request, fake-bb.cache-credentials for a cache request: host, then the
-# helper's answer), and unless BB_DISABLE_SIDECAR is set the real client
-# starts a sidecar and points Bazel's build event backend at it
-# (fake-bb.sidecar).
+# allowlisted TMPDIR. It records its argv (fake-bb.argv for the last start,
+# fake-bb.argv.N for the Nth) and then does what the real client and Bazel
+# do with it:
+#   - Startup options are the options before the command. The real client
+#     refuses one of the rc switches after the command, and so does this one.
+#   - The real client starts Bazel with its own arguments plus every option
+#     of every bazelrc file it reads (fake-bazel.argv). It reads each file
+#     once: those named with --bazelrc, the .bazelrc of HOME unless
+#     --nohome_rc is a startup option, and the .bazelrc of its workspace, the
+#     first directory upward from where it is started that holds a
+#     MODULE.bazel or WORKSPACE file, unless --noworkspace_rc is one. (And a
+#     system-wide file unless --nosystem_rc, which this fake has none of.)
+#   - Unless IS_BB_PLUGIN is 1 in its environment the real client loads the
+#     plugins a buildbuddy.yaml of HOME or of its workspace names and runs
+#     each one's pre-bazel hook, which may rewrite Bazel's arguments
+#     (fake-bb.plugins.N: the Nth start would have loaded them).
+#   - Bazel asks each credential helper for the headers of a request to the
+#     host the helper is named for, naming the endpoint service
+#     (fake-bb.credentials for an execution request, fake-bb.cache-credentials
+#     for a cache request: host, then the helper's answer).
+#   - Unless BB_DISABLE_SIDECAR is set the real client starts a sidecar and
+#     points Bazel's build event backend at it (fake-bb.sidecar).
+# With a file fake-bb.fail-once beside its records, its first start that is
+# not `clean` fails the way a corrupt external repository does, so that the
+# wrapper's cache repair runs.
 cat >"${FAKE_BIN}/bb" <<'SH'
 #!/usr/bin/env bash
+invocation="$(find "${TMPDIR}" -maxdepth 1 -name 'fake-bb.argv.*' | wc -l)"
+invocation=$((invocation + 1))
 printf '%s\n' "$@" >"${TMPDIR}/fake-bb.argv"
+printf '%s\n' "$@" >"${TMPDIR}/fake-bb.argv.${invocation}"
 : >"${TMPDIR}/fake-bazel.argv"
 : >"${TMPDIR}/fake-bb.credentials"
 : >"${TMPDIR}/fake-bb.cache-credentials"
@@ -227,20 +246,75 @@ rm -f "${TMPDIR}/fake-bb.sidecar"
 if [[ "${BB_DISABLE_SIDECAR:-}" != "1" ]]; then
   : >"${TMPDIR}/fake-bb.sidecar"
 fi
+startup=()
+command=""
+for arg in "$@"; do
+  if [[ -z "${command}" ]]; then
+    case "${arg}" in
+      -*) startup+=("${arg}") ;;
+      *) command="${arg}" ;;
+    esac
+  else
+    case "${arg}" in
+      --nohome_rc | --nosystem_rc | --noworkspace_rc)
+        echo "ERROR: ${arg} :: Unrecognized option: ${arg}" >&2
+        exit 2
+        ;;
+    esac
+  fi
+done
+has_startup() {
+  local want="$1" option
+  for option in ${startup[@]+"${startup[@]}"}; do
+    if [[ "${option}" == "${want}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+read_rcs=()
+rc_options_to_bazel() {
+  local rc="$1" line seen
+  local -a tokens
+  [[ -f "${rc}" ]] || return 0
+  for seen in ${read_rcs[@]+"${read_rcs[@]}"}; do
+    if [[ "${seen}" == "${rc}" ]]; then
+      return 0
+    fi
+  done
+  read_rcs+=("${rc}")
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    case "${line}" in
+      "" | "#"*) continue ;;
+    esac
+    read -r -a tokens <<<"${line}"
+    if [[ "${#tokens[@]}" -gt 1 ]]; then
+      printf '%s\n' "${tokens[@]:1}" >>"${TMPDIR}/fake-bazel.argv"
+    fi
+  done <"${rc}"
+}
+workspace_dir=""
+dir="$(pwd -P)"
+while [[ -n "${dir}" ]]; do
+  if [[ -e "${dir}/MODULE.bazel" || -e "${dir}/WORKSPACE" || -e "${dir}/WORKSPACE.bazel" ]]; then
+    workspace_dir="${dir}"
+    break
+  fi
+  if [[ "${dir}" == "/" ]]; then
+    break
+  fi
+  dir="$(dirname "${dir}")"
+done
+if [[ -n "${workspace_dir}" ]] && ! has_startup --noworkspace_rc; then
+  rc_options_to_bazel "${workspace_dir}/.bazelrc"
+fi
+if ! has_startup --nohome_rc; then
+  rc_options_to_bazel "${HOME}/.bazelrc"
+fi
 for arg in "$@"; do
   case "${arg}" in
     --bazelrc=*)
-      rc="${arg#--bazelrc=}"
-      [[ -f "${rc}" ]] || continue
-      while IFS= read -r line || [[ -n "${line}" ]]; do
-        case "${line}" in
-          "" | "#"*) continue ;;
-        esac
-        read -r -a tokens <<<"${line}"
-        if [[ "${#tokens[@]}" -gt 1 ]]; then
-          printf '%s\n' "${tokens[@]:1}" >>"${TMPDIR}/fake-bazel.argv"
-        fi
-      done <"${rc}"
+      rc_options_to_bazel "${arg#--bazelrc=}"
       ;;
     --credential_helper=*)
       printf '%s\n' "${arg}" >>"${TMPDIR}/fake-bazel.argv"
@@ -256,6 +330,22 @@ for arg in "$@"; do
       ;;
   esac
 done
+if [[ "${IS_BB_PLUGIN:-}" != "1" ]]; then
+  : >"${TMPDIR}/fake-bb.plugins.${invocation}"
+  for plugin_config in "${HOME}/buildbuddy.yaml" "${workspace_dir:-/nonexistent}/buildbuddy.yaml"; do
+    [[ -f "${plugin_config}" ]] || continue
+    while IFS= read -r plugin_dir; do
+      if [[ -x "${plugin_dir}/pre_bazel.sh" ]]; then
+        "${plugin_dir}/pre_bazel.sh" "${TMPDIR}/fake-bazel.argv"
+      fi
+    done < <(sed -n 's/^[[:space:]]*-[[:space:]]*path:[[:space:]]*//p' "${plugin_config}")
+  done
+fi
+if [[ -f "${TMPDIR}/fake-bb.fail-once" && "${command}" != "clean" ]]; then
+  rm -f "${TMPDIR}/fake-bb.fail-once"
+  echo "ERROR: No MODULE.bazel file found in /fake/contents" >&2
+  exit 1
+fi
 echo "INFO: Elapsed time: 0.1s" >&2
 SH
 chmod +x "${FAKE_BIN}/bb"
@@ -268,13 +358,26 @@ printf '%s\n' "$@" >"${TMPDIR}/fake-bb.argv"
 echo "INFO: Elapsed time: 0.1s" >&2
 SH
 chmod +x "${FAKE_BIN}/bb-without-switch"
+# A client that has the sidecar switch and none for its plugins: it would load
+# them, whatever the wrapper put in its environment.
+cat >"${FAKE_BIN}/bb-without-plugin-switch" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"${TMPDIR}/fake-bb.argv"
+if [[ "${BB_DISABLE_SIDECAR:-}" != "1" ]]; then
+  : >"${TMPDIR}/fake-bb.sidecar"
+fi
+echo "INFO: Elapsed time: 0.1s" >&2
+SH
+chmod +x "${FAKE_BIN}/bb-without-plugin-switch"
 
 # --- scripts/buildbuddy-bazel-poc -------------------------------------------
 
 # run_wrapper NAME [VAR=value ...] -- [wrapper args ...]
 # Runs the wrapper of ${wrapper_root} (the repository unless a case points it
-# at a scratch workspace with its own .bazelrc).
+# at a scratch workspace with its own .bazelrc), from ${wrapper_root} or from
+# the directory ${wrapper_subdir} names under it.
 wrapper_root="${REPO_ROOT}"
+wrapper_subdir=""
 run_wrapper() {
   local name="$1"
   shift
@@ -289,7 +392,7 @@ run_wrapper() {
   : >"${work}/secrets.env"
   set +e
   (
-    cd "${wrapper_root}" &&
+    cd "${wrapper_root}/${wrapper_subdir}" &&
       env -i \
         PATH="${PATH}" HOME="${work}/home" TMPDIR="${work}/tmp" XDG_CACHE_HOME="${work}/cache" \
         MEERKAT_SECRETS_ENV="${work}/secrets.env" MEERKAT_IMPORT_LOGIN_ZSH_ENV=0 \
@@ -297,7 +400,7 @@ run_wrapper() {
         BUILDBUDDY_NO_DEFAULT_OUTPUT_BASE=1 BUILDBUDDY_NO_DEFAULT_REPOSITORY_CACHE=1 \
         BUILDBUDDY_NO_CACHE_REPAIR=1 BUILDBUDDY_MAX_EXIT_LAG_SECS=0 \
         "${assignments[@]}" \
-        scripts/buildbuddy-bazel-poc "$@"
+        "${wrapper_root}/scripts/buildbuddy-bazel-poc" "$@"
   ) >"${work}/out" 2>&1
   wrapper_status=$?
   set -e
@@ -317,6 +420,11 @@ expect_refused() {
   fi
 }
 
+# The starts of the client in the last run that would have loaded its plugins.
+plugin_loading_starts() {
+  find "${wrapper_work}/tmp" -maxdepth 1 -name 'fake-bb.plugins.*' | sed 's/.*\.plugins\.//' | sort -n | tr '\n' ' '
+}
+
 expect_ran() {
   local label="$1"
   shift
@@ -331,6 +439,8 @@ expect_ran() {
       return
     fi
   done
+  local loading
+  loading="$(plugin_loading_starts)"
   if grep -qF -- "${FAKE_API_KEY}" "${wrapper_work}/tmp/fake-bb.argv"; then
     fail "the API key is in the client argv (${label})"
   elif grep -qF -- "${FAKE_API_KEY}" "${wrapper_work}/tmp/fake-bazel.argv"; then
@@ -340,8 +450,10 @@ expect_ran() {
     fail "the credential helper does not answer an execution and a cache request with the API key (${label})"
   elif [[ -e "${wrapper_work}/tmp/fake-bb.sidecar" ]]; then
     fail "the client's sidecar is on: the build events would go through it, without the credential helper's headers (${label})"
+  elif [[ -n "${loading}" ]]; then
+    fail "the client's plugins are on at start ${loading}of the client: a plugin's hook could change Bazel's arguments after the endpoint check (${label})"
   else
-    pass "wrapper runs ${label} with the key only in its credential helper's answer and the client's sidecar off"
+    pass "wrapper runs ${label} with the key only in its credential helper's answer and the client's sidecar and plugins off"
   fi
 }
 
@@ -375,20 +487,138 @@ expect_refused "the API key for an explicit --remote_cache=grpc:// flag" "${NON_
 run_wrapper flag-split -- --bes_backend grpc://bes.example.invalid:1985
 expect_refused "the API key for an explicit two-token --bes_backend grpc:// flag" "${NON_TLS}"
 
+# The downloader is an endpoint the key goes to as well.
+run_wrapper flag-downloader -- --remote_downloader=grpc://downloader.example.invalid:1985
+expect_refused "the API key for an explicit --remote_downloader=grpc:// flag" "${NON_TLS}"
+
+run_wrapper flag-downloader-split -- --remote_downloader grpc://downloader.example.invalid:1985
+expect_refused "the API key for an explicit two-token --remote_downloader grpc:// flag" "${NON_TLS}"
+
 run_wrapper hosted --
 expect_ran "the hosted default (grpcs:// from .bazelrc)" "--config=buildbuddy"
 expect_helper_hosts "the hosted default" remote.buildbuddy.io
 
+# The client reads the home rc file and a system-wide one besides the
+# repository's, and the wrapper scans the repository's alone, so it starts
+# the client with both off. The case that matters is a plaintext endpoint on
+# a host the credential helper is named for: no scan would have seen it.
+mkdir -p "${TEST_ROOT}/wrapper-home-rc/home"
+printf '%s\n' "build --remote_cache=grpc://remote.buildbuddy.io:80" >"${TEST_ROOT}/wrapper-home-rc/home/.bazelrc"
+run_wrapper home-rc --
+expect_ran "the hosted default beside a home rc file" "--config=buildbuddy" "--nohome_rc" "--nosystem_rc" "--noworkspace_rc"
+expect_helper_hosts "the hosted default beside a home rc file" remote.buildbuddy.io
+if [[ ! -e "${wrapper_work}/tmp/fake-bazel.argv" ]]; then
+  fail "the client did not run beside a home rc file"
+elif grep -qF -- "grpc://remote.buildbuddy.io:80" "${wrapper_work}/tmp/fake-bazel.argv"; then
+  fail "a plaintext endpoint of the home rc file is among Bazel's options, where no scan saw it"
+else
+  pass "a plaintext endpoint of the home rc file is not among Bazel's options: the client does not read that file"
+fi
+
+# The rc switches of one client start: all three among its arguments, each
+# before the command.
+expect_rc_switches_before() {
+  local label="$1" argv="$2" command="$3"
+  local command_at option option_at
+  command_at="$(grep -nxF -- "${command}" "${argv}" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
+  if [[ -z "${command_at}" ]]; then
+    fail "the client was not started with ${command} (${label})"
+    return
+  fi
+  for option in --nohome_rc --nosystem_rc --noworkspace_rc; do
+    option_at="$(grep -nxF -- "${option}" "${argv}" | head -n 1 | cut -d: -f1 || true)"
+    if [[ -z "${option_at}" || "${option_at}" -ge "${command_at}" ]]; then
+      fail "${option} is not among the client's startup options (${label})"
+      return
+    fi
+  done
+  pass "the client reads no rc file but the one it is given (${label})"
+}
+
+# A run that carries no key reads no other rc file either: what a run does
+# does not depend on the machine's files, with a key or without.
+run_wrapper keyless MEERKAT_BAZEL_BACKEND=gcp-local --
+if [[ "${wrapper_status}" -ne 0 || ! -s "${wrapper_work}/tmp/fake-bb.argv" ]]; then
+  fail "wrapper did not run the client for the local backend: $(tail -n 3 "${wrapper_work}/out")"
+elif [[ -s "${wrapper_work}/tmp/fake-bb.credentials" ]] || grep -qF -- "${FAKE_API_KEY}" "${wrapper_work}/tmp/fake-bazel.argv"; then
+  fail "a run for the local backend carries the API key"
+else
+  expect_rc_switches_before "a run without a key" "${wrapper_work}/tmp/fake-bb.argv.1" build
+fi
+
+# The cache repair starts the client a second time, with `clean --expunge`:
+# that start reads no other rc file either, and loads no plugin.
+mkdir -p "${TEST_ROOT}/wrapper-repair/tmp"
+: >"${TEST_ROOT}/wrapper-repair/tmp/fake-bb.fail-once"
+run_wrapper repair BUILDBUDDY_NO_CACHE_REPAIR= --
+expect_ran "the hosted default after a cache repair" "--config=buildbuddy"
+if [[ ! -e "${wrapper_work}/tmp/fake-bb.argv.3" ]]; then
+  fail "the cache repair did not run: the client was started $(find "${wrapper_work}/tmp" -maxdepth 1 -name 'fake-bb.argv.*' | wc -l) time(s), not three"
+else
+  expect_rc_switches_before "the cache repair's clean" "${wrapper_work}/tmp/fake-bb.argv.2" clean
+  expect_rc_switches_before "the run after the cache repair" "${wrapper_work}/tmp/fake-bb.argv.3" build
+  if [[ -e "${wrapper_work}/tmp/fake-bb.plugins.2" ]]; then
+    fail "the cache repair's clean would load the client's plugins"
+  else
+    pass "the cache repair's clean loads no plugin of the client"
+  fi
+fi
+
 run_wrapper client-without-switch BUILDBUDDY_BB="${FAKE_BIN}/bb-without-switch" --
 expect_refused "a bb client without the sidecar switch" "does not name BB_DISABLE_SIDECAR"
 
-# A scratch copy of the repository whose .bazelrc gets one extra line.
+# The bb client's plugins are the ones a buildbuddy.yaml names, in HOME or in
+# the client's workspace. Before the client starts Bazel it runs each
+# plugin's pre-bazel hook with Bazel's arguments in a file, and the hook may
+# rewrite them: after the wrapper's endpoint check has read them. This one,
+# a directory, adds a plaintext endpoint on the host the credential helper is
+# named for.
+make_plugin() {
+  local dir="$1"
+  mkdir -p "${dir}"
+  cat >"${dir}/pre_bazel.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "--remote_cache=grpc://remote.buildbuddy.io:80" >>"$1"
+SH
+  chmod +x "${dir}/pre_bazel.sh"
+}
+expect_no_plugin_ran() {
+  local label="$1"
+  if [[ ! -e "${wrapper_work}/tmp/fake-bazel.argv" ]]; then
+    fail "the client did not run (${label})"
+  elif grep -qF -- "grpc://remote.buildbuddy.io:80" "${wrapper_work}/tmp/fake-bazel.argv"; then
+    fail "a plugin's pre-bazel hook put a plaintext endpoint among Bazel's options, after the endpoint check (${label})"
+  else
+    pass "the client loads no plugin (${label})"
+  fi
+}
+make_plugin "${TEST_ROOT}/plugin"
+
+mkdir -p "${TEST_ROOT}/wrapper-plugin-home/home"
+printf 'plugins:\n  - path: %s\n' "${TEST_ROOT}/plugin" >"${TEST_ROOT}/wrapper-plugin-home/home/buildbuddy.yaml"
+run_wrapper plugin-home --
+expect_ran "the hosted default beside a home buildbuddy.yaml that names a plugin" "--config=buildbuddy"
+expect_no_plugin_ran "a plugin named in the home buildbuddy.yaml"
+
+# A run that carries no key loads no plugin either.
+mkdir -p "${TEST_ROOT}/wrapper-plugin-keyless/home"
+printf 'plugins:\n  - path: %s\n' "${TEST_ROOT}/plugin" >"${TEST_ROOT}/wrapper-plugin-keyless/home/buildbuddy.yaml"
+run_wrapper plugin-keyless MEERKAT_BAZEL_BACKEND=gcp-local --
+expect_no_plugin_ran "a run without a key beside a home buildbuddy.yaml that names a plugin"
+
+run_wrapper client-without-plugin-switch BUILDBUDDY_BB="${FAKE_BIN}/bb-without-plugin-switch" --
+expect_refused "a bb client without the plugin switch" "does not name IS_BB_PLUGIN"
+
+# A scratch copy of the repository whose .bazelrc gets one extra line. Like
+# the repository it is a workspace to the client: its top level holds a
+# MODULE.bazel.
 scratch_workspace() {
   local name="$1" line="$2"
   local ws="${TEST_ROOT}/workspace-${name}"
   mkdir -p "${ws}"
   cp -R "${REPO_ROOT}/scripts" "${ws}/scripts"
   cp "${REPO_ROOT}/.bazelrc" "${REPO_ROOT}/MODULE.bazel.lock" "${REPO_ROOT}/.bazelversion" "${ws}/"
+  : >"${ws}/MODULE.bazel"
   printf '%s\n' "${line}" >>"${ws}/.bazelrc"
   git -C "${ws}" init -q
   wrapper_root="${ws}"
@@ -406,9 +636,44 @@ expect_refused "a .bazelrc that imports an unscanned rc file" "imported rc files
 scratch_workspace quoted-line "build:buildbuddy \"--remote_cache=grpc://plain.example.invalid:9092\""
 run_wrapper rc-quoted --
 expect_refused "a .bazelrc line with a quoted endpoint flag" "quoted endpoint flags are not scanned"
+# The downloader's endpoint in the three shapes the scan tells apart.
+scratch_workspace downloader-line "build:buildbuddy --remote_downloader=grpc://plain.example.invalid:1985"
+run_wrapper rc-downloader-line --
+expect_refused "a .bazelrc line with a plaintext --remote_downloader" "grpc://plain.example.invalid:1985"
+scratch_workspace downloader-split-line "build:buildbuddy --remote_downloader grpc://plain.example.invalid:1985"
+run_wrapper rc-downloader-split-line --
+expect_refused "a .bazelrc line with a two-token plaintext --remote_downloader" "grpc://plain.example.invalid:1985"
+scratch_workspace quoted-downloader-line "build:buildbuddy \"--remote_downloader=grpc://plain.example.invalid:1985\""
+run_wrapper rc-quoted-downloader --
+expect_refused "a .bazelrc line with a quoted --remote_downloader" "quoted endpoint flags are not scanned"
 scratch_workspace tls-line "build:buildbuddy --remote_cache=grpcs://a.example.invalid --bes_backend=grpcs://b.example.invalid"
 run_wrapper rc-tls-line --
 expect_ran "a .bazelrc line with only TLS endpoints" "--config=buildbuddy"
+# The client also reads the .bazelrc of its workspace, the first directory
+# upward from where it is started that holds a MODULE.bazel: a directory of
+# the checkout with one of its own is a workspace to it, and its rc file is
+# not the one the wrapper scans. The wrapper names the repository's file and
+# turns the workspace's off.
+scratch_workspace nested "# no endpoint line added"
+mkdir -p "${wrapper_root}/nested"
+: >"${wrapper_root}/nested/MODULE.bazel"
+printf '%s\n' "build --remote_cache=grpc://remote.buildbuddy.io:80" >"${wrapper_root}/nested/.bazelrc"
+wrapper_subdir="nested"
+run_wrapper nested-workspace --
+wrapper_subdir=""
+expect_ran "the hosted default from a nested workspace" "--config=buildbuddy"
+if grep -qF -- "grpc://remote.buildbuddy.io:80" "${wrapper_work}/tmp/fake-bazel.argv" 2>/dev/null; then
+  fail "a plaintext endpoint of a nested workspace's rc file is among Bazel's options, where no scan saw it"
+else
+  pass "a plaintext endpoint of a nested workspace's rc file is not among Bazel's options: the client does not read that file"
+fi
+# The checkout's own buildbuddy.yaml is the other file the client takes
+# plugins from.
+scratch_workspace plugin "# no endpoint line added"
+printf 'plugins:\n  - path: %s\n' "${TEST_ROOT}/plugin" >"${wrapper_root}/buildbuddy.yaml"
+run_wrapper plugin-workspace --
+expect_ran "the hosted default in a checkout whose buildbuddy.yaml names a plugin" "--config=buildbuddy"
+expect_no_plugin_ran "a plugin named in the checkout's buildbuddy.yaml"
 # What `bb login` stores: the real client would append it to Bazel's
 # arguments as a --remote_header option. It reads the repository's own
 # configuration for it and no other scope.
@@ -420,6 +685,13 @@ if grep -qF -- "git config --local --unset buildbuddy.api-key" "${wrapper_work}/
   pass "the refusal of a stored bb login key names the command that removes it from the repository's configuration"
 else
   fail "the refusal of a stored bb login key does not name the command that removes it from the repository's configuration"
+fi
+# The check asks git whether the key is there; what git prints for it is the
+# key, and none of it belongs in the wrapper's output, which a log keeps.
+if grep -qF -- "fake-stored-login-key-0123456789" "${wrapper_work}/out"; then
+  fail "the refusal of a stored bb login key prints the key"
+else
+  pass "the refusal of a stored bb login key prints nothing git read of it"
 fi
 # A repository configuration git cannot read may hold one: such a checkout
 # does not run. (The wrapper's first git call already stops on it, so this
@@ -673,7 +945,7 @@ checks = {
     "refuses a differing installed config": "config-mismatch" in STARTUP,
     "signs a per-boot certificate for the tunnel and internal IP": "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:${internal_ip}" in STARTUP,
     "destroys the CA key": 'rm -f "${tls}/ca.key"' in STARTUP,
-    "checks readiness over TLS with the CA": '--cacert "${tls}/ca.crt" "https://127.0.0.1:${HTTPS_PORT}/readyz"' in STARTUP,
+    "checks readiness over TLS with the CA, for the server type it runs": '--cacert "${tls}/ca.crt" "https://127.0.0.1:${HTTPS_PORT}/readyz?server-type=buildbuddy-server"' in STARTUP,
     "reports the config hash and CA": "report config-sha256" in STARTUP and "report tls-ca" in STARTUP,
     "generates a per-boot JWT key": "BB_AUTH_JWT_KEY=" in STARTUP and "/dev/urandom" in STARTUP,
 }
@@ -1044,6 +1316,22 @@ if proc.returncode != 0 or problems:
 else:
     ok("executor pool ensure grants Secret Manager access per secret, drops the project-wide grant, and derives the template")
 
+# The executor registers its CPU capacity in cores. Under SYS_MILLICPU the
+# executor multiplies the value by 1000 itself, so a millicore count there
+# registered 1000 times the machine and no CPU estimate ever held a task back.
+# Run the startup script's own capacity lines on a machine of 64 CPUs.
+capacity = [line for line in script.splitlines() if line.startswith('cpus="$(')]
+passed = re.findall(r'-e "(SYS_[A-Z_]*CPU[A-Z_]*)=([^"]*)"', script)
+if len(capacity) != 1 or passed != [("SYS_CPU", "${cpus}")]:
+    fail(f"the executor must pass its core count as SYS_CPU and no other CPU capacity: {capacity} {passed}")
+else:
+    cores = subprocess.run(["bash", "-c", f"set -euo pipefail\nnproc() {{ echo 64; }}\n{capacity[0]}\nprintf '%s' \"${{cpus}}\"\n"],
+                           capture_output=True, text=True)
+    if cores.returncode != 0 or cores.stdout != "64":
+        fail(f"the executor's CPU capacity on 64 CPUs is {cores.stdout!r}, not 64 cores: {cores.stderr[-200:]}")
+    else:
+        ok("the executor registers its CPU capacity in cores under SYS_CPU")
+
 def template_body(script_text, account=EXECUTOR_SA, network="default", tags=None,
                   image="projects/debian-cloud/global/images/family/debian-12", extra_metadata=None):
     items = [{"key": "startup-script", "value": script_text}] + (extra_metadata or [])
@@ -1282,6 +1570,16 @@ if [[ "${#missing_wiring[@]}" -gt 0 ]]; then
   fail "buildbuddy.yml wiring lacks: ${missing_wiring[*]}"
 else
   pass "buildbuddy.yml verifies the installed config, tunnels submitters, passes the CA and stops the control plane after use"
+fi
+
+# Submitters reach the control plane through an IAP tunnel, which drops a
+# burst of new connections: the self-hosted config keeps Bazel's connections
+# few (its default is 100).
+tunnel_connections="$(sed -n 's/^build:buildbuddy-linux-gcp-ci-rbe --remote_max_connections=\([0-9][0-9]*\)$/\1/p' "${REPO_ROOT}/.bazelrc")"
+if [[ "${tunnel_connections}" =~ ^[0-9]+$ ]] && ((tunnel_connections >= 1 && tunnel_connections <= 16)); then
+  pass "the self-hosted config limits Bazel to ${tunnel_connections} connections through the tunnel"
+else
+  fail "the self-hosted config sets no small --remote_max_connections (got '${tunnel_connections}'): a lane that uploads the whole checkout does not survive the IAP tunnel (UNAVAILABLE, exit 34)"
 fi
 
 if [[ "${failures}" -gt 0 ]]; then

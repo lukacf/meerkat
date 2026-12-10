@@ -33466,6 +33466,80 @@ mod in_flight_drain_tests {
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod completed_mob_shutdown_tests {
+    //! The shutdown of a runtime whose mob has completed, and the
+    //! `meta/shutdown` answer the gateway builds from its report.
+
+    use super::*;
+
+    use crate::unified_runtime::lifecycle::stop_degrade_tests::empty_runtime;
+
+    /// What a shutdown that attests its cleanup looks like, in its report
+    /// and on the wire.
+    fn assert_attests_cleanup(report: &UnifiedRuntimeShutdownReport, of: &str) {
+        assert!(
+            matches!(
+                report.mob_terminal_shutdown,
+                crate::MobTerminalShutdownOutcome::Completed(_)
+                    | crate::MobTerminalShutdownOutcome::AlreadyShutDown
+            ),
+            "{of}: the mob's terminal teardown ran: {:?}",
+            report.mob_terminal_shutdown
+        );
+        assert!(
+            report.cleanup_completed(),
+            "{of}: the report attests complete cleanup; its mob stop is {:?}",
+            report.mob_stop
+        );
+        let answer = gateway_shutdown_response(json!("shutdown"), Some(report));
+        assert_eq!(
+            answer["result"],
+            json!({ "shutdown": true, "runtime_cleanup_completed": true }),
+            "{of}: the answer both SDK transports take as acknowledged"
+        );
+    }
+
+    /// A runtime whose mob is running shuts down and attests its cleanup:
+    /// the control for the row below, over the same fixture.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_shutdown_of_a_runtime_whose_mob_runs_attests_its_cleanup() {
+        let runtime = empty_runtime("shutdown-of-a-running-mob").await;
+        assert_eq!(
+            runtime.mob_handle().status().await.expect("mob status"),
+            meerkat_mob::MobState::Running
+        );
+        let report = runtime.shutdown().await;
+        assert_attests_cleanup(&report, "a running mob");
+    }
+
+    /// A completed mob has archived every member: no member work is left
+    /// for the shutdown's Stop to quiesce, and the mob's own terminal
+    /// teardown is admitted from Completed. So the shutdown of a runtime
+    /// whose mob has completed runs that teardown and attests its cleanup,
+    /// as for a mob it stopped. RED on the base: the Stop a completed mob
+    /// refuses is read as a mob that did not quiesce, the terminal teardown
+    /// is skipped, and the gateway answers `shutdown: false`, on which both
+    /// SDK transports raise.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_shutdown_of_a_runtime_whose_mob_completed_attests_its_cleanup() {
+        let runtime = empty_runtime("shutdown-of-a-completed-mob").await;
+        runtime
+            .mob_handle()
+            .complete()
+            .await
+            .expect("the mob completes");
+        assert_eq!(
+            runtime.mob_handle().status().await.expect("mob status"),
+            meerkat_mob::MobState::Completed
+        );
+        let report = runtime.shutdown().await;
+        assert_attests_cleanup(&report, "a completed mob");
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod provider_credentials_tests {
     use super::*;
 

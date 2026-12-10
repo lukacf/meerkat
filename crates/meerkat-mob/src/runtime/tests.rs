@@ -44860,11 +44860,13 @@ async fn a_running_start_joins_a_members_stop_cleanup_in_flight_and_then_takes_i
 
 /// A Running start whose restore of `name` is paused at `point`, after its
 /// take-over check found the member's registration live. A host stops the
-/// member's runtime there, to terminal, and the restore goes on. The start
+/// member's runtime there and the restore goes on: with the stop completed,
+/// or, `in_flight`, while the stop's cleanup is still running. The start
 /// stays Running, the member is revived and served, and so is its peer.
 #[cfg(feature = "runtime-adapter")]
 async fn member_stopped_during_its_startup_restore(
     point: super::actor::StartupMemberRestorePausePoint,
+    in_flight: bool,
     name: &str,
 ) {
     let service = Arc::new(MockSessionService::new());
@@ -44890,19 +44892,57 @@ async fn member_stopped_during_its_startup_restore(
         .current_session_registration_witness(&paused.session_id)
         .await
         .expect("the member is registered while the start restores it");
-    assert!(
-        adapter
-            .stop_runtime_executor_until_terminal_if_current(
-                &stopped,
-                "a host stops the member while the start restores it",
-            )
-            .await
-            .expect("stop the member's runtime to terminal"),
-        "the member's registration is current when the host stops it"
-    );
-    release_restore
-        .send(())
-        .expect("release the member's restore");
+    if in_flight {
+        service.park_exact_actor_discards();
+        let mut parked = service.parked_exact_actor_discard_entries();
+        let stop = {
+            let adapter = Arc::clone(&adapter);
+            let registration = stopped.clone();
+            tokio::spawn(async move {
+                adapter
+                    .stop_runtime_executor_until_terminal_if_current(
+                        &registration,
+                        "a host stops the member while the start restores it",
+                    )
+                    .await
+            })
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            parked.wait_for(|entries| *entries > 0),
+        )
+        .await
+        .expect("the stop's post-stop cleanup parks")
+        .expect("the park counter stays open");
+        release_restore
+            .send(())
+            .expect("release the member's restore");
+        // The restore goes on while the stop's cleanup is still running.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        service.release_parked_exact_actor_discards();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), stop)
+                .await
+                .expect("the stop answers")
+                .expect("the stop task")
+                .expect("the stop completes"),
+            "the member's registration was current when the host stopped it"
+        );
+    } else {
+        assert!(
+            adapter
+                .stop_runtime_executor_until_terminal_if_current(
+                    &stopped,
+                    "a host stops the member while the start restores it",
+                )
+                .await
+                .expect("stop the member's runtime to terminal"),
+            "the member's registration is current when the host stops it"
+        );
+        release_restore
+            .send(())
+            .expect("release the member's restore");
+    }
 
     // The actor answers a host's request once its start is over.
     let asked = tokio::time::timeout(
@@ -44949,6 +44989,7 @@ async fn member_stopped_during_its_startup_restore(
 async fn a_running_start_survives_a_member_stopped_after_its_takeover_check() {
     member_stopped_during_its_startup_restore(
         super::actor::StartupMemberRestorePausePoint::AfterTakeoverCheck,
+        false,
         "stopped-after-the-takeover-check",
     )
     .await;
@@ -44961,7 +45002,36 @@ async fn a_running_start_survives_a_member_stopped_after_its_takeover_check() {
 async fn a_running_start_survives_a_member_stopped_before_its_composition_restore() {
     member_stopped_during_its_startup_restore(
         super::actor::StartupMemberRestorePausePoint::BeforeCompositionRestore,
+        false,
         "stopped-before-the-composition-restore",
+    )
+    .await;
+}
+
+/// A stop that begins after the start's take-over check and whose cleanup is
+/// still running when the start registers the member: the start joins that
+/// cleanup where it registers, takes the stopped registration over and
+/// serves the member, as it does for a cleanup it meets at the check.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_start_joins_a_stop_that_begins_after_its_takeover_check() {
+    member_stopped_during_its_startup_restore(
+        super::actor::StartupMemberRestorePausePoint::AfterTakeoverCheck,
+        true,
+        "stopping-after-the-takeover-check",
+    )
+    .await;
+}
+
+/// The same stop in flight one step later, after the start registered the
+/// member's session.
+#[cfg(feature = "runtime-adapter")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_start_joins_a_stop_that_begins_before_its_composition_restore() {
+    member_stopped_during_its_startup_restore(
+        super::actor::StartupMemberRestorePausePoint::BeforeCompositionRestore,
+        true,
+        "stopping-before-the-composition-restore",
     )
     .await;
 }

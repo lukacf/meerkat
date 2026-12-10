@@ -907,6 +907,26 @@ them.
   still waits and refuses that way. The row counts were taken in an
   unoptimised build with a counter that is not in the product.
 
+- JSON-RPC: a `turn/start` for a session created with
+  `"initial_turn": "deferred"` is no longer answered `-32001` (`session not
+  found`) when it arrives while the session's first `turn/start` is still
+  building the session. 0.9.22 has this defect: the first turn takes the
+  staged session's capacity, and until its build has made the session live
+  a second request found neither, although the session existed and was
+  listed, so a caller read the answer as a lost session. Such a request now
+  waits for that build and is then admitted as one sent later is: queued
+  behind the first turn once the session is built, or as the session's
+  first turn when the build failed, after the failed turn's own cleanup. A
+  build that has not ended after 30 seconds answers it `-32002`
+  (`SESSION_BUSY`), which is retryable. The same holds for a `turn/start`
+  sent to the session of a `session/create` that runs its first turn, read
+  off `session/list` while that turn builds it: a create refused before its
+  build still leaves no session, and the waiting request is then answered
+  `-32001`. `session/read`, `session/input_status`, `session/stream_open`,
+  `session/external_event` and `turn/interrupt` answered in that time
+  before and are unchanged. REST and the MCP server build a session when
+  they create it and never had the window.
+
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.
   Up to 0.9.22 that build was refused (`failed to install tool visibility

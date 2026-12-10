@@ -78,7 +78,10 @@ jobs:
           chmod 755 "${work}/stage/rkat-rpc"
           xattr -w com.example.release-row "an extended attribute" "${work}/stage/rkat-rpc"
           xattr -l "${work}/stage/rkat-rpc"
-          asset="rkat-rpc-0.0.0-aarch64-apple-darwin.tar.gz"
+          # Named as the release names its archive of this tree's version.
+          version="$(awk -F '"' '/^\[workspace.package\]/ { in_pkg = 1 } in_pkg && /^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+          [[ -n "${version}" ]] || { echo "workspace version not found" >&2; exit 1; }
+          asset="rkat-rpc-${version}-aarch64-apple-darwin.tar.gz"
           tar -czf "${work}/plain/${asset}" -C "${work}/stage" rkat-rpc
           members="$(tar -tzf "${work}/plain/${asset}" | tr '\n' ' ')"
           if python3 scripts/check-release-archive-shape "${work}/plain/${asset}"; then

@@ -1,0 +1,1352 @@
+{
+  "version": 1,
+  "schema": "OccurrenceLifecycleMachine",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "b1577965d6b0a59cc3bc4d590de48dbfc7e32c914c2c502f0ad4e448dde7d3ee",
+    "config_sha256": "826b8b01a9c76d6296c3e9c9c8459b56ebc4a75956372e1a9fe7ffd89745f604",
+    "incoming_companion_sha256": "b32c2ac6622fa368b5692a4f186eda87171b2a5584574f73a10c2e45e69e1aa1",
+    "output_companion_sha256": "696d3a4721c1ee42c23d07ea3e782b975040016f9602e22123f3b08f6be155e9",
+    "admitted_transitions": {
+      "ClaimPending": [
+        "ClaimOwnerValues",
+        "0..2",
+        "0..2",
+        "ClaimTokenValues",
+        "AdmissionEvidenceValues"
+      ],
+      "ClaimPendingAfterAdmission": [
+        "ClaimOwnerValues",
+        "0..2",
+        "0..2",
+        "ClaimTokenValues",
+        "AdmissionEvidenceValues"
+      ],
+      "ClaimPendingAfterUnprovenDispatch": [
+        "ClaimOwnerValues",
+        "0..2",
+        "0..2",
+        "ClaimTokenValues",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyClaimedDispatchDispositionFutureRevision": [
+        "ClaimedDispatchSchedulePhaseValues",
+        "0..2"
+      ],
+      "ClassifyCompletionSupersessionDeleted": [
+        "ClaimedDispatchSchedulePhaseValues",
+        "0..2"
+      ],
+      "ClassifyDueAwaitingCompletionLeaseCurrent": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueAwaitingCompletionLeaseExpired": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueClaimedLeaseCurrent": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueClaimedLeaseExpired": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueDispatchingLeaseCurrent": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueDispatchingLeaseExpired": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDuePendingFuture": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ConditionMetFromClaimed": [
+        "BOOLEAN",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ConditionNotMetSkipsFromClaimed": [
+        "BOOLEAN",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryCompletionFailureInternalError": [
+        "DeliveryCompletionFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryCompletionFailureTransportError": [
+        "DeliveryCompletionFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureInternalError": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureMobRejected": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureRuntimeRejected": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureScheduleMandateUnavailable": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureTargetBusy": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureTargetMaterializationFailed": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureTargetMissing": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureTransportError": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DispatchAcceptedFromDispatching": [
+        "DeliveryAdmissionOutcomeValues",
+        "0..2"
+      ],
+      "DispatchDeduplicatedFromDispatching": [
+        "DeliveryAdmissionOutcomeValues",
+        "0..2"
+      ],
+      "DueMisfirePending": [
+        "OptionStringValues",
+        "0..2"
+      ],
+      "LateRuntimeCompletionCompletedAfterSupersession": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "LateRuntimeCompletionInternalErrorAfterSupersession": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "LateRuntimeCompletionRejectedAfterSupersession": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "LateRuntimeCompletionTransportErrorAfterSupersession": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "PlanOccurrenceFromPending": [
+        "OccurrenceIdValues",
+        "ScheduleIdValues",
+        "0..2",
+        "0..2",
+        "TriggerKeyValues",
+        "TargetBindingIdValues",
+        "MisfirePolicyValues",
+        "StringValues",
+        "OverlapPolicyValues",
+        "StringValues",
+        "MissingTargetPolicyValues",
+        "StringValues",
+        "OptionSessionIdValues",
+        "0..2",
+        "0..2"
+      ],
+      "ReclaimExhaustedAfterAdmission": [
+        "AdmissionEvidenceValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReclaimExhaustedAfterUnprovenDispatch": [
+        "AdmissionEvidenceValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "RecordReceiptAwaitingCompletion": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptClaimed": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptCompleted": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptDeliveryFailed": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptDispatching": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptMisfired": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptPending": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptSkipped": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptSuperseded": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "ReleaseClaimBeforeDispatchFromClaimed": [
+        "AdmissionEvidenceValues",
+        "0..2"
+      ],
+      "RenewLeaseFromAwaitingCompletion": [
+        "ClaimTokenValues",
+        "0..2",
+        "0..2"
+      ],
+      "RenewLeaseFromDispatching": [
+        "ClaimTokenValues",
+        "0..2",
+        "0..2"
+      ],
+      "RuntimeCompletionCompleted": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "RuntimeCompletionInternalError": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "RuntimeCompletionRuntimeRejected": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "RuntimeCompletionTransportError": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "SyncTargetSnapshotDispatching": [
+        "TargetBindingIdValues",
+        "OptionSessionIdValues"
+      ],
+      "TargetProbeBusyAllowedByPolicy": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "TargetProbeBusyExistingRedelivery": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "TargetProbeBusySkipByPolicy": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "TargetProbeMissingMisfireByPolicy": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "TargetProbeMissingSkipByPolicy": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "TargetProbeReadyClaimed": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "UnprovenLateNotAdmittedFromClaimed": [
+        "AdmissionEvidenceValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "UnprovenLateNotAdmittedFromDispatching": [
+        "AdmissionEvidenceValues",
+        "OptionStringValues",
+        "0..2"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:AdmissionEvidenceValues": "{\"Unrecorded\", \"Started\", \"Accepted\"}",
+      "cfg:ClaimOwnerValues": "{\"claimowner_1\"}",
+      "cfg:ClaimRedeliveryValues": "{\"Ordinary\", \"AfterAdmission\", \"AfterUnprovenDispatch\"}",
+      "cfg:ClaimTokenValues": "{\"claimtoken_1\"}",
+      "cfg:ClaimedDispatchSchedulePhaseValues": "{\"Active\", \"Paused\", \"Deleted\"}",
+      "cfg:CorrelationIdValues": "{\"correlationid_1\"}",
+      "cfg:DeliveryAdmissionOutcomeValues": "{\"Accepted\", \"Deduplicated\"}",
+      "cfg:DeliveryCompletionFailureReasonValues": "{\"CompletionFutureFailed\", \"RuntimeCompletionChannelClosed\", \"RuntimeCompletionAuthorityUnavailable\", \"RuntimeCompletionHandleMissing\"}",
+      "cfg:DeliveryFailureReasonValues": "{\"TargetMaterializationFailed\", \"TargetMissing\", \"TargetBusy\", \"RuntimeRejected\", \"MobRejected\", \"TransportError\", \"InternalError\", \"ScheduleMandateUnavailable\"}",
+      "cfg:InputSamples_SupersedeByLaterDue_later_occurrence_id": "InputSamples_SupersedeByLaterDue_later_occurrence_idCi",
+      "cfg:MisfirePolicyValues": "{\"Skip\", \"CatchUpWithin\"}",
+      "cfg:MissingTargetPolicyValues": "{\"MarkMisfired\", \"Skip\"}",
+      "cfg:NatValues": "{1}",
+      "cfg:OccurrenceIdValues": "{\"occurrence-0\"}",
+      "cfg:OccurrenceLifecycleInputVariantValues": "{\"PlanOccurrence\", \"SyncTargetSnapshot\", \"RecordReceipt\", \"ClassifyDue\", \"ClassifyOccurrenceTerminality\", \"ClassifyClaimedDispatchDisposition\", \"ClassifyCompletionSupersession\", \"Claim\", \"DispatchStarted\", \"DispatchAccepted\", \"AwaitCompletion\", \"Complete\", \"ResolveRuntimeCompletion\", \"ResolveDeliveryCompletionFailure\", \"ResolveDeliveryFailure\", \"ResolveTargetProbe\", \"ResolveDueMisfire\", \"Supersede\", \"RenewLease\", \"LeaseExpired\", \"ReleaseLeaseForPausedSchedule\", \"ClassifyTransitionFailure\", \"ClassifyStaleCompletionArrival\", \"ResolveReclaimExhausted\", \"ResolveUnprovenLateNotAdmitted\", \"ReleaseClaimBeforeDispatch\", \"SupersedeByLaterDue\", \"PlanStandsFor\", \"RecordReplacedDueTimes\", \"ResolveCondition\"}",
+      "cfg:OccurrenceTargetProbeOutcomeValues": "{\"Ready\", \"Busy\", \"Missing\"}",
+      "cfg:OccurrenceTransitionFailureRefusalKindValues": "{\"NoMatchingTransition\", \"GuardRejected\"}",
+      "cfg:OverlapPolicyValues": "{\"AllowConcurrent\", \"SkipIfRunning\"}",
+      "cfg:RuntimeCompletionOutcomeValues": "{\"Completed\", \"CallbackPending\", \"Cancelled\", \"Abandoned\", \"FinalizationFailed\", \"RuntimeTerminated\"}",
+      "cfg:RuntimeOutcomeKeyValues": "{\"runtimeoutcomekey_1\"}",
+      "cfg:ScheduleIdValues": "{\"schedule-0\"}",
+      "cfg:SessionIdValues": "{\"sessionid_1\"}",
+      "cfg:StringValues": "{\"alpha\"}",
+      "cfg:TargetBindingIdValues": "{\"target-0\"}",
+      "cfg:TriggerKeyValues": "{\"trigger-0\"}",
+      "model:InputSamples_SupersedeByLaterDue_later_occurrence_idCi": "{\"occurrence-1\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionCorrelationIdValues": "{None} \\cup {Some(x) : x \\in CorrelationIdValues}",
+      "model:OptionRuntimeOutcomeKeyValues": "{None} \\cup {Some(x) : x \\in RuntimeOutcomeKeyValues}",
+      "model:OptionSessionIdValues": "{None} \\cup {Some(x) : x \\in SessionIdValues}",
+      "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
+      "model:OptionU64Values": "{None} \\cup {Some(x) : x \\in NatValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "ClaimPending": [
+        "at_utc_ms",
+        "admission_evidence",
+        "owner_id",
+        "lease_expires_at_utc_ms",
+        "claim_token"
+      ],
+      "ClaimPendingAfterAdmission": [
+        "at_utc_ms",
+        "admission_evidence",
+        "owner_id",
+        "lease_expires_at_utc_ms",
+        "claim_token"
+      ],
+      "ClaimPendingAfterUnprovenDispatch": [
+        "at_utc_ms",
+        "admission_evidence",
+        "owner_id",
+        "lease_expires_at_utc_ms",
+        "claim_token"
+      ],
+      "ClassifyClaimedDispatchDispositionFutureRevision": [
+        "current_schedule_revision",
+        "schedule_phase"
+      ],
+      "ClassifyCompletionSupersessionDeleted": [
+        "schedule_phase",
+        "current_schedule_revision"
+      ],
+      "ClassifyDueAwaitingCompletionLeaseCurrent": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueAwaitingCompletionLeaseExpired": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueClaimedLeaseCurrent": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueClaimedLeaseExpired": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueDispatchingLeaseCurrent": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueDispatchingLeaseExpired": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDuePendingFuture": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ConditionMetFromClaimed": [
+        "detail",
+        "at_utc_ms"
+      ],
+      "ConditionNotMetSkipsFromClaimed": [
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryCompletionFailureInternalError": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryCompletionFailureTransportError": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureInternalError": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureMobRejected": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureRuntimeRejected": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureScheduleMandateUnavailable": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureTargetBusy": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureTargetMaterializationFailed": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureTargetMissing": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureTransportError": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DispatchAcceptedFromDispatching": [
+        "admission_outcome",
+        "at_utc_ms"
+      ],
+      "DispatchDeduplicatedFromDispatching": [
+        "admission_outcome",
+        "at_utc_ms"
+      ],
+      "DueMisfirePending": [
+        "at_utc_ms",
+        "detail"
+      ],
+      "LateRuntimeCompletionCompletedAfterSupersession": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "LateRuntimeCompletionInternalErrorAfterSupersession": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "LateRuntimeCompletionRejectedAfterSupersession": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "LateRuntimeCompletionTransportErrorAfterSupersession": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "PlanOccurrenceFromPending": [
+        "due_at_utc_ms",
+        "misfire_deadline_utc_ms",
+        "occurrence_id",
+        "schedule_id",
+        "schedule_revision",
+        "occurrence_ordinal",
+        "trigger_key",
+        "target_binding_key",
+        "misfire_policy",
+        "misfire_policy_key",
+        "overlap_policy",
+        "overlap_policy_key",
+        "missing_target_policy",
+        "missing_target_policy_key",
+        "target_materialized_session_id"
+      ],
+      "ReclaimExhaustedAfterAdmission": [
+        "admission_evidence",
+        "at_utc_ms",
+        "detail"
+      ],
+      "ReclaimExhaustedAfterUnprovenDispatch": [
+        "admission_evidence",
+        "at_utc_ms",
+        "detail"
+      ],
+      "RecordReceiptAwaitingCompletion": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptClaimed": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptCompleted": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptDeliveryFailed": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptDispatching": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptMisfired": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptPending": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptSkipped": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptSuperseded": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "ReleaseClaimBeforeDispatchFromClaimed": [
+        "admission_evidence",
+        "at_utc_ms"
+      ],
+      "RenewLeaseFromAwaitingCompletion": [
+        "claim_token",
+        "lease_expires_at_utc_ms",
+        "at_utc_ms"
+      ],
+      "RenewLeaseFromDispatching": [
+        "claim_token",
+        "lease_expires_at_utc_ms",
+        "at_utc_ms"
+      ],
+      "RuntimeCompletionCompleted": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "RuntimeCompletionInternalError": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "RuntimeCompletionRuntimeRejected": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "RuntimeCompletionTransportError": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "SyncTargetSnapshotDispatching": [
+        "target_materialized_session_id",
+        "target_binding_key"
+      ],
+      "TargetProbeBusyAllowedByPolicy": [
+        "outcome",
+        "redelivery",
+        "detail",
+        "at_utc_ms"
+      ],
+      "TargetProbeBusyExistingRedelivery": [
+        "outcome",
+        "redelivery",
+        "detail",
+        "at_utc_ms"
+      ],
+      "TargetProbeBusySkipByPolicy": [
+        "outcome",
+        "redelivery",
+        "detail",
+        "at_utc_ms"
+      ],
+      "TargetProbeMissingMisfireByPolicy": [
+        "outcome",
+        "redelivery",
+        "detail",
+        "at_utc_ms"
+      ],
+      "TargetProbeMissingSkipByPolicy": [
+        "outcome",
+        "redelivery",
+        "detail",
+        "at_utc_ms"
+      ],
+      "TargetProbeReadyClaimed": [
+        "outcome",
+        "redelivery",
+        "detail",
+        "at_utc_ms"
+      ],
+      "UnprovenLateNotAdmittedFromClaimed": [
+        "admission_evidence",
+        "at_utc_ms",
+        "detail"
+      ],
+      "UnprovenLateNotAdmittedFromDispatching": [
+        "admission_evidence",
+        "at_utc_ms",
+        "detail"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "b1577965d6b0a59cc3bc4d590de48dbfc7e32c914c2c502f0ad4e448dde7d3ee",
+    "config_sha256": "202bb432a2e606ccda68f74bcef3b2cffbd643a8595fb4cf9ada2a4360a2f1d4",
+    "incoming_companion_sha256": "b32c2ac6622fa368b5692a4f186eda87171b2a5584574f73a10c2e45e69e1aa1",
+    "output_companion_sha256": "696d3a4721c1ee42c23d07ea3e782b975040016f9602e22123f3b08f6be155e9",
+    "admitted_transitions": {
+      "ClaimPending": [
+        "ClaimOwnerValues",
+        "0..2",
+        "0..2",
+        "ClaimTokenValues",
+        "AdmissionEvidenceValues"
+      ],
+      "ClaimPendingAfterAdmission": [
+        "ClaimOwnerValues",
+        "0..2",
+        "0..2",
+        "ClaimTokenValues",
+        "AdmissionEvidenceValues"
+      ],
+      "ClaimPendingAfterUnprovenDispatch": [
+        "ClaimOwnerValues",
+        "0..2",
+        "0..2",
+        "ClaimTokenValues",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyClaimedDispatchDispositionFutureRevision": [
+        "ClaimedDispatchSchedulePhaseValues",
+        "0..2"
+      ],
+      "ClassifyCompletionSupersessionDeleted": [
+        "ClaimedDispatchSchedulePhaseValues",
+        "0..2"
+      ],
+      "ClassifyDueAwaitingCompletionLeaseCurrent": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueAwaitingCompletionLeaseExpired": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueClaimedLeaseCurrent": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueClaimedLeaseExpired": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueDispatchingLeaseCurrent": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDueDispatchingLeaseExpired": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ClassifyDuePendingFuture": [
+        "0..2",
+        "AdmissionEvidenceValues"
+      ],
+      "ConditionMetFromClaimed": [
+        "BOOLEAN",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ConditionNotMetSkipsFromClaimed": [
+        "BOOLEAN",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryCompletionFailureInternalError": [
+        "DeliveryCompletionFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryCompletionFailureTransportError": [
+        "DeliveryCompletionFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureInternalError": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureMobRejected": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureRuntimeRejected": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureScheduleMandateUnavailable": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureTargetBusy": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureTargetMaterializationFailed": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureTargetMissing": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DeliveryFailureTransportError": [
+        "DeliveryFailureReasonValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "DispatchAcceptedFromDispatching": [
+        "DeliveryAdmissionOutcomeValues",
+        "0..2"
+      ],
+      "DispatchDeduplicatedFromDispatching": [
+        "DeliveryAdmissionOutcomeValues",
+        "0..2"
+      ],
+      "DueMisfirePending": [
+        "OptionStringValues",
+        "0..2"
+      ],
+      "LateRuntimeCompletionCompletedAfterSupersession": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "LateRuntimeCompletionInternalErrorAfterSupersession": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "LateRuntimeCompletionRejectedAfterSupersession": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "LateRuntimeCompletionTransportErrorAfterSupersession": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "PlanOccurrenceFromPending": [
+        "OccurrenceIdValues",
+        "ScheduleIdValues",
+        "0..2",
+        "0..2",
+        "TriggerKeyValues",
+        "TargetBindingIdValues",
+        "MisfirePolicyValues",
+        "StringValues",
+        "OverlapPolicyValues",
+        "StringValues",
+        "MissingTargetPolicyValues",
+        "StringValues",
+        "OptionSessionIdValues",
+        "0..2",
+        "0..2"
+      ],
+      "ReclaimExhaustedAfterAdmission": [
+        "AdmissionEvidenceValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "ReclaimExhaustedAfterUnprovenDispatch": [
+        "AdmissionEvidenceValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "RecordReceiptAwaitingCompletion": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptClaimed": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptCompleted": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptDeliveryFailed": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptDispatching": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptMisfired": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptPending": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptSkipped": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "RecordReceiptSuperseded": [
+        "OptionCorrelationIdValues",
+        "OptionStringValues",
+        "OptionSessionIdValues",
+        "OptionRuntimeOutcomeKeyValues"
+      ],
+      "ReleaseClaimBeforeDispatchFromClaimed": [
+        "AdmissionEvidenceValues",
+        "0..2"
+      ],
+      "RenewLeaseFromAwaitingCompletion": [
+        "ClaimTokenValues",
+        "0..2",
+        "0..2"
+      ],
+      "RenewLeaseFromDispatching": [
+        "ClaimTokenValues",
+        "0..2",
+        "0..2"
+      ],
+      "RuntimeCompletionCompleted": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "RuntimeCompletionInternalError": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "RuntimeCompletionRuntimeRejected": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "RuntimeCompletionTransportError": [
+        "RuntimeCompletionOutcomeValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "SyncTargetSnapshotDispatching": [
+        "TargetBindingIdValues",
+        "OptionSessionIdValues"
+      ],
+      "TargetProbeBusyAllowedByPolicy": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "TargetProbeBusyExistingRedelivery": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "TargetProbeBusySkipByPolicy": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "TargetProbeMissingMisfireByPolicy": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "TargetProbeMissingSkipByPolicy": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "TargetProbeReadyClaimed": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "UnprovenLateNotAdmittedFromClaimed": [
+        "AdmissionEvidenceValues",
+        "OptionStringValues",
+        "0..2"
+      ],
+      "UnprovenLateNotAdmittedFromDispatching": [
+        "AdmissionEvidenceValues",
+        "OptionStringValues",
+        "0..2"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:AdmissionEvidenceValues": "{\"Unrecorded\", \"Started\", \"Accepted\"}",
+      "cfg:ClaimOwnerValues": "{\"claimowner_1\", \"claimowner_2\"}",
+      "cfg:ClaimRedeliveryValues": "{\"Ordinary\", \"AfterAdmission\", \"AfterUnprovenDispatch\"}",
+      "cfg:ClaimTokenValues": "{\"claimtoken_1\", \"claimtoken_2\"}",
+      "cfg:ClaimedDispatchSchedulePhaseValues": "{\"Active\", \"Paused\", \"Deleted\"}",
+      "cfg:CorrelationIdValues": "{\"correlationid_1\", \"correlationid_2\"}",
+      "cfg:DeliveryAdmissionOutcomeValues": "{\"Accepted\", \"Deduplicated\"}",
+      "cfg:DeliveryCompletionFailureReasonValues": "{\"CompletionFutureFailed\", \"RuntimeCompletionChannelClosed\", \"RuntimeCompletionAuthorityUnavailable\", \"RuntimeCompletionHandleMissing\"}",
+      "cfg:DeliveryFailureReasonValues": "{\"TargetMaterializationFailed\", \"TargetMissing\", \"TargetBusy\", \"RuntimeRejected\", \"MobRejected\", \"TransportError\", \"InternalError\", \"ScheduleMandateUnavailable\"}",
+      "cfg:InputSamples_SupersedeByLaterDue_later_occurrence_id": "InputSamples_SupersedeByLaterDue_later_occurrence_idDeep",
+      "cfg:MisfirePolicyValues": "{\"Skip\", \"CatchUpWithin\"}",
+      "cfg:MissingTargetPolicyValues": "{\"MarkMisfired\", \"Skip\"}",
+      "cfg:NatValues": "{0, 1, 2}",
+      "cfg:OccurrenceIdValues": "{\"occurrence-0\"}",
+      "cfg:OccurrenceLifecycleInputVariantValues": "{\"PlanOccurrence\", \"SyncTargetSnapshot\", \"RecordReceipt\", \"ClassifyDue\", \"ClassifyOccurrenceTerminality\", \"ClassifyClaimedDispatchDisposition\", \"ClassifyCompletionSupersession\", \"Claim\", \"DispatchStarted\", \"DispatchAccepted\", \"AwaitCompletion\", \"Complete\", \"ResolveRuntimeCompletion\", \"ResolveDeliveryCompletionFailure\", \"ResolveDeliveryFailure\", \"ResolveTargetProbe\", \"ResolveDueMisfire\", \"Supersede\", \"RenewLease\", \"LeaseExpired\", \"ReleaseLeaseForPausedSchedule\", \"ClassifyTransitionFailure\", \"ClassifyStaleCompletionArrival\", \"ResolveReclaimExhausted\", \"ResolveUnprovenLateNotAdmitted\", \"ReleaseClaimBeforeDispatch\", \"SupersedeByLaterDue\", \"PlanStandsFor\", \"RecordReplacedDueTimes\", \"ResolveCondition\"}",
+      "cfg:OccurrenceTargetProbeOutcomeValues": "{\"Ready\", \"Busy\", \"Missing\"}",
+      "cfg:OccurrenceTransitionFailureRefusalKindValues": "{\"NoMatchingTransition\", \"GuardRejected\"}",
+      "cfg:OverlapPolicyValues": "{\"AllowConcurrent\", \"SkipIfRunning\"}",
+      "cfg:RuntimeCompletionOutcomeValues": "{\"Completed\", \"CallbackPending\", \"Cancelled\", \"Abandoned\", \"FinalizationFailed\", \"RuntimeTerminated\"}",
+      "cfg:RuntimeOutcomeKeyValues": "{\"runtimeoutcomekey_1\", \"runtimeoutcomekey_2\"}",
+      "cfg:ScheduleIdValues": "{\"schedule-0\"}",
+      "cfg:SessionIdValues": "{\"sessionid_1\", \"sessionid_2\"}",
+      "cfg:StringValues": "{\"alpha\", \"beta\"}",
+      "cfg:TargetBindingIdValues": "{\"target-0\"}",
+      "cfg:TriggerKeyValues": "{\"trigger-0\"}",
+      "model:InputSamples_SupersedeByLaterDue_later_occurrence_idDeep": "OccurrenceIdValues",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionCorrelationIdValues": "{None} \\cup {Some(x) : x \\in CorrelationIdValues}",
+      "model:OptionRuntimeOutcomeKeyValues": "{None} \\cup {Some(x) : x \\in RuntimeOutcomeKeyValues}",
+      "model:OptionSessionIdValues": "{None} \\cup {Some(x) : x \\in SessionIdValues}",
+      "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
+      "model:OptionU64Values": "{None} \\cup {Some(x) : x \\in NatValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "ClaimPending": [
+        "at_utc_ms",
+        "admission_evidence",
+        "owner_id",
+        "lease_expires_at_utc_ms",
+        "claim_token"
+      ],
+      "ClaimPendingAfterAdmission": [
+        "at_utc_ms",
+        "admission_evidence",
+        "owner_id",
+        "lease_expires_at_utc_ms",
+        "claim_token"
+      ],
+      "ClaimPendingAfterUnprovenDispatch": [
+        "at_utc_ms",
+        "admission_evidence",
+        "owner_id",
+        "lease_expires_at_utc_ms",
+        "claim_token"
+      ],
+      "ClassifyClaimedDispatchDispositionFutureRevision": [
+        "current_schedule_revision",
+        "schedule_phase"
+      ],
+      "ClassifyCompletionSupersessionDeleted": [
+        "schedule_phase",
+        "current_schedule_revision"
+      ],
+      "ClassifyDueAwaitingCompletionLeaseCurrent": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueAwaitingCompletionLeaseExpired": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueClaimedLeaseCurrent": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueClaimedLeaseExpired": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueDispatchingLeaseCurrent": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDueDispatchingLeaseExpired": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ClassifyDuePendingFuture": [
+        "now_utc_ms",
+        "admission_evidence"
+      ],
+      "ConditionMetFromClaimed": [
+        "detail",
+        "at_utc_ms"
+      ],
+      "ConditionNotMetSkipsFromClaimed": [
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryCompletionFailureInternalError": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryCompletionFailureTransportError": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureInternalError": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureMobRejected": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureRuntimeRejected": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureScheduleMandateUnavailable": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureTargetBusy": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureTargetMaterializationFailed": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureTargetMissing": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DeliveryFailureTransportError": [
+        "reason",
+        "detail",
+        "at_utc_ms"
+      ],
+      "DispatchAcceptedFromDispatching": [
+        "admission_outcome",
+        "at_utc_ms"
+      ],
+      "DispatchDeduplicatedFromDispatching": [
+        "admission_outcome",
+        "at_utc_ms"
+      ],
+      "DueMisfirePending": [
+        "at_utc_ms",
+        "detail"
+      ],
+      "LateRuntimeCompletionCompletedAfterSupersession": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "LateRuntimeCompletionInternalErrorAfterSupersession": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "LateRuntimeCompletionRejectedAfterSupersession": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "LateRuntimeCompletionTransportErrorAfterSupersession": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "PlanOccurrenceFromPending": [
+        "due_at_utc_ms",
+        "misfire_deadline_utc_ms",
+        "occurrence_id",
+        "schedule_id",
+        "schedule_revision",
+        "occurrence_ordinal",
+        "trigger_key",
+        "target_binding_key",
+        "misfire_policy",
+        "misfire_policy_key",
+        "overlap_policy",
+        "overlap_policy_key",
+        "missing_target_policy",
+        "missing_target_policy_key",
+        "target_materialized_session_id"
+      ],
+      "ReclaimExhaustedAfterAdmission": [
+        "admission_evidence",
+        "at_utc_ms",
+        "detail"
+      ],
+      "ReclaimExhaustedAfterUnprovenDispatch": [
+        "admission_evidence",
+        "at_utc_ms",
+        "detail"
+      ],
+      "RecordReceiptAwaitingCompletion": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptClaimed": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptCompleted": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptDeliveryFailed": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptDispatching": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptMisfired": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptPending": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptSkipped": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "RecordReceiptSuperseded": [
+        "correlation_id",
+        "detail",
+        "materialized_session_id",
+        "runtime_outcome_key"
+      ],
+      "ReleaseClaimBeforeDispatchFromClaimed": [
+        "admission_evidence",
+        "at_utc_ms"
+      ],
+      "RenewLeaseFromAwaitingCompletion": [
+        "claim_token",
+        "lease_expires_at_utc_ms",
+        "at_utc_ms"
+      ],
+      "RenewLeaseFromDispatching": [
+        "claim_token",
+        "lease_expires_at_utc_ms",
+        "at_utc_ms"
+      ],
+      "RuntimeCompletionCompleted": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "RuntimeCompletionInternalError": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "RuntimeCompletionRuntimeRejected": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "RuntimeCompletionTransportError": [
+        "outcome",
+        "detail",
+        "at_utc_ms"
+      ],
+      "SyncTargetSnapshotDispatching": [
+        "target_materialized_session_id",
+        "target_binding_key"
+      ],
+      "TargetProbeBusyAllowedByPolicy": [
+        "outcome",
+        "redelivery",
+        "detail",
+        "at_utc_ms"
+      ],
+      "TargetProbeBusyExistingRedelivery": [
+        "outcome",
+        "redelivery",
+        "detail",
+        "at_utc_ms"
+      ],
+      "TargetProbeBusySkipByPolicy": [
+        "outcome",
+        "redelivery",
+        "detail",
+        "at_utc_ms"
+      ],
+      "TargetProbeMissingMisfireByPolicy": [
+        "outcome",
+        "redelivery",
+        "detail",
+        "at_utc_ms"
+      ],
+      "TargetProbeMissingSkipByPolicy": [
+        "outcome",
+        "redelivery",
+        "detail",
+        "at_utc_ms"
+      ],
+      "TargetProbeReadyClaimed": [
+        "outcome",
+        "redelivery",
+        "detail",
+        "at_utc_ms"
+      ],
+      "UnprovenLateNotAdmittedFromClaimed": [
+        "admission_evidence",
+        "at_utc_ms",
+        "detail"
+      ],
+      "UnprovenLateNotAdmittedFromDispatching": [
+        "admission_evidence",
+        "at_utc_ms",
+        "detail"
+      ]
+    }
+  }
+}

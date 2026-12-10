@@ -676,11 +676,17 @@ class EventLogCursorRefusedError(RpcError):
     One of its two subclasses is raised:
     :class:`EventLogHistoryTrimmedError` when rows are missing, and
     :class:`EventLogCursorAheadError` when the cursor is not of this log.
-    Catch this class to handle both. ``after_seq`` is the query's cursor (0
-    for a query that had none), ``earliest_retained_seq`` and ``latest_seq``
-    are the oldest and the newest row the log holds (0 when it holds none),
-    and ``resume_after_seq`` is the cursor to read on with once the caller
-    has accepted that rows are missing.
+    Catch this class to handle both the same way: pass
+    ``resume_after_seq`` as the next query's ``after_seq``.
+
+    ``after_seq`` is the query's cursor (0 for a query that had none),
+    ``earliest_retained_seq`` and ``latest_seq`` are the oldest and the
+    newest row the log holds (0 when it holds none), and
+    ``resume_after_seq`` is the cursor the gateway names to read on with:
+    one below the oldest row the log holds, so the next query starts at
+    that row, or ``None`` when the log holds no row, which means: send no
+    ``after_seq``. A query with it is not refused again unless further rows
+    were dropped meanwhile.
     """
 
     def __init__(
@@ -704,12 +710,11 @@ class EventLogCursorRefusedError(RpcError):
         self.after_seq = after_seq
         self.earliest_retained_seq = earliest_retained_seq
         self.latest_seq = latest_seq
-
-    @property
-    def resume_after_seq(self) -> int:
-        """The ``after_seq`` to read on with: one below the oldest row the
-        log holds, so the next query starts at that row."""
-        return max(self.earliest_retained_seq - 1, 0)
+        # What the gateway names in ``data.resume_after_seq``; without the
+        # key, what it would name.
+        self.resume_after_seq: int | None = (
+            earliest_retained_seq - 1 if earliest_retained_seq > 0 else None
+        )
 
     @classmethod
     def from_rpc_error(cls, err: RpcError) -> EventLogCursorRefusedError | None:
@@ -726,11 +731,14 @@ class EventLogCursorRefusedError(RpcError):
         if typed is None:
             return None
 
+        def is_seq(value: Any) -> bool:
+            return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
         def seq(key: str) -> int:
             value = payload.get(key, 0)
-            return value if isinstance(value, int) and not isinstance(value, bool) else 0
+            return value if is_seq(value) else 0
 
-        return typed(
+        refused = typed(
             str(err),
             after_seq=seq("after_seq"),
             earliest_retained_seq=seq("earliest_retained_seq"),
@@ -739,6 +747,11 @@ class EventLogCursorRefusedError(RpcError):
             method=err.method,
             data=err.data,
         )
+        if "resume_after_seq" in payload:
+            named = payload["resume_after_seq"]
+            if named is None or is_seq(named):
+                refused.resume_after_seq = named
+        return refused
 
 
 class EventLogHistoryTrimmedError(EventLogCursorRefusedError):
@@ -758,13 +771,10 @@ class EventLogCursorAheadError(EventLogCursorRefusedError):
 
     The cursor is not of this log: it was kept from a gateway process that
     has since stopped, for one, and the rows that process logged after it
-    are gone. ``resume_after_seq`` is 0: a query with it reads every row
-    this log holds.
+    are gone. ``resume_after_seq`` reads every row this log holds: one
+    below its oldest row, or ``None`` (send no ``after_seq``) while it
+    holds no row.
     """
-
-    @property
-    def resume_after_seq(self) -> int:
-        return 0
 
 
 class CapabilityUnavailableError(RpcError):

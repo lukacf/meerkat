@@ -112,6 +112,64 @@ async fn a_query_copies_the_rows_it_answers_and_no_other() {
     );
 }
 
+/// The same for a query whose filter matches little. In a log that holds
+/// the default number of rows, a query for the three rows of one member
+/// copies three rows, a query cut by `limit` copies what it answers, and a
+/// query that matches no row copies none. Such a query walks the rows after
+/// its cursor while it holds the log, comparing and copying nothing; the
+/// row prints how long the walk over every row took.
+#[tokio::test]
+async fn a_query_whose_filter_matches_little_copies_the_rows_it_answers() {
+    let store = declared(json!({"storage": "memory"}));
+    let held = EventLogRetention::DEFAULT_MAX_EVENTS as u64;
+    let of_the_rare_member = [10, held / 2, held];
+    let log: Vec<PersistedEvent> = (1..=held)
+        .map(|seq| {
+            if of_the_rare_member.contains(&seq) {
+                row_of(seq, "rare:0", "run_completed")
+            } else {
+                bare_row(seq)
+            }
+        })
+        .collect();
+    append(store.as_ref(), log).await;
+    let copied_by =
+        |before: usize| crate::rpc_gateway::rows_copied_by_event_log_queries_in_tests() - before;
+
+    let before = crate::rpc_gateway::rows_copied_by_event_log_queries_in_tests();
+    let started = std::time::Instant::now();
+    let answered = seqs_of(store.as_ref(), of_member("rare:0", None)).await;
+    let walked_in = started.elapsed();
+    assert_eq!(answered, of_the_rare_member);
+    assert_eq!(
+        copied_by(before),
+        3,
+        "a query that answers 3 of {held} rows copied more than its answer"
+    );
+
+    let before = crate::rpc_gateway::rows_copied_by_event_log_queries_in_tests();
+    let of_the_type = EventQuery {
+        event_types: vec!["run_completed".to_string()],
+        after_seq: Some(10),
+        limit: Some(1),
+        ..EventQuery::default()
+    };
+    assert_eq!(seqs_of(store.as_ref(), of_the_type).await, [held / 2]);
+    assert_eq!(copied_by(before), 1);
+
+    let before = crate::rpc_gateway::rows_copied_by_event_log_queries_in_tests();
+    assert_eq!(
+        seqs_of(store.as_ref(), of_member("nobody:0", None)).await,
+        Vec::<u64>::new()
+    );
+    assert_eq!(copied_by(before), 0);
+
+    eprintln!(
+        "a query that matches 3 of {held} rows walked them, and copied its answer, in \
+         {walked_in:?}"
+    );
+}
+
 /// One request on the stdio dispatch of `host`.
 async fn stdio(host: &UnifiedRuntime, method: &str, params: Value) -> Value {
     let request =
@@ -136,6 +194,18 @@ fn seqs_in(answer: &Value) -> Vec<u64> {
         .collect()
 }
 
+/// An event log configuration over `store` whose engine takes no event of
+/// the host: the rows of the log are the ones the row appends by hand,
+/// whatever the host logs and however the engine numbers it.
+fn fed_by_hand(store: Box<dyn EventLogStore>) -> EventLogConfig {
+    EventLogConfig {
+        store,
+        filter: Some(Box::new(|_: &crate::types::UnifiedEvent| false)),
+        batch_size: 1,
+        flush_interval: Duration::from_millis(50),
+    }
+}
+
 /// A reader whose cursor lies before the rows the log still holds is not
 /// answered as if nothing were missing: `meta/query_events` refuses it,
 /// typed, and names the oldest row it can still read. A reader that asks
@@ -145,12 +215,9 @@ fn seqs_in(answer: &Value) -> Vec<u64> {
 async fn a_reader_behind_the_retained_rows_is_refused_and_told_where_to_read_on() {
     let temp = tempfile::tempdir().expect("tempdir");
     let (mut host, _sessions) = launch(&temp, definition("event-log-trimmed")).await;
-    host.start_event_log(EventLogConfig {
-        store: declared(json!({"storage": "memory", "max_events": 4})),
-        filter: None,
-        batch_size: 1,
-        flush_interval: Duration::from_millis(50),
-    });
+    host.start_event_log(fed_by_hand(declared(
+        json!({"storage": "memory", "max_events": 4}),
+    )));
     host.event_log_store()
         .expect("the host has an event log")
         .append_batch(rows(1..=10))
@@ -175,6 +242,7 @@ async fn a_reader_behind_the_retained_rows_is_refused_and_told_where_to_read_on(
             "after_seq": 2,
             "earliest_retained_seq": 7,
             "latest_seq": 10,
+            "resume_after_seq": 6,
         }),
         "{behind}"
     );
@@ -312,6 +380,12 @@ async fn a_memory_event_log_keeps_its_rows_within_its_byte_limit() {
         (101 - kept.len() as u64..=100).collect::<Vec<u64>>(),
         "the rows kept are not the newest ones"
     );
+    // A reader behind rows dropped for the byte limit is refused like one
+    // behind rows dropped for the row limit.
+    assert_eq!(
+        refusal_of(store.as_ref(), after(1), EventQueryOptions::new()).await,
+        EventLogCursorRefusal::history_trimmed(1, kept[0], 100)
+    );
 
     let heavy = declared(json!({"storage": "memory", "max_bytes": 25_000}));
     let big = |seq: u64| PersistedEvent {
@@ -415,13 +489,54 @@ async fn a_batch_sent_again_is_kept_once() {
     );
 }
 
-/// A row the store dropped and is sent again is not kept again.
+/// What the store of [`a_log_that_dropped_rows_of_one_member`] tells a
+/// reader of every member, two readers of the busy member and two of the
+/// quiet one.
+async fn told_readers_of_the_two_members(
+    store: &MemoryEventLogStore,
+) -> (
+    EventLogCursorRefusal,
+    EventLogCursorRefusal,
+    Vec<u64>,
+    Vec<u64>,
+    Vec<u64>,
+) {
+    (
+        refusal_of(store, after(2), EventQueryOptions::new()).await,
+        refusal_of(
+            store,
+            of_member("busy:0", Some(4)),
+            EventQueryOptions::new(),
+        )
+        .await,
+        seqs_of(store, of_member("busy:0", Some(5))).await,
+        seqs_of(store, of_member("quiet:0", Some(2))).await,
+        seqs_with(store, of_member("quiet:0", None), complete()).await,
+    )
+}
+
+/// A row the store dropped and is sent again is not kept again, and what
+/// the store tells its readers stays as it was: a batch that repeats
+/// dropped rows of one member moves no reader of another.
 #[tokio::test]
 async fn a_dropped_row_sent_again_is_not_kept_again() {
     let store = keeping(4);
     append(&store, rows(1..=10)).await;
     append(&store, rows(5..=8)).await;
     assert_eq!(seqs_of(&store, EventQuery::default()).await, [7, 8, 9, 10]);
+
+    let store = a_log_that_dropped_rows_of_one_member().await;
+    let before = told_readers_of_the_two_members(&store).await;
+    // Rows 2 to 5 were dropped; row 6 is held.
+    append(
+        &store,
+        (2..=6)
+            .map(|seq| row_of(seq, "busy:0", "text_delta"))
+            .collect(),
+    )
+    .await;
+    assert_eq!(seqs_of(&store, EventQuery::default()).await, [6, 7, 8, 9]);
+    assert_eq!(told_readers_of_the_two_members(&store).await, before);
 }
 
 /// A refusal means a loss. The reader of a member whose rows are all still
@@ -488,6 +603,129 @@ async fn the_reader_of_a_mob_that_lost_no_row_is_answered() {
     assert_eq!(
         refusal_of(&store, after(1), EventQueryOptions::new()).await,
         EventLogCursorRefusal::history_trimmed(1, 5, 7)
+    );
+}
+
+/// No filter hides a loss, alone or combined. A mob is judged at the
+/// incarnation the query names: the reader of an incarnation that lost
+/// rows is refused, with a cursor and when it asks for a complete answer,
+/// and the reader of another incarnation of the same mob, and of the launch
+/// selection, that lost none is answered. A member within a mob is judged
+/// by the mob's mark and its own. The time rule goes by the newest dropped
+/// row of the whole log and takes no account of a window's end, so a window
+/// that held no dropped row of its mob can be refused: towards the refusal.
+#[tokio::test]
+async fn no_filter_hides_a_loss() {
+    let first = meerkat_core::service::MobIncarnationId::mint();
+    let second = meerkat_core::service::MobIncarnationId::mint();
+    let third = meerkat_core::service::MobIncarnationId::mint();
+    let of_the_mob =
+        |seq: u64, incarnation: meerkat_core::service::MobIncarnationId, member: &str| {
+            PersistedEvent {
+                mob_id: Some("side-mob".into()),
+                mob_incarnation: Some(incarnation),
+                ..row_of(seq, member, "text_delta")
+            }
+        };
+    let store = keeping(4);
+    append(
+        &store,
+        vec![
+            of_the_mob(1, first, "a:0"),
+            of_the_mob(2, first, "b:0"),
+            of_the_mob(3, second, "a:0"),
+            of_the_mob(4, first, "b:0"),
+            of_the_mob(5, second, "a:0"),
+            of_the_mob(6, first, "b:0"),
+            of_the_mob(7, third, "a:0"),
+        ],
+    )
+    .await;
+    // Held: 4 and 6 (first, b), 5 (second, a), 7 (third, a). Dropped: 1
+    // (first, a), 2 (first, b), 3 (second, a).
+    let of =
+        |incarnation: meerkat_core::service::MobIncarnationId, after_seq: Option<u64>| EventQuery {
+            mob_id: Some("side-mob".to_string()),
+            mob_incarnation: Some(incarnation),
+            after_seq,
+            ..EventQuery::default()
+        };
+    let trimmed = |after_seq: u64| EventLogCursorRefusal::history_trimmed(after_seq, 4, 7);
+    let plain = EventQueryOptions::new();
+
+    // The mob, at each incarnation.
+    assert_eq!(
+        refusal_of(&store, of(first, Some(1)), plain).await,
+        trimmed(1)
+    );
+    assert_eq!(seqs_of(&store, of(first, Some(2))).await, [4, 6]);
+    assert_eq!(
+        refusal_of(&store, of(second, Some(2)), plain).await,
+        trimmed(2)
+    );
+    assert_eq!(seqs_of(&store, of(second, Some(3))).await, [5]);
+    assert_eq!(seqs_of(&store, of(third, Some(1))).await, [7]);
+    assert_eq!(
+        refusal_of(&store, of(first, None), complete()).await,
+        trimmed(0)
+    );
+    assert_eq!(
+        refusal_of(&store, of(second, None), complete()).await,
+        trimmed(0)
+    );
+    assert_eq!(seqs_with(&store, of(third, None), complete()).await, [7]);
+    // The launch selection held no row and lost none.
+    assert_eq!(
+        seqs_with(&store, EventQuery::default(), complete()).await,
+        Vec::<u64>::new()
+    );
+    assert_eq!(seqs_of(&store, after(1)).await, Vec::<u64>::new());
+
+    // The mob with a member.
+    let of_a_member = |member: &str, after_seq: Option<u64>| EventQuery {
+        member_id: Some(member.to_string()),
+        ..of(first, after_seq)
+    };
+    assert_eq!(
+        refusal_of(&store, of_a_member("b:0", Some(1)), plain).await,
+        trimmed(1)
+    );
+    assert_eq!(seqs_of(&store, of_a_member("b:0", Some(2))).await, [4, 6]);
+    assert_eq!(
+        seqs_of(&store, of_a_member("a:0", Some(1))).await,
+        Vec::<u64>::new(),
+        "a reader of the member at its dropped row lost nothing after it"
+    );
+    assert_eq!(
+        refusal_of(&store, of_a_member("a:0", None), complete()).await,
+        trimmed(0)
+    );
+    assert_eq!(
+        seqs_with(&store, of_a_member("c:0", None), complete()).await,
+        Vec::<u64>::new(),
+        "a member of the mob that never had a row lost none"
+    );
+
+    // The mob in a time window.
+    let in_a_window = |since: Option<u64>, until: Option<u64>| EventQuery {
+        since_ms: since.map(time_of),
+        until_ms: until.map(time_of),
+        ..of(first, Some(1))
+    };
+    assert_eq!(
+        seqs_of(&store, in_a_window(Some(4), None)).await,
+        [4, 6],
+        "a window that starts after every dropped row lost nothing"
+    );
+    assert_eq!(
+        refusal_of(&store, in_a_window(Some(3), None), plain).await,
+        trimmed(1),
+        "row 3 was dropped at the window's start: of another incarnation, towards the refusal"
+    );
+    assert_eq!(
+        refusal_of(&store, in_a_window(None, Some(1)), plain).await,
+        trimmed(1),
+        "a window that ends before every row is judged as one without an end"
     );
 }
 
@@ -607,6 +845,97 @@ async fn a_reader_whose_drop_mark_was_forgotten_is_refused_not_answered_short() 
         seqs_of(&store, of_member(&member(11_995), Some(11_990))).await,
         [11_995]
     );
+    // A query that asks for a complete answer is judged by the same marks,
+    // and falls back the same way: once marks were forgotten, a member with
+    // no mark is refused, whether its row was dropped or is still held.
+    for of_the_member in [member(2), member(11_995)] {
+        assert_eq!(
+            refusal_of(&store, of_member(&of_the_member, None), complete()).await,
+            EventLogCursorRefusal::history_trimmed(0, 11_991, 12_000),
+            "{of_the_member}"
+        );
+    }
+}
+
+/// The same for the mark of an event type and for the mark of a mob: one
+/// that was forgotten refuses its reader, with a cursor and when it asks
+/// for a complete answer, and one that is kept is judged by its own.
+#[tokio::test]
+async fn a_forgotten_mark_of_an_event_type_or_of_a_mob_refuses_its_reader() {
+    let kind_of = |seq: u64| format!("kind-{seq}");
+    let by_type = keeping(10);
+    append(
+        &by_type,
+        (1..=12_000)
+            .map(|seq| row_of(seq, "desk:0", &kind_of(seq)))
+            .collect(),
+    )
+    .await;
+    let of_type = |event_type: String, after_seq: Option<u64>| EventQuery {
+        event_types: vec![event_type],
+        after_seq,
+        ..EventQuery::default()
+    };
+    let plain = EventQueryOptions::new();
+    assert_eq!(
+        refusal_of(&by_type, of_type(kind_of(2), Some(1)), plain)
+            .await
+            .kind(),
+        EventLogCursorRefusalKind::HistoryTrimmed
+    );
+    assert_eq!(
+        refusal_of(&by_type, of_type(kind_of(2), None), complete()).await,
+        EventLogCursorRefusal::history_trimmed(0, 11_991, 12_000)
+    );
+    assert_eq!(
+        refusal_of(&by_type, of_type(kind_of(11_990), Some(11_989)), plain).await,
+        EventLogCursorRefusal::history_trimmed(11_989, 11_991, 12_000)
+    );
+    assert_eq!(
+        seqs_of(&by_type, of_type(kind_of(11_995), Some(11_990))).await,
+        [11_995]
+    );
+
+    let mob_of = |seq: u64| format!("mob-{seq}");
+    let by_mob = keeping(10);
+    append(
+        &by_mob,
+        (1..=12_000)
+            .map(|seq| PersistedEvent {
+                mob_id: Some(mob_of(seq).as_str().into()),
+                ..row(seq)
+            })
+            .collect(),
+    )
+    .await;
+    let of_mob = |mob_id: String, after_seq: Option<u64>| EventQuery {
+        mob_id: Some(mob_id),
+        after_seq,
+        ..EventQuery::default()
+    };
+    assert_eq!(
+        refusal_of(&by_mob, of_mob(mob_of(2), Some(1)), plain)
+            .await
+            .kind(),
+        EventLogCursorRefusalKind::HistoryTrimmed
+    );
+    assert_eq!(
+        refusal_of(&by_mob, of_mob(mob_of(2), None), complete()).await,
+        EventLogCursorRefusal::history_trimmed(0, 11_991, 12_000)
+    );
+    assert_eq!(
+        refusal_of(&by_mob, of_mob(mob_of(11_990), Some(11_989)), plain).await,
+        EventLogCursorRefusal::history_trimmed(11_989, 11_991, 12_000)
+    );
+    assert_eq!(
+        seqs_of(&by_mob, of_mob(mob_of(11_990), Some(11_990))).await,
+        Vec::<u64>::new(),
+        "a reader of the mob at its dropped row lost nothing after it"
+    );
+    assert_eq!(
+        seqs_of(&by_mob, of_mob(mob_of(11_995), Some(11_990))).await,
+        [11_995]
+    );
 }
 
 /// A query with no cursor, and one with the cursor 0, claim to have seen
@@ -677,14 +1006,17 @@ async fn a_window_that_starts_after_the_newest_dropped_row_lost_nothing() {
 
 /// A cursor past the newest row is not a cursor of this log: it is refused,
 /// in an empty log too. A reader at the newest row has kept up and is
-/// answered no row. The refusals say where a reader reads on.
+/// answered no row. Each refusal names the cursor to read on with: one
+/// below the oldest row held, and none while the log holds no row.
 #[tokio::test]
 async fn a_cursor_past_the_newest_row_is_refused_as_not_of_this_log() {
     let store = keeping(4);
+    let of_an_empty_log = refusal_of(&store, after(3), EventQueryOptions::new()).await;
     assert_eq!(
-        refusal_of(&store, after(3), EventQueryOptions::new()).await,
+        of_an_empty_log,
         EventLogCursorRefusal::cursor_ahead(3, 0, 0)
     );
+    assert_eq!(of_an_empty_log.resume_after_seq(), None);
     assert_eq!(
         seqs_of(&store, EventQuery::default()).await,
         Vec::<u64>::new()
@@ -695,15 +1027,12 @@ async fn a_cursor_past_the_newest_row_is_refused_as_not_of_this_log() {
     let ahead = refusal_of(&store, after(11), EventQueryOptions::new()).await;
     assert_eq!(ahead, EventLogCursorRefusal::cursor_ahead(11, 7, 10));
     assert_eq!(ahead.kind().as_str(), "event_log_cursor_ahead");
-    assert_eq!(ahead.resume_after_seq(), 0);
+    assert_eq!(ahead.resume_after_seq(), Some(6));
 
     let behind = refusal_of(&store, after(2), EventQueryOptions::new()).await;
     assert_eq!(behind.kind().as_str(), "event_log_history_trimmed");
-    assert_eq!(behind.resume_after_seq(), 6);
-    assert_eq!(
-        seqs_of(&store, after(behind.resume_after_seq())).await,
-        [7, 8, 9, 10]
-    );
+    assert_eq!(behind.resume_after_seq(), Some(6));
+    assert_eq!(seqs_of(&store, after(6)).await, [7, 8, 9, 10]);
 }
 
 /// A row that arrives below the rows the store dropped is not kept, and the
@@ -932,19 +1261,18 @@ fn a_request_with_the_completeness_key_reads_as_the_query_without_it() {
     assert_eq!(read.limit, Some(2));
 }
 
-/// The stdio dispatch answers both refusals typed, honours
+/// The stdio dispatch answers both refusals typed, each with the cursor to
+/// read on with, and answers the request that sends that cursor. It reads
+/// no cursor, a null cursor and the cursor 0 the same way, honours
 /// `require_complete`, refuses a value of it that is no boolean, and names
 /// the feature a client checks for before it declares a limit.
 #[tokio::test]
 async fn the_dispatch_answers_a_cursor_ahead_and_a_complete_answer_that_is_gone() {
     let temp = tempfile::tempdir().expect("tempdir");
     let (mut host, _sessions) = launch(&temp, definition("event-log-complete")).await;
-    host.start_event_log(EventLogConfig {
-        store: declared(json!({"storage": "memory", "max_events": 4})),
-        filter: None,
-        batch_size: 1,
-        flush_interval: Duration::from_millis(50),
-    });
+    host.start_event_log(fed_by_hand(declared(
+        json!({"storage": "memory", "max_events": 4}),
+    )));
     host.event_log_store()
         .expect("the host has an event log")
         .append_batch(rows(1..=10))
@@ -952,13 +1280,27 @@ async fn the_dispatch_answers_a_cursor_ahead_and_a_complete_answer_that_is_gone(
         .expect("the store takes the rows");
 
     let ahead = stdio(&host, "meta/query_events", json!({"after_seq": 11})).await;
+    let at_the_newest_row = stdio(&host, "meta/query_events", json!({"after_seq": 10})).await;
     let complete_asked = stdio(
         &host,
         "meta/query_events",
         json!({"require_complete": true}),
     )
     .await;
+    let at_the_named_cursor = stdio(
+        &host,
+        "meta/query_events",
+        json!({"after_seq": 6, "require_complete": true}),
+    )
+    .await;
     let origin = stdio(&host, "meta/query_events", json!({"after_seq": 0})).await;
+    let null_cursor = stdio(&host, "meta/query_events", json!({"after_seq": null})).await;
+    let complete_at_the_origin = stdio(
+        &host,
+        "meta/query_events",
+        json!({"after_seq": 0, "require_complete": true}),
+    )
+    .await;
     let not_asked = stdio(
         &host,
         "meta/query_events",
@@ -988,9 +1330,12 @@ async fn the_dispatch_answers_a_cursor_ahead_and_a_complete_answer_that_is_gone(
             "after_seq": 11,
             "earliest_retained_seq": 7,
             "latest_seq": 10,
+            "resume_after_seq": 6,
         }),
         "{ahead}"
     );
+    // The newest row's own number is the cursor of a reader that kept up.
+    assert_eq!(seqs_in(&at_the_newest_row), Vec::<u64>::new());
     assert_eq!(
         complete_asked["error"]["code"],
         json!(HISTORY_TRIMMED),
@@ -1003,10 +1348,18 @@ async fn the_dispatch_answers_a_cursor_ahead_and_a_complete_answer_that_is_gone(
             "after_seq": 0,
             "earliest_retained_seq": 7,
             "latest_seq": 10,
+            "resume_after_seq": 6,
         }),
         "{complete_asked}"
     );
+    // The cursor both refusals name is answered, with the key too.
+    assert_eq!(seqs_in(&at_the_named_cursor), [7, 8, 9, 10]);
     assert_eq!(seqs_in(&origin), [7, 8, 9, 10]);
+    assert_eq!(seqs_in(&null_cursor), [7, 8, 9, 10]);
+    assert_eq!(
+        complete_at_the_origin["error"]["data"], complete_asked["error"]["data"],
+        "the cursor 0 and no cursor are one request: {complete_at_the_origin}"
+    );
     assert_eq!(seqs_in(&not_asked), [7, 8, 9, 10]);
     assert_eq!(seqs_in(&of_another_member), Vec::<u64>::new());
     assert_eq!(no_boolean["error"]["code"], json!(-32602), "{no_boolean}");
@@ -1017,4 +1370,84 @@ async fn the_dispatch_answers_a_cursor_ahead_and_a_complete_answer_that_is_gone(
         .filter(|name| name.as_str() == Some("event_log_retention"))
         .count();
     assert_eq!(listed, 1, "{capabilities}");
+}
+
+/// Whatever a reader was refused for, the cursor the refusal names is
+/// answered by the very next query: behind the rows kept, asking for a
+/// complete answer, and ahead of the log, with a filter and without. The
+/// reader is refused again only after a further loss, and is then told the
+/// new place to read on from.
+#[tokio::test]
+async fn the_cursor_a_refusal_names_is_answered_by_the_next_query() {
+    // Holds 6 to 9; the five rows dropped are the busy member's.
+    let store = a_log_that_dropped_rows_of_one_member().await;
+    let plain = EventQueryOptions::new();
+    let all = |after_seq: Option<u64>| EventQuery {
+        after_seq,
+        ..EventQuery::default()
+    };
+    let busy = |after_seq: Option<u64>| of_member("busy:0", after_seq);
+    let quiet = |after_seq: Option<u64>| of_member("quiet:0", after_seq);
+    type Reader<'a> = (
+        &'a dyn Fn(Option<u64>) -> EventQuery,
+        Option<u64>,
+        EventQueryOptions,
+    );
+    let refused_readers: [Reader<'_>; 7] = [
+        (&all, Some(2), plain),
+        (&busy, Some(1), plain),
+        (&all, None, complete()),
+        (&all, Some(0), complete()),
+        (&busy, None, complete()),
+        (&all, Some(40), plain),
+        (&quiet, Some(40), complete()),
+    ];
+    for (reader, cursor, options) in refused_readers {
+        let refused = refusal_of(&store, reader(cursor), options).await;
+        assert_eq!(refused.resume_after_seq(), Some(5), "{refused}");
+        let next = store
+            .query_with_options(reader(refused.resume_after_seq()), options)
+            .await;
+        assert!(
+            next.is_ok(),
+            "the reader refused at {cursor:?} is refused again at the cursor it was told"
+        );
+    }
+    assert_eq!(seqs_of(&store, all(Some(5))).await, [6, 7, 8, 9]);
+    assert_eq!(seqs_with(&store, quiet(Some(5)), complete()).await, [7]);
+
+    // A log that holds no row names no cursor: the reader sends none.
+    let empty = keeping(4);
+    let refused = refusal_of(&empty, all(Some(3)), plain).await;
+    assert_eq!(refused.resume_after_seq(), None);
+    assert_eq!(
+        seqs_of(&empty, all(refused.resume_after_seq())).await,
+        Vec::<u64>::new()
+    );
+
+    // Two more rows drop row 6, the busy member's, and row 7, the quiet
+    // member's only row: a further loss for the reader that stood at 5.
+    append(
+        &store,
+        vec![
+            row_of(10, "busy:0", "text_delta"),
+            row_of(11, "busy:0", "text_delta"),
+        ],
+    )
+    .await;
+    for reader in [&all as &dyn Fn(Option<u64>) -> EventQuery, &busy, &quiet] {
+        let refused = refusal_of(&store, reader(Some(5)), plain).await;
+        assert_eq!(
+            refused,
+            EventLogCursorRefusal::history_trimmed(5, 8, 11),
+            "{refused}"
+        );
+        assert!(
+            store
+                .query_with_options(reader(refused.resume_after_seq()), plain)
+                .await
+                .is_ok()
+        );
+    }
+    assert_eq!(seqs_of(&store, all(Some(7))).await, [8, 9, 10, 11]);
 }

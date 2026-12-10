@@ -29,10 +29,13 @@
   was dropped after its `afterSeq`, and `EventLogCursorAheadError` when
   `afterSeq` is past the newest row. Both are an
   `EventLogCursorRefusedError`, an `RpcError`, with `afterSeq`,
-  `earliestRetainedSeq`, `latestSeq` and `resumeAfterSeq`, the cursor to
-  read on with (one below the oldest row kept; 0 for a cursor that was
-  ahead). A refusal of a kind this SDK does not list stays the plain
-  `RpcError`. The guards `isEventLogCursorRefusedError`,
+  `earliestRetainedSeq`, `latestSeq` and `resumeAfterSeq`, the cursor the
+  gateway names to read on with (one below the oldest row kept;
+  `undefined` while the log holds no row: send no `afterSeq`). Test with
+  `isEventLogCursorRefusedError` and pass `resumeAfterSeq` as the next
+  query's `afterSeq`: one branch handles both. A refusal of a kind this SDK
+  does not list stays the plain `RpcError`. The guards
+  `isEventLogCursorRefusedError`,
   `isEventLogHistoryTrimmedError` and `isEventLogCursorAheadError`, and
   `EVENT_LOG_CURSOR_REFUSED_CODE`, `EVENT_LOG_HISTORY_TRIMMED_KIND` and
   `EVENT_LOG_CURSOR_AHEAD_KIND`, are exported with the three classes.

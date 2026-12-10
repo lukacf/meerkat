@@ -2469,7 +2469,7 @@ told, never answered short:
 ```typescript
 import { isEventLogCursorRefusedError } from "@rkat/meta-sdk";
 
-let cursor = 0;
+let cursor: number | undefined;
 for (;;) {
   let rows;
   try {
@@ -2478,7 +2478,8 @@ for (;;) {
     if (!isEventLogCursorRefusedError(err)) throw err;
     // EventLogHistoryTrimmedError: rows after the cursor were dropped.
     // EventLogCursorAheadError: the cursor is not of this log (the gateway
-    // restarted). Either way rows are missing; read on.
+    // restarted). Either way rows are missing; read on where the gateway
+    // says (undefined: with no cursor).
     cursor = err.resumeAfterSeq;
     continue;
   }
@@ -2487,7 +2488,9 @@ for (;;) {
 }
 ```
 
-Both errors carry `afterSeq`, `earliestRetainedSeq` and `latestSeq`. A
+Both errors carry `afterSeq`, `earliestRetainedSeq`, `latestSeq` and
+`resumeAfterSeq`, the cursor the gateway names to read on with; a query with
+it is answered unless further rows were dropped meanwhile. A
 reader of one member (`memberId`), of event types or of another mob is not
 refused while only other rows are dropped. A query with no `afterSeq` is
 answered the rows the log holds; pass `{ requireComplete: true }` as the

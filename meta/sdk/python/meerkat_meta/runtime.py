@@ -5730,9 +5730,11 @@ class MobHandle:
         :class:`EventLogCursorAheadError` when the cursor is past the newest
         row (a cursor kept from a gateway process that has since stopped).
         Both are :class:`EventLogCursorRefusedError`; its
-        ``resume_after_seq`` is the cursor to read on with. A reader of a
-        mob, a member or event types that lost no row is not refused while
-        other rows are dropped.
+        ``resume_after_seq`` is the cursor the gateway names to read on
+        with: pass it as the next query's ``after_seq`` (``None`` sends no
+        cursor), and that query is answered. A reader of a mob, a member or
+        event types that lost no row is not refused while other rows are
+        dropped.
 
         **From the start.** A query with no ``after_seq`` (or with 0) is
         answered the rows the log holds, whether or not older rows were

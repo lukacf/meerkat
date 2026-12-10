@@ -599,19 +599,43 @@ export class MobEventsStaleError extends RpcError {
 }
 
 /**
+ * The cursor a `-32063` refusal names to read on with: the gateway's
+ * `data.resume_after_seq`, or, for data without the member, what the
+ * gateway would name (one below the oldest row kept; none for a log that
+ * holds no row).
+ */
+function namedResumeAfterSeq(data: unknown, earliestRetainedSeq: number): number | undefined {
+  const derived = earliestRetainedSeq > 0 ? earliestRetainedSeq - 1 : undefined;
+  if (typeof data !== "object" || data === null || !("resume_after_seq" in data)) {
+    return derived;
+  }
+  const named = (data as Record<string, unknown>).resume_after_seq;
+  if (named === null) return undefined;
+  return typeof named === "number" && Number.isInteger(named) && named >= 0 ? named : derived;
+}
+
+/**
  * Raised by `queryEvents` when the event log refuses the query's cursor
  * instead of answering it short (`-32063`).
  *
  * One of its two subclasses is raised: {@link EventLogHistoryTrimmedError}
  * when rows are missing, and {@link EventLogCursorAheadError} when the
  * cursor is not of this log. Test for this class
- * ({@link isEventLogCursorRefusedError}) to handle both. `afterSeq` is the
- * query's cursor (0 for a query that had none), `earliestRetainedSeq` and
- * `latestSeq` are the oldest and the newest row the log holds (0 when it
- * holds none), and `resumeAfterSeq` is the cursor to read on with once the
- * caller has accepted that rows are missing.
+ * ({@link isEventLogCursorRefusedError}) to handle both the same way: pass
+ * `resumeAfterSeq` as the next query's `afterSeq`.
+ *
+ * `afterSeq` is the query's cursor (0 for a query that had none),
+ * `earliestRetainedSeq` and `latestSeq` are the oldest and the newest row
+ * the log holds (0 when it holds none), and `resumeAfterSeq` is the cursor
+ * the gateway names to read on with: one below the oldest row the log
+ * holds, so the next query starts at that row, or `undefined` when the log
+ * holds no row, which means: send no `afterSeq`. A query with it is not
+ * refused again unless further rows were dropped meanwhile.
  */
 export class EventLogCursorRefusedError extends RpcError {
+  /** The `afterSeq` to read on with; `undefined`: send none. */
+  readonly resumeAfterSeq: number | undefined;
+
   constructor(
     message: string,
     readonly afterSeq: number,
@@ -623,14 +647,7 @@ export class EventLogCursorRefusedError extends RpcError {
   ) {
     super(EVENT_LOG_CURSOR_REFUSED_CODE, message, requestId, method, data);
     this.name = "EventLogCursorRefusedError";
-  }
-
-  /**
-   * The `afterSeq` to read on with: one below the oldest row the log holds,
-   * so the next query starts at that row.
-   */
-  get resumeAfterSeq(): number {
-    return Math.max(this.earliestRetainedSeq - 1, 0);
+    this.resumeAfterSeq = namedResumeAfterSeq(data, earliestRetainedSeq);
   }
 
   /**
@@ -645,7 +662,7 @@ export class EventLogCursorRefusedError extends RpcError {
         : {};
     const seq = (key: string): number => {
       const value = payload[key];
-      return typeof value === "number" && Number.isFinite(value) ? value : 0;
+      return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
     };
     const fields = [
       err.message,
@@ -696,8 +713,8 @@ export class EventLogHistoryTrimmedError extends EventLogCursorRefusedError {
  *
  * The cursor is not of this log: it was kept from a gateway process that has
  * since stopped, for one, and the rows that process logged after it are
- * gone. `resumeAfterSeq` is 0: a query with it reads every row this log
- * holds.
+ * gone. `resumeAfterSeq` reads every row this log holds: one below its
+ * oldest row, or `undefined` (send no `afterSeq`) while it holds no row.
  */
 export class EventLogCursorAheadError extends EventLogCursorRefusedError {
   constructor(
@@ -711,10 +728,6 @@ export class EventLogCursorAheadError extends EventLogCursorRefusedError {
   ) {
     super(message, afterSeq, earliestRetainedSeq, latestSeq, requestId, method, data);
     this.name = "EventLogCursorAheadError";
-  }
-
-  get resumeAfterSeq(): number {
-    return 0;
   }
 }
 

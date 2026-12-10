@@ -33,16 +33,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   gateway is stopped. See `docs/reference/configuration.mdx`.
 - `meta/query_events` refuses a cursor its log cannot serve, with the new
   code `-32063` and `data`
-  `{kind, after_seq, earliest_retained_seq, latest_seq}`, instead of
-  answering it short. `event_log_history_trimmed`: a row the request could
-  have selected was dropped after its `after_seq`. `event_log_cursor_ahead`:
-  `after_seq` is past the newest row, so the cursor is not of this log (a
-  cursor kept from a gateway process that has since stopped). What a
-  request could have selected is judged by its mob, its `member_id` and its
-  `event_types`: the reader of one agent is not refused because another
-  agent's rows were dropped. Both SDKs raise the refusal typed:
-  `EventLogHistoryTrimmedError` and `EventLogCursorAheadError`, each an
-  `EventLogCursorRefusedError` with `after_seq`, `earliest_retained_seq`,
+  `{kind, after_seq, earliest_retained_seq, latest_seq, resume_after_seq}`,
+  instead of answering it short. `event_log_history_trimmed`: a row the
+  request could have selected was dropped after its `after_seq`.
+  `event_log_cursor_ahead`: `after_seq` is past the newest row, so the
+  cursor is not of this log (a cursor kept from a gateway process that has
+  since stopped). Either way `resume_after_seq` is the cursor to read on
+  with, one below the oldest row kept (`null` while the log holds no row:
+  send no cursor): a reader handles both kinds in one branch, and the
+  request it sends next is answered unless further rows were dropped
+  meanwhile. What a request could have selected is judged by its mob, its
+  `member_id` and its `event_types`: the reader of one agent is not refused
+  because another agent's rows were dropped. Both SDKs raise the refusal
+  typed: `EventLogHistoryTrimmedError` and `EventLogCursorAheadError`, each
+  an `EventLogCursorRefusedError` with `after_seq`, `earliest_retained_seq`,
   `latest_seq` and `resume_after_seq` (camel case in TypeScript, with the
   guards `isEventLogCursorRefusedError`, `isEventLogHistoryTrimmedError`
   and `isEventLogCursorAheadError`), and export
@@ -64,7 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `EventLogStore::query_with_options` with `EventQueryOptions`, a provided
   method that carries `require_complete` to the store (the provided form
   answers as `query` does, which is right for a store that keeps every
-  row); and `EVENT_LOG_CURSOR_REFUSED_CODE`.
+  row; a store that can drop rows must override it); and
+  `EVENT_LOG_CURSOR_REFUSED_CODE`.
 
 ### Changed
 
@@ -81,7 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Python and TypeScript SDKs of earlier releases do not know `-32063`:
   they raise their plain `RpcError` with the `code` and the `data`, so
   such a reader fails where it was answered before, and must catch that
-  error and read on from `data.earliest_retained_seq - 1`. To keep the
+  error and read on from `data.resume_after_seq`. To keep the
   earlier behaviour on this release's gateway, launch with
   `"unbounded": true` (`event_log.memory(unbounded=True)`,
   `eventLog.memory({ unbounded: true })`). An earlier gateway keeps every

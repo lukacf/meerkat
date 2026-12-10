@@ -128,9 +128,9 @@ impl EventLogCursorRefusalKind {
 ///
 /// A store returns it boxed from [`EventLogStore::query`] or
 /// [`EventLogStore::query_with_options`]; `meta/query_events` answers it as
-/// the JSON-RPC error `-32063` with these fields as its `data`. A store of a
-/// host's own that drops rows returns the same type to be answered the same
-/// way.
+/// the JSON-RPC error `-32063` with these fields, and
+/// [`Self::resume_after_seq`], as its `data`. A store of a host's own that
+/// drops rows returns the same type to be answered the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventLogCursorRefusal {
     kind: EventLogCursorRefusalKind,
@@ -140,10 +140,10 @@ pub struct EventLogCursorRefusal {
 }
 
 impl EventLogCursorRefusal {
-    /// Rows after `after_seq` that the query could have selected are no
-    /// longer kept. `earliest_retained_seq` and `latest_seq` are the oldest
-    /// and the newest row the log holds; `after_seq` is 0 for a query that
-    /// had no cursor.
+    /// Rows after `after_seq` that the query could have selected are not in
+    /// the log. `earliest_retained_seq` and `latest_seq` are the oldest and
+    /// the newest row the log holds; `after_seq` is 0 for a query that had
+    /// no cursor.
     #[must_use]
     pub const fn history_trimmed(
         after_seq: u64,
@@ -195,16 +195,16 @@ impl EventLogCursorRefusal {
     }
 
     /// The cursor a reader reads on with, once it has accepted that rows
-    /// are missing: one below the oldest row kept after a trim, so the next
-    /// query starts at that row, and 0 for a cursor that was ahead of the
-    /// log, so the next query reads every row the log holds.
+    /// are missing: one below the oldest row the log holds, so the next
+    /// query starts at that row. `None` for a log that holds no row: the
+    /// reader sends no cursor. It is the same for both kinds, so a reader
+    /// needs one branch for them, and a query with it is not refused unless
+    /// further rows were dropped in the meantime.
     #[must_use]
-    pub const fn resume_after_seq(&self) -> u64 {
-        match self.kind {
-            EventLogCursorRefusalKind::HistoryTrimmed => {
-                self.earliest_retained_seq.saturating_sub(1)
-            }
-            EventLogCursorRefusalKind::CursorAhead => 0,
+    pub const fn resume_after_seq(&self) -> Option<u64> {
+        match self.earliest_retained_seq {
+            0 => None,
+            earliest => Some(earliest - 1),
         }
     }
 }
@@ -214,19 +214,20 @@ impl std::fmt::Display for EventLogCursorRefusal {
         match self.kind {
             EventLogCursorRefusalKind::HistoryTrimmed => write!(
                 f,
-                "event log rows after seq {} are no longer kept: the oldest row kept is seq {} \
-                 and the newest seq {}; read on with after_seq {}",
-                self.after_seq,
-                self.earliest_retained_seq,
-                self.latest_seq,
-                self.resume_after_seq()
-            ),
+                "event log rows after seq {} are not in the log: the oldest row kept is seq {} \
+                 and the newest seq {}",
+                self.after_seq, self.earliest_retained_seq, self.latest_seq,
+            )?,
             EventLogCursorRefusalKind::CursorAhead => write!(
                 f,
                 "event log cursor seq {} is past the newest row of this log (seq {}): the cursor \
-                 is not of this log; read what it holds with after_seq 0",
+                 is not of this log",
                 self.after_seq, self.latest_seq
-            ),
+            )?,
+        }
+        match self.resume_after_seq() {
+            Some(resume_after_seq) => write!(f, "; read on with after_seq {resume_after_seq}"),
+            None => write!(f, "; read on with no after_seq"),
         }
     }
 }
@@ -513,6 +514,11 @@ impl State {
 /// `after_seq`, or with 0, is answered the rows the log holds; with
 /// [`EventQueryOptions::require_complete`] it is refused when rows of its
 /// selection were dropped.
+///
+/// **Reading on.** Every refusal names the same cursor to read on with
+/// ([`EventLogCursorRefusal::resume_after_seq`]): one below the oldest row
+/// held. A query with it is answered, unless further rows were dropped
+/// since.
 pub struct MemoryEventLogStore {
     retention: EventLogRetention,
     state: Mutex<State>,

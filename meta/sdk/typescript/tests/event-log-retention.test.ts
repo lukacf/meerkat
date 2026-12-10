@@ -59,11 +59,13 @@ import {
 import type { MobHandle, PersistedEvent } from "../dist/index.js";
 
 // A stand-in gateway: it settles its init ready, lists FEATURES and answers
-// `meta/query_events` with ANSWER (a `result` or an `error` member).
+// `meta/query_events` with the first of ANSWERS (a `result` or an `error`
+// member each), and every later query with the next one while there is one.
 const STAND_IN = `
 const fs = require("node:fs");
 const readline = require("node:readline");
 const record = process.env.RECORD_FILE;
+const answers = ANSWERS;
 const log = (entry) => fs.appendFileSync(record, JSON.stringify(entry) + "\\n");
 const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 const rl = readline.createInterface({ input: process.stdin });
@@ -94,7 +96,8 @@ async function next() {
     if (message.method === "meta/capabilities") {
       emit({ jsonrpc: "2.0", id: message.id, result: { feature_capabilities: FEATURES } });
     } else if (message.method === "meta/query_events") {
-      emit({ jsonrpc: "2.0", id: message.id, ...ANSWER });
+      const answer = answers.length > 1 ? answers.shift() : answers[0];
+      emit({ jsonrpc: "2.0", id: message.id, ...answer });
     }
   }
 })();
@@ -108,6 +111,7 @@ afterEach(() => {
 function standIn(
   features: readonly string[],
   answer: Record<string, unknown> = { result: [] },
+  then?: Record<string, unknown>,
 ): { bin: string; record: string } {
   const dir = mkdtempSync(join(tmpdir(), "meta-event-log-gateway-"));
   dirs.push(dir);
@@ -115,7 +119,10 @@ function standIn(
   const record = join(dir, "record.jsonl");
   writeFileSync(
     script,
-    STAND_IN.replace("FEATURES", JSON.stringify(features)).replace("ANSWER", JSON.stringify(answer)),
+    STAND_IN.replace("FEATURES", JSON.stringify(features)).replace(
+      "ANSWERS",
+      JSON.stringify(then === undefined ? [answer] : [answer, then]),
+    ),
   );
   const bin = join(dir, "gateway.sh");
   writeFileSync(
@@ -155,7 +162,7 @@ function initParams(builder: unknown): Record<string, any> {
   return (runtimeOf(builder) as any)._buildInitParams();
 }
 
-function refusal(kind: string, data: Record<string, number>): Record<string, unknown> {
+function refusal(kind: string, data: Record<string, number | null>): Record<string, unknown> {
   return {
     error: {
       code: EVENT_LOG_CURSOR_REFUSED_CODE,
@@ -318,6 +325,7 @@ describe("queryEvents on a bounded event log", () => {
         after_seq: 2,
         earliest_retained_seq: 7,
         latest_seq: 10,
+        resume_after_seq: 6,
       }),
     );
     const rt = runtimeOf(Meta.builder().gateway(bin));
@@ -350,13 +358,14 @@ describe("queryEvents on a bounded event log", () => {
     assert.equal(isRpcError(refused), true);
   });
 
-  it("tells a cursor that is not of this log to start over", async () => {
+  it("tells a cursor that is not of this log where to read on", async () => {
     const { bin } = standIn(
       ["event_log_retention"],
       refusal("event_log_cursor_ahead", {
         after_seq: 5000,
-        earliest_retained_seq: 1,
+        earliest_retained_seq: 31,
         latest_seq: 40,
+        resume_after_seq: 30,
       }),
     );
     const rt = runtimeOf(Meta.builder().gateway(bin));
@@ -375,14 +384,72 @@ describe("queryEvents on a bounded event log", () => {
     assert.equal(refused.name, "EventLogCursorAheadError");
     assert.deepEqual(
       [refused.afterSeq, refused.earliestRetainedSeq, refused.latestSeq],
-      [5000, 1, 40],
+      [5000, 31, 40],
     );
-    assert.equal(refused.resumeAfterSeq, 0);
+    assert.equal(refused.resumeAfterSeq, 30);
     assert.equal((refused.data as { kind: string }).kind, EVENT_LOG_CURSOR_AHEAD_KIND);
     assert.equal(isEventLogCursorAheadError(refused), true);
     assert.equal(isEventLogCursorRefusedError(refused), true);
     assert.equal(isEventLogHistoryTrimmedError(refused), false);
   });
+
+  const oneBranch: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
+    [
+      "rows are missing: read on from the oldest row kept",
+      refusal("event_log_history_trimmed", {
+        after_seq: 2,
+        earliest_retained_seq: 7,
+        latest_seq: 10,
+        resume_after_seq: 6,
+      }),
+      { after_seq: 6 },
+    ],
+    [
+      "the cursor is not of this log, which holds rows",
+      refusal("event_log_cursor_ahead", {
+        after_seq: 2,
+        earliest_retained_seq: 1,
+        latest_seq: 1,
+        resume_after_seq: 0,
+      }),
+      { after_seq: 0 },
+    ],
+    [
+      "the cursor is not of this log, which holds no row: no cursor is sent",
+      refusal("event_log_cursor_ahead", {
+        after_seq: 2,
+        earliest_retained_seq: 0,
+        latest_seq: 0,
+        resume_after_seq: null,
+      }),
+      {},
+    ],
+  ];
+  for (const [what, refused, sentNext] of oneBranch) {
+    it(`handles both refusals in one branch: ${what}`, async () => {
+      const { bin, record } = standIn(["event_log_retention"], refused, { result: [] });
+      const rt = runtimeOf(Meta.builder().gateway(bin));
+      try {
+        await rt.connect();
+        const handle = rt.mobHandle();
+        let cursor: number | undefined = 2;
+        let rows;
+        try {
+          rows = await handle.queryEvents({ afterSeq: cursor });
+        } catch (error) {
+          if (!isEventLogCursorRefusedError(error)) throw error;
+          // One branch for both kinds: rows are missing, read on where the
+          // gateway says.
+          cursor = error.resumeAfterSeq;
+          rows = await handle.queryEvents({ afterSeq: cursor });
+        }
+        assert.deepEqual(rows, []);
+      } finally {
+        await rt.shutdown();
+      }
+      assert.deepEqual(queryParams(record), [{ after_seq: 2 }, sentNext]);
+    });
+  }
 
   it("reifies the refusal by its kind and leaves an unknown kind plain", () => {
     const of = (data: unknown) =>
@@ -394,6 +461,7 @@ describe("queryEvents on a bounded event log", () => {
       after_seq: 0,
       earliest_retained_seq: 1,
       latest_seq: 9,
+      resume_after_seq: 0,
     });
     assert.ok(trimmed instanceof EventLogHistoryTrimmedError);
     // The oldest row kept is the log's first: reading on starts at it.
@@ -403,9 +471,38 @@ describe("queryEvents on a bounded event log", () => {
       after_seq: 3,
       earliest_retained_seq: 0,
       latest_seq: 0,
+      resume_after_seq: null,
     });
     assert.ok(ahead instanceof EventLogCursorAheadError);
-    assert.deepEqual([ahead.earliestRetainedSeq, ahead.latestSeq, ahead.resumeAfterSeq], [0, 0, 0]);
+    assert.deepEqual([ahead.earliestRetainedSeq, ahead.latestSeq], [0, 0]);
+    assert.equal(ahead.resumeAfterSeq, undefined);
+
+    // The cursor is the gateway's to name: a sequence number far above 2**32
+    // is carried as it is.
+    const large = 1_884_000_000_000_007;
+    const numberedHigh = of({
+      kind: "event_log_history_trimmed",
+      after_seq: 12,
+      earliest_retained_seq: large,
+      latest_seq: large + 3,
+      resume_after_seq: large - 1,
+    });
+    assert.equal(numberedHigh?.resumeAfterSeq, large - 1);
+    assert.equal(numberedHigh?.earliestRetainedSeq, large);
+    assert.equal(Number.isSafeInteger(large + 3), true);
+
+    // Data without the member names what the gateway would name: one below
+    // the oldest row kept, or no cursor for a log that holds no row. So does
+    // a member that is no sequence number.
+    const without = (data: Record<string, unknown>) =>
+      of({ kind: "event_log_history_trimmed", after_seq: 2, latest_seq: 10, ...data })
+        ?.resumeAfterSeq;
+    assert.equal(without({ earliest_retained_seq: 7 }), 6);
+    assert.equal(without({ earliest_retained_seq: 0 }), undefined);
+    for (const notASeq of ["6", true, -1, 6.5]) {
+      assert.equal(without({ earliest_retained_seq: 7, resume_after_seq: notASeq }), 6);
+    }
+
     assert.equal(of({ kind: "event_log_some_later_kind", after_seq: 3 }), null);
     assert.equal(of(undefined), null);
   });
@@ -611,10 +708,14 @@ class StreamingModel {
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
- * The rows the log holds once the model has been asked nothing for a while
- * and the log has stopped moving.
+ * The rows the log holds once the model has answered `answered` requests,
+ * the newest row closes a run and the log has stopped moving.
  */
-async function settledRows(handle: MobHandle, fake: StreamingModel): Promise<PersistedEvent[]> {
+async function settledRows(
+  handle: MobHandle,
+  fake: StreamingModel,
+  answered = 1,
+): Promise<PersistedEvent[]> {
   const deadline = Date.now() + 90_000;
   let previous = "";
   for (;;) {
@@ -622,7 +723,12 @@ async function settledRows(handle: MobHandle, fake: StreamingModel): Promise<Per
     const rows = await handle.queryEvents();
     const newest = rows.length > 0 ? rows[rows.length - 1] : null;
     const now = `${completed}:${newest?.seq ?? 0}`;
-    if (newest !== null && newest.event.eventType === "run_completed" && previous === now) {
+    if (
+      newest !== null &&
+      completed >= answered &&
+      newest.event.eventType === "run_completed" &&
+      previous === now
+    ) {
       return rows;
     }
     previous = now;
@@ -633,7 +739,8 @@ async function settledRows(handle: MobHandle, fake: StreamingModel): Promise<Per
 
 describe("a bounded event log on a built gateway", { skip }, () => {
   it("refuses a reader behind its rows and lets it read on", async () => {
-    // One run of sixty text deltas into a log that keeps eight events.
+    // Two runs of sixty text deltas each (the run a member makes when it is
+    // created, and one for a message) into a log that keeps eight events.
     const gatewayBin = selectedGatewayBin();
     const dir = mkdtempSync(join(tmpdir(), "meta-event-log-retention-"));
     let fake: StreamingModel | undefined;
@@ -674,30 +781,44 @@ describe("a bounded event log on a built gateway", { skip }, () => {
       const handle = runtime.mobHandle();
       assert.equal(supportsEventLogRetention(await handle.capabilities()), true);
       await handle.ensureMember("alice", "worker");
+      // A cursor this log handed out, from before the rows after it are
+      // dropped: a row of the member's first run.
+      const early = (await settledRows(handle, fake, 1))[0].seq;
       await handle.send("alice", "say sixty words");
 
-      const rows = await settledRows(handle, fake);
+      const rows = await settledRows(handle, fake, 2);
       const seqs = rows.map((row) => row.seq);
       assert.equal(seqs.length, 8, JSON.stringify(seqs));
       const earliest = seqs[0];
       const latest = seqs[seqs.length - 1];
-      assert.ok(earliest > 1, "sixty deltas left the first rows of an eight-row log in place");
+      assert.ok(
+        early < earliest - 1,
+        "the second run left rows of the first in an eight-row log",
+      );
 
       let behind: any = null;
-      await assert.rejects(handle.queryEvents({ afterSeq: 1 }), (error: unknown) => {
+      await assert.rejects(handle.queryEvents({ afterSeq: early }), (error: unknown) => {
         behind = error;
         return true;
       });
       assert.ok(behind instanceof EventLogHistoryTrimmedError, String(behind));
       assert.deepEqual(
         [behind.afterSeq, behind.earliestRetainedSeq, behind.latestSeq],
-        [1, earliest, latest],
+        [early, earliest, latest],
       );
       const readOn = await handle.queryEvents({ afterSeq: behind.resumeAfterSeq });
       assert.deepEqual(
         readOn.map((row) => row.seq),
         seqs,
       );
+      // The lowest cursor there is lies behind the rows kept too.
+      let lowest: any = null;
+      await assert.rejects(handle.queryEvents({ afterSeq: 1 }), (error: unknown) => {
+        lowest = error;
+        return true;
+      });
+      assert.ok(lowest instanceof EventLogHistoryTrimmedError, String(lowest));
+      assert.equal(lowest.resumeAfterSeq, earliest - 1);
 
       let incomplete: any = null;
       await assert.rejects(
@@ -710,6 +831,16 @@ describe("a bounded event log on a built gateway", { skip }, () => {
       assert.ok(incomplete instanceof EventLogHistoryTrimmedError, String(incomplete));
       assert.equal(incomplete.afterSeq, 0);
       assert.equal(incomplete.earliestRetainedSeq, earliest);
+      // The cursor the refusal names is answered, with the key too.
+      assert.equal(incomplete.resumeAfterSeq, earliest - 1);
+      const fromThere = await handle.queryEvents(
+        { afterSeq: incomplete.resumeAfterSeq },
+        { requireComplete: true },
+      );
+      assert.deepEqual(
+        fromThere.map((row) => row.seq),
+        seqs,
+      );
 
       let ahead: any = null;
       await assert.rejects(handle.queryEvents({ afterSeq: latest + 1 }), (error: unknown) => {
@@ -718,11 +849,19 @@ describe("a bounded event log on a built gateway", { skip }, () => {
       });
       assert.ok(ahead instanceof EventLogCursorAheadError, String(ahead));
       assert.deepEqual([ahead.afterSeq, ahead.latestSeq], [latest + 1, latest]);
-      assert.equal(ahead.resumeAfterSeq, 0);
+      // A cursor that is not of this log is told the same thing: where the
+      // rows this log holds start.
+      assert.equal(ahead.resumeAfterSeq, earliest - 1);
+      const fromTheStart = await handle.queryEvents({ afterSeq: ahead.resumeAfterSeq });
+      assert.deepEqual(
+        fromTheStart.map((row) => row.seq),
+        seqs,
+      );
 
       assert.deepEqual(await handle.queryEvents({ afterSeq: latest }), []);
-      // A member that logged nothing lost nothing: its reader is answered.
-      assert.deepEqual(await handle.queryEvents({ afterSeq: 1, memberId: "nobody:0" }), []);
+      // A member that logged nothing lost nothing: its reader is answered at
+      // the cursor the reader of every member was refused at.
+      assert.deepEqual(await handle.queryEvents({ afterSeq: early, memberId: "nobody:0" }), []);
     } finally {
       try {
         await runtime?.shutdown();

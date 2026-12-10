@@ -116,16 +116,27 @@ def test_the_capability_name_and_its_check():
 # ---------------------------------------------------------------------------
 
 
-def _serving(tmp_path: Path, name: str, *, features: list[str], answer: dict | None = None) -> Path:
+def _serving(
+    tmp_path: Path,
+    name: str,
+    *,
+    features: list[str],
+    answer: dict | None = None,
+    then: dict | None = None,
+) -> Path:
     """A stand-in gateway that settles its init ready, lists ``features``
     and answers ``meta/query_events`` with ``answer`` (a ``result`` or an
-    ``error`` member)."""
+    ``error`` member); with ``then``, every query after the first is
+    answered that."""
+    answers = [answer if answer is not None else {"result": []}]
+    if then is not None:
+        answers.append(then)
     return _gateway(
         tmp_path,
         name,
         f"""
         FEATURES = json.loads({json.dumps(json.dumps(features))})
-        ANSWER = json.loads({json.dumps(json.dumps(answer if answer is not None else {"result": []}))})
+        ANSWERS = json.loads({json.dumps(json.dumps(answers))})
         accepted()
         settled(outcome="ready", http_base_url="http://127.0.0.1:7")
         for raw in sys.stdin:
@@ -140,7 +151,8 @@ def _serving(tmp_path: Path, name: str, *, features: list[str], answer: dict | N
                 emit({{"jsonrpc": "2.0", "id": message["id"],
                       "result": {{"feature_capabilities": FEATURES}}}})
             elif method == "meta/query_events":
-                emit({{"jsonrpc": "2.0", "id": message["id"], **ANSWER}})
+                answer = ANSWERS.pop(0) if len(ANSWERS) > 1 else ANSWERS[0]
+                emit({{"jsonrpc": "2.0", "id": message["id"], **answer}})
         """,
     )
 
@@ -273,7 +285,11 @@ async def test_a_reader_behind_the_rows_kept_is_told_where_to_read_on(tmp_path):
         "trimmed",
         features=["event_log_retention"],
         answer=_refusal(
-            "event_log_history_trimmed", after_seq=2, earliest_retained_seq=7, latest_seq=10
+            "event_log_history_trimmed",
+            after_seq=2,
+            earliest_retained_seq=7,
+            latest_seq=10,
+            resume_after_seq=6,
         ),
     )
     runtime = MetaRuntime(Meta.builder().gateway(str(script))._config)
@@ -294,13 +310,17 @@ async def test_a_reader_behind_the_rows_kept_is_told_where_to_read_on(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_cursor_that_is_not_of_this_log_is_told_to_start_over(tmp_path):
+async def test_a_cursor_that_is_not_of_this_log_is_told_where_to_read_on(tmp_path):
     script = _serving(
         tmp_path,
         "ahead",
         features=["event_log_retention"],
         answer=_refusal(
-            "event_log_cursor_ahead", after_seq=5000, earliest_retained_seq=1, latest_seq=40
+            "event_log_cursor_ahead",
+            after_seq=5000,
+            earliest_retained_seq=31,
+            latest_seq=40,
+            resume_after_seq=30,
         ),
     )
     runtime = MetaRuntime(Meta.builder().gateway(str(script))._config)
@@ -312,9 +332,75 @@ async def test_a_cursor_that_is_not_of_this_log_is_told_to_start_over(tmp_path):
         await runtime.shutdown()
     refused = raised.value
     assert isinstance(refused, EventLogCursorRefusedError)
-    assert (refused.after_seq, refused.earliest_retained_seq, refused.latest_seq) == (5000, 1, 40)
-    assert refused.resume_after_seq == 0
+    assert (refused.after_seq, refused.earliest_retained_seq, refused.latest_seq) == (5000, 31, 40)
+    assert refused.resume_after_seq == 30
     assert refused.data["kind"] == EVENT_LOG_CURSOR_AHEAD_KIND
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refusal, sent_next",
+    [
+        # Rows are missing: read on from the oldest row kept.
+        (
+            _refusal(
+                "event_log_history_trimmed",
+                after_seq=2,
+                earliest_retained_seq=7,
+                latest_seq=10,
+                resume_after_seq=6,
+            ),
+            {"after_seq": 6},
+        ),
+        # The cursor is not of this log, which holds rows.
+        (
+            _refusal(
+                "event_log_cursor_ahead",
+                after_seq=2,
+                earliest_retained_seq=1,
+                latest_seq=1,
+                resume_after_seq=0,
+            ),
+            {"after_seq": 0},
+        ),
+        # The cursor is not of this log, which holds no row: no cursor is
+        # sent.
+        (
+            _refusal(
+                "event_log_cursor_ahead",
+                after_seq=2,
+                earliest_retained_seq=0,
+                latest_seq=0,
+                resume_after_seq=None,
+            ),
+            {},
+        ),
+    ],
+)
+async def test_a_reader_handles_both_refusals_in_one_branch(tmp_path, refusal, sent_next):
+    script = _serving(
+        tmp_path,
+        "refuses_once",
+        features=["event_log_retention"],
+        answer=refusal,
+        then={"result": []},
+    )
+    runtime = MetaRuntime(Meta.builder().gateway(str(script))._config)
+    try:
+        await runtime.connect()
+        handle = runtime.mob_handle()
+        cursor = 2
+        try:
+            rows = await handle.query_events(after_seq=cursor)
+        except EventLogCursorRefusedError as refused:
+            # One branch for both kinds: rows are missing, read on where
+            # the gateway says.
+            cursor = refused.resume_after_seq
+            rows = await handle.query_events(after_seq=cursor)
+        assert rows == []
+    finally:
+        await runtime.shutdown()
+    assert _query_params(script) == [{"after_seq": 2}, sent_next]
 
 
 def test_the_refusal_is_reified_by_its_kind():
@@ -326,14 +412,59 @@ def test_the_refusal_is_reified_by_its_kind():
         )
 
     trimmed = reified(
-        {"kind": "event_log_history_trimmed", "after_seq": 0, "earliest_retained_seq": 1, "latest_seq": 9}
+        {
+            "kind": "event_log_history_trimmed",
+            "after_seq": 0,
+            "earliest_retained_seq": 1,
+            "latest_seq": 9,
+            "resume_after_seq": 0,
+        }
     )
     assert type(trimmed) is EventLogHistoryTrimmedError
     # The oldest row kept is the log's first: reading on starts at it.
     assert trimmed.resume_after_seq == 0
-    ahead = reified({"kind": "event_log_cursor_ahead", "after_seq": 3, "earliest_retained_seq": 0, "latest_seq": 0})
+    ahead = reified(
+        {
+            "kind": "event_log_cursor_ahead",
+            "after_seq": 3,
+            "earliest_retained_seq": 0,
+            "latest_seq": 0,
+            "resume_after_seq": None,
+        }
+    )
     assert type(ahead) is EventLogCursorAheadError
-    assert (ahead.earliest_retained_seq, ahead.latest_seq, ahead.resume_after_seq) == (0, 0, 0)
+    assert (ahead.earliest_retained_seq, ahead.latest_seq) == (0, 0)
+    assert ahead.resume_after_seq is None
+
+    # The cursor is the gateway's to name: a sequence number far above 2**32
+    # is carried as it is.
+    large = 1_884_000_000_000_007
+    numbered_high = reified(
+        {
+            "kind": "event_log_history_trimmed",
+            "after_seq": 12,
+            "earliest_retained_seq": large,
+            "latest_seq": large + 3,
+            "resume_after_seq": large - 1,
+        }
+    )
+    assert numbered_high.resume_after_seq == large - 1
+    assert numbered_high.earliest_retained_seq == large
+
+    # Data without the member names what the gateway would name: one below
+    # the oldest row kept, or no cursor for a log that holds no row. So does
+    # a member that is no sequence number.
+    def without(resume=None, **data):
+        payload = {"kind": "event_log_history_trimmed", "after_seq": 2, "latest_seq": 10, **data}
+        if resume is not None:
+            payload["resume_after_seq"] = resume[0]
+        return reified(payload).resume_after_seq
+
+    assert without(earliest_retained_seq=7) == 6
+    assert without(earliest_retained_seq=0) is None
+    for not_a_seq in ("6", True, -1, 6.5):
+        assert without(resume=(not_a_seq,), earliest_retained_seq=7) == 6
+
     # A kind this SDK does not list, and a refusal with no data, stay the
     # plain error with its code and data.
     for data in ({"kind": "event_log_some_later_kind", "after_seq": 3}, None):
@@ -494,9 +625,9 @@ def _event_type(row) -> str | None:
     return getattr(row.event, "event_type", None)
 
 
-async def _settled_rows(handle, fake: _StreamingModel, seconds: float = 90.0):
-    """The rows the log holds once the model has been asked nothing for a
-    while and the log has stopped moving."""
+async def _settled_rows(handle, fake: _StreamingModel, seconds: float = 90.0, *, answered: int = 1):
+    """The rows the log holds once the model has answered ``answered``
+    requests, the newest row closes a run and the log has stopped moving."""
     deadline = time.monotonic() + seconds
     previous = None
     while time.monotonic() < deadline:
@@ -505,6 +636,7 @@ async def _settled_rows(handle, fake: _StreamingModel, seconds: float = 90.0):
         newest = rows[-1].seq if rows else 0
         if (
             rows
+            and completed >= answered
             and _event_type(rows[-1]) == "run_completed"
             and previous == (completed, newest)
         ):
@@ -517,11 +649,13 @@ async def _settled_rows(handle, fake: _StreamingModel, seconds: float = 90.0):
 @pytest.mark.asyncio
 @pytest.mark.skipif(not _GATEWAY.found, reason=_GATEWAY.missing_reason())
 async def test_a_reader_of_a_bounded_event_log_on_a_built_gateway(tmp_path):
-    """One run of sixty text deltas into a log that keeps eight events: the
-    log holds its eight newest rows, a reader behind them is refused and
-    reads on from the oldest row kept, a query that needs the whole
-    selection is refused, a cursor past the log is refused, and a reader
-    that kept up is answered no row."""
+    """Two runs of sixty text deltas each (the run a member makes when it
+    is created, and one for a message) into a log that keeps eight events:
+    the log holds its eight newest rows, a reader behind them is refused
+    and reads on from the oldest row kept, a query that needs the whole
+    selection is refused, a cursor past the log is refused, each refusal
+    names a cursor the next query is answered with, and a reader that kept
+    up is answered no row."""
     fake = _StreamingModel(deltas=60)
     runtime = None
     try:
@@ -538,39 +672,113 @@ async def test_a_reader_of_a_bounded_event_log_on_a_built_gateway(tmp_path):
         handle = runtime.mob_handle()
         assert supports_event_log_retention(await handle.capabilities())
         await handle.ensure_member("alice", "worker")
+        # A cursor this log handed out, from before the rows after it are
+        # dropped: a row of the member's first run.
+        early = (await _settled_rows(handle, fake, answered=1))[0].seq
         await handle.send("alice", "say sixty words")
 
-        rows = await _settled_rows(handle, fake)
+        rows = await _settled_rows(handle, fake, answered=2)
         seqs = [row.seq for row in rows]
         assert len(seqs) == 8, seqs
         assert seqs == sorted(seqs)
         earliest, latest = seqs[0], seqs[-1]
-        assert earliest > 1, "sixty deltas left the first rows of an eight-row log in place"
+        assert early < earliest - 1, "the second run left rows of the first in an eight-row log"
 
         with pytest.raises(EventLogHistoryTrimmedError) as behind:
-            await handle.query_events(after_seq=1)
+            await handle.query_events(after_seq=early)
         refused = behind.value
         assert (refused.after_seq, refused.earliest_retained_seq, refused.latest_seq) == (
-            1,
+            early,
             earliest,
             latest,
         )
         read_on = await handle.query_events(after_seq=refused.resume_after_seq)
         assert [row.seq for row in read_on] == seqs
+        # The lowest cursor there is lies behind the rows kept too.
+        with pytest.raises(EventLogHistoryTrimmedError) as lowest:
+            await handle.query_events(after_seq=1)
+        assert lowest.value.resume_after_seq == earliest - 1
 
         with pytest.raises(EventLogHistoryTrimmedError) as incomplete:
             await handle.query_events(require_complete=True)
         assert incomplete.value.after_seq == 0
         assert incomplete.value.earliest_retained_seq == earliest
+        # The cursor the refusal names is answered, with the key too.
+        assert incomplete.value.resume_after_seq == earliest - 1
+        from_there = await handle.query_events(
+            after_seq=incomplete.value.resume_after_seq, require_complete=True
+        )
+        assert [row.seq for row in from_there] == seqs
 
         with pytest.raises(EventLogCursorAheadError) as ahead:
             await handle.query_events(after_seq=latest + 1)
         assert (ahead.value.after_seq, ahead.value.latest_seq) == (latest + 1, latest)
-        assert ahead.value.resume_after_seq == 0
+        # A cursor that is not of this log is told the same thing: where
+        # the rows this log holds start.
+        assert ahead.value.resume_after_seq == earliest - 1
+        from_the_start = await handle.query_events(after_seq=ahead.value.resume_after_seq)
+        assert [row.seq for row in from_the_start] == seqs
 
         assert await handle.query_events(after_seq=latest) == []
-        # A member that logged nothing lost nothing: its reader is answered.
-        assert await handle.query_events(after_seq=1, member_id="nobody:0") == []
+        # A member that logged nothing lost nothing: its reader is answered
+        # at the cursor the reader of every member was refused at.
+        assert await handle.query_events(after_seq=early, member_id="nobody:0") == []
+    finally:
+        if runtime is not None:
+            await runtime.shutdown()
+        fake.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not _GATEWAY.found, reason=_GATEWAY.missing_reason())
+async def test_usage_is_summed_from_the_turn_rows_on_a_built_gateway(tmp_path):
+    """Three runs of one member, in one session: the run it makes when it is
+    created and one for each of two messages. Each ``run_completed`` row
+    carries the session's usage to date, so those rows are not added up:
+    the sum of the ``turn_completed`` rows, read from the first row on with
+    ``require_complete``, is what the newest ``run_completed`` row says."""
+    fake = _StreamingModel(deltas=5)
+    runtime = None
+    try:
+        (tmp_path / "mob.toml").write_text(_mob_toml("event-log-usage"))
+        (tmp_path / "config.toml").write_text(_config_toml(fake.base_url))
+        runtime = await (
+            Meta.builder()
+            .gateway(_GATEWAY.path)
+            .mob(str(tmp_path / "mob.toml"))
+            .meerkat_config(tmp_path / "config.toml")
+            .event_log(event_log.memory(flush_interval_ms=20))
+            .build()
+        )
+        handle = runtime.mob_handle()
+        await handle.ensure_member("alice", "worker")
+        await _settled_rows(handle, fake, answered=1)
+        await handle.send("alice", "say five words")
+        await _settled_rows(handle, fake, answered=2)
+        await handle.send("alice", "say five more")
+        await _settled_rows(handle, fake, answered=3)
+
+        rows = await handle.query_events(
+            event_types=["turn_completed", "run_completed"], require_complete=True
+        )
+        calls = [row.event.payload["usage"] for row in rows if _event_type(row) == "turn_completed"]
+        totals = [row.event.payload["usage"] for row in rows if _event_type(row) == "run_completed"]
+        assert [(call["input_tokens"], call["output_tokens"]) for call in calls] == [(3, 5)] * 3
+        assert [(total["input_tokens"], total["output_tokens"]) for total in totals] == [
+            (3, 5),
+            (6, 10),
+            (9, 15),
+        ]
+
+        summed = (
+            sum(call["accounting"]["presented_tokens"] for call in calls),
+            sum(call["output_tokens"] for call in calls),
+        )
+        newest = totals[-1]
+        assert summed == (newest["input_tokens"], newest["output_tokens"]) == (9, 15)
+        # Adding the run rows up counts the first run three times and the
+        # second twice.
+        assert sum(total["output_tokens"] for total in totals) == 30
     finally:
         if runtime is not None:
             await runtime.shutdown()

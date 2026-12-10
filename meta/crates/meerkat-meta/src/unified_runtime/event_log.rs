@@ -191,12 +191,15 @@ pub trait EventLogStore: Send + Sync {
     /// Query as [`Self::query`] does, honouring `options`. This is the call
     /// `meta/query_events` makes.
     ///
-    /// The provided form reads no option and answers as [`Self::query`]
-    /// does. That is the right answer of a store that keeps every row it
-    /// was given: its answer is complete, so
-    /// [`EventQueryOptions::require_complete`] has nothing to refuse. A
-    /// store that drops rows implements this and refuses a query that asks
-    /// for a complete answer once rows of its selection are gone.
+    /// **A store that can drop rows must override this method.** The
+    /// provided form reads no option and answers as [`Self::query`] does,
+    /// so a request that asks for a complete answer
+    /// ([`EventQueryOptions::require_complete`]) is answered whatever rows
+    /// are left. That is right only for a store that keeps every row it was
+    /// given: its answer is complete, and there is nothing to refuse. A
+    /// store with a retention of its own overrides it and refuses such a
+    /// query, with an [`EventLogCursorRefusal`](super::EventLogCursorRefusal),
+    /// once rows of its selection are gone.
     fn query_with_options(
         &self,
         query: EventQuery,

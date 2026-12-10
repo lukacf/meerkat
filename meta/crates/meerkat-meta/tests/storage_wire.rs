@@ -370,6 +370,7 @@ fn event_log_limits_boot_and_are_census_visible() {
             "after_seq": 5,
             "earliest_retained_seq": 0,
             "latest_seq": 0,
+            "resume_after_seq": null,
         }),
         "{ahead}"
     );

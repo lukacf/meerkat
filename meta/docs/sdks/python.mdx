@@ -1968,14 +1968,15 @@ told, never answered short:
 ```python
 from meerkat_meta import EventLogCursorRefusedError
 
-cursor = 0
+cursor: int | None = None
 while True:
     try:
         rows = await handle.query_events(after_seq=cursor, limit=500)
     except EventLogCursorRefusedError as refused:
         # EventLogHistoryTrimmedError: rows after the cursor were dropped.
         # EventLogCursorAheadError: the cursor is not of this log (the
-        # gateway restarted). Either way rows are missing; read on.
+        # gateway restarted). Either way rows are missing; read on where
+        # the gateway says (None: with no cursor).
         cursor = refused.resume_after_seq
         continue
     if not rows:
@@ -1983,7 +1984,9 @@ while True:
     cursor = rows[-1].seq
 ```
 
-Both errors carry `after_seq`, `earliest_retained_seq` and `latest_seq`. A
+Both errors carry `after_seq`, `earliest_retained_seq`, `latest_seq` and
+`resume_after_seq`, the cursor the gateway names to read on with; a query
+with it is answered unless further rows were dropped meanwhile. A
 reader of one member (`member_id=`), of event types or of another mob is not
 refused while only other rows are dropped. A query with no `after_seq` is
 answered the rows the log holds; pass `require_complete=True` when the

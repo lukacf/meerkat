@@ -582,10 +582,11 @@ pub const MEMORY_QUARANTINE_REVIEW_REFUSED_CODE: i64 = -32043;
 /// `require_complete` and no cursor, rows of its selection were dropped
 /// before the first row kept) and `event_log_cursor_ahead` (`after_seq` is
 /// past the newest row: the cursor is not of this log). With either kind
-/// `data` carries `after_seq`, `earliest_retained_seq` and `latest_seq`
-/// ([`crate::unified_runtime::EventLogCursorRefusal`]). Keep in sync with
-/// `EventLogHistoryTrimmedError` and `EventLogCursorAheadError` in the
-/// Python and TypeScript SDKs.
+/// `data` carries `after_seq`, `earliest_retained_seq`, `latest_seq` and
+/// `resume_after_seq`, the cursor the next request is answered with (null:
+/// send none) ([`crate::unified_runtime::EventLogCursorRefusal`]). Keep in
+/// sync with `EventLogHistoryTrimmedError` and `EventLogCursorAheadError` in
+/// the Python and TypeScript SDKs.
 pub const EVENT_LOG_CURSOR_REFUSED_CODE: i64 = -32063;
 
 /// `meta/capabilities.feature_capabilities` name of a gateway that reads
@@ -4347,11 +4348,14 @@ async fn handle_unified_rpc_json_inner(
                             Some(refusal) => JsonRpcError {
                                 code: EVENT_LOG_CURSOR_REFUSED_CODE,
                                 message: refusal.to_string(),
+                                // `resume_after_seq` is the cursor the next
+                                // request is answered with; null: none.
                                 data: Some(serde_json::json!({
                                     "kind": refusal.kind().as_str(),
                                     "after_seq": refusal.after_seq(),
                                     "earliest_retained_seq": refusal.earliest_retained_seq(),
                                     "latest_seq": refusal.latest_seq(),
+                                    "resume_after_seq": refusal.resume_after_seq(),
                                 })),
                             },
                             None => JsonRpcError {

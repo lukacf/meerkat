@@ -33,8 +33,10 @@ All notable changes to the Python SDK are documented here.
   `after_seq` is past the newest row. Both are an
   `EventLogCursorRefusedError`, an `RpcError`, with `after_seq`,
   `earliest_retained_seq`, `latest_seq` and `resume_after_seq`, the cursor
-  to read on with (one below the oldest row kept; 0 for a cursor that was
-  ahead). A refusal of a kind this SDK does not list stays the plain
+  the gateway names to read on with (one below the oldest row kept; `None`
+  while the log holds no row: send no `after_seq`). Catch the base class
+  and pass `resume_after_seq` as the next query's `after_seq`: one branch
+  handles both. A refusal of a kind this SDK does not list stays the plain
   `RpcError`. `EVENT_LOG_CURSOR_REFUSED_CODE`,
   `EVENT_LOG_HISTORY_TRIMMED_KIND` and `EVENT_LOG_CURSOR_AHEAD_KIND` are
   exported with the three classes.

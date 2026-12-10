@@ -120,6 +120,9 @@ _GATEWAY_CASES = {
     "test_init_protocol_real_gateway.py": (
         "test_reentrant_rpc_from_a_startup_callback_is_refused_at_once",
     ),
+    "test_mob_announcements.py": (
+        "test_announcement_sources_round_trip",
+    ),
     "test_question_opens_while_host_is_connected_real_gateway.py": (
         "test_a_question_an_agent_asks_while_the_host_is_connected_is_noticed_read_and_answered",
     ),

@@ -301,6 +301,30 @@ async def test_a_server_that_names_no_guide_runtime_or_no_version_is_served_with
     run = await cli(["version", "--json"], transport=answering(answer))
     assert (run.document["result"]["server"]["compatible"], run.document["result"]["server"]["unreported"]) == (
         True, [])
+    # A runtime named without its distribution and version is not reported; version says so and does not stop.
+    answer = {**capabilities(), "agent_team_runtime": {}}
+    run = await cli(["version"], transport=answering(answer))
+    assert run.code == 0 and "Agent team runtime: not reported" in run.stdout, run.text
+    run = await cli(["version", "--json"], transport=answering(answer))
+    assert (run.document["result"]["server"]["compatible"], run.document["result"]["server"]["unreported"]) == (
+        True, ["agent_team_runtime"])
+
+
+async def test_doctor_fails_on_another_build_and_warns_of_an_unreported_guide_runtime(tmp_path):
+    async def server_checks(answer):
+        run = await cli(["doctor", "--json"], transport=answering(answer),
+                        environ={"META_FORGE_PORT": "8787", "META_FORGE_HOME": str(tmp_path)})
+        return [(item["status"], item["message"]) for item in run.document["result"]["checks"]
+                if item["area"] == "server"]
+
+    assert [status for status, _ in await server_checks(capabilities())] == ["ok"]
+    another = capabilities()
+    another["guide_runtime"] = {**another["guide_runtime"], "version": "0.0.1"}
+    checks = await server_checks(another)
+    assert [status for status, _ in checks] == ["fail"] and "meerkat-meta 0.0.1" in checks[0][1], checks
+    earlier = {key: value for key, value in capabilities().items() if key != "guide_runtime"}
+    checks = await server_checks(earlier)
+    assert [status for status, _ in checks] == ["ok", "warn"] and UNREPORTED in checks[1][1], checks
 
 
 async def test_json_mode_prints_exactly_one_document_also_on_failure():

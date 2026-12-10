@@ -62,6 +62,44 @@ def short(identity):
     return identity[:8] if isinstance(identity, str) else str(identity)
 
 
+# The runtimes a Forge build is made of, beside its own release, and what each does in a refusal.
+PAIR_RUNTIMES = {"agent_team_runtime": "installs agent teams on", "guide_runtime": "runs its own agents on"}
+GUIDE_RUNTIME_UNREPORTED = ("This server does not report its guide runtime, so that part of the pair is not "
+                            "checked.")
+
+
+def pairing_report(pairing, capabilities):
+    """Compare this folder's Forge (cli_pairing) with what a server answers of itself.
+
+    Returns (differs, unreported). differs holds the parts that differ, of "version" (the Forge release),
+    "agent_team_runtime" and "guide_runtime": such a server is another build, not this folder's pair.
+    unreported holds the runtimes the server does not name by distribution and version: an older server
+    sends no guide_runtime key at all. A runtime the server names as null (its launcher selected none) is
+    neither.
+    """
+    if not isinstance(capabilities, dict):
+        return ["version"], []
+    differs = [] if capabilities.get("version") == pairing["version"] else ["version"]
+    unreported = []
+    for part in PAIR_RUNTIMES:
+        if part not in capabilities:
+            unreported.append(part)
+            continue
+        theirs, ours = capabilities[part], pairing[part]
+        if theirs is None:
+            continue
+        if not isinstance(theirs, dict) or not all(isinstance(theirs.get(name), str) for name in ("sdk", "version")):
+            unreported.append(part)
+        elif (theirs["sdk"], theirs["version"]) != (ours["sdk"], ours["version"]):
+            differs.append(part)
+    return differs, unreported
+
+
+def runtime_text(value):
+    """A runtime as its distribution and version, such as meerkat-meta 0.9.22."""
+    return f"{value.get('sdk')} {value.get('version')}"
+
+
 class ForgeClient:
     """One Forge server conversation for the duration of a command."""
 
@@ -76,6 +114,7 @@ class ForgeClient:
         self.http = httpx.AsyncClient(base_url=base_url, transport=transport, trust_env=False,
                                       follow_redirects=False, timeout=httpx.Timeout(READ_SECONDS, connect=10.0))
         self.capabilities = None
+        self.unreported = []  # the runtimes the server does not report (pairing_report)
         self.resolved = None  # the setup this command resolved, for its next steps after an interruption
 
     async def close(self):
@@ -146,8 +185,9 @@ class ForgeClient:
         options.setdefault("read_timeout", None)
         return await self.request("POST", path, **options)
 
-    async def check_compatible(self, cli_version):
-        """Require the server of this Forge release before any other request."""
+    async def check_compatible(self, pairing):
+        """Require this folder's own Forge before any other request: the server of the same Forge release
+        and, where it reports them, of the same agent team runtime and guide runtime."""
         try:
             capabilities = await self.get("/api/capabilities")
         except CliError as error:
@@ -156,15 +196,26 @@ class ForgeClient:
                                "/api/capabilities; it is not a Forge server.",
                                next=[step("meta-forge doctor", "Check which server answers on this port.")]) from None
             raise
-        version = capabilities.get("version") if isinstance(capabilities, dict) else None
-        if version != cli_version:
-            raise CliError("server_incompatible",
-                           f"This meta-forge belongs to Forge {cli_version}; the server at {self.base_url} is "
-                           f"Forge {version}. Use the meta-forge in that server's own folder, or stop it and "
-                           "start this folder's Forge.",
+        differs, unreported = pairing_report(pairing, capabilities)
+        if differs:
+            release = pairing["version"]
+            own_folder = ("Use the meta-forge in that server's own folder, or stop it and start this folder's "
+                          "Forge.")
+            if differs[0] == "version":
+                version = capabilities.get("version") if isinstance(capabilities, dict) else None
+                detail = (f"This meta-forge belongs to Forge {release}; the server at {self.base_url} is "
+                          f"Forge {version}. {own_folder}")
+            else:
+                part = differs[0]
+                detail = (f"This meta-forge's Forge {release} {PAIR_RUNTIMES[part]} {runtime_text(pairing[part])}; "
+                          f"the server at {self.base_url} {PAIR_RUNTIMES[part]} "
+                          f"{runtime_text(capabilities[part])}. They are two builds of Forge {release}. "
+                          f"{own_folder}")
+            raise CliError("server_incompatible", detail,
                            next=[step("meta-forge version", "Compare this command's Forge with the server's."),
                                  step("meta-forge serve", "Start this folder's Forge on a free port.")])
         self.capabilities = capabilities
+        self.unreported = unreported
         return capabilities
 
     async def list_setups(self, include_all=True):

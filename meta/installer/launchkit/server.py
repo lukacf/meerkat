@@ -569,10 +569,18 @@ def agent_team_runtime():
             "release": public_meta_runtime.RELEASE_URL}
 
 
+def guide_runtime():
+    """The Meta runtime the trusted launcher selected for Forge's own agents (the guide, the builder and
+    the visual critic); None without such a selection, as in the developer entry."""
+    from .bootstrap import public_guide_runtime
+    return public_guide_runtime()
+
+
 @app.get("/api/capabilities")
 async def capabilities():
     return {"planner": planner_capability(), "platform": "mac" if platform.system() == "Darwin" else "linux", "gcp": await asyncio.to_thread(cloud_capability),
             "version": forge_release(), "ordinary_runtime": ordinary_runtime(), "agent_team_runtime": agent_team_runtime(),
+            "guide_runtime": guide_runtime(),
             "rehearsal": {"start_request_replay": True}, "agent_team": deployment.agent_team_availability()}
 
 

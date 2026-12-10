@@ -329,15 +329,20 @@ lint-feature-matrix:
 	$(CARGO) clippy -p rkat --no-default-features --features session-store,mcp
 	$(CARGO) clippy -p meerkat-rpc --no-default-features
 
-# Check formatting
+# Check formatting. `cargo fmt` goes from each crate's root through `mod`
+# declarations only: a Rust source that a crate mounts with `include!` is
+# checked by scripts/fmt-included-sources.mjs, which names those sources and
+# refuses to run when one is missing from its list.
 fmt-check:
 	@echo "$(GREEN)Checking formatting...$(NC)"
 	$(CARGO) fmt --all -- --check
+	node scripts/fmt-included-sources.mjs --check
 
-# Fix formatting
+# Fix formatting (the sources mounted with `include!` too, see fmt-check)
 fmt:
 	@echo "$(GREEN)Fixing formatting...$(NC)"
 	$(CARGO) fmt --all
+	node scripts/fmt-included-sources.mjs
 
 # Security audit using cargo-deny, over every feature set the releases ship:
 # the whole workspace with default features (each of Core's four binaries
@@ -425,6 +430,9 @@ ci-lanes-selftest-evidence:
 	@node scripts/ci-gate-consistency-selftest.mjs
 	@echo "$(GREEN)Checking that every lane that runs the SDK suites builds and requires their WorkGraph named audiences rows and their skill resources rows...$(NC)"
 	@node scripts/ci-sdk-workgraph-audience-rows-selftest.mjs
+	@echo "$(GREEN)Checking that every Meta SDK test file that reaches a built gateway is a named case or listed with its reason...$(NC)"
+	@$(PYTHON) meta/scripts/verify-sdk-gateway-rows.py --selftest
+	@$(PYTHON) meta/scripts/verify-sdk-gateway-rows.py
 	@echo "$(GREEN)Self-testing the product-scoped CI evidence the release gates read...$(NC)"
 	@node scripts/ci-product-evidence-selftest.mjs
 	@echo "$(GREEN)Self-testing the reasoning effort execution receipt (generator, schemas, row manifest)...$(NC)"
@@ -433,6 +441,8 @@ ci-lanes-selftest-evidence:
 	@node scripts/ci-push-base-selftest.mjs
 	@echo "$(GREEN)Self-testing the sections a self-test shares out over worker processes...$(NC)"
 	@node scripts/ci-selftest-sections-selftest.mjs
+	@echo "$(GREEN)Self-testing the format step for the Rust sources mounted with include! (its list fits the workspace; an unlisted mount stops it)...$(NC)"
+	@node scripts/fmt-included-sources-selftest.mjs
 	@scripts/test-ci-clippy-sccache-wrapper.sh
 	@scripts/test-setup-sccache-ci.sh
 	@scripts/test-ci-release-downloads.sh
@@ -750,6 +760,9 @@ machine-verify-exclusivity: xtask-build
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
 			--test structural_enum_domains structural_enum_domains_preserve_values_and_reject_marker_erasure && \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
+			--test operation_source_domains operation_source_domains_validate_complete_records_and_reject_field_erasure && \
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
 			--lib exclusivity_tlc_oom_is_a_visible_failure; \

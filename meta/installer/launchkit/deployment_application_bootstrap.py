@@ -34,6 +34,7 @@ from .connect_installer_caller import (
 )
 from .connect_policy_input import application_tool_policy_selection
 from .deployment import DeploymentService, OWNER_FILE, read_receipt, verify_destination
+from .deployment_deadlines import selected_startup_timeout
 from .deployment_sources import read_package_source
 from . import deployment_updates as updates
 
@@ -1102,7 +1103,8 @@ class BootstrapFactory:
                     gateway=self._observed.gateway,
                     **{name: _artifact_pin(inputs[name]) for name in
                         ("preparation_plan", "source_policy", "activation_template")},
-                    command=remote.command, command_timeout=60, startup_timeout=240,
+                    command=remote.command, command_timeout=60,
+                    startup_timeout=selected_startup_timeout(os.environ),
                     **{name: _path(inputs[name]) for name in
                         ("provision_attempt_path", "working_directory", "bundle_path", "activation_path")},
                     model_configuration=inputs.get("model_configuration"),
@@ -1117,7 +1119,8 @@ class BootstrapFactory:
                 self.startup = RestoredApplicationStartup(project_lease=project_lease, accepted_source=self.source,
                     gateway=self._observed.gateway,
                     **{name: _artifact_pin(inputs[name]) for name in
-                        ("selection_file", "preparation_plan", "completed_setup")}, startup_timeout=240,
+                        ("selection_file", "preparation_plan", "completed_setup")},
+                    startup_timeout=selected_startup_timeout(os.environ),
                     model_configuration=inputs.get("model_configuration"),
                     **_hosted_mcp_startup_options(self))
             else:
@@ -1125,7 +1128,8 @@ class BootstrapFactory:
                 self.startup = OrdinaryMetaStartup(project_lease=project_lease, accepted_source=self.source,
                     gateway=self._observed.gateway, definition=_artifact_pin(inputs["definition"]),
                     compiled_policies=tuple(_artifact_pin(pin) for pin in inputs["compiled_policies"]),
-                    startup_timeout=240, model_configuration=inputs.get("model_configuration"))
+                    startup_timeout=selected_startup_timeout(os.environ),
+                    model_configuration=inputs.get("model_configuration"))
             self._retain_shutdown(self.startup)
             yield self.startup
         finally:
@@ -1280,6 +1284,22 @@ def report_startup_refusal(error):
         pass
 
 
+def report_startup_step(step, **detail):
+    """Write one startup step of this child to the readiness channel.
+
+    Only for a parent that follows such steps (it sets the second variable),
+    and only before readiness. A step can start the parent's wait again and
+    nothing else.
+    """
+    supplied = os.environ.get("MOBKIT_LAUNCH_READY_FD")
+    if supplied is None or os.environ.get("MOBKIT_LAUNCH_READY_STEPS") != "1":
+        return
+    try:
+        os.write(int(supplied), (json.dumps({"progress": {"step": step, **detail}}) + "\n").encode())
+    except (OSError, ValueError):
+        pass
+
+
 def kept_native_inventory(directory):
     """The verified native inventory receipt.json names for a product Start.
 
@@ -1298,8 +1318,10 @@ def run_child(directory, selection_path, selection_sha256, lifecycle_id=None, *,
 
     def phase(name):
         # One timestamped line per startup phase in the worker's captured
-        # output, so a slow Start can be split by phase. Nothing reads it.
+        # output, so a slow Start can be split by phase, and the same phase as
+        # a startup step for a worker that follows them.
         print(f"forge-child-phase: {name} +{time.monotonic() - started:.3f}s", file=sys.stderr, flush=True)
+        report_startup_step("child", phase=name)
 
     phase("entered")
     wrapper = InstalledBootstrapFactory(Path(directory),

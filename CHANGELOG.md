@@ -421,11 +421,22 @@ them.
   a transcript revision or a mob member's history (Python: also one session
   message) that held such a notice was refused as `INVALID_RESPONSE`: a
   forked session's history from its first page, a session interrupted
-  during a tool process after its restart. Both lists now name every kind and
+  during a tool process after its restart (the kind since 0.8.49, the fork
+  block since 0.9.5). Both lists now name every kind and
   block type the generated wire types name, and a test in each SDK fails when
   they differ (TypeScript also at compile time). The two new block types are
   checked for their required fields; a variant Core does not know inside them
   is accepted, as Core accepts it.
+
+- The Python and TypeScript SDKs read the history of a voice session that
+  holds a snapshot of an assistant turn still speaking. Both history
+  validators required a `stop_reason` on every assistant row and accepted only
+  `spoken` and `unknown` as a transcript block's source, but Core writes such a
+  snapshot with no stop reason and its transcript marked `spoken_unmeasured`
+  (both since 0.8.40), so the page that held it was refused as
+  `INVALID_RESPONSE`. A missing stop reason is now accepted (one that is
+  present is still checked), `spoken_unmeasured` is accepted, and both lists
+  are held equal to the generated wire types like the notice lists above.
 
 - TLA model generation preserves structural enum domains whose variants share
   field names with different payload types, including terminal-operation

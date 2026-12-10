@@ -621,7 +621,14 @@ import {
   type WorkWaitStatusPage,
   type WorkWaitStatusRequest,
 } from "./generated/types.js";
-import type { SystemNoticeBlock, SystemNoticeKind } from "./generated/types.js";
+import type {
+  SystemNoticeBlock,
+  SystemNoticeDirection,
+  SystemNoticeKind,
+  TranscriptUserRole,
+  WireStopReason,
+  WireTranscriptSource,
+} from "./generated/types.js";
 
 // Runtime domains mirror the generated unions, which are erased by TypeScript.
 // Exhaustive tables make canonical additions a compile-time integration check.
@@ -650,6 +657,36 @@ const SYSTEM_NOTICE_BLOCK_TYPES = {
   fork_boundary: true,
   unknown: true,
 } as const satisfies Record<SystemNoticeBlock["type"], true>;
+
+const SYSTEM_NOTICE_DIRECTIONS = {
+  incoming: true,
+  outgoing: true,
+  internal: true,
+} as const satisfies Record<SystemNoticeDirection, true>;
+
+const TRANSCRIPT_SOURCE_KINDS = {
+  spoken: true,
+  spoken_unmeasured: true,
+  unknown: true,
+} as const satisfies Record<WireTranscriptSource["kind"], true>;
+
+const WIRE_STOP_REASONS = {
+  end_turn: true,
+  tool_use: true,
+  max_tokens: true,
+  stop_sequence: true,
+  content_filter: true,
+  cancelled: true,
+  refusal: true,
+  pause_turn: true,
+  context_window_exceeded: true,
+} as const satisfies Record<WireStopReason, true>;
+
+const TRANSCRIPT_USER_ROLES = {
+  conversational: true,
+  compaction_summary: true,
+  injected_context: true,
+} as const satisfies Record<TranscriptUserRole, true>;
 
 const SETTLEMENT_ADMISSION_SOURCES = {
   configured_gate: true,
@@ -7233,7 +7270,7 @@ export class MeerkatClient {
       MeerkatClient.requireClosedStringField(
         raw,
         "direction",
-        ["incoming", "outgoing", "internal"],
+        Object.keys(SYSTEM_NOTICE_DIRECTIONS),
         context,
       );
       MeerkatClient.requirePresentStringField(raw, "kind", context);
@@ -7364,7 +7401,7 @@ export class MeerkatClient {
       const sourceKind = MeerkatClient.requireClosedStringField(
         source,
         "kind",
-        ["spoken", "unknown"],
+        Object.keys(TRANSCRIPT_SOURCE_KINDS),
         `${context}: data.source`,
       );
       if (sourceKind === "unknown") {
@@ -7532,7 +7569,7 @@ export class MeerkatClient {
         MeerkatClient.requireClosedStringField(
           raw,
           "transcript_role",
-          ["conversational", "compaction_summary", "injected_context"],
+          Object.keys(TRANSCRIPT_USER_ROLES),
           context,
         );
       }
@@ -7548,20 +7585,11 @@ export class MeerkatClient {
             `${context}: blocks[${index}]`,
           ),
       );
+      // A nonterminal snapshot (a voice turn still speaking) carries no stop
+      // reason; the wire type has it optional.
+      if (raw.stop_reason == null) return;
       const stopReason = MeerkatClient.requireStringField(raw, "stop_reason", context);
-      if (
-        ![
-          "end_turn",
-          "tool_use",
-          "max_tokens",
-          "stop_sequence",
-          "content_filter",
-          "cancelled",
-          "refusal",
-          "pause_turn",
-          "context_window_exceeded",
-        ].includes(stopReason)
-      ) {
+      if (!Object.prototype.hasOwnProperty.call(WIRE_STOP_REASONS, stopReason)) {
         throw new MeerkatError(
           "INVALID_RESPONSE",
           `${context}: unsupported stop_reason ${JSON.stringify(stopReason)}`,

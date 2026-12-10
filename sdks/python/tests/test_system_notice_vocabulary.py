@@ -185,3 +185,72 @@ def test_a_newer_tag_inside_an_interrupted_block_is_not_refused():
     row['blocks'][0]['cessation'] = {'kind': 'a_cessation_from_a_later_release'}
     message = MeerkatClient._parse_session_message(row)
     assert message.role == 'system_notice'
+
+
+@pytest.mark.parametrize(
+    'row_factory',
+    [_recovery_notice_row, _fork_notice_row],
+    ids=['tool_process_recovery', 'fork_boundary'],
+)
+def test_a_session_history_page_accepts_the_notice(row_factory):
+    row = row_factory()
+    _assert_row_is_wire_shaped(row)
+    history = MeerkatClient._parse_session_history(
+        {
+            'session_id': 'session-1',
+            'message_count': 1,
+            'offset': 0,
+            'has_more': False,
+            'messages': [copy.deepcopy(row)],
+        }
+    )
+    assert [message.role for message in history.messages] == ['system_notice']
+
+
+def test_the_direction_list_equals_the_generated_vocabulary():
+    from meerkat.client import _SYSTEM_NOTICE_DIRECTIONS
+
+    assert set(_SYSTEM_NOTICE_DIRECTIONS) == get_args_flat(generated.SystemNoticeDirection)
+
+
+def test_the_transcript_role_list_equals_the_generated_vocabulary():
+    from meerkat.client import _TRANSCRIPT_USER_ROLES
+
+    assert set(_TRANSCRIPT_USER_ROLES) == get_args_flat(generated.TranscriptUserRole)
+
+
+@pytest.mark.parametrize('source_kind', ['spoken', 'spoken_unmeasured'])
+def test_an_assistant_voice_snapshot_without_a_stop_reason_is_accepted(source_kind):
+    # Core writes a nonterminal voice snapshot with no stop_reason and its
+    # transcript marked spoken_unmeasured; the generated type has stop_reason
+    # optional.
+    row = {
+        'role': 'block_assistant',
+        'created_at': '2026-12-10T18:00:00Z',
+        'blocks': [
+            {
+                'block_type': 'transcript',
+                'data': {'text': 'still speaking', 'source': {'kind': source_kind}},
+            }
+        ],
+    }
+    _assert_conforms(row, generated.WireSessionMessageBlockAssistant)
+    message = MeerkatClient._parse_session_message(row)
+    assert message.role == 'block_assistant'
+
+
+def test_the_transcript_source_list_equals_the_generated_vocabulary():
+    from meerkat.client import _TRANSCRIPT_SOURCE_KINDS
+
+    tags = {
+        tag
+        for member in _typed_dict_members(generated.WireTranscriptSource)
+        for tag in get_args_flat(get_type_hints(member)['kind'])
+    }
+    assert set(_TRANSCRIPT_SOURCE_KINDS) == tags
+
+
+def test_the_stop_reason_list_equals_the_generated_vocabulary():
+    from meerkat.client import _WIRE_STOP_REASONS
+
+    assert set(_WIRE_STOP_REASONS) == get_args_flat(generated.WireStopReason)

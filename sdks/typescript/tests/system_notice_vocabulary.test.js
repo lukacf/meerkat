@@ -84,6 +84,10 @@ describe("system-notice rows in history pages", () => {
       assert.equal(history.messages.length, 1);
       assert.equal(history.messages[0].role, "system_notice");
     });
+
+    it(`a single session message parse accepts a ${name} notice`, () => {
+      assert.equal(MeerkatClient.parseSessionMessage(row()).role, "system_notice");
+    });
   }
 
   it("a newer tag inside an interrupted block is not refused", () => {
@@ -111,6 +115,30 @@ describe("system-notice rows in history pages", () => {
 });
 
 describe("the history validator's vocabularies equal the generated ones", () => {
+  it("every generated transcript source kind is accepted and no other", () => {
+    const kinds = generatedUnion("WireTranscriptSource").map((member) => {
+      const body = GENERATED.match(new RegExp(`^export interface ${member} \\{([^}]*)\\}`, "m"));
+      assert.ok(body, `generated interface ${member}`);
+      return body[1].match(/^\s*kind: "([^"]+)";$/m)[1];
+    });
+    assert.ok(kinds.includes("spoken_unmeasured"));
+    // An assistant row with a voice transcript block, in the shape Core
+    // writes (a measured or unmeasured spoken transcript).
+    const page = (source) => historyPage({
+      role: "block_assistant",
+      created_at: "2026-12-10T18:00:00Z",
+      blocks: [{ block_type: "transcript", data: { text: "still speaking", source } }],
+      stop_reason: "end_turn",
+    });
+    for (const kind of kinds) {
+      const source = kind === "unknown" ? { kind, debug: "later-lane" } : { kind };
+      assert.equal(page(source).messages.length, 1, kind);
+    }
+    assert.throws(
+      () => page({ kind: "not_a_source" }),
+      (error) => error instanceof MeerkatError && error.code === "INVALID_RESPONSE",
+    );
+  });
   it("every generated system-notice kind is accepted and no other", () => {
     const kinds = generatedKinds();
     assert.ok(kinds.includes("tool_process_recovery"));
@@ -145,5 +173,56 @@ describe("the history validator's vocabularies equal the generated ones", () => 
       assert.equal(unsupported(type), false, type);
     }
     assert.equal(unsupported("not_a_block_type"), true);
+  });
+
+  it("an assistant snapshot without a stop reason is accepted", () => {
+    // Core writes a nonterminal voice snapshot with no stop_reason
+    // (wire/session.rs: the encoded row has none); the generated type has it
+    // optional.
+    const history = historyPage({
+      role: "block_assistant",
+      created_at: "2026-12-10T18:00:00Z",
+      blocks: [{ block_type: "transcript", data: { text: "still speaking", source: { kind: "spoken" } } }],
+    });
+    assert.equal(history.messages.length, 1);
+  });
+
+  it("every generated comms direction is accepted and no other", () => {
+    const directions = generatedUnion("SystemNoticeDirection").map((literal) => JSON.parse(literal));
+    const refusedFor = (direction) => {
+      try {
+        historyPage({
+          role: "system_notice",
+          kind: "comms",
+          created_at: "2026-12-10T18:00:00Z",
+          blocks: [{ type: "comms", direction, kind: "message" }],
+        });
+        return null;
+      } catch (error) {
+        assert.ok(error instanceof MeerkatError, String(error));
+        return error.message;
+      }
+    };
+    for (const direction of directions) {
+      assert.equal(refusedFor(direction), null, direction);
+    }
+    assert.match(refusedFor("sideways") ?? "", /unsupported direction/);
+  });
+
+  it("every generated transcript role is accepted and no other", () => {
+    const roles = generatedUnion("TranscriptUserRole").map((literal) => JSON.parse(literal));
+    const page = (transcriptRole) => historyPage({
+      role: "user",
+      created_at: "2026-12-10T18:00:00Z",
+      content: "hello",
+      transcript_role: transcriptRole,
+    });
+    for (const role of roles) {
+      assert.equal(page(role).messages.length, 1, role);
+    }
+    assert.throws(
+      () => page("not_a_role"),
+      (error) => error instanceof MeerkatError && /unsupported transcript_role/.test(error.message),
+    );
   });
 });

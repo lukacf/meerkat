@@ -990,11 +990,13 @@ def _literal_values(literal_type: Any) -> frozenset[Any]:
     return frozenset(values)
 
 
-# The system-notice vocabularies the history validators accept. They are
-# written out so the validators read as the contract, and
+# The vocabularies the history validators accept for system notices and user
+# rows. They are written out so the validators read as the contract, and
 # tests/test_system_notice_vocabulary.py holds each equal to the generated
-# vocabulary (SystemNoticeKind, the type tags of SystemNoticeBlock), so a kind
-# or block Core adds fails that test until it is added here.
+# vocabulary (SystemNoticeKind, the type tags of SystemNoticeBlock,
+# SystemNoticeDirection, the kind tags of WireTranscriptSource, WireStopReason,
+# TranscriptUserRole), so a value Core adds fails that test until it is added
+# here.
 _SYSTEM_NOTICE_KINDS: frozenset[str] = frozenset({
     "generic",
     "comms",
@@ -1018,6 +1020,24 @@ _SYSTEM_NOTICE_BLOCK_TYPES: frozenset[str] = frozenset({
     "tool_process_interrupted",
     "fork_boundary",
     "unknown",
+})
+_SYSTEM_NOTICE_DIRECTIONS: frozenset[str] = frozenset({"incoming", "outgoing", "internal"})
+_TRANSCRIPT_SOURCE_KINDS: frozenset[str] = frozenset({"spoken", "spoken_unmeasured", "unknown"})
+_WIRE_STOP_REASONS: frozenset[str] = frozenset({
+    "end_turn",
+    "tool_use",
+    "max_tokens",
+    "stop_sequence",
+    "content_filter",
+    "cancelled",
+    "refusal",
+    "pause_turn",
+    "context_window_exceeded",
+})
+_TRANSCRIPT_USER_ROLES: frozenset[str] = frozenset({
+    "conversational",
+    "compaction_summary",
+    "injected_context",
 })
 
 
@@ -8420,7 +8440,7 @@ class MeerkatClient:
                 "direction",
                 context,
             )
-            if direction not in {"incoming", "outgoing", "internal"}:
+            if direction not in _SYSTEM_NOTICE_DIRECTIONS:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
                     f"{context}: unsupported comms direction {direction!r}",
@@ -8728,7 +8748,7 @@ class MeerkatClient:
                     "debug",
                     f"{data_context}: source",
                 )
-            elif source_kind != "spoken":
+            elif source_kind not in _TRANSCRIPT_SOURCE_KINDS:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
                     f"{context}: unsupported transcript source {source_kind!r}",
@@ -8881,11 +8901,7 @@ class MeerkatClient:
                     f"{context}: content must be a string or block list",
                 )
             transcript_role = row.get("transcript_role")
-            if transcript_role is not None and transcript_role not in {
-                "conversational",
-                "compaction_summary",
-                "injected_context",
-            }:
+            if transcript_role is not None and transcript_role not in _TRANSCRIPT_USER_ROLES:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
                     f"{context}: unsupported transcript_role {transcript_role!r}",
@@ -8907,22 +8923,10 @@ class MeerkatClient:
                     block,
                     f"{context}: blocks[{index}]",
                 )
-            stop_reason = MeerkatClient._require_string_field(
-                row,
-                "stop_reason",
-                context,
-            )
-            if stop_reason not in {
-                "end_turn",
-                "tool_use",
-                "max_tokens",
-                "stop_sequence",
-                "content_filter",
-                "cancelled",
-                "refusal",
-                "pause_turn",
-                "context_window_exceeded",
-            }:
+            # A nonterminal snapshot (a voice turn still speaking) carries no
+            # stop reason; the wire type has it optional.
+            stop_reason = row.get("stop_reason")
+            if stop_reason is not None and stop_reason not in _WIRE_STOP_REASONS:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
                     f"{context}: unsupported stop_reason {stop_reason!r}",

@@ -68,9 +68,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   spawned with no first message. Where a peer's notice of the same phase is
   held too, the two are one line. The frame is read by whoever may view the
   member. A mob writes the pending record of a kickoff before its member is
-  on its roster, so with access control on "Kickoff pending" of a spawn in
-  flight is shown to administrators only, and whoever may view the member
-  reads the kickoff from "Kickoff starting" on. In the member's own
+  on its roster, so on a console that identifies people "Kickoff pending" of
+  a spawn in flight is read by administrators only, and whoever may view the
+  member reads the kickoff from "Kickoff starting" on. In the member's own
   conversation the kickoff's status row appears when the history is loaded.
   A gateway writes the frames for the kickoffs a mob
   records from its first start on this release (a mob's first start, and a

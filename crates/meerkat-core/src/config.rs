@@ -6654,6 +6654,32 @@ max_request_bytes = 9000000
         );
     }
 
+    /// The switch is inherited on its own. A child document that states the
+    /// switch and no other key of the section takes the switch and keeps
+    /// its parent's other compaction keys, which a child that states one of
+    /// them replaces as a whole.
+    #[test]
+    fn test_compaction_near_notice_stated_alone_resets_no_other_key() {
+        let mut config = Config::default();
+        config
+            .merge_toml_str("[compaction]\nrecent_turn_budget = 6\nmax_summary_tokens = 2048\n")
+            .expect("the parent document should merge");
+        config
+            .merge_toml_str("[compaction]\nnear_notice = false\n")
+            .expect("the child document should merge");
+
+        assert_eq!(
+            written_near_notice(&config),
+            Some(false),
+            "the child's switch is taken"
+        );
+        assert_eq!(
+            config.compaction.recent_turn_budget, 6,
+            "a child that states the switch alone keeps its parent's other keys"
+        );
+        assert_eq!(config.compaction.max_summary_tokens, 2048);
+    }
+
     #[test]
     fn test_validate_rejects_zero_compaction_max_request_bytes() {
         let config = Config {

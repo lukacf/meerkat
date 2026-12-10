@@ -2062,6 +2062,10 @@ class MetaRuntime:
             runtime_options["member_comms_address"] = self._config.member_comms_address
         if self._config.provider_credentials_root:
             runtime_options["provider_credentials_root"] = self._config.provider_credentials_root
+        if self._config.session_identity_config_root:
+            runtime_options["session_identity_config_root"] = (
+                self._config.session_identity_config_root
+            )
         if self._config.native_realm is not None:
             runtime_options["native_realm"] = self._config.native_realm.to_wire()
         if self._config.member_auth_binding is not None:

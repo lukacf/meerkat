@@ -60,6 +60,11 @@ another way:
 
 A file that reaches a gateway in one of these ways is named or listed by
 hand; nothing here asks for it.
+
+A named case is held only so far. The check does not see whether a Python
+case's parameter is one its test is given, or whether a TypeScript template
+is filled as a registration fills it: a case with a parameter no test has,
+or with a filling no registration gives, passes here and fails in its lane.
 """
 
 from __future__ import annotations
@@ -361,7 +366,10 @@ def _base() -> dict:
                 # One title template for two registrations, and a template
                 # that is a bare placeholder and stands for no title.
                 'for (const kind of ["a builder", "a customizer"]) {\n'
-                "  it(`cuts the call of ${kind} at the limit`, { skip: !gateway }, () => {});\n}\n"
+                "  it(`cuts the call of ${kind} at the limit`, { skip: !gateway }, () => {});\n"
+                # A template whose own text follows its placeholder, and is
+                # the ten characters a template needs at the least.
+                "  it(`${kind} goes away`, { skip: !gateway }, () => {});\n}\n"
                 "const label = `${gateway}`;\n"
             ),
             "listed-real-gateway.test.ts": (
@@ -381,6 +389,8 @@ def _base() -> dict:
             "does the thing",
             "cuts the call of a builder at the limit",
             "cuts the call of a customizer at the limit",
+            "a builder goes away",
+            "a customizer goes away",
         ],
         "check": None,
         "list": {
@@ -509,6 +519,26 @@ def _defects() -> list[tuple[str, callable, str]]:
     def title_only_part_of_a_template(spec):
         spec["check_cases"] = ["does the thing", "cuts the call of a builder"]
 
+    def title_goes_on_after_a_template(spec):
+        spec["check_cases"].append("cuts the call of a builder at the limit and more")
+
+    def title_fills_a_placeholder_with_nothing(spec):
+        spec["check_cases"].append("cuts the call of  at the limit")
+
+    def title_from_a_template_with_too_little_text(spec):
+        # Nine characters of its own, one fewer than a template needs.
+        spec["typescript"]["named-real-gateway.test.ts"] += (
+            "it(`${kind} is short`, { skip: !gateway }, () => {});\n"
+        )
+        spec["check_cases"].append("a builder is short")
+
+    def title_differs_where_a_template_has_a_full_stop(spec):
+        # A template's own text is taken as it is written, not as a pattern.
+        spec["typescript"]["named-real-gateway.test.ts"] += (
+            "it(`${kind} ends here.`, { skip: !gateway }, () => {});\n"
+        )
+        spec["check_cases"].append("a builder ends here!")
+
     def check_file_without_a_case(spec):
         del spec["list"]["typescript"]["listed-real-gateway.test.ts"]
         spec["check_files"].append("listed-real-gateway.test.ts")
@@ -578,6 +608,16 @@ def _defects() -> list[tuple[str, callable, str]]:
          'typescript: no file of the gateway check holds a test titled "does the"'),
         ("a TypeScript named case fills only a part of a title template", title_only_part_of_a_template,
          'typescript: no file of the gateway check holds a test titled "cuts the call of a builder"'),
+        ("a TypeScript named case goes on after its title template ends", title_goes_on_after_a_template,
+         'typescript: no file of the gateway check holds a test titled "cuts the call of a builder at the limit and more"'),
+        ("a TypeScript named case fills a placeholder with nothing", title_fills_a_placeholder_with_nothing,
+         'typescript: no file of the gateway check holds a test titled "cuts the call of  at the limit"'),
+        ("a TypeScript named case fills a template with nine characters of its own",
+         title_from_a_template_with_too_little_text,
+         'typescript: no file of the gateway check holds a test titled "a builder is short"'),
+        ("a TypeScript named case differs where its template has a full stop",
+         title_differs_where_a_template_has_a_full_stop,
+         'typescript: no file of the gateway check holds a test titled "a builder ends here!"'),
         ("a file of the check holds none of its cases", check_file_without_a_case,
          "typescript: listed-real-gateway.test.ts is run by the gateway check and holds none of its named cases"),
         ("a file of the check does not exist", check_file_gone, "typescript: absent-real-gateway.test.ts is named"),
@@ -589,12 +629,12 @@ def _defects() -> list[tuple[str, callable, str]]:
     ]
 
 
-def _reported(root: Path) -> tuple[int, str, str]:
-    """What a run of this script does with the tree under `root`: its exit
-    status, what it prints, and what it prints to the error stream. The run
-    is a process of its own, so that the status is the one a caller gets."""
+def _run(*arguments: str) -> tuple[int, str, str]:
+    """What a run of this script with `arguments` does: its exit status,
+    what it prints, and what it prints to the error stream. The run is a
+    process of its own, so that the status is the one a caller gets."""
     run = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve()), "--tree", str(root)],
+        [sys.executable, str(Path(__file__).resolve()), *arguments],
         capture_output=True,
         encoding="utf-8",
         check=False,
@@ -602,8 +642,18 @@ def _reported(root: Path) -> tuple[int, str, str]:
     return run.returncode, run.stdout, run.stderr
 
 
+def _reported(root: Path) -> tuple[int, str, str]:
+    """What a run of this script does with the tree under `root`."""
+    return _run("--tree", str(root))
+
+
 def selftest() -> int:
     failures = []
+    # The status is read from the run, not taken from what the run printed:
+    # a run that ends over an option the script does not have has status 2.
+    status, _, errors = _run("--no-such-option")
+    if status != 2 or not errors:
+        failures.append(f"a run with an option the script does not have: the exit status is {status}")
     with tempfile.TemporaryDirectory(prefix="meta-sdk-gateway-rows-") as scratch:
         root = Path(scratch) / "consistent"
         _write(root, _base())
@@ -613,7 +663,7 @@ def selftest() -> int:
         expected = (
             "Meta SDK gateway rows: python: 7 test files reach a gateway, 1 named with 3 cases, 6 listed "
             "(1 no_gateway_row, 1 own_runner, 4 not_named_yet); typescript: 4 test files reach a gateway, "
-            "1 named with 3 cases, 3 listed (1 no_gateway_row, 1 own_runner, 1 not_named_yet)\n"
+            "1 named with 5 cases, 3 listed (1 no_gateway_row, 1 own_runner, 1 not_named_yet)\n"
         )
         if printed != expected:
             failures.append(f"the consistent tree's summary is {printed!r}")

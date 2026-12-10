@@ -16266,6 +16266,9 @@ mod pending_resumed_run_read_tests;
 #[cfg(test)]
 mod lost_admission_ack_tests;
 
+#[cfg(test)]
+mod admission_refused_at_begin_tests;
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod retained_run_fence_tests;
 

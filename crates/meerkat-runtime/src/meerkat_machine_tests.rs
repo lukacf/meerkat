@@ -40870,6 +40870,9 @@ pub(super) struct RuntimeCommitAtomicityStore {
     /// How long the next input-state batch write that persists the input
     /// takes before it commits.
     admission_delay: std::sync::Mutex<Option<(InputId, Duration)>>,
+    /// The error the next input-state batch write that persists the input
+    /// answers before it writes anything.
+    admission_refusal: std::sync::Mutex<Option<(InputId, crate::store::RuntimeStoreError)>>,
     fail_atomic_apply: AtomicBool,
     unsupported_atomic_machine_lifecycle: AtomicBool,
     fail_commit_machine_lifecycle: AtomicBool,
@@ -40908,6 +40911,7 @@ impl RuntimeCommitAtomicityStore {
             success_boundary_delay: std::sync::Mutex::new(None),
             admission_hold: std::sync::Mutex::new(None),
             admission_delay: std::sync::Mutex::new(None),
+            admission_refusal: std::sync::Mutex::new(None),
             fail_atomic_apply: AtomicBool::new(false),
             unsupported_atomic_machine_lifecycle: AtomicBool::new(false),
             fail_commit_machine_lifecycle: AtomicBool::new(false),
@@ -41093,6 +41097,19 @@ impl RuntimeCommitAtomicityStore {
             .admission_delay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((input_id.clone(), delay));
+    }
+
+    /// Make the next input-state batch write that persists `input_id` (its
+    /// admission) answer `error` and write nothing.
+    pub(super) fn refuse_next_admission_commit(
+        &self,
+        input_id: &InputId,
+        error: crate::store::RuntimeStoreError,
+    ) {
+        *self
+            .admission_refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((input_id.clone(), error));
     }
 
     fn arm_block_initialize_ops_after_selection(&self, entered: Arc<Notify>, release: Arc<Notify>) {
@@ -41482,6 +41499,23 @@ impl RuntimeStore for RuntimeCommitAtomicityStore {
                 .iter()
                 .any(|state| &state.as_stored().state.input_id == input_id)
         };
+        let refusal = {
+            let mut slot = self
+                .admission_refusal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot
+                .as_ref()
+                .is_some_and(|(input_id, _)| persists(input_id))
+            {
+                slot.take().map(|(_, error)| error)
+            } else {
+                None
+            }
+        };
+        if let Some(error) = refusal {
+            return Err(error);
+        }
         let delay = {
             let mut slot = self
                 .admission_delay

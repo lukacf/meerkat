@@ -254,3 +254,32 @@ def test_the_stop_reason_list_equals_the_generated_vocabulary():
     from meerkat.client import _WIRE_STOP_REASONS
 
     assert set(_WIRE_STOP_REASONS) == get_args_flat(generated.WireStopReason)
+
+
+def test_an_unknown_block_type_is_still_refused():
+    # The closed block-type rule is kept: only values the generated union
+    # names pass; an unknown inner variant of a known block is a different rule.
+    from meerkat.errors import MeerkatError
+
+    row = _fork_notice_row()
+    row['blocks'][0]['type'] = 'a_block_from_a_later_release'
+    with pytest.raises(MeerkatError) as raised:
+        MeerkatClient._parse_session_message(row)
+    assert raised.value.code == 'INVALID_RESPONSE'
+    assert 'unsupported system-notice block' in str(raised.value)
+
+
+def test_an_unknown_stop_reason_is_still_refused():
+    # stop_reason is optional now, not unchecked.
+    from meerkat.errors import MeerkatError
+
+    row = {
+        'role': 'block_assistant',
+        'created_at': '2026-12-10T18:00:00Z',
+        'blocks': [{'block_type': 'text', 'data': {'text': 'done'}}],
+        'stop_reason': 'a_reason_from_a_later_release',
+    }
+    with pytest.raises(MeerkatError) as raised:
+        MeerkatClient._parse_session_message(row)
+    assert raised.value.code == 'INVALID_RESPONSE'
+    assert 'unsupported stop_reason' in str(raised.value)

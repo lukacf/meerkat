@@ -187,6 +187,30 @@ describe("the history validator's vocabularies equal the generated ones", () => 
     assert.equal(history.messages.length, 1);
   });
 
+  it("an unknown stop reason is still refused", () => {
+    // stop_reason is optional now, not unchecked.
+    assert.throws(
+      () => historyPage({
+        role: "block_assistant",
+        created_at: "2026-12-10T18:00:00Z",
+        blocks: [{ block_type: "text", data: { text: "done" } }],
+        stop_reason: "a_reason_from_a_later_release",
+      }),
+      (error) => error instanceof MeerkatError && /unsupported stop_reason/.test(error.message),
+    );
+  });
+
+  it("an unknown system-notice block type is still refused", () => {
+    // The closed block-type rule is kept; an unknown inner variant of a known
+    // block is a different rule.
+    const row = forkNoticeRow();
+    row.blocks[0].type = "a_block_from_a_later_release";
+    assert.throws(
+      () => historyPage(row),
+      (error) => error instanceof MeerkatError && /unsupported type/.test(error.message),
+    );
+  });
+
   it("every generated comms direction is accepted and no other", () => {
     const directions = generatedUnion("SystemNoticeDirection").map((literal) => JSON.parse(literal));
     const refusedFor = (direction) => {

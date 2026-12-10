@@ -261,6 +261,29 @@ describe("parseStatusResult", () => {
     assert.equal(typeof result, "object");
     assert.ok(Object.keys(result).length > 0);
   });
+
+  it("carries the members whose wake is being retried, each with its kind", () => {
+    const result = parseStatusResult({
+      contract_version: "0.9.23",
+      running: true,
+      loaded_modules: [],
+      retrying_members: [
+        { member_id: "team:a", kind: "resume_gate_unavailable" },
+        { member_id: "team:b", kind: "a_kind_of_a_later_gateway" },
+      ],
+    });
+    assert.deepEqual(result.retryingMembers, [
+      { memberId: "team:a", kind: "resume_gate_unavailable" },
+      { memberId: "team:b", kind: "a_kind_of_a_later_gateway" },
+    ]);
+  });
+
+  it("names no retrying members where the gateway names none", () => {
+    const absent = parseStatusResult({ running: true });
+    assert.equal("retryingMembers" in absent, false);
+    const malformed = parseStatusResult({ running: true, retrying_members: "team:a" });
+    assert.equal("retryingMembers" in malformed, false);
+  });
 });
 
 // ---------------------------------------------------------------------------

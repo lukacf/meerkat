@@ -267,6 +267,45 @@ impl HostPreparationCause {
     }
 }
 
+/// Why the last wake of an identity's member ended retryable
+/// ([`IdentityEntryView::wake_retrying`]): the wake left the member Dormant,
+/// not Broken, and a later wake takes it up again.
+///
+/// MobMachine's own state holds the generated machine enum of the same name
+/// and variants (`machines::mob_machine::MemberWakeRetryableKind`); this type
+/// is its public projection, which a new machine variant extends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MemberWakeRetryableKind {
+    /// The member's session could not be restored or created for now: its
+    /// store, its runtime authority, its hosting claim or its provider
+    /// credential could not be had, work was still in flight on the session,
+    /// or the session service had no place under its limit.
+    ResumeGateUnavailable,
+    /// Another holder has the member's hosting claim.
+    HostingClaimHeld,
+    /// The wake, or the readiness step of a member held for its readiness,
+    /// outlasted its bound.
+    WakeTimedOut,
+    /// The host's build preparer asked to retry the member's build
+    /// preparation.
+    BuildPreparationRefused,
+}
+
+impl MemberWakeRetryableKind {
+    pub(crate) fn from_machine(kind: mob_dsl::MemberWakeRetryableKind) -> Self {
+        match kind {
+            mob_dsl::MemberWakeRetryableKind::ResumeGateUnavailable => Self::ResumeGateUnavailable,
+            mob_dsl::MemberWakeRetryableKind::HostingClaimHeld => Self::HostingClaimHeld,
+            mob_dsl::MemberWakeRetryableKind::WakeTimedOut => Self::WakeTimedOut,
+            mob_dsl::MemberWakeRetryableKind::BuildPreparationRefused => {
+                Self::BuildPreparationRefused
+            }
+        }
+    }
+}
+
 /// Why a member's retirement started, when its journal row records it
 /// ([`MemberLifecycleEvent::RetirementStarted`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -431,6 +470,15 @@ pub struct IdentityEntryView {
     /// identity's unarchive, and a declared entry's next seat, revive it on
     /// that session.
     pub archived_session: Option<SessionId>,
+    /// Why the last wake of the identity's member ended retryable, while
+    /// the member has not become live, been recorded Broken or ended its
+    /// seat since: the member is Dormant, or being woken again, and it
+    /// serves nothing until a wake of it ends live. The mob takes the wake
+    /// up again itself: its retry timer wakes a member that owes boot work,
+    /// and a delivery wakes any other. `None` once a wake ends live, and for
+    /// a member whose wakes never ended retryable. Kept in this process
+    /// only: a mob built again starts with none.
+    pub wake_retrying: Option<MemberWakeRetryableKind>,
 }
 
 /// A worker member: a member whose identity is not an entry.
@@ -1282,6 +1330,11 @@ fn entry_view(
                     identity.0
                 ))
             })?,
+        wake_retrying: state
+            .member_wake_retrying
+            .get(identity)
+            .copied()
+            .map(MemberWakeRetryableKind::from_machine),
     })
 }
 
@@ -2326,6 +2379,66 @@ mod tests {
             identity_entry_read(&state, &AgentIdentity::from("nobody")),
             Ok(IdentityEntryRead::NotAnEntry { worker: None })
         ));
+    }
+
+    /// An entry reads the kind of the retryable failure its member's last
+    /// wake ended with, one public kind for each machine kind and each under
+    /// its own token, and reads none where the machine holds none.
+    #[test]
+    fn an_entry_reads_why_its_members_last_wake_ended_retryable() {
+        for (machine, public, token) in [
+            (
+                mob_dsl::MemberWakeRetryableKind::ResumeGateUnavailable,
+                MemberWakeRetryableKind::ResumeGateUnavailable,
+                "resume_gate_unavailable",
+            ),
+            (
+                mob_dsl::MemberWakeRetryableKind::HostingClaimHeld,
+                MemberWakeRetryableKind::HostingClaimHeld,
+                "hosting_claim_held",
+            ),
+            (
+                mob_dsl::MemberWakeRetryableKind::WakeTimedOut,
+                MemberWakeRetryableKind::WakeTimedOut,
+                "wake_timed_out",
+            ),
+            (
+                mob_dsl::MemberWakeRetryableKind::BuildPreparationRefused,
+                MemberWakeRetryableKind::BuildPreparationRefused,
+                "build_preparation_refused",
+            ),
+        ] {
+            let mut state = mob_dsl::MobMachineState::default();
+            seat(&mut state, "retrying", true);
+            seat(&mut state, "steady", true);
+            state
+                .member_wake_retrying
+                .insert(mob_dsl::AgentIdentity::from("retrying"), machine);
+            let page =
+                identity_entry_page(&state, None, IDENTITY_ENTRY_PAGE_MAX).expect("the page");
+            assert_eq!(
+                page.entries
+                    .iter()
+                    .map(|entry| (entry.identity.as_str().to_string(), entry.wake_retrying))
+                    .collect::<Vec<_>>(),
+                vec![
+                    ("retrying".to_string(), Some(public)),
+                    ("steady".to_string(), None),
+                ],
+                "{machine:?}"
+            );
+            assert!(
+                matches!(
+                    identity_entry_read(&state, &AgentIdentity::from("retrying")),
+                    Ok(IdentityEntryRead::Entry(entry)) if entry.wake_retrying == Some(public)
+                ),
+                "{machine:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(public).expect("the kind serializes"),
+                serde_json::json!(token)
+            );
+        }
     }
 
     /// A machine fact the reads need that is missing is a defect, answered

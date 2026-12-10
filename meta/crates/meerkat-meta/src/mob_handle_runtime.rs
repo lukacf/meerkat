@@ -471,6 +471,55 @@ pub(crate) async fn broken_member_facts_of(handle: &MobHandle) -> Vec<BrokenMemb
         .collect()
 }
 
+/// A member whose last wake ended with a retryable failure and that has not
+/// come up since, as the gateway's init result and `meta/status` name it:
+/// the member is not broken and serves nothing yet, and Core wakes it again
+/// itself. `kind` is MobMachine's kind of that failure, never its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetryingMember {
+    pub(crate) member: meerkat_mob::AgentIdentity,
+    pub(crate) kind: meerkat_mob::MemberWakeRetryableKind,
+}
+
+/// The agents of `handle`'s mob whose last wake ended retryable and that
+/// have not come up since ([`meerkat_mob::IdentityEntryView::wake_retrying`]),
+/// in identity order.
+///
+/// Read from the machine state the mob's actor last published, a page of
+/// Core's identity entries at a time: the read builds no member, wakes none,
+/// reads no store and never waits on the mob actor. A member that is no
+/// identity entry (a worker) is not named.
+///
+/// # Errors
+/// Core's refusal of a page of its entries. The list is then not known: it
+/// is never read as empty or as far as it got.
+pub(crate) fn retrying_members_of(handle: &MobHandle) -> Result<Vec<RetryingMember>, MobError> {
+    let mut members = Vec::new();
+    let mut after: Option<meerkat_mob::AgentIdentity> = None;
+    loop {
+        let page = handle.identity_entries(after.as_ref(), meerkat_mob::IDENTITY_ENTRY_PAGE_MAX)?;
+        members.extend(page.entries.into_iter().filter_map(|entry| {
+            entry.wake_retrying.map(|kind| RetryingMember {
+                member: entry.identity,
+                kind,
+            })
+        }));
+        match page.next {
+            None => return Ok(members),
+            Some(next) if after.as_ref().is_none_or(|current| &next > current) => {
+                after = Some(next);
+            }
+            Some(_) => {
+                return Err(MobError::Internal(format!(
+                    "the identity entries of mob '{}' returned a cursor that does not advance \
+                     while the members whose wake is being retried were read",
+                    handle.mob_id()
+                )));
+            }
+        }
+    }
+}
+
 /// An agent whose record this build cannot read, as the gateway's init
 /// result and `meta/status` name it. Core holds the name reserved: no new
 /// agent takes it, and nothing is spawned or seated under it. An agent that

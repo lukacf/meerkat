@@ -123,6 +123,29 @@ def _storage_summary_from(data: dict[str, Any]) -> StorageSummary | None:
 
 
 @dataclass(frozen=True)
+class RetryingMember:
+    """A member whose last wake ended with a retryable failure and that has
+    not come up since.
+
+    Such a member is not broken. It serves nothing until a wake of it ends
+    live, and the runtime wakes it again itself. ``kind`` is the kind of
+    that failure, never its text: ``resume_gate_unavailable``,
+    ``hosting_claim_held``, ``wake_timed_out`` or
+    ``build_preparation_refused``. A later gateway may name another kind.
+    """
+
+    member_id: str
+    kind: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RetryingMember:
+        return cls(
+            member_id=str(data.get("member_id", "")),
+            kind=str(data.get("kind", "")),
+        )
+
+
+@dataclass(frozen=True)
 class StatusResult:
     contract_version: str
     running: bool
@@ -131,10 +154,14 @@ class StatusResult:
     # ``None`` when mob announcements are disabled, their store could not be
     # read, or the gateway predates the object.
     mob_announcements: MobAnnouncementsStatus | None = None
+    # The members whose wake is being retried (``retrying_members``). Empty
+    # when there is none, and for a gateway that predates the list.
+    retrying_members: list[RetryingMember] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> StatusResult:
         announcements = data.get("mob_announcements")
+        retrying = data.get("retrying_members")
         return cls(
             contract_version=data["contract_version"],
             running=data["running"],
@@ -143,6 +170,13 @@ class StatusResult:
             mob_announcements=MobAnnouncementsStatus.from_dict(announcements)
             if isinstance(announcements, dict)
             else None,
+            retrying_members=[
+                RetryingMember.from_dict(entry)
+                for entry in retrying
+                if isinstance(entry, dict)
+            ]
+            if isinstance(retrying, list)
+            else [],
         )
 
 

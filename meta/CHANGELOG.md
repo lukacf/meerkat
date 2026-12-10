@@ -83,6 +83,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   notifications since Meta 0.9.0; an older gateway that answers `meta/init`
   once never calls the handler.
 
+- `meta/status` and the gateway's init result name the members whose last
+  wake ended for a cause that clears on its own and that have not come up
+  since: `retrying_members`, each entry with `member_id` and `kind`
+  (`resume_gate_unavailable`, `wake_timed_out`, `build_preparation_refused`;
+  `hosting_claim_held` is reserved). Such a member is not broken and was
+  listed nowhere: it read as dormant, and the cause was in Core's warning
+  in the log alone. The field is present only when there is such a member,
+  so a result that names none has the keys it had; when Core cannot list
+  its entries the result carries `retrying_members_error` and no list. The
+  entry goes when a wake of the member ends live, when the member is
+  recorded broken or when it is retired, and a new process starts without
+  it. The gateway also logs one warning at ready with the count and up to
+  eight names. An entry carries the kind and never the failure's text.
+  Python SDK: `StatusResult.retrying_members`, a list of the new
+  `RetryingMember` (`member_id`, `kind`), empty when the gateway names
+  none. TypeScript SDK: `StatusResult.retryingMembers`, optional, of the
+  new `RetryingMember` (`memberId`, `kind`). A delivery refused for the
+  session limit (`-32052`) is the plainest case: the member is named until
+  its next wake ends live. Shown by rows over the real gateway for the
+  status read; the init result writes the list through the same function,
+  which a unit row holds, and no row holds a member retrying at ready. See
+  "`retrying_members`" under `meta/status` in `docs/api/rpc.mdx`.
+
 - **A host can switch Meerkat's near-compaction notice off for its
   members.** A member whose context nears a compaction is told once, by a
   system notice that names `memory_handover`. A host that asks its agents

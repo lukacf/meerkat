@@ -57,6 +57,7 @@ function runGatewayCases() {
       "tests/agent-memory-real-smoke.test.ts", "tests/work-orders-real-gateway.test.ts",
       "tests/decision-presentations-real-gateway.test.ts",
       "tests/question-opens-while-host-is-connected-real-gateway.test.ts",
+      "tests/workgraph-finish-by-real-gateway.test.ts",
     ], {
       cwd: sdk, encoding: "utf8",
       env: { ...env, HOME: home, USERPROFILE: home, TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot },
@@ -84,6 +85,10 @@ function runGatewayCases() {
     "a typed presentation that shows nothing is refused incomplete by the gateway",
     "the typed value rules are the gateway's own and no stricter",
     "is noticed, read and answered by the host, and the agent receives the answer",
+    "a gateway value that names no executable file fails by name",
+    "is created, read, set and cleared",
+    "holds back neither the create nor a claim when it has passed",
+    "reads the same after a restart on the same state directory",
   ];
   // Match TAP results, not '# Subtest:' headings. A skipped suite, a TODO or
   // a repeated result must not produce a pass receipt, even on exit zero.

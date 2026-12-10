@@ -79,10 +79,6 @@
     "terminal-usage-real-gateway.test.ts": {
       "class": "not_named_yet",
       "reason": "Needs only a built gateway."
-    },
-    "workgraph-finish-by-real-gateway.test.ts": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
     }
   }
 }

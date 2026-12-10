@@ -228,6 +228,23 @@ them.
   the rescheduled companion, and failed checks retain exact inputs for
   reproduction.
 
+- A model call does less work over the whole transcript, so the fixed cost
+  of a turn grows more slowly with a session's history. Before each model
+  call the agent made the model's view of the transcript twice, once for
+  the request and once for the compaction check, which only measured it;
+  each view copied every row twice; and every publication of the tool
+  application observations (`ToolApplicationObservationReader`) walked
+  every row twice. Now the compaction check reads the measures taken where
+  the request is composed, from the same view, and makes a view of its own
+  only when the session changed in between or when it compacts; a view
+  copies each row once; and the observations are walked once per transcript
+  they are published from, and not again while the transcript is unchanged.
+  For one model call with a compaction check that is one copy of every row
+  where there were four, and one walk of the observations where there were
+  four. The request sent to the model, the measures a
+  `Compactor` is given and the observations a host reads are the same byte
+  for byte, and no public type or signature changes.
+
 - `meerkat-runtime`: mark the recovery fault-injection types
   `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
   These internal test-support helpers were introduced on main by #3526 and are

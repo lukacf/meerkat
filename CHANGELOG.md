@@ -324,9 +324,8 @@ them.
   through a route built then (see Changed). A registration the session has
   by then is told the job's end. If the session still has none, the
   delivery is acknowledged as any delivery for a session without a
-  registration is, and the wait in its stored operations row is left
-  running. The two removals are in the source since 0.9.0 (the archive's)
-  and 0.9.6 (the settlement's).
+  registration is. The two removals are in the source since 0.9.0 (the
+  archive's) and 0.9.6 (the settlement's).
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.

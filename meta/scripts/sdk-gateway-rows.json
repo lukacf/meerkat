@@ -108,6 +108,10 @@
       "class": "not_named_yet",
       "reason": "Needs only a built gateway."
     },
+    "init-protocol.test.ts": {
+      "class": "not_named_yet",
+      "reason": "One row, \"is handed a real gateway's phases, storage first and serve last\", starts a built gateway and needs nothing else; the other rows start none. It is not named yet."
+    },
     "mob-announcements.test.ts": {
       "class": "not_named_yet",
       "reason": "One row, announcement_sources_round_trip, starts a built gateway and needs nothing else; the other rows start none."

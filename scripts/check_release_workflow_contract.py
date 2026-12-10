@@ -201,7 +201,8 @@ class Step:
     def raw_with(self, name: str) -> str:
         """The `with.<name>` block scalar (a github-script `script`) as the
         action receives it, relative indentation and blank lines kept; empty
-        when the step has none."""
+        when the step has none. The input's name is taken in any case, as
+        the runner takes it."""
         for index, line in enumerate(self.lines):
             match = KEY_LINE.match(line)
             if not (match and len(match.group(1)) == 8 and match.group(2) == "with"):
@@ -211,7 +212,7 @@ class Step:
                 if inner.strip() and _indent(inner) <= 8:
                     break
                 key = KEY_LINE.match(inner)
-                if not (key and len(key.group(1)) == 10 and key.group(2) == name):
+                if not (key and len(key.group(1)) == 10 and key.group(2).lower() == name):
                     continue
                 if not re.fullmatch(r"\s*\|[+-]?\s*", key.group(3)):
                     return ""
@@ -230,7 +231,12 @@ class Step:
         return self.nested("env")
 
     def nested(self, name: str) -> dict[str, str]:
-        """The step's `<name>:` mapping (`env`, `with`), values unquoted."""
+        """The step's `<name>:` mapping (`env`, `with`), values unquoted.
+
+        An input's name under `with` is given in lower case: the runner
+        hands an action its inputs by their names in upper case, so `Files`
+        is the input `files`, and a check that asks for `files` must find
+        it. Names under `env` keep their case, as the shell keeps it."""
         for index, line in enumerate(self.lines):
             match = KEY_LINE.match(line)
             if match and len(match.group(1)) == 8 and match.group(2) == name:
@@ -240,7 +246,7 @@ class Step:
                         break
                     nested.append(candidate)
                 return {
-                    key: value.strip().strip("'\"")
+                    (key.lower() if name == "with" else key): value.strip().strip("'\"")
                     for key, value in parse_mapping(nested, 10).items()
                 }
         return {}
@@ -337,6 +343,7 @@ def _steps_region_faults(region: list[tuple[int, str]], dash: int, where: str) -
     seen_step = False
     mapping_open: str | None = None
     nested_seen = False
+    inputs: set[str] = set()
     for number, line in region:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -363,6 +370,7 @@ def _steps_region_faults(region: list[tuple[int, str]], dash: int, where: str) -
             if key in STEP_MAPPINGS:
                 if _value_is_block(value):
                     mapping_open = key
+                    inputs = set()
                 else:
                     unread(number, line, f"`{key}` is written as a block, one key to a line")
         elif not seen_step or indent < keys:
@@ -375,11 +383,14 @@ def _steps_region_faults(region: list[tuple[int, str]], dash: int, where: str) -
                     unread(number, line, "a key of `with` or `env` is written `<key>:`, unquoted and with no space before the colon")
                 elif _key_value_fault(match.group(3)):
                     unread(number, line, _key_value_fault(match.group(3)) or "")
-                elif mapping_open == "with" and match.group(2) != match.group(2).lower():
-                    # The runner hands an action its inputs under their names
-                    # in upper case, so `Files` is the input `files`; the
-                    # checks read the name as it is written.
-                    unread(number, line, "an input under `with` is named in lower case, the form the checks read it in")
+                elif mapping_open == "with":
+                    # The runner takes an input's name in any case, and the
+                    # checks read it so (Step.nested): two spellings of one
+                    # name are one input, and which the action gets is not
+                    # for a check to guess.
+                    if match.group(2).lower() in inputs:
+                        unread(number, line, "an input under `with` is named once, and the runner takes its name in any case")
+                    inputs.add(match.group(2).lower())
             elif indent < nested or not nested_seen:
                 unread(number, line, f"the keys of `with` and `env` stand at column {nested}")
     return faults
@@ -5992,8 +6003,9 @@ def check_archive_shape(text: str) -> list[str]:
     mapping, an alias, a step whose dash is followed by more than one space,
     a job whose keys do not stand at column 4, a name under the workflow's
     or a job's `env` in another form or at another column, and an input
-    under `with` that is not in lower case (the runner takes an input's name
-    in any case). YAML and the runner read such a line as the plain form,
+    under `with` that is named twice. The runner takes an input's name in
+    any case, and the checks read it so: `Files` is the release action's
+    `files`. YAML and the runner read such a line as the plain form,
     and a rule that stepped over it would answer for another workflow than
     the one that runs (_unread_workflow_lines, _unread_action_lines).
 

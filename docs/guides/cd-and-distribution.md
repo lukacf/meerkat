@@ -361,9 +361,10 @@ The check reads the workflow by lines, so it refuses a line it cannot read: a
 quoted key, a space before a key's colon, a flow mapping, an alias, a step
 whose dash is followed by more than one space, a job whose keys do not stand
 at column 4, a name under the workflow's or a job's `env` in another form or
-at another column, and an input under `with` that is not in lower case (the
-runner takes an input's name in any case), in `release.yml` and in the
-Windows action's steps. YAML reads `"if": false` as `if: false`; a check that
+at another column, and an input under `with` that is named twice, in
+`release.yml` and in the Windows action's steps. The runner takes an input's
+name in any case, and the check reads it so: `Files` is the release action's
+`files`. YAML reads `"if": false` as `if: false`; a check that
 stepped over that line would pass a read the runner skips. It also holds what
 else could put an unread archive on a release or change what the read runs.
 Where a list of what to refuse kept growing, it holds a list of what is

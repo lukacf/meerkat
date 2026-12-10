@@ -7,6 +7,104 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Python and TypeScript SDKs: a typed `DecisionPresentation` for what a host
+  showed of a durable decision. `MobHandle.decisions_present` /
+  `decisionsPresent` and the `presentation` of a `DecisionAttestation` take
+  it beside the mapping they took before. It is built from named members
+  (the audience, the subject digest, the parts shown, the channel and
+  message references, the time, and the optional part size and link) and is
+  checked when it is built, before anything is sent. A member of the wrong
+  type, an integer outside the range the request carries, a digest that is
+  not `sha256:` and 64 lowercase hex digits, an empty approver id, reviewer,
+  channel reference, message reference or link reference, and a part size
+  of 0 are refused there, in a message that begins with the member at
+  fault. `DecisionPresentation.from_rendering` / `fromRendering` builds the
+  presentation of a rendering that was shown whole from the answer of
+  `decisions_rendering` / `decisionsRendering`, carrying its digest, its
+  part size and its parts over as they are. The remaining rules of a text
+  and everything that depends on the held decision stay with the gateway,
+  which answers as before. A mapping is still accepted in both places and
+  is sent as it is.
+- Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
+  folder, drives a running Forge from the same computer, over SSH too: talk
+  to the guide, accept a plan, install an agent team on this computer and
+  operate it, with text, JSON or JSON Lines output, typed exit codes and
+  digests for approvals. It never takes or shows a secret value. It is in
+  Forge's source tree and in Forge packages built from it; a package built
+  earlier does not have it.
+
+### Changed
+
+- Python and TypeScript SDKs: the declared type of
+  `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
+  the mapping (Python `DecisionPresentation | dict[str, Any] | None`,
+  TypeScript `DecisionPresentation | Record<string, unknown>`). Passing a
+  mapping is unchanged, and nothing changes at run time. Code that reads
+  `presentation` back from a `DecisionAttestation` it built narrows the type
+  first (`isinstance(presentation, DecisionPresentation)` in Python,
+  `presentation instanceof DecisionPresentation` in TypeScript): without
+  that a type checker reports the read of a mapping member.
+
+### Fixed
+
+- The Console names the skill, and says why, when a preloaded skill does not
+  resolve. Its row for a `skill_resolution_failed` event read "Skill
+  resolution failed" with the bare name of the reason (`not_found`, `load`)
+  and never the skill, and a conversation's transcript read "Skill resolution
+  failed." alone. The row now reads `<agent> could not load the skill <name>`
+  with the reason in words: not found in its source, with the source's id;
+  the loader's own message; and words for every other reason the event
+  carries. It reads the same in the activity rail, the logs, the Today story
+  and the transcript. A reason the Console does not know still shows the row
+  and the skill.
+
+### Known issues
+
+- Since 0.9.15 by the code, and confirmed by runs on the published 0.9.21
+  and 0.9.22 gateways: the start that follows a kill of the gateway process
+  leaves a member broken when the member's own profile puts an identity
+  tool behind a grant and the member was in a run when the process was
+  killed. Such a profile names, as a tool of its `tools.grant_gated`, one
+  of `identity_create`, `identity_update`, `identity_archive`,
+  `identity_unarchive`, `identity_remove`, `identity_list`, `identity_get`
+  and `identity_directory`. A model turn is enough for the run: no tool
+  call need be in flight. The start names the member in `broken_members`
+  (the result of `meta/init`, and `meta/status`), `meta/status_identity`
+  gives its state as `broken`, and the start's warning that it left members
+  broken counts and names it, without the reason. The member's `error`
+  reads `failed to restore durable session '<id>': session error: agent
+  error: scoped tool grant gate refused: 'identity_archive' is
+  grant-gated, ...`, with a gated identity tool as the name. While that
+  process runs, `meta/send` to the member is refused with the same text. To
+  bring the member back, stop the gateway normally (`meta/shutdown`) and
+  start it again within fifteen minutes, the time a normal stop keeps a
+  turn for. That start lists no broken member and resumes the run the
+  member was in, with nothing sent to the member. A later start lists no
+  broken member either, but ends the run instead of resuming it (run at
+  sixteen minutes): the member is built at its next message, and its model
+  is told that the run was interrupted and its input not queued again. Do
+  not reload the member before the stop: `meta/reload_member` is refused
+  with the same text and ends the run in the same way. Do not retire,
+  respawn or reset the member either. A member without a grant gate is not
+  affected, and neither is a start that follows a normal stop. The 0.9.22
+  notes do not name this. The repair is planned.
+- A gate that names a tool of the host's agent customizer is affected more
+  widely: a member in a run at any stop, a normal one included, is broken
+  at the next start and at the starts after it. Its `error` in
+  `broken_members` ends `scoped tool grant gate refused: '<tool>' is
+  grant-gated, but no tool source of this build provides it`. Until it is
+  repaired, either give the tool from the host's session builder
+  (`callback/build_agent`) in place of its agent customizer, which brings
+  the member back at the next start with the gate holding throughout, or
+  declare the mob definition without the gate entry (a one-shot mob
+  definition update) and start: that brings the member back and its run
+  goes on, but the tool is open while the entry is out; declare the entry
+  again at a start that finds the member idle. A normal stop and start
+  alone does not help. This stands on runs of a gateway built from the
+  0.9.22 tag, after a normal stop. The repair is planned.
+
 ## [0.9.22] - 2026-12-10
 
 ### Breaking
@@ -2844,10 +2942,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     it, and without it none of them starts.
   - The first start after the upgrade finds no records, since an earlier
     release's stdio gateway wrote none. It stops nothing, and a command
-    that was in flight when the earlier release was killed is run again at
-    that start, as before. From then on a start after a kill stops what the
-    killed gateway's members left running, with SIGKILL and no earlier
-    signal: nothing may rely on such a process outliving its gateway.
+    that was in flight when the earlier release was killed is run again
+    when its member's run is resumed, as before. That is this start for a
+    member this start builds. For a member this start leaves broken (a
+    known issue found after this release: a member that puts an identity
+    tool behind a grant and was in a run at the kill), it is the start that
+    builds the member, after a normal stop. From then on a start after a
+    kill stops what the killed gateway's members left running, with SIGKILL
+    and no earlier signal: nothing may rely on such a process outliving its
+    gateway.
   - A member's agent is not built while one of that member's records cannot
     be settled. An image or a platform can cause three of the cases: a
     kernel or a seccomp profile without `pidfd_open` (Linux before 5.3), a

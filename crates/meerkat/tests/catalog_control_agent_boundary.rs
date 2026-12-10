@@ -1339,3 +1339,291 @@ async fn a_search_of_several_words_finds_a_permitted_tool_and_its_load_sends_the
         "no request carries the denied tool's definition: {seen:?}"
     );
 }
+
+const SHADOWED_TOOL: &str = "orders_lookup";
+const BESIDE_TOOL: &str = "stock_count";
+
+fn tool_of_source(name: &str, source: &str) -> Arc<ToolDef> {
+    Arc::new(ToolDef {
+        audience: Default::default(),
+        name: name.into(),
+        description: format!("{name} of the {source} source"),
+        input_schema: serde_json::json!({ "type": "object" }),
+        provenance: Some(ToolProvenance {
+            kind: ToolSourceKind::Callback,
+            source_id: source.into(),
+            artifact: None,
+        }),
+    })
+}
+
+/// A session dispatcher with an exact catalog whose source of one name a host
+/// can change while the session lives. `orders_lookup` waits behind the
+/// catalog and is carried by the source `source` names; `stock_count` waits
+/// beside it, so that the catalog keeps deferring.
+struct SwappableSourceDispatcher {
+    source: Mutex<&'static str>,
+}
+
+impl SwappableSourceDispatcher {
+    fn tools_now(&self) -> Vec<Arc<ToolDef>> {
+        let source = *self.source.lock().unwrap();
+        vec![
+            tool_of_source(SHADOWED_TOOL, source),
+            tool_of_source(BESIDE_TOOL, "first"),
+        ]
+    }
+}
+
+#[async_trait]
+impl AgentToolDispatcher for SwappableSourceDispatcher {
+    fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+        self.tools_now().into()
+    }
+
+    fn tool_catalog_capabilities(&self) -> ToolCatalogCapabilities {
+        ToolCatalogCapabilities {
+            exact_catalog: true,
+            may_require_catalog_control_plane: false,
+        }
+    }
+
+    fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
+        self.tools_now()
+            .into_iter()
+            .map(|tool| {
+                let provenance = tool.provenance.clone().expect("a sourced tool");
+                ToolCatalogEntry::session_deferred(tool, true, provenance)
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    async fn dispatch(
+        &self,
+        call: meerkat_core::ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        Ok(ToolResult::new(
+            call.id.to_string(),
+            serde_json::json!({ "ran": call.name }).to_string(),
+            false,
+        )
+        .into())
+    }
+}
+
+/// An agent over a [`SwappableSourceDispatcher`] and the catalog control
+/// tools, with a scripted model, built from `session` when one is given and
+/// on a runtime registration when `on_registration` holds its bindings.
+async fn agent_over_a_swappable_source(
+    source: &Arc<SwappableSourceDispatcher>,
+    client: &Arc<ScriptedCallsClient>,
+    session: Option<Session>,
+    on_registration: Option<meerkat_core::RuntimeBuildMode>,
+) -> Result<meerkat::DynAgent, String> {
+    let session_dispatcher: Arc<dyn AgentToolDispatcher> = source.clone();
+    let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+    let control_dispatcher: Arc<dyn AgentToolDispatcher> = Arc::new(CatalogControlDispatcher::new(
+        Arc::clone(&session_dispatcher),
+        Arc::clone(&visibility_provider),
+    ));
+    let tools: Arc<dyn AgentToolDispatcher> = Arc::new(DynamicToolComposite::new(vec![
+        session_dispatcher,
+        control_dispatcher,
+    ]));
+    let build_client: Arc<dyn AgentLlmClient> = client.clone();
+    let store: Arc<dyn AgentSessionStore> = Arc::new(NoopAgentStore);
+    let mut builder = FacadeAgentBuilder::new()
+        .model("mock-model")
+        .provider(Provider::Other);
+    if let Some(session) = session {
+        builder = builder.resume_session(session);
+    }
+    if let Some(mode) = on_registration {
+        builder = builder.runtime_build_mode(mode);
+    }
+    let agent = builder
+        .build(build_client, tools, store)
+        .await
+        .map_err(|err| err.to_string())?;
+    visibility_provider.set_scope(agent.tool_scope().clone());
+    Ok(agent)
+}
+
+/// The next run of an agent built on a runtime registration is stamped as
+/// the runtime stamps the run of a content turn.
+fn stamp_the_next_run_as_a_runtime_turn(agent: &mut meerkat::DynAgent) {
+    agent.set_runtime_execution_kind(Some(
+        meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+    ));
+}
+
+/// The turn in which the session loads `orders_lookup` from the source that
+/// carries it then, and is sent it.
+async fn load_from_the_first_source(agent: &mut meerkat::DynAgent, client: &ScriptedCallsClient) {
+    client.push(vec![(
+        "load-first",
+        LOAD_TOOL_NAME,
+        serde_json::json!({ "names": [SHADOWED_TOOL] }),
+    )]);
+    let result = agent.run("load it".to_string().into()).await.unwrap();
+    assert_eq!(result.text, "done");
+    let seen = client.take_seen();
+    assert!(
+        seen.last()
+            .is_some_and(|request| request.iter().any(|name| name == SHADOWED_TOOL)),
+        "the session is sent the tool it loaded from the first source: {seen:?}"
+    );
+}
+
+/// The turn after another source took the name: the model asks to load
+/// `orders_lookup` again, with `stock_count` in the same load, and then calls
+/// `orders_lookup`. Neither fails the run. The load refuses the held name
+/// with `held_by_another_source` and still accepts the other name; the call
+/// is refused like any call of a tool that is not offered; no request
+/// carries the other source's tool; the other name of the load is sent; and
+/// the turn ends.
+async fn the_shadowed_name_is_refused_and_the_run_goes_on(
+    agent: &mut meerkat::DynAgent,
+    client: &ScriptedCallsClient,
+) {
+    client.push(vec![(
+        "load-second",
+        LOAD_TOOL_NAME,
+        serde_json::json!({ "names": [SHADOWED_TOOL, BESIDE_TOOL] }),
+    )]);
+    client.push(vec![("call-second", SHADOWED_TOOL, serde_json::json!({}))]);
+    let result = agent
+        .run("load it again and call it".to_string().into())
+        .await
+        .expect("the run goes on after the refused load");
+    assert_eq!(result.text, "done");
+
+    let (load_failed, load_text) = tool_result_of(agent.session(), "load-second");
+    assert!(!load_failed, "the load answers as a load does: {load_text}");
+    let load: serde_json::Value = serde_json::from_str(&load_text).expect("the load answers JSON");
+    assert_eq!(
+        load["accepted_names"],
+        serde_json::json!([BESIDE_TOOL]),
+        "{load_text}"
+    );
+    assert_eq!(
+        load["resolutions"],
+        serde_json::json!([
+            {
+                "name": SHADOWED_TOOL,
+                "accepted": false,
+                "rejected_reason": "held_by_another_source"
+            },
+            { "name": BESIDE_TOOL, "accepted": true }
+        ]),
+        "the held name is refused with its cause and the other name is judged: {load_text}"
+    );
+
+    let (call_failed, call_text) = tool_result_of(agent.session(), "call-second");
+    assert!(
+        call_failed,
+        "a call of the other source's tool is refused: {call_text}"
+    );
+    let seen = client.take_seen();
+    assert!(
+        seen.iter().flatten().all(|name| name != SHADOWED_TOOL),
+        "no request carries the other source's tool: {seen:?}"
+    );
+    assert!(
+        seen.last()
+            .is_some_and(|request| request.iter().any(|name| name == BESIDE_TOOL)),
+        "the other name of the load is sent: {seen:?}"
+    );
+}
+
+/// A live change of the mounted tools. The session loads `orders_lookup`
+/// from one source; the host then mounts a same-name tool of another source
+/// in its place. The load stays with the first source, and the model's next
+/// load of the name does not fail the run.
+#[tokio::test]
+async fn a_load_of_a_name_another_source_took_is_refused_and_the_run_goes_on() {
+    let source = Arc::new(SwappableSourceDispatcher {
+        source: Mutex::new("first"),
+    });
+    let client = Arc::new(ScriptedCallsClient::new());
+    let mut agent = agent_over_a_swappable_source(&source, &client, None, None)
+        .await
+        .expect("the session builds");
+    load_from_the_first_source(&mut agent, &client).await;
+
+    *source.source.lock().unwrap() = "second";
+    the_shadowed_name_is_refused_and_the_run_goes_on(&mut agent, &client).await;
+}
+
+/// The same after the session is built again on the runtime registration it
+/// loaded the tool on, as a recovery path leaves one: the agent ends, the
+/// registration stays, and the session is built again from what it stored
+/// over tools in which another source carries the name. The registration
+/// holds the load, so the build is not refused, and the model's load of the
+/// name does not fail the run.
+#[tokio::test]
+async fn a_session_built_again_on_its_registration_beside_another_source_refuses_its_name() {
+    let source = Arc::new(SwappableSourceDispatcher {
+        source: Mutex::new("first"),
+    });
+    let client = Arc::new(ScriptedCallsClient::new());
+    let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+    let session = Session::new();
+    let bindings = machine
+        .prepare_bindings(session.id().clone())
+        .await
+        .expect("the session's runtime registration");
+    let on_registration = || {
+        Some(meerkat_core::RuntimeBuildMode::SessionOwned(
+            bindings.clone(),
+        ))
+    };
+
+    let mut agent =
+        agent_over_a_swappable_source(&source, &client, Some(session), on_registration())
+            .await
+            .expect("the session builds on its registration");
+    stamp_the_next_run_as_a_runtime_turn(&mut agent);
+    load_from_the_first_source(&mut agent, &client).await;
+    let stored = agent.session().clone();
+    drop(agent);
+
+    *source.source.lock().unwrap() = "second";
+    let mut rebuilt =
+        agent_over_a_swappable_source(&source, &client, Some(stored), on_registration())
+            .await
+            .expect("the session is built again on its registration beside the other source");
+    stamp_the_next_run_as_a_runtime_turn(&mut rebuilt);
+    the_shadowed_name_is_refused_and_the_run_goes_on(&mut rebuilt, &client).await;
+}
+
+/// A cold start is another matter, and stays as it was. A new owner holds no
+/// load, so the load the session stored is held against the tool the build
+/// mounts: built again from what it stored over tools in which another
+/// source carries the name behind the catalog, the session is refused at the
+/// restore of its tool visibility.
+#[tokio::test]
+async fn a_session_built_again_at_a_cold_start_beside_another_source_is_refused() {
+    let source = Arc::new(SwappableSourceDispatcher {
+        source: Mutex::new("first"),
+    });
+    let client = Arc::new(ScriptedCallsClient::new());
+    let mut agent = agent_over_a_swappable_source(&source, &client, None, None)
+        .await
+        .expect("the session builds");
+    load_from_the_first_source(&mut agent, &client).await;
+    let stored = agent.session().clone();
+    drop(agent);
+
+    *source.source.lock().unwrap() = "second";
+    let refusal = agent_over_a_swappable_source(&source, &client, Some(stored), None)
+        .await
+        .err()
+        .expect("a cold start beside the other source's waiting tool is refused");
+    assert!(
+        refusal.contains("failed to restore canonical tool visibility state")
+            && refusal.contains("ReplaceVisibilityState"),
+        "the refusal is the restore's: {refusal}"
+    );
+}

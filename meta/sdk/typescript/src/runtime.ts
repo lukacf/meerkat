@@ -28,9 +28,11 @@ import {
 import {
   type DecisionDecideOptions,
   type DecisionListOptions,
+  type DecisionPresentation,
   decisionDecideParams,
   decisionIngressesOption,
   decisionListParams,
+  decisionPresentationWire,
   refuseInsideToolCallback,
 } from "./decisions.js";
 import {
@@ -6125,14 +6127,18 @@ export class MobHandle {
    * Record what the host presenter showed on its channel: the audience, the
    * subject digest, the parts shown, the channel and message references, and
    * the host clock reading `at_ms`.
+   *
+   * `presentation` is a `DecisionPresentation`, which was checked when it was
+   * built, or a record in the gateway's own request shape, which is sent as
+   * it is and read by the gateway alone.
    */
   async decisionsPresent(
     decisionId: string,
-    presentation: Record<string, unknown>,
+    presentation: DecisionPresentation | Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     return (await this._runtime._rpc("meta/decisions/present", {
       decision_id: decisionId,
-      presentation,
+      presentation: decisionPresentationWire(presentation),
     })) as Record<string, unknown>;
   }
 

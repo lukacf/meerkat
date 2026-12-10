@@ -510,6 +510,12 @@ pub struct SpiRuntimeStore {
     /// ([`SegmentedDocuments`]). A runtime's part is read and written under
     /// that runtime's scope lock.
     documents: Arc<SegmentedDocuments>,
+    /// Test support: the calls recorded since
+    /// [`Self::record_calls_for_test`], each by its method's name with
+    /// whether the session's committed view answered it. `None` while no
+    /// row records.
+    #[cfg(any(test, feature = "test-support"))]
+    recorded_calls: Arc<StdMutex<Option<Vec<(&'static str, bool)>>>>,
     /// Test support: the scopes of the mutating calls whose caller waits for
     /// the call's task ([`Self::armed_callers_for_test`]).
     #[cfg(any(test, feature = "test-support"))]
@@ -828,6 +834,8 @@ impl SpiRuntimeStore {
             unfolded_heads: Arc::new(StdMutex::new(unfolded_heads)),
             documents: Arc::new(documents),
             #[cfg(any(test, feature = "test-support"))]
+            recorded_calls: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
             armed_callers: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             armed_park: Arc::default(),
@@ -869,6 +877,46 @@ impl SpiRuntimeStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Test support: start a record of the calls of this store that name
+    /// sessions, each by its method's name with whether the session's
+    /// committed view answered it. A call that takes its scopes, or the
+    /// store's gate whole, is recorded when it starts, so one that waits is
+    /// in the record too. An earlier record is dropped.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_calls_for_test(&self) {
+        *self
+            .recorded_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    }
+
+    /// Test support: the calls recorded since
+    /// [`Self::record_calls_for_test`], in the order they started: each
+    /// method's name, and whether the session's committed view answered it.
+    /// Ends the record.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn recorded_calls_for_test(&self) -> Vec<(&'static str, bool)> {
+        self.recorded_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or_default()
+    }
+
+    /// Test support: add one call to the record, when a row keeps one.
+    #[cfg(any(test, feature = "test-support"))]
+    fn record_call_for_test(&self, name: &'static str, from_committed_view: bool) {
+        if let Some(calls) = self
+            .recorded_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            calls.push((name, from_committed_view));
+        }
     }
 
     /// The realm this store commits through.
@@ -1222,6 +1270,8 @@ impl SpiRuntimeStore {
             unfolded_heads: Arc::clone(&self.unfolded_heads),
             documents: Arc::clone(&self.documents),
             #[cfg(any(test, feature = "test-support"))]
+            recorded_calls: Arc::clone(&self.recorded_calls),
+            #[cfg(any(test, feature = "test-support"))]
             armed_callers: Arc::clone(&self.armed_callers),
             #[cfg(any(test, feature = "test-support"))]
             armed_park: Arc::clone(&self.armed_park),
@@ -1250,6 +1300,8 @@ impl SpiRuntimeStore {
                 error.into_read()
             }
         };
+        #[cfg(any(test, feature = "test-support"))]
+        self.record_call_for_test(holder, false);
         let gate = self.shared_gate().await;
         // The share is with the scopes from here on: a call dropped while it
         // waits below lets it go as a call that ends does.
@@ -1517,15 +1569,25 @@ impl SpiRuntimeStore {
     /// without the session's scope, so they wait for no save of the
     /// session. A realm that lost its fence refuses first, as it refuses
     /// every call. Without a view the read goes on under the scope's lock.
+    /// `name` is the calling method's, as for [`Self::call`].
     fn committed_session(
         &self,
+        name: &'static str,
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<Arc<CommittedSession>>, RuntimeStoreError> {
         self.realm.check_realm().map_err(SpiError::into_read)?;
-        Ok(self
+        let committed = self
             .realm
             .committed_view(&runtime_id_scope(runtime_id))
-            .and_then(|view| view.downcast::<CommittedSession>().ok()))
+            .and_then(|view| view.downcast::<CommittedSession>().ok());
+        // The name serves only the record a row keeps of the store's calls.
+        #[cfg(any(test, feature = "test-support"))]
+        if committed.is_some() {
+            self.record_call_for_test(name, true);
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = name;
+        Ok(committed)
     }
 
     /// Take the gate exclusive for a cross-scope read without holding back
@@ -1555,6 +1617,8 @@ impl SpiRuntimeStore {
     /// is reported when it lasts, with the call inside the gate that has
     /// held a scope longest.
     async fn exclusive_gate(&self, name: &'static str) -> WholeGate {
+        #[cfg(any(test, feature = "test-support"))]
+        self.record_call_for_test(name, false);
         let taken = self.realm.handoff().try_whole(&self.gate, name, || {
             Arc::clone(&self.gate).try_write_owned().ok()
         });
@@ -2337,7 +2401,9 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         &self,
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<WholeBlobStoreAuthority>, RuntimeStoreError> {
-        if let Some(committed) = self.committed_session(runtime_id)? {
+        if let Some(committed) =
+            self.committed_session("load_whole_blob_store_authority", runtime_id)?
+        {
             return Ok(committed.whole_blob_store_authority.clone());
         }
         self.call(
@@ -2356,7 +2422,9 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         &self,
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<RuntimeSessionAuthority>, RuntimeStoreError> {
-        if let Some(committed) = self.committed_session(runtime_id)? {
+        if let Some(committed) =
+            self.committed_session("load_session_boundary_authority", runtime_id)?
+        {
             return Ok(committed.session_boundary_authority.clone());
         }
         self.call(
@@ -2375,7 +2443,9 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         &self,
         runtime_id: &LogicalRuntimeId,
     ) -> Result<RuntimeSessionResumeObservation, RuntimeStoreError> {
-        if let Some(committed) = self.committed_session(runtime_id)? {
+        if let Some(committed) =
+            self.committed_session("load_session_resume_observation", runtime_id)?
+        {
             return Ok(committed.session_resume_observation.clone());
         }
         self.call(
@@ -2410,7 +2480,9 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         &self,
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<crate::store::RuntimeSessionCatalogEntry>, RuntimeStoreError> {
-        if let Some(committed) = self.committed_session(runtime_id)? {
+        if let Some(committed) =
+            self.committed_session("load_runtime_session_catalog_entry", runtime_id)?
+        {
             return Ok(committed.catalog_entry.clone());
         }
         self.call("load_runtime_session_catalog_entry", Mode::ReadPinned, vec![runtime_id_scope(runtime_id)], <InMemoryRuntimeStore as RuntimeSessionAuthorityOps>::load_runtime_session_catalog_entry(&self.memory, runtime_id)).await
@@ -2432,7 +2504,9 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         &self,
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<(Arc<Vec<u8>>, WholeBlobStoreAuthority)>, RuntimeStoreError> {
-        if let Some(committed) = self.committed_session(runtime_id)? {
+        if let Some(committed) =
+            self.committed_session("load_committed_whole_blob_bytes", runtime_id)?
+        {
             return Ok(committed.committed_bytes.clone());
         }
         self.call(
@@ -2451,7 +2525,9 @@ impl RuntimeSessionAuthorityOps for SpiRuntimeStore {
         &self,
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<CommittedWholeBlobSnapshot>, RuntimeStoreError> {
-        if let Some(committed) = self.committed_session(runtime_id)? {
+        if let Some(committed) =
+            self.committed_session("load_committed_whole_blob_snapshot", runtime_id)?
+        {
             // The document is decoded for this answer, as the in-memory
             // store decodes it for each of its own: the view keeps the
             // bytes, not a second transcript.
@@ -3489,7 +3565,7 @@ impl RuntimeStore for SpiRuntimeStore {
         &self,
         runtime_id: &LogicalRuntimeId,
     ) -> Result<MachineLifecycleObservation, RuntimeStoreError> {
-        if let Some(committed) = self.committed_session(runtime_id)? {
+        if let Some(committed) = self.committed_session("observe_machine_lifecycle", runtime_id)? {
             return Ok(committed.machine_lifecycle.clone());
         }
         self.call(
@@ -3551,7 +3627,9 @@ impl RuntimeStore for SpiRuntimeStore {
         &self,
         runtime_id: &LogicalRuntimeId,
     ) -> Result<Option<Vec<u8>>, RuntimeStoreError> {
-        if let Some(committed) = self.committed_session(runtime_id)? {
+        if let Some(committed) =
+            self.committed_session("load_machine_lifecycle_record", runtime_id)?
+        {
             return Ok(committed.machine_lifecycle_record.clone());
         }
         self.call(

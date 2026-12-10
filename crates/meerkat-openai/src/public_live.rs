@@ -10385,6 +10385,120 @@ mod tests {
         );
     }
 
+    /// Whether a delta with words positioned `gap_ms` after the delegated
+    /// words of [`state_with_mid_utterance_delegation`] finishes as a turn
+    /// that continues the delegation.
+    fn continues_after_a_gap_of(gap_ms: f64) -> bool {
+        let mut state = state_with_mid_utterance_delegation("dlg_note");
+        let start_ms = DELEGATED_WORDS_END_MS + gap_ms;
+        state
+            .apply_frame(frame(input_delta_span(
+                " into notes dot md",
+                start_ms,
+                start_ms + 200.0,
+            )))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span(
+                "On it.",
+                start_ms + 400.0,
+                start_ms + 600.0,
+            )))
+            .unwrap();
+        let observations = drain(&mut state);
+        assert_eq!(
+            finished_user_turns(&observations),
+            [" into notes dot md"],
+            "the words finish as a user turn whatever the gap: {observations:?}"
+        );
+        !continuation_markers(&observations).is_empty()
+    }
+
+    /// The bound on the provider's own grid. Positions come in 200 ms
+    /// steps, so the gaps a stream can show around the bound are 2000, 2200
+    /// and 2400 ms: the first two continue the delegation, the third does
+    /// not. A pause in which the user still holds the floor can read
+    /// exactly 2200 ms, which is why that gap must still continue.
+    #[test]
+    fn a_gap_of_the_bound_continues_a_delegation_and_one_step_more_does_not() {
+        assert!(
+            continues_after_a_gap_of(2000.0),
+            "a gap one step below the bound was not reported as continuing the delegation"
+        );
+        assert!(
+            continues_after_a_gap_of(2200.0),
+            "a gap of exactly the bound was not reported as continuing the delegation"
+        );
+        assert!(
+            !continues_after_a_gap_of(2400.0),
+            "a gap one step above the bound was reported as continuing the delegation"
+        );
+    }
+
+    /// The 200 ms step in which words that end at `end_audio_ms` on the
+    /// audio clock are positioned: the committed recordings show a delta
+    /// in the step where its words end.
+    fn position_of_words_ending_at(end_audio_ms: f64) -> (f64, f64) {
+        let start_ms = (end_audio_ms / 200.0).floor() * 200.0;
+        (start_ms, start_ms + 200.0)
+    }
+
+    /// The longest pause inside one scripted utterance is 1020 ms of audio
+    /// (the S103 monologue). On positions it reads longer: the delta after
+    /// the pause is placed where its words end, so the gap holds the pause
+    /// and the time those words take to say. Before a delta of 600 ms it
+    /// reads 1400 or 1600 ms and before one of 800 ms 1600 or 1800 ms,
+    /// depending on where in their step the delegated words ended. All four
+    /// continue the delegation.
+    #[test]
+    fn the_longest_scripted_pause_continues_a_delegation_before_a_long_delta() {
+        const SCRIPTED_PAUSE_MS: f64 = 1020.0;
+        // The delegated words are positioned in the step that ends at
+        // DELEGATED_WORDS_END_MS: they ended early or late inside it.
+        for delegated_words_end_audio_ms in
+            [DELEGATED_WORDS_END_MS - 199.0, DELEGATED_WORDS_END_MS - 1.0]
+        {
+            for delta_spoken_ms in [600.0, 800.0] {
+                let (start_ms, end_ms) = position_of_words_ending_at(
+                    delegated_words_end_audio_ms + SCRIPTED_PAUSE_MS + delta_spoken_ms,
+                );
+                let mut state = state_with_mid_utterance_delegation("dlg_note");
+                state
+                    .apply_frame(frame(input_delta_span(
+                        " into notes dot md",
+                        start_ms,
+                        end_ms,
+                    )))
+                    .unwrap();
+                state
+                    .apply_frame(frame(output_delta_span(
+                        "On it.",
+                        end_ms + 200.0,
+                        end_ms + 400.0,
+                    )))
+                    .unwrap();
+                let observations = drain(&mut state);
+                assert!(
+                    !continuation_markers(&observations).is_empty(),
+                    "a 1020 ms pause before a delta of {delta_spoken_ms} ms, read as a gap of {} ms, was not reported as continuing the delegation: {observations:?}",
+                    start_ms - DELEGATED_WORDS_END_MS
+                );
+            }
+        }
+    }
+
+    /// The other side, as far as the recordings go: the smallest gap
+    /// between two utterances in the committed recordings is 3400 ms (the
+    /// spacing of the scenario's clips, not a property of speech). Words
+    /// after such a gap are a new utterance.
+    #[test]
+    fn the_smallest_recorded_gap_between_two_utterances_ends_a_continuation() {
+        assert!(
+            !continues_after_a_gap_of(3400.0),
+            "words positioned 3400 ms after the delegated words were reported as continuing the delegation"
+        );
+    }
+
     /// The pause is measured from the user's previous word, not from the
     /// delegation: a sentence carried on word by word stays one sentence
     /// however long it gets, and continues its delegation as one turn.
@@ -11397,6 +11511,98 @@ mod tests {
         assert_eq!(
             state.due_progress_notices, due_notices,
             "no in-progress notice is owed for it"
+        );
+    }
+
+    /// The typed turn ends the earlier request, not the user's words since
+    /// it: the window still holds every word spoken since the previous
+    /// delegation. Words the voice answered itself before the typed turn
+    /// are therefore the request of a delegation created after it, with
+    /// nothing spoken in between. That is the behaviour before this
+    /// boundary existed and it is pinned here as it stands: refusing such a
+    /// delegation needs a rule for which spoken words a typed turn retires
+    /// (the window as well as the request), and that rule is not made here.
+    #[test]
+    fn words_the_voice_answered_before_a_typed_turn_are_the_request_of_a_delegation_after_it() {
+        let mut state = state_with_spoken_delegation();
+        state
+            .apply_frame(frame(input_delta_at("what is the number now", 5000.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span("it is seven", 6000.0, 6500.0)))
+            .unwrap();
+        drain(&mut state);
+        let (typed, events) =
+            text_chat_append(&mut state, "From the text chat: make it four people");
+        assert!(state.hold_or_send_text_chat(typed, events).is_some());
+        state
+            .apply_frame(frame(delegation_created_at(
+                "dlg_after_typed",
+                "client",
+                9000.0,
+            )))
+            .unwrap();
+        let observations = drain(&mut state);
+        let requests: Vec<&str> = observations
+            .iter()
+            .filter_map(|observation| match observation {
+                GptLiveBrokerObservation::ClientDelegationFinal {
+                    request_transcript, ..
+                } => Some(request_transcript.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            ["what is the number now"],
+            "the words spoken since the previous delegation are the request: {observations:?}"
+        );
+    }
+
+    /// The same holds for words that joined the earlier request as the rest
+    /// of its sentence: they continued that delegation, and they are also in
+    /// the window, so a delegation created after a typed turn is handed
+    /// them as its request. Pinned as it stands, for the same reason.
+    #[test]
+    fn words_that_joined_a_request_before_a_typed_turn_are_the_request_of_a_delegation_after_it() {
+        let mut state = state_with_mid_utterance_delegation("dlg_note");
+        state
+            .apply_frame(frame(input_delta_span(" and sign it", 1300.0, 1700.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span("On it.", 2500.0, 2900.0)))
+            .unwrap();
+        let continued = drain(&mut state);
+        let markers = continuation_markers(&continued);
+        assert_eq!(markers.len(), 1, "{continued:?}");
+        assert_eq!(
+            markers[0].1, "dlg_note",
+            "the rest of the sentence continued the request: {continued:?}"
+        );
+        let (typed, events) =
+            text_chat_append(&mut state, "From the text chat: make it four people");
+        assert!(state.hold_or_send_text_chat(typed, events).is_some());
+        state
+            .apply_frame(frame(delegation_created_at(
+                "dlg_after_typed",
+                "client",
+                9000.0,
+            )))
+            .unwrap();
+        let observations = drain(&mut state);
+        let requests: Vec<&str> = observations
+            .iter()
+            .filter_map(|observation| match observation {
+                GptLiveBrokerObservation::ClientDelegationFinal {
+                    request_transcript, ..
+                } => Some(request_transcript.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            ["and sign it"],
+            "the words spoken since the previous delegation are the request: {observations:?}"
         );
     }
 

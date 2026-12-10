@@ -416,6 +416,109 @@ class ReleaseVersionScriptsTests(unittest.TestCase):
         self.assertIn("connect/sdk/typescript/package.json", staged)
         self.assertEqual((top / "meta/.release-hook-done").read_text(), "0.8.1\n")
 
+    MOVED_BY_THE_BUMP = [
+        "connect/sdk/python/pyproject.toml",
+        "connect/sdk/typescript/package.json",
+    ]
+
+    def assertEndedWithTheBump(self, top, hook, status):
+        """The hook ended where its bump failed: with the bump's status and report, and nothing staged."""
+        self.assertEqual(hook.returncode, status, hook.stdout + hook.stderr)
+        last = (hook.stderr.rstrip().splitlines() or [""])[-1]
+        self.assertTrue(
+            last.startswith(
+                f"release-hook: the version bump ended with status {status}; nothing is staged"
+            ),
+            hook.stderr,
+        )
+        self.assertEqual(
+            "named in meta/.release-hook-moved-pins, which that run removes." in last,
+            (top / "meta/.release-hook-moved-pins").exists(),
+            last,
+        )
+        self.assertNotIn("release-hook: checking the in-repo version pins", hook.stdout)
+        self.assertNotIn("release-hook: staging SDK version files", hook.stdout)
+        self.assertEqual(self.staged_in(top), [])
+        self.assertFalse((top / "meta/.release-hook-done").exists())
+
+    def test_release_hook_keeps_the_names_a_bump_moved_before_a_write_failed(self):
+        # The bump's pin check names each manifest as it writes it. When a
+        # write fails, the bump ends with an error after it has moved the
+        # manifests before that one. The hook takes their names from the
+        # bump's report before it ends, so that the run after the repair
+        # stages them: that run's bump finds them moved and names none.
+        if os.geteuid() == 0:
+            self.skipTest("a privileged user writes a read-only file, so this write cannot be made to fail")
+        top = self.joined_repository()
+        first, second = self.MOVED_BY_THE_BUMP
+        (top / second).chmod(0o444)
+
+        hook = self.release_in(top, check=False)
+
+        self.assertEndedWithTheBump(top, hook, 2)
+        self.assertIn(f"moved in-repo pins in {first}", hook.stdout)
+        self.assertNotIn(f"moved in-repo pins in {second}", hook.stdout)
+        self.assertIn("Permission denied", hook.stderr)
+        kept = top / "meta/.release-hook-moved-pins"
+        self.assertEqual(kept.read_text(), f"0.8.1\t{first}\n")
+
+        # With the file writable again the same command completes. Its bump
+        # moves and names the manifest that was left; the hook stages both.
+        (top / second).chmod(0o644)
+        rerun = self.release_in(top)
+        self.assertNotIn(f"moved in-repo pins in {first}", rerun.stdout)
+        self.assertIn(f"moved in-repo pins in {second}", rerun.stdout)
+        staged = self.staged_in(top)
+        for path in self.MOVED_BY_THE_BUMP:
+            self.assertIn(path, staged, f"{path} was moved by the bump and not staged")
+        self.assertEqual(
+            self.run_command("git", "diff", "--name-only", cwd=top).stdout.splitlines(), []
+        )
+        self.assertFalse(kept.exists())
+        self.assertEqual((top / "meta/.release-hook-done").read_text(), "0.8.1\n")
+
+    def test_release_hook_ends_with_a_failed_bumps_status_and_keeps_what_it_named(self):
+        # Whatever ends the bump, the hook prints the bump's report, keeps the
+        # manifests the report names, and ends with the bump's own status. A
+        # bump that names none leaves no list, and the closing line names no
+        # file that is not there. Status 1 is what most failing steps end
+        # with. The bump passes over that status from its own pin check, where
+        # it means a finding; from the bump as a whole it is a failure like
+        # any other.
+        top = self.joined_repository()
+        bump = top / "meta/scripts/bump-sdk-versions.sh"
+        real = bump.read_text()
+        first, second = self.MOVED_BY_THE_BUMP
+        kept = top / "meta/.release-hook-moved-pins"
+
+        bump.write_text("#!/usr/bin/env bash\necho 'Bumping SDK versions'\nexit 1\n")
+        nothing_moved = self.release_in(top, check=False)
+        self.assertEndedWithTheBump(top, nothing_moved, 1)
+        self.assertIn("Bumping SDK versions", nothing_moved.stdout)
+        self.assertFalse(kept.exists())
+        self.assertNotIn(".release-hook-moved-pins", nothing_moved.stderr)
+
+        bump.write_text(
+            "#!/usr/bin/env bash\n"
+            f"echo 'moved in-repo pins in {first}'\n"
+            "echo 'the bump ends here' >&2\n"
+            "exit 4\n"
+        )
+        one_moved = self.release_in(top, check=False)
+        self.assertEndedWithTheBump(top, one_moved, 4)
+        self.assertIn(f"moved in-repo pins in {first}", one_moved.stdout)
+        self.assertEqual(kept.read_text(), f"0.8.1\t{first}\n")
+
+        # The bump as it is completes the release, with a name it now gives a
+        # second time: the manifests are staged, the kept one among them.
+        bump.write_text(real)
+        self.release_in(top)
+        staged = self.staged_in(top)
+        for path in self.MOVED_BY_THE_BUMP:
+            self.assertIn(path, staged)
+        self.assertFalse(kept.exists())
+        self.assertEqual((top / "meta/.release-hook-done").read_text(), "0.8.1\n")
+
     def test_release_hook_stops_when_published_release_inputs_are_a_second_release_behind(self):
         # Files that record a published release move only by a refresh after a
         # publication. They may name the release before the version a bump

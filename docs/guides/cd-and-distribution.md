@@ -127,8 +127,11 @@ names of those manifests, each with the version, in
 `meta/.release-hook-moved-pins`, a file Git ignores, beside the hook's
 sentinel. Put right what the check lists and run the hook again for the same
 version: that run stages the kept manifests with its own files and removes the
-file. A name kept for another version is passed over, so the file of a release
-that was given up changes nothing in a later one and can be deleted.
+file. The same holds when the bump itself ends with an error after it has
+moved some of them: the check names each manifest as it writes it, and the
+hook keeps those names before it ends with the bump's status. A name kept for
+another version is passed over, so the file of a release that was given up
+changes nothing in a later one and can be deleted.
 
 ## Release Checks
 

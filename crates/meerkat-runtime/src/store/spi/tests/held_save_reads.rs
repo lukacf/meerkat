@@ -73,6 +73,19 @@ fn text_of<T: std::fmt::Debug>(answer: Result<T, RuntimeStoreError>) -> String {
     }
 }
 
+/// A committed snapshot as text that two reads of one document share: what
+/// is stored, the document's bytes and its store authority. The session the
+/// read decoded from those bytes also holds state of its own process (the
+/// stamp of its transcript buffer, which every decode draws anew), so the
+/// snapshot's `Debug` text differs from one read to the next.
+fn snapshot_text(snapshot: &crate::store::CommittedWholeBlobSnapshot) -> String {
+    format!(
+        "bytes {} authority {:?}",
+        String::from_utf8_lossy(snapshot.bytes()),
+        snapshot.authority()
+    )
+}
+
 /// What the read `name` of [`COMMITTED_READS`] answers for one session, as
 /// text, however long it takes.
 async fn answer_of(store: &SpiRuntimeStore, id: &LogicalRuntimeId, name: &'static str) -> String {
@@ -83,9 +96,12 @@ async fn answer_of(store: &SpiRuntimeStore, id: &LogicalRuntimeId, name: &'stati
                 .load_committed_whole_blob_bytes(id)
                 .await,
         ),
-        "load_committed_whole_blob_snapshot" => {
-            text_of(store.load_committed_whole_blob_snapshot(id).await)
-        }
+        "load_committed_whole_blob_snapshot" => text_of(
+            store
+                .load_committed_whole_blob_snapshot(id)
+                .await
+                .map(|snapshot| snapshot.as_ref().map(snapshot_text)),
+        ),
         "load_machine_lifecycle_record" => text_of(store.load_machine_lifecycle_record(id).await),
         "load_runtime_session_catalog_entry" => {
             text_of(store.load_runtime_session_catalog_entry(id).await)

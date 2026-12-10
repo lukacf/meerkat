@@ -87,6 +87,26 @@ them.
   the rescheduled companion, and failed checks retain exact inputs for
   reproduction.
 
+- A process that has not read a session's event log answers a bounded read
+  of the log's last rows from the end of the log. A restore reads the last
+  sixteen rows of every restored session's log, and a process that had not
+  read the log built the log's sparse index for that page, which reads and
+  validates every row: about half of the restore of a session with 1,540
+  turns (0.50 s of 0.96 s for an event log of 207 MB, release build). The
+  read relies on the log's durable head, checked against the file and held
+  to the log's last row. A log without a current head, a page that ends
+  before the log does, more than 64 rows or more than 4 MiB of them, and a
+  row that cannot be read are left to the indexed read, which validates
+  the whole log as before; non-Unix platforms always take that read. The
+  validation is still made once per process and log, by the first read or
+  exact append that needs the index. For a restored session that is the
+  publication of its first interaction terminal: it validates the log
+  before it takes the store's append lock, so appends of other sessions do
+  not wait, and that turn's event rows reach the log later by the time the
+  validation takes. A damaged row elsewhere in a log is reported by that
+  first indexed read or exact append, and no longer by a read of the log's
+  last rows.
+
 - `meerkat-runtime`: mark the recovery fault-injection types
   `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
   These internal test-support helpers were introduced on main by #3526 and are

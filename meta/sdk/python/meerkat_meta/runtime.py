@@ -46,7 +46,7 @@ _WAKE_CONTACT_KEYS = (
 )
 
 from .agent_builder import CallbackDispatcher, SessionAgentBuilder
-from .decisions import DecisionAttestation, _refuse_inside_tool_callback
+from .decisions import DecisionAttestation, DecisionPresentation, _refuse_inside_tool_callback
 from .errors import (
     CAPABILITY_UNAVAILABLE_CODE,
     CompletionCursorUnavailableError,
@@ -6193,14 +6193,25 @@ class MobHandle:
         return await self._runtime._rpc("meta/decisions/rendering", params)
 
     async def decisions_present(
-        self, decision_id: str, presentation: Mapping[str, Any]
+        self, decision_id: str, presentation: DecisionPresentation | Mapping[str, Any]
     ) -> dict[str, Any]:
         """Record what the host presenter showed on its channel: the
         audience, the subject digest, the parts shown, the channel and
-        message references, and the host clock reading ``at_ms``."""
+        message references, and the host clock reading ``at_ms``.
+
+        ``presentation`` is a :class:`DecisionPresentation`, which was
+        checked when it was built, or a mapping in the gateway's own request
+        shape, which is sent as it is and read by the gateway alone."""
         return await self._runtime._rpc(
             "meta/decisions/present",
-            {"decision_id": decision_id, "presentation": dict(presentation)},
+            {
+                "decision_id": decision_id,
+                "presentation": (
+                    presentation.to_dict()
+                    if isinstance(presentation, DecisionPresentation)
+                    else dict(presentation)
+                ),
+            },
         )
 
     async def decisions_withdraw(self, decision_id: str) -> dict[str, Any]:

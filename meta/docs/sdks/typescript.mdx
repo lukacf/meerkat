@@ -367,7 +367,7 @@ and `decisionsDecide(decisionId, {approve, presentedDigest, reason,
 attestation})`. Each resolves to the gateway's result object.
 
 ```typescript
-import { Meta } from "@rkat/meta-sdk";
+import { DecisionPresentation, Meta } from "@rkat/meta-sdk";
 
 const rt = await Meta.builder()
   .mob("config/mob.toml")
@@ -402,14 +402,12 @@ await mob.decisionsDecide(decisionId, {
     scope: "chat-session-1",
     eventRef: "chat:event-1",
     observedAtMs,
-    presentation: {
-      audience: { kind: "approver", approver_id: decision.approver_id },
-      subject_digest: subjectDigest,
-      parts_shown: rendering.parts,
-      channel_ref: "chat:owners",
-      message_ref: "chat:message-1",
-      at_ms: shownAtMs,
-    },
+    presentation: DecisionPresentation.fromRendering(rendering, {
+      audience: { kind: "approver", approverId: decision.approver_id },
+      channelRef: "chat:owners",
+      messageRef: "chat:message-1",
+      atMs: shownAtMs,
+    }),
   },
 });
 ```
@@ -418,12 +416,80 @@ The approver map of `config/access.toml` lists `U123` on the `chat` ingress
 for the decision's approver id. An attested decide is accepted only for a
 decision that was presented to its approver: by the `presentation` the
 attestation carries, as here; by one recorded before with
-`decisionsPresent(decisionId, presentation)`, which takes the same object;
+`decisionsPresent(decisionId, presentation)`, which takes the same value;
 or by the gateway's own showing to the stdio operator (its `presented`
 notice), where the approver map lists the operator for that approver id.
-With none of these, the decide is refused `presentation_incomplete`. The
-keys of a presentation are the gateway's own (snake_case) and are listed
-under [`meta/decisions/decide`](/api/rpc#meta%2Fdecisions%2Fdecide).
+With none of these, the decide is refused `presentation_incomplete`.
+
+### Typed presentations
+
+A `DecisionPresentation` says what the host showed. It is built from a
+`DecisionPresentationOptions` object in camelCase: the `audience`
+(`{ kind: "approver", approverId }` or `{ kind: "reviewer", reviewer }`), the
+`subjectDigest`, the `partsShown` (each `{ index, count, partDigest }`), the
+`channelRef`, the `messageRef` and the time `atMs`, with the two options
+`maxPartBytes` and `link` (`{ reference, servedDigest }`), which are left out
+of the request when they are not given or `null`. `toDict()` returns the
+request object the gateway reads, in the gateway's own snake_case names; they
+are listed under [`meta/decisions/decide`](/api/rpc#meta%2Fdecisions%2Fdecide).
+
+`DecisionPresentation.fromRendering(rendering, { audience, channelRef,
+messageRef, atMs, link })` builds the presentation of a rendering that was
+shown whole, from the answer of `decisionsRendering`. The answer's
+`subject_digest`, its `max_part_bytes` and its `parts` are carried over as
+they are, and none of the three is taken beside the answer, so they cannot
+disagree with what was read. It adds nothing to the answer: one that holds no
+part builds a presentation that shows none. For a summary that showed no
+part, build the presentation with the constructor, `partsShown: []` and its
+`link`.
+
+The typed value is checked when it is built, before anything is sent, and
+cannot be changed afterwards. Each fault is a `TypeError` whose message
+begins with the member at fault as a camelCase path from the presentation,
+such as `partsShown[0].partDigest`; for a value `fromRendering` read it is
+the answer's own member under `rendering`, such as
+`rendering.parts[1].part_digest`. Refused are a member that is missing,
+unknown or of the wrong type; an integer outside the range the request
+carries; a digest that is not `sha256:` and 64 lowercase hex digits; an empty
+`approverId`, `reviewer`, `channelRef`, `messageRef` or link `reference` (a
+text of spaces is not empty); and a `maxPartBytes` of `0`.
+
+A time above 2^53 - 1 milliseconds (`Number.MAX_SAFE_INTEGER`) cannot be
+given as a number, so `atMs` stops there. That is the bound of a JavaScript
+number, not a rule of the gateway; the Python form takes the gateway's whole
+range.
+
+Everything else is the gateway's to say, and it answers with an `RpcError`
+(`-32602`). The length and the characters of a text, and the form of a
+reviewer's principal key, are refused with no `data` and a message such as
+`invalid decision request: invalid reference`. A presentation that does not
+count for the held decision (another audience, another digest, parts that are
+not the rendering's, a time of `0`) is refused with the decision's own
+refusal in the error's data:
+
+```typescript
+import { RpcError } from "@rkat/meta-sdk";
+
+type Refused = { kind?: string; decision_refusal?: { kind: string } };
+
+try {
+  await mob.decisionsPresent(decisionId, presentation);
+} catch (error) {
+  const data = error instanceof RpcError ? (error.data as Refused | undefined) : undefined;
+  if (data?.kind !== "decision_refused") throw error;
+  console.log(data.decision_refusal?.kind); // presentation_incomplete, wrong_audience, ...
+}
+```
+
+A record in the gateway's own request shape is accepted as before by
+`decisionsPresent` and as a `DecisionAttestation`'s `presentation`. It is
+sent as it is, with none of these checks. The calls take the typed path for
+an instance of `DecisionPresentation` only: a camelCase object that was not
+passed through its constructor is such a record, and the gateway refuses its
+members. `DecisionAttestation.presentation` is therefore a
+`DecisionPresentation` or a record: code that reads it back from an
+attestation it built narrows it first (`presentation instanceof
+DecisionPresentation`).
 
 `decisionIngresses` declares the ingresses as `runtime_options.decisions`.
 `MetaRuntime.onDecisionNotice(handler)` receives each `meta/decisions/notice`.

@@ -119,6 +119,24 @@ def test_a_release_that_lists_another_archive_than_the_package_pins_is_refused_b
     assert not (tmp_path / ".bin").exists()
 
 
+@pytest.mark.parametrize("changed", ["rpc_gateway", "meta_gateway"])
+def test_an_archive_of_other_bytes_than_the_package_pins_is_refused_when_it_is_received(
+        tmp_path, monkeypatch, changed):
+    module = gateway_installer(tmp_path, monkeypatch, LINUX)
+    assets, listing, requested = release(module, LINUX, monkeypatch)
+    pin(tmp_path, archive_digests(assets, listing))
+    # The release's manifest still names the archive the package pins. What
+    # is served under the archive's name is another one.
+    archive = archive_name(module, changed, LINUX)
+    assets[archive] = archive_of(changed, b"another binary under the release's name")
+    with pytest.raises(SystemExit) as refused:
+        module.main()
+    assert str(refused.value.code) == f"{changed} download checksum mismatch. No binary was installed."
+    assert requested[0] == listing and requested[-1] == archive
+    # Every archive is verified before a binary is written: neither is in place.
+    assert not any(path.name.startswith(tuple(module.BINARIES)) for path in (tmp_path / ".bin").iterdir())
+
+
 def test_a_package_without_pins_takes_the_releases_word_as_before(tmp_path, monkeypatch, capsys):
     module = gateway_installer(tmp_path, monkeypatch, LINUX)
     assets, listing, requested = release(module, LINUX, monkeypatch)

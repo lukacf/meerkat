@@ -6552,6 +6552,108 @@ max_request_bytes = 9000000
         );
     }
 
+    /// The near-compaction switch a config document states under
+    /// `[compaction]`, as the document is written back: `None` when the
+    /// written document holds no such key.
+    fn written_near_notice(config: &Config) -> Option<bool> {
+        serde_json::to_value(config).expect("config should serialize")["compaction"]["near_notice"]
+            .as_bool()
+    }
+
+    /// The `[compaction]` key that switches the near-compaction notice is
+    /// read, written back and read again, in a TOML document and in the JSON
+    /// a configuration method carries. A document that states nothing is
+    /// written without the key. One that states the default keeps the key:
+    /// the statement is what a child realm overrides its parent with.
+    #[test]
+    fn test_compaction_near_notice_survives_a_write_and_is_absent_by_default() {
+        let toml = toml::to_string_pretty(&Config::default()).expect("config should serialize");
+        assert!(
+            !toml.contains("near_notice"),
+            "a default config should not persist the notice switch: {toml}"
+        );
+        assert_eq!(written_near_notice(&Config::default()), None);
+
+        for stated in [false, true] {
+            let config: Config = toml::from_str(&format!("[compaction]\nnear_notice = {stated}\n"))
+                .expect("config should parse");
+            let reserialized = toml::to_string_pretty(&config).expect("config should serialize");
+            assert!(
+                reserialized.contains(&format!("near_notice = {stated}")),
+                "a stated notice switch must survive persistence: {reserialized}"
+            );
+            let reread: Config = toml::from_str(&reserialized).expect("the written config parses");
+            assert_eq!(
+                written_near_notice(&reread),
+                Some(stated),
+                "the switch is read back from the written document"
+            );
+
+            let patched: Config = serde_json::from_value(serde_json::json!({
+                "compaction": { "near_notice": stated },
+            }))
+            .expect("the JSON form parses");
+            assert_eq!(
+                written_near_notice(&patched),
+                Some(stated),
+                "the JSON form hands the switch back"
+            );
+        }
+    }
+
+    /// A child document inherits its parent's notice switch when it states
+    /// no compaction section, keeps it when it states another key of the
+    /// section and not the switch, and overrides it when it states the
+    /// switch, in either direction. The documents are folded root first, as
+    /// a realm's chain is.
+    #[test]
+    fn test_compaction_near_notice_is_inherited_and_overridden_by_statement() {
+        let fold = |documents: &[&str]| -> Config {
+            let mut config = Config::default();
+            for document in documents {
+                config
+                    .merge_toml_str(document)
+                    .expect("the document should merge");
+            }
+            config
+        };
+        let off = "[compaction]\nnear_notice = false\n";
+        let on = "[compaction]\nnear_notice = true\n";
+        let no_compaction_section = "max_tokens = 1000\n";
+        let another_compaction_key = "[compaction]\nrecent_turn_budget = 6\n";
+
+        assert_eq!(
+            written_near_notice(&fold(&[off, no_compaction_section])),
+            Some(false),
+            "a child that states no compaction section inherits its parent's switch"
+        );
+        // The section's other keys are replaced as a whole by a child that
+        // states any of them. The switch is a host's standing choice: a
+        // child that tunes another key and says nothing of the notice keeps
+        // it.
+        let tuned = fold(&[off, another_compaction_key]);
+        assert_eq!(
+            written_near_notice(&tuned),
+            Some(false),
+            "a child that states another compaction key and not the switch keeps its parent's"
+        );
+        assert_eq!(
+            serde_json::to_value(&tuned).expect("config should serialize")["compaction"]["recent_turn_budget"],
+            6,
+            "and its own key is the child's"
+        );
+        assert_eq!(
+            written_near_notice(&fold(&[off, on])),
+            Some(true),
+            "a child that states the notice on overrides a parent that switched it off"
+        );
+        assert_eq!(
+            written_near_notice(&fold(&[on, off])),
+            Some(false),
+            "a child that switches the notice off overrides a parent that states it on"
+        );
+    }
+
     #[test]
     fn test_validate_rejects_zero_compaction_max_request_bytes() {
         let config = Config {

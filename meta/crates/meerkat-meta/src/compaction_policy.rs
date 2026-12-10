@@ -296,4 +296,32 @@ mod tests {
         assert_eq!(policy.max_summary_tokens, 8192);
         assert_eq!(policy.min_turns_between_compactions, 5);
     }
+
+    /// A host declares the near-compaction switch with the rest of its
+    /// compaction policy. The declaration is taken, the session-build config
+    /// the policy is applied to holds the switch as it was stated, and the
+    /// switch alone pins no threshold. A switch that is no boolean is
+    /// refused like any other field of the wrong type.
+    #[test]
+    fn the_near_notice_switch_is_a_policy_key_and_reaches_the_session_build_config() {
+        for stated in [false, true] {
+            let policy = parse_compaction_policy(&json!({ "near_notice": stated }))
+                .expect("the switch is a key of the policy");
+            assert!(
+                !policy.auto_compact_threshold_explicit,
+                "the switch alone pins no threshold"
+            );
+            let mut config = Config::default();
+            apply_compaction_policy(&mut config, &policy).expect("the policy applies");
+            assert_eq!(
+                serde_json::to_value(&config).expect("the config serializes")["compaction"]["near_notice"],
+                json!(stated),
+                "the session-build config holds the switch as the host stated it"
+            );
+        }
+
+        let error = parse_compaction_policy(&json!({ "near_notice": "off" }))
+            .expect_err("a switch that is no boolean must fail closed");
+        assert!(error.contains("is invalid"), "{error}");
+    }
 }

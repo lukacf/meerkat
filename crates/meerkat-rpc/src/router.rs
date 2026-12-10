@@ -15584,6 +15584,45 @@ mod tests {
         )
     }
 
+    /// `config/patch` takes the `[compaction]` key that switches the
+    /// near-compaction notice, answers it as it is stored, and `config/get`
+    /// hands it back. A realm that states nothing holds no such key.
+    #[tokio::test]
+    async fn config_patch_takes_the_near_compaction_switch_and_config_get_hands_it_back() {
+        let llm = Arc::new(SkillResourceScriptLlmClient::default());
+        let (router, _notif_rx, _temp) = test_router_reading_the_config_store(llm).await;
+
+        let unstated = skill_resource_call(&router, "config/get", serde_json::json!({})).await;
+        assert_eq!(
+            unstated["config"]["compaction"].get("near_notice"),
+            None,
+            "a realm that states nothing holds no switch: {}",
+            unstated["config"]["compaction"]
+        );
+
+        for stated in [false, true] {
+            let written = skill_resource_call(
+                &router,
+                "config/patch",
+                serde_json::json!({ "compaction": { "near_notice": stated } }),
+            )
+            .await;
+            assert_eq!(
+                written["config"]["compaction"]["near_notice"],
+                serde_json::json!(stated),
+                "the write answers the switch as it is stored: {}",
+                written["config"]["compaction"]
+            );
+            let read = skill_resource_call(&router, "config/get", serde_json::json!({})).await;
+            assert_eq!(
+                read["config"]["compaction"]["near_notice"],
+                serde_json::json!(stated),
+                "a read hands the switch back: {}",
+                read["config"]["compaction"]
+            );
+        }
+    }
+
     /// `config/patch` declares skill resources, and a session created after
     /// it has the two skill resource tools and reads what is declared under
     /// each named key. A session built before the write keeps the tools it

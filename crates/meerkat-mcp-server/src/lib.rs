@@ -7707,6 +7707,7 @@ mod tests {
     use meerkat::Session;
 
     pub(crate) mod committed_reads_tests;
+    mod compaction_near_notice_config_tests;
     mod copilot_sign_in_at_the_door_tests;
     mod live_turn_failure_tests;
     mod schedule_stored_session_rows;

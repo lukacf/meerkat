@@ -15687,9 +15687,9 @@ pub(crate) mod tests {
         scripted_application_reads:
             Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedApplicationRead>>>,
         refused_event_sessions: Arc<std::sync::Mutex<BTreeSet<String>>>,
-        /// The gate every later creation of a session waits at
-        /// ([`Self::hold_session_creations`]).
-        held_creations: Arc<std::sync::Mutex<Option<Arc<HistoryReadGate>>>>,
+        /// The gate every later lookup of a session's interaction event
+        /// injector waits at ([`Self::hold_event_injector_lookups`]).
+        held_injector_lookups: Arc<std::sync::Mutex<Option<Arc<HistoryReadGate>>>>,
     }
 
     #[derive(Clone)]
@@ -15751,33 +15751,38 @@ pub(crate) mod tests {
                     std::collections::VecDeque::new(),
                 )),
                 refused_event_sessions: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
-                held_creations: Arc::new(std::sync::Mutex::new(None)),
+                held_injector_lookups: Arc::new(std::sync::Mutex::new(None)),
             }
         }
 
-        /// Hold every later creation of a session until the returned gate is
-        /// released. A spawn whose session is being created stays in flight
-        /// in its mob meanwhile, with nothing of it in the mob's journal
-        /// yet. One release lets every held creation go on, and every later
-        /// one.
-        pub(super) fn hold_session_creations(&self) -> Arc<HistoryReadGate> {
+        /// Hold every later lookup of a session's interaction event injector
+        /// until the returned gate is released. A mob looks a member's
+        /// injector up while it readies the member for its kickoff: by then
+        /// it has admitted the spawn, the member is on its roster and the
+        /// first records of the kickoff are in its journal, and the spawn
+        /// stays in flight in the mob until the lookup answers. One release
+        /// lets every held lookup go on, and every later one.
+        pub(super) fn hold_event_injector_lookups(&self) -> Arc<HistoryReadGate> {
             let gate = HistoryReadGate::new();
-            *self.held_creations.lock().expect("held creations lock") = Some(gate.clone());
+            *self
+                .held_injector_lookups
+                .lock()
+                .expect("held injector lookups lock") = Some(gate.clone());
             gate
         }
 
-        /// Wait where the creations of sessions are held
-        /// ([`Self::hold_session_creations`]).
-        async fn creation_allowed(&self) {
+        /// Wait where the lookups of event injectors are held
+        /// ([`Self::hold_event_injector_lookups`]).
+        async fn injector_lookup_allowed(&self) {
             let gate = self
-                .held_creations
+                .held_injector_lookups
                 .lock()
-                .expect("held creations lock")
+                .expect("held injector lookups lock")
                 .clone();
             if let Some(gate) = gate {
                 gate.entered.add_permits(1);
                 // The permit goes back: the one release opens the gate for
-                // every creation that waits and every one that follows.
+                // every lookup that waits and every one that follows.
                 drop(gate.release.acquire().await.expect("release gate open"));
             }
         }
@@ -15893,7 +15898,6 @@ pub(crate) mod tests {
             &self,
             req: meerkat_core::CreateSessionRequest,
         ) -> Result<RunResult, SessionError> {
-            self.creation_allowed().await;
             self.inner.create_session(req).await
         }
 
@@ -16074,6 +16078,7 @@ pub(crate) mod tests {
             &self,
             session_id: &SessionId,
         ) -> Option<Arc<dyn meerkat_core::event_injector::SubscribableInjector>> {
+            self.injector_lookup_allowed().await;
             self.inner.interaction_event_injector(session_id).await
         }
     }
@@ -16300,7 +16305,6 @@ pub(crate) mod tests {
             &self,
             req: meerkat_core::service::CreateSessionRequest,
         ) -> Result<meerkat_core::RunResult, SessionError> {
-            self.creation_allowed().await;
             self.inner
                 .create_session_under_runtime_turn_boundary(req)
                 .await
@@ -16315,7 +16319,6 @@ pub(crate) mod tests {
             resume_preparation: Option<meerkat_mob::SessionResumePreparationReceipt>,
             actor_witness_slot: &meerkat_session::LiveSessionActorWitnessSlot,
         ) -> Result<meerkat_core::RunResult, SessionError> {
-            self.creation_allowed().await;
             self.inner
                 .create_session_with_actor_witness_under_runtime_turn_boundary(
                     req,
@@ -16330,7 +16333,6 @@ pub(crate) mod tests {
             req: meerkat_core::service::CreateSessionRequest,
             authorization: meerkat_runtime::ArchivedSessionActorMaterializationAuthorization,
         ) -> Result<meerkat_core::RunResult, SessionError> {
-            self.creation_allowed().await;
             self.inner
                 .create_session_with_machine_archived_resume_authority(req, authorization)
                 .await
@@ -16341,7 +16343,6 @@ pub(crate) mod tests {
             req: meerkat_core::service::CreateSessionRequest,
             authorization: meerkat_runtime::ArchivedSessionActorMaterializationAuthorization,
         ) -> Result<meerkat_core::RunResult, SessionError> {
-            self.creation_allowed().await;
             self.inner
                 .create_session_with_machine_archived_resume_authority_under_runtime_turn_boundary(
                     req,
@@ -16357,7 +16358,6 @@ pub(crate) mod tests {
             resume_preparation: meerkat_mob::SessionResumePreparationReceipt,
             actor_witness_slot: &meerkat_session::LiveSessionActorWitnessSlot,
         ) -> Result<meerkat_core::RunResult, SessionError> {
-            self.creation_allowed().await;
             self.inner
                 .create_session_with_machine_archived_resume_authority_and_actor_witness_under_runtime_turn_boundary(
                     req,

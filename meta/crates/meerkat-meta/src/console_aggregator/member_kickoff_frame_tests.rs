@@ -1441,20 +1441,22 @@ async fn a_pending_record_of_a_member_with_no_spawn_in_flight_is_not_waited_for(
 /// spawn in flight, ends when the spawn has ended, and keeps nothing of any
 /// other mob waiting.
 ///
-/// A spawn is held in flight here: the creation of its member's session
-/// does not return, so the mob has admitted nothing of it. Three pending
+/// A spawn is held in flight here: its mob has admitted it, its member is on
+/// the roster under the kickoff the mob gave it, and the lookup the mob makes
+/// to ready the member for that kickoff does not return. Three pending
 /// records of that member, under an objective the mob gives no member, are
 /// then written:
 ///
 /// - one that is older than the wait's ceiling costs one read and no wait,
 ///   in flight or not;
 /// - a young one is waited for to the ceiling, which is all that ends a wait
-///   on a spawn that neither ends nor seats its member;
+///   on a spawn that does not end and whose row never carries the record's
+///   objective;
 /// - a young one under the reader's own ceiling is still waited for while
 ///   the mob of another launch spawns a member and each record of that
 ///   member's kickoff becomes a frame of that launch's log. The held spawn
-///   is then let go on: it seats its member under the kickoff the mob gave
-///   it, the spawn ends, and the wait ends with it, long before its ceiling.
+///   is then let go on: it ends, and the wait ends with it, long before its
+///   ceiling.
 ///
 /// None of the three frames has a witness: the member's row never carried
 /// their objective.
@@ -1479,10 +1481,11 @@ async fn a_wait_for_a_seating_lasts_as_long_as_the_spawn_and_holds_no_other_mobs
         .next()
         .expect("the journal holds the seated member's kickoff");
 
-    // The held spawn: in flight in its mob, with no row in the journal. Its
-    // call is polled here until the creation of the member's session is
-    // reached; the mob's own tasks carry the spawn from there.
-    let held = waiting.sessions.hold_session_creations();
+    // The held spawn: admitted by its mob and in flight there. Its call is
+    // polled here until the mob looks the member's event injector up, which
+    // it does to ready the member for its kickoff; the mob's own tasks carry
+    // the spawn from there.
+    let held = waiting.sessions.hold_event_injector_lookups();
     let mut spawn = Box::pin(waiting.runtime.spawn(SpawnMemberSpec::from_wire(
         "worker".to_string(),
         HELD.to_string(),
@@ -1492,14 +1495,18 @@ async fn a_wait_for_a_seating_lasts_as_long_as_the_spawn_and_holds_no_other_mobs
     )));
     tokio::select! {
         _ = &mut spawn => {
-            panic!("control: the held spawn ended before its session's creation was reached")
+            panic!("control: the held spawn ended before the lookup of its member's injector")
         }
         () = held.wait_until_entered() => {}
     }
-    assert!(
-        kickoff_events_of(&self::journal(&handle).await, HELD).is_empty(),
-        "control: the mob has admitted nothing of the held spawn"
-    );
+    let give_up = tokio::time::Instant::now() + FRAMES_WITHIN;
+    while kickoff_events_of(&self::journal(&handle).await, HELD).is_empty() {
+        assert!(
+            tokio::time::Instant::now() < give_up,
+            "control: the mob has admitted the held spawn, whose kickoff is in its journal"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     let old = pending_record_of(&first, top + 1, HELD, SHORT_CEILING * 2);
     let (reads, _) = written_within(&handle, &console_events, &old, SHORT_CEILING).await;

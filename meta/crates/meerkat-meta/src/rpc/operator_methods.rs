@@ -1349,17 +1349,24 @@ impl CompactOperation {
                     "admission",
                     format!(
                         "an earlier call's temporary threshold could not be taken off the member \
-                         ({removal}); the temporary threshold may still be on the member"
+                         ({removal}); {}",
+                        Self::MAY_STILL_BE_ON
                     ),
                 );
             }
             self.floors.settle_owed_removal(&self.identity);
         }
+        // An entry that owes nothing belongs to a call that ended with no
+        // right to rebuild the member: its maintenance turn may still run,
+        // and its threshold is on the member's seat.
         if self.floors.get(&self.identity).is_some() {
             return self.error(
                 "compact_member_busy",
                 "admission",
-                "a prior compaction floor remains unsettled",
+                format!(
+                    "a prior compaction floor remains unsettled; {}",
+                    Self::MAY_STILL_BE_ON
+                ),
             );
         }
         let initial = match runtime.capture_incarnation(&self.identity).await {
@@ -1428,10 +1435,7 @@ impl CompactOperation {
                     Some(reason) => self.error(
                         "compact_member_rebuild_failed",
                         "floor_install",
-                        format!(
-                            "{}; {reason}; the temporary threshold may still be on the member",
-                            failure.error
-                        ),
+                        format!("{}; {reason}; {}", failure.error, Self::MAY_STILL_BE_ON),
                     ),
                 };
             }
@@ -1469,10 +1473,17 @@ impl CompactOperation {
                 if let Some(observation) = error.structured_data() {
                     data.insert("admission_observation".to_string(), observation);
                 }
+                // The early answer is the only one this caller gets, and the
+                // threshold is on the member while the operation goes on.
                 if let Some(sender) = early_tx.take() {
                     let response = self.error_with_data(
-                        "compact_member_admission_pending", "admission_pending",
-                        format!("maintenance admission outcome is unknown: {error}; original key and cleanup ownership retained without resubmission"),
+                        "compact_member_admission_pending",
+                        "admission_pending",
+                        format!(
+                            "maintenance admission outcome is unknown: {error}; original key and \
+                             cleanup ownership retained without resubmission; {}",
+                            Self::MAY_STILL_BE_ON
+                        ),
                         data,
                     );
                     let _ = sender.send(response);
@@ -1549,8 +1560,15 @@ impl CompactOperation {
                 && let Some(sender) = early_tx.take()
             {
                 let response = self.error(
-                    "compact_member_timeout", "terminal_pending",
-                    format!("compact_member maintenance turn did not complete within {}ms; exact terminal is pending/unknown; runtime retains completion and profile-cleanup ownership, no retire or rebuild attempted", self.timeout_ms),
+                    "compact_member_timeout",
+                    "terminal_pending",
+                    format!(
+                        "compact_member maintenance turn did not complete within {}ms; exact \
+                         terminal is pending/unknown; runtime retains completion and \
+                         profile-cleanup ownership, no retire or rebuild attempted; {}",
+                        self.timeout_ms,
+                        Self::MAY_STILL_BE_ON
+                    ),
                 );
                 let _ = sender.send(response);
             }
@@ -1567,8 +1585,14 @@ impl CompactOperation {
                         %error, "exact compaction terminal read failed; ownership retained");
                     if let Some(sender) = early_tx.take() {
                         let response = self.error(
-                            "compact_member_observation_failed", "terminal_pending",
-                            format!("exact compaction terminal is unknown after read failure: {error}; runtime retains completion and profile-cleanup ownership, no retire or rebuild attempted"),
+                            "compact_member_observation_failed",
+                            "terminal_pending",
+                            format!(
+                                "exact compaction terminal is unknown after read failure: \
+                                 {error}; runtime retains completion and profile-cleanup \
+                                 ownership, no retire or rebuild attempted; {}",
+                                Self::MAY_STILL_BE_ON
+                            ),
                         );
                         let _ = sender.send(response);
                     }
@@ -1615,11 +1639,19 @@ impl CompactOperation {
             }
             // A terminal that does not prove the input ended on the captured
             // session restores nothing: a rebuild could act under work that
-            // still runs or runs again.
+            // still runs or runs again. The threshold stays on the member's
+            // seat, and the answer says so.
             if !compaction_terminal_is_definite(&outcome) {
-                return self.error_with_data("compact_member_completion_failed", "terminal", format!(
-                    "compact_member {deadline_detail}exact input ended as {class}; profile restoration was not authorized"
-                ), data);
+                return self.error_with_data(
+                    "compact_member_completion_failed",
+                    "terminal",
+                    format!(
+                        "compact_member {deadline_detail}exact input ended as {class}; profile \
+                         restoration was not authorized; {}",
+                        Self::MAY_STILL_BE_ON
+                    ),
+                    data,
+                );
             }
             Some((class, deadline_detail, data))
         } else {

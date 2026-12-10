@@ -7260,15 +7260,28 @@ fn unmasked_resume_divergence(
 /// snapshotted into `SpawnMemberSpec::override_profile` with
 /// `auto_compact_threshold` replaced by the floor, which meerkat-mob lowers
 /// into `SessionBuildOptions::auto_compact_threshold_override` (the strongest
-/// compaction-threshold authority). The registry is in-memory only, and the
-/// verb clears the entry when it rebuilds the member without the floor. The
-/// floor itself is persisted all the same: Core journals a spawn's override
-/// profile on the seat's `MemberSpawned` row and replays it at a restart, so
-/// a member seated with the floor builds with it until a later seat is made
-/// without it (the verb's restoring rebuild, or the seat it asks for when
-/// the wake of its first rebuild fails; a reset; a respawn of an identity
-/// the host's roster declares). A crash mid-verb therefore leaves the member
-/// compacting at the floor after the next boot, with no entry here.
+/// compaction-threshold authority).
+///
+/// The registry is in-memory only, and only the verb changes an entry. It
+/// clears the entry once the floor is off the member's seat. It keeps the
+/// entry with the removal owed when the call ended without taking the floor
+/// off although it was entitled to, or when a successor on the same session
+/// replaced the member: the verb's next call for the identity asks for that
+/// removal before anything else. It keeps the entry as it is when the call
+/// ended with no right to rebuild the member (its maintenance turn may still
+/// run): later calls are refused until the process ends. A respawn or a
+/// reset of the identity leaves the entry alone, so an owed removal is still
+/// asked for after either.
+///
+/// The floor itself is persisted all the same: Core journals a spawn's
+/// override profile on the seat's `MemberSpawned` row and replays it at a
+/// restart, so a member seated with the floor builds with it until a later
+/// seat is made without it (the verb's restoring rebuild; the seat or the
+/// retirement it asks for when its first rebuild fails; the removal a later
+/// call finishes; a reset; a respawn of an identity the host's roster
+/// declares). A process that ends mid-verb therefore leaves the member
+/// compacting at the floor after the next boot, with no entry here, and
+/// nothing at a start takes the floor off.
 #[derive(Debug, Default)]
 pub struct CompactionFloorRegistry {
     floors: std::sync::Mutex<std::collections::BTreeMap<String, CompactionFloorEntry>>,
@@ -7283,10 +7296,11 @@ struct CompactionFloorEntry {
     operation_id: Option<String>,
     apply_to_build: bool,
     /// The call that seated the floor ended without taking it off again,
-    /// though it was entitled to: the removal is owed, and the verb's next
-    /// call for the identity asks for it before anything else. An entry
-    /// that is neither armed for a build nor owed belongs to a call still
-    /// in flight, or to one that ended with no right to rebuild the member
+    /// though it was entitled to, or a successor on the same session
+    /// replaced its member: the removal is owed, and the verb's next call
+    /// for the identity asks for it before anything else. An entry that is
+    /// neither armed for a build nor owed belongs to a call still in
+    /// flight, or to one that ended with no right to rebuild the member
     /// (its turn may still run), and holds the identity until the process
     /// ends.
     removal_owed: bool,

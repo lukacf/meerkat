@@ -34,10 +34,12 @@ const WAIT: &str = "workgraph_wait";
 
 /// A host's timer that records what it is asked. During `arm` it looks the
 /// wait up in the store, so a row can tell that the deadline is armed before
-/// the wait exists.
+/// the wait exists. A row can have it answer `arm` only at a time it names,
+/// as a host that stalls between arming a deadline and answering does.
 struct RecordingTimer {
     store: Arc<dyn WorkGraphStore>,
     refuse: AtomicBool,
+    answer_arm_at: Mutex<Option<DateTime<Utc>>>,
     armed: Mutex<Vec<Armed>>,
     told_wakes_may_be_owed: AtomicUsize,
 }
@@ -55,6 +57,7 @@ impl RecordingTimer {
         let timer = Arc::new(Self {
             store: Arc::clone(store),
             refuse: AtomicBool::new(false),
+            answer_arm_at: Mutex::new(None),
             armed: Mutex::new(Vec::new()),
             told_wakes_may_be_owed: AtomicUsize::new(0),
         });
@@ -96,6 +99,10 @@ impl WorkWaitTimer for RecordingTimer {
         });
         if self.refuse.load(Ordering::SeqCst) {
             return Err(WorkWaitTimerError::refused("the host is at its limit"));
+        }
+        let answer_at = *self.answer_arm_at.lock().expect("answer time");
+        if let Some(answer_at) = answer_at {
+            tokio::time::sleep((answer_at - Utc::now()).to_std().unwrap_or_default()).await;
         }
         Ok(WorkWaitTimerArmed::new(
             Self::schedule_id(&request.wait_id),
@@ -700,6 +707,216 @@ async fn a_failed_arm_writes_no_wait() {
         1,
         "a refused wait does not add the waits' domain to the file"
     );
+}
+
+/// A wait counts as due from its deadline in whole milliseconds, rounded up:
+/// an observation inside the deadline's own millisecond does not time it
+/// out, and one at that instant does. The timer is asked to fire at that
+/// instant. A deadline at a whole millisecond is that instant itself.
+#[tokio::test]
+async fn a_wait_counts_as_due_from_its_deadline_rounded_up_to_the_millisecond() {
+    let store = memory_store();
+    let service = scoped(&store, "realm-a", "default");
+    let timer = RecordingTimer::install(&store);
+    let whole = DateTime::<Utc>::from_timestamp_millis(
+        (Utc::now() + Duration::hours(1)).timestamp_millis(),
+    )
+    .expect("a whole millisecond");
+    let host = WorkWaitHost::new(Arc::clone(&store));
+
+    // A deadline 400 microseconds past a whole millisecond.
+    let item = open_item(&service, "report with a deadline inside a millisecond").await;
+    let deadline = whole + Duration::microseconds(400);
+    let receipt = tool(&service, WAIT, wait_args(&item, deadline)).await;
+    let wait: WorkWait = serde_json::from_value(receipt["wait"].clone()).expect("the wait");
+    assert_eq!(
+        wait.deadline_at, deadline,
+        "the deadline is kept as it was given"
+    );
+    assert_eq!(wait.due_at(), whole + Duration::milliseconds(1));
+    assert_eq!(
+        timer.armed()[0].request.due_at(),
+        wait.due_at(),
+        "the timer is asked to fire at the instant the wait counts as due"
+    );
+    let inside = host
+        .observe_wait(
+            &wait.realm_id,
+            &wait.namespace,
+            &wait.wait_id,
+            whole + Duration::microseconds(999),
+        )
+        .await
+        .expect("observe inside the deadline's millisecond")
+        .expect("the wait is stored");
+    assert_eq!(
+        inside.outcome,
+        WorkWaitDeadlineOutcome::NotDue,
+        "an observation after the deadline and inside its millisecond does not time the wait out"
+    );
+    let at_the_instant = host
+        .observe_wait(
+            &wait.realm_id,
+            &wait.namespace,
+            &wait.wait_id,
+            wait.due_at(),
+        )
+        .await
+        .expect("observe at the instant the wait is due")
+        .expect("the wait is stored");
+    assert_eq!(
+        at_the_instant.outcome,
+        WorkWaitDeadlineOutcome::TimedOutNoOwner,
+        "{at_the_instant:?}"
+    );
+
+    // A deadline at a whole millisecond.
+    let item = open_item(&service, "report with a deadline at a whole millisecond").await;
+    let receipt = tool(&service, WAIT, wait_args(&item, whole)).await;
+    let wait: WorkWait = serde_json::from_value(receipt["wait"].clone()).expect("the wait");
+    assert_eq!(wait.due_at(), whole, "the same instant rounded down and up");
+    assert_eq!(timer.armed()[1].request.due_at(), whole);
+    let at_the_deadline = host
+        .observe_wait(&wait.realm_id, &wait.namespace, &wait.wait_id, whole)
+        .await
+        .expect("observe at the deadline")
+        .expect("the wait is stored");
+    assert_eq!(
+        at_the_deadline.outcome,
+        WorkWaitDeadlineOutcome::TimedOutNoOwner,
+        "{at_the_deadline:?}"
+    );
+}
+
+/// A wait recorded before its deadline is left to its timer: the open does
+/// not observe it, the receipt holds it waiting, and the timer is told
+/// nothing.
+#[tokio::test]
+async fn an_open_recorded_before_its_deadline_is_left_to_its_timer() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("workgraph.sqlite3");
+    for store in [memory_store(), sqlite_store(&path)] {
+        let service = scoped(&store, "realm-a", "default");
+        let timer = RecordingTimer::install(&store);
+        let item = open_item(&service, "report").await;
+
+        let receipt = tool(
+            &service,
+            WAIT,
+            wait_args(&item, Utc::now() + Duration::hours(1)),
+        )
+        .await;
+
+        let wait: WorkWait = serde_json::from_value(receipt["wait"].clone()).expect("the wait");
+        assert_eq!(wait.status, WorkWaitStatus::Waiting);
+        assert_eq!(stored(&store, &wait).await, wait);
+        assert_eq!(
+            timer.told(),
+            0,
+            "nothing is owed: the timer is told nothing"
+        );
+    }
+}
+
+/// A timer has one run, and a timer that became due before the wait was
+/// recorded ran without finding it. A host that answers `arm` only after the
+/// deadline stands for every such case: the open records the wait, finds it
+/// due by the store's clock, observes it at once and tells the timer that a
+/// wake may be owed. The receipt holds the wait as that observation left it.
+/// The order is unchanged: the deadline is armed before the wait exists.
+#[tokio::test]
+async fn an_open_whose_wait_is_recorded_after_its_deadline_observes_that_wait_at_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("workgraph.sqlite3");
+    for store in [memory_store(), sqlite_store(&path)] {
+        let service = scoped(&store, "realm-a", "default");
+        let timer = RecordingTimer::install(&store);
+        let item = open_item(&service, "report whose wait is recorded late").await;
+        let deadline = Utc::now() + Duration::milliseconds(150);
+        *timer.answer_arm_at.lock().expect("answer time") =
+            Some(deadline + Duration::milliseconds(20));
+
+        let receipt = tool(&service, WAIT, wait_args(&item, deadline)).await;
+
+        assert!(
+            Utc::now() > deadline,
+            "the wait was recorded after its deadline"
+        );
+        let armed = timer.armed();
+        assert_eq!(armed.len(), 1, "{armed:?}");
+        assert!(
+            !armed[0].wait_existed,
+            "the deadline is armed before the wait is recorded"
+        );
+        let wait: WorkWait = serde_json::from_value(receipt["wait"].clone()).expect("the wait");
+        assert!(
+            matches!(wait.status, WorkWaitStatus::TimedOut { owner: None, .. }),
+            "the receipt holds the wait as the open's observation left it: {:?}",
+            wait.status
+        );
+        assert_eq!(
+            receipt["timer_schedule_id"],
+            json!(RecordingTimer::schedule_id(&wait.wait_id)),
+            "{receipt}"
+        );
+        let recorded = stored(&store, &wait).await;
+        assert_eq!(
+            recorded, wait,
+            "the receipt and the store hold the same wait"
+        );
+        assert_eq!(
+            recorded.wake_state(WorkWaitWakeRecipientKind::Waiter),
+            WorkWaitWakeState::Owed,
+            "the waiter's wake is owed from the open's observation on"
+        );
+        assert_eq!(
+            timer.told(),
+            1,
+            "the open tells the timer once that a wake may be owed"
+        );
+        let owed = WorkWaitHost::new(Arc::clone(&store))
+            .owed_wakes(None, 8)
+            .await
+            .expect("owed wakes");
+        assert_eq!(owed.wakes.len(), 1, "{:?}", owed.wakes);
+    }
+}
+
+/// A wait whose deadline has passed and that nothing has observed is still
+/// ended by its condition: the commit that closes its item judges the wait
+/// by the item, not by the clock, and the waiter is owed the wake of a met
+/// condition.
+#[tokio::test]
+async fn a_wait_past_its_deadline_that_nothing_observed_is_ended_by_its_condition() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("workgraph.sqlite3");
+    for store in [memory_store(), sqlite_store(&path)] {
+        let service = scoped(&store, "realm-a", "default");
+        let timer = RecordingTimer::install(&store);
+        let item = open_item(&service, "report closed after its wait's deadline").await;
+        let deadline = Utc::now() + Duration::milliseconds(100);
+        let wait = open_wait(&service, &item, deadline).await;
+        tokio::time::sleep((deadline - Utc::now()).to_std().unwrap_or_default()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            stored(&store, &wait).await.status,
+            WorkWaitStatus::Waiting,
+            "nothing observed the deadline"
+        );
+
+        close_item(&service, &item).await;
+
+        let ended = stored(&store, &wait).await;
+        assert!(
+            matches!(ended.status, WorkWaitStatus::Satisfied { .. }),
+            "{:?}",
+            ended.status
+        );
+        let wakes = ended.undelivered_wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert_eq!(wakes[0].reason, WorkWaitWakeReason::ConditionMet);
+        assert_eq!(timer.told(), 1, "the close told the timer once");
+    }
 }
 
 /// The close of an item somebody waits for tells the host's timer once,

@@ -579,23 +579,33 @@ Notes on that file:
 
 If you do not need to compile at all, the runtime stage alone can unpack a
 prebuilt Linux release archive. `debian:bookworm-slim` ships glibc 2.36, above
-the 2.31 floor the release binaries are built against (next section):
+the 2.31 floor the release binaries are built against (next section). The
+archive is checked against the release's `checksums.sha256` before it is
+unpacked, and only its one member, `rkat`, is taken out of it:
 
 ```dockerfile
 FROM debian:bookworm-slim
-ARG RKAT_VERSION=0.8.32
+# Set to a released version, x.y.z without the leading v.
+ARG RKAT_VERSION
 ARG RKAT_TARGET=x86_64-unknown-linux-gnu
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL "https://github.com/lukacf/meerkat/releases/download/v${RKAT_VERSION}/rkat-${RKAT_VERSION}-${RKAT_TARGET}.tar.gz" \
-       | tar -xz -C /usr/local/bin \
+    && test -n "${RKAT_VERSION}" \
+    && cd /tmp \
+    && base="https://github.com/lukacf/meerkat/releases/download/v${RKAT_VERSION}" \
+    && archive="rkat-${RKAT_VERSION}-${RKAT_TARGET}.tar.gz" \
+    && curl -fsSLO "${base}/${archive}" \
+    && curl -fsSLO "${base}/checksums.sha256" \
+    && sha256sum --ignore-missing --check --strict checksums.sha256 \
+    && tar -xzf "${archive}" -C /usr/local/bin rkat \
+    && rm "${archive}" checksums.sha256 \
     && rkat --version
 ```
 
-Verify the download against the release's `checksums.sha256` (and, if you use
-the GitHub CLI, its build provenance attestation; see below) before trusting it
-in production.
+Build it with `--build-arg RKAT_VERSION=<version>`. If you use the GitHub CLI,
+also verify the archive's build provenance attestation (see below) before
+trusting it in production.
 
 Not covered by the prebuilt binaries: Alpine and other musl-based images. No
 musl target is published, and the glibc binaries are not tested under

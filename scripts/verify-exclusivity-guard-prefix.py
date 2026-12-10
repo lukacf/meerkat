@@ -2,8 +2,9 @@
 """Check every exported guard-prefix control against the original state relation.
 
 The Make lane generates fresh Rust exports through repo-cargo/nextest first.
-The default suite runs nineteen guard-prefix reference/candidate pairs. The
-guard-permutation suite runs its nine additional named pairs. Full logs and DOT
+The default suite runs twenty-seven guard-prefix reference/candidate pairs. The
+guard-permutation suite runs its nine additional named pairs; dead-binding runs
+ten additional named pairs. Full logs and DOT
 are retained in a fresh output directory. It never builds or changes source.
 
 Plain DOT writer contract: tlaplus1813307068bbc5759a441df820f3f548948d6b7a,
@@ -49,6 +50,14 @@ EXPECTED_CASES = {
     "wrong_phase_skips_partial_domain": ("pass", "", "yes"),
     "quantified_fresh_local": ("pass", "", "yes"),
     "quantified_outer_domain": ("pass", "", "yes"),
+    "scalar_map_graph": ("pass", "", "yes"),
+    "scalar_map_erased_payload": ("pass", "", "different"),
+    "empty_map_keys_graph": ("pass", "", "yes"),
+    "empty_map_values_graph": ("pass", "", "yes"),
+    "scalar_map_first_guard_error": ("error", "map_first_missing", "no"),
+    "partial_map_key_suffix": ("error", "map_key_missing", "no"),
+    "partial_map_value_suffix": ("error", "map_value_missing", "no"),
+    "lazy_partial_map_value_suffix": ("error", "lazy_map_missing", "no"),
 }
 
 
@@ -63,7 +72,30 @@ PERMUTATION_CASES = {
     "permutation_shared_widening": ("invariant", "NoAmbiguousTransition", "no"),
     "permutation_ast_widening": ("invariant", "NoAmbiguousTransition", "no"),
 }
-SUITES = {"guard-prefix": EXPECTED_CASES, "guard-permutation": PERMUTATION_CASES}
+DEAD_BINDING_CASES = {
+    "dead_all_graph": ("pass", "", "yes"),
+    "dead_mixed_graph": ("pass", "", "yes"),
+    "dead_guard_graph": ("pass", "", "yes"),
+    "dead_overlap_invariant": ("invariant", "NoAmbiguousTransition", "no"),
+    "dead_helper_refusal": ("pass", "", "yes"),
+    "dead_quantifier_refusal": ("pass", "", "yes"),
+    "dead_empty_domain": ("pass", "", "yes"),
+    "dead_partial_domain_error": ("error", "dead_domain_missing", "no"),
+    "dead_independent_action_error": ("error", "dead_body_missing", "no"),
+    "dead_payload_erasure": ("pass", "", "different"),
+}
+DEAD_BINDING_PROOFS = {
+    "dead_all_graph": {"PickZero": ["x", "y"]},
+    "dead_mixed_graph": {"PickZero": ["y"]},
+    "dead_guard_graph": {"PickZero": ["y"]},
+    "dead_overlap_invariant": {"PickZero": ["y"], "Sibling": ["y"]},
+    "dead_helper_refusal": {}, "dead_quantifier_refusal": {},
+    "dead_empty_domain": {}, "dead_partial_domain_error": {},
+    "dead_independent_action_error": {"PickZero": ["x", "y"]},
+    "dead_payload_erasure": {"PickZero": ["y"]},
+}
+SUITES = {"guard-prefix": EXPECTED_CASES, "guard-permutation": PERMUTATION_CASES,
+          "dead-binding": DEAD_BINDING_CASES}
 
 class DotError(ValueError):
     pass
@@ -264,6 +296,33 @@ def compare(reference, candidate):
 
 
 
+def require_graph_relation(row, left, right):
+    if row['compare_graphs'] == 'different':
+        assert row['name'] in ('scalar_map_erased_payload', 'dead_payload_erasure') and row['expected_kind'] == 'pass', 'unnamed graph mismatch waiver'
+        assert left != right, 'named payload erasure mutant failed to change the state relation'
+    else:
+        assert left == right, 'state relation differs: ' + row['name']
+    if row['name'] in ('dead_mixed_graph', 'dead_payload_erasure'):
+        def live_values(graph):
+            return {state['state_bindings']['seen_x'] for state in graph['states']
+                    if state['state_bindings'].get('model_step_count') == '1'}
+        assert live_values(left) == {'0', '1', '2'}, 'reference lost live x payload values'
+        assert live_values(right) == ({'0'} if row['name'] == 'dead_payload_erasure' else {'0', '1', '2'}), 'candidate live x payload coverage differs'
+    def payloads(graph):
+        return {(state['state_bindings']['seen_y_present'], state['state_bindings']['seen_y_key'],
+                 state['state_bindings']['seen_y_value']) for state in graph['states']
+                if state['state_bindings'].get('model_step_count') == '1'}
+    empty = {('FALSE', 'FALSE', '0')}
+    if row['name'] in ('scalar_map_graph', 'scalar_map_erased_payload'):
+        complete = empty | {('TRUE', key, value) for key in ('FALSE', 'TRUE') for value in ('0', '1', '2')}
+        assert payloads(left) == complete, 'reference did not retain all seven finite maps'
+        assert payloads(right) == (empty if row['name'] == 'scalar_map_erased_payload' else complete), 'candidate map payload coverage differs'
+    if row['name'] in ('empty_map_keys_graph', 'empty_map_values_graph'):
+        # A map with empty K or V is a singleton domain, not an empty domain.
+        for graph in (left, right):
+            assert payloads(graph) == empty, 'empty function was not explored exactly'
+
+
 def utc(): return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 def sha(path): return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -333,14 +392,18 @@ def classify(row, code, stdout, stderr, timed_out=False, resource_pause=False):
         # contracts separate and match only the first complete causal block.
         contract = EXPECTED_CASES.get(row.get('name'))
         permutation_contract = PERMUTATION_CASES.get(row.get('name'))
-        original_error = kind == 'error' and contract == ('error', expected, 'no')
+        dead_contract = DEAD_BINDING_CASES.get(row.get('name'))
+        dead_error = kind == 'error' and dead_contract == ('error', expected, 'no')
+        dead_domain_error = dead_error and row.get('name') == 'dead_partial_domain_error'
+        map_guard_error = row.get('name') == 'scalar_map_first_guard_error' and contract == (kind, expected, 'no')
+        original_error = kind == 'error' and contract == ('error', expected, 'no') and not map_guard_error
         permutation_error = permutation_contract == (kind, expected, 'no') and kind in ('error', 'multi-error')
-        if not original_error and not permutation_error:
+        if not original_error and not permutation_error and not map_guard_error and not dead_error:
             errors.append('runtime error is permitted only for a named partial-field fixture')
         if kind == 'multi-error' and row.get('name') != 'permutation_multi_tuple_error':
             errors.append('multiple first causes are permitted only for the named multi-invalid-tuple fixture')
         allowed_fields = expected.split(',') if permutation_error else [expected]
-        records = ('[ok |-> 0]',) if original_error else (
+        records = ('[ok |-> 0]',) if original_error or dead_domain_error else (
             '[tag |-> "none", value |-> "none"]',
             '[value |-> "none", tag |-> "none"]',
         )
@@ -355,8 +418,8 @@ def classify(row, code, stdout, stderr, timed_out=False, resource_pause=False):
         # These named guard defects may be evaluated by a shared GuardPrefix
         # in the bound generated companion. Action/update and original domain
         # defects must still originate in model; no arbitrary module is allowed.
-        guard_location = permutation_error and row.get('name') in (
-            'permutation_single_guard_error', 'permutation_multi_tuple_error')
+        guard_location = map_guard_error or (permutation_error and row.get('name') in (
+            'permutation_single_guard_error', 'permutation_multi_tuple_error'))
         module = r'(?:model|exclusivity)' if guard_location else 'model'
         location = (r'line [1-9][0-9]*, col [1-9][0-9]* to line [1-9][0-9]*, col [1-9][0-9]* of module '
                     + module)
@@ -417,6 +480,18 @@ def inspect_side(directory, side, case_name=None):
             assert all(isinstance(domain, str) and domain for domain in domains)
         # This validates metadata shape only. Native controls pin original
         # argument positions and the actual rendered nonidentity order.
+    name = case_name or directory.parent.name
+    if name in DEAD_BINDING_CASES:
+        assert decision.get('dead_bindings') == DEAD_BINDING_PROOFS[name], 'dead-binding proof changed'
+        assert isinstance(decision.get('binding_orders'), dict), 'binding order proof missing'
+        assert decision.get('evaluation_scope') == 'complete labelled states, initial states and distinct successor relation; Checked definitions separately unchanged; no tuple multiplicity or runtime effect equivalence claim', 'dead-binding scope changed'
+        if side == 'candidate' and DEAD_BINDING_PROOFS[name]:
+            assert decision['admission'] == 'optimized', 'dead-binding candidate unexpectedly fell back'
+        for arm, dead in decision['dead_bindings'].items():
+            order = decision['binding_orders'].get(arm)
+            assert isinstance(order, list) and len(order) == len(set(order)), 'invalid full binding order'
+            assert set(dead) <= set(order), 'dead binding absent from quantifier order'
+            assert len(decision['admitted_transitions'].get(arm, [])) == len(order), 'original domain arity changed'
     if side == 'reference':
         assert decision['admission'] == 'original_reference'
         assert (directory / 'exclusivity.tla').read_bytes() == (directory / 'incoming-exclusivity.tla').read_bytes()
@@ -427,7 +502,7 @@ def inspect_side(directory, side, case_name=None):
     mutant = 'post_generation_mutation' in decision
     assert mutant == ('pristine-optimized-exclusivity.tla' in names)
     if mutant:
-        assert side == 'candidate' and (case_name or directory.parent.name) in ('shared_prefix_widening', 'permutation_shared_widening')
+        assert side == 'candidate' and (case_name or directory.parent.name) in ('shared_prefix_widening', 'permutation_shared_widening', 'scalar_map_erased_payload', 'dead_payload_erasure')
         assert decision['admission'] == 'optimized' and decision['post_generation_mutation']
     check_config_text((directory / 'ci.cfg').read_text(),
                       (directory / 'exclusivity.tla').read_text(),
@@ -438,7 +513,7 @@ def inspect_side(directory, side, case_name=None):
 def load_inventory(root, suite='guard-prefix'):
     expected_cases = SUITES[suite]
     paths = sorted(root.glob('*/control.tsv'))
-    assert {p.parent.name for p in paths} == set(expected_cases), ('nineteen named controls required' if suite == 'guard-prefix' else 'nine named permutation controls required')
+    assert {p.parent.name for p in paths} == set(expected_cases), ({'guard-prefix': 'twenty-seven named controls required', 'guard-permutation': 'nine named permutation controls required', 'dead-binding': 'ten named dead-binding controls required'}[suite])
     assert {p.name for p in root.iterdir()} <= set(expected_cases) | {'canonical-meerkat'}, 'unexpected export entry'
     rows = []
     for path in paths:
@@ -556,7 +631,7 @@ def execute_side(args, root, exports_hashes, tools, row, side, output):
     result['dot'] = {'sha256': sha(dot), 'bytes': dot.stat().st_size} if dot.exists() else None
     if result['ok'] and not dot.exists():
         result['ok'] = False; result.setdefault('errors', []).append('DOT dump missing')
-    if result['ok'] and (row['compare_graphs'] == 'yes' or row['expected_kind'] == 'deadlock'):
+    if result['ok'] and (row['compare_graphs'] in ('yes', 'different') or row['expected_kind'] == 'deadlock'):
         try:
             graph = normalize(dot.read_text())
             if row['expected_kind'] == 'deadlock':
@@ -617,12 +692,12 @@ def main(argv=None):
                 pair[side] = execute_side(args, root, exports_hashes, tools, row, side, output)
                 results.append({'case': row['name'], 'side': side, 'ok': pair[side]['ok']})
                 assert pair[side]['ok'], f"unexpected TLC outcome: {row['name']}/{side}"
-            if row['compare_graphs'] == 'yes' or row['expected_kind'] == 'deadlock':
+            if row['compare_graphs'] in ('yes', 'different') or row['expected_kind'] == 'deadlock':
                 left = json.loads((output / row['name'] / 'reference/NORMALIZED-GRAPH.json').read_text())
                 right = json.loads((output / row['name'] / 'candidate/NORMALIZED-GRAPH.json').read_text())
                 save(output / row['name'] / 'COMPARISON.json', {'equal': left == right,
                     'reference_counts': left['counts'], 'candidate_counts': right['counts']})
-                assert left == right, 'state relation differs: ' + row['name']
+                require_graph_relation(row, left, right)
         ok = len(results) == expected_jvms
     finally:
         save(output / 'SUMMARY.json', {'utc': utc(), 'ok': ok, 'suite': args.suite, 'expected_pairs': expected_pairs,

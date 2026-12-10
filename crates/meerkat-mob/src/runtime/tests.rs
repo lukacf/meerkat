@@ -44949,8 +44949,7 @@ async fn member_stopped_during_its_startup_restore(
         Duration::from_secs(10),
         paused.resumed.ensure_member_live(&identity),
     )
-    .await
-    .map(|answer| answer.map(|_| ()));
+    .await;
     assert_eq!(
         paused.resumed.status().await.expect("mob status"),
         MobState::Running,

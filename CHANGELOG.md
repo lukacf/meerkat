@@ -70,6 +70,20 @@ them.
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
 
+- Behaviour-only (not measured by the gate), Rust API of `meerkat-runtime`:
+  `EphemeralRuntimeDriver::drain_events` and
+  `PersistentRuntimeDriver::drain_events` return the undrained runtime
+  events oldest first, as before, and now at most the newest 256 of them. A
+  driver keeps no more than 256 undrained events: an event recorded at that
+  bound drops the oldest undrained one, so a caller that drains less often
+  than every 256 events no longer receives the older ones. An operation of
+  the driver that fails and rolls its state back still removes the events
+  it recorded, and it does not bring back an event the bound dropped in
+  between. The signatures are unchanged, and the doc comments of both
+  methods state the bound. Until now the record grew without bound for the
+  life of a session, by about 3 KiB a turn, and nothing in a stock host
+  reads it.
+
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
 

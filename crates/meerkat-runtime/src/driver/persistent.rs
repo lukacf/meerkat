@@ -2532,7 +2532,14 @@ impl PersistentRuntimeDriver {
         self.inner.contract_begin_run_authority(run_id)
     }
 
-    /// Get pending events (delegates to inner).
+    /// Take the runtime events recorded since the last drain, oldest first
+    /// (delegates to inner).
+    ///
+    /// The driver keeps at most the newest 256 undrained events: an event
+    /// recorded while 256 are undrained drops the oldest of them, so a
+    /// caller that drains less often than that receives the newest 256 and
+    /// not the ones before them. A drain empties the record. See
+    /// [`EphemeralRuntimeDriver::drain_events`].
     pub fn drain_events(&mut self) -> Vec<RuntimeEventEnvelope> {
         self.inner.drain_events()
     }

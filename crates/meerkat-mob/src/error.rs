@@ -1864,6 +1864,13 @@ pub enum MobError {
         missing: Vec<String>,
     },
 
+    /// A placed spawn requires member work orders and its placement host did
+    /// not declare them. MobMachine refused the spawn and changed nothing;
+    /// nothing was sent to the host. The host's operator turns the
+    /// capability on.
+    #[error("host '{host_id}' did not declare member work orders, which the placed spawn requires")]
+    MemberWorkOrdersNotDeclared { host_id: String },
+
     /// A fork admitted in its source member's own turn (`CallerTurn`) owes
     /// its job to that member: the job's owner session must be the source
     /// member's bridge session. Refused before anything is forked or seated.

@@ -100247,6 +100247,9 @@ fn summarize_mob_runtime_error(error: &MobError) -> String {
         MobError::MemberCustodyDeferred { .. } => "member_custody_deferred".to_string(),
         MobError::MobQuarantined { class, .. } => format!("mob_quarantined:{class}"),
         MobError::SpawnMemberAdmissionDenied { .. } => "spawn_member_admission_denied".to_string(),
+        MobError::MemberWorkOrdersNotDeclared { .. } => {
+            "member_work_orders_not_declared".to_string()
+        }
         MobError::BridgeRequestTimedOut { .. } => "bridge_request_timed_out".to_string(),
         MobError::HostUnreachable { .. } => "host_unreachable".to_string(),
         MobError::HostCommandOutcomeUncertain { command, .. } => {
@@ -105312,6 +105315,9 @@ struct HostDaemonStub {
     /// The release name the stub declares in its capability record from now
     /// on, in place of [`host_stub_capabilities`]' own.
     declared_engine_version: Arc<std::sync::Mutex<Option<String>>>,
+    /// Whether the stub declares member work orders in its capability
+    /// record from now on.
+    declared_member_work_orders: Arc<AtomicBool>,
 }
 
 impl HostDaemonStub {
@@ -105339,6 +105345,12 @@ impl HostDaemonStub {
             .declared_engine_version
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(engine_version.to_string());
+    }
+
+    /// Declare, or stop declaring, member work orders from now on.
+    fn declare_member_work_orders(&self, declared: bool) {
+        self.declared_member_work_orders
+            .store(declared, Ordering::Relaxed);
     }
 }
 
@@ -105368,8 +105380,10 @@ fn host_stub_capabilities() -> super::bridge_protocol::BridgeCapabilities {
 /// release name a test told it to declare if one did.
 fn declared_host_stub_capabilities(
     declared_engine_version: &std::sync::Mutex<Option<String>>,
+    declared_member_work_orders: &AtomicBool,
 ) -> super::bridge_protocol::BridgeCapabilities {
     let mut capabilities = host_stub_capabilities();
+    capabilities.member_work_orders = declared_member_work_orders.load(Ordering::Relaxed);
     if let Some(engine_version) = declared_engine_version
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -105401,6 +105415,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
     let bind_peer_id_override: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
     let declared_engine_version: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));
+    let declared_member_work_orders = Arc::new(AtomicBool::new(false));
 
     let responder_runtime = runtime.clone();
     let responder_address = address.clone();
@@ -105415,6 +105430,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
     let responder_reject_rebinds = reject_rebinds.clone();
     let responder_bind_peer_id_override = bind_peer_id_override.clone();
     let responder_declared_engine_version = declared_engine_version.clone();
+    let responder_declared_member_work_orders = declared_member_work_orders.clone();
     let task = tokio::spawn(async move {
         // Recorded (supervisor peer id, epoch) per mob: the host DSL binding
         // facts in miniature, driving the rebind ladder below.
@@ -105498,6 +105514,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                     binding_generation: payload.binding_generation,
                                     capabilities: declared_host_stub_capabilities(
                                         &responder_declared_engine_version,
+                                        &responder_declared_member_work_orders,
                                     ),
                                     live_endpoint: responder_live_endpoint.clone(),
                                 },
@@ -105543,6 +105560,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                             binding_generation: payload.binding_generation,
                                             capabilities: declared_host_stub_capabilities(
                                         &responder_declared_engine_version,
+                                        &responder_declared_member_work_orders,
                                     ),
                                             live_endpoint: responder_live_endpoint.clone(),
                                         },
@@ -105558,6 +105576,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                             binding_generation: payload.binding_generation,
                                             capabilities: declared_host_stub_capabilities(
                                         &responder_declared_engine_version,
+                                        &responder_declared_member_work_orders,
                                     ),
                                             live_endpoint: responder_live_endpoint.clone(),
                                         },
@@ -105650,6 +105669,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
                                 members: Vec::new(),
                                 capabilities: declared_host_stub_capabilities(
                                     &responder_declared_engine_version,
+                                    &responder_declared_member_work_orders,
                                 ),
                             },
                         ))
@@ -105705,6 +105725,7 @@ async fn spawn_host_daemon_stub(label: &str, live_endpoint: Option<String>) -> H
         reject_rebinds,
         bind_peer_id_override,
         declared_engine_version,
+        declared_member_work_orders,
     }
 }
 
@@ -110118,6 +110139,7 @@ mod fork_job_terminal;
 /// Producer bridge Part B: held spawns.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod held_spawn;
+mod host_member_work_orders;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod host_outage_recovery;
 /// SQLite-backed intent-managed identities converge while convergence-status

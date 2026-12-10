@@ -20,6 +20,7 @@ mod dormant_kickoff;
 mod dormant_seat;
 mod dormant_wiring;
 pub(super) mod explicit_resume;
+mod host_member_work_orders;
 #[cfg(feature = "runtime-adapter")]
 mod host_preparation_hold;
 mod identity_change;
@@ -42972,15 +42973,10 @@ impl MobActor {
             Some(handoff) => handoff,
             None => {
                 // Denial arms accept the input, mutate nothing, and emit
-                // the typed admission verdict.
-                let admission = transition.effects().iter().find_map(|effect| match effect {
-                    mob_dsl::MobMachineEffect::SpawnMemberAdmissionResolved { admission } => {
-                        Some(*admission)
-                    }
-                    _ => None,
-                });
-                match admission {
-                        Some(admission) => fail!(MobError::SpawnMemberAdmissionDenied { admission }),
+                // their verdict: the typed admission kind, or the refusal
+                // for a host that did not declare member work orders.
+                match host_member_work_orders::remote_spawn_refusal(transition.effects()) {
+                        Some(refusal) => fail!(refusal),
                         None => fail!(MobError::Internal(
                             "BeginSpawnExec(remote) emitted neither materialization handoff nor admission verdict"
                                 .to_string(),
@@ -62569,6 +62565,14 @@ impl MobActor {
                 bind.live_endpoint.clone(),
             )?;
             Self::enforce_host_capability_contract(&host_id, required_capabilities, &capabilities)?;
+            // Nothing is written yet: a host that no longer declares the
+            // member work orders a placed member was admitted under is
+            // answered with the violation, and its recorded record stays.
+            host_member_work_orders::enforce_member_work_orders_contract(
+                self.dsl_authority.state(),
+                &host_id,
+                &capabilities,
+            )?;
             if let HostFactsRefresh::Deferred { phase } = self
                 .refresh_current_host_facts(
                     &host_id,
@@ -62868,6 +62872,18 @@ impl MobActor {
         if let Err(capability_error) =
             Self::enforce_host_capability_contract(&host_id, required_capabilities, &capabilities)
         {
+            return Err(self.quarantine_uncertain_host_bind(&peer, capability_error));
+        }
+        // A host bound anew while a member admitted under its member work
+        // orders declaration is still placed there must declare them again.
+        // MobMachine would refuse the commit; the violation names the
+        // capability, and the bind is quarantined as any refused commit
+        // after the host's acknowledgement is.
+        if let Err(capability_error) = host_member_work_orders::enforce_member_work_orders_contract(
+            self.dsl_authority.state(),
+            &host_id,
+            &capabilities,
+        ) {
             return Err(self.quarantine_uncertain_host_bind(&peer, capability_error));
         }
         let live_endpoint = match bind
@@ -63792,6 +63808,18 @@ impl MobActor {
             // is the only boundary allowed to re-establish the contract.
             return Err(self.durable_uncertainty_fail_stop.record(error));
         }
+        // Member work orders are judged apart, and a violation does not end
+        // the actor: the host answered, the member it can no longer serve
+        // work orders for stays placed, and the mob runs on so that the
+        // member can be retired, which ends the requirement. The recorded
+        // declaration stays (no refresh below), nothing else of this answer
+        // is absorbed, and the observation fails with the violation for as
+        // long as it lasts: it is the host's failure reason.
+        host_member_work_orders::enforce_member_work_orders_contract(
+            self.dsl_authority.state(),
+            host_id,
+            &capabilities,
+        )?;
         // A refresh MobMachine deferred (the mob does not run) is no failure
         // of this observation: the host answered and authenticated, the
         // recorded record stays, and nothing below reads a capability fact.
@@ -64941,6 +64969,14 @@ impl MobActor {
         Self::enforce_host_capability_contract(
             host_id,
             Self::required_host_capabilities(self.dsl_authority.state(), host_id),
+            &capabilities,
+        )?;
+        // The rebind re-declares the whole record, the member work orders
+        // declaration among it; a violation ends the actor here as every
+        // rebind acknowledgement that cannot be absorbed does.
+        host_member_work_orders::enforce_member_work_orders_contract(
+            self.dsl_authority.state(),
+            host_id,
             &capabilities,
         )?;
         if recorded_epoch == Some(next.epoch) {

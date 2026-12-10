@@ -366,11 +366,24 @@ pub struct HostCapabilityFacts {
 pub struct HostCapabilitiesComposer {
     probe: Arc<dyn ProviderPresenceProbe>,
     facts: HostCapabilityFacts,
+    member_work_orders: bool,
 }
 
 impl HostCapabilitiesComposer {
     pub fn new(probe: Arc<dyn ProviderPresenceProbe>, facts: HostCapabilityFacts) -> Self {
-        Self { probe, facts }
+        Self {
+            probe,
+            facts,
+            member_work_orders: false,
+        }
+    }
+
+    /// Declare that members placed on this host may act on work orders
+    /// offered to them. Off unless the host's operator turned it on.
+    #[must_use]
+    pub fn with_member_work_orders(mut self, declared: bool) -> Self {
+        self.member_work_orders = declared;
+        self
     }
 
     pub async fn compose(&self) -> Result<BridgeCapabilities, ProviderPresenceProbeError> {
@@ -398,7 +411,8 @@ impl HostCapabilitiesComposer {
             // Approval forwarding lands with member-originated upcalls
             // (phase 3+).
             approval_forwarding: false,
-            member_work_orders: false,
+            // Declared only when the host's operator turned it on.
+            member_work_orders: self.member_work_orders,
             resolvable_providers,
             ..BridgeCapabilities::default()
         })
@@ -5943,6 +5957,32 @@ pub fn build_host_comms_runtime(
 // The actor
 // ---------------------------------------------------------------------------
 
+/// Options of a member host beyond its composition material.
+///
+/// Every option is off unless stated: a host spawned with the defaults is
+/// the host [`spawn_mob_host_actor`] spawns.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct MobHostActorOptions {
+    member_work_orders: bool,
+}
+
+impl MobHostActorOptions {
+    /// Declare that members placed on this host may act on work orders
+    /// offered to them. The host then states the capability in every bind,
+    /// rebind and status answer.
+    #[must_use]
+    pub fn with_member_work_orders(mut self, declared: bool) -> Self {
+        self.member_work_orders = declared;
+        self
+    }
+
+    /// Whether the host declares member work orders.
+    pub(crate) fn member_work_orders(&self) -> bool {
+        self.member_work_orders
+    }
+}
+
 /// Composition material for [`spawn_mob_host_actor`].
 pub struct MobHostActorConfig {
     /// Host-identity comms runtime (from [`build_host_comms_runtime`]).
@@ -6163,6 +6203,15 @@ pub struct MobHostActor {
 pub async fn spawn_mob_host_actor(
     config: MobHostActorConfig,
 ) -> Result<MobHostActorHandle, MobHostActorError> {
+    spawn_mob_host_actor_with_options(config, MobHostActorOptions::default()).await
+}
+
+/// [`spawn_mob_host_actor`] with the host's options stated. Everything that
+/// function documents about preparation and the startup commit holds here.
+pub async fn spawn_mob_host_actor_with_options(
+    config: MobHostActorConfig,
+    options: MobHostActorOptions,
+) -> Result<MobHostActorHandle, MobHostActorError> {
     let MobHostActorConfig {
         host_runtime,
         host_dsl,
@@ -6269,7 +6318,9 @@ pub async fn spawn_mob_host_actor(
     );
     let prepared_descriptor = descriptor.prepare(bootstrap_token.current())?;
 
-    let capabilities = HostCapabilitiesComposer::new(probe, capability_facts);
+    let member_work_orders = options.member_work_orders();
+    let capabilities = HostCapabilitiesComposer::new(probe, capability_facts)
+        .with_member_work_orders(member_work_orders);
 
     // Observation plumbing (DEC-P6E-2): the projection watch + the journal
     // record channel exist for the actor's whole life; the daemon reads

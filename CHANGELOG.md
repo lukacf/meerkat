@@ -348,6 +348,27 @@ them.
   deploying guide's container example and the quickstart's manual download
   now check the archive before unpacking it and take only its one binary.
 
+- **The release's archive read is held in more spellings, and an `rkat-rpc`
+  archive no SDK could download is refused.** Nothing changes for a release
+  as it is built today; the release's own checks are stricter.
+  `scripts/check-release-archive-shape`, which every build job and each
+  publisher runs on an archive before it is uploaded, now also refuses an
+  `rkat-rpc` archive larger than the 256 MiB the SDKs download at most
+  (0.9.22's are 107 to 132 MiB). Such an archive had a shape every read
+  took, and only the digest stamp refused it, after publication. The
+  contract check of the release workflow (`make release-doctor`, check
+  `archive-shape`) now refuses a workflow line it cannot read (a quoted key
+  such as `"if": false`, a space before a key's colon, a flow mapping, an
+  alias), where it used to step over the line and pass; reads an upload's
+  condition and patterns as the runner and the release action do (a status
+  function's name in any case, `files` split on commas); and holds that a
+  file reaches a release through the release action or the semver
+  baseline's upload alone, that a publisher's read runs this repository's
+  check from the job's one checkout under no `BASH_ENV` or `PYTHON*`
+  variable, and that no archive is written again after its read by `tar`
+  in any spelling or by `zip`. The release guide lists what a pass of the
+  check does not say.
+
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The
   compiler stays private to `xtask`; digest manifests and drift checks guard

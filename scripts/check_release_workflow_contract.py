@@ -284,6 +284,167 @@ def job_steps(block: list[str]) -> list[Step]:
 
 
 # --------------------------------------------------------------------------
+# Forms the line parser does not read
+# --------------------------------------------------------------------------
+
+# The parser above reads a key as `<indent><bare key>:` and steps over any
+# other line at a key's indent. YAML reads more: a quoted key, a space before
+# the colon, a flow mapping, a step whose dash is followed by more than one
+# space, a `with` written on one line. A rule that asks "does this step set
+# `if`" would answer no for `"if": false`, and the runner would answer yes. So
+# a workflow is held to the forms the parser reads, and a line in another
+# form is a violation: the check refuses what it cannot read.
+BARE_KEY_LINE = re.compile(r"^( *)([A-Za-z0-9_-]+):(?:\s+(.*))?$")
+STEP_FIRST_KEY = re.compile(r"^( *)- ([A-Za-z0-9_-]+):(?:\s+(.*))?$")
+# Step keys whose value is a mapping the checks read by its keys.
+STEP_MAPPINGS = ("with", "env")
+
+
+def _value_is_block(value: str | None) -> bool:
+    """A key line whose value follows on the lines under it: nothing after
+    the colon but a comment."""
+    return value is None or not value.strip() or value.lstrip().startswith("#")
+
+
+def _key_value_fault(value: str | None) -> str | None:
+    """Why a key's inline value is not one the parser reads as written: an
+    alias or an anchor stands for text that is somewhere else."""
+    if value is not None and value.lstrip()[:1] in ("*", "&"):
+        return "a YAML alias or anchor as its value"
+    return None
+
+
+def _steps_region_faults(region: list[tuple[int, str]], dash: int, where: str) -> list[str]:
+    """The lines of one `steps:` list that the parser does not read.
+
+    `dash` is the indent of a step's dash (6 in a workflow job, 4 in a
+    composite action); a step's keys stand two columns further in, and the
+    keys of its `with` and `env` four. Lines under any other key (a script,
+    a condition over several lines) are text and are not judged.
+    """
+    keys = dash + 2
+    nested = dash + 4
+    faults: list[str] = []
+
+    def unread(number: int, line: str, why: str) -> None:
+        faults.append(f"{where} line {number} is in a form the contract checks do not read ({why}): `{line.strip()}`")
+
+    seen_step = False
+    mapping_open = False
+    nested_seen = False
+    for number, line in region:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = _indent(line)
+        if indent == dash or (indent == keys and seen_step):
+            match = (STEP_FIRST_KEY if indent == dash else BARE_KEY_LINE).match(line)
+            mapping_open = False
+            nested_seen = False
+            if not match:
+                unread(
+                    number,
+                    line,
+                    "a step starts as `- <key>:` with one space after the dash"
+                    if indent == dash
+                    else "a step's key is written `<key>:`, unquoted and with no space before the colon",
+                )
+                continue
+            seen_step = True
+            key, value = match.group(2), match.group(3)
+            fault = _key_value_fault(value)
+            if fault:
+                unread(number, line, fault)
+            if key in STEP_MAPPINGS:
+                if _value_is_block(value):
+                    mapping_open = True
+                else:
+                    unread(number, line, f"`{key}` is written as a block, one key to a line")
+        elif not seen_step or indent < keys:
+            unread(number, line, f"a step's dash stands at column {dash} and its keys at column {keys}")
+        elif mapping_open:
+            if indent == nested:
+                match = BARE_KEY_LINE.match(line)
+                nested_seen = True
+                if not match:
+                    unread(number, line, "a key of `with` or `env` is written `<key>:`, unquoted and with no space before the colon")
+                elif _key_value_fault(match.group(3)):
+                    unread(number, line, _key_value_fault(match.group(3)) or "")
+            elif indent < nested or not nested_seen:
+                unread(number, line, f"the keys of `with` and `env` stand at column {nested}")
+    return faults
+
+
+def _unread_workflow_lines(text: str) -> list[str]:
+    """The lines of a workflow that the line parser does not read: a
+    top-level key, a job's name, a job's key, or a line of a job's steps
+    (_steps_region_faults) in a form other than the one the parser takes."""
+    faults: list[str] = []
+
+    def unread(number: int, line: str, why: str) -> None:
+        faults.append(f"workflow line {number} is in a form the contract checks do not read ({why}): `{line.strip()}`")
+
+    in_jobs = False
+    region: list[tuple[int, str]] | None = None
+    for number, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            if region is not None:
+                region.append((number, line))
+            continue
+        indent = _indent(line)
+        if region is not None:
+            if indent > 4:
+                region.append((number, line))
+                continue
+            faults.extend(_steps_region_faults(region, 6, "workflow"))
+            region = None
+        if indent == 0:
+            match = BARE_KEY_LINE.match(line)
+            if not match:
+                unread(number, line, "a top-level key is written `<key>:`")
+            in_jobs = bool(match) and match.group(2) == "jobs"
+        elif not in_jobs:
+            continue
+        elif indent == 2:
+            if not JOB_HEADER.match(line):
+                unread(number, line, "a job is named `<name>:` on a line of its own")
+        elif indent == 4:
+            match = BARE_KEY_LINE.match(line)
+            if not match:
+                unread(number, line, "a job's key is written `<key>:`, unquoted and with no space before the colon")
+            elif _key_value_fault(match.group(3)):
+                unread(number, line, _key_value_fault(match.group(3)) or "")
+            elif match.group(2) == "steps":
+                if _value_is_block(match.group(3)):
+                    region = []
+                else:
+                    unread(number, line, "`steps` is written as a list under its key")
+        elif indent in (1, 3):
+            unread(number, line, "a job's name stands at column 2 and its keys at column 4")
+    if region is not None:
+        faults.extend(_steps_region_faults(region, 6, "workflow"))
+    return faults
+
+
+def _unread_action_lines(text: str, where: str) -> list[str]:
+    """The lines of a composite action's steps that the line parser does not
+    read (_steps_region_faults)."""
+    region: list[tuple[int, str]] | None = None
+    for number, line in enumerate(text.splitlines(), 1):
+        if region is None:
+            if re.match(r"^  steps:\s*(?:#.*)?$", line):
+                region = []
+            continue
+        if line.strip() and not line.strip().startswith("#") and _indent(line) <= 2:
+            break
+        region.append((number, line))
+    if region is None:
+        return [f"{where} has no `steps:` list at column 2 for the contract checks to read"]
+    return _steps_region_faults(region, 4, where)
+
+
+# --------------------------------------------------------------------------
 # GitHub Actions expression evaluation (the subset release.yml uses)
 # --------------------------------------------------------------------------
 
@@ -5063,11 +5224,15 @@ WINDOWS_CROSS_ACTION = ".github/actions/build-windows-cross/action.yml"
 # matrix, one always).
 MACOS_PACKING_JOBS = ("build_binaries", HOSTED_MACOS_X86_JOB)
 # A line that writes an archive: tar creating one (a short option cluster
-# with `c`, or `--create`), zip, 7z adding, Python's zipfile, or the packing
-# script.
-TAR_CREATES = re.compile(r"(?<![\w./-])tar\s+(?:\S+\s+)*?(?:-(?!-)[A-Za-z]*c[A-Za-z]*(?=\s|$)|--create\b)")
+# with `c`, with or without its dash, or `--create`; under any of tar's
+# names), zip, 7z adding, Python's zipfile, or the packing script.
+TAR_CREATES = re.compile(
+    r"(?<![\w./-])(?:bsd|g|gnu)?tar\s+(?:[cfvzjJaphkmoPsSwW]*c[cfvzjJaphkmoPsSwW]*(?=\s|$)"
+    r"|(?:\S+\s+)*?(?:-(?!-)[A-Za-z]*c[A-Za-z]*(?=\s|$)|--create\b))"
+)
 ARCHIVE_WRITERS = re.compile(
-    r"(?<![\w./-])zip\s+-|(?<![\w./-])7z\s+a\b|zipfile\.ZipFile\(|" + re.escape(ARCHIVE_PACK_SCRIPT.split("/")[-1])
+    r"(?<![\w./-])zip\s+(?![\])};|&])\S|(?<![\w./-])7z\s+a\b|zipfile\.ZipFile\(|"
+    + re.escape(ARCHIVE_PACK_SCRIPT.split("/")[-1])
 )
 ARCHIVE_CONSUMERS = ("actions/attest-build-provenance", "actions/upload-artifact")
 
@@ -5178,7 +5343,12 @@ def _action_read_step_faults(lines: list[str], where: str) -> list[str]:
             (i for i in range(start + 1, len(lines)) if ACTION_STEP.match(lines[i]) and _indent(lines[i]) <= _indent(lines[start])),
             len(lines),
         )
-        if any(_indent(line) == keys and line.strip().startswith("continue-on-error:") for line in lines[start + 1 : end]):
+        # The dash line holds the step's first key, two columns in.
+        first = " " * keys + lines[start].lstrip()[2:]
+        if any(
+            _indent(line) == keys and line.strip().startswith("continue-on-error:")
+            for line in [first, *lines[start + 1 : end]]
+        ):
             faults.append(
                 f"{where} step `{name}` sets `continue-on-error`: a refused archive must fail the step, or the "
                 "caller stamps, attests and uploads it"
@@ -5235,6 +5405,24 @@ STATUS_FUNCTIONS = ("always()", "failure()", "cancelled()")
 # The one job that attaches with `gh release upload` (the semver baseline, a
 # `.tar.zst`); archives go up through the release action.
 GH_UPLOAD_JOBS = (SEMVER_BASELINE_ATTACH_JOB,)
+# The `gh release` subcommands the workflow runs: two that read a release,
+# and the baseline's upload. Any other (`create` with files, `edit`,
+# `delete-asset`) can put or change a file on the release outside the step
+# the read is held to.
+GH_RELEASE_COMMAND = re.compile(r"\bgh\s+release\s+([A-Za-z-]+)")
+GH_RELEASE_READS = ("download", "view")
+# What a publisher's steps may use: its checkout, the downloads of the
+# archives, and the release action, which the read is held to.
+PUBLISHER_ACTIONS = ("actions/checkout", "actions/download-artifact", GH_RELEASE_ACTION)
+# The options of the checkout a publisher's read runs from: how much history,
+# no stored credential, a sparse list, and a `ref` that names the workflow's
+# own commit. Any other (another repository, a path, submodules, a token)
+# changes whose files stand where the read runs.
+PUBLISHER_CHECKOUT_OPTIONS = ("fetch-depth", "persist-credentials", "ref", "sparse-checkout", "sparse-checkout-cone-mode")
+# Names that change what the shell or the interpreter of a read runs before
+# the read: bash sources the file `BASH_ENV` names when it starts, and Python
+# takes its modules and its start from the `PYTHON*` variables.
+READ_ENVIRONMENT = re.compile(r"\b(BASH_ENV|PYTHON[A-Z]+)\b")
 WORKFLOW_COMMIT = "${{ github.sha }}"
 
 
@@ -5278,19 +5466,40 @@ def _publisher_checkout_faults(job: str, before: list[Step], needed: list[str]) 
     tree, checked out once before the read (a checkout without a `path`), at
     the workflow's own commit (no `ref`: a recovery runs main's workflow
     against an earlier tag, whose tree may hold no check), and whole or
-    listing every file of `needed`."""
-    own = [
-        step
-        for step in before
-        if "actions/checkout" in step.fields.get("uses", "") and "path" not in step.nested("with")
+    listing every file of `needed`. Every checkout counts: one with a `path`
+    can put another tree's files where the read runs them (`path: .`)."""
+    checkouts = [step for step in before if "actions/checkout" in step.fields.get("uses", "")]
+    own = [step for step in checkouts if "path" not in step.nested("with")]
+    faults = [
+        f"job `{job}` step `{step.name}` checks out again, at `path: {step.nested('with')['path']}`, before the "
+        "archives are read; a publisher has the one checkout of its working tree, so that no other tree's files "
+        "stand where the read runs"
+        for step in checkouts
+        if "path" in step.nested("with")
     ]
     if len(own) != 1:
-        return [
+        return faults + [
             f"job `{job}` checks out its working tree {len(own)} times before it reads the archives; "
             "expected exactly one checkout without a `path`"
         ]
     options = own[0].nested("with")
-    faults: list[str] = []
+    if own[0].condition is not None:
+        faults.append(
+            f"job `{job}` step `{own[0].name}` checks out under `if`; the read runs from this checkout whatever "
+            "else the job skips"
+        )
+    if "repository" in options:
+        faults.append(
+            f"job `{job}` reads the archives with the helpers of the repository `{options['repository']}`; the "
+            "checkout the read runs from is of this repository, at the workflow's own commit"
+        )
+    extra = sorted(set(options) - set(PUBLISHER_CHECKOUT_OPTIONS) - {"repository"})
+    if extra:
+        faults.append(
+            f"job `{job}` step `{own[0].name}` checks out with {', '.join(f'`{key}`' for key in extra)}; the "
+            f"checkout the read runs from takes only {', '.join(f'`{key}`' for key in PUBLISHER_CHECKOUT_OPTIONS)}, "
+            "so that what it holds is this repository's tree at the workflow's own commit"
+        )
     if options.get("ref", WORKFLOW_COMMIT) != WORKFLOW_COMMIT:
         faults.append(
             f"job `{job}` reads the archives with the helpers of `{options['ref']}`, not of the workflow's "
@@ -5324,6 +5533,28 @@ def _continues_on_error(text: str, job: str, step: Step | None = None) -> list[s
     return []
 
 
+def _read_environment_faults(lines: list[str], where: str) -> list[str]:
+    """A text that names a variable which changes what a read's shell or
+    interpreter runs before the read (READ_ENVIRONMENT), on any line that is
+    not a comment: as an `env` key, in a script, or written to the file the
+    runner takes later steps' environment from."""
+    names = sorted(
+        {
+            match.group(1)
+            for line in lines
+            if not line.lstrip().startswith("#")
+            for match in READ_ENVIRONMENT.finditer(line)
+        }
+    )
+    if not names:
+        return []
+    return [
+        f"{where} names {', '.join(f'`{name}`' for name in names)}: bash sources the file `BASH_ENV` names when it "
+        "starts and Python takes its modules and its start from the `PYTHON*` variables, so either changes what a "
+        "read of the archives runs before it reads"
+    ]
+
+
 def _publisher_read_faults(text: str, needed: list[str]) -> list[str]:
     """What is wrong with how archives reach the release.
 
@@ -5346,17 +5577,39 @@ def _publisher_read_faults(text: str, needed: list[str]) -> list[str]:
         uploads = 0
         for index, step in enumerate(steps):
             where = f"job `{job}` step `{step.name}`"
-            if job not in GH_UPLOAD_JOBS and any(
-                "gh release upload" in command for command in _script_commands(step.run)
-            ):
+            subcommands = dict.fromkeys(
+                match.group(1)
+                for command in _script_commands(step.run)
+                for match in GH_RELEASE_COMMAND.finditer(command)
+            )
+            for subcommand in subcommands:
+                if subcommand in GH_RELEASE_READS or (subcommand == "upload" and job in GH_UPLOAD_JOBS):
+                    continue
+                if subcommand == "upload":
+                    violations.append(
+                        f"{where} uploads with `gh release upload`; release archives go up through "
+                        f"`{GH_RELEASE_ACTION}` in the step right after `{ARCHIVE_SHAPE_SCRIPT}` has read them, and "
+                        f"only {', '.join(f'`{name}`' for name in GH_UPLOAD_JOBS)} attaches with `gh release upload`"
+                    )
+                else:
+                    violations.append(
+                        f"{where} runs `gh release {subcommand}`; the workflow reads a release with "
+                        f"{' and '.join(f'`gh release {name}`' for name in GH_RELEASE_READS)}, and a file reaches one "
+                        f"only through `{GH_RELEASE_ACTION}`, in the step right after `{ARCHIVE_SHAPE_SCRIPT}` has read "
+                        f"the archives, or through the `gh release upload` of "
+                        f"{', '.join(f'`{name}`' for name in GH_UPLOAD_JOBS)}"
+                    )
+            action = step.fields.get("uses", "").split("@", 1)[0].strip()
+            if job in ARCHIVE_PUBLISH_JOBS and action and action not in PUBLISHER_ACTIONS:
                 violations.append(
-                    f"{where} uploads with `gh release upload`; release archives go up through "
-                    f"`{GH_RELEASE_ACTION}` in the step right after `{ARCHIVE_SHAPE_SCRIPT}` has read them, and "
-                    f"only {', '.join(f'`{name}`' for name in GH_UPLOAD_JOBS)} attaches with `gh release upload`"
+                    f"{where} uses `{action}`; a publisher uses only "
+                    f"{', '.join(f'`{name}`' for name in PUBLISHER_ACTIONS)}, so that nothing but the release action, "
+                    "which the read is held to, puts a file on the release"
                 )
             if GH_RELEASE_ACTION not in step.fields.get("uses", ""):
                 continue
-            patterns = step.nested("with").get("files", "").split()
+            # The release action splits `files` on line ends and on commas.
+            patterns = [pattern for pattern in re.split(r"[\s,]+", step.nested("with").get("files", "")) if pattern]
             archives = [pattern for pattern in patterns if ARCHIVE_UPLOAD_PATTERN.fullmatch(pattern)]
             for pattern in patterns:
                 extension = re.search(r"\.([A-Za-z0-9]+)$", pattern.rsplit("/", 1)[-1])
@@ -5385,7 +5638,8 @@ def _publisher_read_faults(text: str, needed: list[str]) -> list[str]:
                     "command, so that nothing skips it, moves it or lets it fail"
                 )
             violations.extend(_continues_on_error(text, job))
-            condition = (step.condition or "").replace(" ", "")
+            # The runner takes a status function's name in any case.
+            condition = (step.condition or "").replace(" ", "").lower()
             late = [function for function in STATUS_FUNCTIONS if function in condition]
             if late:
                 violations.append(
@@ -5446,12 +5700,68 @@ def check_archive_shape(text: str) -> list[str]:
     run, and one packed before the build jobs read their archives was never
     read at all. So the step right before each upload of archives to the
     release is the read of exactly those archives (_publisher_read_faults).
+
+    The check judges what it reads. A line of the workflow, or of the
+    Windows action's steps, in a form its parser does not read is refused
+    before any other rule: a quoted key, a space before the colon, a flow
+    mapping, an alias, a step whose dash is followed by more than one space.
+    YAML and the runner read such a line as the plain form, and a rule that
+    stepped over it would answer for another workflow than the one that runs
+    (_unread_workflow_lines, _unread_action_lines).
+
+    An upload's condition and patterns are read as the runner and the
+    release action read them: a status function's name in any case, and
+    `files` split on commas as well as on line ends. A file reaches a
+    release through the release action alone, or through the semver
+    baseline's `gh release upload`: the workflow runs no other `gh release`
+    subcommand but `download` and `view`, and a publisher uses no action but
+    its checkout, the artifact download and the release action. The read
+    runs the check of this repository at the workflow's own commit: every
+    checkout before the read counts, the one there is has no `if` and takes
+    only the options that leave it this repository's tree; and neither a
+    held job, nor the workflow above its jobs, nor the action names
+    `BASH_ENV` or a `PYTHON*` variable, which change what the shell or the
+    interpreter runs before the read. No archive is written again after its
+    read, in any of tar's spellings or by `zip`, and the action's script
+    does not assign the variable that names the check.
+
+    What the check does not judge, so that a pass is read for no more than
+    it is. A packing step that is skipped (`if: false`) packs nothing, so no
+    unread archive leaves it. Inside a packing step the rules hold the
+    read's line and the step's strict mode, not the shell around the read:
+    a `set +e`, a condition, a function or a subshell around it, a read that
+    names another archive, and a file copied over the archive after it are
+    not seen. Nor is an edit of an earlier step that rewrites the check
+    before the read runs. The publisher's read is the one held whole: its
+    step is the strict mode line and the read, and nothing else. And the
+    release action's patterns match dot-named files where the shell's do
+    not: a dot-named archive in a publisher's directory would be uploaded
+    and not read; the step before the read fills that directory with
+    exactly the expected names.
     """
     violations: list[str] = []
+    # A line the parser does not read is judged before any rule that would
+    # read around it.
+    unread = _unread_workflow_lines(text)
+    try:
+        unread.extend(
+            _unread_action_lines((REPO_ROOT / WINDOWS_CROSS_ACTION).read_text(encoding="utf-8"), f"`{WINDOWS_CROSS_ACTION}`")
+        )
+    except OSError:
+        pass
+    if unread:
+        return unread
     names = _job_names(text)
     for job in (*BINARY_BUILD_JOBS, *ARCHIVE_PUBLISH_JOBS):
         if job not in names:
             return [f"job `{job}` is not defined in the workflow"]
+    violations.extend(
+        _read_environment_faults(
+            re.split(r"^jobs:", text, maxsplit=1, flags=re.MULTILINE)[0].splitlines(), "the workflow above its jobs"
+        )
+    )
+    for job in (*BINARY_BUILD_JOBS, *ARCHIVE_PUBLISH_JOBS):
+        violations.extend(_read_environment_faults(job_block(text, job), f"job `{job}`"))
     reader = _archive_shape_reader()
     violations.extend(_publisher_read_faults(text, [ARCHIVE_SHAPE_SCRIPT] + ([reader] if reader else [])))
     for job in BINARY_BUILD_JOBS:
@@ -5522,6 +5832,7 @@ def check_archive_shape(text: str) -> list[str]:
         violations.append(f"`{WINDOWS_CROSS_ACTION}` is missing")
     else:
         lines = action.splitlines()
+        violations.extend(_read_environment_faults(lines, f"`{WINDOWS_CROSS_ACTION}`"))
         violations.extend(_shape_check_faults(lines, f"`{WINDOWS_CROSS_ACTION}`"))
         violations.extend(_action_read_step_faults(lines, f"`{WINDOWS_CROSS_ACTION}`"))
         if not any(
@@ -5530,6 +5841,11 @@ def check_archive_shape(text: str) -> list[str]:
         ):
             violations.append(
                 f"`{WINDOWS_CROSS_ACTION}` does not take `{ARCHIVE_SHAPE_SCRIPT}` from the checkout it is loaded from"
+            )
+        if any(re.search(r"\bSHAPE_CHECK\+?=", line) for line in lines if not line.lstrip().startswith("#")):
+            violations.append(
+                f"`{WINDOWS_CROSS_ACTION}` assigns `SHAPE_CHECK` in a script; the read runs the check the step's "
+                "`env` names, from the checkout the action is loaded from"
             )
     for path in (ARCHIVE_SHAPE_SCRIPT, ARCHIVE_PACK_SCRIPT):
         if not (REPO_ROOT / path).is_file():

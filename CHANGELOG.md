@@ -139,11 +139,11 @@ them.
   than the 64 KiB the readers take at a time), and the archives 0.9.22
   published pass the check (the 14 that were read: every binary for three
   targets, `rkat-rpc` for all five). The SDK suites run on Linux in CI; the
-  dispatch-only workflow `sdk-installer-rows.yml` runs the installer rows on
-  Windows and macOS, and on macOS the release's packing over a file that
-  carries an extended attribute. The deploying guide's container example and
-  the quickstart's manual download now check the archive before unpacking it
-  and take only its one binary.
+  workflow `sdk-installer-rows.yml` runs the installer rows on Windows and
+  macOS, and on macOS the release's packing over a file that carries an
+  extended attribute, on every pull request that touches the installers. The
+  deploying guide's container example and the quickstart's manual download
+  now check the archive before unpacking it and take only its one binary.
 
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The

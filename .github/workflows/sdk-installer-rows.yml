@@ -11,13 +11,37 @@ name: SDK installer rows
 # serve canned archives (sdks/test-fixtures/release-archives) and archives
 # built in the test process.
 #
-# Manual dispatch only:
+# It runs on a pull request that touches an installer file of either SDK, the
+# shared archives, the release's packing script or archive check, or this
+# file; and on manual dispatch:
 #   gh workflow run sdk-installer-rows.yml --ref <branch>
+# GitHub-hosted runners only, a read-only token and no secret. No gate reads
+# its result.
 on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/sdk-installer-rows.yml'
+      - 'sdks/python/meerkat/client.py'
+      - 'sdks/python/meerkat/_release_archive.py'
+      - 'sdks/python/meerkat/_rkat_rpc_digests.py'
+      - 'sdks/python/pyproject.toml'
+      - 'sdks/python/tests/test_binary_integrity.py'
+      - 'sdks/python/tests/test_release_archive.py'
+      - 'sdks/typescript/src/client.ts'
+      - 'sdks/typescript/src/release-archive.ts'
+      - 'sdks/typescript/src/rkat-rpc-digests.ts'
+      - 'sdks/typescript/package.json'
+      - 'sdks/typescript/tsconfig.json'
+      - 'sdks/typescript/tests/binary_integrity.test.js'
+      - 'sdks/typescript/tests/release_archive.test.js'
+      - 'sdks/test-fixtures/release-archives/**'
+      - 'scripts/release-pack-archive'
+      - 'scripts/check-release-archive-shape'
   workflow_dispatch:
 
 concurrency:
-  group: sdk-installer-rows-${{ github.ref }}
+  group: sdk-installer-rows-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:

@@ -559,6 +559,21 @@ them.
   resolved kickoff custody for the host blocks revocation, regardless of
   binding generation.
 
+- A session whose unregister is still running is no longer logged as a
+  fault. Where many sessions were stopped at once on a busy host, some logged
+  `WARN runtime-loop exit teardown did not complete; the registration is
+  detached until an explicit resume completes its unregister` with
+  `error=Unregister teardown is still in progress`, a moment before the host
+  reported its cleanup complete. Nothing had failed and nothing needed a
+  resume: the watcher of a session's runtime loop waits two seconds for the
+  unregister it joins, and the end of that wait cancels nothing. That case is
+  now one INFO line, `runtime-loop exit teardown is still in progress; the
+  unregister it joined runs on under its coordinator and needs no resume`.
+  The warning is unchanged for a teardown that failed, which does leave its
+  registration detached until a resume. That holds for one that fails after
+  the two seconds as well: the watcher goes on waiting for the unregister's
+  end and warns then. Earlier releases log the warning in both cases.
+
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,
   by the rule a holder named by a member owner key

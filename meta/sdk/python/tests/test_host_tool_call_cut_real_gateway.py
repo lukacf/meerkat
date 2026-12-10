@@ -571,6 +571,10 @@ def _application_log(tmp_path: Path, name: str) -> str:
     return f"--- {name} ---\n{text[-6000:]}"
 
 
+@pytest.mark.skipif(
+    not hasattr(os, "killpg"),
+    reason="the row ends the host application and its gateway as one process group",
+)
 @pytest.mark.parametrize("registration", _REGISTRATIONS)
 async def test_a_call_sent_again_reaches_a_new_host_process_under_the_same_dedupe_key(
     tmp_path: Path, registration: str,

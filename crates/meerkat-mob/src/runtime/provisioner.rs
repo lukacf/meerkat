@@ -22730,8 +22730,8 @@ impl MobProvisioner for MultiBackendProvisioner {
             // keeps the operation binding its spawn reserved: a same-handle
             // stop and resume ended neither that binding nor its operation,
             // and a peer has one live binding. A member without one (a
-            // start bound none, or the generated one) is bound as a start
-            // binds it.
+            // start bound none, or the generated one) is bound and marked
+            // provisioned as a start binds it.
             MemberRef::BackendPeer {
                 peer_id,
                 address,
@@ -22740,32 +22740,25 @@ impl MobProvisioner for MultiBackendProvisioner {
             } => {
                 let (operation_source, display_name) =
                     Self::peer_only_operation_identity(peer_id, address)?;
-                match self
+                if let super::ops_adapter::ExplicitResumePeerBindingRestore::Retained {
+                    owner_bridge_session_id,
+                } = self
                     .session
                     .ops_adapter
                     .restore_peer_binding_for_explicit_resume(
                         member_ref,
                         owner_bridge_session_id,
                         ops_registry,
-                        display_name.clone(),
+                        display_name,
                         operation_source,
-                    )? {
-                    super::ops_adapter::ExplicitResumePeerBindingRestore::Generated => {
-                        let _ = self
-                            .session
-                            .ops_adapter
-                            .mark_member_provisioned_for_member(member_ref, &display_name)
-                            .await?;
-                    }
-                    super::ops_adapter::ExplicitResumePeerBindingRestore::Retained {
-                        owner_bridge_session_id,
-                    } => {
-                        tracing::debug!(
-                            peer_id = %peer_id,
-                            owner_bridge_session_id = %owner_bridge_session_id,
-                            "explicit resume kept the operation binding a peer-only member's spawn reserved"
-                        );
-                    }
+                    )
+                    .await?
+                {
+                    tracing::debug!(
+                        peer_id = %peer_id,
+                        owner_bridge_session_id = %owner_bridge_session_id,
+                        "explicit resume kept the operation binding a peer-only member's spawn reserved"
+                    );
                 }
                 Ok(())
             }

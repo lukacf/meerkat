@@ -1574,6 +1574,95 @@ fn every_store_call_names_its_own_method_to_the_scopes_it_locks() {
     }
 }
 
+// Where a scope is taken. A read of a session's status answers without
+// waiting for a call on the session because of how every holder of the
+// session's scope behaves, so the functions that take a scope are named
+// here, each with what makes it safe for such a read:
+//
+// - `locked` is the one way a store call takes a session's scope and keeps
+//   it across a wait. It publishes the session's status as soon as it has
+//   the scope, before it waits for anything else.
+// - `told_by_a_view_taken_now`, a read's own take, and `prepare_commit`,
+//   which takes a stray scope to poison it, only try the scope, hold it for
+//   work in memory, and let it go.
+// - `mob_host_scopes` takes the adapter's own record scopes, never a
+//   session's, and asserts it.
+// - `open_with` and `read_runtime_at_boot` run before the store serves a
+//   call.
+// - `runtime_loaded_for_test` is a row's accessor.
+// - In the realm, `lock_scopes_as` is the one function that locks a cell.
+//   `lock_scopes` and `lock_scopes_for` reach it, and `ArmedScopes::lock_for`
+//   and `lock_next_for` call the latter. The hand-over record's
+//   `try_or_queue_scope` is the one try.
+//
+// A take in a function that is not named fails this row. Such a function
+// publishes the status of a session it takes before it waits, as `locked`
+// does, or holds the scope for no wait, and is then named here with which
+// of the two it does. A function named here that takes a scope no more
+// fails the row too.
+#[test]
+fn a_scope_is_taken_only_by_the_functions_this_row_names() {
+    let files: [(&str, &str, &[&str]); 3] = [
+        (
+            "runtime.rs",
+            include_str!("runtime.rs"),
+            &[
+                "read_runtime_at_boot",
+                "open_with",
+                "locked",
+                "told_by_a_view_taken_now",
+                "prepare_commit",
+                "mob_host_scopes",
+                "runtime_loaded_for_test",
+            ],
+        ),
+        (
+            "realm.rs",
+            include_str!("realm.rs"),
+            &[
+                "lock_scopes",
+                "lock_scopes_for",
+                "lock_scopes_as",
+                "lock_for",
+                "lock_next_for",
+            ],
+        ),
+        (
+            "handoff.rs",
+            include_str!("handoff.rs"),
+            &["try_or_queue_scope"],
+        ),
+    ];
+    for (file, source, named) in files {
+        let code = source_guard::code_only(source);
+        let mut takers: BTreeSet<&str> = BTreeSet::new();
+        let mut outside = Vec::new();
+        for at in source_guard::scope_takes(&code) {
+            match source_guard::enclosing_fn(&code, at) {
+                Some(name) if named.contains(&name) => {
+                    takers.insert(name);
+                }
+                owner => outside.push(format!(
+                    "{file}:{} in fn {}",
+                    source_guard::line(&code, at),
+                    owner.unwrap_or("<none>")
+                )),
+            }
+        }
+        assert!(
+            outside.is_empty(),
+            "a scope is taken outside the functions this row names: {outside:?}"
+        );
+        for name in named {
+            assert!(
+                takers.contains(name),
+                "fn {name} of {file} takes a scope no more ({takers:?}): update this row with \
+                 the code"
+            );
+        }
+    }
+}
+
 // The in-memory runtime store and the realm are public types that keep
 // their locks in private members. A lock type put into such a member, or
 // taken out of it, can take an auto trait away from the public type with no
@@ -1732,18 +1821,48 @@ mod source_guard {
             .collect()
     }
 
+    /// Where every take of a scope starts in `code`: a call of a method
+    /// that locks a scope's cell, tries it, or hands out the cells to lock
+    /// (`.name(`, whitespace between the tokens allowed).
+    pub(super) fn scope_takes(code: &[u8]) -> Vec<usize> {
+        const TAKES: [&[u8]; 10] = [
+            b".lock_for(",
+            b".lock_next_for(",
+            b".lock_scopes(",
+            b".lock_scopes_for(",
+            b".lock_scopes_as(",
+            b".try_or_queue_scope(",
+            b".lock_owned(",
+            b".try_lock_owned(",
+            b".claim(",
+            b".cell(",
+        ];
+        let (compact, origin): (Vec<u8>, Vec<usize>) = code
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| !byte.is_ascii_whitespace())
+            .map(|(at, &byte)| (byte, at))
+            .unzip();
+        (0..compact.len())
+            .filter(|&at| TAKES.iter().any(|take| compact[at..].starts_with(take)))
+            .map(|at| origin[at])
+            .collect()
+    }
+
     /// The helpers through which a store call locks its scopes or takes the
     /// gate whole. A call over every session locks each session's scope
     /// through `examine_session` or `save_session_whole`, which pass the
     /// name on to `lock_session`. `locked` is the step by which `call`,
     /// `mutate` and `lock_session` reach the scopes: each passes its name on
     /// to it. A read of a session's committed state goes through
-    /// `committed_read`, which asks the session's view (`told_by_the_view`)
-    /// and goes on through `call` when the view does not hold what the read
-    /// needs.
-    pub(super) const STORE_CALL_HELPERS: [&str; 12] = [
+    /// `committed_read`, which asks the session's view (`told_by_the_view`),
+    /// asks memory itself when the session has no view and its scope is free
+    /// (`told_by_a_view_taken_now`), and goes on through `call` when neither
+    /// holds what the read needs.
+    pub(super) const STORE_CALL_HELPERS: [&str; 13] = [
         "committed_read",
         "told_by_the_view",
+        "told_by_a_view_taken_now",
         "call",
         "mutate",
         "mob_host_scopes",

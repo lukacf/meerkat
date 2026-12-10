@@ -16,7 +16,9 @@ use super::*;
 use crate::store::memory::journal_image::BOOT_FACTS_KEY;
 use crate::store::recovery_obligation::scan_contract;
 use crate::store::{
-    PreparedWholeBlobProvisionalTail, SerializedSessionSnapshot, WholeBlobStoreAuthority,
+    ContinuationKeyBinding, KeyedRuntimeDeliveryCasOutcome, PreparedWholeBlobProvisionalTail,
+    RuntimeDeliveryAuthorityRecord, RuntimeDeliveryStoreRecord, SerializedSessionSnapshot,
+    WholeBlobStoreAuthority,
 };
 
 /// How long a read may take before a row calls it a wait. The rows run on a
@@ -1867,8 +1869,10 @@ async fn the_status_of_a_session_whose_document_or_authority_is_missing_answers_
 // A session no call has named since the realm was opened, while a listing
 // waits for another session's save. That save is with the host; a listing
 // of every session waits for it, for the store's gate whole; and a call
-// that takes a scope after the listing queues behind it. The status of the
-// session nobody has named answers at once all the same, and loads no body.
+// that takes a share of the gate after the listing queues behind it. The
+// session nobody has named has no view yet. Its first status read builds
+// one by taking the session's scope, which is free, without the gate: the
+// status answers at once all the same, and loads no body.
 #[tokio::test(start_paused = true)]
 async fn the_status_of_a_session_no_call_has_named_answers_while_a_listing_waits_for_another_sessions_save()
  {
@@ -1900,6 +1904,10 @@ async fn the_status_of_a_session_no_call_has_named_answers_while_a_listing_waits
         yields += 1;
         tokio::task::yield_now().await;
     }
+    assert!(
+        !store.has_committed_session_for_test(&quiet),
+        "no call has named the session, and it has no view"
+    );
 
     let status = reads_of(&store, &quiet, &STATUS_READS).await;
     assert!(
@@ -2081,6 +2089,267 @@ async fn a_read_that_leaves_the_sessions_queue_leaves_the_call_behind_it_in_plac
         .expect("the read's task")
         .expect("the input states");
     assert_eq!(at_rest.realm.handoff().queued_for(&scope), 0);
+}
+
+// The moment between a call's take of a session's scope and its publish of
+// the session's status. Two things run in it: the check that the scope
+// takes calls, which waits for nothing, and memory's own reads of the
+// status, which wait for the in-memory image's lock and for nothing else.
+// The row makes the moment last by holding that lock, as a step in memory
+// does while it runs. The save of a session at rest takes the session's
+// scope and stands there. The session's status reads begin: they find no
+// view and the scope taken, so they wait, and the host has been asked
+// nothing. The row lets the image's lock go. The save publishes the status
+// and the reads answer the committed state at once, while the host still
+// holds the save's read of the body, which is the first thing the save asks
+// of it, and no batch has been sent. So what a status read can wait for
+// behind a call that has just taken its session is memory's own reads, and
+// no store call of that call.
+#[tokio::test(start_paused = true)]
+async fn a_status_read_that_finds_the_scope_just_taken_answers_at_the_publish_before_the_call_asks_the_host()
+ {
+    let mut at_rest = AtRest::open(Left::AsSaved).await;
+    let sessions_scope = at_rest.realm.cell(&ScopeId::new(
+        crate::store::spi::RUNTIME_FAMILY,
+        at_rest.runtime_id.0.clone(),
+    ));
+    let body_reads = hold_body_reads(&at_rest.host);
+    let commits = hold_commits(&at_rest.host);
+    let asked_of_the_host = at_rest.host.read_count();
+    let read = at_rest.host.session_reads_started.load(Ordering::Acquire);
+    let sent = at_rest.host.commits_started.load(Ordering::Acquire);
+    let commit = at_rest.document_commit();
+    let store = Arc::clone(&at_rest.store);
+    let image = store.hold_image_lock_for_test().await;
+
+    let mut save = tokio::spawn(commit);
+    let mut yields = 0;
+    while at_rest.realm.handoff().holder_of_cell(&sessions_scope) != Some("commit_session_snapshot")
+    {
+        assert!(
+            yields < 10_000 && !save.is_finished(),
+            "the save takes the session's scope"
+        );
+        yields += 1;
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !at_rest
+            .store
+            .has_committed_session_for_test(&at_rest.runtime_id),
+        "the save has the scope and has not published: memory's reads wait for the image's lock"
+    );
+    let begun: Vec<(&'static str, tokio::task::JoinHandle<String>)> = STATUS_READS
+        .iter()
+        .map(|&name| (name, start_read(&at_rest.store, &at_rest.runtime_id, name)))
+        .collect();
+    tokio::time::sleep(AT_ONCE).await;
+    for (name, read) in &begun {
+        assert!(
+            !read.is_finished(),
+            "{name} answered while the session had no view and its scope was taken"
+        );
+    }
+    assert_eq!(
+        at_rest.host.read_count(),
+        asked_of_the_host,
+        "the save has asked the host nothing yet"
+    );
+
+    drop(image);
+    let let_go = tokio::time::Instant::now();
+    for (name, read) in begun {
+        let answer = tokio::time::timeout(AT_ONCE, read)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{name} waited for the save once the image's lock was let go")
+            })
+            .expect("the read's task");
+        assert_eq!(answer, at_rest.committed[name], "{name}");
+    }
+    assert_eq!(
+        tokio::time::Instant::now(),
+        let_go,
+        "a status read took time once the save could publish"
+    );
+    until_the_body_read_is_with_the_host(&at_rest.host, read, &mut save).await;
+    assert_eq!(
+        at_rest.host.commits_started.load(Ordering::Acquire),
+        sent,
+        "no batch was sent before the reads answered"
+    );
+    assert!(
+        !save.is_finished(),
+        "the host still holds the save's read of the body"
+    );
+
+    release_body_reads(&at_rest.host, &body_reads);
+    until_the_batch_is_with_the_host(&at_rest.host, sent, &mut save).await;
+    release_commits(&at_rest.host, &commits);
+    save.await
+        .expect("the save's task")
+        .expect("the save lands");
+}
+
+/// A keyed delivery to `runtime_id`: the change of the session's delivery
+/// authority that binds a continuation key in the same batch. Every delivery
+/// this makes is under one key, so the first binds it and a later one is
+/// told that it is bound. The call locks the key's scope and the session's,
+/// the key's first.
+fn keyed_delivery(
+    store: &Arc<SpiRuntimeStore>,
+    runtime_id: &LogicalRuntimeId,
+) -> impl std::future::Future<Output = Result<KeyedRuntimeDeliveryCasOutcome, RuntimeStoreError>>
++ Send
++ 'static {
+    let store = Arc::clone(store);
+    let runtime_id = runtime_id.clone();
+    async move {
+        store
+            .compare_and_swap_runtime_delivery_authority_with_key_binding(
+                &runtime_id,
+                None,
+                RuntimeDeliveryAuthorityRecord::from_parts(1, b"an authority".to_vec()),
+                RuntimeDeliveryStoreRecord::from_parts("a delivery", 1, b"a submission".to_vec()),
+                ContinuationKeyBinding {
+                    owner: "an owner".to_string(),
+                    key: "a key".to_string(),
+                    address: runtime_id.clone(),
+                    delivery_id: "a delivery".to_string(),
+                    submission_digest: "a digest".to_string(),
+                    committed_at_ms: 1,
+                },
+            )
+            .await
+    }
+}
+
+// A session's first call after a restart can be one that takes two scopes.
+// A keyed delivery changes the session's delivery authority and binds a
+// continuation key in one batch: it locks the key's scope and the session's,
+// the key's first. Two sessions at rest are sent a delivery under the same
+// key. The first call has the key and its own session, and the host holds
+// its batch. The second call waits for the key, and has nothing of its
+// session yet. Once the first has landed, the second takes the key and its
+// session, publishes the session's status before it asks the host for
+// anything, and loads the session's body, a read the host holds.
+//
+// The session's status answers at once in both waits. While its call waits
+// for the key, a read builds the session's view itself: no call has the
+// session's scope. While the call loads the body, the view is the one the
+// call published; the row runs once more without a read during the first
+// wait, so that this publish is the only one. The second call ends without
+// a batch: the key is bound to the first session.
+#[tokio::test(start_paused = true)]
+async fn the_status_of_a_session_answers_while_its_first_call_waits_for_a_key_and_while_that_call_loads_its_body()
+ {
+    async fn the_status_is_the_committed_one(
+        store: &SpiRuntimeStore,
+        runtime_id: &LogicalRuntimeId,
+        committed: &BTreeMap<&'static str, String>,
+        when: &str,
+    ) {
+        let status = reads_of(store, runtime_id, &STATUS_READS).await;
+        assert_eq!(
+            waited(&status),
+            Vec::<&str>::new(),
+            "these status reads of the session waited {when}"
+        );
+        assert_eq!(
+            differing(&status, committed),
+            Vec::<&str>::new(),
+            "these status reads answered something other than the committed state {when}"
+        );
+    }
+
+    for read_while_the_call_waits_for_the_key in [true, false] {
+        let host = Arc::new(TestHost::new());
+        let opened = open(&host).await;
+        let (_session, first, _base) = committed_session(&opened.1).await;
+        let (_session, second, _base) = committed_session(&opened.1).await;
+        let committed = committed_reads(&opened.1, &second).await;
+        let (realm, store) = reopen(&host, opened).await;
+        let store = Arc::new(store);
+        let sessions_scope = realm.cell(&ScopeId::new(
+            crate::store::spi::RUNTIME_FAMILY,
+            second.0.clone(),
+        ));
+
+        let commits = hold_commits(&host);
+        let first_call = start_save(&host, keyed_delivery(&store, &first)).await;
+        let mut second_call = tokio::spawn(keyed_delivery(&store, &second));
+        tokio::time::sleep(AT_ONCE).await;
+        assert!(
+            !first_call.is_finished() && !second_call.is_finished(),
+            "the host holds the first delivery's batch, and the second waits for the key"
+        );
+        assert_eq!(
+            realm.handoff().holder_of_cell(&sessions_scope),
+            None,
+            "the call that waits for the key has nothing of its session"
+        );
+        assert!(
+            !store.has_committed_session_for_test(&second),
+            "no call has had the session since the open, and it has no view"
+        );
+        if read_while_the_call_waits_for_the_key {
+            the_status_is_the_committed_one(
+                &store,
+                &second,
+                &committed,
+                "while the session's first call waited for the key",
+            )
+            .await;
+            assert!(!second_call.is_finished());
+        }
+
+        let body_reads = hold_body_reads(&host);
+        let read = host.session_reads_started.load(Ordering::Acquire);
+        release_commits(&host, &commits);
+        let bound = first_call
+            .await
+            .expect("the first delivery's task")
+            .expect("the first delivery lands");
+        assert!(
+            matches!(bound, KeyedRuntimeDeliveryCasOutcome::Applied(_)),
+            "the first delivery binds the key: {bound:?}"
+        );
+        until_the_body_read_is_with_the_host(&host, read, &mut second_call).await;
+        assert!(
+            store.has_committed_session_for_test(&second)
+                && !store.has_committed_body_for_test(&second),
+            "the call published the session's status before it asked the host for the body"
+        );
+        the_status_is_the_committed_one(
+            &store,
+            &second,
+            &committed,
+            "while the session's first call loaded its body",
+        )
+        .await;
+        assert!(
+            !second_call.is_finished(),
+            "the host still holds the read of the session's body"
+        );
+
+        release_body_reads(&host, &body_reads);
+        let told = second_call
+            .await
+            .expect("the second delivery's task")
+            .expect("the second delivery answers");
+        match told {
+            KeyedRuntimeDeliveryCasOutcome::KeyAlreadyBound(binding) => {
+                assert_eq!(
+                    binding.address, first,
+                    "the key is bound to the first session"
+                );
+            }
+            other => panic!("the second delivery is told the key is bound: {other:?}"),
+        }
+    }
 }
 
 mod committed_view;

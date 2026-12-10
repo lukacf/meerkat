@@ -2309,6 +2309,19 @@ impl SpiRuntimeStore {
         views
     }
 
+    /// How many calls the realm's hand-over record counts as queued for
+    /// this store's gate now.
+    pub(crate) fn queued_for_the_gate_for_test(&self) -> usize {
+        self.realm.handoff().queued_for(&LockKey::gate(&self.gate))
+    }
+
+    /// Publish the committed view of the session `state` is the scope of,
+    /// as a call that holds that scope does: for a row that holds the scope
+    /// itself.
+    pub(crate) async fn publish_committed_session_for_test(&self, state: &ScopeState) {
+        self.publish_committed_session(state).await;
+    }
+
     /// The in-memory store this adapter keeps, for a row that arms one of
     /// its test hooks.
     pub(crate) fn memory_for_test(&self) -> &InMemoryRuntimeStore {

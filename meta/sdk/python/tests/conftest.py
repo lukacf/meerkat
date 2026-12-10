@@ -151,6 +151,12 @@ _GATEWAY_CASES = {
         "test_the_same_declaration_applied_again_leaves_the_receiving_half_as_it_was",
         "test_the_offerer_reads_the_result_the_other_side_closed_with",
     ),
+    "test_workgraph_finish_by_real_gateway.py": (
+        "test_a_finish_by_is_created_read_set_and_cleared_through_a_real_gateway",
+        "test_a_future_finish_by_permits_a_claim_now_and_a_future_not_before_still_holds_readiness",
+        "test_a_passed_finish_by_holds_back_neither_the_create_nor_a_claim",
+        "test_a_finish_by_reads_the_same_after_a_restart_on_the_same_state",
+    ),
 }
 
 

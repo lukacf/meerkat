@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+### Added
+
+- `DecisionPresentation`: what a host showed of a durable decision, as a
+  typed value built from a camelCase `DecisionPresentationOptions` (with the
+  types `DecisionAudience`, `DecisionApproverAudience`,
+  `DecisionReviewerAudience`, `DecisionCanonicalPart` and
+  `DecisionPresentationLink`). `MobHandle.decisionsPresent` and
+  `DecisionAttestation.presentation` take it beside the record they took
+  before; `toDict()` gives the request object in the gateway's snake_case
+  names.
+  - `DecisionPresentation.fromRendering(rendering, { audience, channelRef,
+    messageRef, atMs, link })` builds the presentation of a rendering that
+    was shown whole from the answer of `decisionsRendering` (its second
+    argument is a `DecisionRenderingShown`). The answer's `subject_digest`,
+    `max_part_bytes` and `parts` are carried over as they are, and none of
+    the three is taken beside the answer. It adds nothing: an answer that
+    holds no part builds a presentation that shows none.
+  - The value is checked when it is built, before anything is sent, and
+    cannot be changed afterwards. Each fault is a `TypeError` whose message
+    begins with the member at fault: a member that is missing, unknown or
+    of the wrong type, an integer outside the range the request carries, a
+    digest that is not `sha256:` and 64 lowercase hex digits, an empty
+    `approverId`, `reviewer`, `channelRef`, `messageRef` or link
+    `reference`, and a `maxPartBytes` of `0`.
+  - `atMs` stops at `Number.MAX_SAFE_INTEGER` (2^53 - 1): a later time
+    cannot be given as a number. That is the bound of a JavaScript number,
+    not a rule of the gateway.
+  - The gateway decides the rest, as before, and answers with an `RpcError`:
+    the length and the characters of a text, the form of a reviewer's
+    principal key, and whether the presentation counts for the held decision
+    (`data.decision_refusal.kind`).
+  - A record is sent as it is, with none of these checks. The calls take
+    the typed path for an instance of `DecisionPresentation` only: a
+    camelCase object that was not passed through its constructor is a
+    record, and the gateway refuses its members.
+
+### Changed
+
+- `DecisionAttestation.presentation` is typed
+  `DecisionPresentation | Record<string, unknown>`. Passing a record is
+  unchanged, and nothing changes at run time. Code that reads `presentation`
+  back from an attestation it built narrows it first, for example with
+  `presentation instanceof DecisionPresentation`: under `strict` the
+  compiler refuses the read of a record member without that.
+
 ## 0.9.22
 
 ### Added

@@ -817,6 +817,90 @@ async fn an_admission_the_store_never_answers_refuses_typed_at_the_deadline_and_
     );
 }
 
+/// An admission whose write the store refuses before it began, but only
+/// after the commit outcome deadline has passed. The deadline has degraded
+/// the session by then, as it does for any write that reports nothing in
+/// time, and the driver still writes the same rows again. That write is a
+/// late commit like any other: the gate comes back, the reload replaces the
+/// registration, the store holds the input once, and a resubmission with the
+/// same idempotency key is deduplicated against it.
+#[tokio::test]
+async fn a_write_made_again_after_the_deadline_is_a_late_commit_and_lands_once() {
+    let inner = crate::store::InMemoryRuntimeStore::new();
+    let store = Arc::new(RuntimeCommitAtomicityStore::pass_through(Arc::new(
+        inner.clone(),
+    )));
+    store.declare_commit_outcome_deadline(DEFAULT_COMMIT_OUTCOME_DEADLINE);
+    let machine = machine_over(&store, HUNG_BUSY_WINDOW);
+    let session_id = register_session(&machine).await;
+    let input = keyed_prompt(HELD_ADMISSION_TEXT, HELD_ADMISSION_KEY);
+    let input_id = input.id().clone();
+    // The held write reaches the inner store when it is released, and the
+    // inner store answers that it did not begin.
+    inner.refuse_next_atomic_input_persists([crate::store::RuntimeStoreError::WriteNotBegun {
+        refusal: Box::new(crate::store::RuntimeStoreError::WriteFailed(
+            "the database stayed busy".into(),
+        )),
+    }]);
+    let asked_before = inner.atomic_input_persist_attempts();
+    let hold = admission_past_its_deadline(&machine, &store, &session_id, input).await;
+    let witness = machine
+        .current_session_registration_witness(&session_id)
+        .await
+        .expect("exact registration");
+
+    hold.release(HeldStoreCommitRelease::Commit);
+    eventually("the write that is made again hands the gate back", || {
+        let machine = Arc::clone(&machine);
+        let session_id = session_id.clone();
+        async move { !gate_is_held(&machine, &session_id).await }
+    })
+    .await;
+    assert_eq!(
+        inner.atomic_input_persist_attempts() - asked_before,
+        2,
+        "the store was asked for the write that did not begin and for the one made again"
+    );
+    let disposition = tokio::time::timeout(
+        Duration::from_secs(30),
+        machine.recover_or_discard_reload_required_registration_if_current(&witness),
+    )
+    .await
+    .expect("the reload ends")
+    .expect("the reload runs once the store has answered");
+    assert_eq!(
+        disposition,
+        ReloadRequiredRegistrationDisposition::Discarded
+    );
+    assert!(
+        machine.is_durability_ready(&session_id).await,
+        "the cold install is ready"
+    );
+    assert_eq!(
+        stored_rows(&store, &session_id, &input_id).await,
+        1,
+        "the write that was made again admitted the input once"
+    );
+    let (resubmitted, _) = tokio::time::timeout(
+        Duration::from_secs(30),
+        machine.accept_input_with_completion(
+            &session_id,
+            keyed_prompt(HELD_ADMISSION_TEXT, HELD_ADMISSION_KEY),
+        ),
+    )
+    .await
+    .expect("the resubmission ends")
+    .expect("the resubmission answers");
+    assert!(
+        matches!(
+            &resubmitted,
+            crate::accept::AcceptOutcome::Deduplicated { existing_id, .. }
+                if existing_id == &input_id
+        ),
+        "the resubmission is deduplicated against the late admission: {resubmitted:?}"
+    );
+}
+
 /// The store answers a past-deadline admission with an error. Once it has,
 /// the reload replaces the registration and the store holds no row for the
 /// input.

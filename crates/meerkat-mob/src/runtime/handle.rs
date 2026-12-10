@@ -3095,6 +3095,11 @@ fn spawn_many_failure_observation(error: &MobError) -> mob_dsl::MobSpawnManyFail
         MobError::SpawnMemberAdmissionDenied { .. } => {
             mob_dsl::MobSpawnManyFailureObservationKind::InvalidTransition
         }
+        // The same family: the spawn ladder refused a placed spawn whose
+        // host did not declare member work orders.
+        MobError::MemberWorkOrdersNotDeclared { .. } => {
+            mob_dsl::MobSpawnManyFailureObservationKind::InvalidTransition
+        }
         // MobMachine refused a member build whose lineage runs under a tool
         // dispatch admission the host derived none for: the same family, the
         // machine refusing the requested build.

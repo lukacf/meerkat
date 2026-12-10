@@ -53,6 +53,10 @@ pub struct CatalogControlVisibilityProvider {
     /// failing as an unreadable scope does. `None` never fails.
     #[cfg(test)]
     filter_reads_before_failure: RwLock<Option<usize>>,
+    /// Test-only: whether the read of the owner's deferred authority catalog
+    /// fails, as the read of an owner that cannot be asked does.
+    #[cfg(test)]
+    authority_catalog_reads_fail: std::sync::atomic::AtomicBool,
 }
 
 impl CatalogControlVisibilityProvider {
@@ -86,6 +90,14 @@ impl CatalogControlVisibilityProvider {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(successful_reads);
+    }
+
+    /// Test-only: fail every later read of the owner's deferred authority
+    /// catalog, as the read of an owner that cannot be asked does.
+    #[cfg(test)]
+    fn fail_authority_catalog_reads_for_test(&self) {
+        self.authority_catalog_reads_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Resolve the visibility facts the deferred-load path needs from a *bound*
@@ -144,6 +156,13 @@ impl CatalogControlVisibilityProvider {
             .is_some()
         {
             return Ok(None);
+        }
+        #[cfg(test)]
+        if self
+            .authority_catalog_reads_fail
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(NoToolScope);
         }
 
         let guard = self
@@ -2811,6 +2830,87 @@ mod tests {
         scope
             .add_requested_deferred_authorities(&requested_authorities(&outcome))
             .expect("the authority takes the load made after the boundary");
+    }
+
+    /// The load asks the scope's owner which names it backs. When the owner
+    /// cannot be asked (its read fails), the load makes no request of it:
+    /// every name that waits behind the catalog is put off with
+    /// `temporarily_unavailable`, the outcome carries no effect, and a name
+    /// the catalog does not hold is still judged for what it is.
+    #[tokio::test]
+    async fn load_puts_off_every_waiting_name_when_the_owner_cannot_be_asked() {
+        let first = session_tool_of("stock_count", "first");
+        let second = session_tool_of("returns_lookup", "first");
+        let scope = generated_visibility_scope(
+            vec![Arc::clone(&first), Arc::clone(&second)].into(),
+            ["stock_count".into(), "returns_lookup".into()]
+                .into_iter()
+                .collect(),
+        );
+        let dispatcher = Arc::new(ExactCatalogDispatcher {
+            tools: vec![Arc::clone(&first), Arc::clone(&second)].into(),
+            catalog: vec![
+                ToolCatalogEntry::session_deferred(
+                    Arc::clone(&first),
+                    true,
+                    callback_provenance("first"),
+                ),
+                ToolCatalogEntry::session_deferred(
+                    Arc::clone(&second),
+                    true,
+                    callback_provenance("first"),
+                ),
+            ]
+            .into(),
+            pending_sources: Arc::from([]),
+            may_require_control_plane: false,
+        });
+        let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+        visibility_provider.set_scope(scope);
+        visibility_provider.fail_authority_catalog_reads_for_test();
+        let control = CatalogControlDispatcher::new(dispatcher, visibility_provider);
+
+        let outcome = control
+            .dispatch(search_call(
+                LOAD_TOOL_NAME,
+                json!({ "names": ["stock_count", "no_such_tool", "returns_lookup"] }),
+            ))
+            .await
+            .unwrap();
+        let answer: serde_json::Value =
+            serde_json::from_str(&outcome.result.text_content()).unwrap();
+        assert_eq!(
+            answer["accepted_names"],
+            json!([]),
+            "no name is accepted while the owner cannot be asked: {answer}"
+        );
+        let resolutions = answer["resolutions"]
+            .as_array()
+            .expect("one resolution for each name");
+        let resolution = |name: &str| {
+            resolutions
+                .iter()
+                .find(|resolution| resolution["name"] == name)
+                .expect("a resolution for the name")
+        };
+        for name in ["stock_count", "returns_lookup"] {
+            assert_eq!(resolution(name)["accepted"], false, "{answer}");
+            assert_eq!(
+                resolution(name)["rejected_reason"],
+                "temporarily_unavailable",
+                "a name that waits behind the catalog is put off: {answer}"
+            );
+        }
+        assert_eq!(resolution("no_such_tool")["accepted"], false, "{answer}");
+        assert_ne!(
+            resolution("no_such_tool")["rejected_reason"],
+            "temporarily_unavailable",
+            "a name the catalog does not hold is judged for what it is: {answer}"
+        );
+        assert!(
+            requested_authorities(&outcome).is_empty(),
+            "the outcome carries no effect: the owner is asked for nothing"
+        );
     }
 
     /// The same when another source took a name since the last boundary and

@@ -77393,6 +77393,12 @@ struct RuntimeBackedRealCommsSessionService {
     /// ends a cancelled turn (`AgentError::Cancelled`), which the runtime
     /// realizes as a cancelled run, instead of ending as a completed turn.
     cancelled_keep_alive_turns_end_cancelled: AtomicBool,
+    /// This service applies the machine's hard cancel of one exact run to
+    /// the run it holds for the session, as the machine-owned session
+    /// service does. Off by default: the service then answers that it has
+    /// no exact-run interrupt, and a kept-session retirement of a member in
+    /// a run sticks at its quiesce step.
+    interrupts_exact_runs: AtomicBool,
     append_system_context_delay_ms: AtomicU64,
     block_runtime_turns: AtomicBool,
     fail_runtime_turns: AtomicBool,
@@ -77462,6 +77468,7 @@ impl RuntimeBackedRealCommsSessionService {
             keeps_durable_sessions: AtomicBool::new(false),
             keep_alive_turns_complete_immediately: std::sync::atomic::AtomicBool::new(false),
             cancelled_keep_alive_turns_end_cancelled: AtomicBool::new(false),
+            interrupts_exact_runs: AtomicBool::new(false),
             append_system_context_delay_ms: AtomicU64::new(0),
             block_runtime_turns: AtomicBool::new(false),
             fail_archive: AtomicBool::new(false),
@@ -77670,6 +77677,10 @@ impl RuntimeBackedRealCommsSessionService {
     fn set_cancelled_keep_alive_turns_end_cancelled(&self, enabled: bool) {
         self.cancelled_keep_alive_turns_end_cancelled
             .store(enabled, Ordering::Relaxed);
+    }
+
+    fn set_interrupts_exact_runs(&self, enabled: bool) {
+        self.interrupts_exact_runs.store(enabled, Ordering::Relaxed);
     }
 
     async fn reset_keep_alive_notifier(&self, session_id: &SessionId) {
@@ -78437,6 +78448,29 @@ impl MobSessionService for RuntimeBackedRealCommsSessionService {
         _authority: meerkat_runtime::MachineSessionControlAuthority,
     ) -> Result<(), SessionError> {
         SessionService::interrupt(self, session_id).await
+    }
+
+    async fn interrupt_run_with_machine_authority(
+        &self,
+        session_id: &SessionId,
+        expected_run_id: &meerkat_core::RunId,
+        _authority: meerkat_runtime::MachineSessionControlAuthority,
+    ) -> Result<bool, SessionError> {
+        if !self.interrupts_exact_runs.load(Ordering::Relaxed) {
+            return Err(SessionError::Unsupported(format!(
+                "exact-run interrupt for runtime-backed mob session {session_id} must be \
+                 implemented by the machine-owned session service"
+            )));
+        }
+        // Only the run this service holds for the session: a stale run is
+        // answered `false`, and the request is never widened to another.
+        if self.active_runtime_runs.read().await.get(session_id) != Some(expected_run_id) {
+            return Ok(false);
+        }
+        match SessionService::interrupt(self, session_id).await {
+            Ok(()) | Err(SessionError::NotRunning { .. }) => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 
     async fn cancel_after_boundary_with_machine_authority(

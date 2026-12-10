@@ -82,9 +82,24 @@ times are not shown by 0.9.21; that is not evidence that they were deleted.
 
 ### Deployments with remote member hosts
 
-When returning to 0.9.21, downgrade member hosts before the controller or
-change both together. A 0.9.21 controller paired with a 0.9.22 member host
-can end a stopped or completed mob's actor after five seconds. Let an
+Downgrade the member hosts first and keep the controller on 0.9.22 while
+it records their changed capabilities. The release version is part of each
+host capability record. A mob that ran with 0.9.22 hosts can still hold their
+0.9.22 records after the hosts return to 0.9.21. A running mob updates the
+record at its next status poll; a stopped or completed mob does not.
+
+- **Stopped mob:** While the controller still runs 0.9.22, resume each stopped
+  mob with remote hosts. Let it run through a successful status poll and check
+  that `rkat mob hosts <mob-id> --json` shows the updated host records before downgrading the
+  controller. Changing both sides together skips this step.
+- **Completed mob:** It cannot be resumed. If it last ran with 0.9.22 hosts
+  and still holds their old records, expect its status on 0.9.21 to report
+  `DurabilityFailStop`. When a bound host declares a different record than a
+  stopped or completed mob holds, the 0.9.21 controller ends the actor of
+  that mob at its five-second poll after each start. Restarting does not fix
+  the mismatch.
+
+Let an
 unfinished host revocation complete on 0.9.22 first. If a host was already
 revoked and rebound, do not assume the older controller can resume that mob.
 

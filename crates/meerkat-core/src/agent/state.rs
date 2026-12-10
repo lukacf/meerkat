@@ -39296,14 +39296,15 @@ mod tests {
 
         /// A turn's reasoning preference at a model-fallback attempt is judged
         /// on the route the target's client observes, like every other
-        /// request of the turn, although that client is not the active one
-        /// when the attempt is lowered. Here the target is on an account's
-        /// route whose list states the preferred level, and the target model
-        /// has no catalog row. The attempt reports the preference as applied
-        /// and is sent at the preferred level, resolved for the target's
-        /// route and decided by the preference, as the very next turn on the
-        /// same target is. The origin's request is judged on the origin's
-        /// route, whose account does not state the preferred level.
+        /// request of the turn: the attempt is lowered once its switch is
+        /// applied and that client is the one that serves. Here the target
+        /// is on an account's route whose list states the preferred level,
+        /// and the target model has no catalog row. The attempt reports the
+        /// preference as applied and is sent at the preferred level,
+        /// resolved for the target's route and decided by the preference, as
+        /// the very next turn on the same target is. The origin's request is
+        /// judged on the origin's route, whose account does not state the
+        /// preferred level.
         ///
         /// Pinned as it is, for one shape of embedding only: this agent is
         /// run with a channel it was not built with (`run_with_events(tx)`
@@ -39464,6 +39465,12 @@ mod tests {
             tool_round: std::sync::atomic::AtomicBool,
             backup_answers: std::sync::atomic::AtomicUsize,
             served: Mutex<Vec<(&'static str, Option<LeveledParams>)>>,
+            /// The params of the request each fallback admission was handed,
+            /// in order: at selection, then before the commit.
+            admitted: Mutex<Vec<Option<LeveledParams>>>,
+            /// Refuse the admission before the commit, so the staged switch
+            /// is skipped and no request is sent for the attempt.
+            refuse_before_commit: std::sync::atomic::AtomicBool,
         }
 
         /// A registry with the custom model `primary` and one catalog model,
@@ -39565,6 +39572,8 @@ mod tests {
                     tool_round: std::sync::atomic::AtomicBool::new(false),
                     backup_answers: std::sync::atomic::AtomicUsize::new(0),
                     served: Mutex::new(Vec::new()),
+                    admitted: Mutex::new(Vec::new()),
+                    refuse_before_commit: std::sync::atomic::AtomicBool::new(false),
                 })
             }
 
@@ -39604,6 +39613,10 @@ mod tests {
 
             fn served(&self) -> Vec<(&'static str, Option<LeveledParams>)> {
                 self.served.lock().unwrap().clone()
+            }
+
+            fn admitted(&self) -> Vec<Option<LeveledParams>> {
+                self.admitted.lock().unwrap().clone()
             }
         }
 
@@ -39692,11 +39705,26 @@ mod tests {
             fn prepare_model_fallback(
                 &self,
                 _failure: &AgentError,
-                _request: &crate::model_fallback::ModelFallbackRequest<'_>,
+                request: &crate::model_fallback::ModelFallbackRequest<'_>,
             ) -> Result<crate::AgentLlmFallbackSwitch, Vec<crate::AgentLlmFallbackSkippedTarget>>
             {
                 if self.on_backup() {
                     return Err(Vec::new());
+                }
+                let before_commit = {
+                    let mut admitted = self.admitted.lock().unwrap();
+                    admitted.push(request.provider_params.cloned());
+                    admitted.len() == 2
+                };
+                if before_commit
+                    && self
+                        .refuse_before_commit
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(vec![crate::AgentLlmFallbackSkippedTarget::new(
+                        self.identity(PREFERENCE_BACKUP),
+                        crate::model_fallback::ModelFallbackSkipReason::AdmissionUnavailable,
+                    )]);
                 }
                 Ok(crate::AgentLlmFallbackSwitch {
                     policy: crate::config::ModelFallbackPolicy {
@@ -39887,15 +39915,16 @@ mod tests {
         /// session carries no level. The Gemini thinking level has no
         /// `xhigh`, so the level travels in the tag's request-local field,
         /// which only a client on a route it observes itself is known to
-        /// send. A fallback attempt is lowered before the target's client is
-        /// active, and is judged on the route that client observes all the
-        /// same. On the Gemini API and on Vertex AI the attempt applies the
-        /// level and the target is handed it. On Code Assist, on the Copilot
-        /// Chat Completions route and where the model's row does not state
-        /// the level, the attempt reports the preference as not applied and
-        /// the target is handed nothing that names a level. A target whose
-        /// client reports no route is judged on the direct route of its
-        /// provider, which is only assumed: the level is not applied there.
+        /// send. A fallback attempt is lowered once its switch is applied,
+        /// when the target's client is the one that serves, and is judged on
+        /// the route that client observes. On the Gemini API and on Vertex
+        /// AI the attempt applies the level and the target is handed it. On
+        /// Code Assist, on the Copilot Chat Completions route and where the
+        /// model's row does not state the level, the attempt reports the
+        /// preference as not applied and the target is handed nothing that
+        /// names a level. A target whose client reports no route is judged
+        /// on the direct route of its provider, which is only assumed: the
+        /// level is not applied there.
         ///
         /// The next turn on the same target is judged on the same route and
         /// decides the same.
@@ -40298,10 +40327,9 @@ mod tests {
         /// fallback attempt. Here the session carries no level and the turn
         /// prefers `high`; the target's catalog row states low and high, and
         /// the target's own route is an account's route whose list states low
-        /// only. The attempt is judged on that route, before the target's
-        /// client is active: it reports the preference as not applied and
-        /// hands the target nothing that names a level, as the next turn on
-        /// the same target does.
+        /// only. The attempt is judged on that route: it reports the
+        /// preference as not applied and hands the target nothing that names
+        /// a level, as the next turn on the same target does.
         #[tokio::test]
         async fn a_level_the_targets_own_route_does_not_take_is_not_sent_at_a_fallback_attempt() {
             use crate::lifecycle::run_primitive::{
@@ -40368,6 +40396,168 @@ mod tests {
                 "the next turn is judged on the same route"
             );
             assert!(run.second.reasoning_effort.is_none());
+        }
+
+        /// The attempt's own preference report follows the committed
+        /// fallback on the agent's channel. The attempt is lowered once its
+        /// switch is applied, so the report says what the attempt's request
+        /// is sent with.
+        #[tokio::test]
+        async fn a_fallback_attempts_preference_report_follows_the_committed_fallback() {
+            use crate::model_profile::capabilities::EffortLevel;
+
+            const ROW_LEVELS: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::High];
+            let client = PreferenceFallbackClient::new(
+                crate::Provider::OpenAI,
+                ROW_LEVELS,
+                Some(leveled_account_route(
+                    crate::ModelApi::Responses,
+                    &[EffortLevel::Low, EffortLevel::High],
+                )),
+                None,
+            );
+            let run = run_preference_fallback(&client, EffortLevel::High).await;
+
+            let order = run
+                .tapped
+                .iter()
+                .filter_map(|event| match event {
+                    crate::AgentEvent::ModelFallbackStaged { .. } => Some("staged"),
+                    crate::AgentEvent::ModelFallbackCommitted { .. } => Some("committed"),
+                    crate::AgentEvent::RequestReasoningLowered {
+                        fallback_attempt: Some(_),
+                        ..
+                    } => Some("the attempt's preference report"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                order,
+                vec!["staged", "committed", "the attempt's preference report"],
+                "the attempt reports its preference after its fallback is committed"
+            );
+        }
+
+        /// A fallback attempt that is skipped before its request reports no
+        /// preference. The switch was staged, its admission before the commit
+        /// refused it, and the retry ran on the session's own model: nothing
+        /// was lowered for a request that was never sent.
+        #[tokio::test]
+        async fn a_fallback_attempt_skipped_before_its_request_reports_no_preference() {
+            use crate::lifecycle::run_primitive::ReasoningBatchDisposition;
+            use crate::model_profile::capabilities::EffortLevel;
+
+            const ROW_LEVELS: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::High];
+            let client = PreferenceFallbackClient::new(
+                crate::Provider::OpenAI,
+                ROW_LEVELS,
+                Some(leveled_account_route(
+                    crate::ModelApi::Responses,
+                    &[EffortLevel::Low, EffortLevel::High],
+                )),
+                None,
+            );
+            client
+                .refuse_before_commit
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut agent = preference_fallback_agent(&client).await;
+            let (tap_tx, mut tap_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            *agent.event_tap().lock() = Some(crate::event_tap::EventTapState {
+                tx: tap_tx,
+                truncated: std::sync::atomic::AtomicBool::new(false),
+            });
+            agent.set_active_turn_request_reasoning(Some(ReasoningBatchDisposition::Apply(
+                EffortLevel::High,
+            )));
+            let (tx, _rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            let result = agent
+                .run_with_events("trigger fallback".to_string().into(), tx)
+                .await;
+            let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
+
+            assert!(result.is_err(), "the original failure stands");
+            assert_eq!(
+                tapped
+                    .iter()
+                    .filter_map(|event| match event {
+                        crate::AgentEvent::ModelFallbackStaged { .. } => Some("staged"),
+                        crate::AgentEvent::ModelFallbackSkipped { .. } => Some("skipped"),
+                        crate::AgentEvent::ModelFallbackCommitted { .. } => Some("committed"),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                vec!["staged", "skipped"],
+                "the staged switch is skipped before its commit"
+            );
+            assert_eq!(
+                client
+                    .served()
+                    .iter()
+                    .map(|(model, _)| *model)
+                    .collect::<Vec<_>>(),
+                vec!["primary", "primary"],
+                "no request is sent for the attempt"
+            );
+            assert_eq!(
+                leveled_preference_reports(&tapped)
+                    .into_iter()
+                    .filter(|(_, fallback_attempt, _, _)| fallback_attempt.is_some())
+                    .collect::<Vec<_>>(),
+                Vec::new(),
+                "nothing is reported for a request that was never sent"
+            );
+        }
+
+        /// A fallback's admission is handed the request without the turn's
+        /// reasoning preference, at selection and before the commit: a
+        /// preference is no requirement of the caller. Here the session
+        /// carries no level and the failing model's own route takes the
+        /// preferred level, so the failed request carries the provider's
+        /// effort field. The request each admission judges carries nothing,
+        /// and the attempt is sent at the preferred level all the same.
+        #[tokio::test]
+        async fn a_fallback_admission_is_handed_the_request_without_the_turns_preference() {
+            use crate::lifecycle::run_primitive::ReasoningLoweringOutcome;
+            use crate::model_profile::capabilities::EffortLevel;
+
+            const ROW_LEVELS: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::High];
+            // The failing model's account route states `low` for a session
+            // that holds no level: the preferred level of this row.
+            let client = PreferenceFallbackClient::new(
+                crate::Provider::OpenAI,
+                ROW_LEVELS,
+                Some(leveled_account_route(
+                    crate::ModelApi::Responses,
+                    &[EffortLevel::Low, EffortLevel::High],
+                )),
+                None,
+            );
+            let run = run_preference_fallback(&client, EffortLevel::Low).await;
+            let applied = Some(ReasoningLoweringOutcome::Applied(EffortLevel::Low));
+
+            assert_eq!(
+                leveled_preference_reports(&run.tapped),
+                vec![
+                    (true, None, Some("primary".to_string()), applied),
+                    (false, Some(1), Some(PREFERENCE_BACKUP.to_string()), applied),
+                ],
+                "the failing model's request and the attempt both apply the preference"
+            );
+            assert_eq!(
+                crate::reasoning_effort::explicit_provider_effort(run.served[0].1.as_ref()),
+                Some(EffortLevel::Low),
+                "the failed request carries the preferred level"
+            );
+            assert_eq!(
+                client.admitted(),
+                vec![None, None],
+                "neither admission is handed the preference"
+            );
+            assert_eq!(
+                crate::reasoning_effort::explicit_provider_effort(run.served[1].1.as_ref()),
+                Some(EffortLevel::Low),
+                "the attempt is sent at the preferred level"
+            );
         }
     }
 

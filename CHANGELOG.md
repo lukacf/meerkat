@@ -752,6 +752,44 @@ them.
   still waits and refuses that way. The row counts were taken in an
   unoptimised build with a counter that is not in the product.
 
+- A run that has committed work of its own is not run again from its prompt
+  when it then fails with an error the runtime answers by running the run's
+  inputs again (a model call whose authorization cannot be obtained is such
+  an error). Committed work is a tool round, whose call may have run, or a
+  re-base of the run by a compaction, which put its inputs into the
+  committed transcript. Up to 0.9.22 such a run was started over on a store
+  that keeps a session as one document (a JSONL or a memory realm, a host
+  store): its tool round was dropped and the model asked for the call
+  again. On a SQLite realm the session's registration was marked for a
+  reload with the run's input left open, and the run's caller was answered
+  `runtime session unregistered before terminal failure`. Now the runtime
+  settles the run in the same process, on every store. The run's inputs
+  end abandoned with the stored reason `resumed_run_failed` and the failed
+  run's receipt, and a caller that waits for one is told the run's failure
+  with its cause. The run is closed as interrupted: the transcript keeps
+  the prompt, the call and its result, and a notice tells the model that
+  the run was closed. A steer that had joined the run and is in what the
+  run saved is consumed with it. The session keeps serving, and an input
+  queued behind the run runs next. The stored reason keeps its name and is
+  now also written for a run that was not resumed. A resumed run and a
+  re-based run that fail this way inside the session service are settled
+  the same way. Up to 0.9.22 the runtime stopped for such a resumed run on
+  a store that keeps a session as one document, which ended the session's
+  unfinished inputs as stopped, and a re-based run's inputs ended
+  consumed; they now end abandoned with the same stored reason. A re-based
+  run still stops there when its failure requires a reload of the
+  session's runtime or when the store cannot show what its re-base
+  committed.
+  Where the run cannot be closed safely in the process (a steer kept in
+  the run's session image, an input of another run beside its tail, a
+  store that cannot be read) the session's registration is marked for a
+  reload. A run that fails this way before it committed work of its own is
+  run again, as before, and a run whose failure is a terminal of its own (a
+  provider error, for one) ends with its inputs consumed, as before. A
+  store on which an earlier release left such a run unsettled is settled by
+  the next start: the run is closed as interrupted and its input reads
+  `consumed`.
+
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.
   Up to 0.9.22 that build was refused (`failed to install tool visibility

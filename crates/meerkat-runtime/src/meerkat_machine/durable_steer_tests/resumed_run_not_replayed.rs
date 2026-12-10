@@ -3609,6 +3609,131 @@ async fn an_ordinary_run_that_fails_with_no_call_in_its_tail_is_still_replayed()
         .await;
 }
 
+/// The one answer to whether a run's WholeBlob tail holds committed work of
+/// the run, asked of the store as the session layer and the runtime loop
+/// ask it: no tail and another run's tail hold none; a tail without a call
+/// holds none, with or without a cursor; a call of the run in the tail's
+/// document, a cursor that stages one, and a cursor that records the run's
+/// re-base each hold it.
+#[tokio::test]
+async fn the_store_is_asked_whether_a_runs_tail_holds_committed_work() {
+    async fn asked(
+        write: Option<&(dyn Fn(&mut meerkat_core::Session, &RunId) + Sync)>,
+        tail_of_another_run: bool,
+    ) -> bool {
+        let store: Arc<dyn crate::store::RuntimeStore> =
+            Arc::new(crate::store::InMemoryRuntimeStore::new());
+        let session_id = SessionId::new();
+        let run_id = RunId::new();
+        if let Some(write) = write {
+            let tail_run = if tail_of_another_run {
+                RunId::new()
+            } else {
+                run_id.clone()
+            };
+            stand_a_tail(&store, &session_id, &tail_run, |session| {
+                write(session, &tail_run);
+            })
+            .await;
+        }
+        MeerkatMachine::run_tail_holds_committed_work(store.as_ref(), &session_id, &run_id)
+            .await
+            .expect("the store answers")
+    }
+    fn a_call(session: &mut meerkat_core::Session, run_id: &RunId) {
+        session.push(meerkat_core::types::Message::BlockAssistant(
+            a_round_that_asks_for_a_call(run_id),
+        ));
+    }
+    fn a_cursor(
+        session: &mut meerkat_core::Session,
+        run_id: &RunId,
+        resume_point: meerkat_core::RunResumePoint,
+        rebased: bool,
+    ) {
+        let mut cursor =
+            meerkat_core::SessionRunCursor::new(run_id.clone(), Vec::new(), 0, resume_point);
+        cursor.rebased = rebased;
+        session
+            .set_run_cursor(&cursor)
+            .expect("the run cursor is recorded");
+    }
+
+    assert!(!asked(None, false).await, "no tail holds none");
+    assert!(
+        !asked(Some(&a_call), true).await,
+        "the tail of another run holds none of this run's"
+    );
+    assert!(
+        !asked(Some(&|_session, _run_id| {}), false).await,
+        "a closing save without a call holds none"
+    );
+    assert!(
+        !asked(
+            Some(&|session, run_id| a_cursor(
+                session,
+                run_id,
+                meerkat_core::RunResumePoint::AwaitingModel,
+                false
+            )),
+            false
+        )
+        .await,
+        "a round commit without a call, of a run that never re-based, holds none"
+    );
+    assert!(
+        asked(Some(&a_call), false).await,
+        "a call of the run in the tail's document holds it"
+    );
+    assert!(
+        asked(
+            Some(&|session, run_id| a_cursor(
+                session,
+                run_id,
+                meerkat_core::RunResumePoint::ToolsPending {
+                    assistant_message: a_round_that_asks_for_a_call(run_id),
+                },
+                false
+            )),
+            false
+        )
+        .await,
+        "a cursor that stages a call of the run holds it"
+    );
+    assert!(
+        asked(
+            Some(&|session, run_id| a_cursor(
+                session,
+                run_id,
+                meerkat_core::RunResumePoint::AwaitingModel,
+                true
+            )),
+            false
+        )
+        .await,
+        "a cursor that records the run's re-base holds it"
+    );
+}
+
+/// A document that does not decode counts: nothing proves that no call of
+/// the run ran, or that its inputs are not committed.
+#[test]
+fn a_tail_document_that_does_not_decode_counts_as_committed_work() {
+    assert!(MeerkatMachine::whole_blob_tail_holds_committed_work(
+        &RunId::new(),
+        b"not a session document"
+    ));
+}
+
+/// A store that cannot say counts as applied. One that says its checkpoint
+/// is applied holds committed work, and an incomplete intent holds none.
+#[test]
+fn a_store_that_cannot_say_counts_as_applied() {
+    assert!(MeerkatMachine::head_canonical_checkpoint_holds_committed_work(None));
+    assert!(MeerkatMachine::head_canonical_checkpoint_holds_committed_work(Some(true)));
+    assert!(!MeerkatMachine::head_canonical_checkpoint_holds_committed_work(Some(false)));
+}
+
 /// The stored reason has two producers and one value. The input of an
 /// ordinary run that failed with a call in its tail reads exactly as the
 /// input of a failed resumed run reads

@@ -799,7 +799,7 @@ impl ScriptedModel {
         } else {
             Box::pin(futures::stream::iter(vec![
                 Ok(LlmEvent::ToolCallComplete {
-                    id: format!("read-{index}").into(),
+                    id: format!("read-{index}"),
                     name: READ_ENTRY.into(),
                     args: json!({"entry": "entry-3"}),
                     meta: None,

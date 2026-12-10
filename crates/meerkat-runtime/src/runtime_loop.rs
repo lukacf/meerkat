@@ -5612,7 +5612,10 @@ async fn prepare_turn_state_for_primitive(
 /// fate it cannot observe, so returning a contributor to its work lane could
 /// have the instruction carried out twice. Every other failure - including
 /// every other teardown reason - is an answer the executor gave, with nothing
-/// in flight, so replay repeats nothing.
+/// in flight, so a replay repeats nothing of the failed apply itself. What
+/// the run committed before it failed is judged after this, by the loop: a
+/// run whose provisional tail holds committed work is settled in the process
+/// and not replayed (`failed_run_tail_holds_committed_work`).
 ///
 /// A request the executor refused with nothing applied is not decided here:
 /// the loop hands it over as replayable like every answered failure, and the
@@ -5684,8 +5687,9 @@ fn session_unavailable_teardown(error: &CoreExecutorError) -> bool {
 /// realization ends an ordinary run's inputs.
 ///
 /// Not covered, each on its own route: an executor that answers `Stopped`
-/// (the session service answers a resumed run's failure inside its own
-/// apply that way), which stops the executor; a cancellation and a
+/// (the session service answers so for a re-based run whose failure requires
+/// a reload or whose re-base the store could not settle), which stops the
+/// executor; a cancellation and a
 /// suspension; a failure that requires the runtime's teardown, a lost store
 /// fence included, whose failed-run realization still hands the run's
 /// inputs back before the teardown ends them or the store keeps them as
@@ -5698,6 +5702,37 @@ fn primitive_dispatched_as_resumed_run(primitive: &RunPrimitive) -> bool {
         .turn_metadata()
         .and_then(|metadata| metadata.execution_kind)
         == Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun)
+}
+
+/// Whether the provisional tail the store holds for `run_id` holds committed
+/// work of that run
+/// ([`crate::meerkat_machine::MeerkatMachine::run_tail_holds_committed_work`],
+/// the one answer to that question, read under this loop's driver lock).
+///
+/// The loop asks it of an ordinary run whose failed apply it would hand to
+/// the failed-run realization as replayable. Such a run takes the
+/// settlement a failed resumed run takes
+/// ([`primitive_dispatched_as_resumed_run`]), for the same reason: a call
+/// of its committed rounds may already have run, and a replay would ask the
+/// model afresh from the committed body, without those rounds. Its inputs
+/// end with it in the commit of its terminal, its tail is closed as an
+/// interrupted run with everything it committed kept, and the loop goes on
+/// with the work queued beside it. The session layer asks the same question
+/// before it would discard such a tail, and keeps it.
+///
+/// A run of which nothing is committed (a failure at its first model call
+/// leaves no tail, and a tail that holds no call is discarded by the session
+/// layer before the loop asks) is replayed as before.
+async fn failed_run_tail_holds_committed_work(
+    driver: &crate::meerkat_machine::SharedDriver,
+    session_id: &meerkat_core::types::SessionId,
+    run_id: &RunId,
+) -> Result<bool, crate::store::RuntimeStoreError> {
+    driver
+        .lock()
+        .await
+        .run_tail_holds_committed_work(session_id, run_id)
+        .await
 }
 
 /// Mark the registration this loop serves for a reload, through its own
@@ -5722,14 +5757,25 @@ fn mark_own_registration_for_reload(
     }
 }
 
-/// Close the provisional tail of `run_id`, a resumed run whose failure the
-/// loop has just committed with the run's inputs ended
-/// ([`primitive_dispatched_as_resumed_run`]), as an interrupted run: every
+/// Close the provisional tail of `run_id`, a run whose failure the loop has
+/// just committed with the run's inputs ended (a resumed run,
+/// [`primitive_dispatched_as_resumed_run`], or an ordinary run whose tail
+/// holds committed work, [`failed_run_tail_holds_committed_work`]), as an
+/// interrupted run: every
 /// row the run committed is kept, the calls of a staged response are
 /// answered as outcome-unknown, and the interrupted notice is appended, as
 /// a registration's recovery closes such a tail. A crash between that
 /// commit and this close leaves the same state for the next registration's
 /// recovery, which closes the tail once.
+///
+/// `ended_inputs` are the inputs that ended with a run this loop ran (its
+/// batch, and the steers applied to its image that the join resolution put
+/// back in their lane), and `None` for a resumed run whose turn state failed
+/// before the executor was called. A run's exit writes its closing save
+/// without a run cursor, so its tail may no longer name its inputs; the
+/// recovery is told them, and an input queued beside the run then stays
+/// queued instead of holding the tail. A tail that still carries an agreeing
+/// cursor is judged by that cursor.
 ///
 /// Returns whether the loop must exit for a reload. It must when a tail is
 /// left standing: the recovery holds it (as beside an input that names
@@ -5738,15 +5784,18 @@ fn mark_own_registration_for_reload(
 /// registration's to judge. It must too when the terminals the close wrote
 /// cannot be adopted: an input the tail's cursor lists that this driver
 /// still holds queued could otherwise run again. Either way the
-/// registration is marked for a reload before this returns, through this
-/// loop's own driver and under the authority the caller still holds, so
-/// this runtime serves and writes nothing more, and the session's queued
-/// work stays as the store holds it for the next start.
+/// registration is marked for a reload before this returns, under
+/// `reload_operation`, through this loop's own driver and under the
+/// authority the caller still holds, so this runtime serves and writes
+/// nothing more, and the session's queued work stays as the store holds it
+/// for the next start.
 async fn close_failed_resumed_run_tail(
     driver: &crate::meerkat_machine::SharedDriver,
     completions: Option<&crate::meerkat_machine::SharedCompletionRegistry>,
     authority_binding: &RuntimeLoopAuthorityBinding,
     run_id: &RunId,
+    ended_inputs: Option<&[InputId]>,
+    reload_operation: &'static str,
 ) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     authority_binding
@@ -5754,12 +5803,21 @@ async fn close_failed_resumed_run_tail(
         .await;
     let left = {
         let mut driver = driver.lock().await;
-        if driver
-            .repair_settled_run_tail(&authority_binding.session_id, run_id)
-            .await
-        {
+        let left_standing = match ended_inputs {
+            Some(ended_inputs) => {
+                driver
+                    .repair_ended_run_tail(&authority_binding.session_id, run_id, ended_inputs)
+                    .await
+            }
+            None => {
+                driver
+                    .repair_settled_run_tail(&authority_binding.session_id, run_id)
+                    .await
+            }
+        };
+        if left_standing {
             Some(format!(
-                "failed resumed run {run_id}'s provisional tail still stands"
+                "failed run {run_id}'s provisional tail still stands"
             ))
         } else {
             // A committed close consumed the inputs the tail's cursor
@@ -5772,8 +5830,8 @@ async fn close_failed_resumed_run_tail(
                 .err()
                 .map(|error| {
                     format!(
-                        "the terminals the close of failed resumed run {run_id}'s tail wrote \
-                         were not adopted: {error}"
+                        "the terminals the close of failed run {run_id}'s tail wrote were not \
+                         adopted: {error}"
                     )
                 })
         }
@@ -5785,14 +5843,9 @@ async fn close_failed_resumed_run_tail(
         session_id = %authority_binding.session_id,
         %run_id,
         %reason,
-        "a failed resumed run was not closed in the process; the session reloads before it \
-         serves again"
+        "a failed run was not closed in the process; the session reloads before it serves again"
     );
-    mark_own_registration_for_reload(
-        &*driver.lock().await,
-        "failed_resumed_run_tail_close",
-        reason,
-    );
+    mark_own_registration_for_reload(&*driver.lock().await, reload_operation, reason);
     true
 }
 
@@ -10594,6 +10647,8 @@ async fn process_queue(
                                     completions,
                                     authority_binding,
                                     &run_id,
+                                    None,
+                                    "failed_resumed_run_tail_close",
                                 )
                                 .await
                             {
@@ -11621,18 +11676,74 @@ async fn process_queue(
                         // session service's own, above), a cancellation, a
                         // teardown and a registration that must reload keep
                         // their own routes.
-                        let settles_resumed_run = dispatched_as_resumed_run
-                            && !cancelled
+                        //
+                        // An ordinary run whose provisional tail holds
+                        // committed work of the run takes the same
+                        // settlement, for the same reason: the session layer
+                        // kept that tail, and a replay would ask the model
+                        // afresh from the committed body, without the rounds
+                        // that may have carried a call out. The store is
+                        // asked under this loop's driver lock, and only where
+                        // the failure would otherwise be handed over as
+                        // replayable. A store that cannot answer leaves the
+                        // question open, so nothing of the run is settled:
+                        // the session reloads, and the next start finds the
+                        // run, its inputs and its tail as a crash at this
+                        // point leaves them.
+                        let replayable = !cancelled
                             && !teardown_required
                             && contributor_disposition
                                 == crate::meerkat_machine::FailedRunContributorDisposition::Replayed;
+                        let keeps_committed_work = if replayable && !dispatched_as_resumed_run {
+                            match failed_run_tail_holds_committed_work(
+                                driver,
+                                &authority_binding.session_id,
+                                &run_id,
+                            )
+                            .await
+                            {
+                                Ok(holds) => holds,
+                                Err(error) => {
+                                    tracing::error!(
+                                        session_id = %authority_binding.session_id,
+                                        %run_id,
+                                        %error,
+                                        "the provisional tail of a failed run could not be read; \
+                                         the run is not settled in the process and the session \
+                                         reloads"
+                                    );
+                                    // Marked while this loop still holds its
+                                    // authority, through its own driver.
+                                    mark_own_registration_for_reload(
+                                        &*driver.lock().await,
+                                        "failed_run_tail_read",
+                                        format!(
+                                            "the provisional tail of failed run {run_id} could \
+                                             not be read: {error}"
+                                        ),
+                                    );
+                                    fail_durable_outcome_unknown_waiters(
+                                        completions,
+                                        &input_ids,
+                                        &run_id,
+                                    )
+                                    .await;
+                                    drop(terminal_authority_guard);
+                                    return true;
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        let settles_run_in_process =
+                            replayable && (dispatched_as_resumed_run || keeps_committed_work);
                         // A resumed run whose keep the machine refused under
                         // a stop that requeues queued work is not settled here
                         // (the teardown goes on and the run's tail stands for
                         // the next start to close), but its inputs end with
                         // it for the same reason: none of them returns to a
                         // lane.
-                        let contributor_disposition = if settles_resumed_run
+                        let contributor_disposition = if settles_run_in_process
                             || (refused_keep_ends_inputs_with_the_run
                                 && contributor_disposition
                                     == crate::meerkat_machine::FailedRunContributorDisposition::Replayed)
@@ -11653,7 +11764,7 @@ async fn process_queue(
                         )
                         .await
                         {
-                            // A steer that joined the resumed run after
+                            // A steer that joined the settled run after
                             // its last round commit and that the core
                             // witnesses as applied is in the live image but
                             // not in the tail the close below commits, and
@@ -11663,25 +11774,36 @@ async fn process_queue(
                             // cannot be proved here, so nothing of the run is
                             // settled: the session reloads, and the next
                             // start finds the run, its inputs and the steer
-                            // as a crash at this point leaves them.
+                            // as a crash at this point leaves them. That
+                            // holds for a resumed run and for an ordinary
+                            // run whose tail holds committed work alike. An
+                            // executor that reports a failed turn's image as
+                            // not surviving (the persistent session service
+                            // does) retains no join: its applied joins come
+                            // back as discarded, and the close below is told
+                            // them.
                             Ok(resolution)
-                                if settles_resumed_run && !resolution.retained.is_empty() =>
+                                if settles_run_in_process && !resolution.retained.is_empty() =>
                             {
                                 tracing::error!(
                                     %run_id,
                                     retained = resolution.retained.len(),
-                                    "a failed resumed run holds a steer applied after its last \
-                                     round commit; the run is not settled in the process and the \
-                                     session reloads"
+                                    "a failed run that is settled in the process holds a steer \
+                                     applied after its last round commit; the run is not settled \
+                                     and the session reloads"
                                 );
                                 // Marked while this loop still holds its
                                 // authority, through its own driver.
                                 mark_own_registration_for_reload(
                                     &*driver.lock().await,
-                                    "failed_resumed_run_applied_join",
+                                    if keeps_committed_work {
+                                        "failed_run_applied_join"
+                                    } else {
+                                        "failed_resumed_run_applied_join"
+                                    },
                                     format!(
-                                        "failed resumed run {run_id} holds a steer applied \
-                                         after its last round commit"
+                                        "failed run {run_id} holds a steer applied after its last \
+                                         round commit"
                                     ),
                                 );
                                 fail_durable_outcome_unknown_waiters(
@@ -11841,18 +11963,48 @@ async fn process_queue(
                         match terminalization_outcome {
                             OwnedRuntimeLoopTerminalizationOutcome::Persisted => {
                                 authority_binding.release_ended_run_tool_markers(&run_id);
-                                // A failed resumed run settled in the process:
-                                // its failure is committed now with its inputs
-                                // ended, so its tail is closed as an
-                                // interrupted run before anything else runs.
-                                // A close that leaves the tail standing ends
-                                // the loop for a reload.
-                                if settles_resumed_run
+                                // A failed run settled in the process (a
+                                // resumed run, or an ordinary run whose tail
+                                // holds committed work): its failure is
+                                // committed now with its inputs ended, so its
+                                // tail is closed as an interrupted run before
+                                // anything else runs. A run's exit writes its
+                                // closing save without a cursor, so its tail
+                                // may no longer name its inputs: the close is
+                                // told the inputs that ended with the run,
+                                // its batch and the steers that joined it and
+                                // that the core witnesses as applied to the
+                                // image that did not survive. That closing
+                                // save holds such a steer's content, and the
+                                // join resolution above put the steer back in
+                                // its lane; told of it, the close consumes it
+                                // with the run and this driver adopts that
+                                // terminal, so its content is in the history
+                                // once and never runs again. A tail that
+                                // still carries its cursor is judged by the
+                                // cursor, which lists no such steer: it then
+                                // takes a turn of its own. A close that
+                                // leaves the tail standing ends the loop for
+                                // a reload.
+                                let ended_with_the_run = settles_run_in_process.then(|| {
+                                    input_ids
+                                        .iter()
+                                        .chain(join_resolution.discarded.iter())
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                });
+                                if settles_run_in_process
                                     && close_failed_resumed_run_tail(
                                         driver,
                                         completions,
                                         authority_binding,
                                         &run_id,
+                                        ended_with_the_run.as_deref(),
+                                        if dispatched_as_resumed_run {
+                                            "failed_resumed_run_tail_close"
+                                        } else {
+                                            "failed_run_tail_close"
+                                        },
                                     )
                                     .await
                                 {
@@ -12135,8 +12287,11 @@ async fn process_queue(
                         // A settled resumed run's batch ended with the run:
                         // none of it is in a lane, so nothing is deferred and
                         // the lanes alone decide whether the loop goes on.
-                        let rolled_back_input_ids: &[InputId] =
-                            if settles_resumed_run { &[] } else { &input_ids };
+                        let rolled_back_input_ids: &[InputId] = if settles_run_in_process {
+                            &[]
+                        } else {
+                            &input_ids
+                        };
                         match resolve_failed_batch_backlog(
                             driver,
                             completions,
@@ -17468,8 +17623,10 @@ mod tests {
     }
 
     /// Scoping guard for the never-started disposition. Every other failed run
-    /// still replays: the executor gave a received answer, nothing is in
-    /// flight, and re-queuing repeats nothing. If this goes RED the new
+    /// is still handed over as replayable here: the executor gave a received
+    /// answer and nothing is in flight, so a replay repeats nothing of the
+    /// failed apply itself. (Whether the run committed work that a replay
+    /// would repeat is the loop's later question.) If this goes RED the new
     /// disposition has leaked into a class it does not describe.
     #[tokio::test]
     async fn an_ordinary_apply_failure_still_returns_its_contributor_to_the_work_lane() {

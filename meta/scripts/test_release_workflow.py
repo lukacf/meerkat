@@ -3677,6 +3677,9 @@ case "$1" in
   summary) echo "### $2: summary by ${name}" ;;
 esac
 """
+# The same stand-in, ignoring the four signals that ask a process to end and
+# that it may ignore.
+SAMPLER_THAT_IGNORES_STOPS = SAMPLER_STAND_IN.replace("\n", "\ntrap '' TERM INT HUP QUIT\n", 1)
 
 
 def process_runs(pid):
@@ -3715,7 +3718,7 @@ def end_leg_processes(root):
 
 
 @contextmanager
-def readings_leg(samplers=("sample-build-memory", "sample-build-memory-macos")):
+def readings_leg(samplers=("sample-build-memory", "sample-build-memory-macos"), stand_in=SAMPLER_STAND_IN):
     """A build leg's directory: the checkout's samplers as stand-ins, the
     runner's temp directory and its step summary. Whatever a step left
     running there is ended with the fixture."""
@@ -3724,7 +3727,7 @@ def readings_leg(samplers=("sample-build-memory", "sample-build-memory-macos")):
         (root / "temp").mkdir()
         (root / "summary.md").write_text("")
         for name in samplers:
-            (root / "scripts" / name).write_text(SAMPLER_STAND_IN)
+            (root / "scripts" / name).write_text(stand_in)
         try:
             yield root
         finally:
@@ -3838,6 +3841,29 @@ class MetaBuildMemoryReadingsTests(unittest.TestCase):
                                  f"### Gateway build {target}: summary by {sampler}\n")
                 # Nothing was read after the sampler was stopped.
                 self.assertEqual(log.read_text(), result.stdout)
+
+    def test_the_report_step_stops_a_sampler_that_ignores_what_it_may(self):
+        """The stop is one a process cannot refuse. A sampler that went on
+        after a signal it may ignore would read on beside the leg's later
+        steps and be left running when the leg has ended."""
+        with readings_leg(stand_in=SAMPLER_THAT_IGNORES_STOPS) as root:
+            run_readings_step(READINGS_START, root, "Linux")
+            pid = started_sampler(root)
+            log = root / "temp" / "gateway-memory.log"
+
+            def readings():
+                return log.read_text().count("memory reading by") if log.exists() else 0
+
+            self.assertTrue(wait_until(lambda: readings() >= 1))
+            # The stand-in does ignore them: asked to end by each, it reads on.
+            for ignored in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+                os.kill(pid, ignored)
+                taken = readings()
+                self.assertTrue(wait_until(lambda: readings() >= taken + 2), f"no reading after {ignored.name}")
+                self.assertTrue(process_runs(pid), f"the stand-in ended at {ignored.name}")
+            result = run_readings_step(READINGS_REPORT, root, "Linux")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(wait_until(lambda: not process_runs(pid)), "the sampler still runs")
 
     def test_the_report_step_stops_nothing_but_the_sampler(self):
         """The sampler's number is an hour old when the build ends: the

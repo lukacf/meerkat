@@ -1635,90 +1635,308 @@ async fn unsupported_level_is_refused_before_any_provider_request() {
     }
 }
 
-/// Gemini 4 Hydrogen on the direct generateContent route. Google's thinking
-/// guide lists the levels low, medium, high (its default) and xhigh for the
-/// model, and no minimal. Its catalog row states low, medium and high,
-/// the levels Meerkat sends in this release, so a session that asks for
-/// `xhigh` or `minimal` is refused when it is built, with the typed refusal
-/// that lists the row's levels and names the catalog as their source, and
-/// nothing is sent. A session at `high` sends `thinkingLevel: "high"`; a
-/// session without a level sends no thinking config, so the model thinks at
-/// its own default.
-#[tokio::test]
-async fn gemini_4_hydrogen_sends_low_to_high_and_refuses_xhigh_at_the_build() {
-    const MODEL: &str = "gemini-4-hydrogen";
-    let stub = Stub::spawn(&[Reply::Text]).await;
+const HYDROGEN: &str = "gemini-4-hydrogen";
+
+/// Gemini 4 Hydrogen on the generateContent route of `backend`, against the
+/// stub at `base`: the session's model, the real Gemini client of that
+/// backend, and `supported`, the levels the route takes for the model.
+fn hydrogen_fixture(backend: GoogleBackendKind, supported: &[EffortLevel], base: &str) -> Fixture {
     let mut fixture = Param::GeminiDirect
-        .fixture(Stage::Stated, &stub.base)
+        .fixture(Stage::Stated, base)
         .expect("staged");
-    let levels = match catalog_facts(Provider::Gemini, MODEL) {
+    fixture.model = HYDROGEN.to_string();
+    fixture.wire_model = HYDROGEN.to_string();
+    fixture.route =
+        ReasoningRoute::new(ReasoningBackend::Google(backend), ModelApi::GenerateContent);
+    fixture.supported = supported.to_vec();
+    fixture.catalog = match catalog_facts(Provider::Gemini, HYDROGEN) {
         ReasoningLevelFacts::Stated {
             levels,
             source: ReasoningFactsSource::Catalog,
-        } => levels,
-        other => panic!("the catalog row of {MODEL} states levels: {other:?}"),
+        } => Some(levels),
+        other => panic!("the catalog row of {HYDROGEN} states levels: {other:?}"),
     };
-    assert_eq!(
-        levels,
-        [EffortLevel::Low, EffortLevel::Medium, EffortLevel::High]
-    );
-    fixture.model = MODEL.to_string();
-    fixture.wire_model = MODEL.to_string();
-    fixture.supported = levels.clone();
-    fixture.catalog = Some(levels);
+    let client = meerkat::GeminiClient::new_with_base_url(stub_key(), base.to_string());
+    fixture.client = Arc::new(match backend {
+        GoogleBackendKind::GoogleCodeAssist => client.with_code_assist_wire(),
+        GoogleBackendKind::GoogleGenAi
+        | GoogleBackendKind::VertexAi
+        | GoogleBackendKind::Copilot => client.with_google_backend_kind(backend),
+    });
+    fixture
+}
 
-    for level in [EffortLevel::Minimal, EffortLevel::Xhigh] {
-        let refusal = match build(&fixture, Build::level(level)).await {
+/// Gemini 4 Hydrogen on the generateContent routes Google documents its
+/// thinking levels for: the Gemini API and Google Cloud (Vertex AI).
+/// Google's thinking guide lists low, medium, high (its default) and xhigh
+/// for the model, and no minimal, and the catalog row states those four. A
+/// session that asks for `xhigh` with the provider-neutral
+/// `reasoning_effort` is built, sends `thinkingLevel: "xhigh"` and reports
+/// the level at its start, per request and in its result. A session at
+/// `high` sends `thinkingLevel: "high"`. A session without a level sends no
+/// thinking config, as it always did, so the model thinks at its own
+/// default. `minimal` is refused when the session is built, with the typed
+/// refusal that lists the row's levels and names the catalog as their
+/// source, and nothing is sent for it.
+#[tokio::test]
+async fn gemini_4_hydrogen_sends_low_to_xhigh_and_refuses_minimal_at_the_build() {
+    const DOCUMENTED: [EffortLevel; 4] = [
+        EffortLevel::Low,
+        EffortLevel::Medium,
+        EffortLevel::High,
+        EffortLevel::Xhigh,
+    ];
+    for backend in [GoogleBackendKind::GoogleGenAi, GoogleBackendKind::VertexAi] {
+        let stub = Stub::spawn(&[Reply::Text]).await;
+        let fixture = hydrogen_fixture(backend, &DOCUMENTED, &stub.base);
+
+        // The level this row is about, first.
+        let mut agent = build(&fixture, Build::level(EffortLevel::Xhigh))
+            .await
+            .unwrap_or_else(|error| panic!("{backend:?}: the agent builds at xhigh: {error}"));
+        let (result, events) = run(&mut agent, "Hello.").await;
+        let result = result
+            .unwrap_or_else(|error| panic!("{backend:?}: the run at xhigh completes: {error}"));
+        let expected = fixture.resolution(EffortLevel::Xhigh);
+        assert_eq!(
+            request_reports(&events),
+            [expected.clone()],
+            "{backend:?}: the request reports the level"
+        );
+        assert_eq!(
+            run_started_reports(&events),
+            [Some(expected)],
+            "{backend:?}: the run start reports the same resolution"
+        );
+        let report = result
+            .reasoning_effort
+            .unwrap_or_else(|| panic!("{backend:?}: the result reports the level"));
+        assert_eq!(report.requested, EffortLevel::Xhigh, "{backend:?}");
+        assert_eq!(
+            report
+                .sent
+                .iter()
+                .map(|sent| (sent.level, sent.requests as usize))
+                .collect::<Vec<_>>(),
+            [(EffortLevel::Xhigh, 1)],
+            "{backend:?}: {report:?}"
+        );
+        assert_eq!(
+            fixture.catalog.as_deref(),
+            Some(DOCUMENTED.as_slice()),
+            "the row states the four levels Google documents"
+        );
+
+        let mut agent = build(&fixture, Build::level(EffortLevel::High))
+            .await
+            .unwrap_or_else(|error| panic!("{backend:?}: the agent builds at high: {error}"));
+        let (result, _) = run(&mut agent, "Hello.").await;
+        result.unwrap_or_else(|error| panic!("{backend:?}: the run at high completes: {error}"));
+        let mut agent = build(&fixture, Build::default())
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{backend:?}: the agent builds without a level: {error}")
+            });
+        let (result, _) = run(&mut agent, "Hello.").await;
+        result.unwrap_or_else(|error| {
+            panic!("{backend:?}: the run without a level completes: {error}")
+        });
+
+        let recorded = stub.recorded();
+        assert_eq!(recorded.len(), 3, "{backend:?}: {recorded:?}");
+        for request in &recorded {
+            assert!(
+                request.path.contains(HYDROGEN),
+                "{backend:?}: {}",
+                request.path
+            );
+        }
+        assert_eq!(
+            recorded[0].body["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel": "xhigh"}),
+            "{backend:?}: {}",
+            recorded[0].body
+        );
+        assert_eq!(
+            recorded[1].body["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel": "high"}),
+            "{backend:?}: {}",
+            recorded[1].body
+        );
+        assert!(
+            recorded[2].body["generationConfig"]["thinkingConfig"].is_null(),
+            "{backend:?}: {}",
+            recorded[2].body
+        );
+
+        let refusal = match build(&fixture, Build::level(EffortLevel::Minimal)).await {
             Err(BuildAgentError::ReasoningEffortRefused(refusal)) => *refusal,
-            Err(other) => panic!("{level:?}: expected the typed refusal, got {other}"),
-            Ok(_) => panic!("{level:?}: the build must refuse the level"),
+            Err(other) => panic!("{backend:?}: expected the typed refusal, got {other}"),
+            Ok(_) => panic!("{backend:?}: the build must refuse minimal"),
         };
         assert_eq!(
             refusal,
             expected_refusal(
                 &fixture,
-                level,
+                EffortLevel::Minimal,
                 ReasoningEffortRefusalReason::UnsupportedLevel,
                 Some(fixture.supported.clone()),
                 Some(fixture.facts),
             ),
-            "{level:?}"
+            "{backend:?}"
         );
+        assert_eq!(
+            stub.recorded().len(),
+            3,
+            "{backend:?}: a refused build sends nothing"
+        );
+    }
+}
+
+/// Gemini 4 Hydrogen on the Code Assist backend, which reads the same
+/// catalog row and has no public statement of the model's thinking levels:
+/// the route keeps low, medium and high. A session that asks for `xhigh` is
+/// refused when it is built, as `unsupported_level` with those three levels
+/// and the catalog as their source, and nothing is sent. A session at `high`
+/// is built.
+#[tokio::test]
+async fn gemini_4_hydrogen_refuses_xhigh_on_code_assist_at_the_build() {
+    let stub = Stub::spawn(&[Reply::Text]).await;
+    let fixture = hydrogen_fixture(
+        GoogleBackendKind::GoogleCodeAssist,
+        &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+        &stub.base,
+    );
+
+    let refusal = match build(&fixture, Build::level(EffortLevel::Xhigh)).await {
+        Err(BuildAgentError::ReasoningEffortRefused(refusal)) => *refusal,
+        Err(other) => panic!("expected the typed refusal, got {other}"),
+        Ok(_) => panic!("the build must refuse xhigh on Code Assist"),
+    };
+    assert_eq!(
+        refusal,
+        expected_refusal(
+            &fixture,
+            EffortLevel::Xhigh,
+            ReasoningEffortRefusalReason::UnsupportedLevel,
+            Some(fixture.supported.clone()),
+            Some(fixture.facts),
+        )
+    );
+    if let Err(error) = build(&fixture, Build::level(EffortLevel::High)).await {
+        panic!("the agent builds at high: {error}");
     }
     assert_eq!(
         stub.recorded().len(),
         0,
-        "nothing is sent: {:?}",
+        "a build sends nothing: {:?}",
         stub.recorded()
     );
+}
 
-    let mut agent = build(&fixture, Build::level(EffortLevel::High))
-        .await
-        .unwrap_or_else(|error| panic!("the agent builds at high: {error}"));
-    let (result, _) = run(&mut agent, "Hello.").await;
-    result.unwrap_or_else(|error| panic!("the run at high completes: {error}"));
-    let mut agent = build(&fixture, Build::default())
-        .await
-        .unwrap_or_else(|error| panic!("the agent builds without a level: {error}"));
-    let (result, _) = run(&mut agent, "Hello.").await;
-    result.unwrap_or_else(|error| panic!("the run without a level completes: {error}"));
+/// The fourth level of Gemini 4 Hydrogen leaves every other Gemini model as
+/// it was. For each of them, on the Gemini API: a session that asks for
+/// `xhigh` is refused when it is built, as `unsupported_level` with the
+/// levels the model's row states, and a session at each of those levels
+/// sends it as `thinkingLevel`, in lower case. The levels below are written
+/// out, not read from the catalog.
+#[tokio::test]
+async fn every_other_gemini_model_keeps_its_levels_and_refuses_xhigh() {
+    const LOW_TO_HIGH: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High];
+    const MINIMAL_TO_HIGH: &[EffortLevel] = &[
+        EffortLevel::Minimal,
+        EffortLevel::Low,
+        EffortLevel::Medium,
+        EffortLevel::High,
+    ];
+    const SIBLINGS: [(&str, &[EffortLevel]); 11] = [
+        ("gemini-4-carbon", LOW_TO_HIGH),
+        ("gemini-4-argon", LOW_TO_HIGH),
+        ("gemini-4-neon", LOW_TO_HIGH),
+        ("gemini-3.8-flash", LOW_TO_HIGH),
+        ("gemini-3.7-flash", LOW_TO_HIGH),
+        ("gemini-3.6-flash", MINIMAL_TO_HIGH),
+        ("gemini-3.5-flash", MINIMAL_TO_HIGH),
+        ("gemini-3.5-flash-lite", MINIMAL_TO_HIGH),
+        ("gemini-3.1-pro-preview", LOW_TO_HIGH),
+        ("gemini-3.1-flash-lite", MINIMAL_TO_HIGH),
+        ("gemini-3.1-flash-lite-preview", MINIMAL_TO_HIGH),
+    ];
 
-    let recorded = stub.recorded();
-    assert_eq!(recorded.len(), 2, "{recorded:?}");
-    for request in &recorded {
-        assert!(request.path.contains(MODEL), "{}", request.path);
+    // The list is every Gemini model of the catalog that states levels,
+    // but Hydrogen.
+    for model in catalog_models(Provider::Gemini) {
+        if matches!(
+            catalog_facts(Provider::Gemini, model),
+            ReasoningLevelFacts::Stated { ref levels, .. } if !levels.is_empty()
+        ) {
+            assert!(
+                model == HYDROGEN || SIBLINGS.iter().any(|(sibling, _)| *sibling == model),
+                "{model} states levels and is not in this row's list"
+            );
+        }
     }
-    assert_eq!(
-        recorded[0].body["generationConfig"]["thinkingConfig"],
-        json!({"thinkingLevel": "high"}),
-        "{}",
-        recorded[0].body
-    );
-    assert!(
-        recorded[1].body["generationConfig"]["thinkingConfig"].is_null(),
-        "{}",
-        recorded[1].body
-    );
+
+    for (model, levels) in SIBLINGS {
+        let stub = Stub::spawn(&[Reply::Text]).await;
+        let mut fixture = Param::GeminiDirect
+            .fixture(Stage::Stated, &stub.base)
+            .expect("staged");
+        fixture.model = model.to_string();
+        fixture.wire_model = model.to_string();
+        fixture.supported = levels.to_vec();
+        fixture.catalog = Some(levels.to_vec());
+        assert_eq!(
+            catalog_facts(Provider::Gemini, model),
+            ReasoningLevelFacts::Stated {
+                levels: levels.to_vec(),
+                source: ReasoningFactsSource::Catalog,
+            },
+            "{model}"
+        );
+
+        let refusal = match build(&fixture, Build::level(EffortLevel::Xhigh)).await {
+            Err(BuildAgentError::ReasoningEffortRefused(refusal)) => *refusal,
+            Err(other) => panic!("{model}: expected the typed refusal, got {other}"),
+            Ok(_) => panic!("{model}: the build must refuse xhigh"),
+        };
+        assert_eq!(
+            refusal,
+            expected_refusal(
+                &fixture,
+                EffortLevel::Xhigh,
+                ReasoningEffortRefusalReason::UnsupportedLevel,
+                Some(fixture.supported.clone()),
+                Some(fixture.facts),
+            ),
+            "{model}"
+        );
+        assert_eq!(
+            stub.recorded().len(),
+            0,
+            "{model}: a refused build sends nothing"
+        );
+
+        for level in levels {
+            let mut agent = build(&fixture, Build::level(*level))
+                .await
+                .unwrap_or_else(|error| panic!("{model}: the agent builds at {level:?}: {error}"));
+            let (result, _) = run(&mut agent, "Hello.").await;
+            result
+                .unwrap_or_else(|error| panic!("{model}: the run at {level:?} completes: {error}"));
+        }
+        let recorded = stub.recorded();
+        assert_eq!(recorded.len(), levels.len(), "{model}: {recorded:?}");
+        for (request, level) in recorded.iter().zip(levels) {
+            assert!(request.path.contains(model), "{model}: {}", request.path);
+            assert_eq!(
+                request.body["generationConfig"]["thinkingConfig"],
+                json!({"thinkingLevel": level.as_wire_str()}),
+                "{model} at {level:?}: {}",
+                request.body
+            );
+        }
+    }
 }
 
 /// A level nothing states the facts for is refused as unknown before any

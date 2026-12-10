@@ -2,10 +2,12 @@
 
 An agent-team package pip-installs this exact PyPI wheel, checked against its
 SHA-256 in a step of its own, and downloads the release's native gateways,
-checked against the release's published checksum manifests. The release is
-the workspace's own Meta release, the one a packaged Forge's Guide carries:
-the wheel's SHA-256 and the recorded catalog exist once that release is
-published, so they move to a new release together with Forge's release inputs.
+each checked against the SHA-256 recorded for it here and carried in the
+package, which the release's published checksum manifests must name too. The
+release is the workspace's own Meta release, the one a packaged Forge's Guide
+carries: the wheel's SHA-256, the recorded catalog and the recorded gateway
+archives exist once that release is published, so they move to a new release
+together with Forge's release inputs.
 Applications keep their own runtime selection; nothing here selects a product
 or a candidate.
 """
@@ -45,6 +47,16 @@ SDK_WHEEL_SHA256 = "93b18a2db5a5aad5acde685be94fd0f7e4ffab5c64403c4cf52619804b6d
 RELEASE_URL = release_url(VERSION)
 CATALOG_FORMAT = "forge-public-meta-model-catalog-v1"
 MODEL_CATALOG = Path(__file__).with_name(f"meta_model_catalog_{VERSION.replace('.', '_')}.json")
+# The release's own SHA-256 of each gateway archive a package can install:
+# two native tools for four targets. Recorded beside the catalog when the
+# pins move to a release, and written into every package compiled for it.
+GATEWAY_ARCHIVES_FORMAT = "forge-public-meta-gateway-archives-v1"
+GATEWAY_ARCHIVES = Path(__file__).with_name(f"meta_gateway_archives_{VERSION.replace('.', '_')}.json")
+GATEWAY_TOOLS = ("meta-gateway", "meta-rpc-gateway")
+GATEWAY_TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu")
+# The package file that carries them, read by the package's install_gateway.py.
+GATEWAY_PINS = "gateway-archives.sha256"
 MODELS_UNLISTED = ("The Meta {version} runtime this agent team installs does not list {models}. "
     "{listed}Choose a listed model for those classes. Your plan is preserved.")
 LISTED_PER_PROVIDER = 3
@@ -53,6 +65,32 @@ LISTED_PER_PROVIDER = 3
 def sdk_requirements():
     """The single hash-pinned wheel, installed with --no-deps --require-hashes."""
     return f"{SDK_DISTRIBUTION}=={VERSION} --hash=sha256:{SDK_WHEEL_SHA256}\n"
+
+
+def gateway_archives(path=GATEWAY_ARCHIVES):
+    """The recorded SHA-256 of every gateway archive of the pinned release, by archive name.
+
+    Refuses the record of another release, another set of archives than the
+    eight a package can install, and anything that is not a SHA-256.
+    """
+    refusal = ValueError(f"The recorded gateway archives are not the pinned Meta {VERSION} release's.")
+    try:
+        value = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as error:
+        raise refusal from error
+    names = sorted(f"{tool}-{VERSION}-{target}.tar.gz" for tool in GATEWAY_TOOLS for target in GATEWAY_TARGETS)
+    archives = value.get("archives") if isinstance(value, dict) else None
+    if (not isinstance(value, dict) or value.get("format") != GATEWAY_ARCHIVES_FORMAT
+            or value.get("version") != VERSION or not isinstance(archives, dict) or sorted(archives) != names
+            or any(not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                   for digest in archives.values())):
+        raise refusal
+    return {name: archives[name] for name in names}
+
+
+def gateway_pins():
+    """The rows a package carries for its gateway archives, in the release's own checksum format."""
+    return "".join(f"{digest}  {name}\n" for name, digest in gateway_archives().items())
 
 
 def model_catalog(path=MODEL_CATALOG):

@@ -371,7 +371,7 @@ A package, installed by Forge or from a terminal, contains:
 | `config/connections.json` | Exact MCP commands, endpoints and source provenance. |
 | `app.py`, `mcp_connections.py`, `connectors.py` | Host integration and scoped tools. |
 | `install.sh`, `start.sh`, `deploy/` | [Package commands](#generated-package-commands). |
-| `requirements.txt` | Pinned host dependencies. Agent team packages also have `requirements.sdk.txt`, the hash-pinned Meta SDK. |
+| `requirements.txt` | Pinned host dependencies. Agent team packages also have `requirements.sdk.txt`, the hash-pinned Meta SDK, and `gateway-archives.sha256`, the SHA-256 of each gateway archive the package can install. |
 | `.env.example`, `.env` | Settings template and the private, mode-600 settings, including `MOBKIT_PORT`. |
 | `SHA256SUMS` | Checksums of the package files. |
 | `application/`, `tests/` | Custom application code and tests, when built. |

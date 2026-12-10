@@ -75,10 +75,6 @@
     "schedule-fire-restart-real-gateway.test.ts": {
       "class": "not_named_yet",
       "reason": "Needs only a built gateway."
-    },
-    "terminal-usage-real-gateway.test.ts": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway."
     }
   }
 }

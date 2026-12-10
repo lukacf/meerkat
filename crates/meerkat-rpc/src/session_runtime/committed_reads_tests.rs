@@ -1668,3 +1668,47 @@ async fn a_refused_sessions_summary_fails_alone_and_names_the_read_that_failed()
         "the listing's failure is worded as a listing: {listing}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Known: the list does not say that a session runs
+// ---------------------------------------------------------------------------
+
+/// Known, and pinned here so that its repair has a row to turn. `is_active`
+/// in a session's list entry, and in its summary, is read from the runtime
+/// state the session's catalog entry records, and that state does not say
+/// that the runtime is running while a turn is in progress. So the list
+/// answers `is_active: false` for a session held in a run, on both store
+/// profiles. `session/read` says that the session runs: it takes that from
+/// the session's live actor. When the list says it too, the first assertion
+/// turns.
+async fn the_session_list_does_not_say_that_a_session_in_a_run_is_active(head_canonical: bool) {
+    let held = HeldRun::start(head_canonical).await;
+    let entry = listed(&held.runtime, &held.session_id)
+        .await
+        .expect("the session in a run is listed");
+    assert_eq!(
+        entry["is_active"], false,
+        "known: the list entry of a session in a run says that it is not active: {entry:?}"
+    );
+    let read = mid_run(held.runtime.read_session_rich(&held.session_id))
+        .await
+        .expect("session/read")
+        .expect("the session");
+    assert!(
+        read.is_active,
+        "session/read says that the session runs: {read:?}"
+    );
+
+    held.model.release();
+    held.completes().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_list_does_not_say_that_a_session_in_a_run_is_active_head_canonical() {
+    the_session_list_does_not_say_that_a_session_in_a_run_is_active(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_list_does_not_say_that_a_session_in_a_run_is_active_whole_blob() {
+    the_session_list_does_not_say_that_a_session_in_a_run_is_active(false).await;
+}

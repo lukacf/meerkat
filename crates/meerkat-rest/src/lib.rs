@@ -2875,16 +2875,91 @@ pub use meerkat_contracts::wire::RestContinueSessionRequest as ContinueSessionRe
 /// `text` string.
 pub use meerkat_contracts::wire::RestAppendSystemContextRequest as AppendSystemContextRequest;
 
-#[derive(Debug, Deserialize)]
+/// The query of `GET /sessions`: `limit`, `offset` and a repeatable label
+/// filter.
+#[derive(Debug)]
 pub struct ListSessionsQuery {
-    #[serde(default)]
     pub limit: Option<usize>,
-    #[serde(default)]
     pub offset: Option<usize>,
     /// Repeatable label filter: `?label=env%3Dprod&label=team%3Dinfra`.
     /// Each value is parsed as `key=value` via `split_once('=')`.
-    #[serde(default)]
     pub label: Option<Vec<String>>,
+}
+
+/// Read by hand, because a query string names a repeated parameter once
+/// for each of its values: `label` may occur any number of times, and each
+/// occurrence is one value (or, where the form that is read has sequences,
+/// a sequence of them). The derived form took `label` for a single value
+/// that had to be a sequence, which no query string can spell, so a
+/// request that carried a `label` pair was refused before its filter was
+/// read. `limit` and `offset` are read as before: each at most once.
+impl<'de> Deserialize<'de> for ListSessionsQuery {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        /// One occurrence of `label`: one value, or a sequence of them.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum LabelValues {
+            One(String),
+            Many(Vec<String>),
+        }
+
+        struct QueryVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for QueryVisitor {
+            type Value = ListSessionsQuery;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("the query of a session list")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut query = ListSessionsQuery {
+                    limit: None,
+                    offset: None,
+                    label: None,
+                };
+                let mut limit_read = false;
+                let mut offset_read = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "limit" => {
+                            if std::mem::replace(&mut limit_read, true) {
+                                return Err(serde::de::Error::duplicate_field("limit"));
+                            }
+                            query.limit = map.next_value()?;
+                        }
+                        "offset" => {
+                            if std::mem::replace(&mut offset_read, true) {
+                                return Err(serde::de::Error::duplicate_field("offset"));
+                            }
+                            query.offset = map.next_value()?;
+                        }
+                        "label" => match map.next_value::<Option<LabelValues>>()? {
+                            Some(LabelValues::One(value)) => {
+                                query.label.get_or_insert_with(Vec::new).push(value);
+                            }
+                            Some(LabelValues::Many(values)) => {
+                                query.label.get_or_insert_with(Vec::new).extend(values);
+                            }
+                            None => {}
+                        },
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(query)
+            }
+        }
+
+        deserializer.deserialize_map(QueryVisitor)
+    }
 }
 
 #[derive(Debug, Deserialize)]

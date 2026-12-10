@@ -88,10 +88,17 @@ class Parser(argparse.ArgumentParser):
     They name arguments, options and choices of the command line itself, never a value typed on it and never an
     unknown option's name: either may be a secret typed in the wrong place ("--" glued to a key reads like an
     option's name).
+
+    An option counts under its full name only. argparse would take any unique beginning of a long option for
+    the option itself, so that "--a" was an approval; here it is an unknown option.
     """
 
     # How many command words lead to this parser: 0 for meta-forge itself, 2 for "meta-forge plan accept".
     level = 0
+
+    def __init__(self, *arguments, **options):
+        options.setdefault("allow_abbrev", False)
+        super().__init__(*arguments, **options)
 
     def add_subparsers(self, **options):
         commands = super().add_subparsers(**options)
@@ -175,7 +182,7 @@ def without_values(detail, argv, parser):
     options = [word for word in words if word.startswith("-")]
     for token in argv:
         if token.startswith("-") and any(option.startswith(token) for option in options):
-            continue  # a known option or an abbreviation of one, which messages may name
+            continue  # a known option or the beginning of one: it holds only the command line's own words
         parts = [token, *([token.split("=", 1)[1]] if token.startswith("-") and "=" in token else []),
                  *([token[2:]] if token.startswith("-") and not token.startswith("--") else [])]
         if any(len(part) >= 4 and part not in words and part in detail for part in parts):

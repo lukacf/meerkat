@@ -17,11 +17,12 @@ import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+import uuid
 
 import httpx
 import pytest
 
-from cli_support import Recording, Terminal, cli
+from cli_support import Recording, Terminal, cli, leaf_commands
 from launchkit import server
 from launchkit.cli import build_parser, cli_version, usage_message
 from launchkit.deployment import materialize
@@ -164,6 +165,11 @@ async def installed(forge):
     return identity, folder, argv
 
 
+# The two commands the sweep below does not run, each with the row that runs it.
+SWEPT_BY_ANOTHER_ROW = {("serve",): "test_serve_withholds_provider_variables_unless_asked",
+                        ("chat",): "test_chat_keeps_secrets_out_of_the_terminal"}
+
+
 @pytest.mark.parametrize("mode", [["-o", "text"], ["--json"], ["-o", "jsonl"]])
 async def test_every_command_keeps_secrets_out_of_output_children_and_logs(forge, tmp_path, mode, caplog):
     caplog.set_level(logging.DEBUG)
@@ -171,6 +177,10 @@ async def test_every_command_keeps_secrets_out_of_output_children_and_logs(forge
     blueprint = tmp_path / "plan.json"
     blueprint.write_text(json.dumps(forge.guide.store.get(identity)["blueprint"]))
     request = (await run(forge, "installation", "stop", identity, "--no-wait", "--json")).document["request"]
+    # installed() ran setup new, setup send and plan accept in JSON only and without a check. Here they run like
+    # every other command, on a setup of their own: repeating its creation request returns the same setup.
+    creation = str(uuid.uuid4())
+    other = (await run(forge, "setup", "new", "--request-id", creation, "--json")).document["setup"]
     commands = [
         ["version"], ["doctor"], ["provider", "status"], ["guide", "status"], ["guide", "start"], ["guide", "stop"],
         ["setup", "list", "--all"],
@@ -187,11 +197,21 @@ async def test_every_command_keeps_secrets_out_of_output_children_and_logs(forge
         ["installation", "start", identity], ["installation", "restart", identity], ["installation", "retry", identity],
         ["installation", "cleanup", identity], ["setup", "organization", identity],
         ["setup", "revisit", identity, "purpose"], ["setup", "retry", identity],
+        ["setup", "new", "--request-id", creation],
+        ["setup", "send", other, "--text", "Compare two heat-pump proposals", "--wait"], ["plan", "accept", other],
     ]
+    unswept = [" ".join(words) for words in leaf_commands(build_parser())
+               if words not in SWEPT_BY_ANOTHER_ROW and not any(tuple(argv[:len(words)]) == words for argv in commands)]
+    assert not unswept, f"commands this sweep leaves out: {unswept}"
     for argv in commands:
         result = await run(forge, "-v", *mode, *argv)
         clean(result, label=" ".join(argv))
         assert result.code in (0, 2, 81, 82, 83, 84, 85, 86, 87), (argv, result.text)
+    # The plan accept above stopped at its review; the approved acceptance is checked as well.
+    digest = (await run(forge, "plan", "accept", other, "--json")).document["digest"]
+    accepted = await run(forge, "-v", *mode, "plan", "accept", other, "--approve", digest)
+    clean(accepted, label="plan accept with an approval")
+    assert accepted.code == 0, accepted.text
     for record in caplog.records:
         assert CANARY not in record.getMessage()
     settings = await run(forge, "installation", "settings", "show", identity, "--json")
@@ -463,7 +483,8 @@ def argument_rows(tmp_path):
     return [
         ([CANARY], "COMMAND"), (["provider", CANARY], "ACTION"), (["setup", "revisit", GUIDE_ID, CANARY], "TOPIC"),
         (["setup", "timeline", GUIDE_ID, "--limit", CANARY], "--limit"), (["-o", CANARY, "setup", "list"], "--output"),
-        ([*install, "--mode", CANARY], "--mode"), (["setup", "list", f"--no={CANARY}"], "--no"),
+        ([*install, "--mode", CANARY], "--mode"), (["setup", "list", f"--no={CANARY}"], "unknown option"),
+        (["plan", "accept", GUIDE_ID, "--appr", CANARY], "unknown option"),
         ([*install, f"--reuse-forge-keys={CANARY}"], "--reuse-forge-keys"),
         (["install", OTHER_ID, f"--team={CANARY}", "--folder", str(tmp_path / "team")], "--team"),
         (["setup", "list", f"--all={CANARY}"], "--all"), (["provider", "status", f"-k{CANARY}"], "unknown option"),

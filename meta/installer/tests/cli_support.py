@@ -6,6 +6,7 @@ process never shares the CLI's environment by accident.
 """
 from __future__ import annotations
 
+import argparse
 import io
 import json
 
@@ -16,6 +17,16 @@ from launchkit.cli import run_async
 GUIDE_ID = "67f2f55d-8fd4-4d92-b999-14fb240e5730"
 OTHER_ID = "67f2f55d-1111-4d92-b999-14fb240e5731"
 DEPLOYMENT_ID = "6a0e5c1d-2b3c-4d5e-8f90-a1b2c3d4e5f6"
+
+
+def leaf_commands(parser, words=()):
+    """Every command of the command line, each as the tuple of its words: ("plan", "accept")."""
+    found = []
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name, child in action.choices.items():
+                found.extend(leaf_commands(child, words + (name,)))
+    return found or [words]
 
 
 class Recording(httpx.AsyncBaseTransport):

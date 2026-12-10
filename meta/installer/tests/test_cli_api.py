@@ -267,6 +267,18 @@ async def test_revisit_retry_and_timeline_send_the_browser_requests(forge):
     forge.timeline.read.assert_awaited_once_with(GUIDE_ID, after="console:2", limit=50)
 
 
+async def test_retry_never_resends_a_saved_adoption_in_the_servers_own_form(forge):
+    saved = web_request({"version": 3, "action": "organization", "selected": [], "text": "",
+                         "organization_fingerprint": "f" * 64})
+    forge.current.state = guide_state(operation={"request_id": "r" * 64, "version": 4, "status": "failed",
+                                                 "detail": "The guide could not finish this response.",
+                                                 "request": saved})
+    result = await run(forge, "setup", "retry", GUIDE_ID, "--json")
+    assert (result.code, result.document["error"]["code"]) == (2, "invalid_request")
+    assert result.document["next"][0]["command"] == f"meta-forge setup organization {GUIDE_ID}"
+    forge.operations.submit.assert_not_awaited()
+
+
 async def test_organization_guidance_is_a_reviewed_gate(forge):
     update = {"context": {"id": "acme", "version": "1", "label": "Example Org", "description": "Guidance",
                           "guide_context": "Use the shared drive."}, "fingerprint": "f" * 64}

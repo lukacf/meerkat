@@ -10,11 +10,11 @@ import re
 import httpx
 import pytest
 
-from cli_support import GUIDE_ID, OTHER_ID, cli
+from cli_support import GUIDE_ID, OTHER_ID, Terminal, cli, leaf_commands
 from launchkit.cli import build_parser, duration, global_value, requested_mode, usage_message, without_values
 from launchkit.cli.client import server_url
 from launchkit.cli.commands.host import child_environment, provider_variable
-from launchkit.cli.commands.setup import chat_answer, option_ids, turn_body
+from launchkit.cli.commands.setup import chat_answer, option_ids, turn_body, turn_outcome
 from launchkit.cli.errors import EXIT_CODES, CliError, from_response
 from launchkit.cli.render import identities, plan_summary, review_lines, tool_labels
 from launchkit.cli.review import canonical, plan_document, review_digest, sha256_of
@@ -43,6 +43,8 @@ def parsers(parser, path=()):
 def test_command_inventory_is_exactly_the_listed_commands():
     leaves = {" ".join(path) for path, parser in parsers(build_parser()) if parser.get_default("func")}
     assert leaves == LEAVES
+    # The helper the secret sweep checks its command list with finds the same commands.
+    assert {" ".join(words) for words in leaf_commands(build_parser())} == LEAVES
 
 
 def test_no_option_accepts_a_secret_value():
@@ -392,6 +394,68 @@ def test_plan_review_document_and_digest_are_stable():
     changed = reviewable_state()
     changed["version"] = 8
     assert review_digest(plan_document(changed)) != review_digest(document)
+
+
+def accepting_routes(state):
+    """A server that answers the setup and accepts its plan."""
+    routes = guide_routes(state)
+    routes[("POST", f"/api/guide/{GUIDE_ID}/apply")] = (200, {**state, "status": "ready", "proposal": None,
+                                                              "blueprint": state["proposal"], "version": 8})
+    return routes
+
+
+@pytest.mark.parametrize("option", ["--a", "--ap", "--appr", "--approv"])
+async def test_an_abbreviated_option_is_not_the_option(option):
+    # argparse takes any unique beginning of a long option for the option itself; here "--a" is no approval.
+    state = reviewable_state()
+    digest = review_digest(plan_document(state))
+    for argv in (["plan", "accept", GUIDE_ID, option, digest], ["plan", "accept", GUIDE_ID, f"{option}={digest}"],
+                 ["plan", option, digest, "accept", GUIDE_ID], [option, digest, "plan", "accept", GUIDE_ID]):
+        transport = mock(accepting_routes(state))
+        run = await cli([*argv, "--json"], transport=transport)
+        assert run.code == 2 and run.document["error"]["code"] == "usage", (argv, run.text)
+        assert not transport.calls, "a usage error contacts no server"
+    transport = mock(accepting_routes(state))
+    run = await cli(["plan", "accept", GUIDE_ID, "--approve", digest, "--json"], transport=transport)
+    assert run.code == 0, run.text
+    assert [call.url.path for call in transport.calls if call.method == "POST"] == [f"/api/guide/{GUIDE_ID}/apply"]
+    # The same holds for an option that gates nothing.
+    run = await cli(["setup", "list", "--out", "json"], transport=mock(guide_routes()))
+    assert run.code == 2 and "unknown option" in run.stderr and run.stdout == "", run.text
+
+
+def failed_adoption(status):
+    """A setup whose last turn, an approved adoption of workplace guidance, is recorded as failed or interrupted."""
+    update = {"context": {"id": "acme", "version": "1", "label": "Example Org", "description": "Guidance",
+                          "guide_context": "Use the shared drive."}, "fingerprint": "f" * 64}
+    saved = {"version": 7, "action": "organization", "selected": [], "text": "", "organization_fingerprint": "f" * 64}
+    return {**reviewable_state(), "organization_update": update,
+            "operation": {"request_id": "r" * 64, "version": 7, "status": status,
+                          "detail": "The guide could not finish this response.", "request": saved}}
+
+
+@pytest.mark.parametrize("status", ["failed", "interrupted"])
+async def test_retry_never_resends_a_saved_adoption_of_workplace_guidance(status):
+    # Adopting workplace guidance shows its review every time. Resending the saved request of an adoption
+    # would adopt it with no review and no approval.
+    state = failed_adoption(status)
+    routes = guide_routes(state)
+    routes[("POST", f"/api/guide/{GUIDE_ID}/respond")] = (200, {**state, "version": 8, "organization_update": None,
+                                                                "operation": None})
+    reviewed = f"meta-forge setup organization {GUIDE_ID}"
+    transport = mock(routes)
+    run = await cli(["setup", "retry", GUIDE_ID, "--json"], transport=transport)
+    assert not [call for call in transport.calls if call.method == "POST"], "setup retry sent the adoption again"
+    assert (run.code, run.document["error"]["code"]) == (2, "invalid_request")
+    assert run.document["next"][0]["command"] == reviewed
+    transport = mock(routes)
+    run = await cli(["chat", GUIDE_ID], transport=transport, stdin=Terminal("/retry\n/quit\n"), terminal=True)
+    assert not [call for call in transport.calls if call.method == "POST"], "the chat's /retry sent the adoption again"
+    assert run.code == 0 and reviewed in run.stderr, run.text
+    # The failed adoption itself names the reviewed command as its next step, not the resend.
+    with pytest.raises(CliError) as failed:
+        turn_outcome(state)
+    assert failed.value.next[0]["command"] == reviewed
 
 
 def test_distinct_review_documents_read_distinctly():

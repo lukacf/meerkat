@@ -177,7 +177,7 @@ HOST`) and open `http://127.0.0.1:8787` on your own computer.
 | `setup new` | Creates a setup and prints its request ID first. `setup new --request-id ID` with the same ID returns the same setup. |
 | `setup send SETUP` | Sends one turn: `--answer ID` (an option's ID or number, repeatable), `--combine`, `--text TEXT` or `--text-file FILE`, and `--attach FILE` (up to 4). With `--wait` it prints the guide's answer. |
 | `setup revisit SETUP TOPIC` | Reopens `purpose`, `connections`, `knowledge`, `autonomy` or `destination`. |
-| `setup retry SETUP` | Deliberately resends the saved answer of an interrupted or failed turn, like **Retry saved answer**. |
+| `setup retry SETUP` | Deliberately resends the saved answer of an interrupted or failed turn, like **Retry saved answer**. It never resends an adoption of workplace guidance: run `setup organization` again, which shows its review. |
 | `setup timeline SETUP` | The guide's conversation frames (`--after CURSOR`, `--limit N`). |
 | `setup organization SETUP` | Adopts this Forge's updated workplace guidance for the setup. |
 | `chat SETUP`, `chat --new` | A conversation with the guide at a terminal. Type an option number or your own words; `/help` lists `/plan`, `/accept`, `/attach`, `/revisit`, `/retry`, `/status`, `/open` and `/quit`. |
@@ -204,7 +204,8 @@ stop with exit code 82.
 
 These options go before or after the command name. When one is given in more
 than one place, `--approve` digests and `-v` add up; for the others the last
-one wins.
+one wins. Every option is written out in full: a shortened name such as
+`--appr` is an unknown option.
 
 | Option | Meaning |
 | --- | --- |

@@ -142,16 +142,45 @@ async def wait_turn(context, client, identity, admitted, *, cursor=None):
         await context.sleep(1.0 if follow else 2.5)
 
 
+def adopts_guidance(request):
+    """Whether a saved request adopts workplace guidance, the one reviewed step among the guide's turns."""
+    return isinstance(request, dict) and request.get("action") == "organization"
+
+
+def adoption_step(identity):
+    return step(f"meta-forge setup organization {identity}", "Review the guidance and adopt it.")
+
+
+def saved_answer(state):
+    """The body that resends the saved answer of an interrupted or failed turn (the browser's Retry saved
+    answer: the saved request at the current version), or None when the last turn is not such a turn.
+
+    An adoption of workplace guidance is never resent. It shows its review every time, and the saved request
+    would adopt the guidance with no review and no approval.
+    """
+    operation = state.get("operation") or {}
+    request = operation.get("request")
+    if operation.get("status") not in ("failed", "interrupted") or not isinstance(request, dict):
+        return None
+    if adopts_guidance(request):
+        identity = state.get("id")
+        raise CliError("invalid_request", "The interrupted or failed turn was an adoption of workplace guidance, "
+                       "which is never resent: it shows its review first. Run meta-forge setup organization "
+                       f"{identity}.", next=[adoption_step(identity), show_step(identity)])
+    return {**request, "version": state["version"]}
+
+
 def turn_outcome(state):
     operation = state.get("operation") or {}
     identity = state.get("id")
+    again = (adoption_step(identity) if adopts_guidance(operation.get("request"))
+             else step(f"meta-forge setup retry {identity}", "Resend the saved answer."))
     if operation.get("status") == "failed":
         raise CliError("operation_failed", operation.get("detail") or "The guide could not finish this answer.",
-                       result=state, next=[step(f"meta-forge setup retry {identity}", "Resend the saved answer."),
-                                           show_step(identity)])
+                       result=state, next=[again, show_step(identity)])
     if operation.get("status") == "interrupted":
         raise CliError("operation_interrupted", operation.get("detail") or "The guide's turn was interrupted.",
-                       result=state, next=[step(f"meta-forge setup retry {identity}", "Resend the saved answer.")])
+                       result=state, next=[again])
 
 
 def same_request(saved, body):
@@ -397,7 +426,9 @@ def register(commands, command_parser):
     parser.add_argument("topic", choices=TOPICS, metavar="TOPIC", help="one of: " + ", ".join(TOPICS))
     parser.add_argument("--version", type=setup_version, metavar="N", help="the setup version you read")
     parser.set_defaults(func=setup_revisit, name="setup revisit")
-    parser = command_parser(actions, "retry", "Deliberately resend the saved answer of an interrupted or failed turn.")
+    parser = command_parser(actions, "retry", "Deliberately resend the saved answer of an interrupted or failed turn."
+                            "\n\nAn adoption of workplace guidance is never resent: setup organization shows its "
+                            "review again.")
     parser.add_argument("setup", metavar="SETUP")
     parser.add_argument("--version", type=setup_version, metavar="N", help="the setup version you read")
     parser.set_defaults(func=setup_retry, name="setup retry")
@@ -561,12 +592,11 @@ async def setup_retry(context):
     identity = await client.resolve_setup(args.setup)
     state = await read_state(client, identity)
     require_version(state, args.version)
-    operation = state.get("operation") or {}
-    if operation.get("status") not in ("failed", "interrupted") or not isinstance(operation.get("request"), dict):
+    body = saved_answer(state)
+    if body is None:
         raise CliError("invalid_request", "There is no interrupted or failed turn to resend "
-                       f"(the last turn is {operation.get('status') or 'absent'}).", next=[show_step(identity)])
-    # The browser's Retry saved answer: the saved request at the current version.
-    body = {**operation["request"], "version": state["version"]}
+                       f"(the last turn is {(state.get('operation') or {}).get('status') or 'absent'}).",
+                       next=[show_step(identity)])
     state, pending = await send_turn(context, client, identity, body, wait=context.wait)
     if pending:
         context.output.success("setup retry", state, lines=["The guide is working on the resent answer."],
@@ -850,13 +880,11 @@ async def chat_command(context):
                         out.line(text)
                 elif command == "/retry":
                     state = await read_state(client, identity)
-                    operation = state.get("operation") or {}
-                    if (operation.get("status") not in ("failed", "interrupted")
-                            or not isinstance(operation.get("request"), dict)):
+                    body = saved_answer(state)
+                    if body is None:
                         out.line("There is no interrupted or failed turn to resend.")
                         continue
                     out.line("(resending your saved answer...)")
-                    body = {**operation["request"], "version": state["version"]}
                     state, _ = await send_turn(context, client, identity, body, wait=True)
                     for text in reply_lines(state, chat=True):
                         out.line(text)

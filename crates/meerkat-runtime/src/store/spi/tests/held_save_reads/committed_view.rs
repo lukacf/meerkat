@@ -155,12 +155,11 @@ async fn a_poison_takes_the_committed_view_out() {
 }
 
 // The two forms of a view. After a restart the session's body is on the
-// host and nothing has named the session: no view. The first call that
-// takes its scope publishes a view of its status alone, which memory holds
-// without the body; a status read is such a call, and loads no body. The
-// first read of the document loads the body, and the full view takes the
-// place of the other. An archive lets the body go again, and the view is of
-// the status alone once more.
+// host, and the open has published a view of its status alone, which memory
+// holds without the body: a status read answers from it and loads no body.
+// The first read of the document loads the body, and the full view takes
+// the place of the other. An archive lets the body go again, and the view
+// is of the status alone once more.
 #[tokio::test(start_paused = true)]
 async fn a_view_holds_the_status_alone_while_the_body_is_on_the_host_and_every_answer_once_it_is_in_memory()
  {
@@ -171,21 +170,23 @@ async fn a_view_holds_the_status_alone_while_the_body_is_on_the_host_and_every_a
     let (_realm, store) = reopen(&host, opened).await;
     assert!(!store.runtime_loaded_for_test(&runtime_id.0).await);
     assert!(
-        !store.has_committed_session_for_test(&runtime_id),
-        "no call has named the session yet"
+        store.has_committed_session_for_test(&runtime_id)
+            && !store.has_committed_body_for_test(&runtime_id),
+        "the open published the session's status, and nothing of its body"
     );
+    store.record_calls_for_test();
     store
         .load_runtime_session_catalog_entry(&runtime_id)
         .await
         .expect("a status read");
+    assert_eq!(
+        store.recorded_calls_for_test(),
+        vec![("load_runtime_session_catalog_entry", true)],
+        "the view answered the status read, and no scope was taken"
+    );
     assert!(
         !store.runtime_loaded_for_test(&runtime_id.0).await,
         "a status read loads no body"
-    );
-    assert!(
-        store.has_committed_session_for_test(&runtime_id)
-            && !store.has_committed_body_for_test(&runtime_id),
-        "the status read published a view of the status alone"
     );
     store
         .load_whole_blob_store_authority(&runtime_id)
@@ -212,19 +213,16 @@ async fn a_view_holds_the_status_alone_while_the_body_is_on_the_host_and_every_a
     );
 }
 
-// A view of the status alone answers what the status reads answer under
-// the session's lock. The session is at rest. Each status read is asked
-// twice: of the view, and with the view taken out first, which sends the
-// read under the session's lock. The body stays on the host throughout.
+// A view of the status alone answers what memory answers under the
+// session's lock. The session is at rest. The status reads are asked of the
+// view, and the in-memory store is asked the same three while the session's
+// scope is held as a reading call holds it. The body stays on the host
+// throughout.
 #[tokio::test(start_paused = true)]
 async fn a_view_of_the_status_alone_answers_what_the_status_reads_answer_under_the_sessions_lock() {
     for left in [Left::AsSaved, Left::BeforeTheOpsFold] {
         let at_rest = AtRest::open(left).await;
         let (store, runtime_id) = (&at_rest.store, &at_rest.runtime_id);
-        store
-            .load_runtime_session_catalog_entry(runtime_id)
-            .await
-            .expect("a status read");
         assert!(
             store.has_committed_session_for_test(runtime_id)
                 && !store.has_committed_body_for_test(runtime_id)
@@ -239,17 +237,44 @@ async fn a_view_of_the_status_alone_answers_what_the_status_reads_answer_under_t
             "the view answered the status reads"
         );
 
-        let mut under_the_lock = BTreeMap::new();
-        for name in STATUS_READS {
-            store.drop_committed_session_for_test(runtime_id);
-            store.record_calls_for_test();
-            under_the_lock.extend(reads_of(store, runtime_id, &[name]).await);
-            assert_eq!(
-                store.recorded_calls_for_test(),
-                vec![(name, false)],
-                "the read went under the session's lock"
-            );
-        }
+        let held = store
+            .locked_for_test(&[ScopeId::new(
+                crate::store::spi::RUNTIME_FAMILY,
+                runtime_id.0.clone(),
+            )])
+            .await
+            .expect("the session's scope");
+        let memory = store.memory_for_test();
+        let under_the_lock = BTreeMap::from([
+            (
+                "load_machine_lifecycle_record",
+                text_of(
+                    <crate::store::InMemoryRuntimeStore as RuntimeStore>::load_machine_lifecycle_record(
+                        memory, runtime_id,
+                    )
+                    .await,
+                ),
+            ),
+            (
+                "load_runtime_session_catalog_entry",
+                text_of(
+                    <crate::store::InMemoryRuntimeStore as crate::store::RuntimeSessionAuthorityOps>::load_runtime_session_catalog_entry(
+                        memory, runtime_id,
+                    )
+                    .await,
+                ),
+            ),
+            (
+                "observe_machine_lifecycle",
+                text_of(
+                    <crate::store::InMemoryRuntimeStore as RuntimeStore>::observe_machine_lifecycle(
+                        memory, runtime_id,
+                    )
+                    .await,
+                ),
+            ),
+        ]);
+        drop(held);
         assert_eq!(of_the_view, under_the_lock);
         assert_eq!(
             differing(&of_the_view, &at_rest.committed),
@@ -260,6 +285,60 @@ async fn a_view_of_the_status_alone_answers_what_the_status_reads_answer_under_t
             "no status read loaded the body"
         );
     }
+}
+
+// A status read that fails in memory. Nothing a host does makes one of the
+// three fail: they are lookups in what memory holds. The in-memory store's
+// test hook makes one fail here. A view is built from what memory answers
+// under the session's lock, the failure included, so a reader is told the
+// failure at once, during the session's held save too, and not the answer
+// of the view built before it. The next adopted batch publishes memory's
+// answers again.
+#[tokio::test(start_paused = true)]
+async fn a_status_read_that_fails_in_memory_answers_its_failure_at_once() {
+    let mut at_rest = AtRest::open(Left::AsSaved).await;
+    let before = reads_of(&at_rest.store, &at_rest.runtime_id, &STATUS_READS).await;
+    assert_eq!(differing(&before, &at_rest.committed), Vec::<&str>::new());
+
+    // The first save after the restart loads the body and publishes the
+    // full view: that publish meets the failure.
+    at_rest
+        .store
+        .memory_for_test()
+        .fail_next_machine_lifecycle_observation();
+    let commit = at_rest.document_commit();
+    let mut held = at_rest.start(commit).await;
+    at_rest
+        .status_answers_the_committed_state("while the host held the read of its body")
+        .await;
+    at_rest.until_the_host_holds_the_batch(&mut held).await;
+    let during = reads_of(&at_rest.store, &at_rest.runtime_id, &STATUS_READS).await;
+    assert!(
+        !held.call.is_finished(),
+        "the host still holds the save's batch"
+    );
+    assert_eq!(
+        waited(&during),
+        Vec::<&str>::new(),
+        "these status reads waited for the save"
+    );
+    assert!(
+        during["observe_machine_lifecycle"].starts_with("refused: ReadFailed"),
+        "the read that failed in memory answers its failure: {during:?}"
+    );
+    assert_eq!(
+        differing(&during, &at_rest.committed),
+        vec!["observe_machine_lifecycle"],
+        "the other two answer the committed state"
+    );
+
+    at_rest.land(held).await;
+    let after = reads_of(&at_rest.store, &at_rest.runtime_id, &STATUS_READS).await;
+    assert_eq!(waited(&after), Vec::<&str>::new());
+    assert_eq!(
+        after["observe_machine_lifecycle"], before["observe_machine_lifecycle"],
+        "the adopted batch published memory's answer again"
+    );
 }
 
 // The two publishes of a save of a session at rest. While the host holds
@@ -654,4 +733,31 @@ async fn a_committed_view_of_a_long_session_adds_a_few_kilobytes_too() {
         .expect("the runtime is registered");
     let each = resident_bytes_per_view(&store, &runtime_id).await;
     assert!(each < 8 * 1024, "{each} bytes per view");
+}
+
+// What the open adds for a session at rest: a view of its status alone,
+// published for every session of the realm, its body on the host. The row
+// prints the bytes of resident memory one such view adds and the time it
+// takes to build; the bound says only that it is under a few kilobytes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_view_of_the_status_alone_adds_under_a_few_kilobytes() {
+    const MEASURED_VIEWS: usize = 32 * 1024;
+    let host = Arc::new(TestHost::new());
+    let (_realm, store) = open_shared(&host).await;
+    let (_session, runtime_id, _base) = committed_session(&store).await;
+    let before = resident_bytes();
+    let started = std::time::Instant::now();
+    let views = store
+        .committed_statuses_for_test(&runtime_id, MEASURED_VIEWS)
+        .await;
+    let building = started.elapsed().as_nanos() / MEASURED_VIEWS as u128;
+    assert_eq!(views.len(), MEASURED_VIEWS);
+    let each = resident_bytes().saturating_sub(before) / MEASURED_VIEWS;
+    eprintln!(
+        "a view of the status alone adds {each} bytes of resident memory and takes {building} ns \
+         to build (measured over {MEASURED_VIEWS} views)"
+    );
+    drop(views);
+    assert!(each < 8 * 1024, "{each} bytes per view of the status alone");
 }

@@ -1525,8 +1525,8 @@ fn the_store_gate_is_taken_exclusive_only_through_exclusive_gate() {
 // or, for a call over every session, locks each session's scope through
 // `examine_session` or `save_session_whole` (and their `lock_session`). A
 // read of a session's committed state asks the session's committed view
-// first: `committed_status`, or `body_read` for an answer that needs the
-// session's body. It gives the helper the name of its own method: a call
+// first, through `committed_read`. It gives the helper the name of its own
+// method: a call
 // that waits for one of those scopes, or for the gate, is told that name
 // (`handoff.rs`), and a row's record of the store's calls keeps it. A
 // method that passes another method's name, or none, fails here, and so
@@ -1737,14 +1737,13 @@ mod source_guard {
     /// through `examine_session` or `save_session_whole`, which pass the
     /// name on to `lock_session`. `locked` is the step by which `call`,
     /// `mutate` and `lock_session` reach the scopes: each passes its name on
-    /// to it. A read of a session's committed state asks its view first:
-    /// `committed_status` for the session's status, and `body_read` for an
-    /// answer that needs the session's body, which asks `committed_body`
-    /// and goes on through `call` when the view has none.
-    pub(super) const STORE_CALL_HELPERS: [&str; 13] = [
-        "committed_status",
-        "committed_body",
-        "body_read",
+    /// to it. A read of a session's committed state goes through
+    /// `committed_read`, which asks the session's view (`told_by_the_view`)
+    /// and goes on through `call` when the view does not hold what the read
+    /// needs.
+    pub(super) const STORE_CALL_HELPERS: [&str; 12] = [
+        "committed_read",
+        "told_by_the_view",
         "call",
         "mutate",
         "mob_host_scopes",

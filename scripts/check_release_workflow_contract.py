@@ -5505,6 +5505,13 @@ PUBLISHER_JOB_KEYS = (
     "outputs",
 )
 PUBLISHER_JOB_KEYS_RULED_ELSEWHERE = ("continue-on-error", "defaults")
+# The keys of a publisher's step that uses an action. An `env` there is in
+# the action's own process: node takes options from its environment, so the
+# checkout the read's script comes from can fetch another tree, and the
+# upload can name other files. A list of the names to refuse would grow with
+# every such option, so the keys such a step may set are the ones named
+# here.
+PUBLISHER_ACTION_STEP_KEYS = ("name", "if", "uses", "with")
 # The label a publisher runs under: the one that is there, that of an Ubuntu
 # image GitHub hosts, whose `python3` the read runs. `ubuntu-latest` is
 # another image after each move, so a publisher moved to another image
@@ -5799,6 +5806,25 @@ def _publisher_job_faults(text: str, job: str) -> list[str]:
     return faults
 
 
+def _publisher_action_step_faults(text: str, job: str) -> list[str]:
+    """Keys of a publisher's steps that use an action other than the ones
+    the check names (PUBLISHER_ACTION_STEP_KEYS)."""
+    faults: list[str] = []
+    for step in job_steps(job_block(text, job)):
+        if "uses" not in step.fields:
+            continue
+        extra = [key for key in step.fields if key not in PUBLISHER_ACTION_STEP_KEYS]
+        if extra:
+            faults.append(
+                f"job `{job}` step `{step.name}` sets {', '.join(f'`{key}`' for key in extra)}; a publisher's step "
+                f"that uses an action has the keys {', '.join(f'`{key}`' for key in PUBLISHER_ACTION_STEP_KEYS)}: "
+                "an `env` there is in the action's own process, where it can change what a checkout fetches or "
+                "an upload names, so a key added to such a step joins `PUBLISHER_ACTION_STEP_KEYS` in the change "
+                "that adds it"
+            )
+    return faults
+
+
 def _top_level_block(text: str, key: str) -> list[str]:
     """The lines under a top-level key of the workflow, wherever the key
     stands in the file."""
@@ -6027,8 +6053,11 @@ def check_archive_shape(text: str) -> list[str]:
     what is there. A publisher's job keys are the ones it names
     (PUBLISHER_JOB_KEYS: no container, service, matrix or job-level `env`),
     and its `runs-on` is the one label that is there, that of an Ubuntu
-    image GitHub hosts (PUBLISHER_RUNNER), read as YAML reads it. The
-    names under the workflow's own `env`, which every job's environment
+    image GitHub hosts (PUBLISHER_RUNNER), read as YAML reads it. A
+    publisher's step that uses an action has the keys it names
+    (PUBLISHER_ACTION_STEP_KEYS): an `env` there is in the action's own
+    process, on the checkout the read's script comes from as on the upload.
+    The names under the workflow's own `env`, which every job's environment
     holds, are the ones it names (WORKFLOW_ENV_NAMES). A publisher's steps
     before its read and after its upload are the ones it holds by name, in
     order (PUBLISHER_STEPS_BEFORE_READ, PUBLISHER_STEPS_AFTER_UPLOAD): a
@@ -6100,6 +6129,7 @@ def check_archive_shape(text: str) -> list[str]:
     for job in ARCHIVE_PUBLISH_JOBS:
         violations.extend(_publisher_environment_faults(job_block(text, job), f"job `{job}`"))
         violations.extend(_publisher_job_faults(text, job))
+        violations.extend(_publisher_action_step_faults(text, job))
     violations.extend(_workflow_env_faults(text))
     violations.extend(_reusable_workflow_faults(text))
     reader = _archive_shape_reader()

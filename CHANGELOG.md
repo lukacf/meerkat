@@ -419,7 +419,8 @@ them.
   archive is written again after its read by `tar` in any spelling or by
   `zip`. Where a list of what to refuse kept growing, the check holds a
   list of what is there: a publisher's job keys (no container, service,
-  matrix or job-level `env`) and its `runs-on` label, the names under the
+  matrix or job-level `env`) and its `runs-on` label, the keys of its steps
+  that use an action (no `env`), the names under the
   workflow's own `env`, and a publisher's steps after its upload as well as
   before its read; a step, a key or a name added to the workflow is added
   to the check's list in the same change. It reads an action's input by

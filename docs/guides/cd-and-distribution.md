@@ -406,6 +406,9 @@ check's list in the change that adds it:
   (`ubuntu-24.04`, an Ubuntu image GitHub hosts; `ubuntu-latest` is another
   image after each move), and the names under the workflow's own `env`,
   which every job's environment holds, are the ones the check names;
+- a publisher's step that uses an action (its checkout, a download, an
+  upload) has the keys the check names and no `env`, which would be in the
+  action's own process;
 - a publisher's steps before its read and after its upload are the ones the
   check holds by name: a step before the read runs in the tree and the
   environment the read runs in, and a step after the upload runs with a

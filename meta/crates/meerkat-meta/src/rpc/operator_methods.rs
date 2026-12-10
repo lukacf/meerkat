@@ -1219,27 +1219,55 @@ impl CompactOperation {
         }
     }
 
-    /// After a restoring rebuild that failed: the entry of a member another
-    /// incarnation replaced goes, as before; an entry that is still the
-    /// call's own says the step that takes the threshold off was not
-    /// carried out, and is kept with the removal owed, for the next call
-    /// for the identity to finish it.
-    async fn leave_removal_owed(
+    /// The words every answer ends with whose call may have left its
+    /// temporary threshold on the member.
+    const MAY_STILL_BE_ON: &str = "the temporary threshold may still be on the member";
+
+    /// The call ends without having taken its temporary threshold off the
+    /// seat its first rebuild made, on the session `session_id`: its
+    /// restoring rebuild was refused, or another incarnation replaced the
+    /// member. Where the threshold may still be on a seat of the identity
+    /// (`IdentityRuntime::compaction_floor_may_remain`: Core holds a
+    /// member on that session) the call's entry is kept with the removal
+    /// owed, for the next call for the identity to finish it, and the
+    /// answer says so; otherwise the entry goes. Answers which.
+    async fn leave_threshold(
         &self,
         runtime: &crate::identity_first::IdentityRuntime,
-        incarnation: &crate::identity_first::runtime::CapturedIncarnation,
-    ) {
-        runtime
-            .invalidate_superseded_compaction_floor(
-                &self.identity,
-                incarnation,
-                &self.floors,
-                &self.operation_id,
-            )
-            .await;
-        if self.floors.get(&self.identity).is_some() {
+        session_id: &meerkat_core::SessionId,
+    ) -> bool {
+        if runtime
+            .compaction_floor_may_remain(&self.identity, session_id)
+            .await
+        {
             self.floors
                 .owe_removal(&self.identity, &self.operation_id, self.floor);
+            true
+        } else {
+            self.floors.clear_owned(&self.identity, &self.operation_id);
+            false
+        }
+    }
+
+    /// A call that another incarnation of the member superseded rebuilds
+    /// nothing; `detail` says how it was superseded, and the answer ends
+    /// with [`Self::MAY_STILL_BE_ON`] where the threshold may remain
+    /// ([`Self::leave_threshold`]).
+    async fn superseded(
+        &self,
+        runtime: &crate::identity_first::IdentityRuntime,
+        session_id: &meerkat_core::SessionId,
+        stage: &str,
+        detail: &str,
+    ) -> JsonRpcResponse {
+        if self.leave_threshold(runtime, session_id).await {
+            self.error(
+                "compact_member_superseded",
+                stage,
+                format!("{detail}; {}", Self::MAY_STILL_BE_ON),
+            )
+        } else {
+            self.error("compact_member_superseded", stage, detail)
         }
     }
 
@@ -1372,19 +1400,14 @@ impl CompactOperation {
                 admission.incarnation
             }
             Ok(_) => {
-                runtime
-                    .invalidate_superseded_compaction_floor(
-                        &self.identity,
-                        &incarnation,
-                        &self.floors,
-                        &self.operation_id,
+                return self
+                    .superseded(
+                        runtime,
+                        &session_id,
+                        "dispatch",
+                        "maintenance session changed",
                     )
                     .await;
-                return self.error(
-                    "compact_member_superseded",
-                    "dispatch",
-                    "maintenance session changed",
-                );
             }
             Err(error) if compaction_admission_is_uncertain(&error) => {
                 had_observation_failure = true;
@@ -1430,16 +1453,38 @@ impl CompactOperation {
                         error: restore,
                         ..
                     }) => {
-                        self.leave_removal_owed(runtime, &incarnation).await;
-                        self.error(
-                            "compact_member_rebuild_failed",
-                            "profile_restore",
-                            format!(
-                                "the maintenance turn was not admitted ({error}), and the member \
-                                 could not be rebuilt at its original threshold ({restore}); the \
-                                 temporary threshold may still be on the member"
-                            ),
-                        )
+                        if self.floors.get(&self.identity).is_none() {
+                            // The restoring step clears the call's entry
+                            // when it has taken the threshold off: the
+                            // member is seated at its original threshold,
+                            // and it is its wake that failed.
+                            self.error(
+                                "compact_member_rebuild_failed",
+                                "profile_restore",
+                                format!(
+                                    "the maintenance turn was not admitted ({error}), and the \
+                                     member, seated at its original threshold again, could not \
+                                     be woken ({restore})"
+                                ),
+                            )
+                        } else if self.leave_threshold(runtime, &session_id).await {
+                            self.error(
+                                "compact_member_rebuild_failed",
+                                "profile_restore",
+                                format!(
+                                    "the maintenance turn was not admitted ({error}), and the \
+                                     member could not be rebuilt at its original threshold \
+                                     ({restore}); {}",
+                                    Self::MAY_STILL_BE_ON
+                                ),
+                            )
+                        } else {
+                            // Another incarnation replaced the member, on
+                            // another session or by none: no seat carries
+                            // the threshold, and the refused admission is
+                            // answered as it always was.
+                            self.error("compact_member_admission_failed", "dispatch", error)
+                        }
                     }
                 };
             }
@@ -1453,19 +1498,14 @@ impl CompactOperation {
                 runtime.capture_incarnation(&self.identity).await,
                 Ok(current) if current == observed_incarnation
             ) {
-                runtime
-                    .invalidate_superseded_compaction_floor(
-                        &self.identity,
-                        &observed_incarnation,
-                        &self.floors,
-                        &self.operation_id,
+                return self
+                    .superseded(
+                        runtime,
+                        &session_id,
+                        "terminal",
+                        "maintenance incarnation changed; no rebuild attempted",
                     )
                     .await;
-                return self.error(
-                    "compact_member_superseded",
-                    "terminal",
-                    "maintenance incarnation changed; no rebuild attempted",
-                );
             }
             let now = tokio::time::Instant::now();
             timed_out |= now >= deadline;
@@ -1562,8 +1602,13 @@ impl CompactOperation {
             )
             .await
         {
-            self.leave_removal_owed(runtime, &observed_incarnation)
-                .await;
+            // The restoring step clears the call's entry when it has taken
+            // the threshold off, so an entry that is gone says it is off.
+            // One that is still there owes the removal where the threshold
+            // may remain, and goes otherwise.
+            if self.floors.get(&self.identity).is_some() {
+                self.leave_threshold(runtime, &session_id).await;
+            }
             return match definite_failure {
                 Some((class, deadline_detail, data)) => self.error_with_data("compact_member_rebuild_failed", "profile_restore", format!(
                     "compact_member {deadline_detail}exact input ended as {class}, and the member could not be rebuilt at its original threshold ({error}); the temporary threshold may still be on the member"

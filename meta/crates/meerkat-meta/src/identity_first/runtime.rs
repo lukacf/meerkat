@@ -15890,20 +15890,24 @@ impl IdentityRuntime {
     /// the identity's lifecycle lock. A rebuild that named no floor owes
     /// nothing more.
     ///
-    /// A rebuild that named one reads how Core holds the member now. A
-    /// typed refusal comes before the step started, and so does a build
-    /// the host refuses: Core holds the member as it was, seated at the
-    /// generation `expected` captured, and no seat carries the floor. Any
-    /// other standing says the step went further than its answer: Core
-    /// started the retirement that seats the successor and recorded its
-    /// rotation, which a later re-drive finishes (the member reads
-    /// retiring), or it seated the successor already (another generation).
-    /// The floor then is on the member's seat or will be. This rebuild
-    /// asks for no second step, which would meet that rotation; it answers
-    /// that the floor may be on the seat and keeps the call's registry
-    /// entry with the removal owed, for the verb's next call for the
-    /// identity. A standing that cannot be read is answered the same way.
-    /// When Core holds no member, no seat carries a floor.
+    /// A rebuild that named one reads how Core holds the member now:
+    ///
+    /// - seated at the generation `expected` captured: a typed refusal came
+    ///   before the step started, and so did a build the host refused.
+    ///   Core holds the member as it was, and no seat carries the floor;
+    /// - no member: no seat carries a floor;
+    /// - seated at another generation: the step committed and answered an
+    ///   error all the same. The successor holds the seat, with the floor,
+    ///   as after a failed wake of it, and nothing of Core's stands in the
+    ///   way: the floor comes off as it does there
+    ///   ([`Self::settle_failed_floor_wake_locked`]);
+    /// - retiring: Core started the retirement that seats the successor
+    ///   and recorded its rotation, which a later re-drive finishes. The
+    ///   floor will be on the member's seat. This rebuild asks for no
+    ///   second step, which would meet that rotation; it answers that the
+    ///   floor may be on the seat and keeps the call's registry entry with
+    ///   the removal owed, for the verb's next call for the identity. A
+    ///   standing that cannot be read is answered the same way.
     async fn settle_failed_floor_step_locked(
         &self,
         identity: &AgentIdentity,
@@ -15927,6 +15931,11 @@ impl IdentityRuntime {
                 if Some(generation) == expected.generation =>
             {
                 None
+            }
+            Ok(super::bridge::MemberStanding::Seated { .. }) => {
+                return self
+                    .settle_failed_floor_wake_locked(identity, change, true, error)
+                    .await;
             }
             Ok(standing) => Some(format!(
                 "the step that seats the member with the temporary threshold failed after it \
@@ -16110,18 +16119,26 @@ impl IdentityRuntime {
         Ok(())
     }
 
-    pub(crate) async fn invalidate_superseded_compaction_floor(
+    /// Whether the compaction floor a maintenance call seated may still be
+    /// on a seat of `identity`, once the call has ended without taking it
+    /// off: Core holds a member for the identity on `session_id`, the
+    /// session the call captured, or cannot say. A successor on the same
+    /// session can keep its predecessor's seat, floor included (an agent
+    /// created at run time does). A member on another session is a fresh
+    /// life, seated without the floor, and with no member no seat carries
+    /// it. Read under the identity's lifecycle lock, so that a lifecycle
+    /// verb in flight has seated what it seats.
+    pub(crate) async fn compaction_floor_may_remain(
         &self,
         identity: &AgentIdentity,
-        expected: &CapturedIncarnation,
-        floors: &super::bridge::CompactionFloorRegistry,
-        operation_id: &str,
-    ) {
+        session_id: &SessionId,
+    ) -> bool {
         let lock = self.lifecycle_lock_for(identity).await;
         let _guard = lock.lock().await;
-        if !matches!(self.capture_incarnation(identity).await, Ok(current) if current == *expected)
-        {
-            floors.clear_owned(identity, operation_id);
+        match self.core_live_member(identity).await {
+            Ok(None) => false,
+            Ok(Some(member)) => member.session_id.as_ref() == Some(session_id),
+            Err(_) => true,
         }
     }
 

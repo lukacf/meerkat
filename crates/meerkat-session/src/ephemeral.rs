@@ -2449,7 +2449,8 @@ enum SessionCommand {
         reply_tx: oneshot::Sender<Result<(), meerkat_core::error::AgentError>>,
     },
     /// Publish what the build queued on the agent's event channel, for a
-    /// create made with [`BuildEventPublication::ByCaller`].
+    /// create made with [`BuildEventPublication::ByCaller`]. It publishes
+    /// nothing once the session's first turn has started.
     #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     PublishBuildEvents {
         reply_tx: oneshot::Sender<()>,
@@ -13493,14 +13494,21 @@ async fn session_task_command_unboxed<A: SessionAgent>(
         }
         #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
         SessionCommand::PublishBuildEvents { reply_tx } => {
-            control
-                .publish_events_queued_outside_a_turn(
-                    agent_event_rx,
-                    next_seq,
-                    source,
-                    PublishedOutsideATurn::ForTheBuild,
-                )
-                .await;
+            // What the build queued is the build's until the first turn
+            // starts. A first turn that already started (a create that runs
+            // its first turn at once is asked after it) published it at its
+            // own start, and what is on the channel now belongs to the
+            // turns, which forward it to the stream and to their own sinks.
+            if lock_build_report(&control.build_report).awaits_first_turn() {
+                control
+                    .publish_events_queued_outside_a_turn(
+                        agent_event_rx,
+                        next_seq,
+                        source,
+                        PublishedOutsideATurn::ForTheBuild,
+                    )
+                    .await;
+            }
             let _ = reply_tx.send(());
         }
         SessionCommand::AbortUncommittedCompactionProjections { reply_tx } => {

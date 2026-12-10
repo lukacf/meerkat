@@ -144,9 +144,10 @@ them.
   answers are what 0.9.22 sent. A 0.9.22 reader refuses an answer that
   names the member, as it refuses any member it does not know: a 0.9.22
   controller cannot bind or poll a member host that declares member work
-  orders, and a member host taken back to 0.9.22 cannot read the binding
-  record it stored while it declared them. Turn the option on only where
-  the controller runs this release (see Upgrade notes).
+  orders, and a member host taken back to 0.9.22 does not start: it reads
+  every stored binding record when it starts and stops on the one it
+  stored while it declared them. Turn the option on only where the
+  controller runs this release, and see Upgrade notes before a rollback.
 
 - **Rust hosts that write `WireHostCapabilityFlags` in full, or match it
   field by field:** `meerkat_contracts::wire::WireHostCapabilityFlags`, the
@@ -979,13 +980,17 @@ them.
   capabilities anew and writes the stored record without the member; the
   status poll of a running mob does the same). For the member host's own
   binding record, bind the host anew (revoke, then bind) or rotate the
-  supervisor. A member host that is started without the option, or taken
-  back to 0.9.22, while such a member is still placed on it keeps its
-  recorded declaration on the controlling host, which then records the
-  capability violation for the host at every status poll. A revival of
-  that member is refused by the host (a 0.9.22 host cannot decode the
-  command and answers it as unsupported), and the refusal breaks that
-  member alone: it is recorded Broken with the refusal as its reason,
+  supervisor. Do this before the downgrade. A 0.9.22 member host reads
+  every stored binding record when it starts and stops on one it cannot
+  read, so a host whose record still names the declaration, or holds a
+  member that was given the work order tools, does not start; a 0.9.22
+  controller does not resume a mob that holds the placed spawn record of
+  such a member. On this release, a member host that is started without
+  the option while such a member is still placed on it keeps its recorded
+  declaration on the controlling host, which then records the capability
+  violation for the host at every status poll. A revival of that member
+  is refused by the host, and the refusal breaks that member alone: it is
+  recorded Broken with the refusal as its reason,
   delivery to it is refused, and the mob runs on. The Broken member is not
   tried again by itself and is still placed, so the host's status poll
   keeps recording the violation until the member is retired or the host

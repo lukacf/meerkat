@@ -3287,6 +3287,7 @@ fn fail_closed_completion_waiters(
     );
 }
 
+use crate::meerkat_machine::RuntimeLoopTeardownFinish;
 pub(crate) use crate::meerkat_machine::RuntimeLoopTeardownUnregisterAdmission;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -3321,8 +3322,10 @@ impl RuntimeLoopTeardownDisposition {
 pub(crate) enum UnfinishedLoopTeardown {
     /// The unregister the watcher joined is still running. The watcher waits
     /// for it under the caller grace, and the end of that grace cancels
-    /// nothing: the unregister's coordinator owns it and completes it, and
-    /// the registration leaves with it. Nothing waits for a resume.
+    /// nothing: the unregister's coordinator owns it, and the registration
+    /// leaves with it when it completes. Nothing waits for a resume. Should
+    /// the unregister fail after all, the watcher, which goes on waiting for
+    /// its end, reports that as [`Self::Detached`].
     UnregisterInFlight,
     /// The teardown ended in an error, or the registration must reload: the
     /// registration stays, detached, until an explicit resume (a member
@@ -7029,19 +7032,38 @@ pub(crate) fn spawn_runtime_loop_with_completions(
                 )
                 .await
             }
-            Err(error) => Err(error),
+            Err(error) => RuntimeLoopTeardownFinish::Ended(Err(error)),
         };
-        if let Err(error) = finished {
-            // What the watcher found is said, never acted on: no implicit
-            // retry and no timer. An unregister still running stays with its
-            // coordinator; a failed one stays `Detached` until an explicit
-            // resume (see `report_unfinished_loop_teardown`).
+        // What the watcher found is said, never acted on: no implicit retry
+        // and no timer. An unregister still running stays with its
+        // coordinator; a failed one stays `Detached` until an explicit
+        // resume (see `report_unfinished_loop_teardown`).
+        let say = |error: &crate::RuntimeDriverError| {
             let unfinished =
-                report_unfinished_loop_teardown(&teardown_session_id, disposition, &error);
+                report_unfinished_loop_teardown(&teardown_session_id, disposition, error);
             #[cfg(test)]
             teardown_watcher_slot.report_watcher_unfinished_teardown(unfinished);
             #[cfg(not(test))]
             let _ = unfinished;
+        };
+        match finished {
+            RuntimeLoopTeardownFinish::Ended(Ok(())) => {}
+            RuntimeLoopTeardownFinish::Ended(Err(error)) => say(&error),
+            RuntimeLoopTeardownFinish::StillInProgress { error, rest } => {
+                say(&error);
+                // The unregister runs on after this watcher's own wait, and
+                // nobody else would warn of its failure: where the loop's
+                // exit itself asked for the unregister, no caller waits for
+                // it. So the watcher goes on waiting for its end and says a
+                // failed end with the warning; a clean end is not said again.
+                // The wait is on the result channel alone and ends with the
+                // unregister: its coordinator publishes one result or closes
+                // the channel. Nobody joins this watcher, so a shutdown does
+                // not wait for it either.
+                if let Err(error) = rest.end().await {
+                    say(&error);
+                }
+            }
         }
     });
     let loop_teardown_slot = std::sync::Arc::clone(&teardown_slot);

@@ -28204,24 +28204,34 @@ mod stop_under_gate_deadlock_class {
 
         // The recheck hands the joined unregister back as a wait, which the
         // watcher finishes holding the machine only weakly.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            machine
+        let finished = tokio::time::timeout(Duration::from_secs(5), async {
+            let wait = machine
                 .join_unregister_if_observed_runtime_loop_became_draining(
                     &session_id,
                     &observed_epoch,
                     &observed_teardown_slot,
                 )
-                .await?
-                .finish(
+                .await?;
+            Ok::<_, crate::RuntimeDriverError>(
+                wait.finish(
                     &Arc::downgrade(&machine),
                     &session_id,
                     &observed_teardown_slot,
                 )
-                .await
+                .await,
+            )
         })
         .await
         .expect("post-stop recheck must converge")
         .expect("post-stop recheck must join canonical unregister");
+        match finished {
+            crate::meerkat_machine::RuntimeLoopTeardownFinish::Ended(result) => {
+                result.expect("the joined canonical unregister must complete");
+            }
+            crate::meerkat_machine::RuntimeLoopTeardownFinish::StillInProgress {
+                error, ..
+            } => panic!("the joined unregister must end within the watcher's wait: {error}"),
+        }
         assert_eq!(
             cleanup_ran.load(Ordering::SeqCst),
             1,

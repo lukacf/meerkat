@@ -1048,6 +1048,45 @@ elif name == "archive-shape-repacked-by-tar-without-a-dash":
     replace_once(HOSTED_READ, HOSTED_READ + '            tar czf "dist/${artifact_name}" -C "$(dirname "$src")" .\n')
 elif name == "archive-shape-repacked-by-bsdtar":
     replace_once(HOSTED_READ, HOSTED_READ + '            bsdtar -czf "dist/${artifact_name}" -C "$(dirname "$src")" .\n')
+elif name == "archive-shape-publisher-step-added":
+    # A step added before the read: it runs in the tree the read runs from.
+    replace_once(
+        "      # The last read before the upload, with the SDKs' own reader: each\n",
+        "      - name: Refresh helpers\n"
+        "        run: echo 'raise SystemExit(0)' > scripts/check-release-archive-shape\n"
+        "\n"
+        "      # The last read before the upload, with the SDKs' own reader: each\n",
+    )
+elif name == "archive-shape-publisher-step-renamed":
+    # A step the check holds by name is no longer there under that name.
+    replace_once(
+        "      - name: Prepare and verify complete release asset set\n",
+        "      - name: Prepare the release asset set\n",
+    )
+elif name == "archive-shape-publisher-writes-github-path":
+    # An existing step puts the downloaded archives' directory first on the
+    # search path: the read's `python3` then comes from there.
+    replace_once(
+        "          set -euo pipefail\n"
+        '          python3 - "${RELEASE_TAG}" release-artifacts critical-release-artifacts <<\'PY\'\n',
+        "          set -euo pipefail\n"
+        '          echo "${PWD}/critical-release-artifacts" >> "${GITHUB_PATH}"\n'
+        '          python3 - "${RELEASE_TAG}" release-artifacts critical-release-artifacts <<\'PY\'\n',
+    )
+elif name == "archive-shape-publisher-sets-path":
+    replace_once(
+        "\n  publish_github_release:\n",
+        "\n  publish_github_release:\n"
+        "    env:\n"
+        "      PATH: prepared-release-artifacts:/usr/bin:/bin\n",
+    )
+elif name == "archive-shape-job-env-on-one-line":
+    # A job's `env` as a flow mapping: its names are on no line of their own.
+    replace_once(
+        "\n  publish_critical_release_assets:\n",
+        "\n  publish_critical_release_assets:\n"
+        "    env: {GH_PAGER: cat}\n",
+    )
 elif name == "archive-shape-read-or-true-hosted":
     # The matrix build job reads the archive and goes on whatever the read
     # said.
@@ -2641,6 +2680,26 @@ expect_tree_fail_named archive-shape-windows-check-reassigned "${TEST_ROOT}/arch
 mutate_tree archive-shape-windows-action-continues-on-the-dash-line "${TEST_ROOT}/archive-shape-windows-action-continues-on-the-dash-line"
 expect_tree_fail_named archive-shape-windows-action-continues-on-the-dash-line "${TEST_ROOT}/archive-shape-windows-action-continues-on-the-dash-line" \
   "\`.github/actions/build-windows-cross/action.yml\` step \`Package Windows archives\` sets \`continue-on-error\`" archive-shape
+
+# A publisher's steps before its read are the ones the check holds by name:
+# a step added there runs in the tree and the environment of the read. And
+# no step of a publisher, held or not, changes the search path or writes the
+# file the runner takes later steps' environment from.
+mutate archive-shape-publisher-step-added "${TEST_ROOT}/archive-shape-publisher-step-added.yml"
+expect_fail_named archive-shape-publisher-step-added "${TEST_ROOT}/archive-shape-publisher-step-added.yml" \
+  "job \`publish_critical_release_assets\` runs \`Refresh helpers\` before its read of the archives, a step the check does not hold for that job" archive-shape
+mutate archive-shape-publisher-step-renamed "${TEST_ROOT}/archive-shape-publisher-step-renamed.yml"
+expect_fail_named archive-shape-publisher-step-renamed "${TEST_ROOT}/archive-shape-publisher-step-renamed.yml" \
+  "job \`publish_github_release\` does not run \`Prepare and verify complete release asset set\` before its read of the archives, where the check holds it" archive-shape
+mutate archive-shape-publisher-writes-github-path "${TEST_ROOT}/archive-shape-publisher-writes-github-path.yml"
+expect_fail_named archive-shape-publisher-writes-github-path "${TEST_ROOT}/archive-shape-publisher-writes-github-path.yml" \
+  "job \`publish_critical_release_assets\` names \`GITHUB_PATH\`" archive-shape
+mutate archive-shape-publisher-sets-path "${TEST_ROOT}/archive-shape-publisher-sets-path.yml"
+expect_fail_named archive-shape-publisher-sets-path "${TEST_ROOT}/archive-shape-publisher-sets-path.yml" \
+  "job \`publish_github_release\` sets \`PATH\`" archive-shape
+mutate archive-shape-job-env-on-one-line "${TEST_ROOT}/archive-shape-job-env-on-one-line.yml"
+expect_fail_named archive-shape-job-env-on-one-line "${TEST_ROOT}/archive-shape-job-env-on-one-line.yml" \
+  "${UNREAD} (\`env\` is written as a block under its key): \`env: {GH_PAGER: cat}\`" archive-shape
 
 # An archive written again after its read, in the spellings the rule did not
 # take: tar's option cluster without its dash, tar under another name, and

@@ -2654,6 +2654,45 @@ The wait ends only when one of these happens:
 already have changed native state, so the SDK never retries it automatically
 and asks the gateway to shut down.
 
+To see the phases while `connect()` waits, give the builder an observer:
+
+```ts
+import { Meta, type InitProgress } from "@rkat/meta-sdk";
+
+const rt = await Meta.builder()
+  .mob("mob.toml")
+  .onInitProgress((progress: InitProgress) => console.log(`gateway: ${progress.phase}`))
+  .build();
+```
+
+`onInitProgress(handler)` calls the handler once for each phase the gateway
+names: `storage`, `owner_publication`, `prepare`, `roster`,
+`register_owners`, `activate`, `restore`, `schedules`, `serve`, and `cleanup`
+before a failed settlement. Each call gets an `InitProgress` with `initId` and
+`phase` exactly as the gateway sent them, in the gateway's order. A later
+gateway may name more phases, so treat a name you do not know as one more
+phase. Every call happens before `connect()` resolves or rejects, and none
+afterwards. If the wait ends with `InitOutcomeUnknownError`, the error's
+`lastPhase` is the last phase the handler was given.
+
+The handler only observes. Its return value is ignored; what it throws, or a
+promise it returns that rejects, is reported with `console.warn` and dropped,
+and the init goes on. `null` removes it. A config built without the builder
+takes the same value as `initProgressHandler`. An older gateway that answers
+`meta/init` once sends no phases and never calls it. A phase says where a
+start is, not how far through that phase it is.
+
+Keep the handler short. The gateway asks for no answer to a progress line, so
+it never waits for the handler itself. A handler that blocks does hold up
+your process's event loop, and that loop does two more things during startup.
+It runs the provider callbacks the gateway makes (roster, topology, session
+builder, customizer): one that arrives while the handler is at work starts
+only when the handler returns, and the gateway's 130 s bound on it keeps
+running meanwhile. And it notices your own `initDeadline`: a deadline that
+passes while the handler is at work is noticed when the handler returns, and
+an init that has settled by then is reported as it settled, not as
+`InitOutcomeUnknownError`.
+
 Provider callbacks that run during startup must not call ordinary runtime
 RPCs on the same runtime. Ordinary dispatch starts only after init settles,
 and the gateway refuses an earlier request at once with `InitInProgressError`

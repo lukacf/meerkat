@@ -59,6 +59,23 @@ WORKER_STOP_TIMEOUT = shutdown_budget()["worker"]
 USER_SERVICE_STOP_TIMEOUT = shutdown_budget()["service"]
 SERVICE_STOP_COMMAND_TIMEOUT = shutdown_budget()["command"]
 
+# The one startup deadline kept here, beside the shutdown budgets. A start
+# Forge selects gives its gateway this long from the moment the gateway accepts
+# the start (the SDK's init deadline). A launcher that follows the startup
+# steps of its application sets STARTUP_STEPS_VARIABLE for it; that launcher
+# ends a silent start itself wherever the application can report, and gives
+# the agent runtime's own start the whole start's limit, so the gateway's own
+# deadline is then that limit too.
+SELECTED_STARTUP_TIMEOUT = 240
+FOLLOWED_STARTUP_TIMEOUT = 1200
+STARTUP_STEPS_VARIABLE = "MOBKIT_LAUNCH_READY_STEPS"
+
+
+def selected_startup_timeout(environment):
+    """Seconds a selected start gives its gateway, under the launcher this environment names."""
+    return (FOLLOWED_STARTUP_TIMEOUT if environment.get(STARTUP_STEPS_VARIABLE) == "1"
+            else SELECTED_STARTUP_TIMEOUT)
+
 
 def render_destination_shutdown_budget(template):
     """Export the shared budget inputs without requiring Forge on the destination."""

@@ -272,6 +272,11 @@ mod tests {
         /// A runtime-backed service over a SQLite realm under `root`, with
         /// the memory tools on and the default compaction policy.
         async fn open(root: &Path, client: Arc<ScriptedClient>) -> Self {
+            Self::open_with(root, client, Config::default()).await
+        }
+
+        /// [`Self::open`] over a realm whose configuration is `config`.
+        async fn open_with(root: &Path, client: Arc<ScriptedClient>, config: Config) -> Self {
             let (_manifest, persistence) = meerkat::open_realm_persistence_in(
                 root,
                 "compaction-handover-realm",
@@ -281,7 +286,7 @@ mod tests {
             .await
             .expect("open realm persistence");
             let factory = AgentFactory::new(root.join("sessions")).memory(true);
-            let mut builder = FactoryAgentBuilder::new(factory, Config::default());
+            let mut builder = FactoryAgentBuilder::new(factory, config);
             builder.default_llm_client = Some(client);
             let (service, adapter) = build_runtime_backed_service(builder, 4, persistence)
                 .expect("compose the runtime-backed service");
@@ -730,6 +735,177 @@ mod tests {
             Vec::<serde_json::Value>::new(),
             "a session without the tool has no handover to carry"
         );
+        host.stand_down().await;
+    }
+
+    /// A realm's configuration as its host writes it: a document whose
+    /// `[compaction]` section states whether a session is told that a
+    /// compaction is near, and nothing else.
+    fn realm_that_states_the_near_notice(told: bool) -> Config {
+        serde_json::from_value(serde_json::json!({
+            "compaction": { "near_notice": told },
+        }))
+        .expect("the realm's configuration document is read")
+    }
+
+    /// The turns of the near-compaction row up to the turn that is told
+    /// there: two turns far from the trigger, then two whose answers report a
+    /// context close to it.
+    async fn run_up_to_the_turn_that_is_told(host: &Host, client: &ScriptedClient) -> SessionId {
+        let id = host.create_with(Some(TRIGGER_TOKENS)).await;
+        host.run_prompt(&id, "first turn").await;
+        host.run_prompt(&id, "second turn").await;
+        client.report_input_tokens(NEAR_TOKENS);
+        host.run_prompt(&id, "third turn").await;
+        host.run_prompt(&id, "fourth turn").await;
+        id
+    }
+
+    /// A host that switches the near-compaction notice off in its realm's
+    /// configuration, because it asks for the handover itself: its sessions
+    /// are told nothing when their context nears a compaction, before a
+    /// compaction and after one, while the handover tool is still offered,
+    /// a handover the agent then writes and edits is recorded, and each
+    /// compaction carries exactly that handover on its summary row. Every
+    /// unmet fact is reported, so one run shows all of them.
+    #[tokio::test]
+    async fn a_realm_that_switches_the_near_notice_off_is_told_nothing_and_keeps_its_handover() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(ScriptedClient::new());
+        let host = Host::open_with(
+            temp.path(),
+            Arc::clone(&client),
+            realm_that_states_the_near_notice(false),
+        )
+        .await;
+        let id = run_up_to_the_turn_that_is_told(&host, &client).await;
+        let mut unmet: Vec<String> = Vec::new();
+
+        // The turn that is told under the default is told nothing here.
+        let told = near_notices(&client.newest_context());
+        if !told.is_empty() {
+            unmet.push(format!(
+                "the turn whose context nears the trigger is told although the realm switches \
+                 the notice off: {told:?}"
+            ));
+        }
+        // The tool the notice names is still there to be called.
+        let offered = client.newest_offered();
+        if !offered.iter().any(|name| name == HANDOVER_TOOL) {
+            unmet.push(format!(
+                "the session is no longer offered the handover tool: {offered:?}"
+            ));
+        }
+        assert_eq!(client.compactions(), 0, "being close compacts nothing");
+
+        // The host asks for the handover in its own words, and the agent
+        // writes it and edits one field of it.
+        host.run_prompt(&id, WRITE_PROMPT).await;
+        host.run_prompt(&id, EDIT_PROMPT).await;
+        for turn in 1..=TURNS_AFTER_THE_HANDOVER {
+            host.run_prompt(&id, &format!("later turn {turn}")).await;
+        }
+        let before = host.stored_messages(&id).await;
+        assert_eq!(
+            handover_calls_held(&before),
+            2,
+            "setup: the transcript holds the agent's two calls"
+        );
+        for refusal in handover_refusals(&before) {
+            unmet.push(format!(
+                "a handover call was answered with an error: {refusal}"
+            ));
+        }
+        assert_eq!(
+            client.compactions(),
+            0,
+            "setup: nothing compacted before the host asked for it"
+        );
+
+        for (round, prompt) in [
+            (1_usize, "the turn after the compaction"),
+            (2_usize, "the turn after the second compaction"),
+        ] {
+            host.compact_then_run(&id, prompt).await;
+            assert_eq!(
+                client.compactions(),
+                round,
+                "compaction {round} ran before the turn's first model request"
+            );
+            let context = client.newest_context();
+            let stored = host.stored_messages(&id).await;
+            assert_eq!(
+                handover_calls_held(&context),
+                0,
+                "compaction {round} folded the rows that held the agent's calls"
+            );
+            for (place, messages) in [
+                ("the next context", &context),
+                ("the stored session", &stored),
+            ] {
+                let held = handovers_held(messages);
+                if held != [handover_after_the_edit()] {
+                    unmet.push(format!(
+                        "after compaction {round}, {place} holds {held:?} as its structured \
+                         handover, not the one the agent wrote and edited"
+                    ));
+                }
+            }
+            // A compaction ends the cycle, and the context is close again:
+            // under the default the next turn is told again.
+            host.run_prompt(&id, &format!("a turn close again after compaction {round}"))
+                .await;
+            for (place, messages) in [
+                ("the next context", client.newest_context()),
+                ("the stored session", host.stored_messages(&id).await),
+            ] {
+                let told = near_notices(&messages);
+                if !told.is_empty() {
+                    unmet.push(format!(
+                        "after compaction {round}, {place} holds a notice although the realm \
+                         switches it off: {told:?}"
+                    ));
+                }
+            }
+        }
+
+        assert!(unmet.is_empty(), "{unmet:#?}");
+        host.stand_down().await;
+    }
+
+    /// A realm that states the notice on is told exactly as a realm that
+    /// states nothing: the turn whose context nears the trigger holds one
+    /// notice that names the handover tool.
+    #[tokio::test]
+    async fn a_realm_that_states_the_near_notice_on_is_told_as_one_that_states_nothing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(ScriptedClient::new());
+        let host = Host::open_with(
+            temp.path(),
+            Arc::clone(&client),
+            realm_that_states_the_near_notice(true),
+        )
+        .await;
+        let _id = run_up_to_the_turn_that_is_told(&host, &client).await;
+
+        let told = near_notices(&client.newest_context());
+        assert_eq!(
+            told.len(),
+            1,
+            "the turn whose context nears the trigger holds one notice: {told:?}"
+        );
+        assert_eq!(
+            told[0]["handover_tool"], HANDOVER_TOOL,
+            "the notice names the handover tool"
+        );
+        assert!(
+            client
+                .newest_offered()
+                .iter()
+                .any(|name| name == HANDOVER_TOOL),
+            "the session is offered the handover tool"
+        );
+        assert_eq!(client.compactions(), 0, "being close compacts nothing");
         host.stand_down().await;
     }
 

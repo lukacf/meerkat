@@ -3405,10 +3405,11 @@ fn pauses_after_delegations(fixture: &Fixture) -> Vec<(u32, f64)> {
 /// job, had it still been running or waiting to start.
 ///
 /// The row first states those facts of the tape (two turns follow a
-/// delegation, each after more than the pause one sentence holds), so a
-/// recapture that carries a real continuation fails here by name instead
-/// of turning the count below into a wrong expectation. The replay itself
-/// is the recorded run: it must send exactly the recording's client events.
+/// delegation, each after more than the gap one sentence shows on the
+/// transcript's positions), so a recapture that carries a real continuation
+/// fails here by name instead of turning the count below into a wrong
+/// expectation. The replay itself is the recorded run: it must send exactly
+/// the recording's client events.
 #[test]
 fn s106_replay_reports_no_later_turn_as_continuing_an_earlier_delegation()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -3423,7 +3424,7 @@ fn s106_replay_reports_no_later_turn_as_continuing_an_earlier_delegation()
             .build()?
     };
 
-    let sentence_pause_ms = broker_constant_ms("const USER_FLOOR_SILENCE_RELEASE_MS: u64 =");
+    let sentence_pause_ms = broker_constant_ms("const CONTINUATION_TRANSCRIPT_GAP_MS: u64 =");
     let recording = Fixture::parse(S106_FIXTURE)?;
     let later_turns = pauses_after_delegations(&recording);
     assert_eq!(
@@ -3435,7 +3436,7 @@ fn s106_replay_reports_no_later_turn_as_continuing_an_earlier_delegation()
         later_turns
             .iter()
             .all(|(_, pause_ms)| *pause_ms > sentence_pause_ms),
-        "a turn of the S106 recording begins within the sentence pause ({sentence_pause_ms} ms) of delegated words; it continues that delegation and this row must count it: {later_turns:?}"
+        "a turn of the S106 recording is positioned within the gap one sentence shows ({sentence_pause_ms} ms) of delegated words; it continues that delegation and this row must count it: {later_turns:?}"
     );
     let delegations = recorded_jobs(&recording).len();
 

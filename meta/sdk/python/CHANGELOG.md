@@ -31,6 +31,35 @@ All notable changes to the Python SDK are documented here.
     principal key, and whether the presentation counts for the held decision
     (`data["decision_refusal"]["kind"]`).
   - A mapping is sent as it is, with none of these checks.
+- `MetaBuilder.on_init_progress(handler)`, with `InitProgress`: a host
+  observes the gateway's startup phases while `connect()` waits. The handler
+  is called once for each `meta/init_progress` phase the gateway names
+  (`storage`, `owner_publication`, `prepare`, `roster`, `register_owners`,
+  `activate`, `restore`, `schedules`, `serve`, and `cleanup` before a failed
+  settlement) with an `InitProgress` holding `init_id` and `phase` as the
+  gateway sent them. Calls come in the gateway's order, on the event loop
+  that runs `connect()`, all before `connect()` returns or raises.
+  - The handler only observes. Its return value is ignored and an exception
+    it raises is logged as a warning and dropped. The gateway asks for no
+    answer to a progress line, so it never waits for the handler itself.
+  - Keep it short: a handler that blocks holds up the event loop that runs
+    `connect()`. That loop also runs the provider callbacks the gateway
+    makes during startup, so one that arrives meanwhile starts only when the
+    handler returns, while the gateway's bound on it keeps running. It also
+    notices `init_deadline`: a deadline that passes meanwhile is noticed
+    when the handler returns, and an init that has settled by then is
+    reported as it settled, not as `InitOutcomeUnknownError`.
+  - If the wait ends with `InitOutcomeUnknownError`, the error's
+    `last_phase` is the last phase the handler was given.
+  - It is a plain function: a coroutine function, or an object whose
+    `__call__` is one, is refused with `TypeError`, since nothing would
+    await it, and a coroutine that a plain function returns is closed
+    without running, with a warning. `None` removes it. A config built
+    without the builder takes the same value as
+    `MetaBuilderConfig.init_progress_handler`, and `connect()` refuses a
+    value that is no function before it starts a gateway.
+  - An older gateway that answers `meta/init` once sends no phases, so the
+    handler is never called.
 
 ### Changed
 
@@ -40,6 +69,17 @@ All notable changes to the Python SDK are documented here.
   back from an attestation it built narrows it first, for example with
   `isinstance(attestation.presentation, dict)`: without that a type checker
   reports the read of a `dict` member.
+
+### Fixed
+
+- `init_deadline(seconds)` no longer fails an init that the gateway settled
+  while the event loop that runs `connect()` was busy. The deadline is
+  noticed on that loop. Held by other work (blocking code in a task of the
+  host, or an `on_init_progress` handler), the loop noticed it late, after
+  the settlement had arrived, and `connect()` still raised
+  `InitOutcomeUnknownError` and asked the gateway to shut down. An init that
+  has settled by the time the deadline is noticed is now reported as it
+  settled, `ready` or `failed`.
 
 ## 0.9.22
 

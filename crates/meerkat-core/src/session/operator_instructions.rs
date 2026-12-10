@@ -1593,12 +1593,30 @@ impl Session {
         &self,
         lowering: InstructionLowering,
     ) -> Result<Vec<Message>, ModelBoundaryProjectionError> {
+        self.messages_for_model_request_reading_boundary(lowering, |_| ())
+            .map(|(messages, ())| messages)
+    }
+
+    /// [`Self::messages_for_model_request`], which also hands `read` the
+    /// model boundary projection the request is composed from
+    /// ([`Self::messages_for_model_boundary`]), before any row is left out
+    /// of the request or placed for it. What `read` takes from it is what
+    /// another projection of the same session would yield while the
+    /// session's [`ModelBoundaryInputs`](super::ModelBoundaryInputs) stay
+    /// the same, so a caller that needs both the request and a measure of
+    /// the projection projects once.
+    pub(crate) fn messages_for_model_request_reading_boundary<R>(
+        &self,
+        lowering: InstructionLowering,
+        read: impl FnOnce(&[Message]) -> R,
+    ) -> Result<(Vec<Message>, R), ModelBoundaryProjectionError> {
         let mut messages = self.messages_for_model_boundary()?;
+        let reading = read(&messages);
         retain_lowerable_inherited_entry_rows(self.id(), &mut messages, lowering);
         if lowering == InstructionLowering::LeadingPrefixOnly {
             place_own_entry_rows_in_leading_prefix(self.id(), &mut messages);
         }
-        Ok(messages)
+        Ok((messages, reading))
     }
 
     /// Where the operator-instruction entry rows this session wrote itself

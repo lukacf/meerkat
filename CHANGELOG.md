@@ -35,6 +35,17 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
+  `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
+  after the last variant already published, `TemporarilyUnavailable`. No
+  published variant moves. A match over this enum needs one more arm, or a
+  wildcard; the word reaches the model only through the tool's answer, as
+  `held_by_another_source` in a resolution of `tool_catalog_load`. It is the
+  reason for a name the session already holds a load of from another source
+  (see Fixed). The enum is in no wire schema and in no SDK type.
+
 ### Added
 
 - One controller restart is exercised with two recoveries at once: a turn
@@ -74,6 +85,99 @@ them.
   field names with different payload types, including terminal-operation
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
+
+- A session that had loaded a tool from the catalog (`tool_catalog_load`) is
+  built again on a runtime registration that outlived its session's task.
+  Up to 0.9.22 that build was refused (`failed to install tool visibility
+  authority catalog`, the generated authority rejecting
+  `ReplaceDeferredToolAuthorityCatalog`) whenever the loaded tool was not
+  among the tools that could wait at the new build: a tool no dispatcher of
+  the build carried, such as one its server no longer listed or had not
+  listed yet; a tool the build held inline; a same-name tool of another
+  source. In 0.9.22 that includes a member built under `mode = "inline"` or
+  a pin of that tool (`[profiles.<name>.tools.discovery]`), the limit its
+  notes and the mobs guide name. The session could not be built again in
+  that process and built only after a restart. The same refusal, of
+  `ReplaceFilterToolAuthorityCatalog`, met a build whose session held a tool
+  filter or an inherited tool ceiling that names a tool the build did not
+  mount. The first step of a build now extends both authority catalogs from
+  what the registration holds before it replaces them, and takes the
+  registration's names first, as each model-call boundary already did. The
+  restore of the stored tool visibility, which follows that step, now takes
+  the loads the registration holds before the tools the build mounts. A
+  name the registration holds keeps the identity it was witnessed with, so
+  the build is not refused for it and a same-name tool of another source
+  does not take its place: that tool is not offered to the session and is
+  never the loaded one. A loaded tool the build holds inline is sent with
+  every request. One that no tool of the build carries is not offered, and
+  is offered again without a second load once a boundary mounts it. Only
+  recovery paths leave such a registration (a session task that ended by a
+  fault, a failed hot-swap rollback, a restore over a registration without
+  an owner), and the build step and the guard are in the source since
+  0.9.0. Three refusals of this kind remain. A registration kept after its
+  session's task ended by a fault inside a turn that carried an allow list
+  of tools (`allowed_tools`), or after a turn that could not clear its
+  list, still holds that list, and a build whose tools lack one of its
+  names is refused, the generated authority rejecting
+  `ReplaceFilterToolAuthorityCatalog`, until the process is restarted or a
+  build mounts every tool of the list. A cold start is as it was: a new
+  registration holds no load, and a stored session does not outrank the
+  tools a build mounts, so a session whose loaded tool is now carried by
+  another source that waits behind the catalog cannot be built at a cold
+  start (`failed to restore canonical tool visibility state`, the
+  generated authority rejecting `ReplaceVisibilityState`) until the first
+  source carries the name again or that tool is inline, pinned or gone.
+  And a session whose applied deny list names a tool of one source is
+  refused in the same way at a build in which another source carries that
+  name, on a kept registration and at a cold start, as before.
+
+- A run no longer fails when the model asks `tool_catalog_load` for a name
+  the session holds a load of from another source. 0.9.22 has this defect:
+  after a live change of the mounted tools that put a same-name tool of
+  another source behind the catalog in place of one the session had
+  loaded, the load accepted the name and the run failed (`failed to record
+  requested deferred tool authorities`, the generated authority rejecting
+  `RequestDeferredTools`). The load now refuses that name itself with
+  `held_by_another_source` (see Breaking), judges the other names of the
+  same load as before and asks the generated authority only for the names
+  it accepted, and the run goes on. A session built again on a kept
+  registration, which the entry above now builds, gets the same answer.
+  What stays is a limit: a name a session loaded stays bound to the source
+  it was loaded from for the session's life. A same-name tool of another
+  source that waits behind the catalog is not offered to that session and
+  cannot be loaded by it (at a cold start it refuses the session's build,
+  as the entry above says), and on `held_by_another_source` the model
+  should not retry the name. A session that had not loaded the name loads
+  the other source's tool as usual.
+
+### Known issues
+
+- Since 0.9.20, a WorkGraph wait with a near-zero timeout or a process stall
+  between timer arming and wait insertion can return successfully yet miss
+  its deadline wake. `workgraph_wait` arms the wait's timer, a one-off
+  schedule of the host due at `deadline_at`, and then stores the wait. A
+  timer that becomes due before the wait is stored can run first: its run
+  reads the due waits of the store, finds no such wait and completes, and a
+  timer has one run. The call still returns a valid receipt, and the wait
+  stays `waiting` with no wake owed. A `deadline_at` only milliseconds
+  ahead is enough for this, and so is a stall of the process between the
+  two steps that lasts past the deadline. The wait is not lost for good. A
+  write of its item that meets its condition ends it as before. A host also
+  observes every due wait of the store when it starts and at every run of
+  any wait schedule (another wait's timer, or a carrier), so the wait is
+  timed out then, later than its deadline, and owes its wakes from then on.
+  A host that binds an agent judges a wake by its wait's timer schedule,
+  and a host deletes a timer that has run while the store holds no wait
+  under its name: where the timer was deleted before the wait was stored,
+  such a host refuses the wait's wakes and they stay owed (the limit "A
+  timer that is gone, on a host that binds an agent" of the WorkGraph
+  reference). No stock host binds an agent. Until this is repaired, do not
+  open a wait whose `deadline_at` is only milliseconds ahead, and treat a
+  wait that still reads `waiting` after its `deadline_at`
+  (`workgraph_wait_status`, `workgraph/waits`, `rkat workgraph waits`) as
+  one whose deadline wake may have been missed: read the item itself. The
+  0.9.22 notes do not name this issue, although it applies to 0.9.20,
+  0.9.21 and 0.9.22. Its repair is planned.
 
 ## [0.9.22] - 2026-12-10
 

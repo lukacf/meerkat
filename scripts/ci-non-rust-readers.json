@@ -1297,19 +1297,6 @@
         ]
       }
     ],
-    "crates/meerkat-machine-codegen/src/render.rs": [
-      {
-        "package": "xtask",
-        "target": "lib",
-        "scope": "target",
-        "features": [
-          "machine-authority"
-        ],
-        "sources": [
-          "crates/xtask/src/private_machine_render_tests.rs"
-        ]
-      }
-    ],
     "crates/meerkat-machine-kernels/src/generated/meerkat.rs": [
       {
         "package": "meerkat-machine-codegen",

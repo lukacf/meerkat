@@ -14523,6 +14523,206 @@ async fn member_operator_projection_is_revalidated_after_result_capture() {
     }
 }
 
+/// What the production seams serve a placed member's work order requests
+/// with, for `handle`'s mob: a WorkGraph service in the mob's scope, bound
+/// to nobody, and the mob's own answers.
+fn placed_member_work_orders_of(
+    handle: &MobHandle,
+) -> crate::runtime::upcall_responder::PlacedMemberWorkOrders {
+    let host_service = meerkat::WorkGraphService::with_scope(
+        Arc::new(meerkat::MemoryWorkGraphStore::new()),
+        "work-order-fence-realm",
+        meerkat::WorkNamespace::new("orders").expect("namespace"),
+    );
+    let service = super::mob_scoped_workgraph_service(&host_service, handle.mob_id())
+        .expect("the mob's WorkGraph scope")
+        .expect("the mob has a WorkGraph service");
+    crate::runtime::upcall_responder::PlacedMemberWorkOrders {
+        service,
+        facts: Arc::new(handle.work_order_host_facts()),
+    }
+}
+
+/// The request key of the seeded member `member-a` under one binding
+/// generation of its host.
+fn work_order_request_under(
+    host_binding_generation: u64,
+) -> crate::store::MobMemberOperatorRequestKey {
+    crate::store::MobMemberOperatorRequestKey::new(
+        "member-a",
+        0,
+        1,
+        "host-a",
+        host_binding_generation,
+        "member-session-a",
+        "work-order-fence-request",
+    )
+}
+
+/// The outcome is the typed stale fence a member reads when its residency
+/// moved, with the cause kept in the text.
+fn assert_work_order_stale_fence(
+    what: &str,
+    outcome: crate::runtime::member_upcall::UpcallToolOutcome,
+) {
+    use crate::runtime::member_upcall::{UpcallToolErrorClass, UpcallToolOutcome};
+
+    match outcome {
+        UpcallToolOutcome::ToolError(error) => {
+            assert_eq!(error.class, UpcallToolErrorClass::ExecutionFailed, "{what}");
+            assert_eq!(
+                error.data.as_ref(),
+                Some(&serde_json::json!({
+                    "code": "STALE_FENCE",
+                    "details": {},
+                })),
+                "{what}: the member reads the typed stale fence",
+            );
+            assert!(
+                error
+                    .message
+                    .contains("stale member-operator execution authority"),
+                "{what}: the typed stale cause is kept: {}",
+                error.message,
+            );
+        }
+        outcome => panic!("{what}: expected the typed stale fence, got {outcome:?}"),
+    }
+}
+
+/// A work order request is looked at under its own residency before the
+/// mob's WorkGraph service is bound to its member: the work order family's
+/// twin of the operator family's look at actor dispatch.
+///
+/// The request's key names the first binding generation of the member's
+/// host. The host was bound again since, so the member's residency is the
+/// second. The accept answers the typed stale fence and the order tool is
+/// not reached. The same accept under the current residency reaches the
+/// order tool, which answers for itself: the order does not exist.
+#[tokio::test]
+async fn a_work_order_request_under_a_superseded_residency_reaches_no_order_tool() {
+    use crate::runtime::bridge_protocol::MemberOperatorOp;
+    use crate::runtime::member_upcall::UpcallToolOutcome;
+    use crate::runtime::upcall_responder::{MobUpcallSeams, UpcallServeSeams};
+
+    let definition = with_unique_mob_id(sample_definition(), "work-order-execution-fence");
+    let (handle, _service) = create_test_mob(definition).await;
+    seed_operator_execution_residency(&handle, "member-session-a").await;
+    promote_operator_execution_residency_to_g2(&handle).await;
+
+    let metadata_store: Arc<dyn MobRuntimeMetadataStore> =
+        Arc::new(InMemoryMobRuntimeMetadataStore::new());
+    let seams = MobUpcallSeams::new(handle.clone(), metadata_store)
+        .with_placed_member_work_orders(Some(placed_member_work_orders_of(&handle)));
+    let accept: MemberOperatorOp = serde_json::from_value(serde_json::json!({
+        "op": "work_order_accept",
+        "order_id": "order_0001",
+        "expected_version": 1,
+        "input_key": "accept-1",
+    }))
+    .expect("a work order accept");
+
+    let superseded =
+        UpcallServeSeams::execute_work_order(&seams, &work_order_request_under(1), accept.clone())
+            .await;
+    assert_work_order_stale_fence("an accept under the first binding generation", superseded);
+
+    let current =
+        UpcallServeSeams::execute_work_order(&seams, &work_order_request_under(2), accept).await;
+    match current {
+        UpcallToolOutcome::ToolError(error) => {
+            assert_eq!(
+                error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data["refusal"]["code"].as_str()),
+                Some("order_not_found"),
+                "under the current residency the order tool answers for itself: {error:?}",
+            );
+        }
+        outcome => panic!(
+            "an accept of an order that does not exist is the order tool's refusal: {outcome:?}"
+        ),
+    }
+}
+
+/// A read of the work order family is looked at once more after its answer
+/// was assembled: the work order family's twin of the operator family's
+/// projection row. A write is never judged again; the classifier row holds
+/// which request is which.
+///
+/// The member's pending list is assembled under the first binding
+/// generation. Left alone, the list is the answer. Where the member's host
+/// is bound again between the list and the second look, the member reads
+/// the typed stale fence and not the list.
+#[tokio::test]
+async fn a_work_order_read_is_revalidated_after_its_answer_was_assembled() {
+    use crate::runtime::bridge_protocol::MemberOperatorOp;
+    use crate::runtime::member_upcall::UpcallToolOutcome;
+    use crate::runtime::upcall_responder::{
+        MobUpcallSeams, ProjectionPostValidationGate, UpcallServeSeams,
+    };
+
+    let definition = with_unique_mob_id(sample_definition(), "work-order-read-fence-race");
+    let (handle, _service) = create_test_mob(definition).await;
+    seed_operator_execution_residency(&handle, "member-session-a").await;
+
+    let projection_captured = Arc::new(tokio::sync::Notify::new());
+    let release_validation = Arc::new(tokio::sync::Notify::new());
+    let metadata_store: Arc<dyn MobRuntimeMetadataStore> =
+        Arc::new(InMemoryMobRuntimeMetadataStore::new());
+    let seams = Arc::new(
+        MobUpcallSeams::new(handle.clone(), metadata_store)
+            .with_placed_member_work_orders(Some(placed_member_work_orders_of(&handle)))
+            .with_projection_post_validation_gate(ProjectionPostValidationGate {
+                projection_captured: Arc::clone(&projection_captured),
+                release_validation: Arc::clone(&release_validation),
+            }),
+    );
+    let pending: MemberOperatorOp =
+        serde_json::from_value(serde_json::json!({"op": "work_order_pending"}))
+            .expect("a work order pending read");
+    let read_pending = || {
+        tokio::spawn({
+            let seams = Arc::clone(&seams);
+            let pending = pending.clone();
+            async move {
+                UpcallServeSeams::execute_work_order(
+                    seams.as_ref(),
+                    &work_order_request_under(1),
+                    pending,
+                )
+                .await
+            }
+        })
+    };
+
+    // The control: nothing moves between the list and the second look.
+    let undisturbed = read_pending();
+    tokio::time::timeout(Duration::from_secs(5), projection_captured.notified())
+        .await
+        .expect("the pending list is assembled before the second look");
+    release_validation.notify_one();
+    match undisturbed.await.expect("join the undisturbed read") {
+        UpcallToolOutcome::Ok { is_error, .. } => {
+            assert!(!is_error, "the undisturbed read answers its list");
+        }
+        outcome => panic!("the undisturbed read answers its list: {outcome:?}"),
+    }
+
+    // The host is bound again between the list and the second look.
+    let raced = read_pending();
+    tokio::time::timeout(Duration::from_secs(5), projection_captured.notified())
+        .await
+        .expect("the pending list is assembled under the first binding generation");
+    promote_operator_execution_residency_to_g2(&handle).await;
+    release_validation.notify_one();
+    assert_work_order_stale_fence(
+        "a pending list assembled before the host was bound again",
+        raced.await.expect("join the raced read"),
+    );
+}
+
 async fn try_create_test_mob_without_adapter(
     definition: MobDefinition,
 ) -> Result<(MobHandle, Arc<MockSessionService>), MobError> {

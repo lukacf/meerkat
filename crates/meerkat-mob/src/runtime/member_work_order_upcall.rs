@@ -404,7 +404,9 @@ mod tests {
     }
 
     /// An argument the request has no member for is refused before anything
-    /// is sent: a realm, a namespace, an answer form, a party.
+    /// is sent: a realm, a namespace, an answer form, a party. Each of the
+    /// four tools refuses it: a decline, whose request has the most
+    /// members, as much as the reads.
     #[test]
     fn a_call_with_an_argument_the_request_does_not_have_is_refused() {
         for (name, arguments) in [
@@ -414,7 +416,17 @@ mod tests {
                 "workgraph_order_accept",
                 json!({"order_id": "order_0001", "expected_version": 2, "input_key": "accept-1"}),
             ),
+            (
+                "workgraph_order_decline",
+                json!({
+                    "order_id": "order_0001",
+                    "expected_version": 2,
+                    "reason": {"code": "unspecified", "note": "no capacity"},
+                    "input_key": "decline-1",
+                }),
+            ),
         ] {
+            op_of(name, arguments.clone()).expect("the call maps without the foreign argument");
             for foreign in [
                 "realm_id",
                 "namespace",

@@ -1217,9 +1217,17 @@ impl UpcallServeSeams for MobUpcallSeams {
         // judged again after its commit.
         if member_operator_projection_requires_final_fence_validation(&op)
             && matches!(&outcome, UpcallToolOutcome::Ok { .. })
-            && let Err(error) = fenced_handle.validate_command_authority().await
         {
-            return member_operator_execution_error_outcome(error);
+            // The rows hold a read here, between its answer and the second
+            // look, with the seam the operator family's reads are held by.
+            #[cfg(test)]
+            if let Some(gate) = &self.projection_post_validation_gate {
+                gate.projection_captured.notify_one();
+                gate.release_validation.notified().await;
+            }
+            if let Err(error) = fenced_handle.validate_command_authority().await {
+                return member_operator_execution_error_outcome(error);
+            }
         }
         outcome
     }
@@ -2526,6 +2534,33 @@ mod tests {
                 member_id: "worker".to_string(),
             },
         ));
+
+        // The four work order requests. The two reads answer from the order
+        // store, outside the actor, so the requester's residency is read
+        // once more before the answer is given. The two writes commit in
+        // the order store and are never judged again after their commit.
+        let (mut reads, mut writes) = (0, 0);
+        for op in work_order_ops() {
+            let looked_at_again = member_operator_projection_requires_final_fence_validation(&op);
+            match &op {
+                MemberOperatorOp::WorkOrderPending { .. }
+                | MemberOperatorOp::WorkOrderGet { .. } => {
+                    assert!(looked_at_again, "a read is looked at again: {op:?}");
+                    reads += 1;
+                }
+                MemberOperatorOp::WorkOrderAccept { .. }
+                | MemberOperatorOp::WorkOrderDecline { .. } => {
+                    assert!(!looked_at_again, "a write is never judged again: {op:?}");
+                    writes += 1;
+                }
+                other => panic!("no work order request: {other:?}"),
+            }
+        }
+        assert_eq!(
+            (reads, writes),
+            (2, 2),
+            "both reads and both writes were judged"
+        );
     }
 
     /// T-6: a machine-rejected admission never reads the authority store and

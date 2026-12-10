@@ -3677,6 +3677,9 @@ case "$1" in
   summary) echo "### $2: summary by ${name}" ;;
 esac
 """
+# The same stand-in, ignoring the four signals that ask a process to end and
+# that it may ignore.
+SAMPLER_THAT_IGNORES_STOPS = SAMPLER_STAND_IN.replace("\n", "\ntrap '' TERM INT HUP QUIT\n", 1)
 
 
 def process_runs(pid):
@@ -3715,7 +3718,7 @@ def end_leg_processes(root):
 
 
 @contextmanager
-def readings_leg(samplers=("sample-build-memory", "sample-build-memory-macos")):
+def readings_leg(samplers=("sample-build-memory", "sample-build-memory-macos"), stand_in=SAMPLER_STAND_IN):
     """A build leg's directory: the checkout's samplers as stand-ins, the
     runner's temp directory and its step summary. Whatever a step left
     running there is ended with the fixture."""
@@ -3724,7 +3727,7 @@ def readings_leg(samplers=("sample-build-memory", "sample-build-memory-macos")):
         (root / "temp").mkdir()
         (root / "summary.md").write_text("")
         for name in samplers:
-            (root / "scripts" / name).write_text(SAMPLER_STAND_IN)
+            (root / "scripts" / name).write_text(stand_in)
         try:
             yield root
         finally:
@@ -3838,6 +3841,29 @@ class MetaBuildMemoryReadingsTests(unittest.TestCase):
                                  f"### Gateway build {target}: summary by {sampler}\n")
                 # Nothing was read after the sampler was stopped.
                 self.assertEqual(log.read_text(), result.stdout)
+
+    def test_the_report_step_stops_a_sampler_that_ignores_what_it_may(self):
+        """The stop is one a process cannot refuse. A sampler that went on
+        after a signal it may ignore would read on beside the leg's later
+        steps and be left running when the leg has ended."""
+        with readings_leg(stand_in=SAMPLER_THAT_IGNORES_STOPS) as root:
+            run_readings_step(READINGS_START, root, "Linux")
+            pid = started_sampler(root)
+            log = root / "temp" / "gateway-memory.log"
+
+            def readings():
+                return log.read_text().count("memory reading by") if log.exists() else 0
+
+            self.assertTrue(wait_until(lambda: readings() >= 1))
+            # The stand-in does ignore them: asked to end by each, it reads on.
+            for ignored in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+                os.kill(pid, ignored)
+                taken = readings()
+                self.assertTrue(wait_until(lambda: readings() >= taken + 2), f"no reading after {ignored.name}")
+                self.assertTrue(process_runs(pid), f"the stand-in ended at {ignored.name}")
+            result = run_readings_step(READINGS_REPORT, root, "Linux")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(wait_until(lambda: not process_runs(pid)), "the sampler still runs")
 
     def test_the_report_step_stops_nothing_but_the_sampler(self):
         """The sampler's number is an hour old when the build ends: the
@@ -3996,13 +4022,16 @@ class MetaFloorWaitTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sleeps, [30, 30])
         self.assertEqual(reads[3:], ["me/er/meerkat-mob", "me/er/meerkat-mob"])
-        self.assertIn("waiting for 1 of 3 Core crates at 0.8.31 in the crates.io index: meerkat-mob", result.stdout)
+        self.assertIn("waiting for 1 of the 3 awaited Core crates at 0.8.31 in the crates.io index: meerkat-mob",
+                      result.stdout)
 
     def test_a_crate_meta_depends_on_that_never_appears_fails_the_wait(self):
+        """The count is of the crates the wait reads (3), not of the crates
+        Core publishes (4)."""
         result, _, sleeps = run_floor_wait(self.CRATES, self.published(but={"meerkat-mob"}), needs=self.NEEDS)
         self.assertEqual(result.returncode, 1)
         self.assertEqual((len(sleeps), sum(sleeps)), (120, 3600))
-        self.assertIn("1 of 3 Core crates are not on crates.io at 0.8.31 after 60 minutes (meerkat-mob)",
+        self.assertIn("1 of the 3 awaited Core crates are not on crates.io at 0.8.31 after 60 minutes (meerkat-mob)",
                       result.stderr)
 
     def test_a_named_crate_core_does_not_publish_is_not_awaited(self):
@@ -4038,21 +4067,22 @@ class MetaFloorWaitTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sleeps, [30, 30])
         self.assertEqual(reads[4:], ["rk/at/rkat", "rk/at/rkat"])
-        self.assertIn("waiting for 1 of 4 Core crates at 0.8.31 in the crates.io index: rkat", result.stdout)
+        self.assertIn("waiting for 1 of the 4 awaited Core crates at 0.8.31 in the crates.io index: rkat",
+                      result.stdout)
 
     def test_meerkat_core_alone_is_not_enough(self):
         """The old wait looked only for meerkat-core, the fifth crate Core publishes."""
         result, _, sleeps = run_floor_wait(self.CRATES, {"meerkat-core": ["0.8.31"]})
         self.assertEqual(result.returncode, 1)
         self.assertEqual(len(sleeps), 120)
-        self.assertIn("3 of 4 Core crates are not on crates.io at 0.8.31 after 60 minutes "
+        self.assertIn("3 of the 4 awaited Core crates are not on crates.io at 0.8.31 after 60 minutes "
                       "(meerkat-sqlite meerkat-mob rkat)", result.stderr)
 
     def test_the_wait_is_bounded(self):
         result, _, sleeps = run_floor_wait(self.CRATES, self.published(but={"meerkat-mob"}))
         self.assertEqual(result.returncode, 1)
         self.assertEqual((len(sleeps), sum(sleeps)), (120, 3600))
-        self.assertIn("1 of 4 Core crates are not on crates.io at 0.8.31 after 60 minutes (meerkat-mob)",
+        self.assertIn("1 of the 4 awaited Core crates are not on crates.io at 0.8.31 after 60 minutes (meerkat-mob)",
                       result.stderr)
 
     def test_an_empty_crate_list_fails(self):
@@ -4084,7 +4114,7 @@ def run_floor_compare(status, verdict):
             "import os, sys\n"
             "report = os.path.join(os.environ['RUNNER_TEMP'], 'meta-floor', 'floor.json')\n"
             "assert sys.argv[1:] == ['floor-needs', '--product', 'meta', '--root', os.getcwd(),\n"
-            "                        '--equals-report', report], sys.argv\n"
+            "                        '--covers-report', report], sys.argv\n"
             "print(os.environ['FLOOR_VERDICT'], file=sys.stderr if os.environ['FLOOR_STATUS'] == '2' else sys.stdout)\n"
             "sys.exit(int(os.environ['FLOOR_STATUS']))\n"
         )
@@ -4099,9 +4129,10 @@ def run_floor_compare(status, verdict):
 class MetaFloorCompareTests(unittest.TestCase):
     """After the floor build, floor_check compares the crates the wait read
     from the dependency tree with the crates the build's resolution lists.
-    Equal is one line. A difference, or a tree that cannot be read, is a
-    warning and a step summary, never a failure: the build has resolved and
-    compiled by then."""
+    A tree that names them all is the script's own lines and nothing else,
+    also when it names more. A crate the resolution lists and the tree does
+    not name, or a tree that cannot be read, is a warning and a step
+    summary, never a failure: the build has resolved and compiled by then."""
 
     def test_the_same_crates_are_one_line(self):
         verdict = "meta: the dependency tree names the 38 crates the floor resolution lists"
@@ -4110,8 +4141,17 @@ class MetaFloorCompareTests(unittest.TestCase):
         self.assertEqual(result.stdout, verdict + "\n")
         self.assertEqual(summary, "")
 
-    def test_a_difference_warns_and_fails_nothing(self):
-        verdict = ("meta: the dependency tree and the floor resolution list different crates\n"
+    def test_a_tree_that_names_more_is_printed_and_warns_nothing(self):
+        verdict = ("meta: the dependency tree names the 38 crates the floor resolution lists, and 1 it does not list\n"
+                   "  only the dependency tree names: meerkat-live")
+        result, summary = run_floor_compare(0, verdict)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, verdict + "\n")
+        self.assertNotIn("::warning", result.stdout)
+        self.assertEqual(summary, "")
+
+    def test_a_crate_the_tree_does_not_name_warns_and_fails_nothing(self):
+        verdict = ("meta: the floor resolution lists crates the dependency tree does not name\n"
                    "  only the floor resolution lists: meerkat-atif")
         result, summary = run_floor_compare(1, verdict)
         self.assertEqual(result.returncode, 0, result.stderr)

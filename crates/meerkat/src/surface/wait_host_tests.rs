@@ -45,6 +45,8 @@ mod deadline_millisecond_rows;
 mod late_answer_rows;
 #[path = "wait_host_tests/mandate_gate_rows.rs"]
 mod mandate_gate_rows;
+#[path = "wait_host_tests/member_session_holder_rows.rs"]
+mod member_session_holder_rows;
 #[path = "wait_host_tests/mob_holding_rows.rs"]
 mod mob_holding_rows;
 #[path = "wait_host_tests/never_delivered_rows.rs"]
@@ -110,10 +112,38 @@ struct RecordingSessionHost {
     probe_fails: Mutex<Vec<SessionId>>,
     /// The session of every standing this host was asked for.
     standing_asked: Mutex<Vec<SessionId>>,
+    /// The sessions this host's own records say are a mob member's, each
+    /// with the mob and the member.
+    members_sessions: Mutex<Vec<(SessionId, String, String)>>,
+    /// Sessions whose record this host cannot read right now when it is
+    /// asked whose member's session one is.
+    record_unread: Mutex<Vec<SessionId>>,
+    /// The session of every question whose member's session one is.
+    member_asked: Mutex<Vec<SessionId>>,
     gate: Mutex<Option<Arc<Gate>>>,
 }
 
 impl RecordingSessionHost {
+    /// From now on this host's record of `session` says it is the session
+    /// of the member `member` of the mob `mob_id`, as the stored record of a
+    /// member's session does.
+    fn record_as_a_members(&self, session: &SessionId, mob_id: &str, member: &str) {
+        self.members_sessions
+            .lock()
+            .expect("members' sessions")
+            .push((session.clone(), mob_id.to_string(), member.to_string()));
+    }
+
+    /// How often this host was asked whose member's session `session` is.
+    fn member_asked_of(&self, session: &SessionId) -> usize {
+        self.member_asked
+            .lock()
+            .expect("questions whose member's session one is")
+            .iter()
+            .filter(|asked| *asked == session)
+            .count()
+    }
+
     /// How often this host was asked for the standing of `session`.
     fn standing_asked_of(&self, session: &SessionId) -> usize {
         self.standing_asked
@@ -209,6 +239,47 @@ impl SurfaceScheduleSessionHost for RecordingSessionHost {
                 WakeSessionStanding::Unclassified
             },
         )
+    }
+
+    /// Whose member's session a session target is, as the session service
+    /// answers it from the session's stored record: asked for a resumable
+    /// session alone, the member where this host's record of the session
+    /// names one, and nothing for any other session.
+    async fn recover_session_target_identity(
+        &self,
+        binding: &SessionTargetBinding,
+    ) -> Result<Option<IdentityTargetBinding>, ScheduleDomainError> {
+        let SessionTargetBinding::ResumableSession { session_id, action } = binding else {
+            return Ok(None);
+        };
+        self.member_asked
+            .lock()
+            .expect("questions whose member's session one is")
+            .push(session_id.clone());
+        if self
+            .record_unread
+            .lock()
+            .expect("sessions whose record cannot be read")
+            .contains(session_id)
+        {
+            return Err(ScheduleDomainError::Internal(
+                "the session's record cannot be read right now".to_string(),
+            ));
+        }
+        let members_sessions = self.members_sessions.lock().expect("members' sessions");
+        Ok(members_sessions
+            .iter()
+            .find(|(session, _, _)| session == session_id)
+            .map(|(_, mob_id, member)| {
+                IdentityTargetBinding::resumable(
+                    mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+                        mob_id: mob_id.clone(),
+                        role: String::new(),
+                        member: member.clone(),
+                    }),
+                    action.clone(),
+                )
+            }))
     }
 
     async fn materialize_session(

@@ -122,10 +122,15 @@ NOT_STORED = ("The release download could not be stored. Check free disk space a
 
 
 def staged(directory, name, mode):
-    """A new private file in the private .bin, to be renamed into place once it is verified."""
+    """A new private file in the private .bin, to be renamed into place once it is verified.
+
+    It is unbuffered: every piece goes straight to the file, so a write that
+    fails fails in store(), with its message, and closing the file afterwards
+    has nothing left to write and cannot fail in its place.
+    """
     handle = None
     try:
-        handle = tempfile.NamedTemporaryFile(prefix=f".{name}-", dir=directory, delete=False)
+        handle = tempfile.NamedTemporaryFile(prefix=f".{name}-", dir=directory, delete=False, buffering=0)
         os.fchmod(handle.fileno(), mode)
         return handle
     except BaseException as error:
@@ -138,8 +143,11 @@ def staged(directory, name, mode):
 
 
 def store(handle, chunk):
+    view = memoryview(chunk)
     try:
-        handle.write(chunk)
+        # An unbuffered write may take only a part of what it is given.
+        while view:
+            view = view[handle.write(view):]
     except OSError as error:
         raise SystemExit(NOT_STORED) from error
 

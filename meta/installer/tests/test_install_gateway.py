@@ -326,3 +326,150 @@ def test_what_follows_the_binary_in_an_archive_counts_toward_its_decompressed_li
     with pytest.raises(SystemExit, match="decompressed size limit"):
         module.main()
     assert list((tmp_path / ".bin").iterdir()) == []
+
+
+@pytest.mark.parametrize("overhead,fits", [(10140, True), (10139, False)], ids=["at-the-limit", "one-byte-past-the-limit"])
+def test_the_decompressed_limit_is_exact(tmp_path, monkeypatch, overhead, fits):
+    module = installer(tmp_path, monkeypatch)
+    official_assets(module, monkeypatch)
+    # Each fixture archive decompresses to exactly 10,240 bytes: a binary of
+    # at most 100 bytes and what tar puts around it.
+    monkeypatch.setattr(module, "MAX_BINARY_BYTES", 100)
+    monkeypatch.setattr(module, "MAX_TAR_OVERHEAD", overhead)
+    if fits:
+        module.main()
+        assert sorted(path.name for path in (tmp_path / ".bin").iterdir()) == sorted(
+            entry for name in module.BINARIES for entry in (name, name + ".receipt.json"))
+    else:
+        with pytest.raises(SystemExit, match="decompressed size limit"):
+            module.main()
+        assert list((tmp_path / ".bin").iterdir()) == []
+
+
+def test_an_archive_that_holds_a_second_member_installs_nothing(tmp_path, monkeypatch):
+    module = installer(tmp_path, monkeypatch)
+    assets, _ = official_assets(module, monkeypatch)
+    name = "mobkit-rpc-gateway-0.8.42-aarch64-apple-darwin.tar.gz"
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+        # The binary, whole and first, and one more file after it.
+        for member_name, content in (("rpc_gateway", b"verified official fixture rpc_gateway"),
+                                     ("rpc_gateway.second", b"a second member")):
+            member = tarfile.TarInfo(member_name)
+            member.size = len(content)
+            archive.addfile(member, io.BytesIO(content))
+    assets[name] = stream.getvalue()
+    assets["checksums.sha256"] = "".join(
+        hashlib.sha256(payload).hexdigest() + "  " + asset + "\n"
+        for asset, payload in assets.items() if asset != "checksums.sha256").encode()
+    with pytest.raises(SystemExit) as refused:
+        module.main()
+    assert str(refused.value) == "Unexpected gateway archive structure. No binary was installed."
+    assert list((tmp_path / ".bin").iterdir()) == []
+
+
+@pytest.mark.parametrize("size,fits", [(0, False), (100, True), (101, False)],
+                         ids=["empty", "at-the-limit", "one-byte-past-the-limit"])
+def test_an_explicitly_selected_gateway_is_judged_by_its_size_before_anything_is_requested(
+        tmp_path, monkeypatch, size, fits):
+    module = installer(tmp_path, monkeypatch)
+    _, calls = official_assets(module, monkeypatch)
+    monkeypatch.setattr(module, "MAX_BINARY_BYTES", 100)
+    selected = tmp_path / "explicit-selected-rpc"
+    selected.write_bytes(b"x" * size)
+    selected.chmod(0o700)
+    monkeypatch.setenv("MOBKIT_RPC_GATEWAY_BIN", str(selected))
+    if fits:
+        module.main()
+        assert (tmp_path / ".bin/rpc_gateway").read_bytes() == selected.read_bytes()
+    else:
+        with pytest.raises(SystemExit) as refused:
+            module.main()
+        assert str(refused.value) == "The explicitly selected gateway has an invalid size."
+        # Refused before the release was asked for anything and before .bin was made.
+        assert calls == [] and not (tmp_path / ".bin").exists()
+
+
+def test_the_copy_of_an_explicitly_selected_gateway_counts_its_bytes_again(tmp_path, monkeypatch):
+    module = installer(tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "MAX_BINARY_BYTES", 100)
+    directory = tmp_path / ".bin"
+    directory.mkdir(mode=0o700)
+    # A file that is not what its size said a moment ago: the copy judges what it read.
+    for size in (0, 101):
+        selected = tmp_path / "explicit-selected-rpc"
+        selected.write_bytes(b"x" * size)
+        with pytest.raises(SystemExit) as refused:
+            module.selected_binary(selected, directory)
+        assert str(refused.value) == "The explicitly selected gateway has an invalid size."
+        assert list(directory.iterdir()) == []
+
+
+# One install in a process of its own, against a release kept in a folder.
+# With "hold" it stops in the middle of an archive, makes the file "reached"
+# and waits until the file "hold" exists. With "file_size_limit" its process
+# may write no file larger than that.
+DRIVEN_INSTALL = '''\
+import importlib.util, json, os, pathlib, resource, sys, time
+root, options = pathlib.Path(sys.argv[1]), json.loads(sys.argv[2])
+spec = importlib.util.spec_from_file_location("driven_gateway_installer", root / "install_gateway.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.platform_target = lambda: "aarch64-apple-darwin"
+release = pathlib.Path(options["release"])
+def receive(url, limit, missing=None):
+    name = url.rsplit("/", 1)[-1]
+    with (release / name).open("rb") as asset:
+        pieces = 0
+        while chunk := asset.read(64 * 1024):
+            yield chunk
+            pieces += 1
+            if pieces == 1 and name.endswith(".tar.gz") and options.get("hold"):
+                pathlib.Path(options["reached"]).touch()
+                while not os.path.exists(options["hold"]):
+                    time.sleep(.02)
+module.receive = receive
+if options.get("file_size_limit"):
+    resource.setrlimit(resource.RLIMIT_FSIZE,
+                       (options["file_size_limit"], resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+module.main()
+'''
+
+
+def release_folder(tmp_path, module, size):
+    """A release in a folder: per binary one archive of `size` bytes that do not compress, and the manifest."""
+    import os
+    release = tmp_path / "release"
+    release.mkdir()
+    rows = []
+    for name, prefix in module.BINARIES.items():
+        archive_name = f"{prefix}-{module.VERSION}-aarch64-apple-darwin.tar.gz"
+        with tarfile.open(release / archive_name, "w:gz", compresslevel=1) as archive:
+            member = tarfile.TarInfo(name)
+            member.size = size
+            archive.addfile(member, io.BytesIO(os.urandom(size)))
+        rows.append(file_sha256(release / archive_name) + "  " + archive_name + "\n")
+    (release / "checksums.sha256").write_text("".join(rows))
+    return release
+
+
+def driven_install(tmp_path, release, **options):
+    import subprocess
+    import sys
+    driver = tmp_path / "driven_install.py"
+    driver.write_text(DRIVEN_INSTALL)
+    return subprocess.Popen(
+        [sys.executable, "-I", "-B", str(driver), str(tmp_path), json.dumps({"release": str(release), **options})],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def test_a_write_that_fails_while_an_archive_is_received_says_so_and_leaves_nothing(tmp_path, monkeypatch):
+    module = installer(tmp_path, monkeypatch)
+    release = release_folder(tmp_path, module, 512 * 1024)
+    # The file system takes 100,000 bytes of the first staged archive and no more.
+    process = driven_install(tmp_path, release, file_size_limit=100_000)
+    _, errors = process.communicate(timeout=60)
+    # The message and nothing else: no error of the file's own in its place.
+    assert errors.strip() == module.NOT_STORED
+    assert process.returncode == 1
+    assert list((tmp_path / ".bin").iterdir()) == []

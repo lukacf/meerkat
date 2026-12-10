@@ -31,6 +31,10 @@ mod terminal_completion_tests;
 #[path = "runtime_loop/fence_gap_wait_tests.rs"]
 mod fence_gap_wait_tests;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "runtime_loop/teardown_report_tests.rs"]
+mod teardown_report_tests;
+
 /// Extract a prompt string from an `Input`.
 #[cfg(test)]
 pub(crate) fn input_to_prompt(input: &Input) -> String {
@@ -3311,6 +3315,69 @@ impl RuntimeLoopTeardownDisposition {
     }
 }
 
+/// What the watcher of an exited runtime loop found when the teardown it
+/// observed did not finish within the watcher's own wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnfinishedLoopTeardown {
+    /// The unregister the watcher joined is still running. The watcher waits
+    /// for it under the caller grace, and the end of that grace cancels
+    /// nothing: the unregister's coordinator owns it and completes it, and
+    /// the registration leaves with it. Nothing waits for a resume.
+    #[allow(dead_code)] // ROWS FIRST: no error is answered with it yet.
+    UnregisterInFlight,
+    /// The teardown ended in an error, or the registration must reload: the
+    /// registration stays, detached, until an explicit resume (a member
+    /// reload) completes its unregister.
+    Detached,
+}
+
+impl UnfinishedLoopTeardown {
+    /// Which of the two an error of the watcher's observation is. Only the
+    /// typed "still in progress" answer of a joined unregister is an
+    /// unregister in flight; every other error leaves the registration to an
+    /// explicit resume.
+    pub(crate) fn of(error: &crate::RuntimeDriverError) -> Self {
+        // ROWS FIRST: every error is still answered "detached", as the
+        // watcher's one warning did.
+        let _ = error;
+        Self::Detached
+    }
+}
+
+/// Say what the watcher of an exited runtime loop found unfinished, and
+/// answer which case it was.
+///
+/// Never an implicit retry and never a timer: the outcome is typed. An
+/// unregister still running keeps its coordinator
+/// (`RuntimeDetachedUnregister::InFlight`) and is no fault: where many
+/// sessions are stopped at once on a busy host an unregister can outlast the
+/// watcher's grace, and its owner goes on waiting for it. A failed one
+/// leaves the registration `Detached` with its failure retained
+/// (`RuntimeDetachedUnregister::Failed`), which dispatch refuses typed and an
+/// explicit resume (member reload) completes (#1248).
+fn report_unfinished_loop_teardown(
+    session_id: &meerkat_core::types::SessionId,
+    disposition: RuntimeLoopTeardownDisposition,
+    error: &crate::RuntimeDriverError,
+) -> UnfinishedLoopTeardown {
+    let unfinished = UnfinishedLoopTeardown::of(error);
+    match unfinished {
+        UnfinishedLoopTeardown::UnregisterInFlight => tracing::info!(
+            session_id = %session_id,
+            ?disposition,
+            %error,
+            "runtime-loop exit teardown is still in progress; the unregister it joined runs on under its coordinator and needs no resume"
+        ),
+        UnfinishedLoopTeardown::Detached => tracing::warn!(
+            session_id = %session_id,
+            ?disposition,
+            %error,
+            "runtime-loop exit teardown did not complete; the registration is detached until an explicit resume completes its unregister"
+        ),
+    }
+    unfinished
+}
+
 struct RuntimeLoopTerminalHandoff {
     stop_completion: crate::effect::StopEffectCompletions,
     executor_stop_retry_reason: Option<String>,
@@ -3402,6 +3469,7 @@ struct WatcherTestHooks {
     kickoff_hold: Option<WatcherTestHold>,
     kickoff_refused: Option<tokio::sync::oneshot::Sender<()>>,
     publication_waits: Option<tokio::sync::oneshot::Sender<()>>,
+    unfinished_teardown: Option<tokio::sync::oneshot::Sender<UnfinishedLoopTeardown>>,
 }
 
 #[cfg(test)]
@@ -4035,6 +4103,33 @@ impl RuntimeLoopTeardownSlot {
         &self,
     ) -> tokio::sync::oneshot::Receiver<()> {
         self.arm_watcher_test_witness(|hooks, witness| hooks.publication_waits = Some(witness))
+    }
+
+    /// Report what this slot's watcher says about a teardown that did not
+    /// finish within its wait (test support).
+    #[cfg(test)]
+    pub(crate) fn test_witness_watcher_unfinished_teardown(
+        &self,
+    ) -> tokio::sync::oneshot::Receiver<UnfinishedLoopTeardown> {
+        let (witness_tx, witness_rx) = tokio::sync::oneshot::channel();
+        self.watcher_test_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unfinished_teardown = Some(witness_tx);
+        witness_rx
+    }
+
+    #[cfg(test)]
+    fn report_watcher_unfinished_teardown(&self, unfinished: UnfinishedLoopTeardown) {
+        let witness = self
+            .watcher_test_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unfinished_teardown
+            .take();
+        if let Some(witness) = witness {
+            let _ = witness.send(unfinished);
+        }
     }
 
     /// Park this slot's watcher right after its wake, before its kickoff,
@@ -6940,18 +7035,16 @@ pub(crate) fn spawn_runtime_loop_with_completions(
             Err(error) => Err(error),
         };
         if let Err(error) = finished {
-            // Never an implicit retry and never a timer: the outcome is typed.
-            // A saga still running keeps its coordinator
-            // (`RuntimeDetachedUnregister::InFlight`); a failed one leaves the
-            // registration `Detached` with its failure retained
-            // (`RuntimeDetachedUnregister::Failed`), which dispatch refuses
-            // typed and an explicit resume (member reload) completes (#1248).
-            tracing::warn!(
-                session_id = %teardown_session_id,
-                ?disposition,
-                %error,
-                "runtime-loop exit teardown did not complete; the registration is detached until an explicit resume completes its unregister"
-            );
+            // What the watcher found is said, never acted on: no implicit
+            // retry and no timer. An unregister still running stays with its
+            // coordinator; a failed one stays `Detached` until an explicit
+            // resume (see `report_unfinished_loop_teardown`).
+            let unfinished =
+                report_unfinished_loop_teardown(&teardown_session_id, disposition, &error);
+            #[cfg(test)]
+            teardown_watcher_slot.report_watcher_unfinished_teardown(unfinished);
+            #[cfg(not(test))]
+            let _ = unfinished;
         }
     });
     let loop_teardown_slot = std::sync::Arc::clone(&teardown_slot);

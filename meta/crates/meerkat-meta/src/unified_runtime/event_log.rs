@@ -1099,6 +1099,56 @@ mod tests {
         (hook, lines)
     }
 
+    /// The log's first flush tick comes one flush interval after the log
+    /// starts, as every later tick follows the one before it. Here two
+    /// events are handed to the log before its flush task has had a turn,
+    /// as on a loaded host, and two events fill no batch: the first tick
+    /// writes them, and nothing does before it. The first tick used to be
+    /// due at the start. A timer that is due now fires at the runtime's next
+    /// timer tick, a millisecond away at most, so a flush task that found
+    /// events at its first turn wrote them a moment later, whatever the
+    /// interval was. Where the store refused that write and the log was
+    /// closed next, the refused flush's line promised a retry, and the line
+    /// of the last flush followed it.
+    ///
+    /// The row's clock stands half a millisecond past a timer tick, where a
+    /// running clock nearly always stands. On the tick itself a timer that
+    /// is due now fires as it is first asked, before the task takes an
+    /// event.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_first_flush_tick_comes_one_interval_after_the_log_starts() {
+        const INTERVAL: Duration = Duration::from_secs(10);
+        tokio::time::advance(Duration::from_micros(500)).await;
+        let recorded = recording_store();
+        let handle = start_event_log(
+            EventLogConfig {
+                store: Box::new(SharedStore(recorded.clone())),
+                filter: None,
+                batch_size: 64,
+                flush_interval: INTERVAL,
+            },
+            None,
+        );
+        // The row runs on one thread and has not yielded since it started
+        // the log: the flush task finds both events at its first turn.
+        ingest_module_event(&handle, "evt-early-0").await;
+        ingest_module_event(&handle, "evt-early-1").await;
+
+        tokio::time::sleep(INTERVAL / 2).await;
+        let before_the_first_tick = persisted_ids(&recorded);
+        assert!(
+            before_the_first_tick.is_empty(),
+            "half an interval after the start no tick has come and no batch is full, so the \
+             store has been sent nothing: {before_the_first_tick:?}"
+        );
+        tokio::time::sleep(INTERVAL).await;
+        assert_eq!(
+            persisted_ids(&recorded),
+            ["evt-early-0", "evt-early-1"],
+            "the first tick, one interval after the start, writes what waits"
+        );
+    }
+
     /// A log that is closing runs no flush but its last. Here two events
     /// fill the batch before the flush task sees the close, and the store
     /// refuses: there is one line, and it promises no retry. Taken as they
@@ -1164,13 +1214,19 @@ mod tests {
         assert_eq!(handle.last_flush(deadline).await, LastFlush::Ended);
     }
 
-    /// A wait whose deadline has already passed gives the flush task one
-    /// poll and no time. Here the task has had no turn since the intake was
-    /// closed (the row runs on one thread and has not yielded), so it is
-    /// still running, with both events unwritten, although its store is
+    /// A wait whose deadline passed some timer ticks ago, as the deadline of
+    /// a drain window that was used up has, gives the flush task one poll
+    /// and no time. Here the task has had no turn since the intake was
+    /// closed (the row runs on one thread and has not yielded since), so it
+    /// is still running, with both events unwritten, although its store is
     /// healthy. A later wait with time sees it end with the events stored.
     /// A shutdown that has used its drain window up before it closes the
     /// event router waits for the last flush like this.
+    ///
+    /// A deadline that passes within the runtime's current timer tick is
+    /// waited for to the end of that tick, a millisecond at most, and the
+    /// task can have its turn in that time: the row's deadline lies 20 ms
+    /// back.
     #[tokio::test(flavor = "current_thread")]
     async fn a_wait_whose_deadline_has_passed_gives_the_flush_task_one_poll() {
         let recorded = recording_store();
@@ -1178,12 +1234,14 @@ mod tests {
             written_when_full_or_ended(Box::new(SharedStore(recorded.clone()))),
             None,
         );
+        let passed = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
         ingest_module_event(&handle, "evt-held-0").await;
         ingest_module_event(&handle, "evt-held-1").await;
 
         handle.close_intake();
         assert_eq!(
-            handle.last_flush(tokio::time::Instant::now()).await,
+            handle.last_flush(passed).await,
             LastFlush::StillRunning { unwritten: 2 }
         );
         let later = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1198,7 +1256,7 @@ mod tests {
         );
         empty.close_intake();
         assert_eq!(
-            empty.last_flush(tokio::time::Instant::now()).await,
+            empty.last_flush(passed).await,
             LastFlush::StillRunning { unwritten: 0 }
         );
     }

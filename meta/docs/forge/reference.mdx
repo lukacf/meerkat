@@ -127,8 +127,13 @@ curl -s http://127.0.0.1:8787/api/capabilities
 
 The local `GET /api/capabilities` endpoint reports Forge's release as
 `version`, the public Meta release that agent teams install as
-`agent_team_runtime`, and the Meta runtime and gateway selected for
+`agent_team_runtime`, the Meta and Core release selected for Forge's own
+setup team as `guide_runtime`, and the Meta runtime and gateway selected for
 applications without a connection setup helper as `ordinary_runtime`.
+`guide_runtime` holds `sdk`, `version`, `core_version` and `gateway_sha256`,
+the digest of the selected gateway file (`null` for a selection that is no
+gateway file). It is `null` when the launcher selected no runtime for the
+setup team, and it never names a path.
 
 ## Terminal commands
 
@@ -170,7 +175,7 @@ HOST`) and open `http://127.0.0.1:8787` on your own computer.
 | --- | --- |
 | `serve` | Runs `start.sh` in this terminal; `--port N` and `--prepare-only` as for the launcher. Provider keys and tokens in the calling shell are not forwarded to Forge unless `--inherit-provider-env` is given, which is unsafe where other people have accounts on the computer: they can reach Forge's local port and use the keys through it. |
 | `doctor` | One `ok`, `warn` or `fail` line each for Python, the application check sandbox, the Google Cloud CLI, the state folder, background operation, the server and the port. |
-| `version` | This folder's Forge release and the running server's, with its runtimes. The other commands refuse a server of another release. |
+| `version` | This folder's Forge and the running server's, each as its Forge release, agent team runtime and guide runtime, and whether the two are one build. It refuses nothing. |
 | `provider status` | Which model providers Forge's own agents can use. It never shows a key. |
 | `guide status`, `guide start`, `guide stop` | Forge's setup team. `start` waits until it is ready. |
 | `setup list`, `setup show SETUP` | Saved setups (`--all` for more than the newest 100); one setup's status, open question, readiness and plan. |
@@ -199,6 +204,22 @@ HOST`) and open `http://127.0.0.1:8787` on your own computer.
 or `last`, the most recently updated setup. Commands that change a setup take
 `--version N`, the version you read; when the setup has changed since, they
 stop with exit code 82.
+
+Every command that drives the server first checks that it is the pair of its
+own folder: the same Forge release, the same agent team runtime and the same
+guide runtime, as `/api/capabilities` reports them. Two folders of one Forge
+release built from different Meerkat releases are two builds, and their
+records and routes can differ. When a part differs, the command stops with
+exit code 80, names both sides and asks nothing else of the server; use the
+`meta-forge` in that server's own folder. `version` shows such a server and
+`doctor` reports it as a failed check. A server that does not report its
+guide runtime, because it was started from an earlier build of the same Forge
+release, is served: in text output the command says `This server does not
+report its guide runtime, so that part of the pair is not checked.` on
+standard error and goes on. A server whose launcher selected no guide runtime
+names none, and nothing is compared for that part. In JSON output, read
+`version`: its `result.server` holds `compatible`, `differs` (the parts that
+differ) and `unreported` (the runtimes the server does not report).
 
 ### Global options
 
@@ -237,7 +258,7 @@ JSON output carries them as JSON escapes.
 | 0 | | Success. |
 | 1 | `operation_failed`, `operation_interrupted`, `internal_error` | Forge reports that the operation failed or was interrupted, or `meta-forge` stopped on an unexpected error. |
 | 2 | `usage`, `invalid_request` | Wrong arguments, or Forge refused the request. |
-| 80 | `server_unavailable`, `server_incompatible` | No Forge server of this release answers. |
+| 80 | `server_unavailable`, `server_incompatible` | No Forge server answers, or the one that answers is not the pair of this folder's Forge: another Forge release, agent team runtime or guide runtime. |
 | 81 | `not_found` | No such setup, installation or record. |
 | 82 | `stale_version`, `conflict`, `busy` | The setup changed, or other work holds it. Read it again. |
 | 83 | `outcome_unknown` | The answer was lost or the outcome is not known yet. Read the state; nothing is repeated for you. |

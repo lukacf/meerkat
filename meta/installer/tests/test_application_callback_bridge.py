@@ -44,6 +44,8 @@ def fixed_session_builder(host, application):
         "spec": application.deployment,
         "by_profile": {agent["profile"]: agent for agent in application.deployment["agents"]},
         "configured_tools": application.tools,
+        # The builder reports each agent it builds as a startup step.
+        "report_startup_step": host.report_startup_step,
     }
     exec(compile(module, str(host.__file__), "exec"), namespace)
     return namespace["SessionBuilder"]()

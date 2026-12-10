@@ -125,6 +125,10 @@ const LANES_WITHOUT_THE_ROWS = new Map([
     "release.yml release_validate_cargo",
     "a release's fallback repeat of the suites; it builds rkat-rpc alone and names no binary",
   ],
+  [
+    "sdk-installer-rows.yml installer",
+    "the installer test files by name on Windows and macOS, never a whole suite; it builds no binary, and those files hold none of the rows",
+  ],
 ]);
 // The scripts that run the suites' Make targets outside a workflow job's own
 // steps. Neither names a binary, so the rows are skipped there.

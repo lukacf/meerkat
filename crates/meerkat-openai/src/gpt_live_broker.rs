@@ -241,12 +241,13 @@ pub enum GptLiveBrokerObservation {
     /// The user turn about to finish continues the utterance of
     /// `delegation`: that delegation was created while this user's turn was
     /// open (a pause mid-sentence), this is the next user turn with words to
-    /// finish before any other client delegation, and the user's speech from
-    /// the delegated words to the end of this turn holds no pause longer
-    /// than a sentence does (1.6 s between one word's end and the next
-    /// word's start on the session timeline). The protocol has no utterance
-    /// identity, so this is the closest typed stand-in for "the rest of the
-    /// same sentence"; words spoken after such a pause are an ordinary turn.
+    /// finish before any other client delegation, and from the delegated
+    /// words to the end of this turn the positions of the user's transcript
+    /// show no gap of more than 2.2 s (an audible pause of up to about
+    /// 1.6 s, plus the time the words after it take to say: a position is
+    /// where words end). The protocol has no utterance identity, so this is
+    /// the closest typed stand-in for "the rest of the same sentence"; words
+    /// positioned after a longer gap are an ordinary turn.
     /// Emitted immediately before the turn's `TurnFinished`.
     UserTurnContinuesDelegation {
         turn: GptLiveTurnRef,

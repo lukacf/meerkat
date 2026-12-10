@@ -1256,11 +1256,18 @@ impl CopilotHttpTransport for ScriptedAnswersTransport {
 
     /// The sign-in's own refresh grant is answered from the same script, so
     /// that nothing of a scripted runtime leaves the host. The next answer
-    /// is the token endpoint's: a redirect is refused by its status, any
-    /// other status outside 2xx is the endpoint's error with its body, and
-    /// a 2xx body is a grant when it holds `access_token` (with
-    /// `refresh_token`, `expires_in` and `scope` when it holds them) and an
-    /// answer that cannot be decoded otherwise.
+    /// is the token endpoint's, read arm by arm as the request reads an
+    /// answer it received (`send_token_request_with_progress` in
+    /// meerkat-auth-core): a redirect is refused by its status
+    /// (`refuse_credential_redirect`); any other status outside 2xx is the
+    /// endpoint's error with its whole body; a 2xx body is a grant when it
+    /// holds `access_token` (with `refresh_token`, `expires_in` and `scope`
+    /// when it holds them); a 2xx body without a token is read as
+    /// `undecoded_success_answer` reads it: the endpoint's refusal when it
+    /// holds an OAuth `error` member, of which only the code is kept with
+    /// the status the answer came with, and an answer that cannot be decoded
+    /// otherwise. A token body the request's own decoder would refuse for
+    /// another reason (a member of the wrong type) is not modelled.
     async fn refresh_grant(
         &self,
         _http: &reqwest::Client,
@@ -1289,18 +1296,30 @@ impl CopilotHttpTransport for ScriptedAnswersTransport {
             return Err(TokenRequestFailure::new(
                 meerkat_auth_core::auth_oauth::OAuthError::TokenEndpoint {
                     status: answer.status,
-                    body: answer.body.to_string(),
+                    // A JSON null scripts an answer with an empty body.
+                    body: if answer.body.is_null() {
+                        String::new()
+                    } else {
+                        answer.body.to_string()
+                    },
                 },
                 answered,
             ));
         }
         let Some(access_token) = answer.body["access_token"].as_str() else {
-            return Err(TokenRequestFailure::new(
-                meerkat_auth_core::auth_oauth::OAuthError::Network(
+            let refusal = meerkat_auth_core::auth_oauth::oauth_token_endpoint_error_code(
+                &answer.body.to_string(),
+            );
+            let error = match refusal {
+                Some(code) => meerkat_auth_core::auth_oauth::OAuthError::TokenEndpoint {
+                    status: answer.status,
+                    body: serde_json::json!({ "error": code }).to_string(),
+                },
+                None => meerkat_auth_core::auth_oauth::OAuthError::Network(
                     "decode: error decoding response body".to_string(),
                 ),
-                answered,
-            ));
+            };
+            return Err(TokenRequestFailure::new(error, answered));
         };
         Ok(OAuthTokenResult {
             access_token: access_token.to_string(),

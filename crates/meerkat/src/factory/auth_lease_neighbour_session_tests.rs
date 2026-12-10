@@ -1604,9 +1604,12 @@ async fn a_turn_on_a_binding_with_a_profile_names_the_binding_alone() {
 }
 
 /// A session with a fallback chain whose own sign-in requires a new one. A
-/// refused credential is not a failure the chain answers, so the turn ends
-/// on the session's own binding and names it. The backup is not asked and
-/// the session stays on the route it had.
+/// fallback target is chosen only for a failure the loop may retry, and a
+/// refused credential is not one: the fallback policy's trigger list names
+/// an authentication failure, but the turn ends before the policy is asked.
+/// So the backup is not asked and the session stays on the route it had
+/// (two controls, which hold without the change too), and the turn ends on
+/// the session's own binding and names it.
 #[tokio::test]
 async fn a_session_with_a_chain_names_its_own_refused_sign_in_and_does_not_fall_back() {
     let stage = Stage::new("new_sign_in_chain").await;
@@ -1629,19 +1632,6 @@ async fn a_session_with_a_chain_names_its_own_refused_sign_in_and_does_not_fall_
     eprintln!("LN-RECORD: the turn of the session with a chain returned: {turn:?}");
     let error = failed_turn_error(&turn);
     assert_eq!(
-        error["reason"],
-        serde_json::json!({
-            "reason_type": "auth_reauth_required",
-            "binding_key": format!("{}/{LOGIN_BINDING}", host.realm),
-            "message": format!(
-                "provider authentication failed: provider=openai kind=user_reauth_required \
-                 binding={}/{LOGIN_BINDING}",
-                host.realm
-            ),
-        }),
-        "the turn names the session's own binding: {error}"
-    );
-    assert_eq!(
         stage.servers.wire.backup_calls(),
         0,
         "control: the chain is not consulted for a refused credential"
@@ -1653,6 +1643,19 @@ async fn a_session_with_a_chain_names_its_own_refused_sign_in_and_does_not_fall_
             Some(binding(&host.realm, LOGIN_BINDING))
         ),
         "control: the session stays on its own route"
+    );
+    assert_eq!(
+        error["reason"],
+        serde_json::json!({
+            "reason_type": "auth_reauth_required",
+            "binding_key": format!("{}/{LOGIN_BINDING}", host.realm),
+            "message": format!(
+                "provider authentication failed: provider=openai kind=user_reauth_required \
+                 binding={}/{LOGIN_BINDING}",
+                host.realm
+            ),
+        }),
+        "the turn names the session's own binding: {error}"
     );
 }
 

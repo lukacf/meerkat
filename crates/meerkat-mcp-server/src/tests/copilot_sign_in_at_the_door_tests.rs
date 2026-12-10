@@ -1097,8 +1097,8 @@ const REFRESH_REFUSAL_WORDS: &str = "the endpoint's own words about the refused 
 
 /// The script of an account whose sign-in refresh is refused: one token and
 /// its listing for the build, then the answer to the sign-in's own refresh
-/// grant, a refusal.
-fn an_account_whose_refresh_is_refused() -> Vec<(u16, Value)> {
+/// grant, a refusal with the status `refusal_status`.
+fn an_account_whose_refresh_is_refused(refusal_status: u16) -> Vec<(u16, Value)> {
     vec![
         (
             200,
@@ -1121,7 +1121,7 @@ fn an_account_whose_refresh_is_refused() -> Vec<(u16, Value)> {
             }),
         ),
         (
-            400,
+            refusal_status,
             json!({
                 "error": "invalid_grant",
                 "error_description": REFRESH_REFUSAL_WORDS,
@@ -1134,61 +1134,68 @@ fn an_account_whose_refresh_is_refused() -> Vec<(u16, Value)> {
 /// account, a sign-in that is due for its own refresh, and a refresh grant
 /// the endpoint refuses. That same `meerkat_resume` answers the typed turn
 /// error whose reason names the binding to sign in to. The answer holds
-/// none of the endpoint's words and names no credential.
+/// none of the endpoint's words and names no credential. It is so for a
+/// refusal the endpoint answers with an error status and for one it answers
+/// with a success status: the second case also pins that the scripted
+/// answer to the grant is read as the request reads it.
 #[tokio::test]
 async fn copilot_door_a_turn_whose_refresh_is_refused_names_the_binding_in_that_turn() {
-    let door = CopilotDoor::open_scripted(an_account_whose_refresh_is_refused()).await;
-    let session_id = door.live_session(None).await;
-    door.sign_in_due_for_refresh().await;
+    for (case, refusal_status) in [("an error status", 400), ("a success status", 200)] {
+        let door =
+            CopilotDoor::open_scripted(an_account_whose_refresh_is_refused(refusal_status)).await;
+        let session_id = door.live_session(None).await;
+        door.sign_in_due_for_refresh().await;
 
-    let answer = refused_call(
-        &door.state,
-        "meerkat_resume",
-        json!({"session_id": session_id.to_string(), "prompt": "a turn"}),
-    )
-    .await;
-    println!("MCP DOOR [live turn, refresh refused in the turn] {answer}");
-    assert_eq!(
-        (door.requests)(),
-        3,
-        "control: the turn asked for the sign-in's refresh once, and for nothing else"
-    );
-    assert_eq!(
-        door.phase(),
-        Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
-        "control: the refused refresh leaves the lease requiring a new sign-in"
-    );
-    assert_eq!(
-        answer["code"], -32603,
-        "the code such a failed turn always had here: {answer}"
-    );
-    assert!(
-        answer["message"]
-            .as_str()
-            .is_some_and(|message| message.starts_with("Agent error: ")),
-        "the text such a failed turn always had here: {answer}"
-    );
-    assert_eq!(
-        answer["data"]["error"]["kind"], "llm_failure",
-        "the turn error is the answer's data: {answer}"
-    );
-    assert_eq!(
-        answer["data"]["error"]["reason"],
-        json!({
-            "reason_type": "auth_reauth_required",
-            "binding_key": format!("{COPILOT_REALM}/{COPILOT_BINDING}"),
-            "message": format!(
-                "provider authentication failed: provider=openai kind=user_reauth_required \
-                 binding={COPILOT_REALM}/{COPILOT_BINDING}"
-            ),
-        }),
-        "the turn that met the refusal names the binding itself: {answer}"
-    );
-    assert!(
-        !answer.to_string().contains(REFRESH_REFUSAL_WORDS),
-        "the endpoint's words do not reach the answer: {answer}"
-    );
-    assert_names_no_credential("a live turn whose refresh is refused", &answer);
+        let answer = refused_call(
+            &door.state,
+            "meerkat_resume",
+            json!({"session_id": session_id.to_string(), "prompt": "a turn"}),
+        )
+        .await;
+        println!("MCP DOOR [live turn, refresh refused in the turn with {case}] {answer}");
+        assert_eq!(
+            (door.requests)(),
+            3,
+            "{case}, control: the turn asked for the sign-in's refresh once, and for nothing \
+             else"
+        );
+        assert_eq!(
+            door.phase(),
+            Some(meerkat_core::handles::AuthLeasePhase::ReauthRequired),
+            "{case}, control: the refused refresh leaves the lease requiring a new sign-in"
+        );
+        assert_eq!(
+            answer["code"], -32603,
+            "{case}: the code such a failed turn always had here: {answer}"
+        );
+        assert!(
+            answer["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("Agent error: ")),
+            "{case}: the text such a failed turn always had here: {answer}"
+        );
+        assert_eq!(
+            answer["data"]["error"]["kind"], "llm_failure",
+            "{case}: the turn error is the answer's data: {answer}"
+        );
+        assert_eq!(
+            answer["data"]["error"]["reason"],
+            json!({
+                "reason_type": "auth_reauth_required",
+                "binding_key": format!("{COPILOT_REALM}/{COPILOT_BINDING}"),
+                "message": format!(
+                    "provider authentication failed: provider=openai \
+                     kind=user_reauth_required binding={COPILOT_REALM}/{COPILOT_BINDING}"
+                ),
+            }),
+            "{case}: the turn that met the refusal names the binding itself: {answer}"
+        );
+        assert!(
+            !answer.to_string().contains(REFRESH_REFUSAL_WORDS),
+            "{case}: the endpoint's words do not reach the answer: {answer}"
+        );
+        assert_names_no_credential("a live turn whose refresh is refused", &answer);
+    }
 }
 
 // ---------------------------------------------------------------------------

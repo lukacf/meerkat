@@ -62,8 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Known issues
 
-- Since 0.9.15 by the code, and run on 0.9.21 and on 0.9.22 (its published
-  gateway included): the start that follows a kill of the gateway process
+- Since 0.9.15 by the code, and confirmed by runs on the published 0.9.21
+  and 0.9.22 gateways: the start that follows a kill of the gateway process
   leaves a member broken when the member's own profile puts an identity
   tool behind a grant and the member was in a run when the process was
   killed. Such a profile names, as a tool of its `tools.grant_gated`, one

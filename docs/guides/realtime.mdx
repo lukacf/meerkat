@@ -747,9 +747,14 @@ A delegation the voice model creates with nothing spoken since its previous
 one is handed the previous spoken request again, which is right while the
 conversation is still about that request. A turn typed in the text chat ends
 that: the spoken request before it was asked once, so a delegation created
-after the typed turn with nothing spoken is refused like one on a channel
-that has heard no request (nothing runs for it and the call continues), and
-a request spoken after the typed turn is delegated once, as always.
+after the typed turn is refused when the user has spoken nothing since the
+previous delegation, like one on a channel that has heard no request (nothing
+runs for it and the call continues), and a request spoken after the typed
+turn is delegated once, as always. The typed turn retires the earlier request
+only, not the words spoken since it: words the user spoke after the previous
+delegation and before the typed turn are still the request of a delegation
+created after the typed turn, whether the voice model answered them itself or
+they joined the earlier request as the rest of its sentence.
 
 Assistant output may begin on a fresh channel from startup context or later
 canonical updates, without microphone input. Generated runtime authority keeps

@@ -82,28 +82,33 @@ them.
 
 - On a GPT Live voice channel, a typed message no longer makes the previous
   spoken request run again when the voice model then hands off with nothing
-  spoken. The voice model can create a delegation without the user having said
-  anything new; the request handed to the member is then the previous spoken
-  request again, which is right while the conversation is still about that
-  request, and was also done when the user's turn since then had been typed in
-  the text chat. The member then did the earlier spoken work a second time and
-  the voice read its result out. A typed turn now ends that: a delegation
-  created after it with nothing spoken is refused like one on a channel that
-  has heard no request (nothing runs for it and the call continues), and a
-  request spoken after the typed turn runs once, as before. Earlier releases
-  with the public GPT Live channel are affected. Not covered, so the earlier
-  spoken request can still run again there: a reply that a peer's message
-  drove and that reached the voice as spoken commentary, followed by a
-  delegation with nothing spoken; a delegation created while a typed turn is
-  still running and none of its rows has been handed to the voice channel yet
-  (a row held behind the model's speech already counts); and a delegation with
-  nothing spoken where no turn was typed at all. In the other direction, when
-  a typed turn's reply row arrives after the user has spoken a newer request
-  and that request's delegation was created, a later delegation with nothing
-  spoken is refused instead of running the newer request again: nothing runs
-  twice, and the user has to ask again. A refused delegation gets no answer on
-  the voice channel; how the voice model carries on after one is not
-  established.
+  spoken. The voice model can create a delegation when the user has said
+  nothing since its previous delegation; the request handed to the member is
+  then that delegation's spoken request again, which is right while the
+  conversation is still about that request, and was also done when the user's
+  turn since then had been typed in the text chat. The member then did the
+  earlier spoken work a second time and the voice read its result out. A typed
+  turn now ends that: a delegation created after a typed turn is refused when
+  the user has spoken nothing since the previous delegation, like one on a
+  channel that has heard no request (nothing runs for it and the call
+  continues), and a request spoken after the typed turn runs once, as before.
+  Earlier releases with the public GPT Live channel are affected. Not covered,
+  so the earlier spoken request can still run again there: a reply that a
+  peer's message drove and that reached the voice as spoken commentary,
+  followed by a delegation with nothing spoken; a delegation created while a
+  typed turn is still running and none of its rows has been handed to the
+  voice channel yet (a row held behind the model's speech already counts); and
+  a delegation with nothing spoken where no turn was typed at all. Not covered
+  either: words the user spoke after the previous delegation and before a
+  typed turn are still handed to the member, as a request, by a delegation
+  created after the typed turn, whether the voice model had answered them
+  itself or they had joined the earlier request as the rest of its sentence.
+  In the other direction, when a typed turn's reply row arrives after the user
+  has spoken a newer request and that request's delegation was created, a
+  later delegation with nothing spoken is refused instead of running the newer
+  request again: nothing runs twice, and the user has to ask again. A refused
+  delegation gets no answer on the voice channel; how the voice model carries
+  on after one is not established.
 
 - On a GPT Live voice channel, words the user speaks later in a call no longer
   count as the rest of an earlier request. When the voice model delegates what
@@ -128,10 +133,14 @@ them.
   that pause of a delegated request still join that request, also when they
   were meant as a new one, since a new request begun that quickly cannot be
   told from the rest of the sentence; if a provider stream reported positions
-  that do not advance, the earlier behaviour would remain; when the provider's
-  transcript drops more than 1.6 s of the user's words in the middle of a
-  sentence, the rest of that sentence is a new turn, and the user may have to
-  say it again; and words of the same sentence that are still in an unfinished
+  that do not advance, the earlier behaviour would remain; when the user
+  pauses in the middle of a request for more than 1.6 s as those positions
+  measure it, or the provider's transcript drops more than 1.6 s of the user's
+  words there, the rest is a new turn, and the user may have to say it again;
+  a word of the delegated sentence that the provider delivers out of order,
+  after the first word of something the user said more than 1.6 s later, is
+  part of that later turn and does not join the request (no recording shows
+  that order); and words of the same sentence that are still in an unfinished
   turn when the user speaks again after such a pause (the voice model said
   nothing in between) do not join the request either, because a turn joins a
   request whole or not at all.

@@ -16,6 +16,7 @@ without them fails each row with the missing name instead of failing to load
 this file.
 """
 
+import json
 from dataclasses import replace
 from types import MappingProxyType
 from typing import get_args
@@ -30,6 +31,21 @@ from .test_decisions import DECISION_ID, DIGEST, make_handle
 OTHER_DIGEST = "sha256:" + "0123456789abcdef" * 4
 REVIEWER = 'principal:["personal_agent","example.org","reviewer"]'
 SHOWN_AT_MS = 1_700_000_000_000
+
+# The request object of one presentation as JSON text: the approver audience
+# with both options. The TypeScript suite asserts the same text for the same
+# presentation (SAME_IN_BOTH_SDKS in decision-presentations.test.ts), so the
+# two SDKs send the same members in the same order.
+SAME_IN_BOTH_SDKS = (
+    '{"audience":{"kind":"approver","approver_id":"team:owners"},'
+    '"subject_digest":"' + DIGEST + '",'
+    '"parts_shown":[{"index":0,"count":1,"part_digest":"' + DIGEST + '"}],'
+    '"channel_ref":"chat:owners",'
+    '"message_ref":"message-1",'
+    '"at_ms":1700000000000,'
+    '"max_part_bytes":16,'
+    '"link":{"reference":"document:1","served_digest":"' + DIGEST + '"}}'
+)
 
 
 def public_type(name):
@@ -46,7 +62,7 @@ def audience_of(kind):
     return public_type("DecisionReviewerAudience")(REVIEWER)
 
 
-def presentation(audience="approver", *, options=False):
+def presentation(audience="approver", *, part_size=False, link=False):
     return public_type("DecisionPresentation")(
         audience=audience_of(audience),
         subject_digest=DIGEST,
@@ -54,14 +70,12 @@ def presentation(audience="approver", *, options=False):
         channel_ref="chat:owners",
         message_ref="message-1",
         at_ms=SHOWN_AT_MS,
-        max_part_bytes=16 if options else None,
-        link=(
-            public_type("DecisionPresentationLink")("document:1", DIGEST) if options else None
-        ),
+        max_part_bytes=16 if part_size else None,
+        link=(public_type("DecisionPresentationLink")("document:1", DIGEST) if link else None),
     )
 
 
-def expected_wire(audience="approver", *, options=False):
+def expected_wire(audience="approver", *, part_size=False, link=False):
     wire = {
         "audience": (
             {"kind": "approver", "approver_id": "team:owners"}
@@ -74,11 +88,10 @@ def expected_wire(audience="approver", *, options=False):
         "message_ref": "message-1",
         "at_ms": SHOWN_AT_MS,
     }
-    if options:
-        wire.update(
-            max_part_bytes=16,
-            link={"reference": "document:1", "served_digest": DIGEST},
-        )
+    if part_size:
+        wire["max_part_bytes"] = 16
+    if link:
+        wire["link"] = {"reference": "document:1", "served_digest": DIGEST}
     return wire
 
 
@@ -128,21 +141,47 @@ def shown(**changes):
 
 @pytest.mark.asyncio
 async def test_a_mapping_is_sent_as_it_is_through_both_calls():
-    # A mapping is not checked and not converted: a member the SDK does not
-    # know, an audience kind it does not know and a null link all leave as
-    # they were given. The gateway alone reads a mapping.
-    raw = {"audience": {"kind": "future"}, "extra": "keep", "link": None}
+    # A mapping is not checked, not converted and not reordered. It leaves as
+    # it was given with a member the SDK does not know, an audience kind it
+    # does not know, a null link, and with every value the typed form would
+    # refuse: a text that is no digest, a part size of 0, an empty channel, a
+    # negative time and parts that are no list. The gateway alone reads a
+    # mapping. The members are given in an order that is neither the typed
+    # form's nor alphabetical.
+    raw = {
+        "message_ref": "message-1",
+        "audience": {"kind": "future"},
+        "extra": "keep",
+        "link": None,
+        "subject_digest": "not a digest",
+        "max_part_bytes": 0,
+        "channel_ref": "",
+        "at_ms": -1,
+        "parts_shown": "none",
+    }
+    given = json.dumps(raw)
     handle, calls = make_handle()
     await handle.decisions_present(DECISION_ID, MappingProxyType(raw))
     await handle.decisions_decide(
         DECISION_ID, approve=True, presented_digest=DIGEST, attestation=attestation(raw)
     )
-    assert calls[0] == (
-        "meta/decisions/present",
-        {"decision_id": DECISION_ID, "presentation": raw},
-    )
-    assert calls[1][1]["attestation"]["presentation"] == raw
-    assert raw == {"audience": {"kind": "future"}, "extra": "keep", "link": None}
+    assert calls[0][0] == "meta/decisions/present"
+    assert list(calls[0][1]) == ["decision_id", "presentation"]
+    # Equal as text: the same members with the same values in the same order.
+    assert json.dumps(calls[0][1]["presentation"]) == given
+    assert json.dumps(calls[1][1]["attestation"]["presentation"]) == given
+    # The caller's mapping is as it was.
+    assert json.dumps(raw) == given
+
+
+@pytest.mark.asyncio
+async def test_what_is_no_typed_presentation_is_made_a_dict_as_before():
+    # `decisions_present` has always made a dict of what it was given. A list
+    # of pairs is not a mapping and is still not refused for that.
+    pairs = [("channel_ref", "chat:owners"), ("audience", {"kind": "approver"})]
+    handle, calls = make_handle()
+    await handle.decisions_present(DECISION_ID, pairs)
+    assert json.dumps(calls[0][1]["presentation"]) == json.dumps(dict(pairs))
 
 
 # ---------------------------------------------------------------------------
@@ -167,10 +206,11 @@ def test_the_typed_names_are_public():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("audience", ["approver", "reviewer"])
-@pytest.mark.parametrize("options", [False, True])
-async def test_a_typed_presentation_sends_the_exact_request_object(audience, options):
-    value = presentation(audience, options=options)
-    wire = expected_wire(audience, options=options)
+@pytest.mark.parametrize("part_size", [False, True])
+@pytest.mark.parametrize("link", [False, True])
+async def test_a_typed_presentation_sends_the_exact_request_object(audience, part_size, link):
+    value = presentation(audience, part_size=part_size, link=link)
+    wire = expected_wire(audience, part_size=part_size, link=link)
     assert value.to_dict() == wire
     handle, calls = make_handle()
     await handle.decisions_present(DECISION_ID, value)
@@ -214,6 +254,19 @@ async def test_a_typed_presentation_sends_the_exact_request_object(audience, opt
     assert mapping_calls == calls
 
 
+@pytest.mark.asyncio
+async def test_a_typed_presentation_is_the_same_json_text_from_both_sdks():
+    value = presentation(part_size=True, link=True)
+    assert json.dumps(value.to_dict(), separators=(",", ":")) == SAME_IN_BOTH_SDKS
+    handle, calls = make_handle()
+    await handle.decisions_present(DECISION_ID, value)
+    await handle.decisions_decide(
+        DECISION_ID, approve=True, presented_digest=DIGEST, attestation=attestation(value)
+    )
+    for sent in (calls[0][1]["presentation"], calls[1][1]["attestation"]["presentation"]):
+        assert json.dumps(sent, separators=(",", ":")) == SAME_IN_BOTH_SDKS
+
+
 def test_omitted_and_none_options_send_the_same_object_and_the_output_is_not_shared():
     value = presentation()
     omitted = public_type("DecisionPresentation")(
@@ -243,6 +296,28 @@ def test_the_parts_of_a_presentation_are_a_snapshot_of_what_was_given():
     ]
 
 
+def test_a_built_presentation_cannot_be_changed():
+    # "Checked when it is built" holds because nothing of a built value can
+    # be assigned afterwards, at any depth, and the parts it keeps are a
+    # tuple.
+    value = presentation(part_size=True, link=True)
+    before = value.to_dict()
+    with pytest.raises(AttributeError):
+        value.subject_digest = "not a digest"
+    with pytest.raises(AttributeError):
+        value.max_part_bytes = 0
+    with pytest.raises(AttributeError):
+        value.audience.approver_id = ""
+    with pytest.raises(AttributeError):
+        value.parts_shown[0].part_digest = "not a digest"
+    with pytest.raises(AttributeError):
+        value.link.served_digest = "not a digest"
+    assert isinstance(value.parts_shown, tuple)
+    with pytest.raises(TypeError):
+        value.parts_shown[0] = None
+    assert value.to_dict() == before
+
+
 # ---------------------------------------------------------------------------
 # Shape and types, refused when the value is built
 # ---------------------------------------------------------------------------
@@ -260,6 +335,7 @@ def test_the_parts_of_a_presentation_are_a_snapshot_of_what_was_given():
         ("DecisionCanonicalPart", {"index": 0, "count": 1}),
         ("DecisionCanonicalPart", {"index": 0, "count": 1, "part_digest": 7}),
         ("DecisionCanonicalPart", {"index": "0", "count": 1, "part_digest": DIGEST}),
+        ("DecisionCanonicalPart", {"index": 0.0, "count": 1, "part_digest": DIGEST}),
         ("DecisionCanonicalPart", {"index": 0, "count": 1.0, "part_digest": DIGEST}),
         ("DecisionCanonicalPart", {"index": True, "count": 1, "part_digest": DIGEST}),
         ("DecisionCanonicalPart", {"index": 0, "count": 1, "part_digest": DIGEST, "extra": 1}),
@@ -289,10 +365,13 @@ def test_a_nested_value_refuses_a_missing_wrong_or_unknown_member(name, kwargs):
         ("message_ref", []),
         ("at_ms", True),
         ("at_ms", 1.5),
+        # A whole float is no integer either: JSON would write it `1.0`.
+        ("at_ms", 1.0),
         ("at_ms", "1"),
         ("at_ms", None),
         ("max_part_bytes", True),
         ("max_part_bytes", 1.5),
+        ("max_part_bytes", 1.0),
     ],
 )
 def test_a_presentation_refuses_a_member_of_the_wrong_type(member, value):
@@ -352,6 +431,8 @@ def test_an_integer_of_a_part_stays_inside_its_wire_width(member, value):
 
 
 def test_the_widest_integers_the_wire_carries_are_accepted():
+    # The gateway's whole range: a time is an unsigned 64-bit integer there,
+    # and Python's integer holds all of it.
     value = replace(
         presentation(),
         at_ms=2**64 - 1,
@@ -381,6 +462,11 @@ NOT_A_DIGEST = [
     "sha512:" + "b" * 64,
     " sha256:" + "b" * 64,
     "sha256:" + "b" * 64 + "\n",
+    # What a looser reading of "hex digit" lets through: a digit that is not
+    # ASCII (U+0661, ARABIC-INDIC DIGIT ONE), an underscore, a sign.
+    "sha256:" + "b" * 63 + "\u0661",
+    "sha256:" + "b" * 62 + "_b",
+    "sha256:+" + "b" * 63,
     "gateway-validates-digests",
 ]
 
@@ -448,6 +534,30 @@ def test_a_text_of_one_character_is_accepted():
     assert public_type("DecisionReviewerAudience")("r").to_dict() == {
         "kind": "reviewer",
         "reviewer": "r",
+    }
+
+
+def test_a_text_of_spaces_only_is_not_empty_and_is_sent_as_given():
+    # "Not empty" is not "not blank". The gateway takes a space as a channel,
+    # a message and a link's reference, so the typed form builds it and sends
+    # it untrimmed. It builds a space as an approver id and as a reviewer
+    # too: the gateway refuses those two by rules of its own.
+    value = public_type("DecisionPresentation")(
+        audience=public_type("DecisionApproverAudience")(" "),
+        subject_digest=DIGEST,
+        parts_shown=[],
+        channel_ref=" ",
+        message_ref="  ",
+        at_ms=SHOWN_AT_MS,
+        link=public_type("DecisionPresentationLink")(" ", DIGEST),
+    )
+    wire = value.to_dict()
+    assert wire["audience"] == {"kind": "approver", "approver_id": " "}
+    assert (wire["channel_ref"], wire["message_ref"]) == (" ", "  ")
+    assert wire["link"]["reference"] == " "
+    assert public_type("DecisionReviewerAudience")(" ").to_dict() == {
+        "kind": "reviewer",
+        "reviewer": " ",
     }
 
 
@@ -547,9 +657,23 @@ def test_from_rendering_of_an_answer_read_as_one_part_names_no_part_size():
 def test_from_rendering_takes_the_link_a_host_showed_beside_the_text():
     link = public_type("DecisionPresentationLink")("document:1", DIGEST)
     value = from_rendering(rendering_answer(), **shown(link=link))
-    assert value.to_dict() == dict(
-        expected_wire(), link={"reference": "document:1", "served_digest": DIGEST}
-    )
+    assert value.to_dict() == expected_wire(link=True)
+
+
+@pytest.mark.parametrize("member", ["subject_digest", "parts_shown", "max_part_bytes"])
+def test_from_rendering_takes_no_digest_parts_or_part_size_beside_the_answer(member):
+    # The three come from the answer alone, so that they cannot disagree with
+    # what was read: a part size that differs from the one the parts were
+    # read with cannot be given. Each value here is one the constructor
+    # takes, so the refusal is of the member, not of its value.
+    beside = {
+        "subject_digest": OTHER_DIGEST,
+        "parts_shown": [public_type("DecisionCanonicalPart")(0, 1, DIGEST)],
+        "max_part_bytes": 16,
+    }
+    public_type("DecisionPresentation")(**shown(**beside))
+    with pytest.raises(TypeError):
+        from_rendering(rendering_answer(max_part_bytes=8), **shown(**{member: beside[member]}))
 
 
 def test_from_rendering_does_not_guess_parts_an_answer_does_not_hold():
@@ -573,6 +697,7 @@ def test_from_rendering_reads_past_a_member_it_does_not_know():
 @pytest.mark.parametrize(
     "answer,error,path",
     [
+        (None, TypeError, "rendering "),
         ("a rendering", TypeError, "rendering "),
         ([], TypeError, "rendering "),
         ({"parts": []}, TypeError, "rendering.subject_digest "),

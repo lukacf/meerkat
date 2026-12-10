@@ -44,6 +44,8 @@ new DecisionPresentation({
   messageRef: "message",
   atMs: 1,
 });
+// Either option may be given as null: it is left out of the request.
+new DecisionPresentation({ ...options, maxPartBytes: null, link: null });
 
 // From the answer of a rendering read, which the SDK returns untyped.
 const shown: DecisionRenderingShown = {
@@ -96,6 +98,9 @@ async function acceptsTypedAndRecord(handle: MobHandle) {
   });
   // A caller that reads the member back from an attestation it built narrows
   // the union first.
+  // @ts-expect-error The member is the typed value or a record: it is no longer a record as it stands.
+  const unnarrowed: Record<string, unknown> | undefined = attestation.presentation;
+  void unnarrowed;
   const carried = attestation.presentation;
   if (carried instanceof DecisionPresentation) {
     void carried.toDict();

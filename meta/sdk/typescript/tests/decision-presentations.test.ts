@@ -31,6 +31,20 @@ const OTHER_DIGEST = `sha256:${"0123456789abcdef".repeat(4)}`;
 const REVIEWER = 'principal:["personal_agent","example.org","reviewer"]';
 const SHOWN_AT_MS = 1_700_000_000_000;
 
+// The request object of one presentation as JSON text: the approver audience
+// with both options. The Python suite asserts the same text for the same
+// presentation (SAME_IN_BOTH_SDKS in test_decision_presentations.py), so the
+// two SDKs send the same members in the same order.
+const SAME_IN_BOTH_SDKS =
+  '{"audience":{"kind":"approver","approver_id":"team:owners"},' +
+  '"subject_digest":"' + DIGEST + '",' +
+  '"parts_shown":[{"index":0,"count":1,"part_digest":"' + DIGEST + '"}],' +
+  '"channel_ref":"chat:owners",' +
+  '"message_ref":"message-1",' +
+  '"at_ms":1700000000000,' +
+  '"max_part_bytes":16,' +
+  '"link":{"reference":"document:1","served_digest":"' + DIGEST + '"}}';
+
 type Wire = Record<string, unknown>;
 type PresentationValue = { toDict(): Wire };
 type PresentationType = {
@@ -59,7 +73,7 @@ function fromRendering(rendering: unknown, shown: Wire): PresentationValue {
   return presentationType().fromRendering!(rendering, shown);
 }
 
-function input(audience = "approver", options = false): Wire {
+function input(audience = "approver", partSize = false, link = false): Wire {
   return {
     audience:
       audience === "approver"
@@ -70,13 +84,12 @@ function input(audience = "approver", options = false): Wire {
     channelRef: "chat:owners",
     messageRef: "message-1",
     atMs: SHOWN_AT_MS,
-    ...(options
-      ? { maxPartBytes: 16, link: { reference: "document:1", servedDigest: DIGEST } }
-      : {}),
+    ...(partSize ? { maxPartBytes: 16 } : {}),
+    ...(link ? { link: { reference: "document:1", servedDigest: DIGEST } } : {}),
   };
 }
 
-function expectedWire(audience = "approver", options = false): Wire {
+function expectedWire(audience = "approver", partSize = false, link = false): Wire {
   return {
     audience:
       audience === "approver"
@@ -87,9 +100,8 @@ function expectedWire(audience = "approver", options = false): Wire {
     channel_ref: "chat:owners",
     message_ref: "message-1",
     at_ms: SHOWN_AT_MS,
-    ...(options
-      ? { max_part_bytes: 16, link: { reference: "document:1", served_digest: DIGEST } }
-      : {}),
+    ...(partSize ? { max_part_bytes: 16 } : {}),
+    ...(link ? { link: { reference: "document:1", served_digest: DIGEST } } : {}),
   };
 }
 
@@ -153,10 +165,25 @@ function refused(build: () => unknown, path: string): void {
 // -- The record path is unchanged ---------------------------------------------
 
 it("a record is sent as it is through both calls", async () => {
-  // A record is not checked and not converted: a member the SDK does not
-  // know, an audience kind it does not know and a null link all leave as
-  // they were given. The gateway alone reads a record.
-  const raw = { audience: { kind: "future" }, extra: "keep", link: null };
+  // A record is not checked, not converted and not reordered. It leaves as
+  // it was given with a member the SDK does not know, an audience kind it
+  // does not know, a null link, and with every value the typed form would
+  // refuse: a text that is no digest, a part size of 0, an empty channel, a
+  // negative time and parts that are no list. The gateway alone reads a
+  // record. The members are given in an order that is neither the typed
+  // form's nor alphabetical.
+  const raw = {
+    message_ref: "message-1",
+    audience: { kind: "future" },
+    extra: "keep",
+    link: null,
+    subject_digest: "not a digest",
+    max_part_bytes: 0,
+    channel_ref: "",
+    at_ms: -1,
+    parts_shown: "none",
+  };
+  const given = JSON.stringify(raw);
   const { handle, calls } = mockHandle();
   await handle.decisionsPresent(DECISION_ID, raw);
   await handle.decisionsDecide(DECISION_ID, {
@@ -164,12 +191,34 @@ it("a record is sent as it is through both calls", async () => {
     presentedDigest: DIGEST,
     attestation: attestation(raw),
   });
-  assert.deepEqual(calls[0], {
-    method: "meta/decisions/present",
-    params: { decision_id: DECISION_ID, presentation: raw },
+  assert.equal(calls[0].method, "meta/decisions/present");
+  assert.deepEqual(Object.keys(calls[0].params ?? {}), ["decision_id", "presentation"]);
+  // Equal as text: the same members with the same values in the same order.
+  assert.equal(JSON.stringify(calls[0].params?.presentation), given);
+  assert.equal(JSON.stringify((calls[1].params?.attestation as Wire).presentation), given);
+  // The caller's record is as it was.
+  assert.equal(JSON.stringify(raw), given);
+});
+
+it("an attestation's null presentation is sent as null, as before", async () => {
+  // Only an absent presentation is left out of the request.
+  const { handle, calls } = mockHandle();
+  await handle.decisionsDecide(DECISION_ID, {
+    approve: true,
+    presentedDigest: DIGEST,
+    attestation: attestation(null),
   });
-  assert.deepEqual((calls[1].params?.attestation as Wire).presentation, raw);
-  assert.deepEqual(raw, { audience: { kind: "future" }, extra: "keep", link: null });
+  const sent = calls[0].params?.attestation as Wire;
+  assert.equal("presentation" in sent, true);
+  assert.equal(sent.presentation, null);
+
+  const absent = mockHandle();
+  await absent.handle.decisionsDecide(DECISION_ID, {
+    approve: true,
+    presentedDigest: DIGEST,
+    attestation: attestation(undefined),
+  });
+  assert.equal("presentation" in (absent.calls[0].params?.attestation as Wire), false);
 });
 
 // -- The typed form -----------------------------------------------------------
@@ -179,56 +228,76 @@ it("the typed presentation is exported from the package and the module", () => {
 });
 
 for (const audience of ["approver", "reviewer"]) {
-  for (const options of [false, true]) {
-    it(`a typed presentation sends the exact request object: ${audience}, options=${options}`, async () => {
-      const Presentation = presentationType();
-      const value = new Presentation(input(audience, options));
-      const wire = expectedWire(audience, options);
-      assert.deepEqual(value.toDict(), wire);
-      const { handle, calls } = mockHandle();
-      await handle.decisionsPresent(DECISION_ID, value);
-      await handle.decisionsDecide(DECISION_ID, {
-        approve: false,
-        presentedDigest: DIGEST,
-        reason: "reviewed",
-        attestation: attestation(value),
-      });
-      assert.deepEqual(calls, [
-        {
-          method: "meta/decisions/present",
-          params: { decision_id: DECISION_ID, presentation: wire },
-        },
-        {
-          method: "meta/decisions/decide",
-          params: {
-            decision_id: DECISION_ID,
-            approve: false,
-            presented_digest: DIGEST,
-            reason: "reviewed",
-            attestation: {
-              ingress: "chat",
-              subject: "U123",
-              scope: "session-1",
-              event_ref: "event-1",
-              observed_at_ms: SHOWN_AT_MS + 1,
-              presentation: wire,
+  for (const partSize of [false, true]) {
+    for (const link of [false, true]) {
+      it(`a typed presentation sends the exact request object: ${audience}, part size=${partSize}, link=${link}`, async () => {
+        const Presentation = presentationType();
+        const value = new Presentation(input(audience, partSize, link));
+        const wire = expectedWire(audience, partSize, link);
+        assert.deepEqual(value.toDict(), wire);
+        const { handle, calls } = mockHandle();
+        await handle.decisionsPresent(DECISION_ID, value);
+        await handle.decisionsDecide(DECISION_ID, {
+          approve: false,
+          presentedDigest: DIGEST,
+          reason: "reviewed",
+          attestation: attestation(value),
+        });
+        assert.deepEqual(calls, [
+          {
+            method: "meta/decisions/present",
+            params: { decision_id: DECISION_ID, presentation: wire },
+          },
+          {
+            method: "meta/decisions/decide",
+            params: {
+              decision_id: DECISION_ID,
+              approve: false,
+              presented_digest: DIGEST,
+              reason: "reviewed",
+              attestation: {
+                ingress: "chat",
+                subject: "U123",
+                scope: "session-1",
+                event_ref: "event-1",
+                observed_at_ms: SHOWN_AT_MS + 1,
+                presentation: wire,
+              },
             },
           },
-        },
-      ]);
-      // The same request object given as a record sends the same two calls.
-      const record = mockHandle();
-      await record.handle.decisionsPresent(DECISION_ID, wire);
-      await record.handle.decisionsDecide(DECISION_ID, {
-        approve: false,
-        presentedDigest: DIGEST,
-        reason: "reviewed",
-        attestation: attestation(wire),
+        ]);
+        // The same request object given as a record sends the same two calls.
+        const record = mockHandle();
+        await record.handle.decisionsPresent(DECISION_ID, wire);
+        await record.handle.decisionsDecide(DECISION_ID, {
+          approve: false,
+          presentedDigest: DIGEST,
+          reason: "reviewed",
+          attestation: attestation(wire),
+        });
+        assert.deepEqual(record.calls, calls);
       });
-      assert.deepEqual(record.calls, calls);
-    });
+    }
   }
 }
+
+it("a typed presentation is the same JSON text from both SDKs", async () => {
+  const Presentation = presentationType();
+  const value = new Presentation(input("approver", true, true));
+  assert.equal(JSON.stringify(value.toDict()), SAME_IN_BOTH_SDKS);
+  const { handle, calls } = mockHandle();
+  await handle.decisionsPresent(DECISION_ID, value);
+  await handle.decisionsDecide(DECISION_ID, {
+    approve: true,
+    presentedDigest: DIGEST,
+    attestation: attestation(value),
+  });
+  assert.equal(JSON.stringify(calls[0].params?.presentation), SAME_IN_BOTH_SDKS);
+  assert.equal(
+    JSON.stringify((calls[1].params?.attestation as Wire).presentation),
+    SAME_IN_BOTH_SDKS,
+  );
+});
 
 it("omitted and null options send the same object, and neither side shares state", () => {
   const Presentation = presentationType();
@@ -248,6 +317,36 @@ it("omitted and null options send the same object, and neither side shares state
   (original.partsShown as Wire[])[0].partDigest = OTHER_DIGEST;
   (original.audience as Wire).approverId = "changed-input";
   assert.deepEqual(value.toDict(), expectedWire());
+});
+
+it("a built presentation cannot be changed", () => {
+  // "Checked when it is built" holds because nothing of a built value can be
+  // assigned afterwards: the instance and everything it keeps are frozen, at
+  // every depth.
+  const Presentation = presentationType();
+  const value = new Presentation(input("approver", true, true));
+  const before = JSON.stringify(value.toDict());
+  const seen = new Set<unknown>();
+  const frozenAllTheWayDown = (item: unknown): boolean => {
+    if (item === null || typeof item !== "object" || seen.has(item)) return true;
+    seen.add(item);
+    return (
+      Object.isFrozen(item) &&
+      Reflect.ownKeys(item as object).every((key) =>
+        frozenAllTheWayDown((item as Record<PropertyKey, unknown>)[key]),
+      )
+    );
+  };
+  assert.equal(frozenAllTheWayDown(value), true);
+  for (const key of Reflect.ownKeys(value as object)) {
+    assert.throws(() => {
+      (value as unknown as Record<PropertyKey, unknown>)[key] = {};
+    }, TypeError);
+  }
+  assert.throws(() => {
+    (value as unknown as Wire).extra = 1;
+  }, TypeError);
+  assert.equal(JSON.stringify(value.toDict()), before);
 });
 
 // -- Shape and types, refused when the value is built -------------------------
@@ -291,7 +390,6 @@ const malformed: [string, unknown, string][] = [
   ["atMs", NaN, "atMs"],
   ["atMs", Infinity, "atMs"],
   ["atMs", -1, "atMs"],
-  ["atMs", Number.MAX_SAFE_INTEGER + 1, "atMs"],
   ["maxPartBytes", true, "maxPartBytes"],
   ["maxPartBytes", 1.5, "maxPartBytes"],
   ["maxPartBytes", -1, "maxPartBytes"],
@@ -352,6 +450,22 @@ it("the widest integers the typed form carries are accepted", () => {
   ]);
 });
 
+it("atMs stops at Number.MAX_SAFE_INTEGER: the bound of a JavaScript number, not a rule of the gateway", () => {
+  // The gateway carries the time as an unsigned 64-bit integer. A JavaScript
+  // number holds whole numbers exactly only up to 2^53 - 1, so a later time
+  // cannot be given as a number at all: this is what the number type can
+  // represent, not a rule stricter than the gateway's. The Python form takes
+  // the gateway's whole range.
+  const Presentation = presentationType();
+  assert.equal(Number.MAX_SAFE_INTEGER, 2 ** 53 - 1);
+  refused(() => new Presentation({ ...input(), atMs: Number.MAX_SAFE_INTEGER + 1 }), "atMs ");
+  refused(() => new Presentation({ ...input(), atMs: 2 ** 64 }), "atMs ");
+  assert.equal(
+    new Presentation({ ...input(), atMs: Number.MAX_SAFE_INTEGER }).toDict().at_ms,
+    2 ** 53 - 1,
+  );
+});
+
 // -- The three value rules, refused when the value is built -------------------
 
 const NOT_A_DIGEST = [
@@ -365,6 +479,11 @@ const NOT_A_DIGEST = [
   `sha512:${"b".repeat(64)}`,
   ` sha256:${"b".repeat(64)}`,
   `sha256:${"b".repeat(64)}\n`,
+  // What a looser reading of "hex digit" lets through: a digit that is not
+  // ASCII (U+0661, ARABIC-INDIC DIGIT ONE), an underscore, a sign.
+  `sha256:${"b".repeat(63)}\u0661`,
+  `sha256:${"b".repeat(62)}_b`,
+  `sha256:+${"b".repeat(63)}`,
   "gateway-validates-digests",
 ];
 for (const [index, text] of NOT_A_DIGEST.entries()) {
@@ -438,6 +557,31 @@ it("a text of one character is accepted", () => {
     audience: { kind: "reviewer", reviewer: "r" },
   }).toDict();
   assert.deepEqual(reviewer.audience, { kind: "reviewer", reviewer: "r" });
+});
+
+it("a text of spaces only is not empty and is sent as given", () => {
+  // "Not empty" is not "not blank". The gateway takes a space as a channel,
+  // a message and a link's reference, so the typed form builds it and sends
+  // it untrimmed. It builds a space as an approver id and as a reviewer too:
+  // the gateway refuses those two by rules of its own.
+  const Presentation = presentationType();
+  const wire = new Presentation({
+    audience: { kind: "approver", approverId: " " },
+    subjectDigest: DIGEST,
+    partsShown: [],
+    channelRef: " ",
+    messageRef: "  ",
+    atMs: SHOWN_AT_MS,
+    link: { reference: " ", servedDigest: DIGEST },
+  }).toDict();
+  assert.deepEqual(wire.audience, { kind: "approver", approver_id: " " });
+  assert.deepEqual([wire.channel_ref, wire.message_ref], [" ", "  "]);
+  assert.deepEqual(wire.link, { reference: " ", served_digest: DIGEST });
+  const reviewer = new Presentation({
+    ...input(),
+    audience: { kind: "reviewer", reviewer: " " },
+  }).toDict();
+  assert.deepEqual(reviewer.audience, { kind: "reviewer", reviewer: " " });
 });
 
 it("a part size is at least one", () => {
@@ -529,10 +673,27 @@ it("fromRendering takes the link a host showed beside the text", () => {
     renderingAnswer(),
     shown({ link: { reference: "document:1", servedDigest: DIGEST } }),
   );
-  assert.deepEqual(value.toDict(), {
-    ...expectedWire(),
-    link: { reference: "document:1", served_digest: DIGEST },
-  });
+  assert.deepEqual(value.toDict(), expectedWire("approver", false, true));
+});
+
+it("fromRendering takes no digest, parts or part size beside the answer", () => {
+  // The three come from the answer alone, so that they cannot disagree with
+  // what was read: a part size that differs from the one the parts were read
+  // with cannot be given. Each value here is one the constructor takes, so
+  // the refusal is of the member, not of its value.
+  const Presentation = presentationType();
+  const beside: Wire = {
+    subjectDigest: OTHER_DIGEST,
+    partsShown: [{ index: 0, count: 1, partDigest: DIGEST }],
+    maxPartBytes: 16,
+  };
+  new Presentation(shown(beside));
+  for (const member of Object.keys(beside)) {
+    refused(
+      () => fromRendering(renderingAnswer({ maxPartBytes: 8 }), shown({ [member]: beside[member] })),
+      `${member} `,
+    );
+  }
 });
 
 it("fromRendering does not guess parts an answer does not hold", () => {
@@ -555,6 +716,7 @@ it("fromRendering reads past a member it does not know", () => {
 const notARendering: [unknown, string][] = [
   ["a rendering", "rendering "],
   [null, "rendering "],
+  [undefined, "rendering "],
   [[], "rendering "],
   [{ parts: [] }, "rendering.subject_digest "],
   [{ subject_digest: 7, parts: [] }, "rendering.subject_digest "],
@@ -591,15 +753,11 @@ for (const [index, [answer, path]] of notARendering.entries()) {
 }
 
 it("fromRendering checks what the host adds as the constructor does", () => {
-  refused(() => fromRendering(renderingAnswer(), shown({ audience: { kind: "approver" } })), "audience.approverId ");
+  refused(
+    () => fromRendering(renderingAnswer(), shown({ audience: { kind: "approver" } })),
+    "audience.approverId ",
+  );
   refused(() => fromRendering(renderingAnswer(), shown({ channelRef: "" })), "channelRef ");
+  refused(() => fromRendering(renderingAnswer(), shown({ extra: 1 })), "extra ");
   refused(() => fromRendering(renderingAnswer(), null as unknown as Wire), "shown ");
-});
-
-it("fromRendering refuses a member the rendering itself gives", () => {
-  // The digest, the part size and the parts come from the answer alone, so
-  // that the three cannot disagree with it.
-  for (const member of ["subjectDigest", "partsShown", "maxPartBytes"]) {
-    refused(() => fromRendering(renderingAnswer(), shown({ [member]: DIGEST })), `${member} `);
-  }
 });

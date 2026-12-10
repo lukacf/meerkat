@@ -1900,13 +1900,16 @@ impl MeerkatMachine {
             sessions.remove(session_id)
         };
         if let Some(mut entry) = removed {
-            let joined =
-                super::session_management::join_removed_registration_ops_persistence(&mut entry)
-                    .await;
+            // What the removed registration is owed comes first and waits
+            // for nothing, in one stretch with the removal, as in the
+            // archive's removal of the registration it recovered.
             entry.post_commit_hooks.shutdown();
             entry.notify_registration_removed();
             // The session is no longer served here.
             self.tool_grant_deadlines.disarm(session_id);
+            let joined =
+                super::session_management::join_removed_registration_ops_persistence(&mut entry)
+                    .await;
             drop(entry);
             joined?;
         }

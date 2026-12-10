@@ -2017,6 +2017,14 @@ impl MeerkatMachine {
     /// registry is refused every change from then on and can replace no
     /// stored row; and its persistence worker is joined while T is held, so
     /// it has ended before the session can register again.
+    ///
+    /// An archive's retire runs this in a task of its own. The release of a
+    /// quiescent lease and the convergence of a lease's terminals run it in
+    /// the caller's future, so the caller can drop it during the join. What
+    /// the removed registration is owed is therefore done before the join,
+    /// in one stretch with the removal. A call dropped during the join lets
+    /// T go before the join is seen to end: the worker has neither a
+    /// producer nor a queued write by then, and ends with nothing written.
     async fn remove_archive_recovered_registration_exact(
         &self,
         session_id: &SessionId,
@@ -2079,13 +2087,19 @@ impl MeerkatMachine {
             sessions.remove(session_id)
         };
         if let Some(mut entry) = removed {
-            let joined =
-                super::session_management::join_removed_registration_ops_persistence(&mut entry)
-                    .await;
+            // What the removed registration is owed comes first and waits
+            // for nothing, in one stretch with the removal: a caller that
+            // drops this call during the join below leaves no removed
+            // entry whose binding and gates still answer as current, whose
+            // waiters were not woken or whose session still has a grant
+            // deadline armed.
             entry.post_commit_hooks.shutdown();
             entry.notify_registration_removed();
             // The session is no longer served here.
             self.tool_grant_deadlines.disarm(session_id);
+            let joined =
+                super::session_management::join_removed_registration_ops_persistence(&mut entry)
+                    .await;
             drop(entry);
             joined.map_err(|error| RuntimeControlPlaneError::Internal(error.to_string()))?;
         }

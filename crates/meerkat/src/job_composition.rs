@@ -744,7 +744,7 @@ impl SessionOperationsSource for meerkat_runtime::MeerkatMachine {
 /// Three asks pass two such registrations and reach the lasting one. A
 /// delivery that still meets a registry that is not live is not
 /// acknowledged: it stays pending, and its owner applies it again at its
-/// next wake through a route built then.
+/// next pass over it, through a route built then.
 const REGISTRATION_ASKS: usize = 3;
 
 /// Tells a job's end to the wait its recipient session has on the job, then
@@ -788,19 +788,30 @@ impl JobAwaitDeliverySink {
     /// now, or the one that refused is still what it shows), the answer
     /// follows from how the routed registration left:
     ///
-    /// - It was unregistered. The unregister ended every wait it held, and
-    ///   no later registration recovers one of them: there is no wait to
-    ///   tell, and the delivery goes on to `downstream`.
+    /// - It was unregistered. Its registry holds no running wait, because
+    ///   the unregister ended each one: there is no wait to tell there, and
+    ///   the delivery goes on to `downstream`.
     /// - It was sealed (discarded, or removed without an unregister). The
     ///   stored operations row is the authority, and the registration the
     ///   session has next recovers the wait from it. This application is not
     ///   acknowledged, which leaves the delivery pending with its owner. The
-    ///   owner keeps no sink: at its next wake it applies the delivery
-    ///   through a route built then. A registration the session has by then
-    ///   is told the job's end through that route. For a session that still
-    ///   has none, the route is whatever its host builds for a session
+    ///   owner keeps no sink: at its next pass over the delivery it applies
+    ///   it through a route built then. A registration the session has by
+    ///   then is told the job's end through that route. For a session that
+    ///   still has none, the route is whatever its host builds for a session
     ///   without a registration, and that route's answer stands: nothing
-    ///   here keeps the delivery pending longer than that one wake.
+    ///   here keeps the delivery pending longer than that one pass.
+    ///
+    /// Pending therefore does not mean "until the session registers". The
+    /// delivery owner has no timer for a delivery it left pending, and a
+    /// registration alone starts no pass. It takes the delivery up again
+    /// when an executor attachment is committed as serving, or the runtime
+    /// signals that a run may have ended (after each iteration and each
+    /// exit of a runtime loop), for any session of the runtime; when its
+    /// continuation sources or the continuations it owes change; at a
+    /// reconcile; and when another delivery is committed for the same
+    /// session's runtime. In a process where other sessions run, that is
+    /// within one loop iteration of any of them.
     pub fn with_registration_now(
         coordinator: JobAwaitCoordinator,
         registration_now: Arc<dyn SessionOperationsSource>,

@@ -5065,6 +5065,41 @@ mod tests {
             "a member bound under its own session has its operation in its own registry"
         );
         assert!(!own_witness.is_parent_owned(&own));
+
+        // A session binding with a placed display name is not the
+        // adapter-generic shape. Under another owner too, its witness names
+        // no owner: only a generic session binding is read as one installed
+        // from a spawn-time owner context.
+        let named = SessionId::new();
+        let named_ref = MemberRef::Session {
+            session_id: named.clone(),
+        };
+        adapter
+            .bind_member_registry(
+                &named_ref,
+                SessionId::new(),
+                Arc::new(RuntimeOpsLifecycleRegistry::new()) as Arc<dyn OpsLifecycleRegistry>,
+                "mob/member/named",
+                OperationSource::session_child(named.clone()),
+            )
+            .expect("bind a session with a display name under another owner");
+        let named_operation = adapter
+            .mark_member_provisioned_for_member(&named_ref, "mob/member/named")
+            .await
+            .expect("publish the named binding's operation");
+        let ReloadRequiredSessionBindingCapture::Witnessed(named_witness) = adapter
+            .capture_reload_required_session_binding_witness(&named)
+            .expect("the named binding is captured")
+        else {
+            panic!("the named binding holds its operation");
+        };
+        assert_eq!(named_witness.operation_id(), &named_operation);
+        assert_eq!(
+            named_witness.parent_owner(&named),
+            None,
+            "a binding that is not the generic session-child shape names no owner"
+        );
+        assert!(!named_witness.is_parent_owned(&named));
     }
 
     #[tokio::test]

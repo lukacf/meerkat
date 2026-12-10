@@ -2492,19 +2492,104 @@ async fn degrade_the_seated_member(pair: &ReportingSessions) {
     pair.mob.store.fail_commit(&pair.reporter_session, false);
 }
 
+/// The registry of the session the member of `pair` is seated under.
+async fn owner_registry(
+    pair: &ReportingSessions,
+) -> Arc<dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry> {
+    pair.mob
+        .adapter
+        .ops_lifecycle_registry_if_current_registration(&pair.stranded_registration)
+        .await
+        .expect("the owner's registry")
+        as Arc<dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry>
+}
+
+/// The seated member's own operations in `registry`, the registry of the
+/// session it is seated under: each one's id, its status and whether it has
+/// ended.
+fn seated_member_operations(
+    registry: &dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry,
+    child: &SessionId,
+) -> Vec<(
+    meerkat_core::ops_lifecycle::OperationId,
+    meerkat_core::ops_lifecycle::OperationStatus,
+    bool,
+)> {
+    use meerkat_core::ops_lifecycle::{OperationKind, OperationSource};
+    registry
+        .list_operations()
+        .expect("read the seated member's operations")
+        .into_iter()
+        .filter(|op| {
+            op.kind == OperationKind::MobMemberChild
+                && op.operation_source == Some(OperationSource::session_child(child.clone()))
+        })
+        .map(|op| (op.id, op.status, op.terminal))
+        .collect()
+}
+
+/// The one operation the seated member of `pair` stands on in its owner's
+/// registry, running.
+fn the_standing_operation(
+    owner: &dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry,
+    pair: &ReportingSessions,
+) -> meerkat_core::ops_lifecycle::OperationId {
+    let operations = seated_member_operations(owner, &pair.reporter_session);
+    let [(id, status, ended)] = operations.as_slice() else {
+        panic!("the seated member stands on one operation in its owner's registry: {operations:?}");
+    };
+    assert!(
+        *status == meerkat_core::ops_lifecycle::OperationStatus::Running && !*ended,
+        "the seated member's operation is running: {operations:?}"
+    );
+    id.clone()
+}
+
+/// The retired seated member of `pair` left nothing open: it is not in the
+/// roster, its operation `standing` has ended in its owner's registry, no
+/// binding of its session is left, and the member that seated it is served.
+async fn assert_the_seated_member_is_retired(
+    pair: &ReportingSessions,
+    owner: &dyn meerkat_core::ops_lifecycle::OpsLifecycleRegistry,
+    standing: &meerkat_core::ops_lifecycle::OperationId,
+) {
+    wait_until(
+        "the retired member left the roster",
+        Duration::from_secs(10),
+        || async { matches!(pair.mob.handle.get_member(&pair.reporter).await, Ok(None)) },
+    )
+    .await;
+    let operations = seated_member_operations(owner, &pair.reporter_session);
+    assert!(
+        matches!(operations.as_slice(), [(id, _, true)] if id == standing),
+        "the retirement ended the member's own operation in its owner's registry, and no other \
+         stands there: {operations:?}"
+    );
+    assert!(
+        !pair
+            .mob
+            .handle
+            .session_ops_adapter
+            .has_session_binding_for_test(&pair.reporter_session),
+        "no binding of the retired member's session is left"
+    );
+    pair.mob
+        .send(0, "the owner after the retirement")
+        .await
+        .expect("the member that seated it is served after the retirement");
+}
+
 /// A member seated under another member's session is degraded by a failed
 /// commit of its own session, and the store takes commits again. Its reload
 /// answers, its registration no longer asks for one, and it is served on
 /// the SAME session, its work reporting to the session it is seated under.
+/// The operation it stands on in that session's registry is the same one
+/// before and after, and still running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_degraded_member_seated_under_another_members_session_is_reloaded_and_served() {
     let pair = ReportingSessions::seated().await;
-    let owner = pair
-        .mob
-        .adapter
-        .ops_lifecycle_registry_if_current_registration(&pair.stranded_registration)
-        .await
-        .expect("the owner's registry");
+    let owner = owner_registry(&pair).await;
+    let standing = the_standing_operation(owner.as_ref(), &pair);
     degrade_the_seated_member(&pair).await;
 
     let reloaded = tokio::time::timeout(
@@ -2533,6 +2618,11 @@ async fn a_degraded_member_seated_under_another_members_session_is_reloaded_and_
             .is_none(),
         "the reloaded registration asks for no reload"
     );
+    assert_eq!(
+        the_standing_operation(owner.as_ref(), &pair),
+        standing,
+        "the reload left the member's operation in its owner's registry as it was"
+    );
 
     let reported = reporter_progress(owner.as_ref(), &pair.reporter_session);
     pair.send_reporter("the seated member after its reload")
@@ -2549,15 +2639,23 @@ async fn a_degraded_member_seated_under_another_members_session_is_reloaded_and_
         vec![pair.reporter.clone()],
         "the reloaded member still reports to its owner's session"
     );
+    assert_eq!(
+        the_standing_operation(owner.as_ref(), &pair),
+        standing,
+        "the reloaded member works on the operation it stood on before"
+    );
 }
 
 /// A member seated under another member's session is degraded by a failed
 /// commit of its own session, and the store takes commits again. Its
-/// retirement answers, it leaves the roster, and the member that seated it
-/// is still served.
+/// retirement answers, it leaves the roster, its operation ends in the
+/// registry of the session it was seated under, no binding of its session
+/// is left, and the member that seated it is still served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_degraded_member_seated_under_another_members_session_is_retired() {
     let pair = ReportingSessions::seated().await;
+    let owner = owner_registry(&pair).await;
+    let standing = the_standing_operation(owner.as_ref(), &pair);
     degrade_the_seated_member(&pair).await;
 
     let retired = tokio::time::timeout(
@@ -2572,14 +2670,32 @@ async fn a_degraded_member_seated_under_another_members_session_is_retired() {
              answered {error:?}"
         );
     }
-    wait_until(
-        "the retired member left the roster",
-        Duration::from_secs(10),
-        || async { matches!(pair.mob.handle.get_member(&pair.reporter).await, Ok(None)) },
+    assert_the_seated_member_is_retired(&pair, owner.as_ref(), &standing).await;
+}
+
+/// The retirement reads the member's binding at a second point: a
+/// registration that stands with no runtime owner. Here the seated member's
+/// own registration is stranded (its turn never began, and the teardown's
+/// unregister failed once), and nothing degraded it. Its retirement answers
+/// as the degraded member's does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_seated_under_another_members_session_with_a_stranded_registration_is_retired() {
+    let pair = ReportingSessions::seated().await;
+    let owner = owner_registry(&pair).await;
+    let standing = the_standing_operation(owner.as_ref(), &pair);
+    strand_registration(&pair.mob, &pair.reporter, &pair.reporter_session).await;
+
+    let retired = tokio::time::timeout(
+        Duration::from_secs(30),
+        pair.mob.handle.retire(pair.reporter.clone()),
     )
-    .await;
-    pair.mob
-        .send(0, "the owner after the retirement")
-        .await
-        .expect("the member that seated it is served after the retirement");
+    .await
+    .expect("the retirement settles");
+    if let Err(error) = retired {
+        panic!(
+            "the retirement of a member seated under another member's session, whose own \
+             registration is stranded, answered {error:?}"
+        );
+    }
+    assert_the_seated_member_is_retired(&pair, owner.as_ref(), &standing).await;
 }

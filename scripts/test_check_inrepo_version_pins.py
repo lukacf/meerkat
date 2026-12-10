@@ -31,7 +31,10 @@ def products(core="", meta="meta", connect="connect"):
 
 
 class Repo:
-    """A synthetic tree of three products at version 1.4.2, staged in a git index."""
+    """A synthetic tree of three products at version 1.4.2, staged in a git index.
+
+    Each product's changelog stamps its version and the two patch releases before it.
+    """
 
     def __init__(self, root: Path, version="1.4.2"):
         self.root = root
@@ -40,6 +43,9 @@ class Repo:
                        "release_tags": {"tool-v": "pypi:demo-tool"},
                        "release_assets": {"demo-gateway": "product:meta", "demo-cli": "product:core"},
                        "products": {"forge": "pypi:demo-tool"}, "allow": []}
+        major, minor, patch = (int(part) for part in version.split("."))
+        for product_root in ("", "meta/", "connect/"):
+            self.changelog(product_root, *(f"{major}.{minor}.{patch - back}" for back in range(3)))
         self.write("Cargo.toml", f"""\
             [workspace]
             members = ["crates/*", "meta/crates/*", "connect/crates/*"]
@@ -71,6 +77,12 @@ class Repo:
 
     def save_config(self) -> None:
         self.write(pins.CONFIG, json.dumps(self.config, indent=2))
+
+    def changelog(self, product_root: str, *releases: str, pending="## [Unreleased]\n\n") -> Path:
+        """A product's changelog that stamps the given releases, in the order given."""
+        sections = "".join(f"## [{release}] - 2026-01-{28 - index:02d}\n\n### Fixed\n\n- A note of {release}.\n\n"
+                           for index, release in enumerate(releases))
+        return self.write(f"{product_root}CHANGELOG.md", "# Changelog\n\n" + pending + sections)
 
     def allow(self, **entry) -> None:
         self.config["allow"].append(entry)
@@ -988,9 +1000,10 @@ class WriteTests(GuardTest):
 class PublishedInputTests(GuardTest):
     """Published release inputs record one published release of a product.
 
-    They all name that release, it is never newer than the tree, and one older
-    than the tree is a warning: such inputs move only after a publication, so
-    a version bump must not fail on them.
+    They all name that release, it is never newer than the tree, and it is the
+    tree's version or the release before it. Such inputs move only after a
+    publication, so a version bump must not fail on them; the bump after it
+    must, until they are refreshed.
     """
 
     def setUp(self):
@@ -1021,15 +1034,105 @@ class PublishedInputTests(GuardTest):
         self.runtime("1.4.2")
         self.assertIn("1 published release input paths", self.assertNoWarning())
 
-    def test_an_older_release_is_a_warning_and_the_check_passes(self):
-        # One release back, two back, and a release far behind: none fails the check.
-        for version in ("1.4.1", "1.4.0", "1.2.0"):
+    def test_the_release_before_the_tree_s_version_is_a_warning_and_the_check_passes(self):
+        self.inputs("1.4.1")
+        self.runtime("1.4.1")
+        self.assertWarning("WARNING: 3 published release input pin(s) name meta 1.4.1, the release the "
+                           "inputs select (the version constant at meta/tool/release/runtime.py:1), older "
+                           "than 1.4.2 in this tree; they move when the inputs are refreshed after a publication, "
+                           "and the check fails once they are a second release behind (meta/CHANGELOG.md)\n")
+
+    def test_a_release_further_behind_is_refused(self):
+        # Two releases back, and a release far behind: a refresh after a publication was skipped.
+        for version in ("1.4.0", "1.2.0"):
             with self.subTest(version=version):
                 self.inputs(version)
                 self.runtime(version)
-                self.assertWarning(f"WARNING: 3 published release input pin(s) name meta {version}, the release the "
-                                   "inputs select (the version constant at meta/tool/release/runtime.py:1), older "
-                                   "than 1.4.2 in this tree")
+                err = self.assertFindings(
+                    f'meta/tool/release/runtime.py:1: constant VERSION = "{version}": pins demo-meta {version}, '
+                    "older than 1.4.1, the release before its version 1.4.2 in this tree (meta/CHANGELOG.md); the "
+                    "published release inputs name the version in this tree or the release before it: refresh "
+                    "them from a published release no older than 1.4.1\n",
+                    f"meta/tool/release/inputs.json:3: release lukacf/meerkat release meta-v{version}: pins meta "
+                    f"{version}, older than 1.4.1, the release before its version 1.4.2 in this tree",
+                    f"meta/tool/release/inputs.json:3: asset demo-gateway-{version}: pins meta {version}, older "
+                    "than 1.4.1, the release before its version 1.4.2 in this tree",
+                    "check_inrepo_version_pins: 3 pin(s) below, or shutting out, the version of the in-repo package "
+                    "they pin, or failing the rule for published release inputs")
+                self.assertNotIn("WARNING", err)
+
+    def test_the_release_before_a_version_is_the_newest_one_the_changelog_stamps_below_it(self):
+        # No arithmetic on the version: after 1.3.9 came 1.4.2. The tree's own version need not be
+        # stamped yet, and the order of the sections says nothing.
+        for releases in (("1.4.2", "1.3.9", "1.3.8"), ("1.3.9", "1.3.8"), ("1.3.8", "1.4.2", "1.3.9", "1.2.0")):
+            with self.subTest(releases=releases):
+                self.repo.changelog("meta/", *releases)
+                self.inputs("1.3.9")
+                self.runtime("1.3.9")
+                self.assertWarning("WARNING: 3 published release input pin(s) name meta 1.3.9")
+                self.inputs("1.3.8")
+                self.runtime("1.3.8")
+                self.assertFindings('constant VERSION = "1.3.8": pins demo-meta 1.3.8, older than 1.3.9, the '
+                                    "release before its version 1.4.2 in this tree (meta/CHANGELOG.md)")
+        # Releases are compared as versions, not as text: 1.3.10 came after 1.3.9.
+        self.repo.changelog("meta/", "1.3.10", "1.3.9")
+        self.inputs("1.3.9")
+        self.runtime("1.3.9")
+        self.assertFindings('constant VERSION = "1.3.9": pins demo-meta 1.3.9, older than 1.3.10, the release '
+                            "before its version 1.4.2 in this tree (meta/CHANGELOG.md)")
+
+    def test_each_product_is_judged_by_its_own_changelog(self):
+        # Core's changelog is at the root of the tree and says that 1.4.0 came before 1.4.2;
+        # Meta's says that 1.4.1 did.
+        self.repo.changelog("", "1.4.2", "1.4.0")
+        self.inputs("1.4.0")
+        self.repo.write("meta/tool/release/cli.json", json.dumps({"archive": "demo-cli-1.4.0-x86_64.tar.gz"}))
+        err = self.assertFindings("asset demo-gateway-1.4.0: pins meta 1.4.0, older than 1.4.1, the release before "
+                                  "its version 1.4.2 in this tree (meta/CHANGELOG.md)",
+                                  "WARNING: 1 published release input pin(s) name core 1.4.0",
+                                  "a second release behind (CHANGELOG.md)\n")
+        self.assertNotIn("cli.json:1: asset", err)
+
+    def test_a_changelog_that_stamps_no_earlier_release_refuses_an_older_input(self):
+        # Nothing says which release came before the tree's version, and the check does not guess it.
+        self.inputs("1.4.1")
+        refusal = ("meta/tool/release/inputs.json:3: asset demo-gateway-1.4.1: pins meta 1.4.1, older than its "
+                   "version 1.4.2 in this tree, and meta/CHANGELOG.md stamps no release before 1.4.2 "
+                   "(`## [X.Y.Z] - YYYY-MM-DD`): nothing says which release came before it\n")
+        changelog = self.repo.changelog("meta/", "1.4.2")
+        self.assertFindings(refusal)
+        # Headings that are no stamp of an earlier release: no date, another level, indented, a
+        # prerelease, no brackets, a later release.
+        changelog.write_text("# Changelog\n\n## [Unreleased]\n\n## [1.4.1]\n\n### [1.4.1] - 2026-01-02\n\n"
+                             "  ## [1.4.1] - 2026-01-02\n\n## [1.4.1-rc.1] - 2026-01-02\n\n## 1.4.1 - 2026-01-02\n\n"
+                             "## [1.4.3] - 2026-01-03\n", encoding="utf-8")
+        self.assertFindings(refusal)
+        # A changelog that cannot be read as text stamps nothing, and neither does one that is gone.
+        changelog.write_bytes(b"\xff\xfe\n## [1.4.1] - 2026-01-02\n")
+        self.assertFindings(refusal)
+        changelog.unlink()
+        self.assertFindings(refusal)
+        # The section as a release stamps it is enough.
+        self.repo.changelog("meta/", "1.4.1", pending="")
+        self.assertWarning("WARNING: 2 published release input pin(s) name meta 1.4.1")
+
+    def test_a_changelog_that_is_not_tracked_counts_as_missing(self):
+        self.repo.write(".gitignore", "/meta/CHANGELOG.md\n")
+        self.inputs("1.4.1")
+        self.assertFindings("meta/CHANGELOG.md stamps no release before 1.4.2")
+
+    def test_a_hold_for_one_release_covers_inputs_that_are_further_behind(self):
+        # A release that is cut without the refresh says so: a hold at that version, with its reason.
+        self.inputs("1.4.0")
+        self.runtime("1.4.0")
+        self.assertFindings("older than 1.4.1, the release before its version 1.4.2 in this tree")
+        self.repo.allow(path="meta/tool/release/**", match=r"1\.4\.0", at="1.4.2",
+                        reason="The recording of 1.4.1 failed; 1.4.2 is cut without the refresh.")
+        self.assertNoWarning()
+        # The hold ends with its release: at the next version the inputs fail the check again, and so does the entry.
+        self.bump_meta("1.4.3")
+        self.assertFindings("older than 1.4.2, the release before its version 1.4.3 in this tree",
+                            "[at 1.4.2] covers nothing; delete it")
 
     def test_an_input_that_names_another_release_than_the_selected_one_is_refused(self):
         # The version constant selects 1.4.1; a file that names any other release, the
@@ -1106,6 +1209,20 @@ class PublishedInputTests(GuardTest):
                            "WARNING: 1 published release input pin(s) name forge 0.3.0",
                            "older than 0.3.1 in this tree")
 
+    def test_a_product_without_a_changelog_of_its_own_keeps_the_warning(self):
+        # forge is configured inside meta/ and has no changelog of its own: nothing in the tree says
+        # which of its releases came before another, so its inputs warn however far behind they
+        # are, and Meta's changelog says nothing about them.
+        self.repo.changelog("meta/", "1.4.2", "0.3.1", "0.3.0")
+        for version in ("0.3.0", "0.1.0"):
+            with self.subTest(version=version):
+                self.repo.write("meta/tool/release/tool.json", json.dumps({"requires": f"demo-tool=={version}"}))
+                self.assertWarning(f"WARNING: 1 published release input pin(s) name forge {version}, the release the "
+                                   "inputs select (the newest release they name, at meta/tool/release/tool.json:1), "
+                                   "older than 0.3.1 in this tree; they move when the inputs are refreshed after a "
+                                   "publication (forge has no changelog of its own in this tree, so how many "
+                                   "releases behind they are is not judged)\n")
+
     def test_an_input_that_names_no_single_release_is_refused(self):
         self.inputs("1.4.2")
         self.repo.write("meta/tool/release/bundle/package.json", json.dumps(
@@ -1136,22 +1253,34 @@ class PublishedInputTests(GuardTest):
         self.inputs("1.4.2")
         self.assertFindings("published_release_inputs needs its reason", code=2)
 
-    def test_a_bump_does_not_fail_on_inputs_that_move_after_a_publication(self):
+    def test_a_bump_passes_on_the_release_before_it_and_the_next_one_fails_until_the_refresh(self):
         # Digests, a wheel hash and a recorded catalog are filled in after their release is
-        # published: a bump, and the bump after it, leave them behind and still pass.
+        # published: the bump to the next release leaves them one release behind and passes.
         self.inputs("1.4.2")
         self.runtime("1.4.2")
         self.assertNoWarning()
-        for bumped in ("1.4.3", "1.4.4"):
-            with self.subTest(bumped=bumped):
-                self.bump_meta(bumped)
-                self.assertWarning("WARNING: 3 published release input pin(s) name meta 1.4.2, the release the "
-                                   "inputs select (the version constant at meta/tool/release/runtime.py:1), older "
-                                   f"than {bumped} in this tree")
-        # The refresh after the publication moves every input: one left behind is refused.
-        self.runtime("1.4.4")
-        self.assertFindings("asset demo-gateway-1.4.2: pins meta 1.4.2, not 1.4.4, the release of meta the "
+        warning = ("WARNING: 3 published release input pin(s) name meta 1.4.2, the release the inputs select (the "
+                   "version constant at meta/tool/release/runtime.py:1), older than 1.4.3 in this tree")
+        self.bump_meta("1.4.3")
+        self.assertWarning(warning)
+        # So does the release commit once it has stamped its changelog.
+        self.repo.changelog("meta/", "1.4.3", "1.4.2", "1.4.1")
+        self.assertWarning(warning)
+        # The bump after it finds the inputs a second release behind: the refresh from 1.4.3 was skipped.
+        self.bump_meta("1.4.4")
+        err = self.assertFindings(
+            'meta/tool/release/runtime.py:1: constant VERSION = "1.4.2": pins demo-meta 1.4.2, older than 1.4.3, '
+            "the release before its version 1.4.4 in this tree (meta/CHANGELOG.md)",
+            "asset demo-gateway-1.4.2: pins meta 1.4.2, older than 1.4.3, the release before its version 1.4.4")
+        self.assertNotIn("WARNING", err)
+        # The refresh moves every input: one left behind is refused.
+        self.runtime("1.4.3")
+        self.assertFindings("asset demo-gateway-1.4.2: pins meta 1.4.2, not 1.4.3, the release of meta the "
                             "published release inputs select")
+        self.inputs("1.4.3")
+        self.assertWarning("WARNING: 3 published release input pin(s) name meta 1.4.3", "older than 1.4.4 in this tree")
+        # After the publication of 1.4.4 the inputs name the version in the tree again.
+        self.runtime("1.4.4")
         self.inputs("1.4.4")
         self.assertNoWarning()
 
@@ -1175,8 +1304,8 @@ class PublishedInputTests(GuardTest):
         self.repo.allow(path="meta/tool/**", reason="Fixtures and tests of the tool.")
         self.inputs("1.4.3")
         self.assertFindings("asset demo-gateway-1.4.3: pins meta 1.4.3, above its version 1.4.2 in this tree")
-        self.inputs("1.4.0")
-        self.assertWarning("WARNING: 2 published release input pin(s) name meta 1.4.0")
+        self.inputs("1.4.1")
+        self.assertWarning("WARNING: 2 published release input pin(s) name meta 1.4.1")
 
     def test_a_published_path_with_a_match_that_applies_to_no_pin_is_stale(self):
         self.repo.config["published_release_inputs"]["paths"].append(
@@ -1323,6 +1452,21 @@ class ConfiguredEntryTests(GuardTest):
                 self.assertNotIn(" not 1.4.1", err)
                 added.unlink()
 
+    def test_every_product_of_this_repository_has_a_changelog_that_stamps_the_release_before_its_version(self):
+        # The rule for inputs that are a second release behind reads these files. A changelog that
+        # moved, or another form of its release headings, would fail a version bump on inputs that
+        # are one release behind; it fails here first.
+        root = SCRIPTS.parent
+        tracked = pins.tracked_files(root)
+        inventory = pins.Inventory(root, self.configured(), tracked)
+        history = pins.ReleaseHistory(root, inventory, tracked)
+        self.assertEqual(set(history.changelogs), set(inventory.product_roots))
+        self.assertTrue(history.changelogs)
+        for product, path in sorted(history.changelogs.items()):
+            with self.subTest(product=product):
+                version = inventory.packages[("product", product)].version
+                self.assertIsNotNone(history.before(product, version), f"{path} stamps no release before {version}")
+
 
 class CommandTests(unittest.TestCase):
     def test_the_command_reports_its_exit_codes(self):
@@ -1375,6 +1519,23 @@ class CommandTests(unittest.TestCase):
                 self.assertIn(sentence, text)
         # A waiting hold makes no pin a non-finding: the text does not say it does.
         self.assertNotIn("are no findings yet", text)
+
+    def test_the_help_says_how_far_behind_a_published_input_may_be(self):
+        text = self.help_text()
+        for sentence in (
+                "a selected release older than the version in this tree is a warning (one line per product with the "
+                "number of pins and the release), and the exit code stays 0, while it is no older than the release "
+                "before that version",
+                "a selected release older than the release before the version in this tree fails the check",
+                "The release before a version is the newest release below it that the product's own changelog "
+                "stamps (`## [X.Y.Z] - YYYY-MM-DD` in `<root>/CHANGELOG.md`, the root from ci/products.json); no "
+                "network and no tag is read.",
+                "Where that changelog is missing, or stamps no release below the version, nothing says how far "
+                "behind an older input is, and it fails the check."):
+            with self.subTest(sentence=sentence):
+                self.assertIn(sentence, text)
+        # An older input is no longer a warning whatever its release.
+        self.assertNotIn("the exit code stays 0: a version bump does not fail", text)
 
 
 if __name__ == "__main__":

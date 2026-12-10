@@ -151,7 +151,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   unpacked over one does not start and leaves its state as it is. To move
   to 0.9.22, install the new package as a new team. Custom applications
   keep their own runtime selection, and the published Forge 0.3.1 package
-  is as it was.
+  is as it was: a Forge package is cut from a commit whose Meta SDK is
+  unchanged since the guide's Meta release, and none is cut with this
+  change.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Fixed), which changes what
   a gateway answers for such a holder. A shared member named so in the realm

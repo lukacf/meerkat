@@ -140,6 +140,10 @@ them.
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
 
+- Generated TLA `OperationSource` samples now include optional `realm_id`
+  and `job_id` fields used by recovery helpers, preserving existing sample
+  order and counts.
+
 - Canonical TLC exclusivity checks evaluate proved guard prefixes before
   unrelated bindings and order independent inputs by first guard use. The
   compiler stays private to `xtask`; digest manifests and drift checks guard

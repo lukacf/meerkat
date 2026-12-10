@@ -987,21 +987,33 @@ fn cargo_diagnostic_workflow_preserves_the_full_gate_set() {
         }),
         "cargo.yml's machine-verify job runs the lane's machine-verify part, not the whole lane"
     );
-    assert_eq!(
-        machine_verify
-            .get("timeout-minutes")
-            .and_then(serde_json::Value::as_u64),
-        Some(90),
-        "cargo.yml's machine-verify job has nightly.yml's limit for the same step"
-    );
-    assert_eq!(
-        machine_verify
-            .get("env")
-            .and_then(|env| env.get("TLC_RUN_CAP_SECS"))
-            .and_then(serde_json::Value::as_str),
-        Some("1800"),
-        "cargo.yml's machine-verify job has nightly.yml's per-run TLC cap for the same sweep"
-    );
+    // The limit and the per-run cap are nightly.yml's: both jobs are read
+    // here, so a change of one workflow without the other fails. 120 minutes
+    // and 2400 s are sized for the slower kind of hosted runner (the
+    // readings are in nightly.yml's job).
+    let nightly = read_workflow(&workflow_yml_path("nightly.yml"));
+    let nightly_machine_verify = nightly
+        .pointer("/jobs/machine-verify")
+        .and_then(serde_json::Value::as_object)
+        .expect("nightly.yml's machine-verify job");
+    for (workflow, job) in [
+        ("cargo.yml", machine_verify),
+        ("nightly.yml", nightly_machine_verify),
+    ] {
+        assert_eq!(
+            job.get("timeout-minutes")
+                .and_then(serde_json::Value::as_u64),
+            Some(120),
+            "{workflow}'s machine-verify job has the limit of the sweep's step, the same in cargo.yml and nightly.yml"
+        );
+        assert_eq!(
+            job.get("env")
+                .and_then(|env| env.get("TLC_RUN_CAP_SECS"))
+                .and_then(serde_json::Value::as_str),
+            Some("2400"),
+            "{workflow}'s machine-verify job has the sweep's per-run TLC cap, the same in cargo.yml and nightly.yml"
+        );
+    }
 
     // The lane's audit shards run one per job, as ci.yml's tlc-audits job
     // runs them, from a matrix the changes job reads out of the lane script.
@@ -1218,18 +1230,21 @@ fn nightly_covers_the_deferred_heavy_lanes() {
         .collect();
     // Together with the per-push cargo lane this must cover the complete
     // `make ci` target set — these are the targets deliberately moved off
-    // the hot path, not dropped. Each is a whole step command.
+    // the hot path, not dropped. Each is a whole step command. Three lanes
+    // whose build took a hosted runner's memory, and the runner with it, run
+    // through scripts/run-memory-limited: its label, then the lane's own
+    // command, which the script runs unchanged inside a memory limit.
     for lane in [
-        "make lint",
+        "bash scripts/run-memory-limited \"Clippy\" make lint",
         "make lint-feature-matrix",
         "make test-feature-matrix",
         "make test-minimal",
         "make test-surface-modularity",
         "make e2e-system",
         "make test-sdk-web",
-        "make check-rust-release-packaging",
+        "bash scripts/run-memory-limited \"Release packaging\" make check-rust-release-packaging",
         // Moved off the PR hot path by the Cargo-only PR CI.
-        "make test-unit",
+        "bash scripts/run-memory-limited \"Workspace unit tests\" make test-unit",
         // `make test-int` as rows: its one build of every test harness no
         // longer fits a hosted runner's disk, so the rows job runs the
         // same selection a few harnesses at a time, each row as this whole
@@ -1380,7 +1395,7 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
             19.25 + 100.0 + 100.0 + 75.0 + 75.0 + 75.0 + 100.0 + 50.0 + 50.0 + 25.0,
         ),
         ("workgraph", 100, 1, 889.06 + 300.0 + 90.0),
-        ("session_document", 80, 1, 709.41 + 145.0 + 10.0),
+        ("session_document", 80, 1, 709.41 + 145.0 + 10.0 + 15.0),
         ("remaining", 135, 25, 2012.59 + 10.0 + 15.0),
     ];
     assert_eq!(groups.len(), expected.len());
@@ -1692,6 +1707,7 @@ if failure and failure in line:
         .expect("groups");
     let mut semantic_calls = 0;
     let mut structural_enum_calls = 0;
+    let mut operation_source_calls = 0;
     let mut guard_permutation_exports = 0;
     let mut guard_permutation_drivers = 0;
     let mut guard_prefix_exports = 0;
@@ -1731,6 +1747,11 @@ if failure and failure in line:
             .count();
         assert_eq!(structural_enums, usize::from(name == "session_document"));
         structural_enum_calls += structural_enums;
+        let operation_sources = calls
+            .matches("--test operation_source_domains operation_source_domains_validate_complete_records_and_reject_field_erasure")
+            .count();
+        assert_eq!(operation_sources, usize::from(name == "session_document"));
+        operation_source_calls += operation_sources;
         let guard_exports = calls.matches("--lib guard_prefix_controls::").count();
         let guard_drivers = calls
             .matches("python verify-exclusivity-guard-prefix.py --suite guard-prefix ")
@@ -1861,6 +1882,7 @@ if failure and failure in line:
     assert_eq!(submit_rejection_calls, 1);
     assert_eq!(finite_approval_calls, 1);
     assert_eq!(structural_enum_calls, 1);
+    assert_eq!(operation_source_calls, 1);
     assert_eq!(
         (
             guard_prefix_exports,
@@ -1875,7 +1897,7 @@ if failure and failure in line:
     );
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 18);
+    assert_eq!(all.matches("nextest run").count(), 19);
     for marker in [
         "--lib guard_prefix_controls::",
         "--lib guard_permutation_controls::",
@@ -1934,8 +1956,12 @@ if failure and failure in line:
     assert!(!run("workgraph", "", true).contains("nextest run"));
     let failed = run("session_document", "artifacts_semantic_model", false);
     assert!(!failed.contains("structural_enum_domains"));
+    assert!(!failed.contains("operation_source_domains"));
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     let failed = run("session_document", "structural_enum_domains", false);
+    assert!(!failed.contains("operation_source_domains"));
+    assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
+    let failed = run("session_document", "operation_source_domains", false);
     assert!(!failed.contains("exclusivity_tlc_oom_is_a_visible_failure"));
     assert!(!failed.contains("--lib guard_prefix_controls::"));
     run(

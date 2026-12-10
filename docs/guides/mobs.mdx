@@ -4605,24 +4605,35 @@ handler. What follows from it:
   `order_not_found`, exactly as an order that does not exist. The WorkGraph
   item tools and the other order tools (`workgraph_order_offer`, `withdraw`,
   `close`, `sever` and `list`) have no request on this lane.
-- **Mixed versions.** A controlling host of an earlier release does not know
-  the four requests and answers each `unsupported`; nothing runs. A member
-  host of an earlier release never states the capability, so no member of a
-  named profile is placed on it.
+- **Mixed versions.** A member host of an earlier release never states the
+  capability, so no member of a named profile is placed on it. A controlling
+  host of an earlier release names no profile and gives no member the tools;
+  it does not know the four requests and answers each `unsupported`, with
+  nothing run.
+- **Before a host of either side goes back to an earlier release,** retire
+  the placed members that were given the tools, while their host can be
+  reached. Each host keeps such a member's spec in the member's stored
+  spawn record, and an earlier release refuses a spec that states the
+  tools: a member host whose store holds such a record does not start, and
+  a controlling host does not resume that mob. The retirement removes the
+  record on both hosts. A member host of an earlier release that holds no
+  such record starts; it cannot decode a command that carries such a spec
+  and answers it `unsupported`. The host's own declaration is recorded
+  apart from the members and has steps of its own before a rollback: see
+  `--member-work-orders` in the [CLI reference](/cli/commands).
 - **A member host keeps the option while it holds such a member.** Retire a
   member that was given the tools before its host is started without the
-  option for good, or taken back to an earlier release. The controlling
-  host keeps the host's declaration as it was recorded: while the host no
-  longer states it, every status poll of that host records a capability
-  violation that names `member_work_orders`, the hosts list shows the host
-  `unreachable` with the reason `host_capability_contract_violation` (a
-  bind or a supervisor rotation is refused for the same reason, see
-  `--member-work-orders` in the [CLI reference](/cli/commands)), and the
-  retire still works. A revival of that member is refused by its host (a
-  host of an earlier release cannot decode the command and answers it
-  `unsupported`). The refusal breaks that member alone: it reads `broken`
-  with the refusal as its error, it is not tried again, and the mob runs
-  on. Retire it, and spawn it again once its host states the option.
+  option for good. The controlling host keeps the host's declaration as it
+  was recorded: while the host no longer states it, every status poll of
+  that host records a capability violation that names `member_work_orders`,
+  the hosts list shows the host `unreachable` with the reason
+  `host_capability_contract_violation` (a bind or a supervisor rotation is
+  refused for the same reason, see `--member-work-orders` in the
+  [CLI reference](/cli/commands)), and the retire still works. A revival of
+  that member is refused by its host. The refusal breaks that member alone:
+  it reads `broken` with the refusal as its error, it is not tried again,
+  and the mob runs on. Retire it, and spawn it again once its host states
+  the option.
 
 ## External Members
 

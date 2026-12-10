@@ -97,7 +97,10 @@ them.
   the new one (`work_orders: false`), and a pattern that names every field
   needs the new one or `..`. The member is written only when it is `true`,
   so a spec that does not carry it serializes to the bytes, and to the
-  digest, it had before, and a stored spec without it reads as `false`.
+  digest, it had before, and a stored spec without it reads as `false`. An
+  earlier release refuses a spec that carries the member, as it refuses
+  every member it does not know, in a command and in a stored record (see
+  Added for what to do before a host goes back to an earlier release).
 
 - **Rust hosts matching `MaterializeDecompileError` exhaustively:**
   `meerkat_mob::runtime::host_materialize::MaterializeDecompileError` gains
@@ -279,7 +282,11 @@ them.
   build ends with when no namespace grant is issued for its WorkGraph tools.
   A placed member has the four tools' descriptions and is not given the
   `work-orders` guidance text, which is matched to a build that composes
-  the eight tools it names. See
+  the eight tools it names. Before a host of either side goes back to an
+  earlier release, retire the placed members that were given the tools: an
+  earlier release does not read their stored spawn record, so a member host
+  that holds one does not start and a controlling host does not resume that
+  mob. The retirement removes the record on both hosts. See
   [Work order tools for a placed member](docs/guides/mobs.mdx#work-order-tools-for-a-placed-member-rust-hosts)
   and Breaking for the three Rust types that grow.
 

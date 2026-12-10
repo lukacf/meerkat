@@ -18797,89 +18797,104 @@ mod tests {
                 .expect("the other holder stores its record");
         }
 
-        /// A lost refresh race. Two holders share one stored sign-in, and a
-        /// refresh token serves once: the holder whose grant arrives second
-        /// is refused with `bad_refresh_token`, here under a success status,
-        /// and the other holder stores the pair it was granted. The account
-        /// is the holder that lost, and the other holder's record reaches
-        /// the store after the refusal. The turn that met the refusal fails:
-        /// the store held nothing newer then. The next request is served
-        /// from the record the other holder stored: no new sign-in is asked
-        /// where the store holds a later one, and the refused refresh token
-        /// is not sent again.
+        /// A lost refresh race. Two holders share one stored sign-in and do
+        /// not share its refresh lock, and a refresh token serves once: the
+        /// holder whose grant arrives second is refused with
+        /// `bad_refresh_token`, under an error status or under a success
+        /// status, and the other holder stores the pair it was granted. The
+        /// account is the holder that lost, and the other holder's record
+        /// reaches the store after the refusal. The turn that met the
+        /// refusal fails: the store held nothing newer then. The next
+        /// request is served from the record the other holder stored: no new
+        /// sign-in is asked where the store holds a later one, and the
+        /// refused refresh token is not sent again.
         #[tokio::test]
         async fn the_holder_that_lost_a_refresh_race_is_served_from_the_other_holders_record() {
-            let clock = TestClock::new();
-            let token_url =
+            let refusing_with_a_success_status =
                 spawn_endpoint_refusing_with_a_success_status("bad_refresh_token").await;
-            let transport = SourceRefreshTransport::new(
-                first_derived_token(&clock)
-                    .into_iter()
-                    .chain(second_derived_token(&clock, SOURCE_DUE)),
-                [ScriptedGrant::SentTo(token_url)],
-            );
-            let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
+            for (case, grant) in [
+                (
+                    "an error status",
+                    ScriptedGrant::Answered(400, Some("bad_refresh_token")),
+                ),
+                (
+                    "a success status",
+                    ScriptedGrant::SentTo(refusing_with_a_success_status),
+                ),
+            ] {
+                let clock = TestClock::new();
+                let transport = SourceRefreshTransport::new(
+                    first_derived_token(&clock)
+                        .into_iter()
+                        .chain(second_derived_token(&clock, SOURCE_DUE)),
+                    [grant],
+                );
+                let (account, session) = session_on_an_expiring_sign_in(&transport, &clock).await;
 
-            clock.set(SOURCE_DUE);
-            let refused = session.turn().await;
-            let phase_after_the_refusal = account.source_phase();
-            another_holder_stores_its_refreshed_sign_in(
-                account
-                    .env
-                    .provider_auth_persistence()
-                    .expect("test persistence")
-                    .clone(),
-                account_identity(),
-                clock.at(SOURCE_DUE + 28_800),
-            )
-            .await;
-            let next = session.turn().await;
-            eprintln!(
-                "LOST-RACE [the other holder's record is stored after the refusal] the turn \
-                 that met the refusal: {refused:?}; the lease then: \
-                 {phase_after_the_refusal:?}; the next request: {next:?}; the lease then: {:?}; \
-                 grants asked: {}; bearers: {:?}; exchanges sent with: {:?}",
-                account.source_phase(),
-                transport.grants_asked(),
-                session.bearers(),
-                transport.exchanged_github_tokens(),
-            );
+                clock.set(SOURCE_DUE);
+                let refused = session.turn().await;
+                let phase_after_the_refusal = account.source_phase();
+                another_holder_stores_its_refreshed_sign_in(
+                    account
+                        .env
+                        .provider_auth_persistence()
+                        .expect("test persistence")
+                        .clone(),
+                    account_identity(),
+                    clock.at(SOURCE_DUE + 28_800),
+                )
+                .await;
+                let next = session.turn().await;
+                eprintln!(
+                    "LOST-RACE [{case}; the other holder's record is stored after the \
+                     refusal] the turn that met the refusal: {refused:?}; the lease then: \
+                     {phase_after_the_refusal:?}; the next request: {next:?}; the lease then: \
+                     {:?}; grants asked: {}; bearers: {:?}; exchanges sent with: {:?}",
+                    account.source_phase(),
+                    transport.grants_asked(),
+                    session.bearers(),
+                    transport.exchanged_github_tokens(),
+                );
 
-            let [Err(error)] = refused.as_slice() else {
-                panic!("control: the turn that met the refusal fails once: {refused:?}");
-            };
-            assert!(
-                matches!(
-                    error.failure_reason(),
-                    meerkat_core::error::LlmFailureReason::AuthError
-                ) && !retried(error),
-                "control: the turn that met the refusal fails as an auth failure that is not \
-                 retried: {error:?}"
-            );
-            assert!(
-                next.is_empty(),
-                "the next request is served from the record the other holder stored: {next:?}"
-            );
-            assert_eq!(
-                transport.exchanged_github_tokens(),
-                ["github-source-two", OTHER_HOLDERS_TOKEN],
-                "the exchange is sent with the other holder's GitHub token"
-            );
-            assert_eq!(
-                session.bearers(),
-                ["Bearer derived-one", "Bearer derived-two"],
-                "the request is signed with the token derived from that record"
-            );
-            assert_eq!(
-                transport.grants_asked(),
-                1,
-                "the refused refresh token is not sent again"
-            );
-            assert_eq!(
-                account.source_phase(),
-                Some(meerkat_core::handles::AuthLeasePhase::Valid),
-                "the lease holds the other holder's record"
-            );
+                let [Err(error)] = refused.as_slice() else {
+                    panic!(
+                        "{case}, control: the turn that met the refusal fails once: {refused:?}"
+                    );
+                };
+                assert!(
+                    matches!(
+                        error.failure_reason(),
+                        meerkat_core::error::LlmFailureReason::AuthError
+                    ) && !retried(error),
+                    "{case}, control: the turn that met the refusal fails as an auth failure \
+                     that is not retried: {error:?}"
+                );
+                assert!(
+                    next.is_empty(),
+                    "{case}: the next request is served from the record the other holder \
+                     stored: {next:?}"
+                );
+                assert_eq!(
+                    transport.exchanged_github_tokens(),
+                    ["github-source-two", OTHER_HOLDERS_TOKEN],
+                    "{case}: the exchange is sent with the other holder's GitHub token"
+                );
+                assert_eq!(
+                    session.bearers(),
+                    ["Bearer derived-one", "Bearer derived-two"],
+                    "{case}: the request is signed with the token derived from that record"
+                );
+                assert_eq!(
+                    transport.grants_asked(),
+                    1,
+                    "{case}: the refused refresh token is not sent again"
+                );
+                assert_eq!(
+                    account.source_phase(),
+                    Some(meerkat_core::handles::AuthLeasePhase::Valid),
+                    "{case}: the lease holds the other holder's record"
+                );
+            }
         }
 
         /// Control. A refresh that fails with no observation of the endpoint

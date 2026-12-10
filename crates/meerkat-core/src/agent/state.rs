@@ -5190,13 +5190,15 @@ where
                     // they weigh. The request of this boundary was composed
                     // from that projection and measured it, so the check
                     // takes those measures while the session still projects
-                    // the same boundary, and makes no second projection. A
-                    // session that changed in between (a refused model
-                    // operation appends a notice, a fallback installs
-                    // another session), or a check with no composition
-                    // before it, projects here as before. The projection
-                    // itself is needed only by a check that compacts, which
-                    // makes it below.
+                    // the same boundary, and makes no second projection.
+                    // Between the composition and this check one thing
+                    // writes the session: a refused model operation appends
+                    // its notice. The check then projects here as before.
+                    // So does a check that finds no measures: the retry
+                    // loop's, which runs after the boundary's check took
+                    // them, and so after any fallback that installed
+                    // another session. The projection itself is needed only
+                    // by a check that compacts, which makes it below.
                     let (boundary_measures, model_messages) = match composed_boundary_measures
                         .and_then(|composed| composed.for_session(&self.session))
                     {
@@ -5213,6 +5215,10 @@ where
                             )
                         }
                     };
+                    // What the model's view is made from as the check begins,
+                    // for the comparison a check that compacts makes below.
+                    #[cfg(test)]
+                    let boundary_at_check_start = self.session.model_boundary_inputs();
                     let last_guarded_boundary = [
                         self.compaction_cadence.last_compaction_boundary_index,
                         self.compaction_cadence
@@ -5357,13 +5363,23 @@ where
                         // The model's view of the transcript as this check
                         // found it, which the summary is written from. A
                         // check that took the composition's measures makes
-                        // it here: no row changed since the check began, and
-                        // it stands before everything below that changes
-                        // one (the media externalization does), where the
+                        // it here: nothing the projection reads changed
+                        // since the check began (test builds compare), and
+                        // it stands before everything below that changes a
+                        // row (the media externalization does), where the
                         // check's own projection stood.
                         let model_messages = match model_messages {
                             Some(model_messages) => model_messages,
-                            None => self.session.messages_for_model_boundary()?,
+                            None => {
+                                #[cfg(test)]
+                                assert_eq!(
+                                    self.session.model_boundary_inputs(),
+                                    boundary_at_check_start,
+                                    "a compaction check changed what the model's view is made \
+                                     from before it projected the transcript it summarizes"
+                                );
+                                self.session.messages_for_model_boundary()?
+                            }
                         };
                         self.tool_application_observations.invalidate();
                         let rollback_state = crate::agent::CompactionRollbackState {
@@ -46133,6 +46149,109 @@ mod tests {
                     );
                     assert_completed_without_failure(&mut rx);
                 }
+            }
+        }
+
+        /// A refused model operation writes its notice into the session after
+        /// the request of that boundary was composed and before the
+        /// compaction check parked at the boundary runs. It is the one writer
+        /// of the session between the two. The check then stands on rows the
+        /// composition never measured, so it reads the measures of the
+        /// model's view of the session with the notice: the request the
+        /// retained controller receives is that view.
+        #[cfg(feature = "workspace-tests")]
+        #[tokio::test]
+        async fn a_compaction_check_after_a_refused_model_operation_measures_the_notice_too() {
+            for boundary in [RefusalBoundary::Prepare, RefusalBoundary::Pressure] {
+                let alternate = Arc::new(RefusedAlternate {
+                    boundary,
+                    kind: OperationRefusalKind::Denied,
+                    unavailable: false,
+                    preparations: AtomicUsize::new(0),
+                    attempts: AtomicUsize::new(0),
+                    ids: Mutex::new(Vec::new()),
+                });
+                let controller = Arc::new(FixtureClient {
+                    requests: Mutex::new(Vec::new()),
+                    tool_first: false,
+                    authorizations: Mutex::new(Vec::new()),
+                    hosted_default: true,
+                });
+                let policy = Arc::new(FixturePolicy {
+                    hosted_denials: AtomicUsize::new(0),
+                    compaction_denials: AtomicUsize::new(0),
+                });
+                let compactor = Arc::new(TrackingCompactor::new(None));
+                let mut agent =
+                    with_test_turn_state_handle(AgentBuilder::new().model("alternate-model"))
+                        .compactor(compactor.clone())
+                        .build_standalone(
+                            alternate.clone(),
+                            Arc::new(IndeterminateDispatcher),
+                            Arc::new(NoopStore),
+                        )
+                        .await;
+                let (tx, mut rx) = mpsc::channel(128);
+                agent
+                    .run_with_events_and_work_authorization(
+                        "attempt the requested action".to_string().into(),
+                        vec![],
+                        vec![],
+                        None,
+                        tx,
+                        Some(work(policy, controller.clone())),
+                    )
+                    .await
+                    .expect("the refusal returns to the retained controller");
+                assert_completed_without_failure(&mut rx);
+                assert_eq!(
+                    alternate.preparations.load(Ordering::Relaxed),
+                    1,
+                    "{boundary:?}: the session's model was asked once and refused"
+                );
+
+                let requests = controller.requests.lock().unwrap();
+                assert_eq!(
+                    requests.len(),
+                    1,
+                    "{boundary:?}: the controller answers the one request"
+                );
+                let view = &requests[0];
+                assert!(
+                    matches!(view.last(), Some(Message::SystemNotice(_)))
+                        && serde_json::to_string(view)
+                            .unwrap()
+                            .contains("operation_refused"),
+                    "{boundary:?}: the request ends with the refusal's notice"
+                );
+                assert_eq!(
+                    view.as_slice(),
+                    &agent.session().messages()[..view.len()],
+                    "{boundary:?}: the request is the session's rows up to the notice"
+                );
+
+                let checks = compactor.seen_contexts();
+                assert_eq!(
+                    checks.len(),
+                    1,
+                    "{boundary:?}: the run's one boundary is checked once"
+                );
+                assert_eq!(
+                    checks[0].message_count,
+                    view.len(),
+                    "{boundary:?}: the check counts the notice among the rows"
+                );
+                assert_eq!(
+                    checks[0].estimated_history_tokens,
+                    crate::agent::compact::estimate_tokens(view).unwrap(),
+                    "{boundary:?}: the check reads the token estimate of the rows with the notice"
+                );
+                assert_eq!(
+                    checks[0].estimated_request_bytes,
+                    crate::agent::compact::estimate_request_bytes(view).unwrap(),
+                    "{boundary:?}: the check reads the request size estimate of the rows with \
+                     the notice"
+                );
             }
         }
 

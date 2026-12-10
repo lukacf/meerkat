@@ -489,8 +489,8 @@ fn walk(rows: &[Message]) -> Vec<ToolApplicationObservation> {
 /// A model call that calls no tool, with a compaction check at its
 /// boundary, projects the transcript once and copies each row once: the
 /// check reads the measures of the projection the request was composed
-/// from. The observations are walked once per transcript they are published
-/// from: at the run's start and before the call.
+/// from. The observations are walked once, at the run's start: the
+/// publication before the call finds the rows that walk read.
 #[tokio::test]
 async fn a_model_call_projects_and_copies_its_transcript_once() {
     let mut rig = Rig::on(session_with_history(12)).await;
@@ -525,10 +525,9 @@ async fn a_model_call_projects_and_copies_its_transcript_once() {
         passes.estimates.rows <= 2 * once.rows,
         "one model call measures its transcript at most twice; all passes: {passes:?}"
     );
-    assert!(
-        passes.walks.passes <= 2,
-        "the observations are walked once per transcript they are published from; \
-         all passes: {passes:?}"
+    assert_eq!(
+        passes.walks.passes, 1,
+        "the observations are walked once, at the run's start; all passes: {passes:?}"
     );
     assert!(
         rig.agent.composed_boundary_measures.is_none(),
@@ -620,8 +619,8 @@ async fn a_runs_end_clears_the_measures_no_check_took() {
 }
 
 /// Every model call of a tool loop projects the transcript once and copies
-/// each row once, and the observations are walked at most once per model
-/// call and once more for the run's start.
+/// each row once. The observations are walked once at the run's start and
+/// once after each tool round's results, which is once per model call.
 #[tokio::test]
 async fn each_model_call_of_a_tool_loop_projects_its_transcript_once() {
     let mut rig = Rig::on(session_with_history(12)).await;
@@ -649,10 +648,11 @@ async fn each_model_call_of_a_tool_loop_projects_its_transcript_once() {
         passes.estimates.rows <= 2 * once.rows,
         "each model call measures its transcript at most twice; all passes: {passes:?}"
     );
-    assert!(
-        passes.walks.passes <= requests.len() as u64 + 1,
-        "the observations are walked once per transcript they are published from; \
-         all passes: {passes:?}"
+    assert_eq!(
+        passes.walks.passes,
+        requests.len() as u64,
+        "the observations are walked once at the run's start and once after each tool \
+         round's results; all passes: {passes:?}"
     );
     assert!(
         rig.agent.composed_boundary_measures.is_none(),

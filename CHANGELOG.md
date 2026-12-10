@@ -99,8 +99,8 @@ them.
   copies each row once; and the observations are walked once per transcript
   they are published from, and not again while the transcript is unchanged.
   For one model call with a compaction check that is one copy of every row
-  where there were four, and at most two walks of the observations where
-  there were four. The request sent to the model, the measures a
+  where there were four, and one walk of the observations where there were
+  four. The request sent to the model, the measures a
   `Compactor` is given and the observations a host reads are the same byte
   for byte, and no public type or signature changes.
 

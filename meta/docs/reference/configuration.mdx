@@ -2076,7 +2076,12 @@ It has up to seven days after the deadline to resolve a bare name. In 0.9.21
 that wake stayed owed. For those mobs a bare name and the id of a member
 owner key are both resolved among the members of the mob that can hold work
 themselves: a member private to a person holds none, and is not woken as a
-holder. A candidate gateway runs no schedule host, so it
+holder. A claim that names the holder by the session owner key of a member's
+session is judged as that member: the gateway reads whose session it is from
+its stored record of the session, so a member private to a person is not
+woken as a holder by the key of its session either, and a shared member is
+woken in the session it is in when the wake arrives. A session that is no
+member's is woken as a session. A candidate gateway runs no schedule host, so it
 neither delivers nor expires these wakes. The member the claim names is woken, not
 the member that made the call. A holder the gateway cannot wake takes no
 turn.

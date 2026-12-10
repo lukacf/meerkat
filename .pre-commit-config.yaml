@@ -356,7 +356,7 @@ repos:
         entry: scripts/test_release_stamp_sdk_binary_digests.py
         language: script
         pass_filenames: false
-        files: ^(scripts/(release-stamp-sdk-binary-digests|release-await-binary-manifest|test_release_stamp_sdk_binary_digests\.py|verify-release-assets\.py)|sdks/python/meerkat/(_rkat_rpc_digests|_release_archive|client)\.py|sdks/typescript/src/(rkat-rpc-digests|release-archive|client)\.ts|sdks/test-fixtures/release-archives/.*)$
+        files: ^(scripts/(release-stamp-sdk-binary-digests|release-await-binary-manifest|check-release-archive-shape|release-pack-archive|test_release_stamp_sdk_binary_digests\.py|verify-release-assets\.py)|sdks/python/meerkat/(_rkat_rpc_digests|_release_archive|client)\.py|sdks/typescript/src/(rkat-rpc-digests|release-archive|client)\.ts|sdks/test-fixtures/release-archives/.*|\.github/workflows/release\.yml)$
         stages: [pre-push]
 
       - id: gcp-buildbuddy-workflow-gate-contract

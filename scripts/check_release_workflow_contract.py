@@ -4960,6 +4960,201 @@ def check_binary_registrations(text: str) -> list[str]:
     return violations
 
 
+ARCHIVE_SHAPE_SCRIPT = "scripts/check-release-archive-shape"
+ARCHIVE_PACK_SCRIPT = "scripts/release-pack-archive"
+WINDOWS_CROSS_JOB = "build_binaries_windows_cross"
+WINDOWS_CROSS_ACTION = ".github/actions/build-windows-cross/action.yml"
+# Build jobs whose packing step can run on a macOS runner (one by its
+# matrix, one always).
+MACOS_PACKING_JOBS = ("build_binaries", HOSTED_MACOS_X86_JOB)
+# A line that writes an archive: tar creating one (a short option cluster
+# with `c`, or `--create`), zip, 7z adding, Python's zipfile, or the packing
+# script.
+TAR_CREATES = re.compile(r"(?<![\w./-])tar\s+(?:\S+\s+)*?(?:-(?!-)[A-Za-z]*c[A-Za-z]*(?=\s|$)|--create\b)")
+ARCHIVE_WRITERS = re.compile(
+    r"(?<![\w./-])zip\s+-|(?<![\w./-])7z\s+a\b|zipfile\.ZipFile\(|" + re.escape(ARCHIVE_PACK_SCRIPT.split("/")[-1])
+)
+ARCHIVE_CONSUMERS = ("actions/attest-build-provenance", "actions/upload-artifact")
+
+
+def _writes_archive(line: str) -> bool:
+    code = line.split("#", 1)[0] if line.lstrip().startswith("#") else line
+    return bool(TAR_CREATES.search(code) or ARCHIVE_WRITERS.search(code))
+
+
+def _shape_check_faults(lines: list[str], where: str) -> list[str]:
+    """What is wrong with one packing script's lines: every line that writes
+    an archive must be followed by the shape check, with no loop ending in
+    between (a check after the loop that packs reads one archive, not each),
+    and none may follow the last check. A line that only names the script
+    (a comment, an `env` entry) runs nothing and is no check."""
+    script = ARCHIVE_SHAPE_SCRIPT.split("/")[-1]
+    writers = [index for index, line in enumerate(lines) if _writes_archive(line)]
+    checks = [
+        index
+        for index, line in enumerate(lines)
+        if (script in line or "${SHAPE_CHECK}" in line)
+        and not line.lstrip().startswith("#")
+        and not re.match(r"\s*[A-Za-z_][A-Za-z0-9_]*:\s", line)
+    ]
+    if not writers:
+        return [f"{where} packs no archive"]
+    if not checks:
+        return [f"{where} does not run `{ARCHIVE_SHAPE_SCRIPT}` on each archive after it is packed"]
+    if max(writers) > max(checks):
+        return [f"{where} writes an archive after `{ARCHIVE_SHAPE_SCRIPT}` has read it"]
+    for writer in writers:
+        check = min(index for index in checks if index > writer)
+        if any(re.match(r"\s*done\b", line) for line in lines[writer + 1 : check]):
+            return [
+                f"{where} runs `{ARCHIVE_SHAPE_SCRIPT}` after the loop that packs has ended, "
+                "so not on each archive"
+            ]
+    return []
+
+
+# The path a release job gives its checkout of the workflow's own commit,
+# which it runs its checks from; most jobs make that checkout sparse.
+TOOLING_CHECKOUT = ".release-tooling"
+ARCHIVE_SHAPE_READER = re.compile(r'^SDK_ARCHIVE_READER = Path\("([^"]+)"\)$', re.MULTILINE)
+
+
+def _archive_shape_reader() -> str | None:
+    """The SDK reader scripts/check-release-archive-shape loads, as the
+    script itself names it (relative to the repository root)."""
+    try:
+        source = (REPO_ROOT / ARCHIVE_SHAPE_SCRIPT).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    match = ARCHIVE_SHAPE_READER.search(source)
+    return match.group(1) if match else None
+
+
+def _tooling_checkout_faults(job: str, steps: list[Step], needed: list[str]) -> list[str]:
+    """What the job's checkout of the workflow's own commit lacks: it must
+    hold every file of `needed`, whole or by naming each in its sparse list.
+    A packing step that calls a script its sparse checkout left out fails
+    only at the release, after the build."""
+    tooling = [step for step in steps if step.nested("with").get("path") == TOOLING_CHECKOUT]
+    if len(tooling) != 1:
+        return [f"job `{job}` has {len(tooling)} checkouts at `{TOOLING_CHECKOUT}`; expected exactly one"]
+    sparse = tooling[0].nested("with").get("sparse-checkout")
+    if sparse is None:
+        return []
+    listed = sparse.split()
+    return [
+        f"job `{job}` does not check out `{path}` with its release tooling (`{TOOLING_CHECKOUT}`), "
+        "which its packing step needs"
+        for path in needed
+        if path not in listed
+    ]
+
+
+def check_archive_shape(text: str) -> list[str]:
+    """Every archive a build job packs is one the SDKs install from, and is
+    read back before it leaves the job.
+
+    A published release archive is never replaced, and the SDK packages of
+    its version pin its digest; the SDKs install only from an archive that
+    holds the one binary and nothing else. An archive with a second member or
+    an extension header (what the macOS tar writes beside a file that carries
+    an extended attribute) would be published and could never be installed.
+    So each build job runs scripts/check-release-archive-shape, which reads
+    the archive with the SDKs' own reader, on every archive right after it is
+    packed, in the packing step, before any step stamps, attests or uploads
+    it; the Windows archives are packed and checked by the local action the
+    Windows job uses. The two jobs whose packing step can run on a macOS
+    runner pack through scripts/release-pack-archive (plain ustar, no macOS
+    metadata) and with no tar command of their own. A job runs both scripts
+    from its checkout of the workflow's own commit (an asset recovery builds
+    an earlier tag's tree, which may hold neither), and that checkout holds
+    them and the SDK reader the check loads.
+    """
+    violations: list[str] = []
+    names = _job_names(text)
+    for job in BINARY_BUILD_JOBS:
+        if job not in names:
+            return [f"job `{job}` is not defined in the workflow"]
+    reader = _archive_shape_reader()
+    for job in BINARY_BUILD_JOBS:
+        steps = job_steps(job_block(text, job))
+        needed = [ARCHIVE_SHAPE_SCRIPT] + ([reader] if reader else [])
+        if job == WINDOWS_CROSS_JOB:
+            action = f"./{TOOLING_CHECKOUT}/{WINDOWS_CROSS_ACTION.rsplit('/', 1)[0]}"
+            if not any(step.fields.get("uses", "") == action for step in steps):
+                violations.append(
+                    f"job `{job}` does not pack through `{WINDOWS_CROSS_ACTION}` of the workflow's own commit "
+                    f"(`{action}`)"
+                )
+            violations.extend(_tooling_checkout_faults(job, steps, [WINDOWS_CROSS_ACTION, *needed]))
+            continue
+        packing = [
+            index for index, step in enumerate(steps) if any(_writes_archive(line) for line in step.run.splitlines())
+        ]
+        if len(packing) != 1:
+            violations.append(f"job `{job}` packs release archives in {len(packing)} steps; expected exactly one")
+            continue
+        step = steps[packing[0]]
+        lines = step.run.splitlines()
+        violations.extend(_shape_check_faults(lines, f"job `{job}` step `{step.name}`"))
+        early = [
+            other.name
+            for other in steps[: packing[0]]
+            if any(consumer in other.fields.get("uses", "") for consumer in ARCHIVE_CONSUMERS)
+        ]
+        if early:
+            violations.append(
+                f"job `{job}` attests or uploads (`{early[0]}`) before its archives are packed and checked"
+            )
+        if job in MACOS_PACKING_JOBS:
+            needed.append(ARCHIVE_PACK_SCRIPT)
+            if any(TAR_CREATES.search(line) for line in lines if not line.lstrip().startswith("#")):
+                violations.append(
+                    f"job `{job}` step `{step.name}` packs with a tar command of its own on a runner that "
+                    f"can be macOS; it must pack through `{ARCHIVE_PACK_SCRIPT}`"
+                )
+            if not any(ARCHIVE_PACK_SCRIPT.split("/")[-1] in line for line in lines):
+                violations.append(f"job `{job}` step `{step.name}` does not pack through `{ARCHIVE_PACK_SCRIPT}`")
+        for script in (ARCHIVE_SHAPE_SCRIPT, ARCHIVE_PACK_SCRIPT):
+            if any(
+                script.split("/")[-1] in line and f"{TOOLING_CHECKOUT}/{script}" not in line
+                for line in lines
+                if not line.lstrip().startswith("#")
+            ):
+                violations.append(
+                    f"job `{job}` step `{step.name}` does not run `{script}` from `{TOOLING_CHECKOUT}`, "
+                    "its checkout of the workflow's own commit"
+                )
+        violations.extend(_tooling_checkout_faults(job, steps, needed))
+    try:
+        action = (REPO_ROOT / WINDOWS_CROSS_ACTION).read_text(encoding="utf-8")
+    except OSError:
+        action = None
+    if action is None:
+        violations.append(f"`{WINDOWS_CROSS_ACTION}` is missing")
+    else:
+        lines = action.splitlines()
+        violations.extend(_shape_check_faults(lines, f"`{WINDOWS_CROSS_ACTION}`"))
+        if not any(
+            re.fullmatch(r"\s*SHAPE_CHECK:\s*\$\{\{ github\.action_path \}\}/\.\./\.\./\.\./" + re.escape(ARCHIVE_SHAPE_SCRIPT), line)
+            for line in lines
+        ):
+            violations.append(
+                f"`{WINDOWS_CROSS_ACTION}` does not take `{ARCHIVE_SHAPE_SCRIPT}` from the checkout it is loaded from"
+            )
+    for path in (ARCHIVE_SHAPE_SCRIPT, ARCHIVE_PACK_SCRIPT):
+        if not (REPO_ROOT / path).is_file():
+            violations.append(f"`{path}` is missing")
+    if (REPO_ROOT / ARCHIVE_SHAPE_SCRIPT).is_file():
+        if reader is None:
+            violations.append(
+                f"`{ARCHIVE_SHAPE_SCRIPT}` does not name the SDK reader it loads (`SDK_ARCHIVE_READER = Path(...)`)"
+            )
+        elif not (REPO_ROOT / reader).is_file():
+            violations.append(f"`{reader}`, the SDK reader `{ARCHIVE_SHAPE_SCRIPT}` loads, is missing")
+    return violations
+
+
 CHECKS: dict[str, Callable[[str], list[str]]] = {
     "semver-evidence": check_semver_evidence,
     "registry-slo": check_registry_slo,
@@ -4969,6 +5164,7 @@ CHECKS: dict[str, Callable[[str], list[str]]] = {
     "prebuild-non-inputs": check_prebuild_non_inputs,
     "buildbuddy-macos-x86": check_buildbuddy_macos_x86,
     "binary-registrations": check_binary_registrations,
+    "archive-shape": check_archive_shape,
     "release-closures": check_release_closures,
     "semver-baseline": check_semver_baseline,
     "trailing-platforms": check_trailing_platforms,

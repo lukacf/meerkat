@@ -39,6 +39,8 @@ MACOS_X86_PASS="PASS Intel macOS release binaries build on the BuildBuddy lane w
 MACOS_X86_FAIL="FAIL Intel macOS release binaries must build on the BuildBuddy lane when it is selected"
 REGISTRATIONS_PASS="PASS Every release binary is asked for its link-time registrations (capabilities, built-in skills) on a runner that runs it before it is published; the BuildBuddy lane's Linux aarch64 and macOS arm64 binaries on runners of their own, which the critical gate requires"
 REGISTRATIONS_FAIL="FAIL Every release binary must be asked for its link-time registrations (scripts/check-release-binary-registrations) on a runner that runs it before it is published"
+ARCHIVE_SHAPE_PASS="PASS Every release build job reads each archive it packs with the SDKs' own reader (scripts/check-release-archive-shape) before the archive is stamped, attested or uploaded, and the jobs that can pack on a macOS runner pack through scripts/release-pack-archive"
+ARCHIVE_SHAPE_FAIL="FAIL Every release build job must read each archive it packs with the SDKs' own reader (scripts/check-release-archive-shape) before the archive is stamped, attested or uploaded"
 CLOSURES_PASS="PASS The release binaries and the Web SDK runtime compile no package under another product's root"
 CLOSURES_FAIL="FAIL A release binary or the Web SDK runtime compiles a package under another product's root"
 BASELINE_PASS="PASS Semver baseline rustdoc builds alongside the release and gates nothing; it attaches only to a published release, never replacing an attached one"
@@ -628,6 +630,124 @@ elif name == "registrations-native-unbounded":
         "    runs-on: ${{ matrix.runs-on }}\n    timeout-minutes: 15\n",
         "    runs-on: ${{ matrix.runs-on }}\n",
     )
+elif name == "archive-shape-buildbuddy-unchecked":
+    # The BuildBuddy lane, which builds the critical archives, no longer
+    # reads back what it packed.
+    replace_once(
+        '            python3 .release-tooling/scripts/check-release-archive-shape "${archive_path}"\n',
+        "",
+    )
+elif name == "archive-shape-macos-plain-tar":
+    # The hosted Intel macOS job packs with the runner's own tar again, which
+    # on macOS can write an AppleDouble member or a pax header.
+    replace_once(
+        '          .release-tooling/scripts/release-pack-archive "dist/${artifact_name}" "$(dirname "$src")" "$(basename "$src")"\n'
+        '          python3 .release-tooling/scripts/check-release-archive-shape "dist/${artifact_name}"\n',
+        '          tar -czf "dist/${artifact_name}" -C "$(dirname "$src")" "$(basename "$src")"\n'
+        '          python3 .release-tooling/scripts/check-release-archive-shape "dist/${artifact_name}"\n',
+    )
+elif name == "archive-shape-checked-before-packing":
+    # The BuildBuddy Intel macOS job checks first and packs afterwards: what
+    # it uploads was never read.
+    replace_once(
+        '            tar -czf "${PWD}/dist/${artifact_name}" -C "${stage_dir}" "${bin}"\n'
+        "            # Read back with the SDKs' own reader before it is stamped,\n"
+        "            # attested or uploaded (see build_binaries_buildbuddy).\n"
+        '            python3 .release-tooling/scripts/check-release-archive-shape "${PWD}/dist/${artifact_name}"\n',
+        '            python3 .release-tooling/scripts/check-release-archive-shape "${PWD}/dist/${artifact_name}"\n'
+        '            tar -czf "${PWD}/dist/${artifact_name}" -C "${stage_dir}" "${bin}"\n',
+    )
+elif name == "archive-shape-packed-in-a-later-step":
+    # The matrix build job packs in its step and a later step writes the
+    # archive again, after the check and before the upload.
+    replace_once(
+        "      - name: Upload artifacts\n"
+        "        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\n"
+        "        with:\n"
+        "          name: meerkat-${{ matrix.platform.target }}-${{ matrix.platform.runs-on }}-${{ matrix.surface.bin }}\n",
+        "      - name: Pack again\n"
+        "        shell: bash\n"
+        "        run: |\n"
+        '          tar -czf "dist/again.tar.gz" -C dist .\n'
+        "\n"
+        "      - name: Upload artifacts\n"
+        "        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\n"
+        "        with:\n"
+        "          name: meerkat-${{ matrix.platform.target }}-${{ matrix.platform.runs-on }}-${{ matrix.surface.bin }}\n",
+    )
+elif name == "archive-shape-checked-after-the-loop":
+    # The matrix build job runs the check once, after the loop that packs:
+    # whatever the loop packed before its last archive is never read.
+    replace_once(
+        '            python3 .release-tooling/scripts/check-release-archive-shape "dist/${artifact_name}"\n'
+        '            echo "packaged=${bin} -> dist/${artifact_name}"\n'
+        "          done\n",
+        '            echo "packaged=${bin} -> dist/${artifact_name}"\n'
+        "          done\n"
+        '          python3 .release-tooling/scripts/check-release-archive-shape "dist/${artifact_name}"\n',
+    )
+elif name == "archive-shape-tooling-without-the-check":
+    # The BuildBuddy job's sparse checkout of the workflow's own commit
+    # leaves the check out: the packing step fails only at the release.
+    replace_once(
+        "            .github/actions/setup-buildbuddy-ci/action.yml\n"
+        "            scripts/check-release-archive-shape\n"
+        "            scripts/check-release-binary-markers\n"
+        "            scripts/check-release-binary-registrations\n",
+        "            .github/actions/setup-buildbuddy-ci/action.yml\n"
+        "            scripts/check-release-binary-markers\n"
+        "            scripts/check-release-binary-registrations\n",
+    )
+elif name == "archive-shape-tooling-without-the-reader":
+    # The matrix build job checks the script out and not the SDK reader the
+    # script loads.
+    replace_once(
+        "            scripts/release-pack-archive\n"
+        "            sdks/python/meerkat/_release_archive.py\n"
+        "          sparse-checkout-cone-mode: false\n"
+        "\n"
+        "      - uses: ./.release-tooling/.github/actions/setup-rust-ci\n"
+        "\n"
+        "      - name: Add release target\n",
+        "            scripts/release-pack-archive\n"
+        "          sparse-checkout-cone-mode: false\n"
+        "\n"
+        "      - uses: ./.release-tooling/.github/actions/setup-rust-ci\n"
+        "\n"
+        "      - name: Add release target\n",
+    )
+elif name == "archive-shape-tooling-without-the-packer":
+    # The hosted Intel macOS job's sparse checkout leaves the packing script
+    # out.
+    replace_once(
+        "            scripts/release-pack-archive\n"
+        "            sdks/python/meerkat/_release_archive.py\n"
+        "          sparse-checkout-cone-mode: false\n"
+        "\n"
+        "      - uses: ./.release-tooling/.github/actions/setup-rust-ci\n"
+        "\n"
+        "      - name: Add the Intel macOS target\n",
+        "            sdks/python/meerkat/_release_archive.py\n"
+        "          sparse-checkout-cone-mode: false\n"
+        "\n"
+        "      - uses: ./.release-tooling/.github/actions/setup-rust-ci\n"
+        "\n"
+        "      - name: Add the Intel macOS target\n",
+    )
+elif name == "archive-shape-check-from-the-release-tree":
+    # The BuildBuddy Intel macOS job runs the release tree's copy of the
+    # check: an asset recovery builds an earlier tag's tree, which has none.
+    replace_once(
+        '            python3 .release-tooling/scripts/check-release-archive-shape "${PWD}/dist/${artifact_name}"\n',
+        '            python3 scripts/check-release-archive-shape "${PWD}/dist/${artifact_name}"\n',
+    )
+elif name == "archive-shape-windows-action-from-the-release-tree":
+    # The Windows job packs through the release tree's copy of the action:
+    # an earlier tag's action does not read its archives back.
+    replace_once(
+        "        uses: ./.release-tooling/.github/actions/build-windows-cross\n",
+        "        uses: ./.github/actions/build-windows-cross\n",
+    )
 elif name == "prebuild-any-backend":
     # The request no longer checks the backend, so a GitHub-hosted prebuild
     # can race a BuildBuddy tag run (v0.9.3).
@@ -873,16 +993,19 @@ pathlib.Path(destination).write_text(text)
 PYEOF
 }
 
-# mutate_tree <name> <root>: copy the committed .github tree and the Intel
-# macOS lane's scripts under <root> and mutate one of those files; the
-# checker reads local actions, the other workflows and those scripts from
+# mutate_tree <name> <root>: copy the committed .github tree, the Intel
+# macOS lane's scripts, the two archive scripts and the SDK reader the
+# archive check loads under <root> and mutate one of those files; the
+# checker reads local actions, the other workflows and those files from
 # there (--repo-root).
 mutate_tree() {
   local name="$1"
   local root="$2"
-  mkdir -p "${root}/scripts"
+  mkdir -p "${root}/scripts" "${root}/sdks/python/meerkat"
   cp -R "${REPO_ROOT}/.github" "${root}/.github"
-  cp "${REPO_ROOT}/scripts/buildbuddy-bazel-poc" "${REPO_ROOT}/scripts/check-macos-x86-release-binary" "${root}/scripts/"
+  cp "${REPO_ROOT}/scripts/buildbuddy-bazel-poc" "${REPO_ROOT}/scripts/check-macos-x86-release-binary" \
+    "${REPO_ROOT}/scripts/check-release-archive-shape" "${REPO_ROOT}/scripts/release-pack-archive" "${root}/scripts/"
+  cp "${REPO_ROOT}/sdks/python/meerkat/_release_archive.py" "${root}/sdks/python/meerkat/"
   "$PYTHON" - "$root" "$name" <<'PYEOF'
 import pathlib
 import sys
@@ -1138,6 +1261,28 @@ elif name == "macos-x86-minimum-too-new":
         " --macos_minimum_os=11.0)\n",
         " --macos_minimum_os=13.0)\n",
     )
+elif name == "archive-shape-windows-unchecked":
+    # The local action that packs the Windows archives no longer reads them
+    # back.
+    replace_once(
+        ".github/actions/build-windows-cross/action.yml",
+        '          python3 "${SHAPE_CHECK}" "dist/${artifact_name}"\n',
+        "",
+    )
+elif name == "archive-shape-windows-checker-elsewhere":
+    # The action takes the check from the tree being built, not from the
+    # checkout the action itself is loaded from.
+    replace_once(
+        ".github/actions/build-windows-cross/action.yml",
+        "        SHAPE_CHECK: ${{ github.action_path }}/../../../scripts/check-release-archive-shape\n",
+        "        SHAPE_CHECK: scripts/check-release-archive-shape\n",
+    )
+elif name == "archive-shape-checker-missing":
+    # The workflow names a check the tree does not hold.
+    (root / "scripts/check-release-archive-shape").unlink()
+elif name == "archive-shape-reader-missing":
+    # The tree holds the check and not the SDK reader the check loads.
+    (root / "sdks/python/meerkat/_release_archive.py").unlink()
 else:
     raise SystemExit(f"unknown tree fixture `{name}`")
 PYEOF
@@ -1538,7 +1683,7 @@ run_doctor() {
 }
 
 run_doctor "$WORKFLOW" "${TEST_ROOT}/doctor-committed.log"
-for line in "$SEMVER_PASS" "$SLO_PASS" "$DISPATCH_PASS" "$TAG_VALIDATION_PASS" "$PREBUILD_PASS" "$NON_INPUTS_PASS" "$MACOS_X86_PASS" "$REGISTRATIONS_PASS" "$CLOSURES_PASS" "$BASELINE_PASS" "$TRAILING_PASS" "$WINDOWS_PASS" "$TOKEN_PASS" "$WEB_TOOLS_PASS" "$CACHES_PASS"; do
+for line in "$SEMVER_PASS" "$SLO_PASS" "$DISPATCH_PASS" "$TAG_VALIDATION_PASS" "$PREBUILD_PASS" "$NON_INPUTS_PASS" "$MACOS_X86_PASS" "$REGISTRATIONS_PASS" "$ARCHIVE_SHAPE_PASS" "$CLOSURES_PASS" "$BASELINE_PASS" "$TRAILING_PASS" "$WINDOWS_PASS" "$TOKEN_PASS" "$WEB_TOOLS_PASS" "$CACHES_PASS"; do
   if ! grep -Fxq "$line" "${TEST_ROOT}/doctor-committed.log"; then
     fail "doctor does not report \`${line}\` for the committed workflow" \
       "$(cat "${TEST_ROOT}/doctor-committed.log")"
@@ -1638,6 +1783,65 @@ expect_tree_fail_named macos-x86-minimum-unset "${TEST_ROOT}/macos-x86-minimum-u
 mutate_tree macos-x86-minimum-too-new "${TEST_ROOT}/macos-x86-minimum-too-new"
 expect_tree_fail_named macos-x86-minimum-too-new "${TEST_ROOT}/macos-x86-minimum-too-new" \
   "release-build-macos-x86 targets macOS 13.0, newer than the 11.0" buildbuddy-macos-x86
+
+# Every archive a build job packs is read back with the SDKs' own reader in
+# the step that packs it, before a later step stamps, attests or uploads it.
+# A published archive is never replaced and the SDK packages of its version
+# pin its digest, so an archive with a second member or an extension header
+# (what the macOS tar writes beside a file that carries an extended
+# attribute) would be published and could never be installed. The two jobs
+# that can pack on a macOS runner pack through the packing script, and the
+# Windows archives are packed and checked by the local action. A job runs
+# both scripts from its checkout of the workflow's own commit, which holds
+# them and the SDK reader the check loads: a sparse checkout that leaves one
+# out fails the packing step only at the release, after the build.
+mutate archive-shape-buildbuddy-unchecked "${TEST_ROOT}/doctor-archive-shape-buildbuddy-unchecked.yml"
+run_doctor "${TEST_ROOT}/doctor-archive-shape-buildbuddy-unchecked.yml" "${TEST_ROOT}/doctor-archive-shape.log"
+if ! grep -Fq "$ARCHIVE_SHAPE_FAIL" "${TEST_ROOT}/doctor-archive-shape.log"; then
+  fail "doctor does not report \`${ARCHIVE_SHAPE_FAIL}\` for a workflow whose build job does not read its archives back" \
+    "$(cat "${TEST_ROOT}/doctor-archive-shape.log")"
+fi
+expect_fail_named archive-shape-buildbuddy-unchecked "${TEST_ROOT}/doctor-archive-shape-buildbuddy-unchecked.yml" \
+  "job \`build_binaries_buildbuddy\` step \`Package artifacts\` does not run \`scripts/check-release-archive-shape\` on each archive after it is packed" archive-shape
+mutate archive-shape-macos-plain-tar "${TEST_ROOT}/archive-shape-macos-plain-tar.yml"
+expect_fail_named archive-shape-macos-plain-tar "${TEST_ROOT}/archive-shape-macos-plain-tar.yml" \
+  "job \`build_binaries_macos_x86_cross\` step \`Package artifacts\` packs with a tar command of its own on a runner that can be macOS; it must pack through \`scripts/release-pack-archive\`" archive-shape
+mutate archive-shape-checked-before-packing "${TEST_ROOT}/archive-shape-checked-before-packing.yml"
+expect_fail_named archive-shape-checked-before-packing "${TEST_ROOT}/archive-shape-checked-before-packing.yml" \
+  "job \`build_binaries_buildbuddy_macos_x86\` step \`Package artifacts\` writes an archive after \`scripts/check-release-archive-shape\` has read it" archive-shape
+mutate archive-shape-packed-in-a-later-step "${TEST_ROOT}/archive-shape-packed-in-a-later-step.yml"
+expect_fail_named archive-shape-packed-in-a-later-step "${TEST_ROOT}/archive-shape-packed-in-a-later-step.yml" \
+  "job \`build_binaries\` packs release archives in 2 steps; expected exactly one" archive-shape
+mutate archive-shape-checked-after-the-loop "${TEST_ROOT}/archive-shape-checked-after-the-loop.yml"
+expect_fail_named archive-shape-checked-after-the-loop "${TEST_ROOT}/archive-shape-checked-after-the-loop.yml" \
+  "job \`build_binaries\` step \`Package artifacts\` runs \`scripts/check-release-archive-shape\` after the loop that packs has ended, so not on each archive" archive-shape
+mutate archive-shape-tooling-without-the-check "${TEST_ROOT}/archive-shape-tooling-without-the-check.yml"
+expect_fail_named archive-shape-tooling-without-the-check "${TEST_ROOT}/archive-shape-tooling-without-the-check.yml" \
+  "job \`build_binaries_buildbuddy\` does not check out \`scripts/check-release-archive-shape\` with its release tooling (\`.release-tooling\`), which its packing step needs" archive-shape
+mutate archive-shape-tooling-without-the-reader "${TEST_ROOT}/archive-shape-tooling-without-the-reader.yml"
+expect_fail_named archive-shape-tooling-without-the-reader "${TEST_ROOT}/archive-shape-tooling-without-the-reader.yml" \
+  "job \`build_binaries\` does not check out \`sdks/python/meerkat/_release_archive.py\` with its release tooling (\`.release-tooling\`), which its packing step needs" archive-shape
+mutate archive-shape-tooling-without-the-packer "${TEST_ROOT}/archive-shape-tooling-without-the-packer.yml"
+expect_fail_named archive-shape-tooling-without-the-packer "${TEST_ROOT}/archive-shape-tooling-without-the-packer.yml" \
+  "job \`build_binaries_macos_x86_cross\` does not check out \`scripts/release-pack-archive\` with its release tooling (\`.release-tooling\`), which its packing step needs" archive-shape
+mutate archive-shape-check-from-the-release-tree "${TEST_ROOT}/archive-shape-check-from-the-release-tree.yml"
+expect_fail_named archive-shape-check-from-the-release-tree "${TEST_ROOT}/archive-shape-check-from-the-release-tree.yml" \
+  "job \`build_binaries_buildbuddy_macos_x86\` step \`Package artifacts\` does not run \`scripts/check-release-archive-shape\` from \`.release-tooling\`, its checkout of the workflow's own commit" archive-shape
+mutate archive-shape-windows-action-from-the-release-tree "${TEST_ROOT}/archive-shape-windows-action-from-the-release-tree.yml"
+expect_fail_named archive-shape-windows-action-from-the-release-tree "${TEST_ROOT}/archive-shape-windows-action-from-the-release-tree.yml" \
+  "job \`build_binaries_windows_cross\` does not pack through \`.github/actions/build-windows-cross/action.yml\` of the workflow's own commit (\`./.release-tooling/.github/actions/build-windows-cross\`)" archive-shape
+mutate_tree archive-shape-windows-unchecked "${TEST_ROOT}/archive-shape-windows-unchecked"
+expect_tree_fail_named archive-shape-windows-unchecked "${TEST_ROOT}/archive-shape-windows-unchecked" \
+  "\`.github/actions/build-windows-cross/action.yml\` does not run \`scripts/check-release-archive-shape\` on each archive after it is packed" archive-shape
+mutate_tree archive-shape-windows-checker-elsewhere "${TEST_ROOT}/archive-shape-windows-checker-elsewhere"
+expect_tree_fail_named archive-shape-windows-checker-elsewhere "${TEST_ROOT}/archive-shape-windows-checker-elsewhere" \
+  "\`.github/actions/build-windows-cross/action.yml\` does not take \`scripts/check-release-archive-shape\` from the checkout it is loaded from" archive-shape
+mutate_tree archive-shape-checker-missing "${TEST_ROOT}/archive-shape-checker-missing"
+expect_tree_fail_named archive-shape-checker-missing "${TEST_ROOT}/archive-shape-checker-missing" \
+  "\`scripts/check-release-archive-shape\` is missing" archive-shape
+mutate_tree archive-shape-reader-missing "${TEST_ROOT}/archive-shape-reader-missing"
+expect_tree_fail_named archive-shape-reader-missing "${TEST_ROOT}/archive-shape-reader-missing" \
+  "\`sdks/python/meerkat/_release_archive.py\`, the SDK reader \`scripts/check-release-archive-shape\` loads, is missing" archive-shape
 
 # The prebuild closure follows a module's relative imports and the files the
 # npm scripts a build script runs execute with node: a product's root named

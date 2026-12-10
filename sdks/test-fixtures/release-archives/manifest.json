@@ -60,6 +60,24 @@
       "why": "the name field is the binary's, but the ustar prefix field puts it in a directory"
     },
     {
+      "file": "tar-absolute-name.tar.gz",
+      "sha256": "c0d5814d87b15270f26f3c26d6cec9a8aaf33eebde939b23388cf145a2c3a6ff",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the member's name is an absolute path"
+    },
+    {
+      "file": "tar-parent-name.tar.gz",
+      "sha256": "aaa04a755d5b932eab4b73cdebdfaf0f5a16c6cf55d00542ff6f3f9ff8206a50",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the member's name climbs out of the directory it is unpacked in"
+    },
+    {
       "file": "tar-two-members.tar.gz",
       "sha256": "c903bf4079a4c0b12ce636ac980d1527b28454cdab02a0a7ffb8504e9f37dddb",
       "kind": "tar.gz",
@@ -67,6 +85,15 @@
       "member_cap": 1048576,
       "verdict": "refused",
       "why": "a second member follows the binary"
+    },
+    {
+      "file": "tar-same-name-twice.tar.gz",
+      "sha256": "61f125b1c2cb5bcb65f87461e75ed76f30eb10e731696f86663668772604ca6c",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "a second member with the binary's own name follows the binary"
     },
     {
       "file": "tar-apple-double.tar.gz",
@@ -112,6 +139,24 @@
       "member_cap": 1048576,
       "verdict": "refused",
       "why": "the member is a symbolic link"
+    },
+    {
+      "file": "tar-hard-link-member.tar.gz",
+      "sha256": "4c13541a7c5dac707eda286d73271e15658016f70fe4e22c3da58b330618db1b",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the member is a hard link"
+    },
+    {
+      "file": "tar-directory-member.tar.gz",
+      "sha256": "b48a941ebcb0bea4e6a9a72fa32f01887a4ddf501d4bc6a51fce6a81077c1d1b",
+      "kind": "tar.gz",
+      "binary_name": "rkat-rpc",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "a directory carries the binary's name, and the binary sits inside it"
     },
     {
       "file": "tar-empty-member.tar.gz",
@@ -276,6 +321,42 @@
       "member_cap": 1048576,
       "verdict": "refused",
       "why": "a second entry follows the binary"
+    },
+    {
+      "file": "zip-same-name-twice.zip",
+      "sha256": "192389e0ae34097cab9e1d5cb707672472f5a84a3329c60f7bebaaa28433cd01",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "a second entry with the binary's own name follows the binary"
+    },
+    {
+      "file": "zip-local-name-differs.zip",
+      "sha256": "cfb299c7be530dcc732288aa8cc743bd017fcbcd2e270d2593f9475c535ecd63",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the entry's local header names another file than its directory entry"
+    },
+    {
+      "file": "zip-zip64-sizes.zip",
+      "sha256": "c411035816f49fb653ffbab3ac31becc6c731e0c2b52183c7fb6fedade583cd5",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "the entry states its sizes in a zip64 extra field"
+    },
+    {
+      "file": "zip-zip64-end-record.zip",
+      "sha256": "8b68fa3da765988ece4237579af93154804f6351cbe4e2e0a8dce8c919ad5f5f",
+      "kind": "zip",
+      "binary_name": "rkat-rpc.exe",
+      "member_cap": 1048576,
+      "verdict": "refused",
+      "why": "a zip64 end record and its locator stand before the end record"
     },
     {
       "file": "zip-member-over-cap.zip",

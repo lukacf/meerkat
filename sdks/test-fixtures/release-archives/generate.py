@@ -2,8 +2,10 @@
 """Write the release-archive fixtures and their manifest.
 
 The Python and TypeScript SDKs install `rkat-rpc` from a release archive, and
-the release's digest stamp reads the same archives. All three must agree on
-which archives they take. These fixtures are the shared evidence: each suite
+the release reads the same archives with the Python reader: each build job
+right after it packs one, and the digest stamp before it pins one
+(scripts/check-release-archive-shape). All of them must agree on which
+archives they take. These fixtures are the shared evidence: each suite
 reads `manifest.json`, feeds every archive to its own reader, and must reach
 the verdict the manifest states.
 
@@ -15,12 +17,14 @@ The accepted shape is one binary and nothing else:
   zip     one stored or deflated entry named exactly as the binary, starting
           at offset 0, followed by its central directory entry and an end
           record without a comment; its local header and its directory entry
-          state the same sizes and checksum.
+          state the same name, sizes and checksum.
 
-Every other archive here is refused: a nested or second member, an extension
-header (pax, GNU long name), a link, a member over the cap, a size that does
-not match the data, bytes the archive does not account for, a damaged or
-truncated stream, a gzip header or trailer that does not match its contents.
+Every other archive here is refused: a nested or second member (the binary's
+own name twice included), an absolute or parent name, an extension header
+(pax, GNU long name), a link or a directory under the binary's name, a member
+over the cap, a size that does not match the data, bytes the archive does not
+account for, a damaged or truncated stream, a gzip header or trailer that
+does not match its contents, a zip in the zip64 format.
 
 Run `python3 generate.py` in this directory to rewrite the archives and the
 manifest. The archives are committed; the suites check each one against the
@@ -148,8 +152,14 @@ def tar_fixtures() -> list[dict]:
          "the binary sits in a directory"),
         ("tar-prefixed-member.tar.gz", tar_gz(member(name, BINARY, prefix=b"bin") + end_of_archive()), "refused",
          "the name field is the binary's, but the ustar prefix field puts it in a directory"),
+        ("tar-absolute-name.tar.gz", tar_gz(member(b"/" + name, BINARY) + end_of_archive()), "refused",
+         "the member's name is an absolute path"),
+        ("tar-parent-name.tar.gz", tar_gz(member(b"../" + name, BINARY) + end_of_archive()), "refused",
+         "the member's name climbs out of the directory it is unpacked in"),
         ("tar-two-members.tar.gz", tar_gz(one + member(b"README", b"extra\n") + end_of_archive()), "refused",
          "a second member follows the binary"),
+        ("tar-same-name-twice.tar.gz", tar_gz(one + member(name, b"#!/bin/sh\necho another\n") + end_of_archive()),
+         "refused", "a second member with the binary's own name follows the binary"),
         ("tar-apple-double.tar.gz", tar_gz(member(b"._" + name, b"\x00\x05\x16\x07") + one + end_of_archive()), "refused",
          "an AppleDouble member precedes the binary, as a macOS tar can write"),
         ("tar-member-over-cap.tar.gz", tar_gz(member(name, LARGE) + end_of_archive()), "refused",
@@ -164,6 +174,12 @@ def tar_fixtures() -> list[dict]:
         ("tar-symlink-member.tar.gz",
          tar_gz(ustar_header(name, 0, typeflag=b"2", linkname=b"/bin/sh") + end_of_archive()), "refused",
          "the member is a symbolic link"),
+        ("tar-hard-link-member.tar.gz",
+         tar_gz(ustar_header(name, 0, typeflag=b"1", linkname=b"other") + end_of_archive()), "refused",
+         "the member is a hard link"),
+        ("tar-directory-member.tar.gz",
+         tar_gz(ustar_header(name, 0, typeflag=b"5") + member(name + b"/" + name, BINARY) + end_of_archive()),
+         "refused", "a directory carries the binary's name, and the binary sits inside it"),
         ("tar-empty-member.tar.gz", tar_gz(member(name, b"") + end_of_archive()), "refused",
          "the binary is empty"),
         ("tar-bad-checksum.tar.gz", tar_gz(member(name, BINARY, checksum_off_by=1) + end_of_archive()), "refused",
@@ -216,40 +232,60 @@ def zip_entry(
     flags: int = 0,
     declared_size: int | None = None,
     local_size: int | None = None,
+    local_name: bytes | None = None,
     crc: int | None = None,
     slack: bytes = b"",
+    zip64: bool = False,
 ) -> dict:
     body = (deflate_raw(data) if method == 8 else data) + slack
     size = len(data) if declared_size is None else declared_size
     return {
         "name": name,
+        "local_name": name if local_name is None else local_name,
         "body": body,
         "method": method,
         "flags": flags,
         "size": size,
         "local_size": size if local_size is None else local_size,
         "crc": zlib.crc32(data) if crc is None else crc,
+        "zip64": zip64,
     }
 
 
-def zip_archive(entries: list[dict], *, comment: bytes = b"", leading: bytes = b"") -> bytes:
+def zip_archive(
+    entries: list[dict], *, comment: bytes = b"", leading: bytes = b"", zip64_end: bool = False
+) -> bytes:
     out = bytearray(leading)
     central = bytearray()
     for item in entries:
         offset = len(out)
+        packed = len(item["body"])
+        # A zip64 entry states 0xFFFFFFFF for both sizes and carries the real
+        # ones in an extra field (id 0x0001: the size, then the packed size).
+        extra = struct.pack("<HHQQ", 0x0001, 16, item["size"], packed) if item["zip64"] else b""
+        marked = 0xFFFFFFFF if item["zip64"] else None
         out += struct.pack(
             "<IHHHHHIIIHH", 0x04034B50, 20, item["flags"], item["method"], 0, 0x21,
-            item["crc"], len(item["body"]), item["local_size"], len(item["name"]), 0,
+            item["crc"], marked or packed, marked or item["local_size"], len(item["local_name"]), len(extra),
         )
-        out += item["name"] + item["body"]
+        out += item["local_name"] + extra + item["body"]
         central += struct.pack(
             "<IHHHHHHIIIHHHHHII", 0x02014B50, (3 << 8) | 20, 20, item["flags"], item["method"], 0, 0x21,
-            item["crc"], len(item["body"]), item["size"], len(item["name"]), 0, 0, 0, 0,
+            item["crc"], marked or packed, marked or item["size"], len(item["name"]), len(extra), 0, 0, 0,
             0o100755 << 16, offset,
         )
-        central += item["name"]
+        central += item["name"] + extra
     directory_offset = len(out)
     out += central
+    if zip64_end:
+        # The zip64 end record and its locator, as a zip64 writer puts them
+        # before the end record.
+        zip64_offset = len(out)
+        out += struct.pack(
+            "<IQHHIIQQQQ", 0x06064B50, 44, (3 << 8) | 45, 45, 0, 0,
+            len(entries), len(entries), len(central), directory_offset,
+        )
+        out += struct.pack("<IIQI", 0x07064B50, 0, zip64_offset, 1)
     out += struct.pack(
         "<IHHHHIIH", 0x06054B50, 0, 0, len(entries), len(entries), len(central), directory_offset, len(comment)
     )
@@ -269,6 +305,14 @@ def zip_fixtures() -> list[dict]:
          "the binary sits in a directory"),
         ("zip-two-members.zip", zip_archive([one, zip_entry(b"README", b"extra\n")]), "refused",
          "a second entry follows the binary"),
+        ("zip-same-name-twice.zip", zip_archive([one, zip_entry(name, b"another binary\n")]), "refused",
+         "a second entry with the binary's own name follows the binary"),
+        ("zip-local-name-differs.zip", zip_archive([zip_entry(name, BINARY, local_name=b"rkat-rpC.exe")]), "refused",
+         "the entry's local header names another file than its directory entry"),
+        ("zip-zip64-sizes.zip", zip_archive([zip_entry(name, BINARY, zip64=True)]), "refused",
+         "the entry states its sizes in a zip64 extra field"),
+        ("zip-zip64-end-record.zip", zip_archive([one], zip64_end=True), "refused",
+         "a zip64 end record and its locator stand before the end record"),
         ("zip-member-over-cap.zip", zip_archive([zip_entry(name, LARGE)]), "refused",
          "the directory declares an entry larger than the cap"),
         ("zip-understated-size.zip", zip_archive([zip_entry(name, LARGE, declared_size=16)]), "refused",

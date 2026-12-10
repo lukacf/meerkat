@@ -16,10 +16,25 @@ scripts/release-await-binary-manifest, on a stubbed `gh`: it proceeds once
 the release carries checksums.sha256 and index.json, refuses a package
 recovery whose release has none, fails at once when the trailing publisher
 failed, counts a failed API call as "not yet", and gives up at its deadline.
+
+scripts/check-release-archive-shape, which every release build job runs on
+each archive it has packed, before the archive is stamped, attested or
+uploaded: it fails an archive with an extra member and one with an extension
+header, reaches the verdict of the SDK suites on every shared archive, and
+checks nothing under a name that is no release asset. The stamp reads an
+archive through the same function.
+
+scripts/release-pack-archive, which the build jobs that can run on a macOS
+runner pack with: one plain ustar member the check takes, and nothing packed
+under a name that is not a plain file name or for what is no regular file.
+And release.yml's sparse checkouts of the workflow's own commit: the files
+each one lists are enough to run the check, and the packing script where the
+job packs with it.
 """
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -41,6 +56,7 @@ SCRIPTS = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS.parent
 STAMP = SCRIPTS / "release-stamp-sdk-binary-digests"
 AWAIT = SCRIPTS / "release-await-binary-manifest"
+SHAPE_CHECK = SCRIPTS / "check-release-archive-shape"
 # The archives both SDK suites run their installers over (see its generate.py).
 ARCHIVE_FIXTURES = REPO_ROOT / "sdks/test-fixtures/release-archives"
 REPO = "example/meerkat"
@@ -371,7 +387,8 @@ class StampTests(unittest.TestCase):
                 self.assertEqual(binary_name(target), row["binary_name"])
                 asset = self.fixture.root / rpc_asset(target, row["kind"])
                 asset.write_bytes(data)
-                stamp.BINARY_MAX_BYTES = row["member_cap"]
+                # The cap is the build jobs' check's; the stamp reads through it.
+                stamp.archive_shape.BINARY_MAX_BYTES = row["member_cap"]
                 if row["verdict"] == "accepted":
                     self.assertEqual(
                         stamp.archived_binary_sha256(asset, target), row["binary_sha256"]
@@ -383,6 +400,23 @@ class StampTests(unittest.TestCase):
                     f"must hold exactly one regular file {row['binary_name']!r} at its root",
                     str(refused.exception),
                 )
+
+    def test_the_stamp_reads_an_archive_through_the_build_jobs_check(self) -> None:
+        # One implementation: the function the build jobs run on each archive
+        # they pack is the one the stamp asks before it pins an archive.
+        stamp = load_stamp()
+        self.assertEqual(Path(stamp.archive_shape.__file__), SHAPE_CHECK)
+        asked: list[tuple[str, str, str]] = []
+
+        def recorded(archive: Path, binary: str, kind: str) -> str:
+            asked.append((archive.name, binary, kind))
+            return "f" * 64
+
+        stamp.archive_shape.archived_binary_sha256 = recorded
+        windows = "x86_64-pc-windows-msvc"
+        asset = self.fixture.root / rpc_asset(windows, "zip")
+        self.assertEqual(stamp.archived_binary_sha256(asset, windows), "f" * 64)
+        self.assertEqual(asked, [(asset.name, "rkat-rpc.exe", "zip")])
 
     def test_the_sdk_reader_the_stamp_loads_needs_only_the_standard_library(self) -> None:
         # The stamp runs where the SDK package is not installed and loads the
@@ -542,12 +576,18 @@ class StampTests(unittest.TestCase):
             ),
             mib_256,
         )
-        # And the cap on the binary inside the archive: a release must not pin
-        # an archive whose binary an SDK would stop reading.
+        # And the cap on the binary inside the archive: neither a build job
+        # nor the stamp may take an archive whose binary an SDK would stop
+        # reading. The check the build jobs run holds it; the stamp has none
+        # of its own.
         gib = 1024 * 1024 * 1024
         self.assertEqual(
-            cap(Path("scripts/release-stamp-sdk-binary-digests"), r"^BINARY_MAX_BYTES = ([0-9 *]+)$"),
+            cap(Path("scripts/check-release-archive-shape"), r"^BINARY_MAX_BYTES = ([0-9 *]+)$"),
             gib,
+        )
+        self.assertNotIn(
+            "BINARY_MAX_BYTES =",
+            (REPO_ROOT / "scripts/release-stamp-sdk-binary-digests").read_text(encoding="utf-8"),
         )
         self.assertEqual(
             cap(
@@ -579,6 +619,384 @@ class StampTests(unittest.TestCase):
         self.assert_refused(self.fixture.stamp(), "sdks/python/pyproject.toml is version '9.9.8'")
         self.fixture.set_versions(VERSION, "9.9.8")
         self.assert_refused(self.fixture.stamp(), "sdks/typescript/package.json is version '9.9.8'")
+
+
+class ArchiveShapeCheckTests(unittest.TestCase):
+    """`check-release-archive-shape` is what a release build job runs on each
+    archive it has packed, before the archive is stamped, attested or
+    uploaded. The archives are the ones both SDK suites install from
+    (sdks/test-fixtures/release-archives), under release asset names."""
+
+    VERSION = "9.9.9"
+    TARGETS = {"tar.gz": "x86_64-unknown-linux-gnu", "zip": "x86_64-pc-windows-msvc"}
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        manifest = json.loads((ARCHIVE_FIXTURES / "manifest.json").read_text(encoding="utf-8"))
+        # The rows whose verdict holds under the SDKs' own binary cap, which
+        # the command line uses; the two over-cap archives are judged under a
+        # small cap, in the SDK suites and in the stamp's row above.
+        self.rows = {
+            row["file"]: row for row in manifest["archives"] if row["member_cap"] == 1024 * 1024
+        }
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def asset(self, fixture: str, binary: str = "rkat-rpc", directory: str = "dist") -> Path:
+        """The fixture under the name a build job gives the archive it packs."""
+        row = self.rows[fixture]
+        target = self.TARGETS[row["kind"]]
+        path = self.root / directory / f"{binary}-{self.VERSION}-{target}.{row['kind']}"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ARCHIVE_FIXTURES / fixture, path)
+        return path
+
+    def check(self, *archives: Path | str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(SHAPE_CHECK), *(str(archive) for archive in archives)],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=self.root,
+        )
+
+    def test_takes_an_archive_that_holds_the_one_binary(self) -> None:
+        for fixture in ("tar-root-member.tar.gz", "tar-root-member-gnu.tar.gz", "zip-root-member.zip"):
+            with self.subTest(archive=fixture):
+                asset = self.asset(fixture, directory=fixture)
+                result = self.check(asset)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"ok {asset.name}: ", result.stdout)
+                self.assertIn(self.rows[fixture]["binary_sha256"], result.stdout)
+
+    def test_fails_an_archive_with_an_extra_member(self) -> None:
+        for fixture in (
+            "tar-two-members.tar.gz",
+            "tar-same-name-twice.tar.gz",
+            "tar-apple-double.tar.gz",
+            "zip-two-members.zip",
+        ):
+            with self.subTest(archive=fixture):
+                asset = self.asset(fixture, directory=fixture)
+                result = self.check(asset)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"REFUSED {asset.name} must hold exactly one regular file", result.stderr)
+                self.assertIn("not ones the SDKs install from", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_fails_an_archive_with_an_extension_header(self) -> None:
+        for fixture in ("tar-pax-header.tar.gz", "tar-gnu-long-name.tar.gz"):
+            with self.subTest(archive=fixture):
+                asset = self.asset(fixture, directory=fixture)
+                result = self.check(asset)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"REFUSED {asset.name} must hold exactly one regular file", result.stderr)
+                self.assertIn("an extension header, a link or a directory comes first", result.stderr)
+
+    def test_reaches_the_sdk_suites_verdict_on_every_shared_archive(self) -> None:
+        self.assertGreater(len(self.rows), 40)
+        for fixture, row in self.rows.items():
+            with self.subTest(archive=fixture):
+                result = self.check(self.asset(fixture, directory=fixture))
+                expected = 0 if row["verdict"] == "accepted" else 1
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def test_checks_every_archive_it_is_given_and_fails_when_one_is_refused(self) -> None:
+        good = self.asset("tar-root-member.tar.gz", directory="linux")
+        bad = self.asset("tar-two-members.tar.gz", directory="linux-with-a-readme")
+        also_good = self.asset("zip-root-member.zip", directory="windows")
+        result = self.check(good, bad, also_good)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr.count("REFUSED "), 1, result.stderr)
+        self.assertIn(f"REFUSED {bad.name} ", result.stderr)
+        self.assertEqual(
+            [line.split(":")[0] for line in result.stdout.splitlines()],
+            [f"ok {good.name}", f"ok {also_good.name}"],
+        )
+        self.assertIn("1 of 3 archive(s)", result.stderr)
+
+    def test_reads_the_binary_the_asset_is_named_for(self) -> None:
+        # The archive holds `rkat-rpc`; under another binary's asset name it
+        # is not the archive that asset must be. Each published binary's
+        # archive is checked the same way.
+        for binary in ("rkat", "rkat-mcp", "rkat-rest"):
+            with self.subTest(binary=binary):
+                asset = self.asset("tar-root-member.tar.gz", binary=binary, directory=binary)
+                result = self.check(asset)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"exactly one regular file {binary!r} at its root", result.stderr)
+        windows = self.asset("tar-root-member.tar.gz", directory="windows")
+        mislabelled = windows.with_name(f"rkat-rpc-{self.VERSION}-x86_64-pc-windows-msvc.zip")
+        windows.rename(mislabelled)
+        result = self.check(mislabelled)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("exactly one regular file 'rkat-rpc.exe' at its root", result.stderr)
+
+    def test_checks_nothing_under_a_name_that_is_no_release_asset(self) -> None:
+        source = ARCHIVE_FIXTURES / "tar-root-member.tar.gz"
+        for name in (
+            "rkat-rpc.tar.gz",
+            "rkat-rpc-x86_64-unknown-linux-gnu.tar.gz",
+            f"rkat-rpc-{self.VERSION}-x86_64-unknown-linux-gnu.zip",
+            f"rkat-rpc-{self.VERSION}-x86_64-unknown-linux-musl.tar.gz",
+            f"rkat-other-{self.VERSION}-x86_64-unknown-linux-gnu.tar.gz",
+        ):
+            with self.subTest(name=name):
+                path = self.root / name
+                shutil.copyfile(source, path)
+                result = self.check(path)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("is not named as a release archive", result.stderr)
+                self.assertIn("nothing was checked", result.stderr)
+
+    def test_checks_nothing_without_an_archive(self) -> None:
+        result = self.check()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("nothing was checked", result.stderr)
+
+    def test_fails_an_archive_that_is_not_there(self) -> None:
+        missing = self.root / f"rkat-rpc-{self.VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+        result = self.check(missing)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"REFUSED {missing.name} ", result.stderr)
+
+    def test_leaves_no_bytecode_beside_the_reader_it_loads(self) -> None:
+        # The check runs from a tooling checkout in a release job; loading the
+        # SDK's reader must not write into that tree.
+        cache = REPO_ROOT / "sdks/python/meerkat/__pycache__"
+        before = sorted(path.name for path in cache.glob("_release_archive.*")) if cache.is_dir() else []
+        result = self.check(self.asset("tar-root-member.tar.gz"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after = sorted(path.name for path in cache.glob("_release_archive.*")) if cache.is_dir() else []
+        self.assertEqual(after, before)
+
+    def test_runs_from_a_checkout_that_holds_only_the_check_and_the_reader(self) -> None:
+        # A release job checks out a few files of the workflow's commit and
+        # runs the check from there: the script and the SDK reader it loads
+        # are all it needs.
+        tooling = self.root / ".release-tooling"
+        for path in ("scripts/check-release-archive-shape", "sdks/python/meerkat/_release_archive.py"):
+            (tooling / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / path, tooling / path)
+        asset = self.asset("tar-root-member.tar.gz")
+        command = [sys.executable, ".release-tooling/scripts/check-release-archive-shape", f"dist/{asset.name}"]
+        result = subprocess.run(command, capture_output=True, text=True, check=False, cwd=self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(self.rows["tar-root-member.tar.gz"]["binary_sha256"], result.stdout)
+        # Without the reader the check fails the archive and says why.
+        (tooling / "sdks/python/meerkat/_release_archive.py").unlink()
+        result = subprocess.run(command, capture_output=True, text=True, check=False, cwd=self.root)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("cannot load the SDKs' archive reader sdks/python/meerkat/_release_archive.py", result.stderr)
+
+
+PACK = SCRIPTS / "release-pack-archive"
+RELEASE_WORKFLOW = REPO_ROOT / ".github/workflows/release.yml"
+WORKFLOW_JOB = re.compile(r"^  ([A-Za-z0-9_-]+):[ \t]*$", re.MULTILINE)
+# A checkout step's `path: .release-tooling` and, in the same `with:` block,
+# its `sparse-checkout: |` list.
+SPARSE_TOOLING_CHECKOUT = re.compile(
+    r"^          path: \.release-tooling\n(?:          \S[^\n]*\n)*?          sparse-checkout: \|\n((?:            \S[^\n]*\n)+)",
+    re.MULTILINE,
+)
+TOOLING_SHAPE_CHECK = ".release-tooling/scripts/check-release-archive-shape"
+TOOLING_PACK = ".release-tooling/scripts/release-pack-archive"
+
+
+def packing_jobs() -> dict[str, tuple[list[str] | None, bool]]:
+    """release.yml's jobs that run the archive check from their checkout of
+    the workflow's own commit: what that checkout lists (None when it is
+    whole), and whether the job packs through the packing script."""
+    jobs = RELEASE_WORKFLOW.read_text(encoding="utf-8").split("\njobs:\n", 1)[1]
+    parts = WORKFLOW_JOB.split(jobs)
+    found: dict[str, tuple[list[str] | None, bool]] = {}
+    for name, block in zip(parts[1::2], parts[2::2]):
+        if TOOLING_SHAPE_CHECK not in block:
+            continue
+        sparse = SPARSE_TOOLING_CHECKOUT.search(block)
+        found[name] = (sparse.group(1).split() if sparse else None, TOOLING_PACK in block)
+    return found
+
+
+class ReleasePackArchiveTests(unittest.TestCase):
+    """`release-pack-archive` is how a release build job that can run on a
+    macOS runner packs a binary: one plain ustar member and nothing else,
+    which `check-release-archive-shape` then reads back. What the macOS tar
+    does with it is shown where a macOS runner packs (the build job's own
+    check, and the macOS row of the SDK installer workflow)."""
+
+    NAME = f"rkat-rpc-{VERSION}-x86_64-apple-darwin.tar.gz"
+    BINARY = b"\x7fELF release-pack-archive row\n" * 4096
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.stage = self.root / "target" / "release"
+        self.stage.mkdir(parents=True)
+        (self.stage / "rkat-rpc").write_bytes(self.BINARY)
+        (self.stage / "rkat-rpc").chmod(0o755)
+        # What else a build leaves beside the binary must not be packed.
+        (self.stage / "rkat-rpc.d").write_text("dependency list\n", encoding="utf-8")
+        (self.stage / "._rkat-rpc").write_bytes(b"\x00\x05\x16\x07")
+        (self.root / "dist").mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def pack(self, *arguments: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [str(PACK), *arguments], capture_output=True, text=True, check=False, cwd=self.root
+        )
+
+    def test_packs_the_one_binary_as_a_plain_ustar_member_the_check_takes(self) -> None:
+        result = self.pack(f"dist/{self.NAME}", "target/release", "rkat-rpc")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        archive = self.root / "dist" / self.NAME
+        with tarfile.open(archive, mode="r:gz") as packed:
+            members = packed.getmembers()
+            self.assertEqual([member.name for member in members], ["rkat-rpc"])
+            self.assertTrue(members[0].isreg())
+            self.assertEqual(members[0].mode & 0o111, 0o111)
+            self.assertEqual(packed.extractfile(members[0]).read(), self.BINARY)
+        header = gzip.decompress(archive.read_bytes())[:512]
+        # POSIX ustar: magic "ustar\0", version "00", a regular-file typeflag,
+        # so no pax ("x", "g") and no GNU long-name ("L", "K") header precedes.
+        self.assertEqual(header[257:265], b"ustar\x0000")
+        self.assertEqual(header[156:157], b"0")
+        self.assertEqual(header[:100].rstrip(b"\x00"), b"rkat-rpc")
+        checked = subprocess.run(
+            [sys.executable, str(SHAPE_CHECK), f"dist/{self.NAME}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=self.root,
+        )
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertIn(f"ok {self.NAME}: the one rkat-rpc, sha256 {sha256(self.BINARY)}", checked.stdout)
+
+    def test_refuses_a_member_name_that_is_not_a_plain_file_name(self) -> None:
+        for name in ("release/rkat-rpc", "../release/rkat-rpc", "._rkat-rpc", ".", ""):
+            with self.subTest(name=name):
+                result = self.pack(f"dist/{self.NAME}", "target", name)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("the member name must be a plain file name", result.stderr)
+                self.assertEqual(list((self.root / "dist").iterdir()), [])
+
+    def test_refuses_what_is_not_a_regular_file(self) -> None:
+        (self.stage / "linked").symlink_to("rkat-rpc")
+        (self.stage / "directory").mkdir()
+        for name in ("linked", "directory", "absent"):
+            with self.subTest(name=name):
+                result = self.pack(f"dist/{self.NAME}", "target/release", name)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(f"target/release/{name} is not a regular file", result.stderr)
+                self.assertEqual(list((self.root / "dist").iterdir()), [])
+
+    def test_refuses_an_archive_name_that_is_not_a_tar_gz_and_a_wrong_argument_count(self) -> None:
+        result = self.pack("dist/rkat-rpc.zip", "target/release", "rkat-rpc")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("is not a .tar.gz", result.stderr)
+        result = self.pack(f"dist/{self.NAME}", "target/release")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("usage: release-pack-archive ARCHIVE DIRECTORY NAME", result.stderr)
+        self.assertEqual(list((self.root / "dist").iterdir()), [])
+
+
+class ReleaseToolingCheckoutTests(unittest.TestCase):
+    """A release build job runs the archive check, and on a runner that can
+    be macOS the packing script, from its checkout of the workflow's own
+    commit, which is sparse in the jobs that pack in a step of their own.
+    What such a checkout lists must be enough to run what the job runs: the
+    rows run the job's commands in a directory that holds exactly the listed
+    files. (A job whose list leaves one out fails only at the release, after
+    the build.)"""
+
+    BINARY = b"release tooling checkout row\n" * 1024
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.jobs = packing_jobs()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def job(self, name: str, listed: list[str]) -> Path:
+        """A job's working directory: `.release-tooling` holding exactly the
+        files its sparse checkout lists, and an empty `dist`."""
+        work = self.root / name
+        for path in listed:
+            (work / ".release-tooling" / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / path, work / ".release-tooling" / path)
+        (work / "dist").mkdir(parents=True)
+        return work
+
+    def test_the_jobs_that_pack_in_a_step_of_their_own_are_the_four_known_ones(self) -> None:
+        # The Windows job packs through a local action, from a whole checkout.
+        # Another job that runs the check gets its row by being found here.
+        self.assertEqual(
+            sorted(self.jobs),
+            [
+                "build_binaries",
+                "build_binaries_buildbuddy",
+                "build_binaries_buildbuddy_macos_x86",
+                "build_binaries_macos_x86_cross",
+            ],
+        )
+        self.assertEqual(
+            sorted(name for name, (_listed, packs) in self.jobs.items() if packs),
+            ["build_binaries", "build_binaries_macos_x86_cross"],
+        )
+
+    def test_each_jobs_tooling_checkout_holds_what_the_check_runs_with(self) -> None:
+        for name, (listed, _packs) in self.jobs.items():
+            if listed is None:
+                continue
+            with self.subTest(job=name):
+                work = self.job(name, listed)
+                asset = f"rkat-rpc-{VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+                shutil.copyfile(ARCHIVE_FIXTURES / "tar-root-member-gnu.tar.gz", work / "dist" / asset)
+                result = subprocess.run(
+                    [sys.executable, TOOLING_SHAPE_CHECK, f"dist/{asset}"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    cwd=work,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"ok {asset}: the one rkat-rpc, sha256 ", result.stdout)
+
+    def test_each_job_that_packs_through_the_script_checks_it_out(self) -> None:
+        for name, (listed, packs) in self.jobs.items():
+            if listed is None or not packs:
+                continue
+            with self.subTest(job=name):
+                work = self.job(name, listed)
+                (work / "target").mkdir()
+                (work / "target" / "rkat-rpc").write_bytes(self.BINARY)
+                asset = f"rkat-rpc-{VERSION}-aarch64-apple-darwin.tar.gz"
+                try:
+                    packed = subprocess.run(
+                        [TOOLING_PACK, f"dist/{asset}", "target", "rkat-rpc"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        cwd=work,
+                    )
+                except OSError as error:
+                    self.fail(f"the job cannot run {TOOLING_PACK} from what it checks out: {error}")
+                self.assertEqual(packed.returncode, 0, packed.stdout + packed.stderr)
+                result = subprocess.run(
+                    [sys.executable, TOOLING_SHAPE_CHECK, f"dist/{asset}"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    cwd=work,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"sha256 {sha256(self.BINARY)}", result.stdout)
 
 
 class VerifyTests(unittest.TestCase):

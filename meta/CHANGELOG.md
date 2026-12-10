@@ -79,16 +79,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   grant-gated, ...`, with a gated identity tool as the name. While that
   process runs, `meta/send` to the member is refused with the same text. To
   bring the member back, stop the gateway normally (`meta/shutdown`) and
-  start it again. That start lists no broken member and resumes the run the
-  member was in, with nothing sent to the member. Start it within fifteen
-  minutes of the stop, the time a normal stop keeps a turn for: a later
-  start was not run for this case. Do not reload the member before the
-  stop: `meta/reload_member` is refused with the same text and ends the
-  run, and the start after the stop then builds the member at its next
-  message and resumes nothing. Do not retire, respawn or reset the member
-  either. A member without a grant gate is not affected, and neither is a
-  start that follows a normal stop. The 0.9.22 notes do not name this. The
-  repair is planned.
+  start it again within fifteen minutes, the time a normal stop keeps a
+  turn for. That start lists no broken member and resumes the run the
+  member was in, with nothing sent to the member. A later start lists no
+  broken member either, but ends the run instead of resuming it (run at
+  sixteen minutes): the member is built at its next message, and its model
+  is told that the run was interrupted and its input not queued again. Do
+  not reload the member before the stop: `meta/reload_member` is refused
+  with the same text and ends the run in the same way. Do not retire,
+  respawn or reset the member either. A member without a grant gate is not
+  affected, and neither is a start that follows a normal stop. The 0.9.22
+  notes do not name this. The repair is planned.
 
 ## [0.9.22] - 2026-12-10
 

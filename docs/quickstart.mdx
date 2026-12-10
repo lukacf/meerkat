@@ -70,24 +70,24 @@ icon: "bolt"
 
 Each GitHub release has one archive per binary per target, plus
 `checksums.sha256`. Download the binaries you need, verify them, and put
-them on your `PATH`:
+them on your `PATH`. The archives are unpacked only if the check passes, and
+only the one binary each holds is taken out:
 
 ```bash
 VERSION=<version>   # x.y.z, without the leading v
 TARGET=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu
 BASE=https://github.com/lukacf/meerkat/releases/download/v$VERSION
-curl -LO "$BASE/checksums.sha256"
+curl -fLO "$BASE/checksums.sha256"
 for bin in rkat rkat-rpc; do
-  curl -LO "$BASE/$bin-$VERSION-$TARGET.tar.gz"
+  curl -fLO "$BASE/$bin-$VERSION-$TARGET.tar.gz"
 done
-sha256sum --ignore-missing -c checksums.sha256
-for bin in rkat rkat-rpc; do
-  tar -xzf "$bin-$VERSION-$TARGET.tar.gz"
-done
-mkdir -p ~/.local/bin && mv rkat rkat-rpc ~/.local/bin/
+sha256sum --ignore-missing -c checksums.sha256 &&
+  tar -xzf "rkat-$VERSION-$TARGET.tar.gz" rkat &&
+  tar -xzf "rkat-rpc-$VERSION-$TARGET.tar.gz" rkat-rpc &&
+  mkdir -p ~/.local/bin && mv rkat rkat-rpc ~/.local/bin/
 ```
 
-Add `rkat-rest` or `rkat-mcp` to the loops if you need them. `rkat-rpc` is
+Add `rkat-rest` or `rkat-mcp` in the same way if you need them. `rkat-rpc` is
 the binary the Python and TypeScript SDKs drive. The Linux binaries need
 glibc 2.31 or later; musl distributions such as Alpine are not supported
 (see [Linux glibc floor](/guides/deploying#linux-glibc-floor)).

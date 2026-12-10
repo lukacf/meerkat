@@ -22,6 +22,8 @@
 
 include!("../../meerkat-machine-codegen/src/artifacts.rs");
 
+#[path = "machines/guard_dead_bindings.rs"]
+mod guard_dead_bindings;
 #[path = "machines/guard_prefix_admission.rs"]
 mod guard_prefix_admission;
 #[path = "machines/guard_prefix_domains.rs"]

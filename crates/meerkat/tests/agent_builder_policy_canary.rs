@@ -131,7 +131,10 @@ fn bazel_cargo_check_env() -> Vec<(&'static str, OsString)> {
         return env;
     };
 
-    let manifest_dir = runfiles_dir.join("_main/meerkat").canonicalize().ok();
+    let manifest_dir = runfiles_dir
+        .join("_main/crates/meerkat")
+        .canonicalize()
+        .ok();
     if let Some(manifest_dir) = manifest_dir {
         env.push(("CARGO_MANIFEST_DIR", manifest_dir.into_os_string()));
     }

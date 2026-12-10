@@ -283,3 +283,139 @@ def test_an_unknown_stop_reason_is_still_refused():
         MeerkatClient._parse_session_message(row)
     assert raised.value.code == 'INVALID_RESPONSE'
     assert 'unsupported stop_reason' in str(raised.value)
+
+
+def _assistant_row(**extra):
+    row = {
+        'role': 'block_assistant',
+        'created_at': '2026-12-10T18:00:00Z',
+        'blocks': [{'block_type': 'text', 'data': {'text': 'done'}}],
+    }
+    row.update(extra)
+    return row
+
+
+def _user_row(**extra):
+    row = {'role': 'user', 'created_at': '2026-12-10T18:00:00Z', 'content': 'hello'}
+    row.update(extra)
+    return row
+
+
+@pytest.mark.parametrize(
+    'row',
+    [
+        pytest.param(_assistant_row(stop_reason=['end_turn']), id='stop_reason-list'),
+        pytest.param(_assistant_row(stop_reason={'kind': 'end_turn'}), id='stop_reason-object'),
+        pytest.param(_assistant_row(stop_reason=7), id='stop_reason-number'),
+        pytest.param(_user_row(transcript_role=['conversational']), id='transcript_role-list'),
+        pytest.param(_user_row(transcript_role={'x': 1}), id='transcript_role-object'),
+    ],
+)
+def test_a_non_string_closed_value_is_refused_as_invalid_response(row):
+    from meerkat.errors import MeerkatError
+
+    with pytest.raises(MeerkatError) as raised:
+        MeerkatClient._parse_session_message(row)
+    assert raised.value.code == 'INVALID_RESPONSE'
+
+
+def _set_path(row, path, value):
+    target = row
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+
+
+@pytest.mark.parametrize(
+    ('row_factory', 'path', 'value', 'needle'),
+    [
+        (_recovery_notice_row, ('kind',), 'not_a_kind', 'unsupported system-notice kind'),
+        (_fork_notice_row, ('blocks', 0, 'type'), 'not_a_block', 'unsupported system-notice block'),
+    ],
+)
+def test_an_invented_notice_value_is_refused(row_factory, path, value, needle):
+    from meerkat.errors import MeerkatError
+
+    row = row_factory()
+    _set_path(row, path, value)
+    with pytest.raises(MeerkatError) as raised:
+        MeerkatClient._parse_session_message(row)
+    assert needle in str(raised.value)
+
+
+def test_each_closed_list_is_consulted():
+    # Every value a list holds is accepted and an invented one is refused, so
+    # a validator that stops consulting its list turns this red.
+    from meerkat.errors import MeerkatError
+
+    def refused(row):
+        try:
+            MeerkatClient._parse_session_message(row)
+        except MeerkatError as error:
+            assert error.code == 'INVALID_RESPONSE'
+            return True
+        return False
+
+    for kind in get_args_flat(generated.SystemNoticeKind):
+        assert not refused({'role': 'system_notice', 'kind': kind, 'created_at': 'x'}), kind
+    assert refused({'role': 'system_notice', 'kind': 'not_a_kind', 'created_at': 'x'})
+
+    def comms(direction):
+        return {
+            'role': 'system_notice', 'kind': 'comms', 'created_at': 'x',
+            'blocks': [{'type': 'comms', 'direction': direction, 'kind': 'message'}],
+        }
+    for direction in get_args_flat(generated.SystemNoticeDirection):
+        assert not refused(comms(direction)), direction
+    assert refused(comms('sideways'))
+
+    def voice(kind):
+        source = {'kind': kind, 'debug': 'later'} if kind == 'unknown' else {'kind': kind}
+        return _assistant_row(
+            blocks=[{'block_type': 'transcript', 'data': {'text': 't', 'source': source}}],
+            stop_reason='end_turn',
+        )
+    source_kinds = {
+        tag
+        for member in _typed_dict_members(generated.WireTranscriptSource)
+        for tag in get_args_flat(get_type_hints(member)['kind'])
+    }
+    for kind in source_kinds:
+        assert not refused(voice(kind)), kind
+    assert refused(voice('not_a_source'))
+
+    for role in get_args_flat(generated.TranscriptUserRole):
+        assert not refused(_user_row(transcript_role=role)), role
+    assert refused(_user_row(transcript_role='not_a_role'))
+
+    for reason in get_args_flat(generated.WireStopReason):
+        assert not refused(_assistant_row(stop_reason=reason)), reason
+    assert refused(_assistant_row(stop_reason='not_a_reason'))
+
+
+@pytest.mark.parametrize(
+    ('row_factory', 'path'),
+    [
+        (_recovery_notice_row, ('spawner',)),
+        (_recovery_notice_row, ('disposition',)),
+        (_recovery_notice_row, ('cessation', 'kind')),
+        (_recovery_notice_row, ('spawner', 'kind')),
+        (_fork_notice_row, ('summary',)),
+        (_fork_notice_row, ('fork',)),
+        (_fork_notice_row, ('source_system_prompt',)),
+        (_fork_notice_row, ('source',)),
+        (_fork_notice_row, ('tools', 'comparison')),
+    ],
+    ids=lambda value: '.'.join(map(str, value)) if isinstance(value, tuple) else value.__name__,
+)
+def test_each_required_field_of_the_new_blocks_is_required(row_factory, path):
+    from meerkat.errors import MeerkatError
+
+    row = row_factory()
+    target = row['blocks'][0]
+    for key in path[:-1]:
+        target = target[key]
+    del target[path[-1]]
+    with pytest.raises(MeerkatError) as raised:
+        MeerkatClient._parse_session_message(row)
+    assert raised.value.code == 'INVALID_RESPONSE'

@@ -97,15 +97,26 @@ describe("system-notice rows in history pages", () => {
     assert.equal(historyPage(row).messages.length, 1);
   });
 
-  for (const [row, field] of [
-    [recoveryNoticeRow, "run_id"],
-    [recoveryNoticeRow, "cessation"],
-    [forkNoticeRow, "child_session_id"],
-    [forkNoticeRow, "tools"],
+  for (const [row, path] of [
+    [recoveryNoticeRow, ["run_id"]],
+    [recoveryNoticeRow, ["cessation"]],
+    [recoveryNoticeRow, ["spawner"]],
+    [recoveryNoticeRow, ["disposition"]],
+    [recoveryNoticeRow, ["cessation", "kind"]],
+    [recoveryNoticeRow, ["spawner", "kind"]],
+    [forkNoticeRow, ["child_session_id"]],
+    [forkNoticeRow, ["summary"]],
+    [forkNoticeRow, ["fork"]],
+    [forkNoticeRow, ["source_system_prompt"]],
+    [forkNoticeRow, ["source"]],
+    [forkNoticeRow, ["tools"]],
+    [forkNoticeRow, ["tools", "comparison"]],
   ]) {
-    it(`a ${row().blocks[0].type} block without ${field} is still refused`, () => {
+    it(`a ${row().blocks[0].type} block without ${path.join(".")} is still refused`, () => {
       const message = row();
-      delete message.blocks[0][field];
+      let target = message.blocks[0];
+      for (const key of path.slice(0, -1)) target = target[key];
+      delete target[path[path.length - 1]];
       assert.throws(
         () => historyPage(message),
         (error) => error instanceof MeerkatError && error.code === "INVALID_RESPONSE",
@@ -185,6 +196,27 @@ describe("the history validator's vocabularies equal the generated ones", () => 
       blocks: [{ block_type: "transcript", data: { text: "still speaking", source: { kind: "spoken" } } }],
     });
     assert.equal(history.messages.length, 1);
+  });
+
+  it("every generated stop reason is accepted and no other", () => {
+    const reasons = generatedUnion("WireStopReason").map((literal) => JSON.parse(literal));
+    assert.ok(reasons.length > 0);
+    const page = (stopReason) => historyPage({
+      role: "block_assistant",
+      created_at: "2026-12-10T18:00:00Z",
+      blocks: [{ block_type: "text", data: { text: "done" } }],
+      stop_reason: stopReason,
+    });
+    for (const reason of reasons) {
+      assert.equal(page(reason).messages.length, 1, reason);
+    }
+    for (const invalid of ["not_a_reason", ["end_turn"], { kind: "end_turn" }, 7]) {
+      assert.throws(
+        () => page(invalid),
+        (error) => error instanceof MeerkatError && error.code === "INVALID_RESPONSE",
+        JSON.stringify(invalid),
+      );
+    }
   });
 
   it("an unknown stop reason is still refused", () => {

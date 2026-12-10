@@ -8900,7 +8900,11 @@ class MeerkatClient:
                     "INVALID_RESPONSE",
                     f"{context}: content must be a string or block list",
                 )
-            transcript_role = row.get("transcript_role")
+            transcript_role = None
+            if row.get("transcript_role") is not None:
+                transcript_role = MeerkatClient._require_string_field(
+                    row, "transcript_role", context
+                )
             if transcript_role is not None and transcript_role not in _TRANSCRIPT_USER_ROLES:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
@@ -8925,7 +8929,11 @@ class MeerkatClient:
                 )
             # A nonterminal snapshot (a voice turn still speaking) carries no
             # stop reason; the wire type has it optional.
-            stop_reason = row.get("stop_reason")
+            stop_reason = None
+            if row.get("stop_reason") is not None:
+                stop_reason = MeerkatClient._require_string_field(
+                    row, "stop_reason", context
+                )
             if stop_reason is not None and stop_reason not in _WIRE_STOP_REASONS:
                 raise MeerkatError(
                     "INVALID_RESPONSE",

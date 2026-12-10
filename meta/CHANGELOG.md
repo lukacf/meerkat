@@ -235,37 +235,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Known issues
 
-- Since 0.9.15 by the code, and confirmed by runs on the published 0.9.21
-  and 0.9.22 gateways: the start that follows a kill of the gateway process
-  leaves a member broken when the member's own profile puts an identity
-  tool behind a grant and the member was in a run when the process was
-  killed. Such a profile names, as a tool of its `tools.grant_gated`, one
-  of `identity_create`, `identity_update`, `identity_archive`,
-  `identity_unarchive`, `identity_remove`, `identity_list`, `identity_get`
-  and `identity_directory`. A model turn is enough for the run: no tool
-  call need be in flight. The start names the member in `broken_members`
-  (the result of `meta/init`, and `meta/status`), `meta/status_identity`
-  gives its state as `broken`, and the start's warning that it left members
-  broken counts and names it, without the reason. The member's `error`
-  reads `failed to restore durable session '<id>': session error: agent
-  error: scoped tool grant gate refused: 'identity_archive' is
-  grant-gated, ...`, with a gated identity tool as the name. While that
-  process runs, `meta/send` to the member is refused with the same text. To
-  bring the member back, stop the gateway normally (`meta/shutdown`) and
-  start it again within fifteen minutes, the time a normal stop keeps a
-  turn for. That start lists no broken member and resumes the run the
-  member was in, with nothing sent to the member. A later start lists no
-  broken member either, but ends the run instead of resuming it (run at
-  sixteen minutes): the member is built at its next message, and its model
-  is told that the run was interrupted and its input not queued again. Do
-  not reload the member before the stop: `meta/reload_member` is refused
-  with the same text and ends the run in the same way. Do not retire,
-  respawn or reset the member either. A member without a grant gate is not
-  affected, and neither is a start that follows a normal stop. The 0.9.22
-  notes do not name this. The repair is planned.
-- A gate that names a tool of the host's agent customizer is affected more
-  widely: a member in a run at any stop, a normal one included, is broken
-  at the next start and at the starts after it. Its `error` in
+- A member whose own profile puts a tool of the host's agent customizer
+  behind a grant (the profile names the tool in its `tools.grant_gated`),
+  and that is in a run at a stop of the gateway, a normal stop included, is
+  broken at the next start and at the starts after it. Its `error` in
   `broken_members` ends `scoped tool grant gate refused: '<tool>' is
   grant-gated, but no tool source of this build provides it`. Until it is
   repaired, either give the tool from the host's session builder
@@ -276,7 +249,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   goes on, but the tool is open while the entry is out; declare the entry
   again at a start that finds the member idle. A normal stop and start
   alone does not help. This stands on runs of a gateway built from the
-  0.9.22 tag, after a normal stop. The repair is planned.
+  0.9.22 tag, after a normal stop. A gate that names an identity tool is
+  repaired: see the entry under Fixed on a member whose own profile puts an
+  identity tool behind a grant. The repair of this one is planned.
 
 ## [0.9.22] - 2026-12-10
 

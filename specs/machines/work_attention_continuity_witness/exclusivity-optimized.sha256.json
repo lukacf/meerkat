@@ -8,8 +8,17 @@
     "model_sha256": "1e9d80f6377f9a9e9f18ba2592edcc7a1e443d920a686c6dc92569e276da954a",
     "config_sha256": "6ec59998a907685857ae35706a4ccc05ff585fe0645341b39e2ad400c0babc16",
     "incoming_companion_sha256": "290f79966bc2bf8167d5c925ed9266e0f60897829b06db0e2bf5b7001fa19ee6",
-    "output_companion_sha256": "10eb648f0cd24bda57138b5c21e0a8e2a546c571502e6cac5473450656ef360e",
+    "output_companion_sha256": "de4102b889119464b849da19cc9d66cb39550ae702e93ffbd751945a337fa822",
     "admitted_transitions": {
+      "DescribeAbsent": [
+        "OptionAttentionLedgerIdentityValues"
+      ],
+      "IntendResolutionPassedByAbsent": [
+        "0..2"
+      ],
+      "IntendResolutionPassedByUnseated": [
+        "0..2"
+      ],
       "IntendStartAnnounced": [
         "AttentionAttemptBindingValues",
         "0..2",
@@ -17,6 +26,12 @@
       ],
       "IntendStartPutBack": [
         "AttentionAttemptBindingValues",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveAbsent": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
         "0..2",
         "0..2"
       ],
@@ -33,6 +48,12 @@
         "0..2"
       ],
       "ObserveCountsTheLedger": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveUnseated": [
         "OptionAttentionLedgerIdentityValues",
         "0..2",
         "0..2",
@@ -86,6 +107,18 @@
         "0..2",
         "0..2"
       ],
+      "ResolutionCommittedPassedByAbsent": [
+        "0..2"
+      ],
+      "ResolutionCommittedPassedByUnseated": [
+        "0..2"
+      ],
+      "ResolutionNotCommittedPassedByAbsent": [
+        "0..2"
+      ],
+      "ResolutionNotCommittedPassedByUnseated": [
+        "0..2"
+      ],
       "SettleStartAnotherEpoch": [
         "OptionAttentionLedgerIdentityValues",
         "0..2",
@@ -101,6 +134,20 @@
         "0..2"
       ],
       "SettleStartLeft": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleStartNotSeatedAbsent": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleStartNotSeatedUnseated": [
         "OptionAttentionLedgerIdentityValues",
         "0..2",
         "0..2",
@@ -153,6 +200,15 @@
       "model:Some(v)": "[tag |-> \"some\", value |-> v]"
     },
     "binding_orders": {
+      "DescribeAbsent": [
+        "ledger_identity"
+      ],
+      "IntendResolutionPassedByAbsent": [
+        "ledger_resolutions_after"
+      ],
+      "IntendResolutionPassedByUnseated": [
+        "ledger_resolutions_after"
+      ],
       "IntendStartAnnounced": [
         "ledger_starts_after",
         "attempt_count",
@@ -162,6 +218,12 @@
         "ledger_starts_after",
         "binding",
         "attempt_count"
+      ],
+      "ObserveAbsent": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "ledger_resolutions"
       ],
       "ObserveAnotherEpoch": [
         "ledger_identity",
@@ -180,6 +242,12 @@
         "ledger_epoch",
         "ledger_resolutions",
         "ledger_starts"
+      ],
+      "ObserveUnseated": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "ledger_resolutions"
       ],
       "ObserveUnseatsOnAResolutionNeverAnnounced": [
         "ledger_identity",
@@ -229,6 +297,18 @@
         "starts",
         "resolutions"
       ],
+      "ResolutionCommittedPassedByAbsent": [
+        "ledger_resolutions_after"
+      ],
+      "ResolutionCommittedPassedByUnseated": [
+        "ledger_resolutions_after"
+      ],
+      "ResolutionNotCommittedPassedByAbsent": [
+        "ledger_resolutions_after"
+      ],
+      "ResolutionNotCommittedPassedByUnseated": [
+        "ledger_resolutions_after"
+      ],
       "SettleStartAnotherEpoch": [
         "ledger_identity",
         "ledger_epoch",
@@ -244,6 +324,20 @@
         "row_starts"
       ],
       "SettleStartLeft": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartNotSeatedAbsent": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartNotSeatedUnseated": [
         "ledger_identity",
         "ledger_epoch",
         "ledger_starts",
@@ -285,6 +379,58 @@
         "binding",
         "attempt_count"
       ]
+    },
+    "dead_bindings": {
+      "DescribeAbsent": [
+        "ledger_identity"
+      ],
+      "IntendResolutionPassedByAbsent": [
+        "ledger_resolutions_after"
+      ],
+      "IntendResolutionPassedByUnseated": [
+        "ledger_resolutions_after"
+      ],
+      "IntendStartPutBack": [
+        "binding"
+      ],
+      "ObserveAbsent": [
+        "ledger_epoch",
+        "ledger_identity",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ObserveUnseated": [
+        "ledger_epoch",
+        "ledger_identity",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ResolutionCommittedPassedByAbsent": [
+        "ledger_resolutions_after"
+      ],
+      "ResolutionCommittedPassedByUnseated": [
+        "ledger_resolutions_after"
+      ],
+      "ResolutionNotCommittedPassedByAbsent": [
+        "ledger_resolutions_after"
+      ],
+      "ResolutionNotCommittedPassedByUnseated": [
+        "ledger_resolutions_after"
+      ],
+      "SettleStartNotSeatedAbsent": [
+        "ledger_epoch",
+        "ledger_identity",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartNotSeatedUnseated": [
+        "ledger_epoch",
+        "ledger_identity",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ]
     }
   },
   "deep": {
@@ -294,8 +440,17 @@
     "model_sha256": "1e9d80f6377f9a9e9f18ba2592edcc7a1e443d920a686c6dc92569e276da954a",
     "config_sha256": "059d837f7ee2e6c87c70ae54d03b94932af8a38a127f4a6348f7045629adb499",
     "incoming_companion_sha256": "290f79966bc2bf8167d5c925ed9266e0f60897829b06db0e2bf5b7001fa19ee6",
-    "output_companion_sha256": "10eb648f0cd24bda57138b5c21e0a8e2a546c571502e6cac5473450656ef360e",
+    "output_companion_sha256": "de4102b889119464b849da19cc9d66cb39550ae702e93ffbd751945a337fa822",
     "admitted_transitions": {
+      "DescribeAbsent": [
+        "OptionAttentionLedgerIdentityValues"
+      ],
+      "IntendResolutionPassedByAbsent": [
+        "0..2"
+      ],
+      "IntendResolutionPassedByUnseated": [
+        "0..2"
+      ],
       "IntendStartAnnounced": [
         "AttentionAttemptBindingValues",
         "0..2",
@@ -303,6 +458,12 @@
       ],
       "IntendStartPutBack": [
         "AttentionAttemptBindingValues",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveAbsent": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
         "0..2",
         "0..2"
       ],
@@ -319,6 +480,12 @@
         "0..2"
       ],
       "ObserveCountsTheLedger": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "0..2"
+      ],
+      "ObserveUnseated": [
         "OptionAttentionLedgerIdentityValues",
         "0..2",
         "0..2",
@@ -372,6 +539,18 @@
         "0..2",
         "0..2"
       ],
+      "ResolutionCommittedPassedByAbsent": [
+        "0..2"
+      ],
+      "ResolutionCommittedPassedByUnseated": [
+        "0..2"
+      ],
+      "ResolutionNotCommittedPassedByAbsent": [
+        "0..2"
+      ],
+      "ResolutionNotCommittedPassedByUnseated": [
+        "0..2"
+      ],
       "SettleStartAnotherEpoch": [
         "OptionAttentionLedgerIdentityValues",
         "0..2",
@@ -387,6 +566,20 @@
         "0..2"
       ],
       "SettleStartLeft": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleStartNotSeatedAbsent": [
+        "OptionAttentionLedgerIdentityValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "0..2"
+      ],
+      "SettleStartNotSeatedUnseated": [
         "OptionAttentionLedgerIdentityValues",
         "0..2",
         "0..2",
@@ -439,6 +632,15 @@
       "model:Some(v)": "[tag |-> \"some\", value |-> v]"
     },
     "binding_orders": {
+      "DescribeAbsent": [
+        "ledger_identity"
+      ],
+      "IntendResolutionPassedByAbsent": [
+        "ledger_resolutions_after"
+      ],
+      "IntendResolutionPassedByUnseated": [
+        "ledger_resolutions_after"
+      ],
       "IntendStartAnnounced": [
         "ledger_starts_after",
         "attempt_count",
@@ -448,6 +650,12 @@
         "ledger_starts_after",
         "binding",
         "attempt_count"
+      ],
+      "ObserveAbsent": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "ledger_resolutions"
       ],
       "ObserveAnotherEpoch": [
         "ledger_identity",
@@ -466,6 +674,12 @@
         "ledger_epoch",
         "ledger_resolutions",
         "ledger_starts"
+      ],
+      "ObserveUnseated": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "ledger_resolutions"
       ],
       "ObserveUnseatsOnAResolutionNeverAnnounced": [
         "ledger_identity",
@@ -515,6 +729,18 @@
         "starts",
         "resolutions"
       ],
+      "ResolutionCommittedPassedByAbsent": [
+        "ledger_resolutions_after"
+      ],
+      "ResolutionCommittedPassedByUnseated": [
+        "ledger_resolutions_after"
+      ],
+      "ResolutionNotCommittedPassedByAbsent": [
+        "ledger_resolutions_after"
+      ],
+      "ResolutionNotCommittedPassedByUnseated": [
+        "ledger_resolutions_after"
+      ],
       "SettleStartAnotherEpoch": [
         "ledger_identity",
         "ledger_epoch",
@@ -530,6 +756,20 @@
         "row_starts"
       ],
       "SettleStartLeft": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartNotSeatedAbsent": [
+        "ledger_identity",
+        "ledger_epoch",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartNotSeatedUnseated": [
         "ledger_identity",
         "ledger_epoch",
         "ledger_starts",
@@ -570,6 +810,58 @@
       "StartNotCommittedWithdrawn": [
         "binding",
         "attempt_count"
+      ]
+    },
+    "dead_bindings": {
+      "DescribeAbsent": [
+        "ledger_identity"
+      ],
+      "IntendResolutionPassedByAbsent": [
+        "ledger_resolutions_after"
+      ],
+      "IntendResolutionPassedByUnseated": [
+        "ledger_resolutions_after"
+      ],
+      "IntendStartPutBack": [
+        "binding"
+      ],
+      "ObserveAbsent": [
+        "ledger_epoch",
+        "ledger_identity",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ObserveUnseated": [
+        "ledger_epoch",
+        "ledger_identity",
+        "ledger_resolutions",
+        "ledger_starts"
+      ],
+      "ResolutionCommittedPassedByAbsent": [
+        "ledger_resolutions_after"
+      ],
+      "ResolutionCommittedPassedByUnseated": [
+        "ledger_resolutions_after"
+      ],
+      "ResolutionNotCommittedPassedByAbsent": [
+        "ledger_resolutions_after"
+      ],
+      "ResolutionNotCommittedPassedByUnseated": [
+        "ledger_resolutions_after"
+      ],
+      "SettleStartNotSeatedAbsent": [
+        "ledger_epoch",
+        "ledger_identity",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
+      ],
+      "SettleStartNotSeatedUnseated": [
+        "ledger_epoch",
+        "ledger_identity",
+        "ledger_starts",
+        "row_known",
+        "row_starts"
       ]
     }
   }

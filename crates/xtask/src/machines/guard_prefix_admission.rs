@@ -16,6 +16,8 @@ pub(crate) struct MachineGuardPrefixAdmission {
     /// Actual non-forced quantifier names in evaluation order. Domain roots
     /// above and Checked action arguments retain their original positions.
     pub(crate) binding_orders: BTreeMap<String, Vec<String>>,
+    /// Payloads proven absent from the complete Checked relation.
+    pub(crate) dead_bindings: BTreeMap<String, Vec<String>>,
 }
 
 /// Prepare a companion only when all three incoming files are byte-identical to
@@ -24,9 +26,13 @@ pub(crate) struct MachineGuardPrefixAdmission {
 /// transition schedule; an entirely unsupported input returns `None`.
 ///
 /// This schedule is for exhaustive safety exploration of the generated
-/// `ExclusivitySpec`. It preserves every parameter tuple, per-tuple guard order,
-/// successor and evaluation-error presence. It does not preserve which of
-/// several invalid tuples reports first, and is not a Boolean-existential,
+/// `ExclusivitySpec`. Guard scheduling preserves every parameter tuple and its
+/// guard order. Separately certified unused payloads may use one in-domain value:
+/// this preserves the full state/action relation and evaluation-error presence,
+/// but not duplicate-successor multiplicities or generated-state counts. This
+/// applies only to the generated TLA/Checked relation; runtime emitted effects
+/// may use those payloads and are unchanged, not covered by this equivalence.
+/// It does not preserve which of several invalid tuples reports first, and is not a Boolean-existential,
 /// `ENABLED`, fairness, simulation or witness-order equivalence contract.
 pub(crate) fn render_machine_guard_prefix_admission(
     schema: &MachineSchema,
@@ -133,14 +139,33 @@ impl<'a> CanonicalGuardPrefixInputs<'a> {
                     transition.name.to_string(),
                     compiler.dependency_binding_order(transition),
                 );
+                let dead =
+                    compiler.certified_dead_bindings(transition, &domains, &resolver.used_recipes);
+                if !dead.is_empty() {
+                    compiler
+                        .guard_dead_bindings
+                        .insert(transition.name.to_string(), dead);
+                }
                 if compiler.guard_prefix_cuts(transition).is_empty() {
                     compiler
                         .guard_prefix_admitted
                         .remove(transition.name.as_str());
-                    compiler
-                        .guard_binding_orders
-                        .remove(transition.name.as_str());
-                } else {
+                    if !compiler
+                        .guard_dead_bindings
+                        .contains_key(transition.name.as_str())
+                    {
+                        compiler
+                            .guard_binding_orders
+                            .remove(transition.name.as_str());
+                    }
+                }
+                if compiler
+                    .guard_prefix_admitted
+                    .contains(transition.name.as_str())
+                    || compiler
+                        .guard_dead_bindings
+                        .contains_key(transition.name.as_str())
+                {
                     transitions.insert(transition.name.to_string(), domains);
                 }
             }
@@ -155,6 +180,11 @@ impl<'a> CanonicalGuardPrefixInputs<'a> {
             transitions,
             domain_recipes: resolver.used_recipes,
             binding_orders: compiler.guard_binding_orders.clone(),
+            dead_bindings: compiler
+                .guard_dead_bindings
+                .iter()
+                .map(|(name, bindings)| (name.clone(), bindings.iter().cloned().collect()))
+                .collect(),
         }))
     }
 }

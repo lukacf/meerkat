@@ -46,14 +46,18 @@ them.
   memory and answered `Ok`. Its reads are unchanged.
   `meerkat::JobAwaitCoordinator::apply_terminal` answers the new
   `JobCompositionError::RegistryNotLive` when its registry is sealed or
-  retired and holds no wait on the job, where it answered `Ok`, and a
-  `JobAwaitDeliverySink` built with `new` answers
-  `JobDeliveryApplyError::Infrastructure` for it, which leaves the delivery
-  pending. A host that builds its sink for each route sees one pending
-  pass. Build the sink with `JobAwaitDeliverySink::with_registration_now`
-  to have the job's end told to the session's registration now (see
-  Fixed). No signature changes, and `JobCompositionError` is
-  `#[non_exhaustive]`.
+  retired and holds no wait on the job, where it answered `Ok`. A
+  `JobAwaitDeliverySink` built with the released constructor `new` answers
+  `JobDeliveryApplyError::Infrastructure` for that, so it now leaves
+  pending a delivery it used to acknowledge. The commonest case is a
+  delivery routed before its session was unregistered, for a job the
+  session does not await: the unregistered registry holds no wait on it.
+  A host that builds its sink for each route sees one pending pass, and
+  the route it builds next answers. The stock delivery hosts build their
+  sink with the new `JobAwaitDeliverySink::with_registration_now`, which
+  has the job's end told to the session's registration now and lets a
+  delivery for an unregistered session go on (see Fixed). No signature
+  changes, and `JobCompositionError` is `#[non_exhaustive]`.
 
 - **Rust hosts matching `ToolCatalogLoadRejectedReason` exhaustively:**
   `meerkat_core::ToolCatalogLoadRejectedReason` gains `HeldByAnotherSource`,
@@ -130,15 +134,17 @@ them.
   registration, is applied one pass of the delivery owner later than
   before (see Fixed). The pass that meets the registry applies nothing for
   it and reports the session in `RuntimeDeliveryPass::blocked_sessions`,
-  and the owner applies the delivery at its next wake. The owner runs no
-  timer for this: it takes a blocked session up again when a session's
-  executor attaches, when the runtime signals that a run may have ended,
-  when its continuation sources change, when another delivery is
-  committed for the same session, and at a reconcile. On an idle runtime
-  the delivery waits for the first of these. The removal of a registration
-  by an archive is the case in which no registration follows: a delivery
-  routed while the archive held its recovered registration is applied at
-  that next wake.
+  and the owner applies the delivery at its next pass over it. The owner
+  runs no timer for this, and a registration alone starts no pass. It
+  takes a blocked session up again when an executor attachment is
+  committed as serving or the runtime signals that a run may have ended
+  (after each iteration and each exit of a runtime loop), for any session
+  of the runtime; when its continuation sources or the continuations it
+  owes change; when another delivery is committed for the same session's
+  runtime; and at a reconcile. On an idle runtime the delivery waits for
+  the first of these. The removal of a registration by an archive is the
+  case in which no registration follows: a delivery routed while the
+  archive held its recovered registration is applied at that next pass.
 
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.
@@ -233,26 +239,27 @@ them.
   before the session can register again. A sealed registry keeps what it
   held readable, stores nothing and refuses every change of an operation
   (see Breaking). That also holds for a registry sealed by a durability
-  reload: inside a run that the reload is tearing down, a shell job start,
-  `mob_wait_ready` and `await_job` can now be refused where they were
-  answered. A run that goes on belongs to a registration that stands,
-  whose registry is open, so none of its calls is answered differently. A
-  delivery that meets a registry that is no longer its session's is not
-  acknowledged on that registry's word. The stock delivery hosts ask the
-  runtime for the registry of the session's registration now and tell the
-  job's end to the wait held there, at most three times
-  (`JobAwaitDeliverySink::with_registration_now`, with the new
+  reload: inside a run that the reload is tearing down, a shell job call
+  (a start, or a status, list or cancel call that has an ended job's end
+  still to apply), `mob_wait_ready` and `await_job` can now be refused
+  where they were answered. A run that goes on belongs to a registration
+  that stands, whose registry is open, so none of its calls is answered
+  differently. A delivery that meets a registry that is no longer its
+  session's is not acknowledged on that registry's word. The stock
+  delivery hosts ask the runtime for the registry of the session's
+  registration now and tell the job's end to the wait held there, at most
+  three times (`JobAwaitDeliverySink::with_registration_now`, with the new
   `SessionOperationsSource`). While the session shows no other registry, a
   delivery routed with an unregistered registration goes on as before,
-  since the unregister ended its waits. One routed with a sealed
-  registration is left pending by that application, for one wake of the
-  delivery owner: the owner applies it again at its next wake through a
-  route built then (see Changed). A registration the session has by then
-  is told the job's end. If the session still has none, the delivery is
-  acknowledged as any delivery for a session without a registration is,
-  and the wait in its stored operations row is left running. The two
-  removals are in the source since 0.9.0 (the archive's) and 0.9.6 (the
-  settlement's).
+  since an unregistered registry holds no running wait. One routed with a
+  sealed registration is left pending by that application, for one pass of
+  the delivery owner: the owner applies it again at its next pass over it,
+  through a route built then (see Changed). A registration the session has
+  by then is told the job's end. If the session still has none, the
+  delivery is acknowledged as any delivery for a session without a
+  registration is, and the wait in its stored operations row is left
+  running. The two removals are in the source since 0.9.0 (the archive's)
+  and 0.9.6 (the settlement's).
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.

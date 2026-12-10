@@ -4540,13 +4540,21 @@ Both hosts choose it, and a deployment that chooses nothing behaves as before:
   error a local member's build ends with when no namespace grant is issued
   for its WorkGraph tools (`WorkGraph tools enabled without a host-issued
   namespace grant`).
-- The member host states that it serves the tools. The controlling host
-  refuses to place a member of a named profile on a host that did not state
-  it, and a member host that does not serve them refuses to build or revive
-  a member that was given them (`unsupported`, naming the member): a member
-  is never built without the tools its spawn recorded. A member host that is
+- The member host states that it serves the tools: it is started with member
+  work orders declared, `MobHostActorOptions::with_member_work_orders(true)`
+  passed to `spawn_mob_host_actor_with_options` (`spawn_mob_host_actor`
+  declares nothing). The one option does both things: the host states the
+  capability in every bind, rebind and status answer, and it builds the
+  members that were given the tools with them. The controlling host refuses
+  to place a member of a named profile on a host that did not state it,
+  before anything is sent to that host
+  (`MobError::MemberWorkOrdersNotDeclared`, naming the host), and a member
+  host that does not serve the tools refuses to build or revive a member
+  that was given them (`unsupported`, naming the member): a member is never
+  built without the tools its spawn recorded. A member host that is
   restarted without the choice still starts; that one member is reported
-  unhealthy and its other members are revived.
+  unhealthy and its other members are revived. Started again with the
+  choice, the host revives that member too.
 
 The member host mounts the four tools as forwarding tools. Each call travels
 to the controlling host as one typed request, signed with the member's own
@@ -4594,7 +4602,9 @@ handler. What follows from it:
   item tools and the other order tools (`workgraph_order_offer`, `withdraw`,
   `close`, `sever` and `list`) have no request on this lane.
 - **Mixed versions.** A controlling host of an earlier release does not know
-  the four requests and answers each `unsupported`; nothing runs.
+  the four requests and answers each `unsupported`; nothing runs. A member
+  host of an earlier release never states the capability, so no member of a
+  named profile is placed on it.
 
 ## External Members
 

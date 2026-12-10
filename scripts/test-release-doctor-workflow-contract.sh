@@ -1491,6 +1491,102 @@ elif name == "archive-shape-upload-step-key-outside-the-list":
         "        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2\n"
         "        timeout-minutes: 30\n",
     )
+elif name == "archive-shape-publisher-runner-quoted-with-a-hash-inside":
+    # Inside quotes ` #` starts no comment: YAML reads the label
+    # `ubuntu-24.04 # x`, which is another runner's.
+    replace_once(
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: ubuntu-24.04\n",
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        '    runs-on: "ubuntu-24.04 # x"\n',
+    )
+elif name == "archive-shape-publisher-runner-single-quoted-with-a-hash-inside":
+    replace_once(
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: ubuntu-24.04\n",
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: 'ubuntu-24.04 #x'\n",
+    )
+elif name == "archive-shape-publisher-runner-quotes-inside-quotes":
+    # The label YAML reads holds the double quotes.
+    replace_once(
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: ubuntu-24.04\n",
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: '\"ubuntu-24.04\"'\n",
+    )
+elif name == "archive-shape-publisher-runner-unclosed-quote":
+    # No YAML at all, and no label the check holds.
+    replace_once(
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: ubuntu-24.04\n",
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: 'ubuntu-24.04\n",
+    )
+elif name == "archive-shape-publisher-runner-quoted-with-a-hash-against-the-quote":
+    # A comment starts after white space: `#x` right after the closing quote
+    # is none, and the line is no YAML.
+    replace_once(
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: ubuntu-24.04\n",
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        '    runs-on: "ubuntu-24.04"#x\n',
+    )
+elif name == "archive-shape-publisher-runner-quoted-with-a-comment":
+    # Equivalent: a comment after the closing quote is no part of the label,
+    # whatever the comment holds. The label ends at its first closing quote:
+    # a later quote in the comment, with a `#` after it, closes nothing.
+    replace_once(
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: ubuntu-24.04\n",
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        '    runs-on: "ubuntu-24.04" # the image of "python3" # the one label\n',
+    )
+elif name == "archive-shape-publisher-runner-in-two-kinds-of-quotes":
+    # A quote is closed by its own kind: this one is not closed, and the line
+    # is no YAML.
+    replace_once(
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: ubuntu-24.04\n",
+        "      needs.build_binaries_critical_gate.result == 'success'\n"
+        "    runs-on: 'ubuntu-24.04\"\n",
+    )
+elif name == "archive-shape-publisher-on-another-ubuntu-version":
+    # Another image GitHub hosts, under a label that does not move: still not
+    # the one that is there.
+    replace_once(
+        "        publish_critical_release_assets,\n"
+        "        release_prebuild,\n"
+        "      ]\n"
+        "    runs-on: ubuntu-24.04\n",
+        "        publish_critical_release_assets,\n"
+        "        release_prebuild,\n"
+        "      ]\n"
+        "    runs-on: ubuntu-22.04\n",
+    )
+elif name == "archive-shape-publisher-download-step-env":
+    # The artifact download is an action too, and runs in node.
+    replace_once(
+        "      - name: Download this run's release archives\n"
+        "        if: ${{ needs.release_prebuild.outputs.run_id == '' }}\n"
+        "        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4\n",
+        "      - name: Download this run's release archives\n"
+        "        if: ${{ needs.release_prebuild.outputs.run_id == '' }}\n"
+        "        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4\n"
+        "        env:\n"
+        "          NODE_OPTIONS: --require=./scripts/preload.cjs\n",
+    )
+elif name == "archive-shape-trailing-publisher-upload-step-env":
+    # Each publisher's steps are held: the trailing one's upload as the
+    # critical one's.
+    replace_once(
+        "      - name: Publish release archives\n"
+        "        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2\n",
+        "      - name: Publish release archives\n"
+        "        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2\n"
+        "        env:\n"
+        "          NODE_OPTIONS: --require=./prepared-release-artifacts/preload.cjs\n",
+    )
 elif name == "archive-shape-read-or-true-hosted":
     # The matrix build job reads the archive and goes on whatever the read
     # said.
@@ -3264,6 +3360,43 @@ expect_fail_named archive-shape-publisher-checkout-env "${TEST_ROOT}/archive-sha
 mutate archive-shape-upload-step-key-outside-the-list "${TEST_ROOT}/archive-shape-upload-step-key-outside-the-list.yml"
 expect_fail_named archive-shape-upload-step-key-outside-the-list "${TEST_ROOT}/archive-shape-upload-step-key-outside-the-list.yml" \
   "job \`publish_critical_release_assets\` step \`Publish Linux and macOS arm64 release assets\` sets \`timeout-minutes\`; ${ACTION_STEP_KEYS}" archive-shape
+# A quoted runner label is what stands between its quotes, and only a comment
+# may follow the closing quote: ` #` inside the quotes is part of the label,
+# and quotes inside quotes are too.
+RUNNER_READ="a publisher's read of the archives runs on an Ubuntu image GitHub hosts"
+mutate archive-shape-publisher-runner-quoted-with-a-hash-inside "${TEST_ROOT}/archive-shape-publisher-runner-quoted-with-a-hash-inside.yml"
+expect_fail_named archive-shape-publisher-runner-quoted-with-a-hash-inside "${TEST_ROOT}/archive-shape-publisher-runner-quoted-with-a-hash-inside.yml" \
+  "job \`publish_critical_release_assets\` runs on \`ubuntu-24.04 # x\`; ${RUNNER_READ}" archive-shape
+mutate archive-shape-publisher-runner-single-quoted-with-a-hash-inside "${TEST_ROOT}/archive-shape-publisher-runner-single-quoted-with-a-hash-inside.yml"
+expect_fail_named archive-shape-publisher-runner-single-quoted-with-a-hash-inside "${TEST_ROOT}/archive-shape-publisher-runner-single-quoted-with-a-hash-inside.yml" \
+  "job \`publish_critical_release_assets\` runs on \`ubuntu-24.04 #x\`; ${RUNNER_READ}" archive-shape
+mutate archive-shape-publisher-runner-quotes-inside-quotes "${TEST_ROOT}/archive-shape-publisher-runner-quotes-inside-quotes.yml"
+expect_fail_named archive-shape-publisher-runner-quotes-inside-quotes "${TEST_ROOT}/archive-shape-publisher-runner-quotes-inside-quotes.yml" \
+  "job \`publish_critical_release_assets\` runs on \`\"ubuntu-24.04\"\`; ${RUNNER_READ}" archive-shape
+mutate archive-shape-publisher-runner-unclosed-quote "${TEST_ROOT}/archive-shape-publisher-runner-unclosed-quote.yml"
+expect_fail_named archive-shape-publisher-runner-unclosed-quote "${TEST_ROOT}/archive-shape-publisher-runner-unclosed-quote.yml" \
+  "job \`publish_critical_release_assets\` runs on \`'ubuntu-24.04\`; ${RUNNER_READ}" archive-shape
+mutate archive-shape-publisher-runner-quoted-with-a-hash-against-the-quote "${TEST_ROOT}/archive-shape-publisher-runner-quoted-with-a-hash-against-the-quote.yml"
+expect_fail_named archive-shape-publisher-runner-quoted-with-a-hash-against-the-quote "${TEST_ROOT}/archive-shape-publisher-runner-quoted-with-a-hash-against-the-quote.yml" \
+  "ubuntu-24.04\"#x\`; ${RUNNER_READ}" archive-shape
+mutate archive-shape-publisher-runner-quoted-with-a-comment "${TEST_ROOT}/archive-shape-publisher-runner-quoted-with-a-comment.yml"
+expect_pass archive-shape-publisher-runner-quoted-with-a-comment "${TEST_ROOT}/archive-shape-publisher-runner-quoted-with-a-comment.yml" archive-shape
+mutate archive-shape-publisher-runner-in-two-kinds-of-quotes "${TEST_ROOT}/archive-shape-publisher-runner-in-two-kinds-of-quotes.yml"
+expect_fail_named archive-shape-publisher-runner-in-two-kinds-of-quotes "${TEST_ROOT}/archive-shape-publisher-runner-in-two-kinds-of-quotes.yml" \
+  "job \`publish_critical_release_assets\` runs on \`'ubuntu-24.04\"\`; ${RUNNER_READ}" archive-shape
+# The label is the one that is there on each publisher: another Ubuntu image
+# under a label that does not move is not it.
+mutate archive-shape-publisher-on-another-ubuntu-version "${TEST_ROOT}/archive-shape-publisher-on-another-ubuntu-version.yml"
+expect_fail_named archive-shape-publisher-on-another-ubuntu-version "${TEST_ROOT}/archive-shape-publisher-on-another-ubuntu-version.yml" \
+  "job \`publish_github_release\` runs on \`ubuntu-22.04\`; ${RUNNER_READ}, under the one label the check holds (\`runs-on: ubuntu-24.04\`)" archive-shape
+# The keys of a step that uses an action are held on the downloads as on the
+# checkout and the upload, and on each publisher.
+mutate archive-shape-publisher-download-step-env "${TEST_ROOT}/archive-shape-publisher-download-step-env.yml"
+expect_fail_named archive-shape-publisher-download-step-env "${TEST_ROOT}/archive-shape-publisher-download-step-env.yml" \
+  "job \`publish_critical_release_assets\` step \`Download this run's release archives\` sets \`env\`; ${ACTION_STEP_KEYS}" archive-shape
+mutate archive-shape-trailing-publisher-upload-step-env "${TEST_ROOT}/archive-shape-trailing-publisher-upload-step-env.yml"
+expect_fail_named archive-shape-trailing-publisher-upload-step-env "${TEST_ROOT}/archive-shape-trailing-publisher-upload-step-env.yml" \
+  "job \`publish_github_release\` step \`Publish release archives\` sets \`env\`; ${ACTION_STEP_KEYS}" archive-shape
 mutate_tree archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted"
 expect_tree_fail_named archive-shape-windows-action-steps-quoted "${TEST_ROOT}/archive-shape-windows-action-steps-quoted" \
   "\`.github/actions/build-windows-cross/action.yml\` has no \`steps:\` list at column 2 for the contract checks to read" archive-shape

@@ -948,26 +948,24 @@ them.
   holding recovery work. Every session-owned build through
   `FactoryAgentBuilder` with a job store and a realm now reads the job of
   each running wait the session holds and tells an ended job's end to its
-  wait as a delivery does, and `await_job` does the same for the session's
-  other running waits (the new
+  wait as a delivery does (the new
   `JobAwaitCoordinator::reconcile_waits`, which answers a
   `JobWaitReconciliation`). A wait whose job cannot be read, or whose end
   cannot be told, is left running with a warning that names the wait and
-  the cause, and is asked again at the session's next build or await; it
-  fails neither. A host whose builder holds another job store than the
+  the cause, and is asked again at the session's next build; it does not
+  fail the build. A host whose builder holds another job store than the
   one it awaits in gets that warning at every session-owned build, for
   each running wait of the session, also while the job still runs: the
   builder's store does not hold the job. Such a host gives the builder
   the store it awaits in. Each wait is read under the realm its own
   source names, whatever realm the session is built under. A registration
-  that is neither built nor awaited keeps such a wait as running until
-  its next build or await: one a host attached an executor to without
-  building an agent, or one a mob published for a member whose restore
-  failed. Nothing of the session runs on such a registration meanwhile.
-  A host that builds session agents with a builder of its own calls
-  `reconcile_waits` when it builds an agent on a registration. By source
-  the wait, its recovery as running and the route to the base sink alone
-  are in 0.9.0.
+  that is not built keeps such a wait as running until its next build:
+  one a host attached an executor to without building an agent, or one a
+  mob published for a member whose restore failed. Nothing of the session
+  runs on such a registration meanwhile. A host that builds session
+  agents with a builder of its own calls `reconcile_waits` when it builds
+  an agent on a registration. By source the wait, its recovery as running
+  and the route to the base sink alone are in 0.9.0.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.

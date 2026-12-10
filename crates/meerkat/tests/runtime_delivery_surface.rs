@@ -342,6 +342,46 @@ impl AwaitedWithoutARegistration {
             .map(|wait| wait.status)
     }
 
+    /// The wait as a registration that starts from the session's stored
+    /// operations row holds it, once that row holds the wait as ended. A
+    /// registration stores its operations after the wait's end was told, so
+    /// this waits for the row, with a bound.
+    async fn stored_wait_once_ended(
+        &self,
+        store: &dyn meerkat_runtime::RuntimeStore,
+    ) -> meerkat_core::ops_lifecycle::OperationLifecycleSnapshot {
+        use meerkat_core::ops_lifecycle::OpsLifecycleRegistry;
+
+        let runtime_id = meerkat_runtime::LogicalRuntimeId::for_session(&self.session_id);
+        let mut last = None;
+        let ended = tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                let stored = store
+                    .load_ops_lifecycle(&runtime_id)
+                    .await
+                    .expect("the operations row is read")
+                    .expect("the session has an operations row");
+                let held = meerkat_runtime::RuntimeOpsLifecycleRegistry::from_recovered(stored)
+                    .expect("the stored operations row recovers")
+                    .snapshot(&self.wait)
+                    .expect("snapshot");
+                if held.as_ref().is_some_and(|held| held.terminal) {
+                    return held;
+                }
+                last = held.map(|held| held.status);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        match ended {
+            Ok(Some(held)) => held,
+            _ => panic!(
+                "a minute after the session's build its stored operations row holds the wait \
+                 as {last:?}"
+            ),
+        }
+    }
+
     /// The job's end as the job store holds it.
     async fn job_end(&self) -> Option<meerkat::JobTerminalResult> {
         self.jobs
@@ -479,15 +519,15 @@ async fn pass_where(
 ///
 /// The session is then built through the hosted composition. Its
 /// registration recovers the wait as running, and the build asks the wait's
-/// job in the composition's job store: the wait holds the job's end.
+/// job in the composition's job store and tells the wait the job's end. The
+/// row reads that end in the session's stored operations row, which is what
+/// every later registration of the session recovers.
 ///
 /// The composition arms no delivery owner of its own here, so that the row's
 /// owner is the only one over the bundle's job store.
 #[tokio::test]
 async fn a_delivery_a_sealed_registration_left_pending_is_acknowledged_at_the_owners_next_wake() {
-    use meerkat_core::ops_lifecycle::{
-        OperationStatus, OperationTerminalOutcome, OpsLifecycleRegistry,
-    };
+    use meerkat_core::ops_lifecycle::{OperationStatus, OperationTerminalOutcome};
 
     let temp = tempfile::tempdir().expect("tempdir");
     let (service, adapter, observer) = build_service_without_a_delivery_owner(temp.path()).await;
@@ -595,13 +635,10 @@ async fn a_delivery_a_sealed_registration_left_pending_is_acknowledged_at_the_ow
     .await
     .expect("the session is built");
 
-    let built = adapter
-        .ops_lifecycle_registry(&awaited.session_id)
-        .await
-        .expect("the session's registration has an operations registry")
-        .snapshot(&awaited.wait)
-        .expect("snapshot")
-        .expect("the registration recovered the wait");
+    // The stored row is read, and no registry of the session's registration:
+    // the row holds the end once the registration has stored its operations,
+    // and holds it from then on, whatever becomes of that registration.
+    let built = awaited.stored_wait_once_ended(store.as_ref()).await;
     let encoded = serde_json::to_string(&terminal).expect("the job's end encodes");
     assert!(
         built.status == OperationStatus::Completed
@@ -610,8 +647,8 @@ async fn a_delivery_a_sealed_registration_left_pending_is_acknowledged_at_the_ow
                 Some(OperationTerminalOutcome::Completed(result))
                     if !result.is_error && result.content == encoded
             ),
-        "the session's build left the recovered wait as {:?}, while its job ended as \
-         {terminal:?}",
+        "the session's build left the recovered wait as {:?} in the stored operations row, \
+         while its job ended as {terminal:?}",
         (built.status, &built.terminal_outcome)
     );
 }

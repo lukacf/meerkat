@@ -509,14 +509,14 @@ Notification subscriptions are independent from this wait binding.
 A job's delivery tells the job's end to the wait once. A delivery applied
 while the session has no runtime registration reaches no wait, and the
 session's next registration recovers the wait as running. The next
-session-owned build through `FactoryAgentBuilder`, and the next `await_job`
-for the session, read the job of every running wait of the session and end
-the waits whose job has ended (`JobAwaitCoordinator::reconcile_waits`). A
-host that builds session agents with a builder of its own calls
-`reconcile_waits` itself when it builds an agent on a registration. The
-builder reads the jobs in its own job store, so a host that awaits in
-another store gives the builder that one: a wait whose job the builder's
-store does not hold is left running, with a warning at every build.
+session-owned build through `FactoryAgentBuilder` reads the job of every
+running wait of the session and ends the waits whose job has ended
+(`JobAwaitCoordinator::reconcile_waits`). A host that builds session agents
+with a builder of its own calls `reconcile_waits` itself when it builds an
+agent on a registration. The builder reads the jobs in its own job store, so
+a host that awaits in another store gives the builder that one: a wait whose
+job the builder's store does not hold is left running, with a warning at
+every build.
 
 ## See Also
 

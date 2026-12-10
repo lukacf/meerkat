@@ -22746,6 +22746,12 @@ mod tests {
     /// session awaited a job, after the job ended: the session's first turn
     /// builds it on a registration that recovered the wait as running, and
     /// the build asks the wait's job. The wait holds the job's end.
+    ///
+    /// The turn is the host's test entry, `start_turn`: it builds the session
+    /// from the recovered create request a turn through the runtime builds
+    /// it from, on a registration that has no runtime executor. No run of the
+    /// runtime follows that build, so the registration is still the session's
+    /// when the row reads its registry.
     #[tokio::test]
     async fn a_cold_sessions_first_turn_after_a_restart_ends_the_wait_on_a_job_that_ended_meanwhile()
      {
@@ -22774,53 +22780,6 @@ mod tests {
             awaited.held_by(&host).await,
             awaited.ended(),
             "the session's build after the restart asked the job of the recovered wait"
-        );
-        host.shutdown().await;
-    }
-
-    /// The same stores, and a host that awaits another job for the session
-    /// before any turn builds it: the await registers the session, which
-    /// recovers the first wait as running, and asks every running wait of
-    /// the session for its job. The first wait holds its job's end, and the
-    /// wait on the job awaited now runs on.
-    #[tokio::test]
-    async fn an_await_after_a_restart_ends_the_wait_on_a_job_that_ended_meanwhile() {
-        use meerkat_core::ops_lifecycle::{OperationStatus, OpsLifecycleRegistry};
-
-        let temp = tempfile::tempdir().expect("tempdir");
-        let awaited = AwaitedAcrossARestart::under(temp.path()).await;
-        let host = restart_realm_host(
-            temp.path(),
-            "agent-sessions-b",
-            restart_realm_stores(temp.path()).await,
-        );
-
-        let (another, _claim) = AwaitedAcrossARestart::running_job(
-            &host.detached_job_service(),
-            "awaited-after-the-restart",
-            &awaited.session_id,
-        )
-        .await;
-        let waiting = host
-            .await_job(&awaited.session_id, &another)
-            .await
-            .expect("the host awaits another job for the session");
-
-        assert_eq!(
-            awaited.held_by(&host).await,
-            awaited.ended(),
-            "the await asked the job of the wait the registration recovered"
-        );
-        assert_eq!(
-            host.runtime_adapter
-                .ops_lifecycle_registry(&awaited.session_id)
-                .await
-                .expect("the session's registration has an operations registry")
-                .snapshot(&waiting.operation_id)
-                .expect("snapshot")
-                .map(|wait| wait.status),
-            Some(OperationStatus::Running),
-            "the job awaited now has not ended"
         );
         host.shutdown().await;
     }

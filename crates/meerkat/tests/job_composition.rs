@@ -1604,41 +1604,60 @@ fn holds_the_end(
 /// registration the session has next recovers the wait as running, and
 /// nothing delivers the job's end a second time.
 ///
-/// An await of another job on that registration asks every running wait of
-/// the session for its job: the recovered wait holds its job's end
-/// afterwards, and the wait on the other job runs on.
+/// An await of another job on that registration binds the wait it was asked
+/// for and asks no other wait of the session for its job: the recovered wait
+/// stays running and its job is not read. The pass over the session's
+/// running waits is what ends it.
 #[tokio::test]
-async fn an_await_of_another_job_ends_a_recovered_wait_whose_job_ended_meanwhile() {
-    let jobs = DetachedJobService::new(Arc::new(MemoryDetachedJobStore::new()));
+async fn an_await_of_another_job_asks_no_other_wait_of_its_session() {
+    let memory = Arc::new(MemoryDetachedJobStore::new());
     let session_id = SessionId::new();
     let left = Arc::new(RuntimeOpsLifecycleRegistry::new());
-    let (ended, claim, waiting) =
-        awaited_running_job(&jobs, "ended-without-a-registration", &session_id, &left).await;
-    let terminal = succeeds_untold(&jobs, &ended, &claim).await;
+    let (ended, claim, waiting) = awaited_running_job(
+        &DetachedJobService::new(memory.clone()),
+        "ended-without-a-registration",
+        &session_id,
+        &left,
+    )
+    .await;
+    let terminal = succeeds_untold(&DetachedJobService::new(memory.clone()), &ended, &claim).await;
     let recovered = recovered_from(&left);
     assert_eq!(
         held_as(&recovered, &waiting.operation_id),
         Some(OperationStatus::Running),
         "the row's premise: the session's next registration recovers the wait as running"
     );
+    let store = Arc::new(UnreadableJobStore::over(memory));
+    let jobs = DetachedJobService::new(store.clone());
 
     let (_other, _other_claim, other_wait) =
         awaited_running_job(&jobs, "awaited-next", &session_id, &recovered).await;
 
-    assert!(
-        holds_the_end(recovered.as_ref(), &waiting.operation_id, &terminal),
-        "an await of another job left the recovered wait as {:?}, while its job ended as \
-         {terminal:?}",
-        recovered
-            .snapshot(&waiting.operation_id)
-            .expect("snapshot")
-            .map(|held| (held.status, held.terminal_outcome))
-    );
     assert_eq!(
-        held_as(&recovered, &other_wait.operation_id),
-        Some(OperationStatus::Running),
-        "the job awaited now has not ended"
+        (
+            held_as(&recovered, &waiting.operation_id),
+            held_as(&recovered, &other_wait.operation_id),
+            store.reads_of(ended.job_id())
+        ),
+        (
+            Some(OperationStatus::Running),
+            Some(OperationStatus::Running),
+            0
+        ),
+        "the await bound its own wait and read the job of no other"
     );
+
+    let found = JobAwaitCoordinator::new("realm-a", jobs.clone(), recovered.clone())
+        .reconcile_waits(&session_id)
+        .await
+        .expect("the registry lists its operations");
+
+    assert_eq!(found.ended, vec![ended.job_id().clone()], "{found:?}");
+    assert!(holds_the_end(
+        recovered.as_ref(),
+        &waiting.operation_id,
+        &terminal
+    ));
 }
 
 /// The pass over a session's running waits decides each by its own job and
@@ -1879,14 +1898,12 @@ async fn the_pass_ends_a_wait_as_a_delivery_of_the_jobs_end_does() {
 }
 
 /// A job store that can be made unable to read a job: while it refuses,
-/// every read of a job fails, or every read of the one job it was told.
-/// It keeps each read with the task that made it. Every other call is the
-/// wrapped store's.
+/// every read of a job fails. It keeps each read with the task that made
+/// it. Every other call is the wrapped store's.
 #[derive(Debug)]
 struct UnreadableJobStore {
     inner: Arc<MemoryDetachedJobStore>,
     refuses: AtomicBool,
-    only: std::sync::Mutex<Option<JobId>>,
     reads: std::sync::Mutex<Vec<(JobId, Option<tokio::task::Id>)>>,
 }
 
@@ -1898,21 +1915,13 @@ impl UnreadableJobStore {
         Self {
             inner,
             refuses: AtomicBool::new(false),
-            only: std::sync::Mutex::new(None),
             reads: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     /// Refuse every read, or none.
     fn refuse_reads(&self, refuses: bool) {
-        *self.only.lock().expect("the refused job") = None;
         self.refuses.store(refuses, Ordering::SeqCst);
-    }
-
-    /// Refuse the reads of `job_id` and no other.
-    fn refuse_reads_of(&self, job_id: &JobId) {
-        *self.only.lock().expect("the refused job") = Some(job_id.clone());
-        self.refuses.store(true, Ordering::SeqCst);
     }
 
     /// How many times `job_id` was read, refused reads included.
@@ -1947,14 +1956,7 @@ impl DetachedJobStore for UnreadableJobStore {
             .lock()
             .expect("the reads")
             .push((job_id.clone(), tokio::task::try_id()));
-        let refused = self.refuses.load(Ordering::SeqCst)
-            && self
-                .only
-                .lock()
-                .expect("the refused job")
-                .as_ref()
-                .is_none_or(|only| only == job_id);
-        if refused {
+        if self.refuses.load(Ordering::SeqCst) {
             return Err(DetachedJobError::Store(Self::REFUSAL.into()));
         }
         self.inner.get(job_id).await
@@ -2078,63 +2080,6 @@ async fn a_wait_whose_job_cannot_be_read_is_left_running_and_asked_again() {
         store.reads_of(reference.job_id()),
         2,
         "the next pass read the job again"
-    );
-    assert!(holds_the_end(
-        recovered.as_ref(),
-        &waiting.operation_id,
-        &terminal
-    ));
-}
-
-/// An await is not failed by another wait of the session whose job cannot be
-/// read. The wait it was asked for is bound, the other wait is left running,
-/// and the session's next await reads that wait's job again.
-#[tokio::test]
-async fn an_await_is_not_failed_by_another_wait_whose_job_cannot_be_read() {
-    let memory = Arc::new(MemoryDetachedJobStore::new());
-    let session_id = SessionId::new();
-    let left = Arc::new(RuntimeOpsLifecycleRegistry::new());
-    let (ended, claim, waiting) = awaited_running_job(
-        &DetachedJobService::new(memory.clone()),
-        "await-beside-an-unreadable-job",
-        &session_id,
-        &left,
-    )
-    .await;
-    let terminal = succeeds_untold(&DetachedJobService::new(memory.clone()), &ended, &claim).await;
-    let recovered = recovered_from(&left);
-    let store = Arc::new(UnreadableJobStore::over(memory));
-    let jobs = DetachedJobService::new(store.clone());
-
-    store.refuse_reads_of(ended.job_id());
-    let (another, _another_claim, another_wait) =
-        awaited_running_job(&jobs, "awaited-beside-it", &session_id, &recovered).await;
-
-    assert_eq!(
-        (
-            held_as(&recovered, &another_wait.operation_id),
-            held_as(&recovered, &waiting.operation_id),
-            store.reads_of(ended.job_id())
-        ),
-        (
-            Some(OperationStatus::Running),
-            Some(OperationStatus::Running),
-            1
-        ),
-        "the await bound its own wait, read the other wait's job once and left that wait running"
-    );
-
-    store.refuse_reads(false);
-    let again = JobAwaitCoordinator::new("realm-a", jobs.clone(), recovered.clone())
-        .await_job(&session_id, &another)
-        .await
-        .expect("the same job is awaited again");
-
-    assert_eq!(again.operation_id, another_wait.operation_id);
-    assert_eq!(
-        store.reads_of(ended.job_id()),
-        2,
-        "the next await read the other wait's job again"
     );
     assert!(holds_the_end(
         recovered.as_ref(),

@@ -366,18 +366,19 @@ pub struct JobWaitLeftRunning {
     pub error: JobCompositionError,
 }
 
+// The one caller is a session-owned build's pass, which no wasm32 build has.
+#[cfg(not(target_arch = "wasm32"))]
 impl JobWaitReconciliation {
     /// One warning for each wait the pass left undecided, for a caller that
-    /// has nobody to hand this answer to. `asked_at` names the caller.
-    pub(crate) fn warn_of_undecided(&self, session_id: &SessionId, asked_at: &'static str) {
+    /// has nobody to hand this answer to.
+    pub(crate) fn warn_of_undecided(&self, session_id: &SessionId) {
         for left in &self.undecided {
             tracing::warn!(
                 session_id = %session_id,
                 operation_id = %left.operation_id,
                 error = %left.error,
-                asked_at,
                 "a running wait on a detached job could not be decided and is left running; the \
-                 session's next build or await asks its job again"
+                 session's next build asks its job again"
             );
         }
     }
@@ -414,12 +415,9 @@ impl JobAwaitCoordinator {
     /// Record that `session_id` waits for the job `reference` names, in this
     /// coordinator's registry, and answer once the registry holds the wait.
     ///
-    /// A job that has already ended ends the wait at once. The call also
-    /// asks every other running wait of the session for its job, as
-    /// [`Self::reconcile_waits`] does: a wait whose job ended while nothing
-    /// could tell the session holds that end afterwards. A wait that pass
-    /// cannot decide is left running with a warning, and never fails the
-    /// await.
+    /// A job that has already ended ends the wait at once. No other wait of
+    /// the session is asked for its job here: [`Self::reconcile_waits`] is
+    /// the pass that asks them.
     pub async fn await_job(
         &self,
         session_id: &SessionId,
@@ -449,12 +447,6 @@ impl JobAwaitCoordinator {
         if let Some(terminal) = &latest.terminal_result {
             self.apply_terminal_to_operation(&operation_id, terminal)?;
         }
-        // The wait bound above was just asked. Every other running wait of
-        // the session is asked now: the registry may have recovered one
-        // whose job ended while the session had no registration, and no
-        // delivery tells that end a second time.
-        self.ask_running_waits(session_id, Some(&operation_id), "await_job")
-            .await;
         Ok(JobAwaitReceipt {
             reference: reference.clone(),
             operation_id,
@@ -489,9 +481,8 @@ impl JobAwaitCoordinator {
     /// Every session-owned build through
     /// [`FactoryAgentBuilder`](crate::FactoryAgentBuilder) with a job store
     /// and a realm makes this pass over the registry of the registration it
-    /// builds on, and [`Self::await_job`] makes it over its own. A host that
-    /// builds session agents with a builder of its own calls it when it
-    /// builds an agent on a registration.
+    /// builds on. A host that builds session agents with a builder of its
+    /// own calls it when it builds an agent on a registration.
     ///
     /// # Errors
     /// The registry could not list its operations. No wait was asked.
@@ -499,22 +490,11 @@ impl JobAwaitCoordinator {
         &self,
         session_id: &SessionId,
     ) -> Result<JobWaitReconciliation, JobCompositionError> {
-        self.reconcile_waits_except(session_id, None).await
-    }
-
-    /// [`Self::reconcile_waits`] without the wait `asked`, which its caller
-    /// asked itself.
-    async fn reconcile_waits_except(
-        &self,
-        session_id: &SessionId,
-        asked: Option<&OperationId>,
-    ) -> Result<JobWaitReconciliation, JobCompositionError> {
         let mut found = JobWaitReconciliation::default();
         for wait in self.operations.list_operations()? {
             if wait.kind != OperationKind::DetachedJobWait
                 || wait.status != OperationStatus::Running
                 || &wait.owner_session_id != session_id
-                || asked == Some(&wait.id)
             {
                 continue;
             }
@@ -567,24 +547,19 @@ impl JobAwaitCoordinator {
         Ok((job_id, true))
     }
 
-    /// [`Self::reconcile_waits`] for a caller that has nobody to hand the
-    /// answer to: every wait the pass leaves undecided, and a registry that
-    /// cannot list its operations, is a warning. `asked` is a wait the
-    /// caller asked itself; `asked_at` names the caller in the warnings.
-    pub(crate) async fn ask_running_waits(
-        &self,
-        session_id: &SessionId,
-        asked: Option<&OperationId>,
-        asked_at: &'static str,
-    ) {
-        match self.reconcile_waits_except(session_id, asked).await {
-            Ok(found) => found.warn_of_undecided(session_id, asked_at),
+    /// [`Self::reconcile_waits`] for a session's build, which has nobody to
+    /// hand the answer to: every wait the pass leaves undecided, and a
+    /// registry that cannot list its operations, is a warning. No wasm32
+    /// build makes that pass.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn ask_running_waits(&self, session_id: &SessionId) {
+        match self.reconcile_waits(session_id).await {
+            Ok(found) => found.warn_of_undecided(session_id),
             Err(error) => tracing::warn!(
                 session_id = %session_id,
                 error = %error,
-                asked_at,
                 "the running waits of the session on detached jobs could not be listed; none \
-                 was asked, and the session's next build or await asks again"
+                 was asked, and the session's next build asks again"
             ),
         }
     }

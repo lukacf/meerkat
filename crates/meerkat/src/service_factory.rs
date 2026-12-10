@@ -2331,9 +2331,7 @@ impl FactoryAgentBuilder {
         let session_id = bindings.session_id().clone();
         Some(meerkat_runtime::stack_relief::box_in_own_frame(move || {
             meerkat_runtime::stack_relief::relieve_caller_stack(move || async move {
-                waits
-                    .ask_running_waits(&session_id, None, "session build")
-                    .await;
+                waits.ask_running_waits(&session_id).await;
             })
         }))
     }

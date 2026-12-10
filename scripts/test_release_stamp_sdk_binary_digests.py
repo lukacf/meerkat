@@ -20,9 +20,10 @@ failed, counts a failed API call as "not yet", and gives up at its deadline.
 scripts/check-release-archive-shape, which every release build job runs on
 each archive it has packed, before the archive is stamped, attested or
 uploaded: it fails an archive with an extra member and one with an extension
-header, reaches the verdict of the SDK suites on every shared archive, and
-checks nothing under a name that is no release asset. The stamp reads an
-archive through the same function.
+header, and an `rkat-rpc` archive larger than the SDKs download at most,
+reaches the verdict of the SDK suites on every shared archive, and checks
+nothing under a name that is no release asset. The stamp reads an archive
+through the same function.
 
 scripts/release-pack-archive, which the build jobs that can run on a macOS
 runner pack with: one plain ustar member the check takes, and nothing packed
@@ -32,8 +33,9 @@ each one lists are enough to run the check, and the packing script where the
 job packs with it. And release.yml's two publishers: the step right before
 each upload of archives, run as the workflow has it, reads every archive of
 the set, stops at one the SDKs refuse and at a set that is empty. And the
-trigger of sdk-installer-rows.yml: its paths filter names what the installer
-rows of the two SDKs read, and nothing wider.
+trigger of sdk-installer-rows.yml: its paths filter is the list a row here
+holds, the files the two SDKs' installers are written in and the rows' own
+files, not every module the packages import.
 """
 
 from __future__ import annotations
@@ -580,6 +582,13 @@ class StampTests(unittest.TestCase):
             ),
             mib_256,
         )
+        # The check that every build job and each publisher runs holds the
+        # same number: an `rkat-rpc` archive over it would pass every read
+        # before the upload, and no SDK could download it.
+        self.assertEqual(
+            cap(Path("scripts/check-release-archive-shape"), r"^SDK_DOWNLOAD_MAX_BYTES = ([0-9 *]+)$"),
+            mib_256,
+        )
         # And the cap on the binary inside the archive: neither a build job
         # nor the stamp may take an archive whose binary an SDK would stop
         # reading. The check the build jobs run holds it; the stamp has none
@@ -750,6 +759,41 @@ class ArchiveShapeCheckTests(unittest.TestCase):
             [f"ok {good.name}", f"ok {also_good.name}"],
         )
         self.assertIn("1 of 3 archive(s)", result.stderr)
+
+    def test_refuses_an_rpc_archive_over_the_sdk_download_cap(self) -> None:
+        # The archive the SDKs download is `rkat-rpc`'s, and they stop at
+        # 256 MiB. A larger one has a shape every read takes and no SDK can
+        # fetch it, so it is refused for its size before it is opened. One of
+        # exactly the cap is read, and so is a larger archive of a binary the
+        # SDKs do not download. The files are sparse: nothing is written.
+        cap = 256 * 1024 * 1024
+        over = "over the 256 MiB the SDKs download at most"
+
+        def sparse(name: str, size: int) -> Path:
+            path = self.root / "dist" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("wb") as file:
+                file.truncate(size)
+            return path
+
+        for name in (
+            f"rkat-rpc-{self.VERSION}-x86_64-unknown-linux-gnu.tar.gz",
+            f"rkat-rpc-{self.VERSION}-x86_64-pc-windows-msvc.zip",
+        ):
+            with self.subTest(archive=name):
+                result = self.check(sparse(name, cap + 1))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"REFUSED {name} is {cap + 1} bytes, {over}", result.stderr)
+        for name, size in (
+            (f"rkat-rpc-{self.VERSION}-aarch64-unknown-linux-gnu.tar.gz", cap),
+            (f"rkat-{self.VERSION}-x86_64-unknown-linux-gnu.tar.gz", cap + 1),
+        ):
+            with self.subTest(archive=name, size=size):
+                result = self.check(sparse(name, size))
+                # Zero bytes are no archive: it is read, and refused for that.
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertNotIn(over, result.stderr)
+                self.assertIn(f"REFUSED {name} must hold exactly one regular file", result.stderr)
 
     def test_reads_the_binary_the_asset_is_named_for(self) -> None:
         # The archive holds `rkat-rpc`; under another binary's asset name it

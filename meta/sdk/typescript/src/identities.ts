@@ -188,6 +188,13 @@ export interface AgentSpec {
   peers?: readonly string[];
   addressability?: AgentAddressability;
   runtimeModeOverride?: AgentRuntimeMode;
+  /**
+   * The group the Console lists the agent under, whatever its profile is
+   * called. It is the label `group`, trimmed and not empty; display only,
+   * never authority. Name the group by this member or by that label, not
+   * by both with two values.
+   */
+  displayGroup?: string;
 }
 
 /** A create of 1 to 256 agents, all or nothing. They may name each other as peers. */
@@ -221,6 +228,59 @@ export interface AgentSet {
   profile?: string;
   addressability?: AgentAddressability;
   runtimeModeOverride?: AgentRuntimeMode;
+  /**
+   * Sets the group the Console lists the agent under (the label `group`,
+   * as on a create).
+   */
+  displayGroup?: string;
+  /**
+   * Removes the display group: the agent is listed by its profile again.
+   * Set the group or clear it, not both.
+   */
+  clearDisplayGroup?: boolean;
+}
+
+/** The label a display group is kept under. Display only; it gives no authority. */
+export const DISPLAY_GROUP_LABEL = "group";
+
+const CONTROL_CHARACTER = /\p{Cc}/u;
+// The same six characters the Python SDK trims: space, tab, line feed,
+// carriage return, vertical tab and form feed.
+const OUTER_SPACE = /^[ \t\n\r\v\f]+|[ \t\n\r\v\f]+$/g;
+
+/**
+ * A display group as it is sent: a text, trimmed of spaces, tabs and line
+ * breaks at its ends, not empty, and without a control character (the
+ * gateway's rule for a label's value).
+ */
+function displayGroupValue(value: unknown, where: string): string {
+  if (typeof value !== "string") throw new TypeError(`${where} is a text`);
+  const group = value.replace(OUTER_SPACE, "");
+  if (group.length === 0) throw new TypeError(`${where} is not empty`);
+  if (CONTROL_CHARACTER.test(group)) throw new TypeError(`${where} holds no control character`);
+  return group;
+}
+
+/**
+ * `labels` with the display group under its label. A `group` label of
+ * another value beside the member is refused: name the group once.
+ */
+function labelsWithDisplayGroup(
+  labels: Readonly<Record<string, string>> | undefined,
+  displayGroup: unknown,
+  where: string,
+): Record<string, string> {
+  const merged: Record<string, string> = { ...(labels ?? {}) };
+  if (displayGroup === undefined) return merged;
+  const group = displayGroupValue(displayGroup, where);
+  const named = merged[DISPLAY_GROUP_LABEL];
+  if (named !== undefined && named !== group) {
+    throw new TypeError(
+      `${where} and the label '${DISPLAY_GROUP_LABEL}' name two display groups; name one`,
+    );
+  }
+  merged[DISPLAY_GROUP_LABEL] = group;
+  return merged;
 }
 
 /**
@@ -307,9 +367,8 @@ function agentSpecParams(agent: AgentSpec): Record<string, unknown> {
     params.instructions = [...agent.instructions];
   }
   if (agent.context !== undefined && agent.context !== null) params.context = agent.context;
-  if (agent.labels !== undefined && Object.keys(agent.labels).length > 0) {
-    params.labels = { ...agent.labels };
-  }
+  const labels = labelsWithDisplayGroup(agent.labels, agent.displayGroup, "displayGroup");
+  if (Object.keys(labels).length > 0) params.labels = labels;
   if (agent.firstMessage !== undefined) {
     params.first_message =
       typeof agent.firstMessage === "string"
@@ -340,10 +399,29 @@ function agentSetParams(set: AgentSet): Record<string, unknown> {
   if (set.displayName !== undefined) params.display_name = set.displayName;
   if (set.instructions !== undefined) params.instructions = [...set.instructions];
   if (set.context !== undefined && set.context !== null) params.context = set.context;
-  if (set.labels !== undefined) params.labels = { ...set.labels };
-  if (set.labelsRemove !== undefined && set.labelsRemove.length > 0) {
-    params.labels_remove = [...set.labelsRemove];
+  let labels: Record<string, string> | undefined =
+    set.labels !== undefined ? { ...set.labels } : undefined;
+  const labelsRemove = [...(set.labelsRemove ?? [])];
+  if (set.clearDisplayGroup === true) {
+    if (set.displayGroup !== undefined) {
+      throw new TypeError("set.displayGroup is set or cleared, not both");
+    }
+    if (labels !== undefined && DISPLAY_GROUP_LABEL in labels) {
+      throw new TypeError(
+        `set.clearDisplayGroup removes the label '${DISPLAY_GROUP_LABEL}' that set.labels sets`,
+      );
+    }
+    if (!labelsRemove.includes(DISPLAY_GROUP_LABEL)) labelsRemove.push(DISPLAY_GROUP_LABEL);
+  } else if (set.displayGroup !== undefined) {
+    if (labelsRemove.includes(DISPLAY_GROUP_LABEL)) {
+      throw new TypeError(
+        `set.displayGroup sets the label '${DISPLAY_GROUP_LABEL}' that set.labelsRemove removes`,
+      );
+    }
+    labels = labelsWithDisplayGroup(labels, set.displayGroup, "set.displayGroup");
   }
+  if (labels !== undefined) params.labels = labels;
+  if (labelsRemove.length > 0) params.labels_remove = labelsRemove;
   if (set.profile !== undefined) params.profile = set.profile;
   if (set.addressability !== undefined) params.addressability = set.addressability;
   if (set.runtimeModeOverride !== undefined) {
@@ -852,6 +930,12 @@ export interface AgentRecord extends AgentSummary {
   readonly context: unknown;
   readonly labels: Readonly<Record<string, string>>;
   readonly peers: readonly string[];
+  /**
+   * The group the Console lists the agent under, as a create or an update
+   * named it: its label `group`. Absent where the agent carries none and
+   * is listed by its profile.
+   */
+  readonly displayGroup?: string;
 }
 
 /** @internal */
@@ -864,12 +948,14 @@ export function parseAgentRecord(raw: unknown): AgentRecord {
       if (typeof value === "string") labels[key] = value;
     }
   }
+  const displayGroup = labels[DISPLAY_GROUP_LABEL];
   return {
     ...parseAgentSummaryOf(data, what),
     instructions: strings(data.instructions),
     context: data.context ?? null,
     labels,
     peers: strings(data.peers),
+    ...(displayGroup !== undefined ? { displayGroup } : {}),
   };
 }
 

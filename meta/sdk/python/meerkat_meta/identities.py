@@ -58,12 +58,14 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Mapping, Sequence, Union
+import unicodedata
 
 from .errors import ContractMismatchError, IdentityRefusal
 
 __all__ = [
     "AGENT_SEATS",
     "AGENT_TOOL_REASONS",
+    "DISPLAY_GROUP_LABEL",
     "IDENTITY_CHANGES",
     "IDENTITY_OUTCOMES",
     "INSTRUCTION_NEXT_SESSION_REASONS",
@@ -232,6 +234,49 @@ def _envelope(
     return params
 
 
+#: The label a display group is kept under. The Console lists an agent
+#: under it. It is display only and gives no authority.
+DISPLAY_GROUP_LABEL = "group"
+
+
+#: The six characters trimmed from a display group's ends, the same in the
+#: TypeScript SDK: space, tab, line feed, carriage return, vertical tab and
+#: form feed.
+_OUTER_SPACE = " \t\n\r\x0b\x0c"
+
+
+def _display_group(value: Any, where: str) -> str:
+    """A display group as it is sent: a text, trimmed of spaces, tabs and
+    line breaks at its ends, not empty, and without a control character
+    (the gateway's rule for a label's value)."""
+    if not isinstance(value, str):
+        raise ValueError(f"{where} is a text")
+    group = value.strip(_OUTER_SPACE)
+    if not group:
+        raise ValueError(f"{where} is not empty")
+    if any(unicodedata.category(character) == "Cc" for character in group):
+        raise ValueError(f"{where} holds no control character")
+    return group
+
+
+def _labels_with_display_group(
+    labels: Mapping[str, str] | None, display_group: Any, where: str
+) -> dict[str, str]:
+    """``labels`` with the display group under its label. A ``group`` label
+    of another value beside the field is refused: name the group once."""
+    merged = dict(labels or {})
+    if display_group is None:
+        return merged
+    group = _display_group(display_group, where)
+    named = merged.get(DISPLAY_GROUP_LABEL)
+    if named is not None and named != group:
+        raise ValueError(
+            f"{where} and the label {DISPLAY_GROUP_LABEL!r} name two display groups; name one"
+        )
+    merged[DISPLAY_GROUP_LABEL] = group
+    return merged
+
+
 @dataclass(frozen=True)
 class AgentSpec:
     """One agent of a create.
@@ -247,7 +292,10 @@ class AgentSpec:
     out means, or ``internal_only``); ``runtime_mode_override``, how it runs
     (``autonomous_host`` or ``turn_driven``; left out, as its profile says).
     The last two are the members and values of a roster row, with the same
-    meaning.
+    meaning. ``display_group`` is the group the Console lists the agent
+    under, whatever its profile is called: it is the label ``group``,
+    trimmed and not empty, display only and never authority. Name the group
+    by this member or by that label, not by both with two values.
     """
 
     name: str
@@ -260,6 +308,7 @@ class AgentSpec:
     peers: Sequence[str] = ()
     addressability: str | None = None
     runtime_mode_override: str | None = None
+    display_group: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         agent: dict[str, Any] = {"name": self.name, "profile": self.profile}
@@ -269,8 +318,9 @@ class AgentSpec:
             agent["instructions"] = list(self.instructions)
         if self.context is not None:
             agent["context"] = self.context
-        if self.labels:
-            agent["labels"] = dict(self.labels)
+        labels = _labels_with_display_group(self.labels, self.display_group, "display_group")
+        if labels:
+            agent["labels"] = labels
         if self.first_message is not None:
             agent["first_message"] = (
                 self.first_message
@@ -327,7 +377,11 @@ class AgentSet:
     tools, on the same conversation. ``addressability`` and
     ``runtime_mode_override`` take the values they take on a create
     (:class:`AgentSpec`); an update sets a runtime mode and cannot return
-    the agent to its profile's.
+    the agent to its profile's. ``display_group`` sets the group the
+    Console lists the agent under (the label ``group``, as on a create);
+    ``clear_display_group`` removes it, and the agent is listed by its
+    profile again. Set it or clear it, not both, and do not name the label
+    ``group`` beside either with another meaning.
     """
 
     display_name: str | None = None
@@ -338,6 +392,8 @@ class AgentSet:
     profile: str | None = None
     addressability: str | None = None
     runtime_mode_override: str | None = None
+    display_group: str | None = None
+    clear_display_group: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         changes: dict[str, Any] = {}
@@ -347,10 +403,27 @@ class AgentSet:
             changes["instructions"] = list(self.instructions)
         if self.context is not None:
             changes["context"] = self.context
-        if self.labels is not None:
-            changes["labels"] = dict(self.labels)
-        if self.labels_remove:
-            changes["labels_remove"] = list(self.labels_remove)
+        labels = None if self.labels is None else dict(self.labels)
+        labels_remove = list(self.labels_remove)
+        if self.clear_display_group:
+            if self.display_group is not None:
+                raise ValueError("set.display_group is set or cleared, not both")
+            if labels is not None and DISPLAY_GROUP_LABEL in labels:
+                raise ValueError(
+                    f"set.clear_display_group removes the label {DISPLAY_GROUP_LABEL!r} that set.labels sets"
+                )
+            if DISPLAY_GROUP_LABEL not in labels_remove:
+                labels_remove.append(DISPLAY_GROUP_LABEL)
+        elif self.display_group is not None:
+            if DISPLAY_GROUP_LABEL in labels_remove:
+                raise ValueError(
+                    f"set.display_group sets the label {DISPLAY_GROUP_LABEL!r} that set.labels_remove removes"
+                )
+            labels = _labels_with_display_group(labels, self.display_group, "set.display_group")
+        if labels is not None:
+            changes["labels"] = labels
+        if labels_remove:
+            changes["labels_remove"] = labels_remove
         if self.profile is not None:
             changes["profile"] = self.profile
         if self.addressability is not None:
@@ -902,6 +975,14 @@ class AgentRecord(AgentSummary):
     context: Any | None = None
     labels: Mapping[str, str] = dataclasses.field(default_factory=dict)
     peers: tuple[str, ...] = ()
+
+    @property
+    def display_group(self) -> str | None:
+        """The group the Console lists the agent under, as a create or an
+        update named it: its label ``group``. ``None`` where the agent
+        carries none and is listed by its profile."""
+        group = self.labels.get(DISPLAY_GROUP_LABEL)
+        return group if isinstance(group, str) else None
 
     @classmethod
     def from_dict(cls, raw: Any) -> AgentRecord:

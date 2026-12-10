@@ -3378,3 +3378,234 @@ async fn a_panicking_settlement_task_frees_its_slot() {
         "the slot is free"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The stored operations row across the removal of the internal registration
+// ---------------------------------------------------------------------------
+
+use crate::ops_lifecycle::{PersistedOpsSnapshot, RuntimeOpsLifecycleRegistry};
+use meerkat_core::ops::{OperationId, OperationResult};
+use meerkat_core::ops_lifecycle::{
+    OperationKind, OperationSource, OperationSpec, OperationStatus, OpsLifecycleRegistry,
+};
+
+const AWAITED_JOB_REALM: &str = "predecessor-realm";
+const AWAITED_JOB: &str = "job-awaited";
+
+/// The wait a session holds on a detached job, as awaiting the job binds it.
+fn awaited_job_wait(session_id: &SessionId) -> OperationSpec {
+    OperationSpec {
+        id: OperationId::for_detached_job_wait(session_id, AWAITED_JOB_REALM, AWAITED_JOB),
+        kind: OperationKind::DetachedJobWait,
+        owner_session_id: session_id.clone(),
+        display_name: format!("await detached job {AWAITED_JOB}"),
+        source_label: "await_job".into(),
+        operation_source: Some(OperationSource::detached_job(
+            AWAITED_JOB_REALM,
+            AWAITED_JOB,
+        )),
+        child_session_id: None,
+        expect_peer_channel: false,
+    }
+}
+
+fn ended(id: &OperationId, content: &str) -> OperationResult {
+    OperationResult {
+        id: id.clone(),
+        content: content.into(),
+        is_error: false,
+        duration_ms: 1,
+        tokens_used: 0,
+    }
+}
+
+/// Register an operation whose end is stored and wakes nobody (a member
+/// child's), and end it: one stored write of the registry's own.
+fn end_an_operation_of_its_own(
+    registry: &RuntimeOpsLifecycleRegistry,
+    session_id: &SessionId,
+) -> OperationId {
+    let child = SessionId::new();
+    let id = OperationId::new();
+    registry
+        .register_operation(OperationSpec {
+            id: id.clone(),
+            kind: OperationKind::MobMemberChild,
+            owner_session_id: session_id.clone(),
+            display_name: "a member the successor started".into(),
+            source_label: "test".into(),
+            operation_source: Some(OperationSource::session_child(child.clone())),
+            child_session_id: Some(child),
+            expect_peer_channel: false,
+        })
+        .expect("the operation is registered");
+    registry
+        .provisioning_succeeded(&id)
+        .expect("the operation runs");
+    registry
+        .complete_operation(&id, ended(&id, "the member finished"))
+        .expect("the operation ends and its end is stored");
+    id
+}
+
+/// Whether the stored operations row holds the end of `operation`.
+fn holds_the_end_of(stored: &PersistedOpsSnapshot, operation: &OperationId) -> bool {
+    stored
+        .completion_entries
+        .iter()
+        .any(|entry| &entry.operation_id == operation)
+}
+
+impl Host {
+    /// Store the operations row a predecessor left of `session_id`: one wait
+    /// on a detached job that still runs.
+    async fn leave_a_running_job_wait(&self, session_id: &SessionId) -> OperationId {
+        let (registry, epoch_id, cursor_state) = MeerkatMachine::fresh_ops_state();
+        let wait = awaited_job_wait(session_id);
+        let id = wait.id.clone();
+        registry
+            .register_operation(wait)
+            .expect("the wait is registered");
+        registry.provisioning_succeeded(&id).expect("the wait runs");
+        let snapshot = registry
+            .capture_persistence_snapshot(epoch_id, cursor_state.as_ref())
+            .expect("the predecessor's registry is captured");
+        self.store
+            .persist_ops_lifecycle(&LogicalRuntimeId::for_session(session_id), &snapshot)
+            .await
+            .expect("the predecessor's operations row is written");
+        id
+    }
+
+    /// The stored operations row of `session_id`, as the next start reads it.
+    async fn stored_operations(&self, session_id: &SessionId) -> PersistedOpsSnapshot {
+        self.store
+            .load_ops_lifecycle(&LogicalRuntimeId::for_session(session_id))
+            .await
+            .expect("the operations row is read")
+            .expect("the session has an operations row")
+    }
+}
+
+/// A session awaits a detached job that still runs, and has no
+/// registration. A settlement loads it, so the settlement's internal
+/// registration holds the wait. The job ends, and its delivery is routed
+/// while that registration stands: it is handed the session's operations
+/// registry, as a delivery host is. The settlement finishes and removes its
+/// registration. A successor registers with an executor, and its registry
+/// stores an end of its own. Only then does the delivery tell the registry
+/// it was handed that the job ended.
+///
+/// The session's stored operations row is the successor's from its
+/// registration on: the end the successor stored is still in the row
+/// afterwards.
+#[tokio::test]
+async fn a_job_end_told_after_the_settlements_removal_keeps_the_successors_stored_end() {
+    let host = Host::head_canonical();
+    let session_id = SessionId::new();
+    let claim = host.claim(&session_id);
+    let awaited = host.leave_a_running_job_wait(&session_id).await;
+
+    // The settlement's internal registration is built from the stored row.
+    let mut lease = host
+        .machine
+        .begin_predecessor_settlement_before(&claim, deadline())
+        .await
+        .expect("the settlement begins");
+    host.machine
+        .end_predecessor_work_with_lease_before(&mut lease, deadline())
+        .await
+        .expect("the internal registration publishes");
+    assert!(lease.registered());
+
+    // The job's delivery is routed now: the registry of the session's
+    // registration, whichever it is, is what a delivery is handed.
+    let routed = host
+        .machine
+        .ops_lifecycle_registry(&session_id)
+        .await
+        .expect("the settlement's registration has an operations registry");
+    assert_eq!(
+        routed
+            .snapshot(&awaited)
+            .expect("the registry answers")
+            .map(|wait| wait.status),
+        Some(OperationStatus::Running),
+        "the settlement's registry holds the wait the predecessor left, still running"
+    );
+
+    host.machine
+        .finish_predecessor_settlement_before(
+            lease,
+            Arc::new(RecordingPublisher::default()),
+            deadline(),
+        )
+        .await
+        .expect("the task finds every row closed and removes its registration");
+    assert!(!host.machine.contains_session(&session_id).await);
+
+    // The successor: a registration with an executor, whose registry stores
+    // one end of its own.
+    Arc::new(host.machine.clone())
+        .ensure_session_with_executor(session_id.clone(), Box::new(IdleExecutor))
+        .await
+        .expect("the successor registers with its executor");
+    let successor = host
+        .machine
+        .ops_lifecycle_registry(&session_id)
+        .await
+        .expect("the successor has an operations registry");
+    assert!(
+        !Arc::ptr_eq(&routed, &successor),
+        "the successor's registry is its own, not the removed registration's"
+    );
+    let own = end_an_operation_of_its_own(&successor, &session_id);
+    let before = host.stored_operations(&session_id).await;
+    assert!(
+        holds_the_end_of(&before, &own),
+        "the successor's end is in the stored row before the delivery tells its end"
+    );
+    assert!(!holds_the_end_of(&before, &awaited));
+
+    // The delivery tells the registry it was handed that the job ended, as
+    // a delivery does for a job that succeeded.
+    let told = {
+        let awaited = awaited.clone();
+        crate::tokio::time::timeout(
+            BOUND,
+            crate::tokio::task::spawn_blocking(move || {
+                routed.complete_operation(&awaited, ended(&awaited, "the job succeeded"))
+            }),
+        )
+        .await
+        .expect("the registry answers the delivery")
+        .expect("the delivery's call returns")
+    };
+
+    let after = host.stored_operations(&session_id).await;
+    let successors_wait = successor
+        .snapshot(&awaited)
+        .expect("the successor's registry answers")
+        .map(|wait| wait.status);
+    assert!(
+        holds_the_end_of(&after, &own),
+        "the end the successor stored is gone from the session's operations row. The registry of \
+         the removed registration answered the delivery {told:?}. The row now holds the ends of \
+         {:?} (the awaited job's wait is {awaited}, the successor's own operation {own}) and the \
+         operations {:?}. The successor's own registry holds the awaited wait as \
+         {successors_wait:?}. The row's epoch was {:?} before the delivery's call and is {:?} \
+         after it",
+        after
+            .completion_entries
+            .iter()
+            .map(|entry| entry.operation_id.to_string())
+            .collect::<Vec<_>>(),
+        after
+            .operation_specs
+            .keys()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        before.epoch_id,
+        after.epoch_id,
+    );
+}

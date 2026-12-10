@@ -96,45 +96,34 @@ them.
   filter or an inherited tool ceiling that names a tool the build did not
   mount. The first step of a build now extends both authority catalogs from
   what the registration holds before it replaces them, and takes the
-  registration's names first, as each model-call boundary already did. A
+  registration's names first, as each model-call boundary already did. The
+  restore of the stored tool visibility, which follows that step, now takes
+  the loads the registration holds before the tools the build mounts. A
   name the registration holds keeps the identity it was witnessed with, so
-  that step is not refused for it and a same-name tool of another source
-  does not take its place. A loaded tool the build holds inline is sent
-  with every request. One that no tool of the build carries is not offered,
-  and is offered again without a second load once a boundary mounts it.
-  Only recovery paths leave such a registration (a session task that ended
-  by a fault, a failed hot-swap rollback, a restore over a registration
-  without an owner), and the build step and the guard are in the source
-  since 0.9.0. One refusal of this kind remains. A registration kept after
-  its session's task ended by a fault inside a turn that carried an allow
-  list of tools (`allowed_tools`), or after a turn that could not clear its
+  the build is not refused for it and a same-name tool of another source
+  does not take its place: that tool is not offered to the session and is
+  never the loaded one. A loaded tool the build holds inline is sent with
+  every request. One that no tool of the build carries is not offered, and
+  is offered again without a second load once a boundary mounts it. Only
+  recovery paths leave such a registration (a session task that ended by a
+  fault, a failed hot-swap rollback, a restore over a registration without
+  an owner), and the build step and the guard are in the source since
+  0.9.0. Three refusals of this kind remain. A registration kept after its
+  session's task ended by a fault inside a turn that carried an allow list
+  of tools (`allowed_tools`), or after a turn that could not clear its
   list, still holds that list, and a build whose tools lack one of its
   names is refused, the generated authority rejecting
   `ReplaceFilterToolAuthorityCatalog`, until the process is restarted or a
-  build mounts every tool of the list.
-
-- A stored session that had loaded a tool from the catalog is built again
-  when another source carries a tool of that name. Up to 0.9.22 such a
-  session was refused at a cold start, at every start, for as long as a
-  same-name tool of another source waited behind the catalog (`failed to
-  restore canonical tool visibility state`, the generated authority
-  rejecting `ReplaceVisibilityState`), and it is built now. The same build
-  on a registration that outlived the session's task was refused at that
-  step too (`ReplaceDeferredToolAuthorityCatalog`). The restore of a
-  session's stored tool visibility now takes the loads that the
-  registration and the stored session hold first when it replaces the
-  deferred authority catalog, as the first step of a build and each
-  model-call boundary do. The load stays bound to the source it was made
-  from, and the other source's tool is never the loaded one: it is not
-  offered to that session, and the session cannot load it (next entry). A
-  build that holds the other source's tool inline offers it, like any tool
-  that does not wait. A restore replaces what the registration holds with
-  what the session stored, so a load the stored session lacks is gone
-  after it. Two refusals at the restore are unchanged: of a registration
-  and a stored session that hold loads of one name from two sources, and
-  of a session whose applied deny list names a tool of one source at a
-  build in which another source carries that name (the restore's filter
-  catalog keeps its order).
+  build mounts every tool of the list. A cold start is as it was: a new
+  registration holds no load, and a stored session does not outrank the
+  tools a build mounts, so a session whose loaded tool is now carried by
+  another source that waits behind the catalog cannot be built at a cold
+  start (`failed to restore canonical tool visibility state`, the
+  generated authority rejecting `ReplaceVisibilityState`) until the first
+  source carries the name again or that tool is inline, pinned or gone.
+  And a session whose applied deny list names a tool of one source is
+  refused in the same way at a build in which another source carries that
+  name, on a kept registration and at a cold start, as before.
 
 - A run no longer fails when the model asks `tool_catalog_load` for a name
   the session holds a load of from another source. 0.9.22 has this defect:
@@ -145,14 +134,15 @@ them.
   `RequestDeferredTools`). The load now refuses that name itself with
   `held_by_another_source` (see Breaking), judges the other names of the
   same load as before and asks the generated authority only for the names
-  it accepted, and the run goes on. A session built again after a cold
-  start, which the entry above now builds, gets the same answer. What
-  stays is a limit: a name a session loaded stays bound to the source it
-  was loaded from for the session's life. A same-name tool of another
+  it accepted, and the run goes on. A session built again on a kept
+  registration, which the entry above now builds, gets the same answer.
+  What stays is a limit: a name a session loaded stays bound to the source
+  it was loaded from for the session's life. A same-name tool of another
   source that waits behind the catalog is not offered to that session and
-  cannot be loaded by it, and on `held_by_another_source` the model should
-  not retry the name. A session that had not loaded the name loads the
-  other source's tool as usual.
+  cannot be loaded by it (at a cold start it refuses the session's build,
+  as the entry above says), and on `held_by_another_source` the model
+  should not retry the name. A session that had not loaded the name loads
+  the other source's tool as usual.
 
 ## [0.9.22] - 2026-12-10
 

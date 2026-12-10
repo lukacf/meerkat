@@ -2494,6 +2494,28 @@ impl ToolScope {
     }
 
     /// Replace the durable tool visibility state carried by this projection bridge.
+    ///
+    /// The deferred authority catalog is replaced first, from three sources
+    /// in this order: the owner's current state, this build's deferred
+    /// tools, and the restored state for the names neither holds. The owner
+    /// may be one an earlier build of the session left in place, and a name
+    /// it holds a load of keeps the source that load was witnessed with. A
+    /// restore on such an owner is therefore not refused because a same-name
+    /// tool of another source waits in this build, and that tool is never
+    /// the loaded one: projection still compares each mounted tool's source
+    /// with its witness.
+    ///
+    /// The restored state does not outrank the tools this build mounts. A
+    /// load it holds for a name this build defers from another source is not
+    /// backed, and the owner's guard refuses the restore: a new owner cannot
+    /// take such a state, and neither can an owner that holds a load of that
+    /// name from another source than the restored state's.
+    ///
+    /// The filter authority catalog takes this build's tools, then the
+    /// witnesses the states retain, then the restored state's inherited
+    /// ceiling pinned to its witnesses. A filter name outside that ceiling
+    /// that was witnessed with one source is not backed beside a same-name
+    /// tool of another source, and that restore is refused.
     pub fn set_visibility_state(
         &self,
         visibility_state: SessionToolVisibilityState,
@@ -2510,12 +2532,16 @@ impl ToolScope {
                 self.visibility_owner.visibility_state()?,
             )
         };
-        let mut deferred_authority_catalog =
-            deferred_authority_catalog_for_base_tools(&base_tools, &deferred_tool_names);
+        let mut deferred_authority_catalog = std::collections::BTreeMap::new();
         extend_deferred_authority_catalog_from_visibility_state(
             &mut deferred_authority_catalog,
             &current_visibility_state,
         );
+        for (name, witness) in
+            deferred_authority_catalog_for_base_tools(&base_tools, &deferred_tool_names)
+        {
+            deferred_authority_catalog.entry(name).or_insert(witness);
+        }
         extend_deferred_authority_catalog_from_visibility_state(
             &mut deferred_authority_catalog,
             &visibility_state,

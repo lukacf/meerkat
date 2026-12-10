@@ -2538,6 +2538,66 @@ mod tests {
         }
     }
 
+    /// A CONTROL for the comparison the refusal makes: the source's kind and
+    /// id, not the artifact. A name the session holds a staged load of from
+    /// the same source, witnessed before that source named an artifact, is
+    /// not refused as held by another source: the load is accepted with the
+    /// witness of the tool as it is mounted now.
+    #[tokio::test]
+    async fn load_does_not_refuse_a_name_held_from_the_same_source_under_another_artifact() {
+        let loaded = session_tool_of("orders_lookup", "first");
+        let mut mounted = (*loaded).clone();
+        mounted.provenance = mounted.provenance.map(|provenance| {
+            provenance.with_artifact(
+                meerkat_core::types::ToolArtifactRef::new("pkg.orders", "sha256:aa").unwrap(),
+            )
+        });
+        let mounted = Arc::new(mounted);
+        let scope = generated_visibility_scope(
+            vec![Arc::clone(&loaded)].into(),
+            ["orders_lookup".into()].into_iter().collect(),
+        );
+        scope
+            .add_requested_deferred_authorities(&[meerkat_core::DeferredToolLoadAuthority::new(
+                "orders_lookup",
+                meerkat_core::ToolVisibilityWitness {
+                    last_seen_provenance: loaded.provenance.clone(),
+                },
+            )])
+            .expect("the load is accepted");
+        let dispatcher = Arc::new(ExactCatalogDispatcher {
+            tools: vec![Arc::clone(&mounted)].into(),
+            catalog: vec![ToolCatalogEntry::session_deferred(
+                Arc::clone(&mounted),
+                true,
+                mounted.provenance.clone().expect("a sourced tool"),
+            )]
+            .into(),
+            pending_sources: Arc::from([]),
+            may_require_control_plane: false,
+        });
+        let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+        visibility_provider.set_scope(scope);
+        let control = CatalogControlDispatcher::new(dispatcher, visibility_provider);
+
+        let outcome = control
+            .dispatch(search_call(
+                LOAD_TOOL_NAME,
+                json!({ "names": ["orders_lookup"] }),
+            ))
+            .await
+            .unwrap();
+        let answer: serde_json::Value =
+            serde_json::from_str(&outcome.result.text_content()).unwrap();
+
+        assert_eq!(
+            answer["resolutions"],
+            json!([{ "name": "orders_lookup", "accepted": true }]),
+            "the same source under another artifact is not another source: {answer}"
+        );
+        assert_eq!(outcome.session_effects.len(), 1);
+    }
+
     #[tokio::test]
     async fn load_rejects_temporarily_unavailable_deferred_names() {
         let deferred = session_tool("deferred_mcp_tool", "Deferred MCP tool");

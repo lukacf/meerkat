@@ -470,7 +470,7 @@ them.
   that reaches its time limit, for one) gets no receipt and can leave a
   stored wait that its call never judged: where the timer had already run,
   that wait is timed out when a host starts or another wait schedule of
-  the store runs.
+  the store runs (the entry under Known issues).
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.
@@ -546,6 +546,28 @@ them.
   when such a member is built. Nothing stored changes shape, and nothing
   needs converting: where a rollback must stay possible, set the level of
   those sessions and profiles to `high`, or clear it, before rolling back.
+
+### Known issues
+
+- A WorkGraph wait whose caller goes away while the wait is being stored
+  can miss its deadline wake. `workgraph_wait` arms the wait's timer,
+  stores the wait and then judges the deadline once more (the entry under
+  Fixed). A caller that is dropped while its wait is being stored (a tool
+  call that reaches its time limit, for one) gets no receipt, and the
+  SQLite store completes a write whose caller is gone: the wait is then
+  stored without that last step. Where its timer had already run by then
+  (a `deadline_at` only milliseconds ahead, or a stall that lasts past the
+  deadline), the wait stays `waiting` with no wake owed. A wait stored by
+  a write whose caller was gone is judged at the next host start or the
+  next run of a wait schedule of the store: it is timed out then, later
+  than its deadline, and owes its wakes from then on. A write of its item
+  that meets its condition ends it as before. In 0.9.20, 0.9.21 and 0.9.22
+  such a wait was left whether or not its caller went away. Treat a wait
+  that still reads `waiting` after its `deadline_at`
+  (`workgraph_wait_status`, `workgraph/waits`, `rkat workgraph waits`) and
+  whose call returned no receipt as one whose deadline wake may have been
+  missed: read the item itself. The WorkGraph reference lists this as the
+  limit "A caller that goes away while its wait is being stored".
 
 ## [0.9.22] - 2026-12-10
 

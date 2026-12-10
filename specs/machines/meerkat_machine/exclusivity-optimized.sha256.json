@@ -2711,7 +2711,7 @@
     "model_sha256": "768be4d6ba2e6f037ac2090e8ae467744b5318a082446d71a55e817c6a7d53cb",
     "config_sha256": "1055c3c319bf48ab38c2585f720a6ce9b6ecde486e5d074411b1085781b94652",
     "incoming_companion_sha256": "6cd143bfea5185cb37ceee0f133ad21565f04ba2b1a85ecb51ae154e54a7a56f",
-    "output_companion_sha256": "ca16e45b5edb146b03f5cbb43b22c7724cb71a0573d8cd398c4ccdc40d751623",
+    "output_companion_sha256": "bab7ad1437466956fc695c0f8966b11691799da2ebb212001eab55464141d7f7",
     "admitted_transitions": {
       "AbandonDeferredSessionPromotion": [
         "SessionIdValues"
@@ -5030,6 +5030,116 @@
         "OperationIdValues",
         "LiveBridgeCancellationReasonValues"
       ],
+      "CancelLiveContextRecoveryObligationAttached": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
+      ],
+      "CancelLiveContextRecoveryObligationIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
+      ],
+      "CancelLiveContextRecoveryObligationRetired": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
+      ],
+      "CancelLiveContextRecoveryObligationRunning": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
+      ],
+      "CancelLiveContextRecoveryObligationStopped": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
+      ],
+      "CancelLiveDelegationResultRecoveryObligationAttached": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
+      ],
+      "CancelLiveDelegationResultRecoveryObligationIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
+      ],
+      "CancelLiveDelegationResultRecoveryObligationRetired": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
+      ],
+      "CancelLiveDelegationResultRecoveryObligationRunning": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
+      ],
+      "CancelLiveDelegationResultRecoveryObligationStopped": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
+      ],
       "CancelQueuedLiveDelegationAttached": [
         "StringValues",
         "AgentRuntimeIdValues",
@@ -7034,6 +7144,42 @@
       ],
       "FinishDeferredSessionPromotion": [
         "SessionIdValues"
+      ],
+      "ForgoLiveContextBootstrapAttached": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
+      ],
+      "ForgoLiveContextBootstrapIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
+      ],
+      "ForgoLiveContextBootstrapRunning": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
       ],
       "GrantMobOperatorManageMob": [
         "StringValues",
@@ -12153,6 +12299,51 @@
         "StringValues",
         "0..2",
         "LiveContextAppendObservationValues"
+      ],
+      "ResolveLiveContextBootstrapAppendAttached": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "LiveContextAppendObservationValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
+      ],
+      "ResolveLiveContextBootstrapAppendIdle": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "LiveContextAppendObservationValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
+      ],
+      "ResolveLiveContextBootstrapAppendRunning": [
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "StringValues",
+        "0..2",
+        "LiveContextAppendObservationValues",
+        "MapStringStringValues",
+        "MapStringU64Values",
+        "MapStringStringValues",
+        "MapStringStringValues",
+        "MapStringLiveContextRowDispositionValues",
+        "MapU64StringValues"
       ],
       "ResolveLiveDelegationCancellationAfterTerminalAttached": [
         "StringValues",
@@ -17488,6 +17679,10 @@
       "cfg:WaitRequestIdValues": "{\"waitrequestid_1\", \"waitrequestid_2\"}",
       "cfg:WorkIdValues": "{\"workid_1\", \"workid_2\"}",
       "cfg:WorkOriginValues": "{\"External\", \"Internal\", \"Ingest\"}",
+      "model:MapStringLiveContextRowDispositionValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in LiveContextRowDispositionValues }",
+      "model:MapStringStringValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in StringValues }",
+      "model:MapStringU64Values": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in NatValues }",
+      "model:MapU64StringValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in NatValues, v \\in StringValues }",
       "model:None": "[tag |-> \"none\", value |-> \"none\"]",
       "model:OptionAgentRuntimeIdValues": "{None} \\cup {Some(x) : x \\in AgentRuntimeIdValues}",
       "model:OptionBoolValues": "{None} \\cup {Some(x) : x \\in BOOLEAN}",
@@ -19779,6 +19974,116 @@
         "operation_id",
         "reason"
       ],
+      "CancelLiveContextRecoveryObligationAttached": [
+        "session_id",
+        "closing_channel_id",
+        "replacement_channel_id",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
+      ],
+      "CancelLiveContextRecoveryObligationIdle": [
+        "session_id",
+        "closing_channel_id",
+        "replacement_channel_id",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
+      ],
+      "CancelLiveContextRecoveryObligationRetired": [
+        "session_id",
+        "closing_channel_id",
+        "replacement_channel_id",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
+      ],
+      "CancelLiveContextRecoveryObligationRunning": [
+        "session_id",
+        "closing_channel_id",
+        "replacement_channel_id",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
+      ],
+      "CancelLiveContextRecoveryObligationStopped": [
+        "session_id",
+        "closing_channel_id",
+        "replacement_channel_id",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
+      ],
+      "CancelLiveDelegationResultRecoveryObligationAttached": [
+        "session_id",
+        "closing_channel_id",
+        "replacement_channel_id",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
+      ],
+      "CancelLiveDelegationResultRecoveryObligationIdle": [
+        "session_id",
+        "closing_channel_id",
+        "replacement_channel_id",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
+      ],
+      "CancelLiveDelegationResultRecoveryObligationRetired": [
+        "session_id",
+        "closing_channel_id",
+        "replacement_channel_id",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
+      ],
+      "CancelLiveDelegationResultRecoveryObligationRunning": [
+        "session_id",
+        "closing_channel_id",
+        "replacement_channel_id",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
+      ],
+      "CancelLiveDelegationResultRecoveryObligationStopped": [
+        "session_id",
+        "closing_channel_id",
+        "replacement_channel_id",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
+      ],
       "CancelQueuedLiveDelegationAttached": [
         "channel_id",
         "runtime_id",
@@ -21747,6 +22052,42 @@
       ],
       "FinishDeferredSessionPromotion": [
         "session_id"
+      ],
+      "ForgoLiveContextBootstrapAttached": [
+        "session_id",
+        "channel_id",
+        "lease_id",
+        "reserved_cursor",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
+      ],
+      "ForgoLiveContextBootstrapIdle": [
+        "session_id",
+        "channel_id",
+        "lease_id",
+        "reserved_cursor",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
+      ],
+      "ForgoLiveContextBootstrapRunning": [
+        "session_id",
+        "channel_id",
+        "lease_id",
+        "reserved_cursor",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
       ],
       "GrantMobOperatorManageMob": [
         "mob_id",
@@ -26616,6 +26957,51 @@
         "previous_cursor",
         "next_cursor",
         "canonical_seed_cursor"
+      ],
+      "ResolveLiveContextBootstrapAppendAttached": [
+        "session_id",
+        "channel_id",
+        "lease_id",
+        "append_id",
+        "content_digest",
+        "reserved_cursor",
+        "observation",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
+      ],
+      "ResolveLiveContextBootstrapAppendIdle": [
+        "session_id",
+        "channel_id",
+        "lease_id",
+        "append_id",
+        "content_digest",
+        "reserved_cursor",
+        "observation",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
+      ],
+      "ResolveLiveContextBootstrapAppendRunning": [
+        "session_id",
+        "channel_id",
+        "lease_id",
+        "append_id",
+        "content_digest",
+        "reserved_cursor",
+        "observation",
+        "retained_sessions",
+        "retained_cursors",
+        "retained_digests",
+        "retained_commits",
+        "retained_dispositions",
+        "retained_append_by_cursor"
       ],
       "ResolveLiveDelegationCancellationAfterTerminalAttached": [
         "channel_id",

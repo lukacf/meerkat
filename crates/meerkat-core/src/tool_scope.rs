@@ -284,6 +284,22 @@ pub trait ToolVisibilityOwner: Send + Sync {
         Ok(())
     }
 
+    /// The deferred tool names this owner backs, each with the witness it
+    /// holds for the name: what the last replacement of its deferred tool
+    /// authority catalog left. A request for a deferred tool that this
+    /// catalog does not back from the same source is one the owner refuses.
+    ///
+    /// The default keeps no such catalog and answers `None`: it accepts
+    /// every replacement, so a caller has nothing to hold a request against.
+    fn deferred_tool_authority_catalog(
+        &self,
+    ) -> Result<
+        Option<std::collections::BTreeMap<ToolName, ToolVisibilityWitness>>,
+        ToolScopeApplyError,
+    > {
+        Ok(None)
+    }
+
     fn set_turn_overlay(
         &self,
         _allow: Option<BTreeSet<ToolName>>,
@@ -1412,6 +1428,19 @@ mod generated_visibility_test_owner {
                 "ReplaceFilterToolAuthorityCatalog",
             )?;
             Ok(())
+        }
+
+        fn deferred_tool_authority_catalog(
+            &self,
+        ) -> Result<Option<BTreeMap<ToolName, ToolVisibilityWitness>>, ToolScopeApplyError>
+        {
+            self.state
+                .read()
+                .map_err(|_| ToolScopeApplyError::LockPoisoned)
+                .and_then(|state| {
+                    state_witness_map(&state, "deferred_visibility_authority_catalog")
+                })
+                .map(Some)
         }
 
         fn set_turn_overlay(
@@ -2568,6 +2597,24 @@ impl ToolScope {
     /// Snapshot the current durable visibility state.
     pub fn visibility_state(&self) -> Result<SessionToolVisibilityState, ToolScopeApplyError> {
         self.visibility_owner.visibility_state()
+    }
+
+    /// The deferred tool names the visibility owner backs at this moment,
+    /// each with the witness it holds for the name, or `None` for an owner
+    /// that keeps no deferred tool authority catalog.
+    ///
+    /// The catalog is the one the last model-call boundary installed (or the
+    /// build, or a restore, when no boundary followed). It is read from the
+    /// owner and not kept here. A request for a deferred tool that it does
+    /// not back from the same source is refused by the owner, so a caller
+    /// that decides whether to make such a request asks this first.
+    pub fn deferred_authority_catalog(
+        &self,
+    ) -> Result<
+        Option<std::collections::BTreeMap<ToolName, ToolVisibilityWitness>>,
+        ToolScopeApplyError,
+    > {
+        self.visibility_owner.deferred_tool_authority_catalog()
     }
 
     /// Whether a live layer narrows this scope's tools now: an inherited,
@@ -6001,6 +6048,90 @@ mod tests {
                 .staged_requested_deferred_names
                 .is_empty(),
             "failed name-only staging must not stage deferred names"
+        );
+    }
+
+    /// The scope reads from its owner which deferred names the owner backs,
+    /// and from which source. The catalog is what the last boundary (or the
+    /// build) installed: a tool a source brings is backed from the boundary
+    /// that mounts it, and a name the session holds a load of keeps the
+    /// source of that load when another source takes the name.
+    #[cfg(feature = "workspace-tests")]
+    #[test]
+    fn the_deferred_authority_catalog_is_what_the_last_boundary_installed() {
+        let first = tool_with_provenance("deferred", "owner-a");
+        let second = tool_with_provenance("deferred", "owner-b");
+        let late = tool_with_provenance("late", "owner-a");
+        let witnessed = |tool: &Arc<ToolDef>| crate::ToolVisibilityWitness {
+            last_seen_provenance: tool.provenance.clone(),
+        };
+        let scope = scope_with_generated_projection_names(
+            vec![Arc::clone(&first)].into(),
+            raw_set(&["deferred"]),
+        );
+        let backed = || {
+            scope
+                .deferred_authority_catalog()
+                .expect("the owner's catalog reads")
+                .expect("a generated owner keeps a catalog")
+        };
+        assert_eq!(
+            backed(),
+            BTreeMap::from([("deferred".into(), witnessed(&first))]),
+            "the build backs the tools that wait at the build"
+        );
+
+        let boundary = |tools: Vec<Arc<ToolDef>>| {
+            let promoted = scope
+                .promote_staged_visibility()
+                .expect("the boundary promotes the staged loads");
+            scope
+                .apply_staged_projection(
+                    tools.into(),
+                    HashSet::new(),
+                    raw_set(&["deferred", "late"]),
+                    &promoted,
+                )
+                .expect("the boundary applies");
+        };
+        boundary(vec![Arc::clone(&first), Arc::clone(&late)]);
+        assert_eq!(
+            backed(),
+            BTreeMap::from([
+                ("deferred".into(), witnessed(&first)),
+                ("late".into(), witnessed(&late)),
+            ]),
+            "the boundary that mounts a tool backs it"
+        );
+
+        scope
+            .add_requested_deferred_authorities(&[crate::DeferredToolLoadAuthority::new(
+                "deferred",
+                witnessed(&first),
+            )])
+            .expect("the load is accepted");
+        boundary(vec![Arc::clone(&second), Arc::clone(&late)]);
+        assert_eq!(
+            backed(),
+            BTreeMap::from([
+                ("deferred".into(), witnessed(&first)),
+                ("late".into(), witnessed(&late)),
+            ]),
+            "a loaded name keeps the source of its load when another source takes the name"
+        );
+    }
+
+    /// An owner that keeps no deferred tool authority catalog answers `None`:
+    /// it accepts every replacement, and a caller has nothing to hold a
+    /// request against.
+    #[test]
+    fn an_owner_without_a_deferred_authority_catalog_answers_none() {
+        let scope = ToolScope::new(vec![tool_with_provenance("deferred", "owner-a")].into());
+        assert_eq!(
+            scope
+                .deferred_authority_catalog()
+                .expect("the read answers"),
+            None
         );
     }
 

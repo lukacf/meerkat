@@ -119,7 +119,10 @@ command="${BUILDBUDDY_BAZEL_COMMAND:-build}"
 requested_command="${command}"
 extra_args=()
 enforced_args=()
-fast_test_tag_filters="-local,-e2e,-system,-live,-integration,-slow,-required-feature,-trybuild,-snapshot,-fixture"
+# cargo-equivalent: the nested Cargo lanes (//tools/buildbuddy:*_cargo_equivalent_test)
+# carry none of the other tags, so without it a "fast" //... run also started
+# every one of them (whole-workspace Cargo builds, the SDK suites, the audit).
+fast_test_tag_filters="-local,-e2e,-system,-live,-integration,-slow,-required-feature,-trybuild,-snapshot,-fixture,-cargo-equivalent"
 e2e_test_env=(
   --test_env=ANTHROPIC_API_KEY
   --test_env=RKAT_ANTHROPIC_API_KEY

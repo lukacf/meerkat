@@ -115,6 +115,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the server stops with exit code 80 and names both sides when one of the
   three differs. A server that does not report its guide runtime is served,
   and the command says so on standard error.
+- Forge: a package records what it pairs. The `pairing` entry of a
+  package's `standalone-manifest.json` names its Forge release, the runtime
+  of Forge's own setup team and the public Meta release that agent teams
+  install (with the keys `/api/capabilities` reports for them), the
+  application runtime, the supplemental native programs, and which of these
+  runtimes are on another Meta release than the setup team's. It is written
+  when the package is built, selects nothing, and is worked out again from
+  the package's pins and from Forge's code at every start. The release
+  script prints it when it checks a package.
 - `rpc_gateway` and `meta_gateway` honour `RKAT_IDLE_MEMORY_RETURN_SECS`,
   off unless it is set. A gateway with many members keeps its resident
   memory near the peak of its last burst of turns, because glibc keeps
@@ -167,7 +176,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   unpacked over one does not start and leaves its state as it is. To move
   to 0.9.22, install the new package as a new team. Custom applications
   keep their own runtime selection, and the published Forge 0.3.1 package
-  is as it was.
+  is as it was: a Forge package is cut from a commit whose Meta SDK is
+  unchanged since the guide's Meta release, and none is cut with this
+  change.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Fixed), which changes what
   a gateway answers for such a holder. A shared member named so in the realm
@@ -205,6 +216,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   call of the name is answered `tool_not_found`. Both come with the change
   under Fixed for a member whose own profile puts an identity tool behind a
   grant.
+- Forge: a start that finds another pairing than its package records stops
+  with one line that names both sides, for example `This Forge 0.3.1 runs
+  its guide on Meta 0.9.23; this package carries the guide of Meta 0.9.22.
+  Unpack one complete Forge package into a new folder.` Such a difference
+  was answered with `Standalone preparation could not verify its public
+  package inputs.`, which every other refusal of a package still prints.
+  `start.sh` gains one step: after it installed the package's SDKs it
+  checks that `.venv` holds the Meta SDK and the Toolkit the package
+  records, and names both versions when it does not. The refusal of an
+  application SDK pair names versions too: the unsupported Meta or Toolkit
+  version beside the supported ones, and the Meta version a Toolkit
+  requires beside the selected one. Packaging refuses release inputs that
+  select the guide of another Meta release with both releases named. See
+  "The package and its runtimes do not match" in Forge's troubleshooting
+  page.
 - Python and TypeScript SDKs: the declared type of
   `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
   the mapping (Python `DecisionPresentation | dict[str, Any] | None`,
@@ -292,6 +318,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the caller had ignored, as under `nohup`, stays ignored. Once an install
   is done, `.bin` holds what it installed and nothing else. Every check is
   as it was, and the receipts are unchanged.
+- A candidate launch (`mob_composition.authority = "candidate"`; for a host
+  that builds the runtime itself, a mob spec with
+  `CompositionAuthority::NonAuthoritative`) no longer opens the extension
+  document store for its tool bundles. This concerns a host built with the
+  `extension-state` feature that registers a tool bundle; no stock gateway
+  registers one.
+  - Until now such a candidate opened the store as every launch does. It
+    made the store where the state directory held none and applied a pending
+    schema step to one that was there (a store written before 0.9.3 gained
+    its holders table). For each mob that activated in it, its launch mob at
+    the least, it recorded the mob as the holder of the mob's id where the
+    store recorded none, and replaced a recorded holder that differed while
+    no document named the id.
+  - Now the store is not opened for the bundles. They are still built, over
+    a store that refuses every call, so the candidate lists the tools the
+    authoritative launch lists. Each mob it binds has no extension
+    authority: `UnifiedRuntime::extension_mob_quarantines` lists it with
+    `MobIdQuarantineReason::Unverifiable`, whose error names the candidate
+    launch. The storage census lists the `extension-state` slot as
+    `unverified` with the backend
+    `not opened for tool bundles: candidate launch`, and a
+    `candidate launch census` warning says the same.
+  - A mob create that the extension checks is refused under such a
+    candidate, because the check asks the document store whether a document
+    names the id. Until now the candidate admitted the create, made the
+    child mob's store and recorded the child's holder.
+  - The authoritative launch is unchanged: it opens the store, makes it
+    where there is none, and records the holders a candidate left
+    unrecorded.
+  - What remains is the read every launch makes of a document store that
+    is there: its schema ledger, at startup, through read-only connections,
+    which tells a predecessor's store apart. That read leaves the store's
+    `-shm` and `-wal` files beside it, and a candidate does not remove them.
+  - A candidate has tool bundle factories only: the builder refuses a
+    supplied mob spec, which is what makes a launch a candidate, together
+    with an MCP document binding, a storage provider or a host store realm.
+  - A limit: a candidate does not find out whether the document store can
+    be opened. A store that cannot be opened, or one a later release must
+    step, meets the authoritative launch, not the candidate.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Changed). The gateway reads
   whose member's session it is from its stored record of the session, and

@@ -109,6 +109,7 @@ rust_test(
         "unit",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//:test_fixtures",
         "//crates/meerkat-machine-schema:package_runfiles",

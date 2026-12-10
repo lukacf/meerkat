@@ -2809,6 +2809,142 @@ mod tests {
         Ok(())
     }
 
+    /// What the directory `root` holds, read from a copy of it so that the
+    /// reading opens nothing in the directory itself: every file by its
+    /// path, a SQLite database as every table with its rows
+    /// ([`every_table_of`]), any other file as its bytes, a directory as
+    /// itself. A database's `-wal` and `-shm` files are no entries of their
+    /// own: what they hold is read through their database. A launch that
+    /// writes nothing to a store and makes no file leaves this exactly as it
+    /// was.
+    fn whole_directory(
+        root: &std::path::Path,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>, Box<dyn std::error::Error>> {
+        fn copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+            std::fs::create_dir_all(to)?;
+            for entry in std::fs::read_dir(from)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                let target = to.join(entry.file_name());
+                if kind.is_dir() {
+                    copy(&entry.path(), &target)?;
+                } else if kind.is_file() {
+                    std::fs::copy(entry.path(), target)?;
+                }
+            }
+            Ok(())
+        }
+        fn listed(
+            folder: &std::path::Path,
+            out: &mut Vec<std::path::PathBuf>,
+        ) -> std::io::Result<()> {
+            for entry in std::fs::read_dir(folder)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    listed(&path, out)?;
+                }
+                out.push(path);
+            }
+            Ok(())
+        }
+        let held = tempfile::tempdir()?;
+        copy(root, held.path())?;
+        // Listed before a database of the copy is opened: the open may make
+        // the database's `-wal` and `-shm` files beside it.
+        let mut paths = Vec::new();
+        listed(held.path(), &mut paths)?;
+        let mut out = std::collections::BTreeMap::new();
+        for path in paths {
+            let name = path
+                .strip_prefix(held.path())?
+                .to_string_lossy()
+                .into_owned();
+            if path.is_dir() {
+                out.insert(format!("{name}/"), vec!["directory".to_string()]);
+            } else if !(name.ends_with("-wal") || name.ends_with("-shm")) {
+                let bytes = std::fs::read(&path)?;
+                if bytes.starts_with(b"SQLite format 3") {
+                    let tables = every_table_of(&path)?
+                        .into_iter()
+                        .flat_map(|(table, rows)| {
+                            rows.into_iter().map(move |row| format!("{table}: {row}"))
+                        })
+                        .collect();
+                    out.insert(name, tables);
+                } else {
+                    out.insert(name, vec![format!("{} bytes: {bytes:?}", bytes.len())]);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The whole directory of a composition holds after a candidate launch
+    /// what it held before it, in both profiles: every file that was there,
+    /// every row of every table of every SQLite file in it, and no file
+    /// more. The directory is the one an authoritative composition of the
+    /// same profile left, with a stored gating state in its metadata store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_launch_leaves_the_whole_directory_as_it_found_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for profile in [
+            GatewayCompatibilityProfile::ConsoleHttp,
+            GatewayCompatibilityProfile::StdioRpc,
+        ] {
+            let directory = tempfile::tempdir()?;
+            let state =
+                stored_gating_state(&directory, profile, Duration::from_millis(1_500)).await?;
+            let before = whole_directory(directory.path())?;
+            assert!(
+                before
+                    .iter()
+                    .any(|(name, content)| name.ends_with(".sqlite3") && !content.is_empty()),
+                "{profile:?}: the directory holds a store with rows before the candidate: {:?}",
+                before.keys().collect::<Vec<_>>()
+            );
+
+            let candidate = console_drain_test_composition_as(
+                &directory,
+                profile,
+                None,
+                Arc::clone(&state.metadata),
+                CompositionAuthority::NonAuthoritative,
+            )
+            .await?;
+            assert!(
+                !candidate.runtime().speaks_for_composition(),
+                "{profile:?}: the fixture's second launch is a candidate"
+            );
+            read_the_gating_state(candidate.runtime()).await?;
+            let _ = candidate.runtime().shutdown().await;
+            drop(candidate);
+
+            let after = whole_directory(directory.path())?;
+            let mut differences: Vec<String> = before
+                .iter()
+                .filter_map(|(name, content)| match after.get(name) {
+                    Some(now) if now == content => None,
+                    Some(_) => Some(format!("changed: {name}")),
+                    None => Some(format!("removed: {name}")),
+                })
+                .collect();
+            differences.extend(
+                after
+                    .keys()
+                    .filter(|name| !before.contains_key(*name))
+                    .map(|name| format!("made: {name}")),
+            );
+            assert!(
+                differences.is_empty(),
+                "{profile:?}: a candidate launch changed its directory ({} entries before, {} \
+                 after): {differences:#?}",
+                before.len(),
+                after.len()
+            );
+        }
+        Ok(())
+    }
+
     /// A candidate launch refuses `meta/gating/evaluate` in every tier,
     /// with or without an approval route, as `candidate_launch`: it records
     /// no evaluation, so it gives none. Its reads show the stored state

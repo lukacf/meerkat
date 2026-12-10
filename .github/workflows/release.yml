@@ -1378,9 +1378,12 @@ jobs:
           sparse-checkout: |
             .github/actions/setup-rust-ci/action.yml
             scripts/ci-pin-rust-toolchain-env
+            scripts/check-release-archive-shape
             scripts/check-release-binary-markers
             scripts/check-release-binary-registrations
             scripts/check-release-binary-sqlite-profile
+            scripts/release-pack-archive
+            sdks/python/meerkat/_release_archive.py
           sparse-checkout-cone-mode: false
 
       - uses: ./.release-tooling/.github/actions/setup-rust-ci
@@ -1523,7 +1526,13 @@ jobs:
             # registers. Each runner is native to its target.
             python3 .release-tooling/scripts/check-release-binary-registrations "$src"
 
-            tar -czf "dist/${artifact_name}" -C "$(dirname "$src")" "$(basename "$src")"
+            # The one shape the SDKs install from: the binary alone, as a
+            # plain ustar member, also where the macOS tar packs it. The
+            # archive is read back with the SDKs' own reader before it is
+            # stamped, attested or uploaded: a published archive is never
+            # replaced, and the SDKs of this version pin its digest.
+            .release-tooling/scripts/release-pack-archive "dist/${artifact_name}" "$(dirname "$src")" "$(basename "$src")"
+            python3 .release-tooling/scripts/check-release-archive-shape "dist/${artifact_name}"
             echo "packaged=${bin} -> dist/${artifact_name}"
           done
 
@@ -1888,10 +1897,13 @@ jobs:
           sparse-checkout: |
             .github/actions/setup-rust-ci/action.yml
             scripts/ci-pin-rust-toolchain-env
+            scripts/check-release-archive-shape
             scripts/check-release-binary-markers
             scripts/check-macos-x86-release-binary
             scripts/check-release-binary-registrations
             scripts/check-release-binary-sqlite-profile
+            scripts/release-pack-archive
+            sdks/python/meerkat/_release_archive.py
           sparse-checkout-cone-mode: false
 
       - uses: ./.release-tooling/.github/actions/setup-rust-ci
@@ -1947,7 +1959,11 @@ jobs:
           # reports the capabilities and lists the built-in skills this tree
           # registers.
           python3 .release-tooling/scripts/check-release-binary-registrations "$src"
-          tar -czf "dist/${artifact_name}" -C "$(dirname "$src")" "$(basename "$src")"
+          # The one shape the SDKs install from, packed by the macOS tar: the
+          # binary alone, as a plain ustar member. Read back with the SDKs'
+          # own reader before it is stamped, attested or uploaded.
+          .release-tooling/scripts/release-pack-archive "dist/${artifact_name}" "$(dirname "$src")" "$(basename "$src")"
+          python3 .release-tooling/scripts/check-release-archive-shape "dist/${artifact_name}"
           echo "packaged=${bin} -> dist/${artifact_name}"
 
       # An asset recovery runs this workflow from main against the tag, so
@@ -2070,11 +2086,13 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/actions/setup-buildbuddy-ci/action.yml
+            scripts/check-release-archive-shape
             scripts/check-release-binary-markers
             scripts/check-release-binary-registrations
             scripts/check-release-binary-sqlite-profile
             scripts/ci-pin-rust-toolchain-env
             scripts/install-buildbuddy-cli
+            sdks/python/meerkat/_release_archive.py
           sparse-checkout-cone-mode: false
 
       - uses: ./.release-tooling/.github/actions/setup-buildbuddy-ci
@@ -2218,6 +2236,11 @@ jobs:
             else
               tar -czf "${archive_path}" -C "${stage_dir}" "${payload_name}"
             fi
+            # The archive is read back with the SDKs' own reader before it is
+            # stamped, attested or uploaded: it must hold the one binary and
+            # nothing else, since a published archive is never replaced and
+            # the SDKs of this version pin its digest.
+            python3 .release-tooling/scripts/check-release-archive-shape "${archive_path}"
             echo "packaged=${bin} -> dist/${artifact_name}"
           done
 
@@ -2335,10 +2358,12 @@ jobs:
           sparse-checkout: |
             .github/actions/setup-buildbuddy-ci/action.yml
             scripts/check-macos-x86-release-binary
+            scripts/check-release-archive-shape
             scripts/check-release-binary-markers
             scripts/check-release-binary-sqlite-profile
             scripts/ci-pin-rust-toolchain-env
             scripts/install-buildbuddy-cli
+            sdks/python/meerkat/_release_archive.py
           sparse-checkout-cone-mode: false
 
       # An asset recovery runs this workflow on an existing tag's tree, and
@@ -2455,6 +2480,9 @@ jobs:
             # No release binary may carry compiled-in test code.
             .release-tooling/scripts/check-release-binary-markers "${stage_dir}/${bin}"
             tar -czf "${PWD}/dist/${artifact_name}" -C "${stage_dir}" "${bin}"
+            # Read back with the SDKs' own reader before it is stamped,
+            # attested or uploaded (see build_binaries_buildbuddy).
+            python3 .release-tooling/scripts/check-release-archive-shape "${PWD}/dist/${artifact_name}"
             echo "packaged=${bin} -> dist/${artifact_name}"
           done
 

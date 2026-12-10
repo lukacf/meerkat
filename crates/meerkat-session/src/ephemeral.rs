@@ -9538,17 +9538,22 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             .await
     }
 
+    fn is_session_state_active(state: SessionState) -> bool {
+        state.is_active
+    }
+
     /// Whether a live session's actor runs a turn: its turn activity as the
     /// actor last published it, and `false` once the actor has gone (its
-    /// command channel is closed), whatever it published last. The one test
-    /// of `is_active` for a live session: this service's read and list ask
-    /// it, and so do the persistent service's read, list and summary.
+    /// command channel is closed), whatever it published last. What the
+    /// persistent service's list and summary say of a session.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     fn handle_runs_a_turn(handle: &SessionHandle) -> bool {
         !handle.command_tx.is_closed() && handle.state_rx.borrow().is_active
     }
 
     /// Whether the live actor of session `id` runs a turn: `false` when no
     /// actor is registered for it. Read from memory.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     pub(crate) async fn live_actor_runs_a_turn(&self, id: &SessionId) -> bool {
         self.sessions
             .with_handle(id, Self::handle_runs_a_turn)
@@ -9558,6 +9563,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
 
     /// The sessions whose live actor runs a turn, in one pass over the
     /// registry. Read from memory.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     pub(crate) async fn sessions_running_a_turn(&self) -> std::collections::HashSet<SessionId> {
         self.sessions
             .read(|sessions| {
@@ -10480,6 +10486,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                 // Serve live reads from the service-owned summary/watch state instead
                 // of round-tripping through the session task. This keeps read-side
                 // snapshots responsive on sync surfaces such as wasm exports.
+                let state = *handle.state_rx.borrow();
                 let summary = handle.summary_rx.borrow().clone();
                 let live_identity = handle.llm_identity_rx.borrow().clone();
                 SessionView {
@@ -10488,7 +10495,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                         created_at: handle.created_at,
                         updated_at: summary.updated_at,
                         message_count: summary.message_count,
-                        is_active: Self::handle_runs_a_turn(handle),
+                        is_active: Self::is_session_state_active(state),
                         model: live_identity.model,
                         provider: live_identity.provider,
                         last_assistant_text: summary.last_assistant_text,
@@ -10519,6 +10526,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                 let mut summaries: Vec<SessionSummary> = sessions
                     .iter()
                     .map(|(session_id, h)| {
+                        let state = *h.state_rx.borrow();
                         let cache = h.summary_rx.borrow();
                         SessionSummary {
                             session_id: session_id.clone(),
@@ -10526,7 +10534,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                             updated_at: cache.updated_at,
                             message_count: cache.message_count,
                             total_tokens: cache.total_tokens,
-                            is_active: Self::handle_runs_a_turn(h),
+                            is_active: Self::is_session_state_active(state),
                             labels: h.labels.clone(),
                         }
                     })
@@ -17826,12 +17834,14 @@ mod archive_shutdown_drain_tests {
     /// asked there, then again once the drop has finished. Both times it has
     /// ended with its runtime: a stopped runtime runs nothing more of it.
     ///
-    /// The session's read and list are asked at the same two moments whether
-    /// the session is active. While the runtime still drops the task its
-    /// command channel is open, and the session reads as active, as its
-    /// actor last published; once the task is dropped the channel is closed
-    /// and the session reads as not active, whatever the actor published
-    /// last.
+    /// The session is asked at the same two moments whether it is active.
+    /// This service's read and list answer what the actor last published,
+    /// so the session reads as active at both, also once its task is gone.
+    /// What the persistent service's list and summary ask, whether the live
+    /// actor runs a turn, answers by the command channel as well: active
+    /// while the runtime still drops the task, whose command channel is
+    /// open, and not active once the task is dropped and the channel is
+    /// closed.
     #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     #[test]
     fn a_session_task_ended_with_its_runtime_while_the_runtime_still_drops_it() {
@@ -17900,7 +17910,9 @@ mod archive_shutdown_drain_tests {
             .recv_timeout(WAITER_TIMEOUT)
             .expect("the stopping runtime drops the session task's run");
         // Whether the session's read and its list entry say that it is
-        // active, in that order: `None` where one does not answer for it.
+        // active, in that order (`None` where one does not answer for it),
+        // then whether its live actor runs a turn, asked for the one session
+        // and for all of them.
         let activity = |service: &Arc<EphemeralSessionService<DrainProbeBuilder>>| {
             let read = process
                 .block_on(service.read(&session_id))
@@ -17915,7 +17927,11 @@ mod archive_shutdown_drain_tests {
                         .find(|summary| summary.session_id == session_id)
                         .map(|summary| summary.is_active)
                 });
-            (read, listed)
+            let actor = process.block_on(service.live_actor_runs_a_turn(&session_id));
+            let among = process
+                .block_on(service.sessions_running_a_turn())
+                .contains(&session_id);
+            ((read, listed), (actor, among))
         };
         let while_dropping =
             process.block_on(service.session_task_ended_with_its_runtime(&session_id));
@@ -17938,10 +17954,14 @@ mod archive_shutdown_drain_tests {
         );
         assert_eq!(
             (active_while_dropping, active_once_dropped),
-            ((Some(true), Some(true)), (Some(false), Some(false))),
-            "a session whose task's runtime stopped inside a turn reads as active while the \
-             runtime still drops the task, and as not active once the task is dropped, in \
-             its read and in its list entry"
+            (
+                ((Some(true), Some(true)), (true, true)),
+                ((Some(true), Some(true)), (false, false)),
+            ),
+            "a session whose task's runtime stopped inside a turn: its read and its list \
+             entry say active while the runtime still drops the task and once the task is \
+             dropped, as its actor last published; whether its live actor runs a turn, asked \
+             for the one session and for all, says so only while the task is being dropped"
         );
     }
 }

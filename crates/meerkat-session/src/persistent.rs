@@ -21203,11 +21203,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
                         .await
                         .map_err(crate::control_error_into_session_error)?;
                     retry.finish();
-                    // The committed document outranks the live actor for
-                    // what the session holds, not for whether it runs.
-                    let mut view = view_from_authoritative_session(&session);
-                    view.state.is_active = self.inner.live_actor_runs_a_turn(id).await;
-                    return Ok(view);
+                    return Ok(view_from_authoritative_session(&session));
                 }
                 LiveSessionAuthority::LiveAuthoritative { snapshot } => {
                     let view = match self.inner.read(id).await {
@@ -21255,9 +21251,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
                     self.reject_if_archived_session(id, &session)
                         .await
                         .map_err(crate::control_error_into_session_error)?;
-                    let mut view = view_from_authoritative_session(&session);
-                    view.state.is_active = self.inner.live_actor_runs_a_turn(id).await;
-                    return Ok(view);
+                    return Ok(view_from_authoritative_session(&session));
                 }
             }
         }

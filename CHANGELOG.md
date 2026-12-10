@@ -767,14 +767,11 @@ them.
   `SessionRuntime::session_state` and `SessionRuntime::list_sessions` of
   `meerkat-rpc` answer `SessionState::Running` for such a session, where
   they answered `Idle`. `session/read` of a session in a run answers what
-  it answered. Two reads of one session change with it. A read that
-  answers from the committed document because that outranks the live
-  actor (at the end of a turn, or for an actor that is ahead of the store)
-  asks the live actor for the flag too, and no longer answers `false`
-  while a turn runs. And in a service that stores nothing, a session whose
-  task ended inside a turn together with the runtime that ran it is active
-  until that runtime has dropped the task, and no longer for good. No
-  wire, schema or SDK type changes.
+  it answered. One answer is as it was and can differ from the list: a
+  `read` that answers from the session's committed document, because that
+  outranks the live actor (at the end of a turn, or for an actor that is
+  ahead of the store), still answers `is_active: false` while a turn runs.
+  No wire, schema or SDK type changes.
 
 - A session that had loaded a tool from the catalog (`tool_catalog_load`) is
   built again on a runtime registration that outlived its session's task.

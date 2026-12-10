@@ -1505,18 +1505,27 @@ impl SpiRuntimeStore {
     /// Publish what the reads of the session `state` is the scope of are
     /// told without taking that scope ([`CommittedSession`]). The caller
     /// holds the scope at a moment when memory is its committed state. A
-    /// scope that is no runtime, one whose body is not in memory, and a
-    /// session one of whose reads fails get no view: their reads go on
-    /// under the scope's lock and answer as before.
+    /// scope that is no runtime, one whose body is not in memory, a session
+    /// one of whose reads fails, and a session whose stored authority has no
+    /// document beside it get no view: their reads go on under the scope's
+    /// lock and answer as before.
     async fn publish_committed_session(&self, state: &ScopeState) {
         if state.id().family.tag != RUNTIME_FAMILY.tag || !state.is_loaded() {
             return;
         }
         let runtime_id = LogicalRuntimeId::new(state.id().key.clone());
-        if let Ok(committed) = self.read_committed_session(&runtime_id).await {
-            self.realm
-                .publish_committed_view(state, Arc::new(committed));
+        let Ok(committed) = self.read_committed_session(&runtime_id).await else {
+            return;
+        };
+        // A stored authority without its document: memory's read of the
+        // decoded document answers a conflict there, and its read of the
+        // bytes answers that there are none. A view could give only one of
+        // the two, so such a session gets none.
+        if committed.committed_bytes.is_none() && committed.whole_blob_store_authority.is_some() {
+            return;
         }
+        self.realm
+            .publish_committed_view(state, Arc::new(committed));
     }
 
     /// The in-memory store's answers for the reads a [`CommittedSession`]

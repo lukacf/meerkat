@@ -891,6 +891,11 @@ impl ReachabilityObservations {
                 last_verified: previous_last_verified,
                 freshness_reason: if timed_out {
                     "host_status_timeout"
+                } else if matches!(error, MobError::HostCapabilityContractViolation { .. }) {
+                    // The host answered; what it answered breaks its capability
+                    // contract. Not a transport failure, so it has a reason of
+                    // its own.
+                    "host_capability_contract_violation"
                 } else {
                     "host_status_unreachable"
                 }

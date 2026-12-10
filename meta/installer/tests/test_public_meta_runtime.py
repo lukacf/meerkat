@@ -64,6 +64,28 @@ def test_recorded_catalog_is_the_pinned_release_catalog():
     assert public_meta_runtime.unlisted_models(DEFAULT_MODELS.items()) == []
 
 
+def test_the_recorded_release_holds_the_files_its_record_names():
+    # SOURCE.json is the record of what was fetched and what the release's tool wrote: each
+    # manifest by its size and digest, each storage report by its digest. A file changed after
+    # the recording, a digest changed in the record, a file the record does not name and a
+    # recorded file that is gone all show here.
+    source = json.loads((FIXTURES / "SOURCE.json").read_text())
+
+    def held(folder):
+        return {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}
+
+    manifests = held(FIXTURES)
+    assert manifests.pop("SOURCE.json")
+    assert {name: {"bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+            for name, content in manifests.items()} == source["assets"]
+    reports = held(FIXTURES / "storage-reports")
+    assert ({name.removesuffix(".json"): hashlib.sha256(content).hexdigest() for name, content in reports.items()}
+            == {case: recorded["sha256"] for case, recorded in source["storage_reports"]["recorded"].items()})
+    assert all(name.endswith(".json") for name in reports)
+    assert sorted(path.name for path in FIXTURES.iterdir() if not path.is_file()) == ["storage-reports"]
+    assert [path.name for path in (FIXTURES / "storage-reports").iterdir() if not path.is_file()] == []
+
+
 def test_agent_team_requirements_pin_one_hashed_wheel_beside_the_host_pins():
     files = public_files()
     assert files["requirements.sdk.txt"].content == (

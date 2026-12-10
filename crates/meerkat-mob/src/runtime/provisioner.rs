@@ -18427,6 +18427,30 @@ type PeerOnlyBindingParts<'a> = (&'a str, &'a str, Option<&'a str>, [u8; 32]);
 
 #[cfg(feature = "runtime-adapter")]
 impl MultiBackendProvisioner {
+    /// The operation source and the display name under which a start binds
+    /// a peer-only member's operation.
+    fn peer_only_operation_identity(
+        peer_id: &str,
+        address: &str,
+    ) -> Result<(OperationSource, String), MobError> {
+        let operation_source = OperationSource::backend_peer(
+            meerkat_core::comms::PeerId::parse(peer_id).map_err(|error| {
+                MobError::Internal(format!(
+                    "peer-only member operation source has invalid peer id '{peer_id}': {error}"
+                ))
+            })?,
+            meerkat_core::comms::PeerAddress::parse(address).map_err(|error| {
+                MobError::Internal(format!(
+                    "peer-only member operation source has invalid address '{address}': {error}"
+                ))
+            })?,
+        );
+        Ok((
+            operation_source,
+            format!("mob_member/backend_peer/{peer_id}@{address}"),
+        ))
+    }
+
     /// Whether a remote command failed because the peer is not bound to this
     /// supervisor right now (it rebinds later).
     fn peer_not_bound(error: &MobError) -> bool {
@@ -22783,19 +22807,8 @@ impl MobProvisioner for MultiBackendProvisioner {
                 session_id: None,
                 ..
             } => {
-                let operation_source = OperationSource::backend_peer(
-                    meerkat_core::comms::PeerId::parse(peer_id).map_err(|error| {
-                        MobError::Internal(format!(
-                            "peer-only member operation source has invalid peer id '{peer_id}': {error}"
-                        ))
-                    })?,
-                    meerkat_core::comms::PeerAddress::parse(address).map_err(|error| {
-                        MobError::Internal(format!(
-                            "peer-only member operation source has invalid address '{address}': {error}"
-                        ))
-                    })?,
-                );
-                let display_name = format!("mob_member/backend_peer/{peer_id}@{address}");
+                let (operation_source, display_name) =
+                    Self::peer_only_operation_identity(peer_id, address)?;
                 self.session.ops_adapter.bind_member_registry(
                     member_ref,
                     owner_bridge_session_id,
@@ -22838,13 +22851,41 @@ impl MobProvisioner for MultiBackendProvisioner {
         ops_registry: Arc<dyn OpsLifecycleRegistry>,
     ) -> Result<(), MobError> {
         match member_ref {
-            // Peer-only members have no local session binding to retain;
-            // they keep the exact peer-only bind path.
+            // A peer-only member has no local session binding to retain. It
+            // keeps the operation binding its spawn reserved: a same-handle
+            // stop and resume ended neither that binding nor its operation,
+            // and a peer has one live binding. A member without one (a
+            // start bound none, or the generated one) is bound and marked
+            // provisioned as a start binds it.
             MemberRef::BackendPeer {
-                session_id: None, ..
+                peer_id,
+                address,
+                session_id: None,
+                ..
             } => {
-                self.bind_member_owner_context(member_ref, owner_bridge_session_id, ops_registry)
-                    .await
+                let (operation_source, display_name) =
+                    Self::peer_only_operation_identity(peer_id, address)?;
+                if let super::ops_adapter::ExplicitResumePeerBindingRestore::Retained {
+                    owner_bridge_session_id,
+                } = self
+                    .session
+                    .ops_adapter
+                    .restore_peer_binding_for_explicit_resume(
+                        member_ref,
+                        owner_bridge_session_id,
+                        ops_registry,
+                        display_name,
+                        operation_source,
+                    )
+                    .await?
+                {
+                    tracing::debug!(
+                        peer_id = %peer_id,
+                        owner_bridge_session_id = %owner_bridge_session_id,
+                        "explicit resume kept the operation binding a peer-only member's spawn reserved"
+                    );
+                }
+                Ok(())
             }
             _ => {
                 self.session

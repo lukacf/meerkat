@@ -81,12 +81,6 @@ them.
   domains to 81 and neither-seen pairs to 6, using the completed Ci census.
   Deep limits remain unchanged.
 
-- Canonical TLC exclusivity checks evaluate proved guard prefixes before
-  unrelated bindings and order independent inputs by first guard use. The
-  compiler stays private to `xtask`; digest manifests and drift checks guard
-  the rescheduled companion, and failed checks retain exact inputs for
-  reproduction.
-
 - An approval file store that holds no record is opened without a sync
   call once it exists. Up to 0.9.22 every open of `approvals.json` synced
   each directory from the filesystem root down to the store, then the store
@@ -107,6 +101,18 @@ them.
   the approval service unavailable from the start. The file's format and
   the store's files are unchanged, and on a platform without a directory
   barrier the store still refuses to open.
+
+- Canonical TLC exclusivity checks evaluate proved guard prefixes before
+  unrelated bindings and order independent inputs by first guard use. The
+  compiler stays private to `xtask`; digest manifests and drift checks guard
+  the rescheduled companion, and failed checks retain exact inputs for
+  reproduction.
+
+- `meerkat-runtime`: mark the recovery fault-injection types
+  `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
+  These internal test-support helpers were introduced on main by #3526 and are
+  absent from published 0.9.22. Rust accessibility, fields, method signatures
+  and callback behavior are unchanged.
 
 - Finite-routing persistence tests replay captured fixtures without waiting
   for a host lease to expire, preserving the existing recovery checks.

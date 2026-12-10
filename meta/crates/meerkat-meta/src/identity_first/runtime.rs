@@ -16122,12 +16122,15 @@ impl IdentityRuntime {
     /// Whether the compaction floor a maintenance call seated may still be
     /// on a seat of `identity`, once the call has ended without taking it
     /// off: Core holds a member for the identity on `session_id`, the
-    /// session the call captured, or cannot say. A successor on the same
-    /// session can keep its predecessor's seat, floor included (an agent
-    /// created at run time does). A member on another session is a fresh
-    /// life, seated without the floor, and with no member no seat carries
-    /// it. Read under the identity's lifecycle lock, so that a lifecycle
-    /// verb in flight has seated what it seats.
+    /// session the call captured, or cannot say (the read fails, or Core
+    /// projects no session for the member it holds at this moment). A
+    /// successor on the same session can keep its predecessor's seat,
+    /// floor included (an agent created at run time does), and a member
+    /// whose retirement stands unfinished is still Core's member on that
+    /// session. A member on another session is a fresh life, seated
+    /// without the floor, and with no member no seat carries it. Read
+    /// under the identity's lifecycle lock, so that a lifecycle verb in
+    /// flight has seated what it seats.
     pub(crate) async fn compaction_floor_may_remain(
         &self,
         identity: &AgentIdentity,
@@ -16137,7 +16140,10 @@ impl IdentityRuntime {
         let _guard = lock.lock().await;
         match self.core_live_member(identity).await {
             Ok(None) => false,
-            Ok(Some(member)) => member.session_id.as_ref() == Some(session_id),
+            Ok(Some(member)) => member
+                .session_id
+                .as_ref()
+                .is_none_or(|held| held == session_id),
             Err(_) => true,
         }
     }

@@ -1183,6 +1183,41 @@ struct CompactOperation {
     operation_id: String,
 }
 
+/// What a restoring rebuild that failed left of the call's temporary
+/// threshold ([`CompactOperation::failed_restore`]).
+enum FailedRestore {
+    /// The rebuild's step took the threshold off the member's seat, and
+    /// the rebuild failed after that: at the wake of the member, or at a
+    /// read of the member it woke.
+    ThresholdOff,
+    /// The threshold may still be on a seat of the identity, and the
+    /// call's registry entry owes its removal.
+    MayRemain,
+    /// Another incarnation replaced the member, on another session or by
+    /// none: no seat carries the threshold.
+    Replaced,
+}
+
+impl FailedRestore {
+    /// What the call's answer says of the restoring rebuild that failed
+    /// with `error`.
+    fn answer(&self, error: &impl std::fmt::Display) -> String {
+        match self {
+            Self::ThresholdOff => format!(
+                "the temporary threshold was taken off the member, and its rebuild failed after \
+                 that ({error})"
+            ),
+            Self::MayRemain => format!(
+                "the member could not be rebuilt at its original threshold ({error}); {}",
+                CompactOperation::MAY_STILL_BE_ON
+            ),
+            Self::Replaced => {
+                format!("the member could not be rebuilt at its original threshold ({error})")
+            }
+        }
+    }
+}
+
 impl CompactOperation {
     fn error(&self, kind: &str, stage: &str, detail: impl std::fmt::Display) -> JsonRpcResponse {
         self.error_with_data(kind, stage, detail, serde_json::Map::new())
@@ -1228,9 +1263,9 @@ impl CompactOperation {
     /// restoring rebuild was refused, or another incarnation replaced the
     /// member. Where the threshold may still be on a seat of the identity
     /// (`IdentityRuntime::compaction_floor_may_remain`: Core holds a
-    /// member on that session) the call's entry is kept with the removal
-    /// owed, for the next call for the identity to finish it, and the
-    /// answer says so; otherwise the entry goes. Answers which.
+    /// member on that session, or cannot say) the call's entry is kept
+    /// with the removal owed, for the next call for the identity to finish
+    /// it, and the answer says so; otherwise the entry goes. Answers which.
     async fn leave_threshold(
         &self,
         runtime: &crate::identity_first::IdentityRuntime,
@@ -1246,6 +1281,25 @@ impl CompactOperation {
         } else {
             self.floors.clear_owned(&self.identity, &self.operation_id);
             false
+        }
+    }
+
+    /// A restoring rebuild of the call failed. Its step clears the call's
+    /// entry once it has taken the threshold off, so an entry that is gone
+    /// says the threshold is off and the rebuild failed after that. An
+    /// entry that is still there owes the removal where the threshold may
+    /// remain, and goes otherwise ([`Self::leave_threshold`]).
+    async fn failed_restore(
+        &self,
+        runtime: &crate::identity_first::IdentityRuntime,
+        session_id: &meerkat_core::SessionId,
+    ) -> FailedRestore {
+        if self.floors.get(&self.identity).is_none() {
+            FailedRestore::ThresholdOff
+        } else if self.leave_threshold(runtime, session_id).await {
+            FailedRestore::MayRemain
+        } else {
+            FailedRestore::Replaced
         }
     }
 
@@ -1452,40 +1506,22 @@ impl CompactOperation {
                     Err(crate::identity_first::runtime::CompactionRebuildError {
                         error: restore,
                         ..
-                    }) => {
-                        if self.floors.get(&self.identity).is_none() {
-                            // The restoring step clears the call's entry
-                            // when it has taken the threshold off: the
-                            // member is seated at its original threshold,
-                            // and it is its wake that failed.
-                            self.error(
-                                "compact_member_rebuild_failed",
-                                "profile_restore",
-                                format!(
-                                    "the maintenance turn was not admitted ({error}), and the \
-                                     member, seated at its original threshold again, could not \
-                                     be woken ({restore})"
-                                ),
-                            )
-                        } else if self.leave_threshold(runtime, &session_id).await {
-                            self.error(
-                                "compact_member_rebuild_failed",
-                                "profile_restore",
-                                format!(
-                                    "the maintenance turn was not admitted ({error}), and the \
-                                     member could not be rebuilt at its original threshold \
-                                     ({restore}); {}",
-                                    Self::MAY_STILL_BE_ON
-                                ),
-                            )
-                        } else {
-                            // Another incarnation replaced the member, on
-                            // another session or by none: no seat carries
-                            // the threshold, and the refused admission is
-                            // answered as it always was.
+                    }) => match self.failed_restore(runtime, &session_id).await {
+                        // Another incarnation replaced the member: no seat
+                        // carries the threshold, and the refused admission
+                        // is answered as it always was.
+                        FailedRestore::Replaced => {
                             self.error("compact_member_admission_failed", "dispatch", error)
                         }
-                    }
+                        left => self.error(
+                            "compact_member_rebuild_failed",
+                            "profile_restore",
+                            format!(
+                                "the maintenance turn was not admitted ({error}); {}",
+                                left.answer(&restore)
+                            ),
+                        ),
+                    },
                 };
             }
         };
@@ -1602,18 +1638,26 @@ impl CompactOperation {
             )
             .await
         {
-            // The restoring step clears the call's entry when it has taken
-            // the threshold off, so an entry that is gone says it is off.
-            // One that is still there owes the removal where the threshold
-            // may remain, and goes otherwise.
-            if self.floors.get(&self.identity).is_some() {
-                self.leave_threshold(runtime, &session_id).await;
-            }
+            // The answer says what the failed rebuild left of the
+            // threshold: taken off, possibly still on the member (the
+            // removal is then owed), or on no seat because another
+            // incarnation replaced the member.
+            let left = self.failed_restore(runtime, &session_id).await;
             return match definite_failure {
-                Some((class, deadline_detail, data)) => self.error_with_data("compact_member_rebuild_failed", "profile_restore", format!(
-                    "compact_member {deadline_detail}exact input ended as {class}, and the member could not be rebuilt at its original threshold ({error}); the temporary threshold may still be on the member"
-                ), data),
-                None => self.error("compact_member_rebuild_failed", "profile_restore", error),
+                Some((class, deadline_detail, data)) => self.error_with_data(
+                    "compact_member_rebuild_failed",
+                    "profile_restore",
+                    format!(
+                        "compact_member {deadline_detail}exact input ended as {class}; {}",
+                        left.answer(&error)
+                    ),
+                    data,
+                ),
+                None => self.error(
+                    "compact_member_rebuild_failed",
+                    "profile_restore",
+                    left.answer(&error),
+                ),
             };
         }
         if let Some((class, deadline_detail, data)) = definite_failure {

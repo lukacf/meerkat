@@ -270,6 +270,30 @@ them.
   receipts. Distinct variant markers prevent TLC comparison errors without
   dropping samples; Rust kernels and stored formats are unchanged.
 
+- A run no longer fails when the model asks `tool_catalog_load` for a tool
+  that its source brought while the model was writing that answer. The load
+  reads the tool sources as they stand at the call, and a session backs the
+  deferred names its last model request mounted. A name that arrived in
+  between (a callback tool a JSON-RPC client registers while its turn runs,
+  or a tool of a host's own source whose list changes outside a model-call
+  boundary) was accepted by the load and then refused by the generated
+  authority, and that refusal failed the run (`failed to record requested
+  deferred tool authorities`, the generated authority rejecting
+  `RequestDeferredTools`; over JSON-RPC the turn was abandoned with
+  `runtime_apply_failure`). 0.9.22 has this defect. The
+  load now asks the session's visibility owner which deferred names it backs
+  and answers such a name with the released reason `temporarily_unavailable`:
+  the other names of the same load are judged as before, the run goes on,
+  and the same load in the model's next step is accepted, because the
+  boundary before that step backs the name. A name another source took over
+  since the last model request, of which the session holds no load, is
+  answered the same way. The names are read from the generated authority's
+  own state, through `ToolScope::deferred_authority_catalog` and the new
+  defaulted `ToolVisibilityOwner::deferred_tool_authority_catalog`
+  (`meerkat-core`); an owner that keeps no such catalog answers `None`, and
+  the load judges as before. The stock MCP adapter changes its tool list only
+  at a boundary, so MCP tools did not meet this.
+
 - WorkGraph waits: at a wait's deadline, a holder that its claim names by
   the session owner key of a mob member's session is woken as that member,
   by the rule a holder named by a member owner key

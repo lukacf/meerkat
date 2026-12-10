@@ -3741,13 +3741,16 @@ class MetaFloorWaitTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sleeps, [30, 30])
         self.assertEqual(reads[3:], ["me/er/meerkat-mob", "me/er/meerkat-mob"])
-        self.assertIn("waiting for 1 of 3 Core crates at 0.8.31 in the crates.io index: meerkat-mob", result.stdout)
+        self.assertIn("waiting for 1 of the 3 awaited Core crates at 0.8.31 in the crates.io index: meerkat-mob",
+                      result.stdout)
 
     def test_a_crate_meta_depends_on_that_never_appears_fails_the_wait(self):
+        """The count is of the crates the wait reads (3), not of the crates
+        Core publishes (4)."""
         result, _, sleeps = run_floor_wait(self.CRATES, self.published(but={"meerkat-mob"}), needs=self.NEEDS)
         self.assertEqual(result.returncode, 1)
         self.assertEqual((len(sleeps), sum(sleeps)), (120, 3600))
-        self.assertIn("1 of 3 Core crates are not on crates.io at 0.8.31 after 60 minutes (meerkat-mob)",
+        self.assertIn("1 of the 3 awaited Core crates are not on crates.io at 0.8.31 after 60 minutes (meerkat-mob)",
                       result.stderr)
 
     def test_a_named_crate_core_does_not_publish_is_not_awaited(self):
@@ -3783,21 +3786,22 @@ class MetaFloorWaitTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sleeps, [30, 30])
         self.assertEqual(reads[4:], ["rk/at/rkat", "rk/at/rkat"])
-        self.assertIn("waiting for 1 of 4 Core crates at 0.8.31 in the crates.io index: rkat", result.stdout)
+        self.assertIn("waiting for 1 of the 4 awaited Core crates at 0.8.31 in the crates.io index: rkat",
+                      result.stdout)
 
     def test_meerkat_core_alone_is_not_enough(self):
         """The old wait looked only for meerkat-core, the fifth crate Core publishes."""
         result, _, sleeps = run_floor_wait(self.CRATES, {"meerkat-core": ["0.8.31"]})
         self.assertEqual(result.returncode, 1)
         self.assertEqual(len(sleeps), 120)
-        self.assertIn("3 of 4 Core crates are not on crates.io at 0.8.31 after 60 minutes "
+        self.assertIn("3 of the 4 awaited Core crates are not on crates.io at 0.8.31 after 60 minutes "
                       "(meerkat-sqlite meerkat-mob rkat)", result.stderr)
 
     def test_the_wait_is_bounded(self):
         result, _, sleeps = run_floor_wait(self.CRATES, self.published(but={"meerkat-mob"}))
         self.assertEqual(result.returncode, 1)
         self.assertEqual((len(sleeps), sum(sleeps)), (120, 3600))
-        self.assertIn("1 of 4 Core crates are not on crates.io at 0.8.31 after 60 minutes (meerkat-mob)",
+        self.assertIn("1 of the 4 awaited Core crates are not on crates.io at 0.8.31 after 60 minutes (meerkat-mob)",
                       result.stderr)
 
     def test_an_empty_crate_list_fails(self):
@@ -3829,7 +3833,7 @@ def run_floor_compare(status, verdict):
             "import os, sys\n"
             "report = os.path.join(os.environ['RUNNER_TEMP'], 'meta-floor', 'floor.json')\n"
             "assert sys.argv[1:] == ['floor-needs', '--product', 'meta', '--root', os.getcwd(),\n"
-            "                        '--equals-report', report], sys.argv\n"
+            "                        '--covers-report', report], sys.argv\n"
             "print(os.environ['FLOOR_VERDICT'], file=sys.stderr if os.environ['FLOOR_STATUS'] == '2' else sys.stdout)\n"
             "sys.exit(int(os.environ['FLOOR_STATUS']))\n"
         )
@@ -3844,9 +3848,10 @@ def run_floor_compare(status, verdict):
 class MetaFloorCompareTests(unittest.TestCase):
     """After the floor build, floor_check compares the crates the wait read
     from the dependency tree with the crates the build's resolution lists.
-    Equal is one line. A difference, or a tree that cannot be read, is a
-    warning and a step summary, never a failure: the build has resolved and
-    compiled by then."""
+    A tree that names them all is the script's own lines and nothing else,
+    also when it names more. A crate the resolution lists and the tree does
+    not name, or a tree that cannot be read, is a warning and a step
+    summary, never a failure: the build has resolved and compiled by then."""
 
     def test_the_same_crates_are_one_line(self):
         verdict = "meta: the dependency tree names the 38 crates the floor resolution lists"
@@ -3855,8 +3860,17 @@ class MetaFloorCompareTests(unittest.TestCase):
         self.assertEqual(result.stdout, verdict + "\n")
         self.assertEqual(summary, "")
 
-    def test_a_difference_warns_and_fails_nothing(self):
-        verdict = ("meta: the dependency tree and the floor resolution list different crates\n"
+    def test_a_tree_that_names_more_is_printed_and_warns_nothing(self):
+        verdict = ("meta: the dependency tree names the 38 crates the floor resolution lists, and 1 it does not list\n"
+                   "  only the dependency tree names: meerkat-live")
+        result, summary = run_floor_compare(0, verdict)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, verdict + "\n")
+        self.assertNotIn("::warning", result.stdout)
+        self.assertEqual(summary, "")
+
+    def test_a_crate_the_tree_does_not_name_warns_and_fails_nothing(self):
+        verdict = ("meta: the floor resolution lists crates the dependency tree does not name\n"
                    "  only the floor resolution lists: meerkat-atif")
         result, summary = run_floor_compare(1, verdict)
         self.assertEqual(result.returncode, 0, result.stderr)

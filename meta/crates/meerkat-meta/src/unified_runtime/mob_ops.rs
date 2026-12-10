@@ -115,8 +115,10 @@ impl UnifiedRuntime {
     /// while the document store cannot tell who holds the id; it binds, but
     /// its members resolve no document caller, it is no valid document owner
     /// and nobody manages it, until it is destroyed or a later restore of it
-    /// binds normally. Empty without extension tool bundles or document
-    /// bindings.
+    /// binds normally. A candidate launch does not open the document store
+    /// for its tool bundles, so it lists every mob it bound, each with an
+    /// error that names the candidate launch. Empty without extension tool
+    /// bundles or document bindings.
     #[cfg(feature = "extension-state")]
     pub fn extension_mob_quarantines(&self) -> Vec<crate::extension_state::MobIdQuarantine> {
         self.extension_authority

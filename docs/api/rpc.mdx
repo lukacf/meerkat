@@ -1782,6 +1782,19 @@ The cases are in the table under
 [Model settings on a busy session](#model-settings-on-a-busy-session). A
 later release is planned to queue it.
 
+From 0.9.23, a `turn/start` for a session created with
+`"initial_turn": "deferred"` that arrives while the session's first turn is
+still building the session waits for that build (up to 0.9.22 it was
+answered `-32001`). When the build succeeds, it is queued as above. When
+the build fails, it becomes the session's first turn and is answered by a
+build of its own. When the session is gone by then (archived, for
+example), it is answered `-32001`. A build that has not ended after 30
+seconds answers it `-32002` (`SESSION_BUSY`) without `data`, which is
+retryable. The same holds for a `turn/start` sent to the session of a
+`session/create` that runs its first turn, read off `session/list` while
+that turn builds it: a create refused before its build leaves no session,
+and the waiting request is then answered `-32001`.
+
 Since 0.9.5, `"session_events": false` asks that the turn's events not be
 written as `session/event` notifications. A caller that reads them from a
 `session/stream_open` subscription, or reads only the run result, sends it so
@@ -5800,7 +5813,7 @@ and `data`, never on the message text.
 | -32602 | Invalid params | Missing or invalid parameters. An input idempotency conflict has `data.code` `INPUT_IDEMPOTENCY_CONFLICT` and names the input the key is bound to in `data.existing_id`; a keyed `mob/member_send` conflict has `data.kind` `input_idempotency_conflict` and `data.delivery_id` |
 | -32603 | Internal error | Server error. Also a `schedule/update`, `schedule/pause`, `schedule/resume` or `schedule/delete` that another writer of the same store overtook at every one of the service's four attempts: the message is the store's text (`concurrency error: ...`), nothing was written, and the request can be made again. JSON-RPC has no conflict code for it; `schedule/call` answers that case with the schedule tools' internal error (`-32000`). A schedule write the store refuses although no other writer changed the schedule answers the same code with other words (`internal error: the schedule store refused the write ... although no other writer changed the schedule ...`); a repeat does not cure that one. See "Schedule lifecycle" in the [scheduling guide](/guides/scheduling) |
 | -32001 | Session not found | Session ID does not exist |
-| -32002 | Session busy | The session cannot take this request now, for example a `turn/interrupt` while a deferred session is being materialized, a session hosted by another process, or a runtime teardown still in progress. A `turn/start` on a session with a running turn is queued, not refused, with one exception from 0.9.15: `data.kind` `reasoning_effort_change_needs_idle_session` answers a turn that would change the session's model settings beside a provider-neutral reasoning effort level (the cases are under `turn/start`, `reasoning_effort`; the one kind names the level also when the request only changed the model of a session that holds a level), while the session has unfinished work; nothing is stored, and the request is taken once the session has no unfinished work. Also a refused `mob/claim_callback_route`, with `data` `{"mob_id", "reason"}`: `claim_token_mismatch` (the token is not the mob's), `not_claimable` (the mob has no claim token), or `held_by_open_connection` (another open connection holds the mob's callback route; once that connection closes, the first claim presenting the token wins) |
+| -32002 | Session busy | The session cannot take this request now, for example a `turn/interrupt` while a deferred session is being materialized, a session hosted by another process, or a runtime teardown still in progress. A `turn/start` on a session with a running turn is queued, not refused, with one exception from 0.9.15: `data.kind` `reasoning_effort_change_needs_idle_session` answers a turn that would change the session's model settings beside a provider-neutral reasoning effort level (the cases are under `turn/start`, `reasoning_effort`; the one kind names the level also when the request only changed the model of a session that holds a level), while the session has unfinished work; nothing is stored, and the request is taken once the session has no unfinished work. From 0.9.23, also a `turn/start` that has waited 30 seconds for the first turn's build of a session created with `"initial_turn": "deferred"` (see `turn/start`); it carries no `data`, nothing is stored, and the request can be sent again. Also a refused `mob/claim_callback_route`, with `data` `{"mob_id", "reason"}`: `claim_token_mismatch` (the token is not the mob's), `not_claimable` (the mob has no claim token), or `held_by_open_connection` (another open connection holds the mob's callback route; once that connection closes, the first claim presenting the token wins) |
 | -32003 | Session not running | Session not in running state |
 | -32004 | Duplicate input | The request or input was already admitted; a deduplicated runtime input carries `data.existing_id` |
 | -32005 | Request cancelled | Cancelled before the response was published (see above) |

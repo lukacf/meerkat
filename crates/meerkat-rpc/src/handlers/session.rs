@@ -896,6 +896,13 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
         return RpcResponse::success(id, result);
     }
 
+    // This create runs the session's first turn, and when that turn is
+    // refused before a build it leaves no session
+    // (`leave_no_session_for_a_refused_level`). The session is listed
+    // meanwhile, so another request can be waiting for the turn's build:
+    // it takes the session over only once this create has answered.
+    let _session_held_for_this_create = runtime.hold_staged_session_for_create(&session_id);
+
     // Set up MCP lifecycle event forwarding. Agent execution events flow
     // through SessionRuntimeExecutor's own channel, not this one.
     let (mcp_event_tx, mut mcp_event_rx) =
@@ -1058,8 +1065,14 @@ async fn leave_no_session_for_a_refused_level(
         .as_ref()
         .and_then(meerkat_core::SessionError::reasoning_effort_refusal_from_data)
         .is_some();
-    // Still staged: the refused build put the staged session back, and no
-    // other request can have built it, since no caller was given its id.
+    #[cfg(test)]
+    if refused_for_its_level {
+        runtime.wait_refused_create_removal_hook().await;
+    }
+    // Still staged: the refused build put the staged session back. Its id
+    // is listed, so a request can have waited for that build; such a
+    // request takes the session over only once this create has answered
+    // (`SessionRuntime::hold_staged_session_for_create`).
     if refused_for_its_level
         && runtime.pending_session_exists(session_id).await
         && let Err(cleanup_error) = runtime.archive_session(session_id).await

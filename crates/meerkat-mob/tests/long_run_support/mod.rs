@@ -115,6 +115,9 @@ pub const ROOT_ENV: &str = "MEERKAT_LONG_RUN_ROOT";
 /// The row root's record of the main input's round whose model call fails
 /// ([`fail_model_call`]).
 const MODEL_FAILS: &str = "model-fails";
+/// The row root's marker that the failing model call fails with no terminal
+/// of the run's turn ([`fail_model_call_without_a_terminal`]).
+const MODEL_FAILS_WITHOUT_A_TERMINAL: &str = "model-fails-without-a-terminal";
 /// The row root's marker for a whole-blob realm: every incarnation opens the
 /// realm with the JSONL session store, whose runtime store keeps the
 /// whole-blob session profile, instead of the SQLite one.
@@ -731,6 +734,10 @@ pub struct ScriptedModel {
     /// The main input's round whose model call fails, read when the model
     /// is opened.
     fail_round: Option<u64>,
+    /// That model call fails as one whose authorization cannot be obtained,
+    /// which ends the run with no terminal of its turn
+    /// ([`fail_model_call_without_a_terminal`]).
+    fail_without_a_terminal: bool,
     /// Whether that model call already failed.
     failed: AtomicBool,
 }
@@ -758,6 +765,7 @@ impl ScriptedModel {
             image: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
             fail_round,
+            fail_without_a_terminal: root.join(MODEL_FAILS_WITHOUT_A_TERMINAL).exists(),
             failed: AtomicBool::new(false),
         })
     }
@@ -956,6 +964,11 @@ impl LlmClient for ScriptedModel {
             && !self.failed.swap(true, Ordering::SeqCst)
         {
             // Not retryable, so the run fails at this model call.
+            if self.fail_without_a_terminal {
+                return Box::pin(futures::stream::once(async {
+                    Err(LlmError::OperationAuthorizationUnavailable)
+                }));
+            }
             return Box::pin(futures::stream::once(async {
                 Err(LlmError::InvalidRequest {
                     message: "the scripted provider refuses this request".to_string(),
@@ -1719,6 +1732,27 @@ impl Incarnation {
         let deadline = Instant::now() + within;
         while Instant::now() < deadline {
             if self.input_settled(session, input).await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    /// Wait until the store holds no provisional tail of `run` for
+    /// `session`'s runtime, bounded by `within`; whether it holds none.
+    pub async fn wait_tail_closed(
+        &self,
+        session: &SessionId,
+        run: &RunId,
+        within: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if matches!(
+                provisional_tail_run(self.runtime_store.as_ref(), session).await,
+                Ok(tail) if tail.as_ref() != Some(run)
+            ) {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3001,6 +3035,9 @@ pub struct DeployRestart {
     /// The error report of every `RunFailed` the restarted session's event
     /// stream holds for the killed run.
     pub killed_run_failures: Vec<meerkat_core::event::AgentErrorReport>,
+    /// The mob's state once this worker's input was terminal and its session
+    /// read, before the follow-up input; `None` when the mob did not answer.
+    pub mob_state: Option<meerkat_mob::MobState>,
 }
 
 /// The input a restart runs on each worker's session after reading it.
@@ -3089,6 +3126,29 @@ pub async fn restart_workers(
                 .run_failures(&killed.session, &killed.run.run_id, true)
                 .await?;
         }
+        // A run that failed after its resume and was ended by this process
+        // is not over when its input reads terminal either. The commit of
+        // its terminal ends the input, and the close of the run's tail
+        // follows that commit; a read of the session between the two does
+        // not show the close yet. The run's RunFailed is the failed run's
+        // own, published before either, so the stream cannot say when the
+        // close is done: the store is asked until it holds no tail of the
+        // run.
+        let ended_in_process = matches!(
+            terminal,
+            Some(meerkat_runtime::InputTerminalOutcome::Abandoned {
+                reason: meerkat_runtime::InputAbandonReason::ResumedRunFailed,
+            })
+        );
+        if ended_in_process
+            && !incarnation
+                .wait_tail_closed(&killed.session, &killed.run.run_id, STEP)
+                .await
+        {
+            return Err(format!(
+                "{member}'s failed run ended its input and its tail was never closed"
+            ));
+        }
         restarted.push(DeployRestart {
             member,
             report: report_for(&incarnation, tag, &killed.session, killed, fence_leases).await?,
@@ -3102,6 +3162,7 @@ pub async fn restart_workers(
             killed_run_failures: incarnation
                 .run_failures(&killed.session, &killed.run.run_id, settled)
                 .await?,
+            mob_state: incarnation.mob.status().await.ok(),
         });
     }
     let follow_up_tag = match follow_up {
@@ -3174,6 +3235,16 @@ pub fn write_plan(root: &Path, plan: &LongRunPlan) {
 /// that is not retried.
 pub fn fail_model_call(root: &Path, round: u64) {
     std::fs::write(root.join(MODEL_FAILS), round.to_string()).expect("write the failing round");
+}
+
+/// [`fail_model_call`], with a failure that ends the run with no terminal of
+/// its turn: a model call whose authorization cannot be obtained. The
+/// runtime would answer such a failure of a fresh run by running the run's
+/// inputs again.
+pub fn fail_model_call_without_a_terminal(root: &Path, round: u64) {
+    fail_model_call(root, round);
+    std::fs::write(root.join(MODEL_FAILS_WITHOUT_A_TERMINAL), "1")
+        .expect("mark the failure as one without a terminal");
 }
 
 pub fn read_plan(root: &Path) -> LongRunPlan {

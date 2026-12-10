@@ -803,6 +803,16 @@ enum ModelStep {
     Refused,
     /// Fail the request with an error the agent's loop retries (503).
     Overloaded,
+    /// Fail the request as a model call whose authorization cannot be
+    /// obtained fails: nothing is sent, and the agent's loop ends the run
+    /// with that error and no terminal of its turn.
+    Unauthorized,
+    /// Ask for one call of Core's `shell` tool under the first call id, with
+    /// the row's command, unless the request carries the second text (a
+    /// call id, or the beginning of one): then answer with text. So a model
+    /// that is shown a call of the command does not ask for it again, and
+    /// one that is asked from a transcript without it does.
+    ShellUnlessShown(&'static str, &'static str),
 }
 
 /// Answers each request with the next step of its script, and with text past
@@ -913,6 +923,41 @@ impl LlmClient for FenceModel {
         }
         if step == ModelStep::Overloaded {
             return Box::pin(stream::once(async { Err(LlmError::ServerOverloaded) }));
+        }
+        if step == ModelStep::Unauthorized {
+            return Box::pin(stream::once(async {
+                Err(LlmError::OperationAuthorizationUnavailable)
+            }));
+        }
+        if let ModelStep::ShellUnlessShown(id, shown) = step {
+            let carries_it = serde_json::to_string(request)
+                .map(|request| request.contains(shown))
+                .unwrap_or(false);
+            if !carries_it {
+                let command = self.control.shell_command().unwrap_or_default();
+                return Box::pin(stream::iter(vec![
+                    Ok(LlmEvent::ToolCallComplete {
+                        id: id.into(),
+                        name: "shell".into(),
+                        args: json!({ "command": command, "timeout_secs": 60 }),
+                        meta: None,
+                    }),
+                    Ok(LlmEvent::UsageUpdate { usage }),
+                    Ok(LlmEvent::Done {
+                        outcome: LlmDoneOutcome::success(meerkat_core::StopReason::ToolUse),
+                    }),
+                ]));
+            }
+            return Box::pin(stream::iter(vec![
+                Ok(LlmEvent::TextDelta {
+                    delta: "probed".into(),
+                    meta: None,
+                }),
+                Ok(LlmEvent::UsageUpdate { usage }),
+                Ok(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::success(meerkat_core::StopReason::EndTurn),
+                }),
+            ]));
         }
         if let ModelStep::NamedTools(id, unsettle) = step {
             if let Some(applied) = unsettle {

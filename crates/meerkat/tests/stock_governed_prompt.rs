@@ -101,7 +101,9 @@ use meerkat_runtime::input::{
     ExternalEventInput, Input, InputDurability, InputHeader, InputOrigin, InputVisibility,
     PromptInput,
 };
-use meerkat_runtime::input_state::StoredInputState;
+use meerkat_runtime::input_state::{
+    InputAbandonReason, InputLifecycleState, InputTerminalOutcome, StoredInputState,
+};
 use meerkat_runtime::meerkat_machine::MeerkatMachine;
 use meerkat_runtime::service_ext::SessionServiceRuntimeExt;
 use meerkat_store::{RealmBackend, RealmPaths};
@@ -243,12 +245,22 @@ async fn installed(paths: &RealmPaths) -> Vec<McpServerConfig> {
 /// actual lowered route of the fixture's scripted controller for
 /// `controller_account`, as the session's pinned controller reports it.
 async fn provision(root: &Path, log: &Path, controller_account: &str) -> RealmPaths {
+    provision_on(root, log, controller_account, RealmBackend::Sqlite).await
+}
+
+/// [`provision`], on the realm backend the case names.
+async fn provision_on(
+    root: &Path,
+    log: &Path,
+    controller_account: &str,
+    backend: RealmBackend,
+) -> RealmPaths {
     drop(
         open_governed_realm_persistence_with_provider(
             &DiskStorageProvider,
             root,
             REALM,
-            Some(RealmBackend::Sqlite),
+            Some(backend),
             None,
             None,
             RealmGovernance::Ungoverned,
@@ -335,11 +347,22 @@ async fn open_for_host(
     ingress: PrincipalRef,
     access: Arc<dyn StockCallerAccess>,
 ) -> StockRealm {
+    open_for_host_on(root, model, ingress, access, RealmBackend::Sqlite).await
+}
+
+/// [`open_for_host`], on the realm backend the case names.
+async fn open_for_host_on(
+    root: &Path,
+    model: Arc<ScriptedModel>,
+    ingress: PrincipalRef,
+    access: Arc<dyn StockCallerAccess>,
+    backend: RealmBackend,
+) -> StockRealm {
     let (_, bundle) = open_stock_realm_persistence_for_host(
         &DiskStorageProvider,
         root,
         REALM,
-        Some(RealmBackend::Sqlite),
+        Some(backend),
         None,
         None,
         DEFAULT_STOCK_AGENT,
@@ -652,7 +675,23 @@ struct ScriptedModel {
     script: Vec<Step>,
     requests: Mutex<Vec<Vec<Message>>>,
     offered: Mutex<Vec<BTreeSet<String>>>,
+    /// Set for the model of a trusted host whose access fails after a tool
+    /// round: it answers by what a request carries, not by the script.
+    failing_host: Option<FailingHost>,
 }
+
+/// What a model keeps whose trusted host's access fails after a tool round.
+struct FailingHost {
+    access: Arc<HostAccess>,
+    /// Whether the host's access has been made unavailable yet.
+    failed: std::sync::atomic::AtomicBool,
+    /// The typed error of every request whose authorization was refused.
+    refused: Mutex<Vec<String>>,
+}
+
+/// What a model behind a failing host answers once its request carries the
+/// read's result.
+const AFTER_THE_READ: &str = "entry-3 was read";
 
 impl ScriptedModel {
     fn new(account: &'static str, script: Vec<Step>) -> Arc<Self> {
@@ -661,7 +700,113 @@ impl ScriptedModel {
             script,
             requests: Mutex::default(),
             offered: Mutex::default(),
+            failing_host: None,
         })
+    }
+
+    /// A model that asks for the ledger's read while its request carries no
+    /// tool result and answers [`AFTER_THE_READ`] once it does. As its first
+    /// request with a tool result arrives it makes `access` unavailable,
+    /// before that request's authorization is asked for: the model call that
+    /// follows the tool round is the first the host cannot answer for. A
+    /// request whose authorization is refused is answered as a provider
+    /// client answers it, with the refusal's typed error, and is kept in
+    /// [`Self::refused`], not among the requests.
+    fn behind_a_host_that_fails_after_a_round(
+        account: &'static str,
+        access: Arc<HostAccess>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            account,
+            script: Vec::new(),
+            requests: Mutex::default(),
+            offered: Mutex::default(),
+            failing_host: Some(FailingHost {
+                access,
+                failed: std::sync::atomic::AtomicBool::new(false),
+                refused: Mutex::default(),
+            }),
+        })
+    }
+
+    /// The typed error of every request whose authorization was refused.
+    fn refused(&self) -> Vec<String> {
+        self.failing_host
+            .as_ref()
+            .map(|host| host.refused.lock().expect("refused").clone())
+            .unwrap_or_default()
+    }
+
+    /// One request of a model behind a failing host.
+    fn answer_behind_a_failing_host<'a>(
+        &'a self,
+        request: &'a PreparedLlmRequest,
+        host: &'a FailingHost,
+    ) -> LlmStream<'a> {
+        let messages = request.request().messages.clone();
+        let carries_a_result = messages
+            .iter()
+            .any(|message| matches!(message, Message::ToolResults { .. }));
+        if carries_a_result && !host.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            host.access
+                .answer(Err(OperationAuthorizationError::Unavailable));
+        }
+        let check = request
+            .authorization()
+            .expect("native work reaches the provider")
+            .prepare(model_facts(self.account))
+            .and_then(|check| check.current());
+        let check = match check {
+            Ok(check) => check,
+            Err(error) => {
+                let error = LlmError::from_operation_authorization(error);
+                host.refused
+                    .lock()
+                    .expect("refused")
+                    .push(error.to_string());
+                return Box::pin(futures::stream::once(async move {
+                    Err::<LlmEvent, LlmError>(error)
+                }));
+            }
+        };
+        check
+            .observe_entry(meerkat_core::OperationEntryBoundary::ModelRequest)
+            .expect("transport entry");
+        check
+            .observe_outcome(OperationObservedOutcome::HttpResponse { status: 200 })
+            .expect("fixture response");
+        self.offered.lock().expect("offered").push(
+            request
+                .request()
+                .tools
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect(),
+        );
+        let index = {
+            let mut requests = self.requests.lock().expect("requests");
+            requests.push(messages);
+            requests.len() - 1
+        };
+        if carries_a_result {
+            Box::pin(futures::stream::iter(vec![
+                Ok(LlmEvent::TextDelta {
+                    delta: AFTER_THE_READ.into(),
+                    meta: None,
+                }),
+                done(StopReason::EndTurn),
+            ]))
+        } else {
+            Box::pin(futures::stream::iter(vec![
+                Ok(LlmEvent::ToolCallComplete {
+                    id: format!("read-{index}").into(),
+                    name: READ_ENTRY.into(),
+                    args: json!({"entry": "entry-3"}),
+                    meta: None,
+                }),
+                done(StopReason::ToolUse),
+            ]))
+        }
     }
 
     fn selection(&self) -> ControllerModelSelection {
@@ -718,6 +863,9 @@ impl LlmClient for ScriptedModel {
         panic!("governed work must reach the prepared provider entry")
     }
     fn stream_prepared<'a>(&'a self, request: &'a PreparedLlmRequest) -> LlmStream<'a> {
+        if let Some(host) = &self.failing_host {
+            return self.answer_behind_a_failing_host(request, host);
+        }
         let check = request
             .authorization()
             .expect("native work reaches the provider")
@@ -3687,4 +3835,290 @@ async fn a_callers_resume_after_its_login_expired_is_refused() {
     );
     drop(delivery);
     realm.close(vec![session]).await;
+}
+
+// ---------------------------------------------------------------------------
+// A model call that cannot be authorized after a tool round
+// ---------------------------------------------------------------------------
+
+/// One stored input: its phase, how often it was staged for a run, and its
+/// terminal.
+type StoredEnd = (InputLifecycleState, u32, Option<InputTerminalOutcome>);
+
+/// `input`'s stored row once it reads a terminal, waited for at most
+/// [`WAIT`]: the last reading either way.
+async fn stored_end(
+    realm: &StockRealm,
+    session: &StockSession,
+    input: &meerkat_core::InputId,
+) -> StoredEnd {
+    let settled_by = tokio::time::Instant::now() + WAIT;
+    loop {
+        let stored = realm
+            .machine
+            .input_state(&session.session_id, input)
+            .await
+            .expect("native row query")
+            .expect("the admitted input's row");
+        let stored = (
+            stored.seed.phase,
+            stored.seed.attempt_count,
+            stored.seed.terminal_outcome.clone(),
+        );
+        if stored.2.is_some() || tokio::time::Instant::now() >= settled_by {
+            return stored;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The session's committed transcript, one label per message after the
+/// system prompt, once the strict read serves it: waited for at most
+/// [`WAIT`], since that read answers nothing while a run's tail is open.
+async fn committed_rows(realm: &StockRealm, session: &StockSession) -> Vec<String> {
+    let served_by = tokio::time::Instant::now() + WAIT;
+    let stored = loop {
+        match realm
+            .service
+            .load_authoritative_session(&session.session_id)
+            .await
+        {
+            Ok(Some(stored)) => break stored,
+            other if tokio::time::Instant::now() >= served_by => panic!(
+                "the strict read serves the committed session: {:?}",
+                other.map(|stored| stored.map(|stored| stored.messages().len()))
+            ),
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    };
+    stored
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::System(_) => None,
+            Message::User(user) => Some(format!("user {}", user.text_content())),
+            Message::BlockAssistant(assistant) => Some(
+                if assistant
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, meerkat_core::AssistantBlock::ToolUse { .. }))
+                {
+                    "assistant tool use".to_string()
+                } else {
+                    format!("assistant {}", assistant.text_blocks().collect::<String>())
+                },
+            ),
+            Message::ToolResults { .. } => Some("tool results".to_string()),
+            Message::SystemNotice(notice) => Some(format!("notice {:?}", notice.kind)),
+        })
+        .collect()
+}
+
+/// The bodies of the notices in the session's committed transcript, in order.
+async fn committed_notices(realm: &StockRealm, session: &StockSession) -> Vec<String> {
+    realm
+        .service
+        .load_authoritative_session(&session.session_id)
+        .await
+        .expect("read the committed session")
+        .expect("the session is committed")
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::SystemNotice(notice) => Some(notice.body.clone().unwrap_or_default()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A trusted host's access becomes unavailable at the model call that
+/// follows a tool round, so that call cannot be authorized and the run fails
+/// there, with a failure that is no terminal of its turn. The run ends in
+/// this process: its caller is told once, terminally, that the run failed,
+/// with the cause; the input, staged once, ends with the run; the read that
+/// ran is not started again; the transcript keeps the prompt, the call and
+/// its result, then the notice the refused model call left and the notice
+/// that closes the run; no reload is asked of the session's runtime. Once
+/// the host admits its callers again, the same session answers the caller's
+/// next prompt from that transcript.
+async fn a_model_call_that_cannot_be_authorized_after_a_tool_round(
+    backend: RealmBackend,
+    account: &'static str,
+) {
+    let _turn = CONTROLLER_CREDENTIAL.lock().await;
+    let root = tempfile::tempdir().expect("state root");
+    let log = root.path().join("records.log");
+    provision_on(root.path(), &log, account, backend).await;
+    let principals = StockPrincipals::for_local_operator(&realm()).expect("local operator");
+    grant_stock_agent(
+        root.path(),
+        REALM,
+        &principals,
+        &StockGrantRequest {
+            agent: DEFAULT_STOCK_AGENT.to_string(),
+            target: StockGrantTarget::ToolBundleOperation {
+                bundle: LEDGER.to_string(),
+                operation: READ_ENTRY.to_string(),
+            },
+            expires_in_ms: None,
+        },
+    )
+    .await
+    .expect("the operator grants the ledger read");
+
+    let ledger = Arc::new(Ledger::default());
+    let access = HostAccess::answering(Ok(()));
+    let model = ScriptedModel::behind_a_host_that_fails_after_a_round(account, Arc::clone(&access));
+    let realm = open_for_host_on(
+        root.path(),
+        model.clone(),
+        host_ingress(),
+        Arc::clone(&access) as Arc<dyn StockCallerAccess>,
+        backend,
+    )
+    .await;
+    let session = realm
+        .session_with(Vec::new(), Some(registered_ledger(&ledger)))
+        .await;
+    let caller = host_caller();
+    let (input, pending) = realm
+        .stock
+        .bind_caller_prompt(
+            &realm.machine,
+            &session.session_id,
+            Input::Prompt(PromptInput::new("Read entry-3", None)),
+            session.controller.clone(),
+            &caller,
+        )
+        .await
+        .expect("the caller's input binds");
+    let input_id = input.id().clone();
+    let (_, completion) = realm
+        .machine
+        .accept_input_with_completion(&session.session_id, input)
+        .await
+        .expect("native admission");
+    pending.admit().expect("the original is held as admitted");
+    let answer = tokio::time::timeout(WAIT, completion.expect("completion waiter").wait())
+        .await
+        .expect("the failed run's caller is answered");
+    // From here on the host admits its callers again.
+    access.answer(Ok(()));
+    assert!(
+        matches!(
+            &answer,
+            Ok(CompletionOutcome::AbandonedWithError { reason, error })
+                if error.kind == meerkat_core::TurnTerminalCauseKind::RuntimeApplyFailure
+                    && error.terminal
+                    && reason.contains("operation authorization unavailable")
+        ),
+        "the run's caller is told once, terminally, that its run failed, with the cause: \
+         {answer:?}"
+    );
+    // Read once the input is terminal: after anything the runtime does for
+    // the failure.
+    let stored = stored_end(&realm, &session, &input_id).await;
+    assert_eq!(
+        (ledger.calls(), model.requests().len()),
+        (vec![READ_ENTRY.to_string()], 1),
+        "the read that ran is not started again and the model is not asked for it again"
+    );
+    assert_eq!(
+        stored,
+        (
+            InputLifecycleState::Abandoned,
+            1,
+            Some(InputTerminalOutcome::Abandoned {
+                reason: InputAbandonReason::ResumedRunFailed,
+            }),
+        ),
+        "the run's input was staged once and ends with the run"
+    );
+    let refused = model.refused();
+    assert!(
+        !refused.is_empty()
+            && refused
+                .iter()
+                .all(|error| error.contains("operation authorization unavailable")),
+        "the model call after the round was refused its authorization: {refused:?}"
+    );
+    assert_eq!(
+        committed_rows(&realm, &session).await,
+        vec![
+            "user Read entry-3".to_string(),
+            "assistant tool use".to_string(),
+            "tool results".to_string(),
+            "notice Generic".to_string(),
+            "notice Generic".to_string(),
+        ],
+        "the transcript keeps the prompt, the call and its result, and two notices follow them"
+    );
+    let notices = committed_notices(&realm, &session).await;
+    assert!(
+        matches!(notices.as_slice(), [refused, closed]
+            if refused.contains("Current authority for the requested operation could not be obtained")
+                && closed.contains("closed the run as InterruptedByRecovery")
+                && closed.contains("did not requeue its input")),
+        "the first notice is the one the refused model call left, and the second says that the \
+         run was closed as interrupted and its input not queued again: {notices:?}"
+    );
+    assert_eq!(
+        realm
+            .machine
+            .durability_reload_required(&session.session_id)
+            .await
+            .map(|required| format!("{} / {}", required.operation, required.reason)),
+        None,
+        "no reload is asked of the session's runtime"
+    );
+    assert!(
+        matches!(
+            realm.machine.runtime_state(&session.session_id).await,
+            Ok(meerkat_runtime::RuntimeState::Attached | meerkat_runtime::RuntimeState::Idle)
+        ),
+        "the session's runtime keeps serving: {:?}",
+        realm.machine.runtime_state(&session.session_id).await
+    );
+
+    let (_, text) = realm
+        .caller_prompt(&session, "What did entry-3 hold?", &caller)
+        .await
+        .expect("the caller's next input binds");
+    assert_eq!(text, AFTER_THE_READ);
+    let requests = model.requests();
+    assert_eq!(
+        (ledger.calls().len(), requests.len()),
+        (1, 2),
+        "the next prompt is answered by one model call and starts no read"
+    );
+    assert!(
+        requests[1]
+            .iter()
+            .any(|message| matches!(message, Message::ToolResults { .. })),
+        "the next prompt's model call is shown the read's result"
+    );
+    assert_eq!(
+        committed_rows(&realm, &session).await.len(),
+        7,
+        "after the closed run the transcript holds the next prompt and its answer"
+    );
+    realm.close(vec![session]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_model_call_that_cannot_be_authorized_after_a_tool_round_ends_its_run_sqlite() {
+    a_model_call_that_cannot_be_authorized_after_a_tool_round(
+        RealmBackend::Sqlite,
+        "controller-refused-after-a-round-sqlite",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_model_call_that_cannot_be_authorized_after_a_tool_round_ends_its_run_jsonl() {
+    a_model_call_that_cannot_be_authorized_after_a_tool_round(
+        RealmBackend::Jsonl,
+        "controller-refused-after-a-round-jsonl",
+    )
+    .await;
 }

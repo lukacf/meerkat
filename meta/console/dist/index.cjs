@@ -98712,13 +98712,10 @@ var COMPOSER_MIN_ROWS = 2;
 var COMPOSER_MAX_ROWS = 10;
 function composerRows(contentHeight, lineHeight) {
   if (!Number.isFinite(contentHeight) || !Number.isFinite(lineHeight) || lineHeight <= 0 || contentHeight <= 0) {
-    return { rows: COMPOSER_MIN_ROWS, scrolls: false };
+    return COMPOSER_MIN_ROWS;
   }
   const lines = Math.max(1, Math.round(contentHeight / lineHeight));
-  return {
-    rows: Math.min(COMPOSER_MAX_ROWS, Math.max(COMPOSER_MIN_ROWS, lines)),
-    scrolls: lines > COMPOSER_MAX_ROWS
-  };
+  return Math.min(COMPOSER_MAX_ROWS, Math.max(COMPOSER_MIN_ROWS, lines));
 }
 
 // src/panels/transcript-window.ts
@@ -100470,10 +100467,9 @@ var ComposerTextarea = import_react104.default.memo(function ComposerTextarea2({
       if (!entry) return;
       const lineHeight = Number.parseFloat(getComputedStyle(measure).lineHeight);
       const next = composerRows(entry.contentRect.height, lineHeight);
-      input.toggleAttribute("data-fits", !next.scrolls);
-      if (next.rows === rows2) return;
-      owed += next.rows - rows2;
-      rows2 = next.rows;
+      if (next === rows2) return;
+      owed += next - rows2;
+      rows2 = next;
       input.style.setProperty("--composer-rows", String(rows2));
       if (!composer || typeof requestAnimationFrame !== "function") return;
       composer.style.setProperty("--composer-rows-owed", String(owed));
@@ -102661,7 +102657,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "b4372b7d5312".trim() : "";
+  const named = true ? "52bbab8ca7ff".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

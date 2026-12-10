@@ -17150,9 +17150,6 @@ svg[data-svg=fit],
   outline: none;
   line-height: 1.5;
 }
-.composer__input[data-fits] textarea {
-  overflow-y: hidden;
-}
 .composer textarea::placeholder {
   color: var(--ink-faint);
 }

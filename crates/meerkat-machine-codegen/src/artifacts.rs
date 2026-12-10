@@ -2151,15 +2151,17 @@ fn push_cfg_assignment_operator_definitions(
         }
         let sample_cardinality =
             profile_sample_cardinality_for_domain(profile, name, ty, named_bindings);
-        let assignment = explicit.map(render_explicit_values).unwrap_or_else(|| {
-            render_default_domain_assignment(
-                ty,
-                sample_cardinality,
-                profile.named_samples,
-                named_bindings,
-                profile.include_string_samples,
-            )
-        });
+        let assignment = explicit
+            .map(|values| render_typed_explicit_values(values, ty, named_bindings))
+            .unwrap_or_else(|| {
+                render_default_domain_assignment(
+                    ty,
+                    sample_cardinality,
+                    profile.named_samples,
+                    named_bindings,
+                    profile.include_string_samples,
+                )
+            });
         writeln!(
             out,
             "{} == {}",
@@ -2260,6 +2262,138 @@ fn render_explicit_value(value: &meerkat_machine_schema::TlcValue) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+    }
+}
+
+fn render_typed_explicit_values(
+    values: &[meerkat_machine_schema::TlcValue],
+    ty: &TypeRef,
+    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+) -> String {
+    format!(
+        "{{{}}}",
+        values
+            .iter()
+            .map(|value| render_typed_explicit_value(value, ty, bindings))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// Source fixtures retain their validated Rust shape. Representation-only enum
+/// markers are inserted here, including inside typed records and collections.
+#[allow(
+    clippy::expect_used,
+    reason = "Public render entry points validate typed fixtures before this infallible emitter"
+)]
+fn render_typed_explicit_value(
+    value: &meerkat_machine_schema::TlcValue,
+    ty: &TypeRef,
+    bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
+) -> String {
+    use meerkat_machine_schema::{RustTypeAtom, TlcValue, TypePathStructFieldAtom};
+    match (ty, value) {
+        (TypeRef::Option(inner), TlcValue::Some(value)) => {
+            format!(
+                "Some({})",
+                render_typed_explicit_value(value, inner, bindings)
+            )
+        }
+        (TypeRef::Set(inner), TlcValue::Set(values)) => {
+            render_typed_explicit_values(values, inner, bindings)
+        }
+        (TypeRef::Named(_) | TypeRef::Enum(_), TlcValue::Record(values)) => {
+            let name = match ty {
+                TypeRef::Named(name) => name.as_str(),
+                TypeRef::Enum(name) => name.as_str(),
+                _ => unreachable!(),
+            };
+            match require_named_binding(bindings, name) {
+                RustTypeAtom::TypePathStruct { fields, .. } => {
+                    let fields = fields
+                        .iter()
+                        .map(|field| {
+                            let value = &values[&field.name];
+                            let rendered = match &field.atom {
+                                TypePathStructFieldAtom::String => render_explicit_value(value),
+                                TypePathStructFieldAtom::Named(name) => {
+                                    render_typed_explicit_value(
+                                        value,
+                                        &TypeRef::Named(name.clone()),
+                                        bindings,
+                                    )
+                                }
+                                TypePathStructFieldAtom::OptionalNamed(name) => {
+                                    render_typed_explicit_value(
+                                        value,
+                                        &TypeRef::Option(Box::new(TypeRef::Named(name.clone()))),
+                                        bindings,
+                                    )
+                                }
+                            };
+                            format!("{} |-> {rendered}", tla_ident(field.name.as_str()))
+                        })
+                        .collect::<Vec<_>>();
+                    format!("[{}]", fields.join(", "))
+                }
+                RustTypeAtom::TypePathEnum {
+                    structural_variants,
+                    ..
+                } if !structural_variants.is_empty() => {
+                    let tag = values
+                        .iter()
+                        .find_map(|(name, value)| {
+                            if name.as_str() == "tag" {
+                                if let TlcValue::String(tag) = value {
+                                    return Some(tag.as_str());
+                                }
+                            }
+                            None
+                        })
+                        .expect("validated structural enum tag");
+                    let fields = structural_variants
+                        .iter()
+                        .find(|variant| variant.variant.as_str() == tag)
+                        .map(|variant| {
+                            variant
+                                .fields
+                                .iter()
+                                .map(|field| {
+                                    let value = &values[&field.name];
+                                    let rendered = match &field.atom {
+                                        TypePathEnumPayloadAtom::Named(name) => {
+                                            render_typed_explicit_value(
+                                                value,
+                                                &TypeRef::Named(name.clone()),
+                                                bindings,
+                                            )
+                                        }
+                                        TypePathEnumPayloadAtom::NamedSet(name) => {
+                                            render_typed_explicit_value(
+                                                value,
+                                                &TypeRef::Set(Box::new(TypeRef::Named(
+                                                    name.clone(),
+                                                ))),
+                                                bindings,
+                                            )
+                                        }
+                                        TypePathEnumPayloadAtom::String
+                                        | TypePathEnumPayloadAtom::OptionalString
+                                        | TypePathEnumPayloadAtom::StringSet => {
+                                            render_explicit_value(value)
+                                        }
+                                    };
+                                    format!("{} |-> {rendered}", tla_ident(field.name.as_str()))
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    render_structural_enum_record(tag, structural_variants, fields)
+                }
+                _ => render_explicit_value(value),
+            }
+        }
+        _ => render_explicit_value(value),
     }
 }
 
@@ -5226,6 +5360,14 @@ fn render_named_variant_value(
     named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
 ) -> String {
     let label = tla_string(string_enum_wire_label(enum_name, variant));
+    if let Some(meerkat_machine_schema::RustTypeAtom::TypePathEnum {
+        structural_variants,
+        ..
+    }) = named_bindings.get(enum_name)
+        && !structural_variants.is_empty()
+    {
+        return render_structural_enum_record(variant, structural_variants, Vec::new());
+    }
     if named_bindings
         .get(enum_name)
         .is_some_and(CfgRecordRendering::renders_cfg_hostile_record)
@@ -5234,6 +5376,39 @@ fn render_named_variant_value(
     } else {
         label
     }
+}
+
+/// TLC compares record domains before their values, but orders field names by
+/// interned token, not spelling. A distinct fresh field for each enum variant
+/// prevents cross-variant comparison of heterogeneous payload fields. Erasing
+/// the marker recovers the original tag and payload without dropping samples.
+fn render_structural_enum_record(
+    variant: &str,
+    variants: &[TypePathEnumStructuralVariant],
+    fields: Vec<String>,
+) -> String {
+    let encoded = variant
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let mut marker = format!("__meerkat_enum_variant_{encoded}");
+    // Hex contains no underscores: prepending underscores to avoid an existing
+    // payload name cannot make two different variants share a marker. Check
+    // every variant's payload names, not merely this variant's own fields.
+    while variants
+        .iter()
+        .flat_map(|variant| &variant.fields)
+        .any(|field| tla_ident(field.name.as_str()) == marker)
+    {
+        marker.insert(0, '_');
+    }
+    let mut rendered = vec![
+        format!("{marker} |-> TRUE"),
+        format!("tag |-> {}", tla_string(variant)),
+    ];
+    rendered.extend(fields);
+    format!("[{}]", rendered.join(", "))
 }
 
 fn type_path_enum_variant_samples(
@@ -5249,7 +5424,7 @@ fn type_path_enum_variant_samples(
         .map(|variant| {
             let tag = tla_string(variant.as_str());
             if unit_variants_are_records {
-                format!("[tag |-> {tag}]")
+                render_structural_enum_record(variant.as_str(), structural_variants, Vec::new())
             } else {
                 tag
             }
@@ -5259,6 +5434,7 @@ fn type_path_enum_variant_samples(
         samples.extend(structural_variants.iter().flat_map(|variant| {
             render_type_path_enum_structural_samples(
                 variant,
+                structural_variants,
                 sample_cardinality,
                 named_samples,
                 named_bindings,
@@ -5392,14 +5568,12 @@ fn type_path_struct_field_samples(
 
 fn render_type_path_enum_structural_samples(
     variant: &TypePathEnumStructuralVariant,
+    variants: &[TypePathEnumStructuralVariant],
     sample_cardinality: usize,
     named_samples: &BTreeMap<String, BTreeSet<String>>,
     named_bindings: &BTreeMap<String, meerkat_machine_schema::RustTypeAtom>,
 ) -> Vec<String> {
-    let mut samples = vec![vec![format!(
-        "tag |-> {}",
-        tla_string(variant.variant.as_str())
-    )]];
+    let mut samples = vec![Vec::new()];
     for field in &variant.fields {
         let values = match &field.atom {
             TypePathEnumPayloadAtom::StringSet => string_set_payload_samples(sample_cardinality),
@@ -5457,7 +5631,7 @@ fn render_type_path_enum_structural_samples(
     }
     samples
         .into_iter()
-        .map(|fields| format!("[{}]", fields.join(", ")))
+        .map(|fields| render_structural_enum_record(variant.variant.as_str(), variants, fields))
         .collect()
 }
 
@@ -11424,7 +11598,7 @@ impl<'a> MachineTlaCompiler<'a> {
                 &mut out,
                 "{} == {}",
                 cfg_assignment_operator_name(constant, "Ci"),
-                render_explicit_values(samples)
+                render_typed_explicit_values(samples, ty, &self.named_bindings)
             )
             .expect("write to string");
             writeln!(

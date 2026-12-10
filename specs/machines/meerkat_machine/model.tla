@@ -10,18 +10,18 @@ None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
 
 ModelRoutingHandoffRecordValuesCi == {}
-OpTerminalPayloadValuesCi == {[tag |-> "Retired"]}
+OpTerminalPayloadValuesCi == {[__meerkat_enum_variant_52657469726564 |-> TRUE, tag |-> "Retired"]}
 OperationSourceValuesCi == {[kind |-> "SessionChild", session_id |-> Some("sessionid_1"), peer_id |-> None, address |-> None], [kind |-> "BackendPeer", session_id |-> None, peer_id |-> Some("peerid_1"), address |-> Some("peeraddress_1")]}
 PeerEndpointValuesCi == {}
 SetOfPeerEndpointValuesCi == {{}}
-ToolFilterValuesCi == {[tag |-> "All"]}
+ToolFilterValuesCi == {[__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]}
 
 ModelRoutingHandoffRecordValuesDeep == {[phase |-> "Imported", originating_run |-> "alpha", target_model |-> "alpha", applied_model |-> None, denial_reason |-> None], [phase |-> "Claimed", originating_run |-> "beta", target_model |-> "beta", applied_model |-> Some("routingappliedmodel_1"), denial_reason |-> Some("CapabilityPolicy")]}
-OpTerminalPayloadValuesDeep == {[tag |-> "Retired"], [tag |-> "Completed", result |-> "operationresult_1"], [tag |-> "Completed", result |-> "operationresult_2"], [tag |-> "Failed", error |-> "alpha"], [tag |-> "Failed", error |-> "beta"], [tag |-> "Aborted", reason |-> [tag |-> "none", value |-> "none"]], [tag |-> "Aborted", reason |-> [tag |-> "some", value |-> "alpha"]], [tag |-> "Aborted", reason |-> [tag |-> "some", value |-> "beta"]], [tag |-> "Cancelled", reason |-> [tag |-> "none", value |-> "none"]], [tag |-> "Cancelled", reason |-> [tag |-> "some", value |-> "alpha"]], [tag |-> "Cancelled", reason |-> [tag |-> "some", value |-> "beta"]], [tag |-> "Terminated", reason |-> "alpha"], [tag |-> "Terminated", reason |-> "beta"]}
+OpTerminalPayloadValuesDeep == {[__meerkat_enum_variant_52657469726564 |-> TRUE, tag |-> "Retired"], [__meerkat_enum_variant_436f6d706c65746564 |-> TRUE, tag |-> "Completed", result |-> "operationresult_1"], [__meerkat_enum_variant_436f6d706c65746564 |-> TRUE, tag |-> "Completed", result |-> "operationresult_2"], [__meerkat_enum_variant_4661696c6564 |-> TRUE, tag |-> "Failed", error |-> "alpha"], [__meerkat_enum_variant_4661696c6564 |-> TRUE, tag |-> "Failed", error |-> "beta"], [__meerkat_enum_variant_41626f72746564 |-> TRUE, tag |-> "Aborted", reason |-> [tag |-> "none", value |-> "none"]], [__meerkat_enum_variant_41626f72746564 |-> TRUE, tag |-> "Aborted", reason |-> [tag |-> "some", value |-> "alpha"]], [__meerkat_enum_variant_41626f72746564 |-> TRUE, tag |-> "Aborted", reason |-> [tag |-> "some", value |-> "beta"]], [__meerkat_enum_variant_43616e63656c6c6564 |-> TRUE, tag |-> "Cancelled", reason |-> [tag |-> "none", value |-> "none"]], [__meerkat_enum_variant_43616e63656c6c6564 |-> TRUE, tag |-> "Cancelled", reason |-> [tag |-> "some", value |-> "alpha"]], [__meerkat_enum_variant_43616e63656c6c6564 |-> TRUE, tag |-> "Cancelled", reason |-> [tag |-> "some", value |-> "beta"]], [__meerkat_enum_variant_5465726d696e61746564 |-> TRUE, tag |-> "Terminated", reason |-> "alpha"], [__meerkat_enum_variant_5465726d696e61746564 |-> TRUE, tag |-> "Terminated", reason |-> "beta"]}
 OperationSourceValuesDeep == {[kind |-> "SessionChild", session_id |-> Some("sessionid_1"), peer_id |-> None, address |-> None], [kind |-> "BackendPeer", session_id |-> None, peer_id |-> Some("peerid_1"), address |-> Some("peeraddress_1")]}
 PeerEndpointValuesDeep == {[name |-> "peername_1", peer_id |-> "peerid_1", address |-> "peeraddress_1", signing_key |-> "peersigningkey_1"], [name |-> "peername_2", peer_id |-> "peerid_2", address |-> "peeraddress_2", signing_key |-> "peersigningkey_2"]}
 SetOfPeerEndpointValuesDeep == {{}, {[name |-> "peername_1", peer_id |-> "peerid_1", address |-> "peeraddress_1", signing_key |-> "peersigningkey_1"]}, {[name |-> "peername_1", peer_id |-> "peerid_1", address |-> "peeraddress_1", signing_key |-> "peersigningkey_1"], [name |-> "peername_2", peer_id |-> "peerid_2", address |-> "peeraddress_2", signing_key |-> "peersigningkey_2"]}}
-ToolFilterValuesDeep == {[tag |-> "All"], [tag |-> "Allow", names |-> {}], [tag |-> "Allow", names |-> {"view_image"}], [tag |-> "Allow", names |-> {"view_image", "toolname_1"}], [tag |-> "Deny", names |-> {}], [tag |-> "Deny", names |-> {"view_image"}], [tag |-> "Deny", names |-> {"view_image", "toolname_1"}]}
+ToolFilterValuesDeep == {[__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"], [__meerkat_enum_variant_416c6c6f77 |-> TRUE, tag |-> "Allow", names |-> {}], [__meerkat_enum_variant_416c6c6f77 |-> TRUE, tag |-> "Allow", names |-> {"view_image"}], [__meerkat_enum_variant_416c6c6f77 |-> TRUE, tag |-> "Allow", names |-> {"view_image", "toolname_1"}], [__meerkat_enum_variant_44656e79 |-> TRUE, tag |-> "Deny", names |-> {}], [__meerkat_enum_variant_44656e79 |-> TRUE, tag |-> "Deny", names |-> {"view_image"}], [__meerkat_enum_variant_44656e79 |-> TRUE, tag |-> "Deny", names |-> {"view_image", "toolname_1"}]}
 
 MapMcpServerIdMcpServerStateValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in McpServerIdValues, v \in McpServerStateValues }
 MapOperationIdAgentIdentityValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in OperationIdValues, v \in AgentIdentityValues }
@@ -358,12 +358,12 @@ Init ==
     /\ current_session_llm_identity = None
     /\ current_session_capability_surface = None
     /\ current_session_capability_surface_status = "Unresolved"
-    /\ current_session_capability_base_filter = [tag |-> "All"]
+    /\ current_session_capability_base_filter = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_previous_capability_surface = None
     /\ session_llm_reconfigure_current_capability_surface = None
     /\ session_llm_reconfigure_capability_changed = FALSE
-    /\ session_llm_reconfigure_previous_capability_base_filter = [tag |-> "All"]
-    /\ session_llm_reconfigure_current_capability_base_filter = [tag |-> "All"]
+    /\ session_llm_reconfigure_previous_capability_base_filter = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ session_llm_reconfigure_current_capability_base_filter = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_committed_visible_set_changed = FALSE
     /\ session_llm_reconfigure_revision_bumped = FALSE
     /\ session_llm_reconfigure_active_visibility_revision = 0
@@ -379,10 +379,10 @@ Init ==
     /\ drain_phase = "Inactive"
     /\ drain_mode = None
     /\ next_staged_visibility_revision = 0
-    /\ inherited_base_filter = [tag |-> "All"]
-    /\ policy_base_filter = [tag |-> "All"]
-    /\ active_filter = [tag |-> "All"]
-    /\ staged_filter = [tag |-> "All"]
+    /\ inherited_base_filter = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ policy_base_filter = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ active_filter = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ staged_filter = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ active_visibility_revision = 0
     /\ staged_visibility_revision = 0
     /\ active_deferred_names = {}
@@ -1897,12 +1897,12 @@ RegisterSessionIdle(arg_session_id, runtime_epoch_id, initial_run_start_holds) =
     /\ current_session_llm_identity' = None
     /\ current_session_capability_surface' = None
     /\ current_session_capability_surface_status' = "Unresolved"
-    /\ current_session_capability_base_filter' = [tag |-> "All"]
+    /\ current_session_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_previous_capability_surface' = None
     /\ session_llm_reconfigure_current_capability_surface' = None
     /\ session_llm_reconfigure_capability_changed' = FALSE
-    /\ session_llm_reconfigure_previous_capability_base_filter' = [tag |-> "All"]
-    /\ session_llm_reconfigure_current_capability_base_filter' = [tag |-> "All"]
+    /\ session_llm_reconfigure_previous_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ session_llm_reconfigure_current_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_committed_visible_set_changed' = FALSE
     /\ session_llm_reconfigure_revision_bumped' = FALSE
     /\ session_llm_reconfigure_active_visibility_revision' = 0
@@ -1923,12 +1923,12 @@ RegisterSessionAttached(arg_session_id, runtime_epoch_id, initial_run_start_hold
     /\ current_session_llm_identity' = None
     /\ current_session_capability_surface' = None
     /\ current_session_capability_surface_status' = "Unresolved"
-    /\ current_session_capability_base_filter' = [tag |-> "All"]
+    /\ current_session_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_previous_capability_surface' = None
     /\ session_llm_reconfigure_current_capability_surface' = None
     /\ session_llm_reconfigure_capability_changed' = FALSE
-    /\ session_llm_reconfigure_previous_capability_base_filter' = [tag |-> "All"]
-    /\ session_llm_reconfigure_current_capability_base_filter' = [tag |-> "All"]
+    /\ session_llm_reconfigure_previous_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ session_llm_reconfigure_current_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_committed_visible_set_changed' = FALSE
     /\ session_llm_reconfigure_revision_bumped' = FALSE
     /\ session_llm_reconfigure_active_visibility_revision' = 0
@@ -1949,12 +1949,12 @@ RegisterSessionRunning(arg_session_id, runtime_epoch_id, initial_run_start_holds
     /\ current_session_llm_identity' = None
     /\ current_session_capability_surface' = None
     /\ current_session_capability_surface_status' = "Unresolved"
-    /\ current_session_capability_base_filter' = [tag |-> "All"]
+    /\ current_session_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_previous_capability_surface' = None
     /\ session_llm_reconfigure_current_capability_surface' = None
     /\ session_llm_reconfigure_capability_changed' = FALSE
-    /\ session_llm_reconfigure_previous_capability_base_filter' = [tag |-> "All"]
-    /\ session_llm_reconfigure_current_capability_base_filter' = [tag |-> "All"]
+    /\ session_llm_reconfigure_previous_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ session_llm_reconfigure_current_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_committed_visible_set_changed' = FALSE
     /\ session_llm_reconfigure_revision_bumped' = FALSE
     /\ session_llm_reconfigure_active_visibility_revision' = 0
@@ -1975,12 +1975,12 @@ RegisterSessionRetired(arg_session_id, runtime_epoch_id, initial_run_start_holds
     /\ current_session_llm_identity' = None
     /\ current_session_capability_surface' = None
     /\ current_session_capability_surface_status' = "Unresolved"
-    /\ current_session_capability_base_filter' = [tag |-> "All"]
+    /\ current_session_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_previous_capability_surface' = None
     /\ session_llm_reconfigure_current_capability_surface' = None
     /\ session_llm_reconfigure_capability_changed' = FALSE
-    /\ session_llm_reconfigure_previous_capability_base_filter' = [tag |-> "All"]
-    /\ session_llm_reconfigure_current_capability_base_filter' = [tag |-> "All"]
+    /\ session_llm_reconfigure_previous_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ session_llm_reconfigure_current_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_committed_visible_set_changed' = FALSE
     /\ session_llm_reconfigure_revision_bumped' = FALSE
     /\ session_llm_reconfigure_active_visibility_revision' = 0
@@ -2150,12 +2150,12 @@ RegisterSessionNewBindingFromStopped(arg_session_id, runtime_epoch_id, initial_r
     /\ current_session_llm_identity' = None
     /\ current_session_capability_surface' = None
     /\ current_session_capability_surface_status' = "Unresolved"
-    /\ current_session_capability_base_filter' = [tag |-> "All"]
+    /\ current_session_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_previous_capability_surface' = None
     /\ session_llm_reconfigure_current_capability_surface' = None
     /\ session_llm_reconfigure_capability_changed' = FALSE
-    /\ session_llm_reconfigure_previous_capability_base_filter' = [tag |-> "All"]
-    /\ session_llm_reconfigure_current_capability_base_filter' = [tag |-> "All"]
+    /\ session_llm_reconfigure_previous_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ session_llm_reconfigure_current_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_committed_visible_set_changed' = FALSE
     /\ session_llm_reconfigure_revision_bumped' = FALSE
     /\ session_llm_reconfigure_active_visibility_revision' = 0
@@ -2827,12 +2827,12 @@ UnregisterSessionIdle(arg_session_id, agent_runtime_id, fence_token, generation,
     /\ current_session_llm_identity' = None
     /\ current_session_capability_surface' = None
     /\ current_session_capability_surface_status' = "Unresolved"
-    /\ current_session_capability_base_filter' = [tag |-> "All"]
+    /\ current_session_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_previous_capability_surface' = None
     /\ session_llm_reconfigure_current_capability_surface' = None
     /\ session_llm_reconfigure_capability_changed' = FALSE
-    /\ session_llm_reconfigure_previous_capability_base_filter' = [tag |-> "All"]
-    /\ session_llm_reconfigure_current_capability_base_filter' = [tag |-> "All"]
+    /\ session_llm_reconfigure_previous_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ session_llm_reconfigure_current_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_committed_visible_set_changed' = FALSE
     /\ session_llm_reconfigure_revision_bumped' = FALSE
     /\ session_llm_reconfigure_active_visibility_revision' = 0
@@ -2887,12 +2887,12 @@ UnregisterSessionAttached(arg_session_id, agent_runtime_id, fence_token, generat
     /\ current_session_llm_identity' = None
     /\ current_session_capability_surface' = None
     /\ current_session_capability_surface_status' = "Unresolved"
-    /\ current_session_capability_base_filter' = [tag |-> "All"]
+    /\ current_session_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_previous_capability_surface' = None
     /\ session_llm_reconfigure_current_capability_surface' = None
     /\ session_llm_reconfigure_capability_changed' = FALSE
-    /\ session_llm_reconfigure_previous_capability_base_filter' = [tag |-> "All"]
-    /\ session_llm_reconfigure_current_capability_base_filter' = [tag |-> "All"]
+    /\ session_llm_reconfigure_previous_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ session_llm_reconfigure_current_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_committed_visible_set_changed' = FALSE
     /\ session_llm_reconfigure_revision_bumped' = FALSE
     /\ session_llm_reconfigure_active_visibility_revision' = 0
@@ -2947,12 +2947,12 @@ UnregisterSessionRunning(arg_session_id, agent_runtime_id, fence_token, generati
     /\ current_session_llm_identity' = None
     /\ current_session_capability_surface' = None
     /\ current_session_capability_surface_status' = "Unresolved"
-    /\ current_session_capability_base_filter' = [tag |-> "All"]
+    /\ current_session_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_previous_capability_surface' = None
     /\ session_llm_reconfigure_current_capability_surface' = None
     /\ session_llm_reconfigure_capability_changed' = FALSE
-    /\ session_llm_reconfigure_previous_capability_base_filter' = [tag |-> "All"]
-    /\ session_llm_reconfigure_current_capability_base_filter' = [tag |-> "All"]
+    /\ session_llm_reconfigure_previous_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ session_llm_reconfigure_current_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_committed_visible_set_changed' = FALSE
     /\ session_llm_reconfigure_revision_bumped' = FALSE
     /\ session_llm_reconfigure_active_visibility_revision' = 0
@@ -3009,12 +3009,12 @@ UnregisterSessionRetired(arg_session_id, agent_runtime_id, fence_token, generati
     /\ current_session_llm_identity' = None
     /\ current_session_capability_surface' = None
     /\ current_session_capability_surface_status' = "Unresolved"
-    /\ current_session_capability_base_filter' = [tag |-> "All"]
+    /\ current_session_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_previous_capability_surface' = None
     /\ session_llm_reconfigure_current_capability_surface' = None
     /\ session_llm_reconfigure_capability_changed' = FALSE
-    /\ session_llm_reconfigure_previous_capability_base_filter' = [tag |-> "All"]
-    /\ session_llm_reconfigure_current_capability_base_filter' = [tag |-> "All"]
+    /\ session_llm_reconfigure_previous_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ session_llm_reconfigure_current_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_committed_visible_set_changed' = FALSE
     /\ session_llm_reconfigure_revision_bumped' = FALSE
     /\ session_llm_reconfigure_active_visibility_revision' = 0
@@ -3069,12 +3069,12 @@ UnregisterSessionStopped(arg_session_id, agent_runtime_id, fence_token, generati
     /\ current_session_llm_identity' = None
     /\ current_session_capability_surface' = None
     /\ current_session_capability_surface_status' = "Unresolved"
-    /\ current_session_capability_base_filter' = [tag |-> "All"]
+    /\ current_session_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_previous_capability_surface' = None
     /\ session_llm_reconfigure_current_capability_surface' = None
     /\ session_llm_reconfigure_capability_changed' = FALSE
-    /\ session_llm_reconfigure_previous_capability_base_filter' = [tag |-> "All"]
-    /\ session_llm_reconfigure_current_capability_base_filter' = [tag |-> "All"]
+    /\ session_llm_reconfigure_previous_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ session_llm_reconfigure_current_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_committed_visible_set_changed' = FALSE
     /\ session_llm_reconfigure_revision_bumped' = FALSE
     /\ session_llm_reconfigure_active_visibility_revision' = 0
@@ -3398,12 +3398,12 @@ ClearSessionLlmStateIdle ==
     /\ current_session_llm_identity' = None
     /\ current_session_capability_surface' = None
     /\ current_session_capability_surface_status' = "Unresolved"
-    /\ current_session_capability_base_filter' = [tag |-> "All"]
+    /\ current_session_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_previous_capability_surface' = None
     /\ session_llm_reconfigure_current_capability_surface' = None
     /\ session_llm_reconfigure_capability_changed' = FALSE
-    /\ session_llm_reconfigure_previous_capability_base_filter' = [tag |-> "All"]
-    /\ session_llm_reconfigure_current_capability_base_filter' = [tag |-> "All"]
+    /\ session_llm_reconfigure_previous_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ session_llm_reconfigure_current_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_committed_visible_set_changed' = FALSE
     /\ session_llm_reconfigure_revision_bumped' = FALSE
     /\ session_llm_reconfigure_active_visibility_revision' = 0
@@ -3418,12 +3418,12 @@ ClearSessionLlmStateAttached ==
     /\ current_session_llm_identity' = None
     /\ current_session_capability_surface' = None
     /\ current_session_capability_surface_status' = "Unresolved"
-    /\ current_session_capability_base_filter' = [tag |-> "All"]
+    /\ current_session_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_previous_capability_surface' = None
     /\ session_llm_reconfigure_current_capability_surface' = None
     /\ session_llm_reconfigure_capability_changed' = FALSE
-    /\ session_llm_reconfigure_previous_capability_base_filter' = [tag |-> "All"]
-    /\ session_llm_reconfigure_current_capability_base_filter' = [tag |-> "All"]
+    /\ session_llm_reconfigure_previous_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ session_llm_reconfigure_current_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_committed_visible_set_changed' = FALSE
     /\ session_llm_reconfigure_revision_bumped' = FALSE
     /\ session_llm_reconfigure_active_visibility_revision' = 0
@@ -3438,12 +3438,12 @@ ClearSessionLlmStateRunning ==
     /\ current_session_llm_identity' = None
     /\ current_session_capability_surface' = None
     /\ current_session_capability_surface_status' = "Unresolved"
-    /\ current_session_capability_base_filter' = [tag |-> "All"]
+    /\ current_session_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_previous_capability_surface' = None
     /\ session_llm_reconfigure_current_capability_surface' = None
     /\ session_llm_reconfigure_capability_changed' = FALSE
-    /\ session_llm_reconfigure_previous_capability_base_filter' = [tag |-> "All"]
-    /\ session_llm_reconfigure_current_capability_base_filter' = [tag |-> "All"]
+    /\ session_llm_reconfigure_previous_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
+    /\ session_llm_reconfigure_current_capability_base_filter' = [__meerkat_enum_variant_416c6c |-> TRUE, tag |-> "All"]
     /\ session_llm_reconfigure_committed_visible_set_changed' = FALSE
     /\ session_llm_reconfigure_revision_bumped' = FALSE
     /\ session_llm_reconfigure_active_visibility_revision' = 0

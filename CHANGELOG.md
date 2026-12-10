@@ -1271,6 +1271,11 @@ them.
 
 ### Fixed
 
+- TLA model generation preserves structural enum domains whose variants share
+  field names with different payload types, including terminal-operation
+  receipts. Distinct variant markers prevent TLC comparison errors without
+  dropping samples; Rust kernels and stored formats are unchanged.
+
 - Finite model-switch approval refusals retain their existing priority over
   scoped conflicts.
 - The machine DSL refuses a mixed phase and data guard whose projection into
